@@ -39,14 +39,16 @@ use std::collections::{HashMap, HashSet};
 use brain_core::{MemoryId, Statement, StatementId, StatementObject, SubjectRef};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::{
-    read_evidence_ids, statement_get, statement_list, statements_contesting, StatementListFilter,
+    read_evidence_ids, statement_list, statements_contesting, StatementListFilter,
 };
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
 use brain_metadata::{EntityKeys, RowScope};
 use brain_metadata::{MemoryPayloadError, TextReader};
 
-use super::analogical::{render_object, render_subject};
+use super::context::ExecutorContext;
+use super::evidence;
+use super::path::memory_allowed;
+use crate::plan::common::SessionScope;
 
 /// Multiplier applied to evidence that is older than the newest evidence
 /// asserting the opposite state (or whose statement has been closed /
@@ -372,46 +374,89 @@ pub(crate) fn memory_time(
     )
 }
 
-/// Live statements for which `memory` is evidence, via the scoped
-/// `STATEMENTS_BY_EVIDENCE_TABLE` reverse index.
-fn statements_for_memory(
-    rtxn: &redb::ReadTransaction,
+enum Admission<'a> {
+    RowScope,
+    Sessions {
+        ctx: &'a ExecutorContext,
+        sessions: &'a SessionScope,
+    },
+}
+
+/// Evidence reads bound to one transaction and row scope.
+pub struct StanceRows<'a> {
+    rtxn: &'a redb::ReadTransaction,
     scope: RowScope,
-    memory: MemoryId,
-) -> Vec<Statement> {
-    let Ok(table) = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) else {
-        return Vec::new();
-    };
-    let mid = memory.to_be_bytes();
-    let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
-    let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
-    let Ok(range) = table.range(lo..=hi) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in range {
-        let Ok((k, _)) = entry else { continue };
-        let (_, _, _, sid) = k.value();
-        if let Ok(Some(stmt)) = statement_get(rtxn, StatementId::from_bytes(sid)) {
-            if !stmt.tombstoned {
-                out.push(stmt);
+    admission: Admission<'a>,
+}
+
+impl<'a> StanceRows<'a> {
+    fn unscoped(rtxn: &'a redb::ReadTransaction, scope: RowScope) -> Self {
+        Self {
+            rtxn,
+            scope,
+            admission: Admission::RowScope,
+        }
+    }
+
+    pub fn scoped(
+        rtxn: &'a redb::ReadTransaction,
+        scope: RowScope,
+        ctx: &'a ExecutorContext,
+        sessions: &'a SessionScope,
+    ) -> Self {
+        Self {
+            rtxn,
+            scope,
+            admission: Admission::Sessions { ctx, sessions },
+        }
+    }
+
+    fn sessions(&self) -> Option<&SessionScope> {
+        match &self.admission {
+            Admission::RowScope => None,
+            Admission::Sessions { sessions, .. } => Some(*sessions),
+        }
+    }
+
+    fn allows_memory(&self, id: MemoryId) -> bool {
+        match &self.admission {
+            Admission::RowScope => true,
+            Admission::Sessions { ctx, sessions } => {
+                memory_allowed(self.rtxn, ctx, id, sessions).unwrap_or(false)
             }
         }
     }
-    out
-}
 
-/// In-scope evidence memories of `stmt`.
-fn evidence_memories(
-    rtxn: &redb::ReadTransaction,
-    scope: RowScope,
-    stmt: &Statement,
-) -> Vec<MemoryId> {
-    read_evidence_ids(rtxn, scope, &stmt.evidence)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|m| memory_time(rtxn, scope, *m).is_some())
-        .collect()
+    fn memory_time(&self, id: MemoryId) -> Option<u64> {
+        if !self.allows_memory(id) {
+            return None;
+        }
+        memory_time(self.rtxn, self.scope, id)
+    }
+
+    fn allows_statement(&self, id: StatementId) -> bool {
+        evidence::statement_allowed(self.rtxn, self.scope, id, self.sessions())
+    }
+
+    fn statements_for_memory(&self, memory: MemoryId) -> Vec<Statement> {
+        let mut statements = Vec::new();
+        evidence::visit_statements_for_memory(
+            self.rtxn,
+            self.scope,
+            memory,
+            self.sessions(),
+            |stmt| statements.push(stmt),
+        );
+        statements
+    }
+
+    fn evidence_memories(&self, stmt: &Statement) -> Vec<MemoryId> {
+        read_evidence_ids(self.rtxn, self.scope, &stmt.evidence)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| self.memory_time(*m).is_some())
+            .collect()
+    }
 }
 
 /// The substrate no longer believes `stmt` as current truth: it was
@@ -423,21 +468,17 @@ fn statement_is_closed(stmt: &Statement, now: u64) -> bool {
 /// Memories evidencing a live Fact that disagrees with `stmt` on the same
 /// `(subject, predicate)` — the read-side contradiction check
 /// (`statements_contesting`). Empty for non-entity subjects.
-fn conflicting_fact_memories(
-    rtxn: &redb::ReadTransaction,
-    scope: RowScope,
-    stmt: &Statement,
-) -> Vec<MemoryId> {
+fn conflicting_fact_memories(rows: &StanceRows<'_>, stmt: &Statement) -> Vec<MemoryId> {
     let SubjectRef::Entity(subject) = stmt.subject else {
         return Vec::new();
     };
-    let Ok(rivals) = statements_contesting(rtxn, scope, subject, stmt.predicate) else {
+    let Ok(rivals) = statements_contesting(rows.rtxn, rows.scope, subject, stmt.predicate) else {
         return Vec::new();
     };
     rivals
         .iter()
-        .filter(|r| r.id != stmt.id && r.object != stmt.object)
-        .flat_map(|r| evidence_memories(rtxn, scope, r))
+        .filter(|r| rows.allows_statement(r.id) && r.id != stmt.id && r.object != stmt.object)
+        .flat_map(|r| rows.evidence_memories(r))
         .collect()
 }
 
@@ -500,13 +541,32 @@ pub fn stance_pass(
     base: &[(MemoryId, f32)],
     now: u64,
 ) -> Result<StancePass, MemoryPayloadError> {
-    let texts = TextReader::open(rtxn, keys, scope)?;
+    stance_pass_with(
+        &StanceRows::unscoped(rtxn, scope),
+        keys,
+        observation,
+        base,
+        now,
+    )
+}
+
+pub fn stance_pass_with(
+    rows: &StanceRows<'_>,
+    keys: Option<&dyn brain_metadata::SubjectDataKeys>,
+    observation: &Profile,
+    base: &[(MemoryId, f32)],
+    now: u64,
+) -> Result<StancePass, MemoryPayloadError> {
+    let texts = TextReader::open(rows.rtxn, keys, rows.scope)?;
     let mut items: Vec<StancedItem> = Vec::with_capacity(base.len());
     for &(id, sim) in base {
+        if !rows.allows_memory(id) {
+            continue;
+        }
         let Some(text) = memory_text(&texts, id)? else {
             continue;
         };
-        let Some(time) = memory_time(rtxn, scope, id) else {
+        let Some(time) = rows.memory_time(id) else {
             continue;
         };
         let profile = Profile::of(&text);
@@ -529,12 +589,12 @@ pub fn stance_pass(
     let known: HashSet<MemoryId> = items.iter().map(|i| i.memory_id).collect();
     for item in items.iter_mut().filter(|i| i.stance == Stance::Supports) {
         let mut stale = false;
-        for stmt in statements_for_memory(rtxn, scope, item.memory_id) {
+        for stmt in rows.statements_for_memory(item.memory_id) {
             if statement_is_closed(&stmt, now) {
                 stale = true;
             }
-            for rival in conflicting_fact_memories(rtxn, scope, &stmt) {
-                let Some(t) = memory_time(rtxn, scope, rival) else {
+            for rival in conflicting_fact_memories(rows, &stmt) {
+                let Some(t) = rows.memory_time(rival) else {
                     continue;
                 };
                 if t <= item.time {
@@ -621,11 +681,7 @@ fn predicate_words(rtxn: &redb::ReadTransaction, stmt: &Statement) -> Option<Str
     Some(p.name.replace(['_', '-'], " "))
 }
 
-fn render_claim(
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn EntityKeys,
-    stmt: &Statement,
-) -> Option<String> {
+fn render_claim(rows: &StanceRows<'_>, keys: &dyn EntityKeys, stmt: &Statement) -> Option<String> {
     // Memory / statement objects render as opaque ids — not a claim a
     // reader can use.
     if matches!(
@@ -634,9 +690,9 @@ fn render_claim(
     ) {
         return None;
     }
-    let subject = render_subject(rtxn, keys, &stmt.subject)?;
-    let predicate = predicate_words(rtxn, stmt)?;
-    let object = render_object(rtxn, keys, &stmt.object)?;
+    let subject = evidence::render_subject(rows.rtxn, keys, &stmt.subject, rows.sessions())?;
+    let predicate = predicate_words(rows.rtxn, stmt)?;
+    let object = evidence::render_object(rows.rtxn, keys, &stmt.object, rows.sessions())?;
     Some(format!("{subject} {predicate} {object}"))
 }
 
@@ -665,6 +721,15 @@ pub fn derive_claims(
     scope: RowScope,
     src: &ClaimSources<'_>,
 ) -> Vec<DerivedClaim> {
+    derive_claims_with(&StanceRows::unscoped(rtxn, scope), keys, src)
+}
+
+#[must_use]
+pub fn derive_claims_with(
+    rows: &StanceRows<'_>,
+    keys: &dyn EntityKeys,
+    src: &ClaimSources<'_>,
+) -> Vec<DerivedClaim> {
     if src.max_claims == 0 || src.seed_memories.is_empty() {
         return Vec::new();
     }
@@ -674,7 +739,7 @@ pub fn derive_claims(
     let mut seen: HashSet<StatementId> = HashSet::new();
     let mut subjects: Vec<brain_core::EntityId> = Vec::new();
     for &m in src.seed_memories {
-        for stmt in statements_for_memory(rtxn, scope, m) {
+        for stmt in rows.statements_for_memory(m) {
             if let SubjectRef::Entity(e) = stmt.subject {
                 if !subjects.contains(&e) {
                     subjects.push(e);
@@ -693,8 +758,8 @@ pub fn derive_claims(
             limit: OUTWARD_STATEMENTS_PER_SUBJECT,
             ..StatementListFilter::default()
         };
-        for stmt in statement_list(rtxn, scope, &filter).unwrap_or_default() {
-            if !stmt.tombstoned && seen.insert(stmt.id) {
+        for stmt in statement_list(rows.rtxn, rows.scope, &filter).unwrap_or_default() {
+            if !stmt.tombstoned && rows.allows_statement(stmt.id) && seen.insert(stmt.id) {
                 statements.push(stmt);
             }
         }
@@ -703,7 +768,7 @@ pub fn derive_claims(
     // 3. Render, score, merge duplicates.
     let mut by_claim: HashMap<String, DerivedClaim> = HashMap::new();
     for stmt in &statements {
-        let Some(claim) = render_claim(rtxn, keys, stmt) else {
+        let Some(claim) = render_claim(rows, keys, stmt) else {
             continue;
         };
         let claim_profile = Profile::of(&claim);
@@ -715,21 +780,21 @@ pub fn derive_claims(
         if relevance == 0 {
             continue;
         }
-        let evidence = evidence_memories(rtxn, scope, stmt);
+        let evidence = rows.evidence_memories(stmt);
         if evidence.is_empty() {
             continue;
         }
         let newest_evidence = evidence
             .iter()
-            .filter_map(|m| memory_time(rtxn, scope, *m))
+            .filter_map(|m| rows.memory_time(*m))
             .max()
             .unwrap_or(0);
 
         let mut contradicting: Vec<(MemoryId, f32)> = Vec::new();
         let mut newer_contra = false;
         let mut older_contra = false;
-        for rival in conflicting_fact_memories(rtxn, scope, stmt) {
-            let t = memory_time(rtxn, scope, rival).unwrap_or(0);
+        for rival in conflicting_fact_memories(rows, stmt) {
+            let t = rows.memory_time(rival).unwrap_or(0);
             if t > newest_evidence {
                 newer_contra = true;
             } else {

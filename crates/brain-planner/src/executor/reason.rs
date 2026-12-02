@@ -25,12 +25,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
-use brain_core::{EdgeKind, MemoryId, Statement, StatementId};
+use brain_core::{EdgeKind, MemoryId};
 use brain_embed::VECTOR_DIM;
-use brain_metadata::schema::predicate::predicate_get;
-use brain_metadata::statement::statement_get;
 use brain_metadata::tables::edge::list_memory_edges_from;
-use brain_metadata::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
 use brain_metadata::RowScope;
 use brain_metadata::TextReader;
 use brain_protocol::envelope::request::ObservationInput;
@@ -218,12 +215,10 @@ pub async fn execute_reason(
             let rtxn = store
                 .read_txn()
                 .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-            let rows = scoped_evidence::Rows::new(&rtxn, ctx, &plan.session_scope);
-            let pass = scoped_evidence::stance_pass(
+            let rows = stance::StanceRows::scoped(&rtxn, scope, ctx, &plan.session_scope);
+            let pass = stance::stance_pass_with(
                 &rows,
-                &rtxn,
                 store.subject_keys(),
-                scope,
                 &observation_profile,
                 &ranked,
                 now,
@@ -346,13 +341,15 @@ pub async fn execute_reason(
         .as_ref()
         .zip(analogical_keys)
         .and_then(|(rtxn, keys)| match &plan.observation {
-            ObservationInput::ByMemoryId(raw) => resolve_statement_triple(
-                rtxn,
-                keys,
-                scope,
-                MemoryId::from(*raw),
-                &plan.session_scope,
-            ),
+            ObservationInput::ByMemoryId(raw) => {
+                analogical::resolve_statement_triple_with_sessions(
+                    rtxn,
+                    keys,
+                    scope,
+                    MemoryId::from(*raw),
+                    Some(&plan.session_scope),
+                )
+            }
             // No natural memory id to bridge to a statement for a
             // ByText observation; analogical fit stays neutral for
             // every item in this call (handled by `analogical_fit`'s
@@ -639,18 +636,17 @@ fn derive_inferences(
             })
             .collect()
     };
-    let rows = scoped_evidence::Rows::new(&rtxn, ctx, sessions);
-    let out: Vec<DerivedInference> =
-        scoped_evidence::derive_claims(&rows, &rtxn, entity_keys, scope, &sources)
-            .into_iter()
-            .map(|c| DerivedInference {
-                claim: c.claim,
-                supporting: to_items(c.supporting),
-                contradicting: to_items(c.contradicting),
-                confidence: c.confidence,
-                inference_kind: InferenceKind::EvidenceAccumulation,
-            })
-            .collect();
+    let rows = stance::StanceRows::scoped(&rtxn, scope, ctx, sessions);
+    let out: Vec<DerivedInference> = stance::derive_claims_with(&rows, entity_keys, &sources)
+        .into_iter()
+        .map(|c| DerivedInference {
+            claim: c.claim,
+            supporting: to_items(c.supporting),
+            contradicting: to_items(c.contradicting),
+            confidence: c.confidence,
+            inference_kind: InferenceKind::EvidenceAccumulation,
+        })
+        .collect();
     Ok(out)
 }
 
@@ -1087,8 +1083,13 @@ fn apply_analogical_fit(
     trace: bool,
 ) {
     for item in items.iter_mut() {
-        let candidate_triple =
-            resolve_statement_triple(rtxn, keys, scope, item.memory_id, sessions);
+        let candidate_triple = analogical::resolve_statement_triple_with_sessions(
+            rtxn,
+            keys,
+            scope,
+            item.memory_id,
+            Some(sessions),
+        );
         let fit =
             analogical::analogical_fit(observation_triple, candidate_triple.as_ref(), codebook);
         item.score *= fit;
@@ -1256,542 +1257,14 @@ fn topic_alignment_factor(
     Ok((1.0 + cos) / 2.0)
 }
 
-// ---------------------------------------------------------------------------
-// Tests live in `crates/brain-planner/tests/reason_executor.rs`.
-// ---------------------------------------------------------------------------
-
-/// Statements are scoped by their own stored session, independently of the
-/// sessions of the memories cited as evidence. Session zero is ordinary membership.
-fn statement_allowed(
-    rtxn: &redb::ReadTransaction,
-    scope: RowScope,
-    id: StatementId,
-    sessions: &SessionScope,
-) -> bool {
-    let Ok(table) = rtxn.open_table(STATEMENTS_TABLE) else {
-        return false;
-    };
-    let Ok(Some(row)) = table.get(id.to_bytes()) else {
-        return false;
-    };
-    let row = row.value();
-    row.namespace_id == scope.namespace_id
-        && row.space_id_bytes == scope.space_id_bytes
-        && sessions.contains(row.session_id.into())
-}
-
-fn resolve_statement_triple(
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn brain_metadata::EntityKeys,
-    scope: RowScope,
-    memory_id: MemoryId,
-    sessions: &SessionScope,
-) -> Option<EvidenceTriple> {
-    let evidence_table = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).ok()?;
-    let mid = memory_id.to_be_bytes();
-    let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
-    let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
-    let Ok(range) = evidence_table.range(lo..=hi) else {
-        return None;
-    };
-
-    let mut best: Option<Statement> = None;
-    for entry in range {
-        let Ok((k, _v)) = entry else { continue };
-        let (_ns, _space, _mem, sid_bytes) = k.value();
-        let sid = StatementId::from_bytes(sid_bytes);
-        let Ok(Some(stmt)) = statement_get(rtxn, sid) else {
-            continue;
-        };
-        if stmt.tombstoned || !statement_allowed(rtxn, scope, stmt.id, sessions) {
-            continue;
-        }
-        match &best {
-            Some(b) if b.confidence >= stmt.confidence => {}
-            _ => best = Some(stmt),
-        }
-    }
-    let stmt = best?;
-    let subject = render_scoped_subject(rtxn, keys, &stmt.subject, sessions)?;
-    let predicate = predicate_get(rtxn, stmt.predicate)
-        .ok()
-        .flatten()?
-        .canonical();
-    let object = render_scoped_object(rtxn, keys, &stmt.object, sessions)?;
-    Some(EvidenceTriple {
-        subject,
-        predicate,
-        object,
-    })
-}
-
-/// Session-scoped statement and memory reads for stance and derived claims.
-mod scoped_evidence {
-    use super::*;
-    use brain_core::{StatementObject, SubjectRef};
-    use brain_metadata::statement::{
-        read_evidence_ids, statement_list, statements_contesting, StatementListFilter,
-    };
-    use brain_metadata::tables::memory::MEMORIES_TABLE;
-    use brain_metadata::MemoryPayloadError;
-    use stance::{
-        classify, memory_text, salient_tokens, ClaimSources, Polarity, Profile, Stance, StancePass,
-        StancedItem, OLDER_CONTRADICTION_FACTOR, STALE_FACTOR,
-    };
-
-    const OUTWARD_STATEMENTS_PER_SUBJECT: usize = 64;
-    const OUTWARD_MAX_SUBJECTS: usize = 16;
-
-    pub struct Rows<'a> {
-        rtxn: &'a redb::ReadTransaction,
-        ctx: &'a ExecutorContext,
-        sessions: &'a SessionScope,
-    }
-
-    impl<'a> Rows<'a> {
-        pub fn new(
-            rtxn: &'a redb::ReadTransaction,
-            ctx: &'a ExecutorContext,
-            sessions: &'a SessionScope,
-        ) -> Self {
-            Self {
-                rtxn,
-                ctx,
-                sessions,
-            }
-        }
-
-        fn memory(&self, id: MemoryId) -> bool {
-            memory_allowed(self.rtxn, self.ctx, id, self.sessions).unwrap_or(false)
-        }
-
-        fn statement(&self, scope: RowScope, id: StatementId) -> bool {
-            statement_allowed(self.rtxn, scope, id, self.sessions)
-        }
-    }
-
-    fn memory_time(
-        rows: &Rows<'_>,
-        rtxn: &redb::ReadTransaction,
-        scope: RowScope,
-        id: MemoryId,
-    ) -> Option<u64> {
-        if !rows.memory(id) {
-            return None;
-        }
-        let table = rtxn.open_table(MEMORIES_TABLE).ok()?;
-        let guard = table.get(id.to_be_bytes()).ok()??;
-        let row = guard.value();
-        if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
-            return None;
-        }
-        Some(
-            row.occurred_at_unix_nanos
-                .filter(|t| *t > 0)
-                .unwrap_or(row.created_at_unix_nanos),
-        )
-    }
-
-    fn statements_for_memory(
-        rows: &Rows<'_>,
-        rtxn: &redb::ReadTransaction,
-        scope: RowScope,
-        memory: MemoryId,
-    ) -> Vec<Statement> {
-        let Ok(table) = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) else {
-            return Vec::new();
-        };
-        let mid = memory.to_be_bytes();
-        let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
-        let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
-        let Ok(range) = table.range(lo..=hi) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for entry in range {
-            let Ok((k, _)) = entry else { continue };
-            let (_, _, _, sid) = k.value();
-            if let Ok(Some(stmt)) = statement_get(rtxn, StatementId::from_bytes(sid)) {
-                if !stmt.tombstoned && rows.statement(scope, stmt.id) {
-                    out.push(stmt);
-                }
-            }
-        }
-        out
-    }
-
-    fn evidence_memories(
-        rows: &Rows<'_>,
-        rtxn: &redb::ReadTransaction,
-        scope: RowScope,
-        stmt: &Statement,
-    ) -> Vec<MemoryId> {
-        read_evidence_ids(rtxn, scope, &stmt.evidence)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|m| memory_time(rows, rtxn, scope, *m).is_some())
-            .collect()
-    }
-
-    fn statement_is_closed(stmt: &Statement, now: u64) -> bool {
-        stmt.superseded_by.is_some() || stmt.valid_to_unix_nanos.is_some_and(|t| t > 0 && t <= now)
-    }
-
-    fn conflicting_fact_memories(
-        rows: &Rows<'_>,
-        rtxn: &redb::ReadTransaction,
-        scope: RowScope,
-        stmt: &Statement,
-    ) -> Vec<MemoryId> {
-        let SubjectRef::Entity(subject) = stmt.subject else {
-            return Vec::new();
-        };
-        let Ok(rivals) = statements_contesting(rtxn, scope, subject, stmt.predicate) else {
-            return Vec::new();
-        };
-        rivals
-            .iter()
-            .filter(|r| rows.statement(scope, r.id) && r.id != stmt.id && r.object != stmt.object)
-            .flat_map(|r| evidence_memories(rows, rtxn, scope, r))
-            .collect()
-    }
-
-    pub fn stance_pass(
-        rows: &Rows<'_>,
-        rtxn: &redb::ReadTransaction,
-        keys: Option<&dyn brain_metadata::SubjectDataKeys>,
-        scope: RowScope,
-        observation: &Profile,
-        base: &[(MemoryId, f32)],
-        now: u64,
-    ) -> Result<StancePass, MemoryPayloadError> {
-        let texts = TextReader::open(rtxn, keys, scope)?;
-        let mut items: Vec<StancedItem> = Vec::with_capacity(base.len());
-        for &(id, sim) in base {
-            if !rows.memory(id) {
-                continue;
-            }
-            let Some(text) = memory_text(&texts, id)? else {
-                continue;
-            };
-            let Some(time) = memory_time(rows, rtxn, scope, id) else {
-                continue;
-            };
-            let profile = Profile::of(&text);
-            let stance = classify(observation, &text, sim);
-            items.push(StancedItem {
-                memory_id: id,
-                score: sim.clamp(0.0, 1.0),
-                stance,
-                time,
-                polarity: profile.polarity,
-                tokens: profile.tokens,
-            });
-        }
-
-        let mut extra_contra: Vec<StancedItem> = Vec::new();
-        let known: HashSet<MemoryId> = items.iter().map(|i| i.memory_id).collect();
-        for item in items.iter_mut().filter(|i| i.stance == Stance::Supports) {
-            let mut stale = false;
-            for stmt in statements_for_memory(rows, rtxn, scope, item.memory_id) {
-                if statement_is_closed(&stmt, now) {
-                    stale = true;
-                }
-                for rival in conflicting_fact_memories(rows, rtxn, scope, &stmt) {
-                    let Some(t) = memory_time(rows, rtxn, scope, rival) else {
-                        continue;
-                    };
-                    if t <= item.time {
-                        continue;
-                    }
-                    stale = true;
-                    if !known.contains(&rival) && !extra_contra.iter().any(|c| c.memory_id == rival)
-                    {
-                        let tokens = memory_text(&texts, rival)?
-                            .map(|t| salient_tokens(&t))
-                            .unwrap_or_default();
-                        extra_contra.push(StancedItem {
-                            memory_id: rival,
-                            score: item.score * stmt.confidence.clamp(0.0, 1.0),
-                            stance: Stance::Contradicts,
-                            time: t,
-                            polarity: Polarity::Neutral,
-                            tokens,
-                        });
-                    }
-                }
-            }
-            if stale {
-                item.score *= STALE_FACTOR;
-            }
-        }
-
-        let mut supporting: Vec<StancedItem> = Vec::new();
-        let mut contradicting: Vec<StancedItem> = extra_contra;
-        let mut undetermined: Vec<MemoryId> = Vec::new();
-        let mut unrelated: Vec<MemoryId> = Vec::new();
-        for item in items {
-            match item.stance {
-                Stance::Supports => supporting.push(item),
-                Stance::Contradicts => contradicting.push(item),
-                Stance::Undetermined => undetermined.push(item.memory_id),
-                Stance::Unrelated => unrelated.push(item.memory_id),
-            }
-        }
-
-        let newest_support = supporting.iter().map(|i| i.time).max();
-        let newest_contra = contradicting.iter().map(|i| i.time).max();
-        if let Some(nc) = newest_contra {
-            for s in supporting.iter_mut().filter(|s| s.time < nc) {
-                s.score *= STALE_FACTOR;
-            }
-        }
-        if let Some(ns) = newest_support {
-            for c in contradicting.iter_mut().filter(|c| c.time < ns) {
-                c.score *= STALE_FACTOR;
-            }
-        }
-        Ok(StancePass {
-            supporting,
-            contradicting,
-            undetermined,
-            unrelated,
-        })
-    }
-
-    #[derive(Clone, Debug)]
-    pub struct DerivedClaim {
-        pub claim: String,
-        pub supporting: Vec<(MemoryId, f32)>,
-        pub contradicting: Vec<(MemoryId, f32)>,
-        pub confidence: f32,
-        relevance: usize,
-    }
-
-    fn predicate_words(rtxn: &redb::ReadTransaction, stmt: &Statement) -> Option<String> {
-        let p = predicate_get(rtxn, stmt.predicate).ok().flatten()?;
-        Some(p.name.replace(['_', '-'], " "))
-    }
-
-    fn render_claim(
-        rtxn: &redb::ReadTransaction,
-        keys: &dyn brain_metadata::EntityKeys,
-        stmt: &Statement,
-        sessions: &SessionScope,
-    ) -> Option<String> {
-        if matches!(
-            stmt.object,
-            StatementObject::Memory(_) | StatementObject::Statement(_)
-        ) {
-            return None;
-        }
-        let subject = render_scoped_subject(rtxn, keys, &stmt.subject, sessions)?;
-        let predicate = predicate_words(rtxn, stmt)?;
-        let object = render_scoped_object(rtxn, keys, &stmt.object, sessions)?;
-        Some(format!("{subject} {predicate} {object}"))
-    }
-
-    pub fn derive_claims(
-        rows: &Rows<'_>,
-        rtxn: &redb::ReadTransaction,
-        keys: &dyn brain_metadata::EntityKeys,
-        scope: RowScope,
-        src: &ClaimSources<'_>,
-    ) -> Vec<DerivedClaim> {
-        if src.max_claims == 0 || src.seed_memories.is_empty() {
-            return Vec::new();
-        }
-
-        let mut statements: Vec<Statement> = Vec::new();
-        let mut seen: HashSet<StatementId> = HashSet::new();
-        let mut subjects: Vec<brain_core::EntityId> = Vec::new();
-        for &m in src.seed_memories {
-            for stmt in statements_for_memory(rows, rtxn, scope, m) {
-                if let SubjectRef::Entity(e) = stmt.subject {
-                    if !subjects.contains(&e) {
-                        subjects.push(e);
-                    }
-                }
-                if seen.insert(stmt.id) {
-                    statements.push(stmt);
-                }
-            }
-        }
-        for subject in subjects.into_iter().take(OUTWARD_MAX_SUBJECTS) {
-            let filter = StatementListFilter {
-                subject: Some(subject),
-                current_only: true,
-                limit: OUTWARD_STATEMENTS_PER_SUBJECT,
-                ..StatementListFilter::default()
-            };
-            for stmt in statement_list(rtxn, scope, &filter).unwrap_or_default() {
-                if !stmt.tombstoned && rows.statement(scope, stmt.id) && seen.insert(stmt.id) {
-                    statements.push(stmt);
-                }
-            }
-        }
-
-        let mut by_claim: HashMap<String, DerivedClaim> = HashMap::new();
-        for stmt in &statements {
-            let Some(claim) = render_claim(rtxn, keys, stmt, rows.sessions) else {
-                continue;
-            };
-            let claim_profile = Profile::of(&claim);
-            if !claim_profile.tokens.is_empty() && claim_profile.tokens == src.observation.tokens {
-                continue;
-            }
-            let relevance = src
-                .observation
-                .tokens
-                .intersection(&claim_profile.tokens)
-                .count();
-            if relevance == 0 {
-                continue;
-            }
-            let evidence = evidence_memories(rows, rtxn, scope, stmt);
-            if evidence.is_empty() {
-                continue;
-            }
-            let newest_evidence = evidence
-                .iter()
-                .filter_map(|m| memory_time(rows, rtxn, scope, *m))
-                .max()
-                .unwrap_or(0);
-
-            let mut contradicting: Vec<(MemoryId, f32)> = Vec::new();
-            let mut newer_contra = false;
-            let mut older_contra = false;
-            for rival in conflicting_fact_memories(rows, rtxn, scope, stmt) {
-                let t = memory_time(rows, rtxn, scope, rival).unwrap_or(0);
-                if t > newest_evidence {
-                    newer_contra = true;
-                } else {
-                    older_contra = true;
-                }
-                contradicting.push((rival, stmt.confidence));
-            }
-            if claim_profile.polarity != Polarity::Neutral {
-                for item in src.stanced {
-                    if evidence.contains(&item.memory_id)
-                        || !matches!(
-                            (claim_profile.polarity, item.polarity),
-                            (Polarity::Negative, Polarity::Resolved)
-                                | (Polarity::Resolved, Polarity::Negative)
-                        )
-                        || (claim_profile.tokens.is_empty()
-                            || claim_profile.tokens.intersection(&item.tokens).count()
-                                < claim_profile.tokens.len().min(2))
-                    {
-                        continue;
-                    }
-                    if item.time > newest_evidence {
-                        newer_contra = true;
-                    } else {
-                        older_contra = true;
-                    }
-                    contradicting.push((item.memory_id, item.score));
-                }
-            }
-
-            let mut confidence = stmt.confidence.clamp(0.0, 1.0);
-            if statement_is_closed(stmt, src.now) || newer_contra {
-                confidence *= STALE_FACTOR;
-            } else if older_contra {
-                confidence *= OLDER_CONTRADICTION_FACTOR;
-            }
-
-            let entry = by_claim
-                .entry(claim.to_lowercase())
-                .or_insert_with(|| DerivedClaim {
-                    claim: claim.clone(),
-                    supporting: Vec::new(),
-                    contradicting: Vec::new(),
-                    confidence,
-                    relevance,
-                });
-            entry.confidence = entry.confidence.max(confidence);
-            for m in evidence {
-                if !entry.supporting.iter().any(|(id, _)| *id == m) {
-                    entry.supporting.push((m, stmt.confidence));
-                }
-            }
-            for (m, w) in contradicting {
-                if !entry.contradicting.iter().any(|(id, _)| *id == m)
-                    && !entry.supporting.iter().any(|(id, _)| *id == m)
-                {
-                    entry.contradicting.push((m, w));
-                }
-            }
-        }
-
-        let mut claims: Vec<DerivedClaim> = by_claim.into_values().collect();
-        claims.sort_by(|a, b| {
-            b.relevance
-                .cmp(&a.relevance)
-                .then(
-                    b.confidence
-                        .partial_cmp(&a.confidence)
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                )
-                .then_with(|| a.claim.cmp(&b.claim))
-        });
-        claims.truncate(src.max_claims);
-        claims
-    }
-}
-
-/// Entity identities are structure; their names come only from admitted,
-/// live, readable mention evidence. An identity without such a mention is unnamed.
-fn render_scoped_entity(
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn brain_metadata::EntityKeys,
-    id: brain_core::EntityId,
-    sessions: &SessionScope,
-) -> Option<String> {
-    use brain_metadata::entity::ops::{
-        entity_identity_get, entity_mentions, rendered_name_from, MentionResidency,
-    };
-    let identity = entity_identity_get(rtxn, id).ok()??;
-    let mentions: Vec<_> = entity_mentions(rtxn, id)
-        .ok()?
-        .into_iter()
-        .filter(|mention| sessions.contains(mention.session_id.into()))
-        .collect();
-    rendered_name_from(identity.scope(), keys, &mentions, MentionResidency::Live)
-        .map(|name| name.canonical_name)
-}
-
-fn render_scoped_subject(
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn brain_metadata::EntityKeys,
-    subject: &brain_core::SubjectRef,
-    sessions: &SessionScope,
-) -> Option<String> {
-    match subject {
-        brain_core::SubjectRef::Entity(id) => render_scoped_entity(rtxn, keys, *id, sessions),
-        brain_core::SubjectRef::Memory(_) | brain_core::SubjectRef::Pending(_) => None,
-    }
-}
-
-fn render_scoped_object(
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn brain_metadata::EntityKeys,
-    object: &brain_core::StatementObject,
-    sessions: &SessionScope,
-) -> Option<String> {
-    match object {
-        brain_core::StatementObject::Entity(id) => render_scoped_entity(rtxn, keys, *id, sessions),
-        _ => analogical::render_object(rtxn, keys, object),
-    }
-}
-
 #[cfg(test)]
 mod session_scope_tests {
+    use super::super::evidence;
     use super::super::path::{fixture, Fixture};
     use super::*;
     use brain_core::{
-        EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, SessionId, StatementKind,
-        StatementObject, StatementValue, SubjectRef,
+        EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, SessionId, Statement,
+        StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
     };
     use brain_metadata::entity::ops::{entity_put, MentionWrite};
     use brain_protocol::envelope::request::ReasonRequest;
@@ -1840,12 +1313,10 @@ mod session_scope_tests {
             .unwrap();
             assert_eq!(unscoped.contradicting.len(), 1);
             let sessions = SessionScope(vec![7.into()]);
-            let rows = scoped_evidence::Rows::new(&rtxn, &f.ctx, &sessions);
-            let scoped = scoped_evidence::stance_pass(
+            let rows = stance::StanceRows::scoped(&rtxn, f.ctx.caller_scope(), &f.ctx, &sessions);
+            let scoped = stance::stance_pass_with(
                 &rows,
-                &rtxn,
                 store.subject_keys(),
-                f.ctx.caller_scope(),
                 &observation,
                 &base,
                 now_unix_nanos(),
@@ -2108,12 +1579,12 @@ mod session_scope_tests {
         let store = f.ctx.tenant_store().unwrap();
         let rtxn = store.read_txn().unwrap();
         let resolve = |sessions| {
-            resolve_statement_triple(
+            analogical::resolve_statement_triple_with_sessions(
                 &rtxn,
                 store.entity_keys().unwrap(),
                 f.ctx.caller_scope(),
                 f.ids[0],
-                &SessionScope(sessions),
+                Some(&SessionScope(sessions)),
             )
         };
         assert_eq!(resolve(vec![]).unwrap().object, "excluded");
@@ -2147,20 +1618,20 @@ mod session_scope_tests {
             let store = f.ctx.tenant_store().unwrap();
             let rtxn = store.read_txn().unwrap();
             let keys = store.entity_keys().unwrap();
-            let obs = resolve_statement_triple(
+            let obs = analogical::resolve_statement_triple_with_sessions(
                 &rtxn,
                 keys,
                 f.ctx.caller_scope(),
                 f.ids[0],
-                &SessionScope::default(),
+                Some(&SessionScope::default()),
             )
             .unwrap();
-            let cand = resolve_statement_triple(
+            let cand = analogical::resolve_statement_triple_with_sessions(
                 &rtxn,
                 keys,
                 f.ctx.caller_scope(),
                 f.ids[1],
-                &SessionScope::default(),
+                Some(&SessionScope::default()),
             )
             .unwrap();
             let expected = analogical::analogical_fit(
@@ -2211,15 +1682,31 @@ mod session_scope_tests {
                 .is_some()
         );
         assert_eq!(
-            render_scoped_entity(&rtxn, keys, entity, &SessionScope::default()).as_deref(),
+            evidence::render_subject(
+                &rtxn,
+                keys,
+                &SubjectRef::Entity(entity),
+                Some(&SessionScope::default()),
+            )
+            .as_deref(),
             Some("Outside name")
         );
         assert_eq!(
-            render_scoped_entity(&rtxn, keys, entity, &SessionScope(vec![7.into()])).as_deref(),
+            evidence::render_subject(
+                &rtxn,
+                keys,
+                &SubjectRef::Entity(entity),
+                Some(&SessionScope(vec![7.into()])),
+            )
+            .as_deref(),
             Some("Inside name")
         );
-        assert!(
-            render_scoped_entity(&rtxn, keys, entity, &SessionScope(vec![99.into()])).is_none()
-        );
+        assert!(evidence::render_subject(
+            &rtxn,
+            keys,
+            &SubjectRef::Entity(entity),
+            Some(&SessionScope(vec![99.into()])),
+        )
+        .is_none());
     }
 }

@@ -10,14 +10,12 @@
 //! (`brain-ops::handlers::graph_enrichment::fetch_enrichment_for`). This module
 //! reuses that lookup pattern rather than inventing a new one.
 
-use brain_core::{MemoryId, Statement, StatementId, StatementObject, StatementValue, SubjectRef};
-use brain_metadata::entity::ops::entity_get;
+use brain_core::{MemoryId, Statement};
 use brain_metadata::schema::predicate::predicate_get;
-use brain_metadata::statement::statement_get;
-use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
-use brain_metadata::EntityKeys;
-use brain_metadata::RowScope;
+use brain_metadata::{EntityKeys, RowScope};
 
+use super::evidence;
+use crate::plan::common::SessionScope;
 use crate::vsa::{analogy_query, encode_triple, Codebook, ROLE_OBJECT};
 
 /// Deterministic seed for the per-`execute_reason`-call analogical
@@ -72,89 +70,33 @@ pub fn resolve_statement_triple(
     scope: RowScope,
     memory_id: MemoryId,
 ) -> Option<EvidenceTriple> {
-    let evidence_table = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).ok()?;
-    let mid = memory_id.to_be_bytes();
-    // STATEMENTS_BY_EVIDENCE_TABLE keys are `(namespace_id,
-    // space_id_bytes, MemoryId, StatementId)` — same scoped range
-    // shape as `fetch_enrichment_for`'s evidence-table scan.
-    let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
-    let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
-    let Ok(range) = evidence_table.range(lo..=hi) else {
-        return None;
-    };
+    resolve_statement_triple_with_sessions(rtxn, keys, scope, memory_id, None)
+}
 
+pub fn resolve_statement_triple_with_sessions(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    memory_id: MemoryId,
+    sessions: Option<&SessionScope>,
+) -> Option<EvidenceTriple> {
     let mut best: Option<Statement> = None;
-    for entry in range {
-        let Ok((k, _v)) = entry else { continue };
-        let (_ns, _space, _mem, sid_bytes) = k.value();
-        let sid = StatementId::from_bytes(sid_bytes);
-        let Ok(Some(stmt)) = statement_get(rtxn, sid) else {
-            continue;
-        };
-        if stmt.tombstoned {
-            continue;
-        }
-        match &best {
-            Some(b) if b.confidence >= stmt.confidence => {}
-            _ => best = Some(stmt),
-        }
-    }
+    evidence::visit_statements_for_memory(rtxn, scope, memory_id, sessions, |stmt| match &best {
+        Some(current) if current.confidence >= stmt.confidence => {}
+        _ => best = Some(stmt),
+    });
     let stmt = best?;
-    let subject = render_subject(rtxn, keys, &stmt.subject)?;
+    let subject = evidence::render_subject(rtxn, keys, &stmt.subject, sessions)?;
     let predicate = predicate_get(rtxn, stmt.predicate)
         .ok()
         .flatten()?
         .canonical();
-    let object = render_object(rtxn, keys, &stmt.object)?;
+    let object = evidence::render_object(rtxn, keys, &stmt.object, sessions)?;
     Some(EvidenceTriple {
         subject,
         predicate,
         object,
     })
-}
-
-pub(crate) fn render_subject(
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn EntityKeys,
-    subject: &SubjectRef,
-) -> Option<String> {
-    match subject {
-        SubjectRef::Entity(eid) => entity_get(rtxn, keys, *eid)
-            .ok()
-            .flatten()
-            .and_then(|e| e.canonical_name),
-        // No stable label for a memory-as-subject or a pending
-        // resolver audit, nor for an unnamed entity; the triple stays
-        // unresolved for these.
-        SubjectRef::Memory(_) | SubjectRef::Pending(_) => None,
-    }
-}
-
-pub(crate) fn render_object(
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn EntityKeys,
-    object: &StatementObject,
-) -> Option<String> {
-    match object {
-        StatementObject::Entity(eid) => entity_get(rtxn, keys, *eid)
-            .ok()
-            .flatten()
-            .and_then(|e| e.canonical_name),
-        StatementObject::Value(v) => Some(render_value(v)),
-        StatementObject::Memory(mid) => Some(format!("memory:{:x?}", mid.to_be_bytes())),
-        StatementObject::Statement(sid) => Some(format!("statement:{:x?}", sid.to_bytes())),
-    }
-}
-
-fn render_value(v: &StatementValue) -> String {
-    match v {
-        StatementValue::Text(s) => s.clone(),
-        StatementValue::Integer(n) => n.to_string(),
-        StatementValue::Float(f) => f.to_string(),
-        StatementValue::Bool(b) => b.to_string(),
-        StatementValue::UnixNanos(t) => t.to_string(),
-        StatementValue::Blob(b) => format!("<{} bytes>", b.len()),
-    }
 }
 
 /// Bounded structural-fit multiplier for `candidate` against
