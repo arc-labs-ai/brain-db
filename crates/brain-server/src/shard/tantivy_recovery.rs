@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 
-use brain_core::{NamespaceId, ShardId};
+use brain_core::NamespaceId;
 use brain_index::{IndexStatus, TantivyRebuildReason};
 use brain_ops::index::text_indexer::{RebuildError, RebuildReport};
 use thiserror::Error;
@@ -97,12 +97,23 @@ impl RecoverySummary {
         }
     }
 
-    /// Emits one WARN per rebuilt index, then one INFO line for the shard.
-    pub fn log(&self, shard_id: ShardId) {
+    pub fn index_count(&self) -> usize {
+        self.ready + self.initialised_count() + self.rebuilt_count()
+    }
+
+    pub fn initialised_count(&self) -> usize {
+        self.initialised
+    }
+
+    pub fn rebuilt_count(&self) -> usize {
+        self.rebuilt.len()
+    }
+
+    /// Emits one WARN per rebuilt index, then one DEBUG line for the shard.
+    pub fn log(&self) {
         for rebuilt in &self.rebuilt {
             tracing::warn!(
                 target: "brain_server::shard",
-                shard_id,
                 namespace = rebuilt.namespace.raw(),
                 scope = ?rebuilt.report.scope,
                 reason = %reason_text(&rebuilt.reason),
@@ -111,13 +122,12 @@ impl RecoverySummary {
                 "lexical index rebuilt",
             );
         }
-        tracing::info!(
+        tracing::debug!(
             target: "brain_server::shard",
-            shard_id,
             namespaces = self.namespaces,
             ready = self.ready,
-            initialised = self.initialised,
-            rebuilt = self.rebuilt.len(),
+            initialised = self.initialised_count(),
+            rebuilt = self.rebuilt_count(),
             "lexical indexes ready",
         );
     }

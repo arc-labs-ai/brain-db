@@ -96,6 +96,11 @@ fn build_filter(level: &str) -> EnvFilter {
     EnvFilter::new(format!("{defaults},{level}"))
 }
 
+fn json_output(
+) -> fmt::Layer<Registry, fmt::format::JsonFields, fmt::format::Format<fmt::format::Json>> {
+    fmt::layer().with_target(true).json().with_span_list(true)
+}
+
 /// Assemble the reconfigurable *output* layer: a formatter (compact or JSON)
 /// plus an optional OTel layer, as sibling layers with no filter of their
 /// own. Type-erased so one reload slot can hold any formatter / OTel combo.
@@ -103,7 +108,7 @@ fn build_filter(level: &str) -> EnvFilter {
 fn build_output(format: LogFormat, otel: Option<OtelLayer>) -> BoxedLayer {
     let fmt_layer: BoxedLayer = match format {
         LogFormat::Compact => Box::new(fmt::layer().with_target(true)),
-        LogFormat::Json => Box::new(fmt::layer().with_target(true).json()),
+        LogFormat::Json => Box::new(json_output()),
     };
     let mut layers: Vec<BoxedLayer> = vec![fmt_layer];
     if let Some(o) = otel {
@@ -218,8 +223,80 @@ impl LoggingHandle {
 }
 
 #[cfg(test)]
+mod capture {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::{self, Write};
+    use std::sync::OnceLock;
+    use tracing_subscriber::filter::LevelFilter;
+
+    static SUBSCRIBER: OnceLock<()> = OnceLock::new();
+
+    thread_local! {
+        static BUFFER: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+
+    struct CaptureWriter;
+
+    impl Write for CaptureWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            BUFFER.with_borrow_mut(|buffer| {
+                if let Some(buffer) = buffer {
+                    buffer.extend_from_slice(bytes);
+                }
+            });
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Captures this thread's INFO-and-above events emitted by `emit`.
+    pub fn capture_json(emit: impl FnOnce()) -> Vec<serde_json::Value> {
+        SUBSCRIBER.get_or_init(|| {
+            let subscriber = tracing_subscriber::registry()
+                .with(json_output().with_writer(|| CaptureWriter))
+                .with(LevelFilter::INFO);
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("capture_json installs the test process's only global subscriber");
+        });
+
+        BUFFER.with_borrow_mut(|buffer| *buffer = Some(Vec::new()));
+        emit();
+        let bytes = BUFFER.with_borrow_mut(|buffer| buffer.take().expect("capture buffer"));
+        std::str::from_utf8(&bytes)
+            .expect("UTF-8 log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSON log line"))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+pub use capture::capture_json;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_json_encodes_lists_as_strings_and_optional_numbers_when_present() {
+        let events = capture_json(|| {
+            let worker_names = ["checkpoint", "compaction"];
+            tracing::info!(
+                worker_names = %worker_names.join(","),
+                cores = Some(15_u64),
+                available_memory_bytes = None::<u64>,
+                "structured fields"
+            );
+        });
+        let fields = &events[0]["fields"];
+        assert_eq!(fields["worker_names"], "checkpoint,compaction");
+        assert_eq!(fields["cores"], 15);
+        assert!(fields.get("available_memory_bytes").is_none());
+    }
 
     #[test]
     fn parse_compact_is_default() {

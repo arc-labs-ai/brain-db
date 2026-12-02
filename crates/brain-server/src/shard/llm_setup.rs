@@ -120,7 +120,7 @@ pub fn build_llm_deps(shard_dir: &Path, llm_cfg: &LlmSpawnConfig) -> LlmDeps {
 /// not added a key yet should still be able to write.
 fn build_credential_resolver(llm_cfg: &LlmSpawnConfig) -> Option<Arc<dyn LlmCredentialResolver>> {
     let credentials = llm_cfg.credentials.clone()?;
-    tracing::info!(
+    tracing::debug!(
         target: "brain_server::llm_setup",
         "resolving LLM credentials per namespace from Brain's credential store",
     );

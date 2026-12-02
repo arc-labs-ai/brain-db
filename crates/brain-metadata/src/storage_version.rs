@@ -321,12 +321,12 @@ pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
     open_or_init_sealed_format(db, holds_sealed)?;
 
     if fresh {
-        tracing::info!(
+        tracing::debug!(
             schema_version = CURRENT_SCHEMA_VERSION,
             "initialized brain-metadata schema"
         );
     } else {
-        tracing::info!(
+        tracing::debug!(
             schema_version = CURRENT_SCHEMA_VERSION,
             "opened brain-metadata at existing schema"
         );

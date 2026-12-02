@@ -47,6 +47,7 @@ use crate::config::{Config, ConfigError};
 
 const NAME: &str = env!("CARGO_PKG_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const GIT_COMMIT: &str = env!("BRAIN_BUILD_COMMIT");
 const DEFAULT_CONFIG_PATH: &str = "config/dev.toml";
 
 /// Select the TOML path and identify the source that chose it.
@@ -70,6 +71,8 @@ pub fn resolve_config_path(cli: Option<PathBuf>, env: Option<String>) -> (PathBu
 /// crate, which makes every mounted module look unused and forces a blanket
 /// dead-code suppression in each test crate.
 pub fn run() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    let boot_started = std::time::Instant::now();
     let args = match parse_args(env::args().skip(1)) {
         Ok(args) => args,
         Err(msg) => {
@@ -137,9 +140,26 @@ pub fn run() -> ExitCode {
     tracing::info!(
         config_path = %config_path.display(),
         config_source,
-        override_keys = ?overrides.override_keys,
-        ignored_empty_keys = ?overrides.ignored_empty_keys,
+        override_keys = %overrides.override_keys.join(","),
+        ignored_empty_keys = %overrides.ignored_empty_keys.join(","),
         "configuration loaded"
+    );
+
+    tracing::info!(
+        version = VERSION,
+        commit = GIT_COMMIT,
+        listen = %cfg.server.listen_addr,
+        metrics = %cfg.server.metrics_addr,
+        admin = %cfg.server.admin_addr,
+        shards = cfg.storage.shards(),
+        data_dir = %cfg.storage.data_dir.display(),
+        "brain-server starting"
+    );
+
+    tracing::info!(
+        rerank = cfg.rerank.enabled,
+        hype_questions = cfg.extractors.hype.num_questions.max(1),
+        "retrieval configured"
     );
 
     // Install the process-wide retrieval tuning from the parsed `[retrieval]`
@@ -261,8 +281,8 @@ pub fn run() -> ExitCode {
     );
     if brain_core::bounds::install(bounds) {
         tracing::info!(
-            cores = ?bounds.cores,
-            available_memory_bytes = ?bounds.available_memory_bytes,
+            cores = bounds.cores,
+            available_memory_bytes = bounds.available_memory_bytes,
             derivation_share_bytes = bounds.derivation_share_bytes,
             derivation_budget_bytes = bounds.derivation_budget_bytes,
             shards = bounds.shards,
@@ -338,16 +358,6 @@ pub fn run() -> ExitCode {
         );
     }
 
-    tracing::info!(
-        version = %VERSION,
-        listen = %cfg.server.listen_addr,
-        metrics = %cfg.server.metrics_addr,
-        admin = %cfg.server.admin_addr,
-        shards = cfg.storage.shards(),
-        data_dir = %cfg.storage.data_dir.display(),
-        "brain-server starting"
-    );
-
     #[cfg(target_os = "linux")]
     {
         // Probe the embedding endpoint once at process startup and bind the
@@ -367,24 +377,7 @@ pub fn run() -> ExitCode {
             available_bytes = available,
             "embedding cache sized against this machine"
         );
-        let embedder =
-            match linux_main::build_dispatcher(&cfg.embedder, &cfg.storage.data_dir, embed_cache) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("error: failed to initialise embedder: {e}");
-                    eprintln!();
-                    eprintln!(
-                        "brain-server embeds through one OpenAI-compatible endpoint, declared \
-                         in `[embedder]`:"
-                    );
-                    eprintln!("  kind     = \"openai\"");
-                    eprintln!("  base_url = \"https://api.openai.com/v1\"");
-                    eprintln!("  model    = \"text-embedding-3-small\"");
-                    eprintln!("  key_env  = \"BRAIN_EMBED_OPENAI_KEY\"   # or key_file");
-                    return ExitCode::FAILURE;
-                }
-            };
-        linux_main::run(cfg, embedder, log_handle, config_path)
+        linux_main::run(cfg, embed_cache, log_handle, config_path, boot_started)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -481,7 +474,8 @@ mod linux_main {
     }
     use std::collections::HashMap;
     use std::process::ExitCode;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
+    use std::time::Instant;
 
     use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
 
@@ -561,7 +555,7 @@ mod linux_main {
     /// passthrough — so the write path, which embeds through the batch
     /// window, reaches the endpoint on every memory, and every write is a
     /// billed call.
-    pub fn build_dispatcher(
+    async fn build_dispatcher(
         cfg: &super::config::EmbedderConfig,
         data_dir: &std::path::Path,
         cache_bytes: u64,
@@ -575,7 +569,7 @@ mod linux_main {
                 brain_llm::Provider::OpenAi.name(),
                 brain_llm::OpenAiEmbeddings::AUTH,
             ));
-        build_api_dispatcher(openai, endpoint, data_dir, cache_bytes, transport)
+        build_api_dispatcher(openai, endpoint, data_dir, cache_bytes, transport).await
     }
 
     /// The hosted path over a supplied transport.
@@ -590,7 +584,7 @@ mod linux_main {
     /// The transport [`build_dispatcher`] installs is the production one; a
     /// test supplies its own, so the key binding and the startup probe can be
     /// driven without a socket and without a provider account.
-    pub fn build_api_dispatcher(
+    async fn build_api_dispatcher(
         openai: &super::config::OpenaiEmbedderConfig,
         endpoint: brain_llm::EmbedEndpoint,
         data_dir: &std::path::Path,
@@ -626,10 +620,10 @@ mod linux_main {
         // ignores `dimensions`, serves rows in another byte order, or answers
         // in another vector space is caught here rather than after ten million
         // writes.
-        let verdict = futures_lite::future::block_on(brain_llm::probe_endpoint(
-            &provider,
-            transport.as_ref(),
-        ));
+        let first_boot = recorded.is_none();
+        let probe_started = std::time::Instant::now();
+        let verdict = brain_llm::probe_endpoint(&provider, transport.as_ref()).await;
+        let probe_ms = probe_started.elapsed().as_millis() as u64;
         let identity = match verdict {
             brain_llm::KeyCheck::Ok(caps) => {
                 let identity = match &recorded {
@@ -664,19 +658,6 @@ mod linux_main {
                         measured
                     }
                 };
-                tracing::info!(
-                    provider = %endpoint.name(),
-                    base_url = %endpoint.base_url(),
-                    model = %endpoint.model(),
-                    vector_space = %identity,
-                    first_boot = recorded.is_none(),
-                    lanes = caps.lanes,
-                    already_normalised = caps.already_normalised,
-                    round_trip_ms = caps.round_trip.as_millis(),
-                    binding = ?bound,
-                    "the embedding endpoint answered the startup probe; every write pays this \
-                     round trip before its ack",
-                );
                 identity
             }
             brain_llm::KeyCheck::Inconclusive(detail) => {
@@ -705,8 +686,10 @@ mod linux_main {
             model = %endpoint.model(),
             dimensions = endpoint.dimensions(),
             vector_space = %identity,
-            "embedding is served over an API; every write is a billed call, and this \
-             deployment's arena accepts no other vector space",
+            first_boot,
+            probe_ms,
+            billed = true,
+            "embedder ready",
         );
         let api = brain_llm::ApiDispatcher::with_transport(provider, transport, &identity);
         Ok(BoundEmbedder {
@@ -717,10 +700,80 @@ mod linux_main {
 
     pub fn run(
         cfg: Config,
-        embedder: BoundEmbedder,
+        embed_cache: u64,
         log_handle: crate::logging::LoggingHandle,
         config_path: std::path::PathBuf,
+        boot_started: std::time::Instant,
     ) -> ExitCode {
+        // Every client request is framed, decrypted and dispatched on this
+        // runtime, so it is the one tier on the path of all traffic and the
+        // first the resolved table spends the cores the shard executors left
+        // on. Unsized it takes one worker per core, beside a shard executor
+        // already claiming each of them.
+        let conn_worker_threads = brain_core::bounds::active().conn_worker_threads;
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(conn_worker_threads)
+            .enable_all()
+            .thread_name("brain-conn")
+            .build()
+        {
+            Ok(rt) => {
+                tracing::info!(
+                    worker_threads = conn_worker_threads,
+                    shards = cfg.storage.shards(),
+                    "connection runtime sized against the cores the shards left"
+                );
+                rt
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to build Tokio runtime");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let tuning = cfg.extractors.classifier.clone();
+        let (embedder, classifier) = runtime.block_on(async {
+            let classifier = tokio::task::spawn_blocking(move || load_classifier(&tuning));
+            tokio::join!(
+                build_dispatcher(&cfg.embedder, &cfg.storage.data_dir, embed_cache),
+                classifier,
+            )
+        });
+        let embedder = match embedder {
+            Ok(embedder) => Some(embedder),
+            Err(e) => {
+                eprintln!("error: failed to initialise embedder: {e}");
+                eprintln!(
+                    "brain-server embeds through one OpenAI-compatible endpoint, declared \
+                     in `[embedder]`:"
+                );
+                eprintln!("  kind     = \"openai\"");
+                eprintln!("  base_url = \"https://api.openai.com/v1\"");
+                eprintln!("  model    = \"text-embedding-3-small\"");
+                eprintln!("  key_env  = \"BRAIN_EMBED_OPENAI_KEY\"   # or key_file");
+                None
+            }
+        };
+
+        let classifier = match classifier {
+            Ok(Ok(classifier)) => classifier,
+            Ok(Err(error)) => {
+                tracing::error!(error = %error, "refusing to start");
+                return ExitCode::FAILURE;
+            }
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    failure = "classifier load task failed",
+                    "refusing to start"
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let Some(embedder) = embedder else {
+            return ExitCode::FAILURE;
+        };
+
         // The key that opens tenant provider credentials. Loaded, and every
         // namespace's store audited against it, before any shard spawns, so a
         // deployment that cannot open what it holds stops here with a reason
@@ -776,6 +829,7 @@ mod linux_main {
             &embedder,
             &credentials,
             key_sources.clone(),
+            classifier,
         ) {
             Ok(pair) => pair,
             Err(rc) => return rc,
@@ -852,33 +906,7 @@ mod linux_main {
             auth_store,
         };
 
-        // Every client request is framed, decrypted and dispatched on this
-        // runtime, so it is the one tier on the path of all traffic and the
-        // first the resolved table spends the cores the shard executors left
-        // on. Unsized it takes one worker per core, beside a shard executor
-        // already claiming each of them.
-        let conn_worker_threads = brain_core::bounds::active().conn_worker_threads;
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(conn_worker_threads)
-            .enable_all()
-            .thread_name("brain-conn")
-            .build()
-        {
-            Ok(rt) => {
-                tracing::info!(
-                    worker_threads = conn_worker_threads,
-                    shards = cfg.storage.shards(),
-                    "connection runtime sized against the cores the shards left"
-                );
-                rt
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "failed to build Tokio runtime");
-                return ExitCode::FAILURE;
-            }
-        };
-
-        let rc = runtime.block_on(async move {
+        let (rc, shutdown_started) = runtime.block_on(async move {
             // Attach the OpenTelemetry exporter now that we're inside the
             // Tokio runtime — its OTLP batch processor spawns a background
             // task here. Held for the whole serving block so buffered spans
@@ -887,11 +915,12 @@ mod linux_main {
                 log_handle.attach_otel(&cfg.monitoring.logging, &cfg.monitoring.tracing);
 
             let (trigger, signal) = ShutdownSignal::channel();
-            spawn_signal_listener(trigger);
+            let shutdown_clock = Arc::new(OnceLock::new());
+            spawn_signal_listener(trigger, shutdown_clock.clone());
 
             let tls = match build_tls(&cfg) {
                 Ok(t) => t,
-                Err(rc) => return rc,
+                Err(rc) => return (rc, None),
             };
 
             let connection_metrics = Arc::new(crate::connection::ConnectionMetrics::default());
@@ -923,14 +952,15 @@ mod linux_main {
                 admin_state.clone(),
                 signal.clone(),
             );
-            let public_handle = match public.bind().await {
+            let (metrics_addr, public_handle) = match public.bind().await {
                 Ok(bound) => {
-                    tracing::info!(addr = %bound.local_addr(), "metrics server listening");
-                    tokio::spawn(async move { bound.serve().await })
+                    let addr = bound.local_addr();
+                    tracing::info!(role = "metrics", %addr, tls = false, "listener bound");
+                    (addr, tokio::spawn(async move { bound.serve().await }))
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "failed to bind metrics server");
-                    return ExitCode::FAILURE;
+                    return (ExitCode::FAILURE, None);
                 }
             };
 
@@ -939,17 +969,19 @@ mod linux_main {
                 admin_state,
                 signal.clone(),
             );
-            let admin_handle = match admin.bind().await {
+            let (admin_addr, admin_handle) = match admin.bind().await {
                 Ok(bound) => {
-                    tracing::info!(addr = %bound.local_addr(), "admin server listening");
-                    tokio::spawn(async move { bound.serve().await })
+                    let addr = bound.local_addr();
+                    tracing::info!(role = "admin", %addr, tls = false, "listener bound");
+                    (addr, tokio::spawn(async move { bound.serve().await }))
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "failed to bind admin server");
-                    return ExitCode::FAILURE;
+                    return (ExitCode::FAILURE, None);
                 }
             };
 
+            let data_tls = tls.is_some();
             let listener = ConnectionListener::new(
                 cfg.server.listen_addr,
                 tls,
@@ -963,10 +995,11 @@ mod linux_main {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::error!(error = %e, "failed to bind connection listener");
-                    return ExitCode::FAILURE;
+                    return (ExitCode::FAILURE, None);
                 }
             };
-            tracing::info!(addr = %bound.local_addr(), "brain-server listening");
+            let data_addr = bound.local_addr();
+            tracing::info!(role = "data", addr = %data_addr, tls = data_tls, "listener bound");
 
             // Spawn the listener as a JoinHandle so we
             // can `await` it deterministically, then drain the admin
@@ -975,9 +1008,22 @@ mod linux_main {
             // brings them both down.
             let listener_handle = tokio::spawn(async move { bound.serve().await });
 
-            let serve_rc = match listener_handle.await {
+            tracing::info!(
+                version = super::VERSION,
+                commit = super::GIT_COMMIT,
+                shards = cfg.storage.shards(),
+                %data_addr,
+                %metrics_addr,
+                %admin_addr,
+                boot_ms = boot_started.elapsed().as_millis() as u64,
+                "brain-server ready"
+            );
+
+            let listener_result = listener_handle.await;
+            let shutdown_started = *shutdown_clock.get_or_init(Instant::now);
+            let serve_rc = match listener_result {
                 Ok(Ok(addr)) => {
-                    tracing::info!(addr = %addr, "connection listener drained");
+                    tracing::debug!(addr = %addr, "connection listener drained");
                     ExitCode::SUCCESS
                 }
                 Ok(Err(e)) => {
@@ -1006,10 +1052,11 @@ mod linux_main {
             )
             .await;
 
-            [serve_rc, admin_rc, public_rc]
+            let rc = [serve_rc, admin_rc, public_rc]
                 .into_iter()
                 .find(|rc| *rc != ExitCode::SUCCESS)
-                .unwrap_or(ExitCode::SUCCESS)
+                .unwrap_or(ExitCode::SUCCESS);
+            (rc, Some(shutdown_started))
         });
 
         // Outside the Tokio runtime: close every shard's
@@ -1020,6 +1067,13 @@ mod linux_main {
             joiners,
             crate::shutdown::DEFAULT_SHARD_DRAIN_BUDGET,
         );
+
+        if let Some(started) = shutdown_started {
+            tracing::info!(
+                shutdown_ms = started.elapsed().as_millis() as u64,
+                "brain-server stopped"
+            );
+        }
 
         if rc == ExitCode::SUCCESS {
             shard_rc
@@ -1072,20 +1126,57 @@ mod linux_main {
         }
     }
 
+    fn load_classifier(
+        tuning: &crate::config::ClassifierExtractorConfig,
+    ) -> Result<crate::shard::ShardClassifier, String> {
+        let mut config = match tuning.model_path.as_deref() {
+            Some(path) if !path.is_empty() => {
+                brain_extractors::ClassifierConfig::with_model_path(std::path::PathBuf::from(path))
+            }
+            _ => brain_extractors::ClassifierConfig::auto_discover(),
+        };
+        config.threshold = tuning.threshold;
+
+        if !config.has_path() {
+            let expected = brain_extractors::default_xdg_model_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unknown: set HOME or XDG_DATA_HOME>".to_string());
+            return Err(format!(
+                "classifier (NER) model not found. Brain requires it: the \
+                 classifier tier of the extractor pipeline is mandatory, and \
+                 running without it silently degrades every write. Looked at \
+                 {expected} and found no model. Set \
+                 [extractors.classifier] model_path, or install the model \
+                 there with .devcontainer/bootstrap-model.sh ner. The \
+                 published container image ships it at \
+                 /opt/brain/models/gliner-small-v2.1."
+            ));
+        }
+
+        let model = brain_extractors::GlinerClassifier::load(&config).map_err(|e| {
+            format!(
+                "classifier model load failed at {}: {e}",
+                config.model_path().display()
+            )
+        })?;
+        Ok(crate::shard::ShardClassifier::new(config, Arc::new(model)))
+    }
+
     fn spawn_shards(
         cfg: &Config,
         summarizer: &Arc<dyn brain_workers::Summarizer>,
         embedder: &BoundEmbedder,
         credentials: &Arc<crate::shard::credential_resolver::ShardCredentials>,
         key_sources: Option<Arc<crate::shard::keys::KeystoreKeySources>>,
+        classifier: crate::shard::ShardClassifier,
     ) -> Result<(Vec<ShardHandle>, Vec<ShardJoiner>), ExitCode> {
         let dispatcher = &embedder.dispatcher;
         let shard_count = cfg.storage.shards();
-        let mut handles = Vec::with_capacity(shard_count);
-        let mut joiners = Vec::with_capacity(shard_count);
-        for shard_id in 0..shard_count {
+        let mut configs = Vec::with_capacity(shard_count);
+        for _ in 0..shard_count {
             let mut spawn_cfg =
-                ShardSpawnConfig::new(cfg.storage.data_dir.clone(), dispatcher.clone());
+                ShardSpawnConfig::new(cfg.storage.data_dir.clone(), dispatcher.clone())
+                    .with_classifier(classifier.clone());
             spawn_cfg.summarizer = summarizer.clone();
             // The space this deployment's arena is bound to. The per-tenant
             // embedder tier resolves only where one exists: a tenant
@@ -1257,15 +1348,8 @@ mod linux_main {
                 enabled: cfg.workers.llm_cache_sweep.enabled,
                 interval_secs: cfg.workers.llm_cache_sweep.interval_secs,
             };
-            // Ferry the extractor-pipeline tuning (resolver / classifier
-            // / HyPE) from the config file, which is the one place a
-            // deployment sets it.
             spawn_cfg.extractor_tuning = ExtractorTuningSpawnConfig {
                 resolver_embed_threshold: cfg.extractors.resolver.embed_threshold,
-                classifier_model_path: cfg.extractors.classifier.model_path.clone(),
-                // The real boot path requires it; see the field's doc.
-                classifier_required: true,
-                classifier_threshold: cfg.extractors.classifier.threshold,
                 hype_num_questions: cfg.extractors.hype.num_questions,
             };
             // The deployment's shard count. A shard reads only its own
@@ -1282,20 +1366,54 @@ mod linux_main {
                 tantivy_commit_n: cfg.index.tantivy_commit_n,
                 tantivy_commit_ms: cfg.index.tantivy_commit_ms,
             };
-            match spawn_shard(shard_id as u16, spawn_cfg) {
-                Ok((h, j)) => {
-                    handles.push(h);
-                    joiners.push(j);
-                }
-                Err(e) => {
-                    tracing::error!(shard_id, error = %e, "failed to spawn shard");
-                    // Best-effort: drop the handles we have; ShardJoiners
-                    // will warn on drop without `join()` (graceful shutdown cleans up).
-                    return Err(ExitCode::FAILURE);
+            configs.push(spawn_cfg);
+        }
+
+        std::thread::scope(|scope| {
+            let initializers: Vec<_> = configs
+                .into_iter()
+                .enumerate()
+                .map(|(shard_id, spawn_cfg)| {
+                    std::thread::Builder::new()
+                        .name(format!("brain-shard-init-{shard_id}"))
+                        .spawn_scoped(scope, move || spawn_shard(shard_id as u16, spawn_cfg))
+                })
+                .collect();
+
+            let mut handles = Vec::with_capacity(shard_count);
+            let mut joiners = Vec::with_capacity(shard_count);
+            let mut failed = false;
+            for (shard_id, initializer) in initializers.into_iter().enumerate() {
+                let result = initializer
+                    .map_err(|error| crate::shard::ShardError::Spawn(error.to_string()))
+                    .and_then(|thread| {
+                        thread.join().unwrap_or_else(|_| {
+                            Err(crate::shard::ShardError::Spawn(
+                                "shard initializer panicked".to_string(),
+                            ))
+                        })
+                    });
+                match result {
+                    Ok((handle, joiner)) => {
+                        handles.push(handle);
+                        joiners.push(joiner);
+                    }
+                    Err(e) => {
+                        tracing::error!(shard_id, error = %e, "failed to spawn shard");
+                        failed = true;
+                    }
                 }
             }
-        }
-        Ok((handles, joiners))
+            if failed {
+                let _ = crate::shutdown::graceful_shutdown_shards(
+                    Arc::new(handles),
+                    joiners,
+                    crate::shutdown::DEFAULT_SHARD_DRAIN_BUDGET,
+                );
+                return Err(ExitCode::FAILURE);
+            }
+            Ok((handles, joiners))
+        })
     }
 
     /// Bounded drain helper for one HTTP listener task. `label` is
@@ -1323,7 +1441,7 @@ mod linux_main {
         }
     }
 
-    fn spawn_signal_listener(trigger: ShutdownTrigger) {
+    fn spawn_signal_listener(trigger: ShutdownTrigger, shutdown_started: Arc<OnceLock<Instant>>) {
         tokio::spawn(async move {
             // Handle both SIGINT (ctrl-c) and SIGTERM.
             // SIGTERM is what process supervisors (systemd, k8s, docker
@@ -1340,11 +1458,11 @@ mod linux_main {
                             if let Err(e) = r {
                                 tracing::error!(error = %e, "ctrl_c handler failed");
                             } else {
-                                tracing::info!("SIGINT received; signalling shutdown");
+                                tracing::debug!("SIGINT received; signalling shutdown");
                             }
                         }
                         _ = sigterm.recv() => {
-                            tracing::info!("SIGTERM received; signalling shutdown");
+                            tracing::debug!("SIGTERM received; signalling shutdown");
                         }
                     }
                 }
@@ -1356,10 +1474,11 @@ mod linux_main {
                     if let Err(e) = tokio::signal::ctrl_c().await {
                         tracing::error!(error = %e, "ctrl_c handler failed");
                     } else {
-                        tracing::info!("SIGINT received; signalling shutdown");
+                        tracing::debug!("SIGINT received; signalling shutdown");
                     }
                 }
             }
+            shutdown_started.get_or_init(Instant::now);
             trigger.signal();
         });
     }
@@ -1598,13 +1717,13 @@ mod linux_main {
         ) -> Result<BoundEmbedder, EmbedderInitError> {
             let crate::config::EmbedderConfig::Openai(entry) = cfg;
             let endpoint = entry.endpoint().expect("a well-formed endpoint");
-            build_api_dispatcher(
+            futures_lite::future::block_on(build_api_dispatcher(
                 entry,
                 endpoint,
                 data_dir,
                 1 << 20,
                 transport as Arc<dyn brain_llm::EmbedTransport>,
-            )
+            ))
         }
 
         /// A deployment on a hosted embedder needs no weights in its image:

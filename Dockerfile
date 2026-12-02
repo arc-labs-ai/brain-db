@@ -54,13 +54,15 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+fp16"
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 
+ARG GIT_COMMIT
+
 # BuildKit cache mounts keep ~/.cargo and target/ across image rebuilds.
 # Final binaries must be copied OUT of the cached target/ before the mount
 # is unmounted, otherwise they vanish.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
-    cargo build --release \
+    GIT_COMMIT="$GIT_COMMIT" cargo build --release \
         -p brain-server \
         ${CARGO_FEATURES:+--features ${CARGO_FEATURES}} \
  && mkdir -p /out \

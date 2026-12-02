@@ -208,6 +208,10 @@ docker compose ps
 docker compose logs -f brain
 ```
 
+Set the build argument with `GIT_COMMIT="$(git rev-parse --short HEAD)" docker compose build brain`
+to include the source revision in the startup logs and `brain_build_info`.
+The Docker build context excludes Git metadata, so builds without the argument report `unknown`.
+
 Run these commands from the `brain-db` checkout. Compose 2.24 or later
 passes the full `.env` to the container. Compose requires both boot keys
 before starting Brain.

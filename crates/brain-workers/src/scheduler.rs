@@ -27,7 +27,7 @@ use brain_ops::OpsContext;
 use futures_lite::FutureExt;
 use glommio::timer::sleep;
 use glommio::{Latency, Shares, Task, TaskQueueHandle};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument};
 
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -169,7 +169,7 @@ impl WorkerScheduler {
         };
         let queue = self.background_queue();
         let task = glommio::spawn_local_into(
-            worker_loop(worker, ctx, metrics.clone(), controls.clone()),
+            worker_loop(worker, ctx, metrics.clone(), controls.clone()).in_current_span(),
             queue,
         )
         .expect("invariant: the worker task queue was created on this executor");
@@ -297,9 +297,9 @@ impl WorkerScheduler {
         self.handles.is_empty()
     }
 
-    /// signal shutdown, await every task with a soft
-    /// drain budget. Tasks still alive after the budget are cancelled.
-    pub async fn shutdown(self) -> Result<(), WorkerError> {
+    /// Signal shutdown and await every task within the drain budget.
+    /// Returns false if any worker had to be cancelled.
+    pub async fn shutdown(self) -> Result<bool, WorkerError> {
         let WorkerScheduler {
             handles, shutdown, ..
         } = self;
@@ -317,9 +317,11 @@ impl WorkerScheduler {
         }
 
         let drain_start = Instant::now();
+        let mut drained = true;
         for (name, handle) in handles {
             let remaining = SHUTDOWN_DRAIN_BUDGET.saturating_sub(drain_start.elapsed());
             if remaining.is_zero() {
+                drained = false;
                 warn!(
                     worker = name,
                     "shutdown drain budget exhausted; cancelling task"
@@ -349,14 +351,15 @@ impl WorkerScheduler {
                 true
             };
             if join.or(timed_out).await {
+                drained = false;
                 warn!(worker = name, "shutdown drain timed out; cancelling task");
                 task.cancel().await;
             } else {
                 debug!(worker = name, "worker exited cleanly");
             }
         }
-        info!(workers = count, "scheduler shutdown complete");
-        Ok(())
+        debug!(workers = count, drained, "scheduler shutdown complete");
+        Ok(drained)
     }
 }
 

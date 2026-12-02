@@ -380,7 +380,7 @@ fn shutdown_waits_for_in_progress_cycle() {
 
         // Let the cycle kick off.
         glommio::timer::sleep(Duration::from_millis(30)).await;
-        sched.shutdown().await.unwrap();
+        assert!(sched.shutdown().await.unwrap(), "scheduler drained");
         assert!(
             cycle_finished.load(Ordering::Acquire),
             "in-progress cycle must complete before shutdown returns"
