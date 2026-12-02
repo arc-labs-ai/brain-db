@@ -8,7 +8,8 @@
 //!
 //! - **Public** (constructed via [`AdminServer::public`], bound to
 //!   `cfg.server.metrics_addr`; `config/dev.toml` binds
-//!   `127.0.0.1:9091`): `GET /healthz`, `GET /readyz`, `GET /metrics`.
+//!   `127.0.0.1:9091`): liveness at `/healthz`, readiness at `/readyz`,
+//!   and `GET /metrics`. The probes support GET and HEAD and use health JSON.
 //!   Safe to expose to load balancers and Prometheus scrapers.
 //! - **Admin** (constructed via [`AdminServer::admin`], bound to
 //!   `cfg.server.admin_addr`; `config/dev.toml` binds `127.0.0.1:9092`,
@@ -19,8 +20,7 @@
 //!   bootstrap channel for minting data-plane API keys, so every `/v1/*`
 //!   request is gated on the operator admin secret (`[admin] token` /
 //!   `BRAIN__ADMIN__TOKEN`) presented as `Authorization: Bearer <token>`.
-//!   The server refuses to start the admin listener when no token is
-//!   configured (fail-closed).
+//!   Boot preflight refuses to start the server without a nonblank token.
 //!
 //! Unknown paths → `404 Not Found`. Routes
 //! that exist on the "other" listener also 404 — `/v1/workers` on
@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brain_http::server::{BoundServer, HttpServer, ShutdownHandle};
-use tracing::{info, warn};
+use tracing::{debug, warn};
 
 use crate::auth::AuthStore;
 use crate::config::Config;
@@ -61,10 +61,8 @@ use crate::shard::ShardHandle;
 pub fn build_info_from_env() -> BuildInfo {
     BuildInfo {
         version: env!("CARGO_PKG_VERSION"),
-        // No vergen wired up yet; surface the literal in v1 and
-        // upgrade to `env!("VERGEN_GIT_SHA")` when the build script
-        // is added.
-        git_commit: "unknown",
+        // build.rs records GIT_COMMIT, then tries `git rev-parse --short HEAD`, and defaults to "unknown".
+        git_commit: crate::GIT_COMMIT,
     }
 }
 
@@ -197,7 +195,7 @@ impl AdminState {
 // `Unified` listeners); they ship for production wiring.
 #[derive(Clone, Copy, Debug)]
 enum RouterKind {
-    /// `/healthz` + `/metrics`.
+    /// `/healthz`, `/readyz`, and `/metrics`.
     Public,
     /// `/v1/*`.
     Admin,
@@ -236,7 +234,7 @@ pub struct BoundAdminServer {
 }
 
 impl AdminServer {
-    /// Public listener: `/healthz` + `/metrics` only.
+    /// Public listener: `/healthz`, `/readyz`, and `/metrics`.
     // Unused in test builds (see [`RouterKind`]).
     pub fn public(
         listen_addr: SocketAddr,
@@ -296,7 +294,7 @@ impl AdminServer {
                 other => io::Error::other(format!("brain-http bind: {other}")),
             })?;
         let local_addr = bound.local_addr()?;
-        info!(addr = %local_addr, "{log_name} bound");
+        debug!(addr = %local_addr, "{log_name} bound");
         Ok(BoundAdminServer {
             bound,
             local_addr,
@@ -321,7 +319,7 @@ impl BoundAdminServer {
     pub async fn serve(mut self) -> io::Result<SocketAddr> {
         let local_addr = self.local_addr;
         let log_name = self.log_name;
-        info!(addr = %local_addr, "{log_name} accepting");
+        debug!(addr = %local_addr, "{log_name} accepting");
 
         // Bridge: brain-server::ShutdownSignal → brain-http::ShutdownHandle.
         // When the project-wide shutdown fires, trigger brain-http's
@@ -342,7 +340,7 @@ impl BoundAdminServer {
 
         match result {
             Ok(()) => {
-                info!(addr = %local_addr, "{log_name} shutdown complete");
+                debug!(addr = %local_addr, "{log_name} shutdown complete");
                 Ok(local_addr)
             }
             Err(brain_http::Error::Io(e)) => Err(e),

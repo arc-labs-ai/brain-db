@@ -1,9 +1,7 @@
 # Deploying Brain
 
-Brain ships as **one immutable, multi-arch container image** on GHCR. You never
-clone this repo to run Brain — you pull a released image and point an SDK at it.
-The same image is what powers our own hosted launch and the playground, so what
-you run is exactly what we run.
+Brain ships as **one immutable, multi-arch container image** on GHCR. The
+repository's Compose file can also build `brain:latest` from source.
 
 - **Image:** `ghcr.io/arc-labs-ai/brain-db`
 - **Arches:** `linux/amd64`, `linux/arm64`
@@ -26,13 +24,10 @@ you run is exactly what we run.
 ## Prerequisites
 
 - **Docker** (or any OCI runtime / Kubernetes).
-- **No LLM credential.** Write-time HyPE and extraction are always-on and
-  depend on an LLM, but a deployment holds no provider key: each namespace
-  registers its own over the wire and Brain seals it. Nothing gates boot on a
-  credential, so `brain-db` starts standalone. You do **not** need a provider
-  key of your own — but each namespace needs one before it can write: HyPE and
-  extraction both require it, so an ENCODE for a namespace with no registered
-  key is refused with `LlmCredentialMissing`.
+- **Boot credentials.** Set `BRAIN__ADMIN__TOKEN` and `BRAIN_EMBED_OPENAI_KEY`
+  in the launch directory's `.env`. Each namespace registers its own LLM
+  credential before writing. ENCODE refuses writes without that credential
+  with `LlmCredentialMissing`.
 - **`seccomp=unconfined`** (or a profile permitting `io_uring_*`). Brain's
   shards use io_uring via Glommio; the default Docker seccomp profile blocks the
   syscalls.
@@ -51,8 +46,7 @@ you run is exactly what we run.
 docker run -d --name brain \
   --security-opt seccomp=unconfined --ulimit memlock=-1 \
   -p 8080:8080 -p 9091:9091 \
-  -e BRAIN__LLM__MODEL=gpt-4o-mini \
-  -e BRAIN__ADMIN__TOKEN="$(openssl rand -hex 32)" \
+  --env-file .env \
   -v brain-data:/var/lib/brain/data \
   -v brain-destruction-log:/var/lib/brain/destruction-log \
   ghcr.io/arc-labs-ai/brain-db:latest
@@ -207,17 +201,24 @@ name and refuses to load without them. See
 ## Recommended — `docker compose`
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/arc-labs-ai/brain-db/main/docker-compose.yml
-curl -fsSLO https://raw.githubusercontent.com/arc-labs-ai/brain-db/main/.env.example
-cp .env.example .env          # then set the one required value (see below)
-docker compose up -d
-docker compose ps             # HEALTHCHECK status shows here
+cp .env.example .env
+# Set BRAIN__ADMIN__TOKEN and BRAIN_EMBED_OPENAI_KEY in .env.
+docker compose up -d --build brain
+docker compose ps
 docker compose logs -f brain
 ```
 
-One value is required and `docker compose up` refuses to start without it:
-`BRAIN__ADMIN__TOKEN`. There is no provider key to set — each namespace
-registers its own through `LLM_CREDENTIAL_PUT` once the server is up.
+Set the build argument with `GIT_COMMIT="$(git rev-parse --short HEAD)" docker compose build brain`
+to include the source revision in the startup logs and `brain_build_info`.
+The Docker build context excludes Git metadata, so builds without the argument report `unknown`.
+
+Run these commands from the `brain-db` checkout. Compose 2.24 or later
+passes the full `.env` to the container. Compose requires both boot keys
+before starting Brain.
+
+To run a release, set `BRAIN_IMAGE=ghcr.io/arc-labs-ai/brain-db:0.4.0` in
+`.env`, then run `docker compose pull brain` and
+`docker compose up -d --no-build brain`.
 
 Two settings in `[egress]` and `[server]` decide how far a tenant's provider key
 and endpoint are trusted. Both ship strict in the image:
@@ -230,8 +231,6 @@ and endpoint are trusted. Both ship strict in the image:
   needs TLS. A same-host forwarder (socat, `kubectl port-forward`) makes every
   remote client look like a loopback peer; leave this off if you run one.
 
-Pin a version in `.env`: `BRAIN_VERSION=0.4.0`.
-
 ---
 
 ## Ports & surfaces
@@ -239,7 +238,7 @@ Pin a version in `.env`: `BRAIN_VERSION=0.4.0`.
 | Port | Surface | Exposed? |
 |---|---|---|
 | **8080** | Data plane — binary wire protocol (CBOR). SDKs connect here. | yes (`-p 8080`) |
-| **9091** | Public HTTP — `/healthz` (liveness), `/readyz` (200 once every shard serves, 503 otherwise), `/metrics`. No auth, no data. | yes (`-p 9091`) |
+| **9091** | Public HTTP — `/healthz` (liveness), `/readyz` (200 when at least one shard exists and every shard serves, 503 otherwise), `/metrics`. No auth, no data. | yes (`-p 9091`) |
 | **9092** | Admin HTTP — `/v1/*` (API-key mint/revoke, worker control, audit, snapshots, per-shard status). Stats/metrics live on the public `:9091/metrics`, not here. | **no** — loopback inside the container |
 
 The admin plane has no built-in auth beyond the operator token — it stays on
@@ -254,6 +253,48 @@ docker compose exec brain \
 To front it externally, put it behind your own token/mTLS proxy — never map
 `-p 9092` to a public interface. Full admin-op catalog + semantics:
 [`spec/17_observability/04_admin_ops.md`](spec/17_observability/04_admin_ops.md).
+
+### Health probes
+
+Both probes are served on public HTTP port **9091**. GET returns
+`Content-Type: application/health+json` and `Cache-Control: no-store`.
+HEAD returns the same status and headers for the probe, with an empty body.
+
+`GET /healthz` returns **200 OK** while the HTTP listener is serving, independent
+of shard state.
+
+```json
+{"status":"pass","version":"0","releaseId":"0.4.3","serviceId":"brain-server","description":"brain-server liveness"}
+```
+
+`GET /readyz` returns **200 OK** when at least one shard exists and every shard
+is serving. Docker and Compose use this probe for container health.
+
+```json
+{
+  "status": "pass",
+  "version": "0",
+  "releaseId": "0.4.3",
+  "serviceId": "brain-server",
+  "description": "brain-server readiness",
+  "checks": {
+    "shards:alive": [
+      {
+        "componentType": "component",
+        "observedValue": 4,
+        "observedUnit": "shards",
+        "status": "pass",
+        "time": "2026-12-02T08:00:00Z"
+      }
+    ]
+  }
+}
+```
+
+When any shard is unavailable or the node has no shards, `/readyz` returns
+**503 Service Unavailable**. The top-level `status` and the `shards:alive`
+check `status` are `"fail"`, and `output` states the cause, such as
+`"3 of 4 shards are serving"` or `"no shards"`.
 
 ---
 
@@ -300,39 +341,53 @@ makes every earlier receipt unverifiable.
 
 ---
 
-## Configuration
+## Configuration precedence
 
-The image bakes defaults at `/etc/brain/config.toml`. Two override paths:
+From lowest to highest priority, Brain loads compiled defaults, the
+selected TOML file, then `BRAIN__SECTION__FIELD` process environment
+overrides. The source that supplies the path is chosen in the following order.
 
-1. **Single fields** — set `BRAIN__SECTION__FIELD` env vars. Double underscore
-   separates nesting; each component is lowercased to match the TOML key. Any
-   field in the file is reachable this way. Examples:
+1. `--config PATH`
+2. `BRAIN_CONFIG`
+3. `config/dev.toml` relative to the working directory
 
-   | Env var | Effect |
-   |---|---|
-   | `BRAIN__LLM__CREDENTIALS__KEK` | the key that seals stored credentials, 64 hex chars. Unset, Brain generates one into its data directory on first boot |
-   | `BRAIN__LLM__MODEL` | fallback model id when a registered credential names none. The server has no built-in default; `docker-compose.yml` and `.env.example` set `gpt-4o-mini` |
-   | `BRAIN__ADMIN__TOKEN` | operator admin secret (**required** — the admin listener refuses to start without it) |
-   | `BRAIN__STORAGE__SHARD_COUNT` | shards; one shard pins one core |
-   | `BRAIN__SHARD__ARENA_CAPACITY_BYTES` | per-shard vector arena (e.g. `4GiB`) |
-   | `BRAIN__RERANK__ENABLED` | load the cross-encoder reranker (default off — **fatal at boot on the stock image**, which carries no model) |
-   | `BRAIN__MONITORING__TRACING__ENABLED` + `__ENDPOINT` | OTLP tracing |
+The image supplies its TOML at `/etc/brain/config.toml`. To use your own
+TOML at that location, mount it with
+`-v /host/brain.toml:/etc/brain/config.toml:ro`.
 
-   Two variables sit outside the `BRAIN__` scheme, because they are read before
-   or independently of the config tree:
+Launchers pass `.env` values through the process environment, for example
+via Compose `env_file`, Docker `--env-file`, or `just`. The binary never
+reads `.env` directly. Empty or whitespace-only `BRAIN__` values are
+treated as unset. The boot log reports the selected TOML path and its source,
+plus the names of applied overrides and ignored empty overrides.
 
-   | Env var | Effect |
-   |---|---|
-   | the variable `[embedder] key_env` names | the embedding endpoint's key. Brain reads whatever name is configured; it has no default |
-   | `BRAIN_LOG` | tracing filter, overriding `[monitoring.logging] level`. `RUST_LOG` is deliberately ignored so there is one way to set the level |
+Double underscores separate nesting. Each component is lowercased to match
+the TOML key. Unknown TOML keys fail startup. An unknown `BRAIN__` key fails
+startup with an error naming the environment variable.
 
-   Everything else goes through `BRAIN__SECTION__FIELD` or the file. **Every
-   config struct is `#[serde(deny_unknown_fields)]`**, so a misspelled or
-   invented key is a startup parse error, not a warning — including one set
-   through the env scheme.
+| Env var | Effect |
+|---|---|
+| `BRAIN__LLM__CREDENTIALS__KEK` | 64 hex characters that seal stored credentials. If unset or empty, Brain uses a key file in the data directory. |
+| `BRAIN__LLM__MODEL` | Fallback model when a registered credential names none. `.env.example` sets `gpt-4o-mini`. |
+| `BRAIN__ADMIN__TOKEN` | Required operator admin secret. |
+| `BRAIN__STORAGE__SHARD_COUNT` | Number of shards. Each shard pins one core. |
+| `BRAIN__SHARD__ARENA_CAPACITY_BYTES` | Per-shard vector arena capacity, for example `4GiB`. |
+| `BRAIN__RERANK__ENABLED` | Enables the cross-encoder reranker. The stock image requires a separate reranker model to boot with this enabled. |
+| `BRAIN__MONITORING__TRACING__ENABLED` and `BRAIN__MONITORING__TRACING__ENDPOINT` | OTLP tracing. |
+| `BRAIN__MONITORING__LOGGING__LEVEL` | Overrides `[monitoring.logging] level` using EnvFilter directives such as `info,brain_server=debug`. Bootstrap logging uses `info`. Brain ignores `RUST_LOG`. |
 
-2. **Whole file** — bind-mount your own:
-   `-v /host/brain.toml:/etc/brain/config.toml:ro`.
+### Required settings at startup
+
+- Supply a nonblank `[admin] token` in the selected TOML or set
+  `BRAIN__ADMIN__TOKEN` in the process environment.
+- Supply the embedding endpoint's API key through the nonblank environment
+  variable named by `[embedder] key_env` (typically `BRAIN_EMBED_OPENAI_KEY`),
+  or through a readable, nonempty file named by `[embedder] key_file`.
+
+Boot preflight checks both settings before startup side effects. If either
+is missing, the server exits with one error that lists every missing setting
+and how to supply it. The error includes the selected config path and its
+source and omits secret values.
 
 ### Sizing
 
@@ -358,16 +413,12 @@ a shard that does not hold it. There is no reshard tool.
 
 ## Upgrade & rollback
 
-Roll by tag — the image is immutable, so a version is a version:
+Set `BRAIN_IMAGE` in `.env` to the full GHCR image reference for the
+release you want to run. Use the same commands for an upgrade or rollback:
 
 ```bash
-# Upgrade
-sed -i 's/^BRAIN_VERSION=.*/BRAIN_VERSION=0.4.0/' .env
-docker compose pull && docker compose up -d
-
-# Rollback — just pin the old tag and re-up
-sed -i 's/^BRAIN_VERSION=.*/BRAIN_VERSION=0.3.0/' .env
-docker compose pull && docker compose up -d
+docker compose pull brain
+docker compose up -d --no-build brain
 ```
 
 Both volumes — `brain-data` (rows and keys) and `brain-destruction-log` —

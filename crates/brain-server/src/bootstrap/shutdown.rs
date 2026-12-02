@@ -22,7 +22,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tracing::{error, info};
+use tracing::{debug, error};
 
 use crate::shard::{ShardHandle, ShardJoiner};
 
@@ -53,7 +53,7 @@ pub fn graceful_shutdown_shards(
     drain_budget: Duration,
 ) -> ExitCode {
     let shard_count = joiners.len();
-    info!(
+    debug!(
         shard_count,
         budget_secs = drain_budget.as_secs(),
         "shard drain starting",
@@ -66,7 +66,7 @@ pub fn graceful_shutdown_shards(
         // Other clones live somewhere — shard_main_loop's
         // `rx.recv_async()` won't return until those drop. The
         // per-shard timeout below catches this case.
-        info!(
+        debug!(
             outstanding,
             "shard handle Arc had outstanding clones at drain start"
         );
@@ -88,9 +88,7 @@ pub fn graceful_shutdown_shards(
             continue;
         }
         match join_with_timeout(joiner, remaining) {
-            JoinOutcome::Clean => {
-                info!(shard_id, "shard joined cleanly");
-            }
+            JoinOutcome::Clean => {}
             JoinOutcome::Failed(e) => {
                 error!(shard_id, error = %e, "shard join failed");
                 rc = ExitCode::FAILURE;

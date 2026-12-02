@@ -61,7 +61,7 @@ const EMBEDDING_THRESHOLD: f32 = 0.78;
 
 /// Lexical corroboration floor for a tier-3 embedding hit. Raw name embeddings
 /// are noisy — two unrelated short names ("Zelda", "Alice") sit close enough in
-/// BGE space to clear the cosine floor, which would silently alias distinct
+/// the embedding space to clear the cosine floor, which would silently alias distinct
 /// entities. Neither signal alone is trusted: an embedding hit only resolves if
 /// the candidate also shares this much trigram-Jaccard with the matched entity's
 /// name/aliases. That admits misspellings and variants (moderate overlap on both

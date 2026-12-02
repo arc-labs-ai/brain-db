@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 
-use brain_core::{EntityId, ShardId};
+use brain_core::EntityId;
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_index::hype_hnsw::HypeHnswIndex;
@@ -134,6 +134,44 @@ pub(crate) struct NamespaceSweep {
 }
 
 impl NamespaceSweep {
+    /// Seed every namespace's statement embed queue from its live statements, so
+    /// the embed worker rebuilds the statement vectors no snapshot restored.
+    ///
+    /// The queue is a table in each per-namespace store, so there is one queue per
+    /// namespace and seeding the shard store seeds nothing: it holds no statement.
+    /// A store that cannot be seeded is reported and the rest still are — a
+    /// namespace left unseeded loses statement semantic search, which is a
+    /// degradation of that namespace and not of the shard.
+    pub fn seed_statement_embed_queues(&self, reason: &str) {
+        let mut rows = 0;
+        for store in &self.stores {
+            let path = store.path().display().to_string();
+            let wtxn = match store.write_txn() {
+                Ok(wtxn) => wtxn,
+                Err(e) => {
+                    error!(store = %path, error = ?e, "statement embed queue seed: write_txn failed");
+                    continue;
+                }
+            };
+            match brain_metadata::statement::statement_embed_queue_seed_all_live(&wtxn) {
+                Ok(seeded) => match wtxn.commit() {
+                    Ok(()) => rows += seeded,
+                    Err(e) => error!(
+                        store = %path,
+                        error = ?e,
+                        "statement embed queue seed commit failed"
+                    ),
+                },
+                Err(e) => error!(
+                    store = %path,
+                    error = ?e,
+                    "statement embed queue seed failed; statement semantic search degraded"
+                ),
+            }
+        }
+        super::ShardBootSummary::log_index_recovery("statement embed queue", rows, &reason);
+    }
+
     /// Open the store for every namespace directory the shard holds, in
     /// ascending namespace order.
     ///
@@ -647,12 +685,19 @@ impl RebuildTarget {
 /// empty string: it contributes no re-embed, because embedding `""` would put
 /// a point in the resolver's index that every cue is equally near. A store
 /// with no key material can read no name at all and the rebuild is refused.
-pub(crate) fn rebuild_entity_hnsw(
+pub(in crate::shard) fn rebuild_entity_hnsw(
     index: &Arc<RwLock<EntityHnswIndex>>,
     stores: &dyn TenantStores,
     dispatcher: &dyn Dispatcher,
-    shard_id: ShardId,
 ) -> Result<usize, String> {
+    rebuild_entity_hnsw_rows(index, stores, dispatcher).map(|(indexed, _)| indexed)
+}
+
+fn rebuild_entity_hnsw_rows(
+    index: &Arc<RwLock<EntityHnswIndex>>,
+    stores: &dyn TenantStores,
+    dispatcher: &dyn Dispatcher,
+) -> Result<(usize, usize), String> {
     let entities = entity_rows(stores).map_err(|e| format!("entity HNSW rebuild: {e}"))?;
 
     if entities.is_empty() {
@@ -662,8 +707,8 @@ pub(crate) fn rebuild_entity_hnsw(
             .write()
             .rebuild(Vec::<(EntityId, [f32; VECTOR_DIM])>::new())
             .map_err(|e| format!("entity HNSW rebuild: {e:?}"))?;
-        info!(shard_id, "no entities to rebuild; entity HNSW is empty");
-        return Ok(0);
+        debug!("no entities to rebuild; entity HNSW is empty");
+        return Ok((0, 0));
     }
 
     let count = entities.len();
@@ -695,8 +740,7 @@ pub(crate) fn rebuild_entity_hnsw(
         .write()
         .rebuild(pairs)
         .map_err(|e| format!("entity HNSW rebuild: {e:?}"))?;
-    info!(
-        shard_id,
+    debug!(
         rebuilt = count,
         inserted = report.inserted,
         from_stored,
@@ -705,7 +749,7 @@ pub(crate) fn rebuild_entity_hnsw(
         unnamed,
         "entity HNSW rebuilt from metadata"
     );
-    Ok(report.inserted)
+    Ok((report.inserted, count))
 }
 
 /// Rebuild the HyPE pool from the durable `hype_question_vectors` rows in
@@ -713,10 +757,9 @@ pub(crate) fn rebuild_entity_hnsw(
 ///
 /// The vectors are the source of truth (no re-embed fallback); a
 /// missing/empty table just means that namespace holds no questions.
-pub(crate) fn rebuild_hype_hnsw(
+pub(in crate::shard) fn rebuild_hype_hnsw(
     index: &Arc<RwLock<HypeHnswIndex>>,
     stores: &dyn TenantStores,
-    shard_id: ShardId,
 ) -> Result<usize, String> {
     let points: Vec<brain_metadata::HypeRebuildRow> = hype_rows(stores)
         .map_err(|e| format!("HyPE HNSW rebuild: {e}"))?
@@ -724,8 +767,7 @@ pub(crate) fn rebuild_hype_hnsw(
         .map(|(_key, id, vector)| (id, vector))
         .collect();
     let report = index.write().rebuild(points);
-    info!(
-        shard_id,
+    debug!(
         inserted = report.inserted,
         memories = report.memories,
         "HyPE HNSW rebuilt from metadata"
@@ -736,10 +778,9 @@ pub(crate) fn rebuild_hype_hnsw(
 /// Rebuild the per-statement question-bridge pool from the durable
 /// `statement_question_vectors` rows in every namespace, publishing **once**
 /// over the gathered set. Same durable-source model as HyPE.
-pub(crate) fn rebuild_statement_question_hnsw(
+pub(in crate::shard) fn rebuild_statement_question_hnsw(
     index: &Arc<RwLock<StatementQuestionHnswIndex>>,
     stores: &dyn TenantStores,
-    shard_id: ShardId,
 ) -> Result<usize, String> {
     let points: Vec<brain_metadata::StatementQuestionRebuildRow> = statement_rows_question(stores)
         .map_err(|e| format!("statement question-bridge rebuild: {e}"))?
@@ -747,8 +788,7 @@ pub(crate) fn rebuild_statement_question_hnsw(
         .map(|(_key, id, slot, vector)| (id, slot, vector))
         .collect();
     let report = index.write().rebuild(points);
-    info!(
-        shard_id,
+    debug!(
         inserted = report.inserted,
         statements = report.statements,
         "statement question-bridge rebuilt from metadata"
@@ -916,26 +956,25 @@ pub(crate) fn save_derived_snapshots(
 /// Serve a current entity snapshot when authoritative rows prove it current;
 /// otherwise rebuild from those rows. The return value is the number of
 /// indexed entities, whether loaded or rebuilt.
-pub(crate) fn load_or_rebuild_entity_hnsw(
+pub(in crate::shard) fn load_or_rebuild_entity_hnsw(
     index: &Arc<RwLock<EntityHnswIndex>>,
     stores: &dyn TenantStores,
     dispatcher: &dyn Dispatcher,
-    shard_id: ShardId,
     shard_uuid: [u8; 16],
     snapshot_dir: Option<&std::path::Path>,
 ) -> Result<usize, String> {
-    let Some(dir) = snapshot_dir else {
-        return rebuild_entity_hnsw(index, stores, dispatcher, shard_id);
+    let rebuild = |reason: &dyn std::fmt::Display| {
+        let (indexed, rows) = rebuild_entity_hnsw_rows(index, stores, dispatcher)?;
+        super::ShardBootSummary::log_index_recovery("entity HNSW", rows as u64, reason);
+        Ok(indexed)
     };
-    let Some((digest, keys)) = entity_currency(stores)
-        .map_err(|e| {
-            info!(shard_id, error = %e, "entity HNSW snapshot currency unavailable; rebuilding");
-            e
-        })
-        .ok()
-        .flatten()
-    else {
-        return rebuild_entity_hnsw(index, stores, dispatcher, shard_id);
+    let Some(dir) = snapshot_dir else {
+        return rebuild(&"snapshot unavailable");
+    };
+    let (digest, keys) = match entity_currency(stores) {
+        Ok(Some(proof)) => proof,
+        Ok(None) => return rebuild(&"could not prove snapshot current"),
+        Err(reason) => return rebuild(&reason),
     };
     let (loaded, taken_at_lsn) = match EntityHnswIndex::load_snapshot(
         dir,
@@ -945,46 +984,38 @@ pub(crate) fn load_or_rebuild_entity_hnsw(
         &digest,
     ) {
         Ok(value) => value,
-        Err(e) => {
-            info!(shard_id, reason = %e, "entity HNSW snapshot refused; rebuilding");
-            return rebuild_entity_hnsw(index, stores, dispatcher, shard_id);
-        }
+        Err(reason) => return rebuild(&reason),
     };
     if loaded.live_keys() != keys {
-        warn!(
-            shard_id,
-            "entity HNSW snapshot live keys drifted; rebuilding"
-        );
-        return rebuild_entity_hnsw(index, stores, dispatcher, shard_id);
+        return rebuild(&"snapshot live keys drifted");
     }
     let count = loaded.len();
     *index.write() = loaded;
-    info!(shard_id, loaded = count, taken_at_lsn, snap_dir = %dir.display(), "entity HNSW: loaded snapshot");
+    debug!(loaded = count, taken_at_lsn, snap_dir = %dir.display(), "entity HNSW: loaded snapshot");
     Ok(count)
 }
 
 /// Serve a current HyPE snapshot when authoritative rows prove it current;
 /// otherwise rebuild from those rows. The return value is the number of
 /// indexed questions, whether loaded or rebuilt.
-pub(crate) fn load_or_rebuild_hype_hnsw(
+pub(in crate::shard) fn load_or_rebuild_hype_hnsw(
     index: &Arc<RwLock<HypeHnswIndex>>,
     stores: &dyn TenantStores,
-    shard_id: ShardId,
     shard_uuid: [u8; 16],
     snapshot_dir: Option<&std::path::Path>,
 ) -> Result<usize, String> {
-    let Some(dir) = snapshot_dir else {
-        return rebuild_hype_hnsw(index, stores, shard_id);
+    let rebuild = |reason: &dyn std::fmt::Display| {
+        let indexed = rebuild_hype_hnsw(index, stores)?;
+        super::ShardBootSummary::log_index_recovery("HyPE HNSW", indexed as u64, reason);
+        Ok(indexed)
     };
-    let Some((digest, keys)) = hype_currency(stores)
-        .map_err(|e| {
-            info!(shard_id, error = %e, "HyPE snapshot currency unavailable; rebuilding");
-            e
-        })
-        .ok()
-        .flatten()
-    else {
-        return rebuild_hype_hnsw(index, stores, shard_id);
+    let Some(dir) = snapshot_dir else {
+        return rebuild(&"snapshot unavailable");
+    };
+    let (digest, keys) = match hype_currency(stores) {
+        Ok(Some(proof)) => proof,
+        Ok(None) => return rebuild(&"could not prove snapshot current"),
+        Err(reason) => return rebuild(&reason),
     };
     let (loaded, taken_at_lsn) = match HypeHnswIndex::load_snapshot(
         dir,
@@ -994,43 +1025,42 @@ pub(crate) fn load_or_rebuild_hype_hnsw(
         &digest,
     ) {
         Ok(value) => value,
-        Err(e) => {
-            info!(shard_id, reason = %e, "HyPE HNSW snapshot refused; rebuilding");
-            return rebuild_hype_hnsw(index, stores, shard_id);
-        }
+        Err(reason) => return rebuild(&reason),
     };
     if loaded.live_keys() != keys {
-        warn!(shard_id, "HyPE HNSW snapshot live keys drifted; rebuilding");
-        return rebuild_hype_hnsw(index, stores, shard_id);
+        return rebuild(&"snapshot live keys drifted");
     }
     let count = loaded.len();
     *index.write() = loaded;
-    info!(shard_id, loaded = count, taken_at_lsn, snap_dir = %dir.display(), "HyPE HNSW: loaded snapshot");
+    debug!(loaded = count, taken_at_lsn, snap_dir = %dir.display(), "HyPE HNSW: loaded snapshot");
     Ok(count)
 }
 
 /// Serve a current statement-question snapshot when authoritative rows prove
 /// it current; otherwise rebuild from those rows. The return value is the
 /// number of indexed statement-question vectors, whether loaded or rebuilt.
-pub(crate) fn load_or_rebuild_statement_question_hnsw(
+pub(in crate::shard) fn load_or_rebuild_statement_question_hnsw(
     index: &Arc<RwLock<StatementQuestionHnswIndex>>,
     stores: &dyn TenantStores,
-    shard_id: ShardId,
     shard_uuid: [u8; 16],
     snapshot_dir: Option<&std::path::Path>,
 ) -> Result<usize, String> {
-    let Some(dir) = snapshot_dir else {
-        return rebuild_statement_question_hnsw(index, stores, shard_id);
+    let rebuild = |reason: &dyn std::fmt::Display| {
+        let indexed = rebuild_statement_question_hnsw(index, stores)?;
+        super::ShardBootSummary::log_index_recovery(
+            "statement question-bridge",
+            indexed as u64,
+            reason,
+        );
+        Ok(indexed)
     };
-    let Some((digest, keys)) = statement_question_currency(stores)
-        .map_err(|e| {
-            info!(shard_id, error = %e, "statement question snapshot currency unavailable; rebuilding");
-            e
-        })
-        .ok()
-        .flatten()
-    else {
-        return rebuild_statement_question_hnsw(index, stores, shard_id);
+    let Some(dir) = snapshot_dir else {
+        return rebuild(&"snapshot unavailable");
+    };
+    let (digest, keys) = match statement_question_currency(stores) {
+        Ok(Some(proof)) => proof,
+        Ok(None) => return rebuild(&"could not prove snapshot current"),
+        Err(reason) => return rebuild(&reason),
     };
     let (loaded, taken_at_lsn) = match StatementQuestionHnswIndex::load_snapshot(
         dir,
@@ -1040,141 +1070,51 @@ pub(crate) fn load_or_rebuild_statement_question_hnsw(
         &digest,
     ) {
         Ok(value) => value,
-        Err(e) => {
-            info!(shard_id, reason = %e, "statement question HNSW snapshot refused; rebuilding");
-            return rebuild_statement_question_hnsw(index, stores, shard_id);
-        }
+        Err(reason) => return rebuild(&reason),
     };
     if loaded.live_keys() != keys {
-        warn!(
-            shard_id,
-            "statement question HNSW snapshot live keys drifted; rebuilding"
-        );
-        return rebuild_statement_question_hnsw(index, stores, shard_id);
+        return rebuild(&"snapshot live keys drifted");
     }
     let count = loaded.len();
     *index.write() = loaded;
-    info!(shard_id, loaded = count, taken_at_lsn, snap_dir = %dir.display(), "statement question HNSW: loaded snapshot");
+    debug!(loaded = count, taken_at_lsn, snap_dir = %dir.display(), "statement question HNSW: loaded snapshot");
     Ok(count)
 }
 
 /// Serve the statement snapshot only when the authoritative rows prove an
 /// empty embed queue and every indexed statement live in redb. The snapshot
 /// may omit statements the embed worker cannot render, but it never serves a
-/// node for a statement outside redb's live set. Returning `true` loads and
-/// installs the snapshot; returning `false` leaves the caller to rebuild the
-/// statement index from authoritative rows.
+/// node for a statement outside redb's live set. A refusal supplies the reason
+/// the caller must seed the embed queue.
 pub(crate) fn load_statement_hnsw(
     index: &Arc<RwLock<StatementHnswIndex>>,
     stores: &dyn TenantStores,
-    shard_id: ShardId,
     shard_uuid: [u8; 16],
     embedding_model_fp: [u8; 16],
     snapshot_dir: Option<&std::path::Path>,
-) -> bool {
-    let Some(dir) = snapshot_dir else {
-        info!(
-            shard_id,
-            "statement HNSW snapshot unavailable; embed queue will be seeded"
-        );
-        return false;
-    };
-    let proof = statement_currency(stores, embedding_model_fp);
-    if let Err(reason) = &proof {
-        info!(
-            shard_id,
-            %reason,
-            "statement HNSW snapshot currency unavailable; embed queue will be seeded"
-        );
-    }
-    let Ok(Some((digest, keys))) = proof else {
-        info!(
-            shard_id,
-            "statement HNSW snapshot is not current; embed queue will be seeded"
-        );
-        return false;
-    };
-    let (loaded, taken_at_lsn) = match StatementHnswIndex::load_snapshot(
+) -> Result<(), String> {
+    let dir = snapshot_dir.ok_or("snapshot unavailable")?;
+    let (digest, keys) = statement_currency(stores, embedding_model_fp)?
+        .ok_or("could not prove snapshot current")?;
+    let (loaded, taken_at_lsn) = StatementHnswIndex::load_snapshot(
         dir,
         STATEMENT_SNAPSHOT_BASENAME,
         shard_uuid,
         StatementHnswParams::default_v1(),
         &digest,
-    ) {
-        Ok(value) => value,
-        Err(e) => {
-            info!(shard_id, reason = %e, "statement HNSW snapshot refused; embed queue will be seeded");
-            return false;
-        }
-    };
+    )
+    .map_err(|reason| reason.to_string())?;
     if !loaded
         .live_keys()
         .iter()
         .all(|key| keys.binary_search(key).is_ok())
     {
-        warn!(
-            shard_id,
-            "statement HNSW snapshot live keys drifted; embed queue will be seeded"
-        );
-        return false;
+        return Err("snapshot live keys drifted".into());
     }
     let count = loaded.len();
     *index.write() = loaded;
-    info!(shard_id, loaded = count, taken_at_lsn, snap_dir = %dir.display(), "statement HNSW: loaded snapshot");
-    true
-}
-
-/// Seed every namespace's statement embed queue from its live statements, so
-/// the embed worker rebuilds the statement vectors no snapshot restored.
-///
-/// The queue is a table in each per-namespace store, so there is one queue per
-/// namespace and seeding the shard store seeds nothing: it holds no statement.
-/// A store that cannot be seeded is reported and the rest still are — a
-/// namespace left unseeded loses statement semantic search, which is a
-/// degradation of that namespace and not of the shard.
-pub(crate) fn seed_statement_embed_queues(shard_id: ShardId, stores: &dyn TenantStores) {
-    for store in stores.tenant_stores() {
-        let path = store.path().display().to_string();
-        let wtxn = match store.write_txn() {
-            Ok(wtxn) => wtxn,
-            Err(e) => {
-                error!(shard_id, store = %path, error = ?e, "statement embed queue seed: write_txn failed");
-                continue;
-            }
-        };
-        match brain_metadata::statement::statement_embed_queue_seed_all_live(&wtxn) {
-            Ok(seeded) => match wtxn.commit() {
-                Ok(()) => info!(
-                    shard_id,
-                    store = %path,
-                    seeded,
-                    "statement embed queue seeded from live statements on startup"
-                ),
-                Err(e) => error!(
-                    shard_id,
-                    store = %path,
-                    error = ?e,
-                    "statement embed queue seed commit failed"
-                ),
-            },
-            Err(e) => error!(
-                shard_id,
-                store = %path,
-                error = ?e,
-                "statement embed queue seed failed; statement semantic search degraded"
-            ),
-        }
-    }
-}
-
-/// Boot-path adapter: run a rebuild helper and, on failure, log at
-/// ERROR and continue (a degraded index is better than a shard that
-/// refuses to start). Keeps the boot call sites terse while the helpers
-/// stay `Result`-typed for the on-demand path.
-pub(crate) fn log_boot_result(shard_id: ShardId, what: &str, result: Result<usize, String>) {
-    if let Err(e) = result {
-        error!(shard_id, error = %e, "{what} startup rebuild failed; capability degraded");
-    }
+    debug!(loaded = count, taken_at_lsn, snap_dir = %dir.display(), "statement HNSW: loaded snapshot");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1194,7 +1134,6 @@ mod tests {
     use tempfile::TempDir;
 
     const NOW: u64 = 1_700_000_000_000_000_000;
-    const SHARD: ShardId = 0;
 
     /// The aid cache a store in these tests derives into.
     ///
@@ -1552,7 +1491,7 @@ mod tests {
         let (dbdir, db) = open_db();
         let ids = seed_entities(&db, 3);
         let derived = empty_derived();
-        rebuild_entity_hnsw(&derived.entity, &db, &StubDispatcher, SHARD).unwrap();
+        rebuild_entity_hnsw(&derived.entity, &db, &StubDispatcher).unwrap();
         (dbdir, db, derived, ids)
     }
 
@@ -1791,15 +1730,8 @@ mod tests {
         assert!(bundle.path().join("entity_hnsw.brain").exists());
         let fresh = entity_index();
         assert_eq!(
-            load_or_rebuild_entity_hnsw(
-                &fresh,
-                &db,
-                &StubDispatcher,
-                SHARD,
-                [7; 16],
-                Some(bundle.path())
-            )
-            .unwrap(),
+            load_or_rebuild_entity_hnsw(&fresh, &db, &StubDispatcher, [7; 16], Some(bundle.path()))
+                .unwrap(),
             3
         );
         assert_entity_matches(&fresh, 3);
@@ -1808,15 +1740,8 @@ mod tests {
             std::fs::remove_file(bundle.path().join(format!("entity_hnsw.{suffix}"))).unwrap();
         }
         assert_eq!(
-            load_or_rebuild_entity_hnsw(
-                &fresh,
-                &db,
-                &StubDispatcher,
-                SHARD,
-                [7; 16],
-                Some(bundle.path())
-            )
-            .unwrap(),
+            load_or_rebuild_entity_hnsw(&fresh, &db, &StubDispatcher, [7; 16], Some(bundle.path()))
+                .unwrap(),
             3
         );
         assert_entity_matches(&fresh, 3);
@@ -1830,19 +1755,31 @@ mod tests {
         let new_id = seed_one_entity(&db, "Fourth", 4);
         let fresh = entity_index();
         assert_eq!(
-            load_or_rebuild_entity_hnsw(
-                &fresh,
-                &db,
-                &StubDispatcher,
-                SHARD,
-                [7; 16],
-                Some(bundle.path())
-            )
-            .unwrap(),
+            load_or_rebuild_entity_hnsw(&fresh, &db, &StubDispatcher, [7; 16], Some(bundle.path()))
+                .unwrap(),
             4
         );
         assert_entity_matches(&fresh, 4);
         assert_eq!(fresh.read().search(&onehot(4), 1).unwrap()[0].0, new_id);
+    }
+
+    #[test]
+    fn boot_rebuild_with_rows_warns_with_the_snapshot_reason() {
+        let (_dbdir, db, _derived, _ids) = prepared_entity_snapshot();
+        let events = crate::logging::capture_json(|| {
+            let count =
+                load_or_rebuild_entity_hnsw(&entity_index(), &db, &StubDispatcher, [7; 16], None)
+                    .expect("rebuild succeeds");
+            assert_eq!(count, 3);
+        });
+        let event = events
+            .iter()
+            .find(|event| event["fields"]["message"] == "index recovery applied")
+            .expect("rebuild emits its outcome");
+        assert_eq!(event["level"], "WARN");
+        assert_eq!(event["fields"]["index"], "entity HNSW");
+        assert_eq!(event["fields"]["rows"], 3);
+        assert_eq!(event["fields"]["reason"], "snapshot unavailable");
     }
 
     #[test]
@@ -1852,8 +1789,7 @@ mod tests {
             let fresh = entity_index();
             let path = dir.as_ref().map(|d| d.path());
             assert_eq!(
-                load_or_rebuild_entity_hnsw(&fresh, &db, &StubDispatcher, SHARD, [7; 16], path)
-                    .unwrap(),
+                load_or_rebuild_entity_hnsw(&fresh, &db, &StubDispatcher, [7; 16], path).unwrap(),
                 3
             );
             assert_entity_matches(&fresh, 3);
@@ -1870,15 +1806,8 @@ mod tests {
         b[0] ^= 1;
         std::fs::write(p, b).unwrap();
         let fresh = entity_index();
-        load_or_rebuild_entity_hnsw(
-            &fresh,
-            &db,
-            &StubDispatcher,
-            SHARD,
-            [7; 16],
-            Some(bundle.path()),
-        )
-        .unwrap();
+        load_or_rebuild_entity_hnsw(&fresh, &db, &StubDispatcher, [7; 16], Some(bundle.path()))
+            .unwrap();
         assert_entity_matches(&fresh, 3);
     }
 
@@ -1889,15 +1818,8 @@ mod tests {
         save_all(&db, bundle.path(), &derived);
         std::fs::remove_file(bundle.path().join("entity_hnsw.brain")).unwrap();
         let fresh = entity_index();
-        load_or_rebuild_entity_hnsw(
-            &fresh,
-            &db,
-            &StubDispatcher,
-            SHARD,
-            [7; 16],
-            Some(bundle.path()),
-        )
-        .unwrap();
+        load_or_rebuild_entity_hnsw(&fresh, &db, &StubDispatcher, [7; 16], Some(bundle.path()))
+            .unwrap();
         assert_entity_matches(&fresh, 3);
     }
 
@@ -1970,7 +1892,7 @@ mod tests {
             seen: std::sync::Mutex::new(Vec::new()),
         };
         let index = entity_index();
-        let inserted = rebuild_entity_hnsw(&index, &db, &dispatcher, SHARD).unwrap();
+        let inserted = rebuild_entity_hnsw(&index, &db, &dispatcher).unwrap();
 
         let seen = dispatcher.seen.lock().unwrap().clone();
         assert!(
@@ -1992,10 +1914,7 @@ mod tests {
             seen: std::sync::Mutex::new(Vec::new()),
         };
         let index = entity_index();
-        assert_eq!(
-            rebuild_entity_hnsw(&index, &db, &dispatcher, SHARD).unwrap(),
-            2
-        );
+        assert_eq!(rebuild_entity_hnsw(&index, &db, &dispatcher).unwrap(), 2);
         let mut seen = dispatcher.seen.lock().unwrap().clone();
         seen.sort();
         assert_eq!(
@@ -2011,12 +1930,12 @@ mod tests {
         let (_dir, db) = open_db();
         seed_entities(&db, 2);
         let derived = empty_derived();
-        rebuild_entity_hnsw(&derived.entity, &db, &StubDispatcher, SHARD).unwrap();
+        rebuild_entity_hnsw(&derived.entity, &db, &StubDispatcher).unwrap();
 
         let keyless_dir = TempDir::new().unwrap();
         let keyless: SharedMetadataDb =
             Arc::new(MetadataDb::open(keyless_dir.path().join("meta.redb")).unwrap());
-        let err = rebuild_entity_hnsw(&derived.entity, &keyless, &StubDispatcher, SHARD)
+        let err = rebuild_entity_hnsw(&derived.entity, &keyless, &StubDispatcher)
             .expect_err("a rebuild over unreadable names is refused");
         assert!(
             err.contains("no entity key source"),
@@ -2043,7 +1962,7 @@ mod tests {
         }
         wtxn.commit().unwrap();
         let derived = empty_derived();
-        rebuild_entity_hnsw(&derived.entity, &db, &StubDispatcher, SHARD).unwrap();
+        rebuild_entity_hnsw(&derived.entity, &db, &StubDispatcher).unwrap();
         let bundle = TempDir::new().unwrap();
         save_all(&db, bundle.path(), &derived);
         assert!(!bundle.path().join("entity_hnsw.brain").exists());
@@ -2057,20 +1976,20 @@ mod tests {
             seed_hype(&db, *mid, 0, &onehot(i + 1));
         }
         let derived = empty_derived();
-        rebuild_hype_hnsw(&derived.hype, &db, SHARD).unwrap();
+        rebuild_hype_hnsw(&derived.hype, &db).unwrap();
         let bundle = TempDir::new().unwrap();
         save_all(&db, bundle.path(), &derived);
         let fresh = Arc::new(RwLock::new(
             HypeHnswIndex::new(hype_default_params()).unwrap(),
         ));
         assert_eq!(
-            load_or_rebuild_hype_hnsw(&fresh, &db, SHARD, [7; 16], Some(bundle.path())).unwrap(),
+            load_or_rebuild_hype_hnsw(&fresh, &db, [7; 16], Some(bundle.path())).unwrap(),
             2
         );
         assert_eq!(fresh.read().search(&onehot(1), 1).unwrap()[0].0, mids[0]);
         seed_hype(&db, MemoryId::from_raw(13), 0, &onehot(3));
         assert_eq!(
-            load_or_rebuild_hype_hnsw(&fresh, &db, SHARD, [7; 16], Some(bundle.path())).unwrap(),
+            load_or_rebuild_hype_hnsw(&fresh, &db, [7; 16], Some(bundle.path())).unwrap(),
             3
         );
         assert_eq!(fresh.read().len(), 3);
@@ -2082,21 +2001,15 @@ mod tests {
         let sid = StatementId::new();
         seed_question(&db, sid, 0, Slot::Subject, &onehot(1));
         let derived = empty_derived();
-        rebuild_statement_question_hnsw(&derived.statement_question, &db, SHARD).unwrap();
+        rebuild_statement_question_hnsw(&derived.statement_question, &db).unwrap();
         let bundle = TempDir::new().unwrap();
         save_all(&db, bundle.path(), &derived);
         let fresh = Arc::new(RwLock::new(
             StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
         ));
         assert_eq!(
-            load_or_rebuild_statement_question_hnsw(
-                &fresh,
-                &db,
-                SHARD,
-                [7; 16],
-                Some(bundle.path())
-            )
-            .unwrap(),
+            load_or_rebuild_statement_question_hnsw(&fresh, &db, [7; 16], Some(bundle.path()))
+                .unwrap(),
             1
         );
         let hit = fresh.read().search(&onehot(1), 1).unwrap()[0];
@@ -2105,14 +2018,8 @@ mod tests {
         let sid2 = StatementId::new();
         seed_question(&db, sid2, 0, Slot::Object, &onehot(2));
         assert_eq!(
-            load_or_rebuild_statement_question_hnsw(
-                &fresh,
-                &db,
-                SHARD,
-                [7; 16],
-                Some(bundle.path())
-            )
-            .unwrap(),
+            load_or_rebuild_statement_question_hnsw(&fresh, &db, [7; 16], Some(bundle.path()))
+                .unwrap(),
             2
         );
     }
@@ -2146,14 +2053,7 @@ mod tests {
         let fresh = Arc::new(RwLock::new(
             StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap(),
         ));
-        assert!(load_statement_hnsw(
-            &fresh,
-            &db,
-            SHARD,
-            [7; 16],
-            [0; 16],
-            Some(bundle.path())
-        ));
+        assert!(load_statement_hnsw(&fresh, &db, [7; 16], [0; 16], Some(bundle.path())).is_ok());
         assert_eq!(fresh.read().len(), 2);
         assert_eq!(fresh.read().search(&onehot(1), 1).unwrap()[0].0, ids[0]);
         let sid3 = StatementId::new();
@@ -2170,14 +2070,7 @@ mod tests {
         let empty = Arc::new(RwLock::new(
             StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap(),
         ));
-        assert!(!load_statement_hnsw(
-            &empty,
-            &db,
-            SHARD,
-            [7; 16],
-            [0; 16],
-            Some(bundle.path())
-        ));
+        assert!(load_statement_hnsw(&empty, &db, [7; 16], [0; 16], Some(bundle.path())).is_err());
         assert_eq!(empty.read().len(), 0);
     }
 
@@ -2245,14 +2138,7 @@ mod tests {
         let fresh = Arc::new(RwLock::new(
             StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap(),
         ));
-        assert!(load_statement_hnsw(
-            &fresh,
-            &db,
-            SHARD,
-            [7; 16],
-            [0; 16],
-            Some(bundle.path())
-        ));
+        assert!(load_statement_hnsw(&fresh, &db, [7; 16], [0; 16], Some(bundle.path())).is_ok());
         assert_eq!(fresh.read().len(), 1);
         assert_eq!(fresh.read().search(&onehot(1), 1).unwrap()[0].0, ids[0]);
     }
@@ -2307,9 +2193,9 @@ mod tests {
         seed_question(&db, sid, 0, Slot::Object, &onehot(2));
         drain_statement_queue(&db, &[sid]);
         let derived = empty_derived();
-        rebuild_entity_hnsw(&derived.entity, &db, &StubDispatcher, SHARD).unwrap();
-        rebuild_hype_hnsw(&derived.hype, &db, SHARD).unwrap();
-        rebuild_statement_question_hnsw(&derived.statement_question, &db, SHARD).unwrap();
+        rebuild_entity_hnsw(&derived.entity, &db, &StubDispatcher).unwrap();
+        rebuild_hype_hnsw(&derived.hype, &db).unwrap();
+        rebuild_statement_question_hnsw(&derived.statement_question, &db).unwrap();
         derived.statement.write().insert(sid, &onehot(3)).unwrap();
         let bundle = TempDir::new().unwrap();
         save_all(&db, bundle.path(), &derived);
@@ -2348,7 +2234,7 @@ mod tests {
         let index = Arc::new(RwLock::new(
             EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
         ));
-        let entries = rebuild_entity_hnsw(&index, &db, &StubDispatcher, SHARD).unwrap();
+        let entries = rebuild_entity_hnsw(&index, &db, &StubDispatcher).unwrap();
         assert_eq!(entries, 3, "report entries match redb rows");
         assert_eq!(index.read().len(), 3);
 
@@ -2357,7 +2243,7 @@ mod tests {
         assert_eq!(hits[0].0, ids[1], "search returns the seeded entity");
 
         // Idempotent: a second rebuild converges to the same count.
-        let again = rebuild_entity_hnsw(&index, &db, &StubDispatcher, SHARD).unwrap();
+        let again = rebuild_entity_hnsw(&index, &db, &StubDispatcher).unwrap();
         assert_eq!(again, 3);
         assert_eq!(index.read().len(), 3);
     }
@@ -2405,7 +2291,7 @@ mod tests {
 
         let stores = NamespaceSweep::complete(&resolver, root.path()).expect("sweep");
         let index = entity_index();
-        let inserted = rebuild_entity_hnsw(&index, &stores, &StubDispatcher, SHARD).unwrap();
+        let inserted = rebuild_entity_hnsw(&index, &stores, &StubDispatcher).unwrap();
 
         assert_eq!(inserted, 2, "both tenants' entities, and nothing else");
         let live = index.read().live_keys();
@@ -2449,7 +2335,7 @@ mod tests {
 
         let entity = entity_index();
         assert_eq!(
-            rebuild_entity_hnsw(&entity, &stores, &StubDispatcher, SHARD).unwrap(),
+            rebuild_entity_hnsw(&entity, &stores, &StubDispatcher).unwrap(),
             2
         );
         let live = entity.read().live_keys();
@@ -2458,7 +2344,7 @@ mod tests {
         let hype = Arc::new(RwLock::new(
             HypeHnswIndex::new(hype_default_params()).unwrap(),
         ));
-        assert_eq!(rebuild_hype_hnsw(&hype, &stores, SHARD).unwrap(), 2);
+        assert_eq!(rebuild_hype_hnsw(&hype, &stores).unwrap(), 2);
         assert_eq!(hype.read().search(&onehot(1), 1).unwrap()[0].0, mem_a);
         assert_eq!(hype.read().search(&onehot(2), 1).unwrap()[0].0, mem_b);
 
@@ -2466,7 +2352,7 @@ mod tests {
             StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
         ));
         assert_eq!(
-            rebuild_statement_question_hnsw(&questions, &stores, SHARD).unwrap(),
+            rebuild_statement_question_hnsw(&questions, &stores).unwrap(),
             2
         );
         assert_eq!(questions.read().search(&onehot(1), 1).unwrap()[0].0, stmt_a);
@@ -2575,7 +2461,7 @@ mod tests {
         assert!(stores.tenant_stores().is_empty());
         let index = entity_index();
         assert_eq!(
-            rebuild_entity_hnsw(&index, &stores, &StubDispatcher, SHARD).unwrap(),
+            rebuild_entity_hnsw(&index, &stores, &StubDispatcher).unwrap(),
             0
         );
     }
@@ -2586,7 +2472,7 @@ mod tests {
         let index = Arc::new(RwLock::new(
             EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
         ));
-        let entries = rebuild_entity_hnsw(&index, &db, &StubDispatcher, SHARD).unwrap();
+        let entries = rebuild_entity_hnsw(&index, &db, &StubDispatcher).unwrap();
         assert_eq!(entries, 0);
         assert_eq!(index.read().len(), 0);
     }
@@ -2604,14 +2490,14 @@ mod tests {
         let index = Arc::new(RwLock::new(
             HypeHnswIndex::new(hype_default_params()).unwrap(),
         ));
-        let entries = rebuild_hype_hnsw(&index, &db, SHARD).unwrap();
+        let entries = rebuild_hype_hnsw(&index, &db).unwrap();
         assert_eq!(entries, 3);
         assert_eq!(index.read().len(), 3);
 
         let hits = index.read().search(&onehot(1), 1).unwrap();
         assert_eq!(hits[0].0, mids[0]);
 
-        let again = rebuild_hype_hnsw(&index, &db, SHARD).unwrap();
+        let again = rebuild_hype_hnsw(&index, &db).unwrap();
         assert_eq!(again, 3);
         assert_eq!(index.read().len(), 3);
     }
@@ -2635,7 +2521,7 @@ mod tests {
         let index = Arc::new(RwLock::new(
             StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
         ));
-        let entries = rebuild_statement_question_hnsw(&index, &db, SHARD).unwrap();
+        let entries = rebuild_statement_question_hnsw(&index, &db).unwrap();
         assert_eq!(entries, 3);
         assert_eq!(index.read().len(), 3);
 
@@ -2643,7 +2529,7 @@ mod tests {
         assert_eq!(hits[0].0, sids[1]);
         assert_eq!(hits[0].1, Slot::Object);
 
-        let again = rebuild_statement_question_hnsw(&index, &db, SHARD).unwrap();
+        let again = rebuild_statement_question_hnsw(&index, &db).unwrap();
         assert_eq!(again, 3);
     }
 
@@ -2731,7 +2617,7 @@ mod tests {
         let index = Arc::new(RwLock::new(
             StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
         ));
-        rebuild_statement_question_hnsw(&index, &db, SHARD).unwrap();
+        rebuild_statement_question_hnsw(&index, &db).unwrap();
         let premise_hits = index.read().search(&cue, PROBE_K).unwrap();
         for dead_id in &dead_ids {
             assert!(
@@ -2754,7 +2640,7 @@ mod tests {
             }
             wtxn.commit().unwrap();
         }
-        rebuild_statement_question_hnsw(&index, &db, SHARD).unwrap();
+        rebuild_statement_question_hnsw(&index, &db).unwrap();
         let hits = index.read().search(&cue, PROBE_K).unwrap();
         assert_eq!(hits.len(), PROBE_K, "the probe window is still full");
         assert!(

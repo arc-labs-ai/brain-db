@@ -409,11 +409,8 @@ sampler = "ratio"
 sample_ratio = 0.01
 
 [admin]
-# Operator admin secret. Gates every /v1/* admin HTTP request (key mint /
-# revoke / stats) as `Authorization: Bearer <token>`. The admin listener
-# refuses to start without it. Prefer the environment (BRAIN__ADMIN__TOKEN)
-# for production secrets; this dev value is for local use only.
-token = "dev-admin-token"
+# Required operator secret for every /v1/* admin HTTP request.
+# Supply a nonblank token via BRAIN__ADMIN__TOKEN.
 
 [summarizer]
 # The consolidation worker stays a no-op until a backend is wired:

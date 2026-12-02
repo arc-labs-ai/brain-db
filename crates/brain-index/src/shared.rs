@@ -664,7 +664,7 @@ impl Writer {
 // ===== Helpers =============================================================
 
 /// Dot product of two equal-length `f32` vectors. With L2-normalised
-/// inputs (BGE-small output) this equals cosine similarity.
+/// inputs (the embedder's outputs) this equals cosine similarity.
 fn dot(a: &[f32; VECTOR_DIM], b: &[f32; VECTOR_DIM]) -> f32 {
     let mut sum = 0.0_f32;
     for i in 0..VECTOR_DIM {

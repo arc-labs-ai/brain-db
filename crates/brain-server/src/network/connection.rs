@@ -411,7 +411,7 @@ impl ConnectionListener {
     pub fn bind(self) -> io::Result<BoundConnectionListener> {
         let listener = bind_listener(self.listen_addr)?;
         let local_addr = listener.local_addr()?;
-        info!(
+        debug!(
             addr = %local_addr,
             tls = self.tls.is_some(),
             "connection listener bound"
@@ -446,7 +446,7 @@ impl BoundConnectionListener {
     /// shutdown layers a JoinSet-based drain over this.
     pub async fn serve(mut self) -> io::Result<SocketAddr> {
         let local_addr = self.local_addr;
-        info!(addr = %local_addr, "connection listener accepting");
+        debug!(addr = %local_addr, "connection listener accepting");
 
         let acceptor = self.tls.clone().map(TlsAcceptor::from);
         let gate = ConnectionGate::new(
@@ -458,7 +458,7 @@ impl BoundConnectionListener {
             tokio::select! {
                 biased;
                 () = self.shutdown.recv() => {
-                    info!(addr = %local_addr, "connection listener shutdown signalled");
+                    debug!(addr = %local_addr, "connection listener shutdown signalled");
                     return Ok(local_addr);
                 }
                 accepted = self.listener.accept() => {

@@ -48,7 +48,7 @@ pub async fn reload(
     };
 
     let new_cfg = match Config::load(path) {
-        Ok(c) => c,
+        Ok((cfg, _)) => cfg,
         Err(e) => {
             warn!(error = %e, path = %path.display(), "config reload: re-read failed");
             return Ok(text_response(

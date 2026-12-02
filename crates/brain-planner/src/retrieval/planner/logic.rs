@@ -56,10 +56,8 @@ const GRAPH_DEFAULT_MAX_BRANCHING: u32 = 200;
 // retriever's outcome as Timeout when exceeded, but does NOT
 // kill in-flight work; results still flow through fusion if
 // they arrive late. 50 ms is fine for HNSW + tantivy lookups
-// in isolation, but the semantic retriever's CPU embed step
-// (BGE-small via candle) takes 200–500 ms cold and 100–300 ms
-// hot — and several hundred more when an LLM extractor worker
-// is contending for the same core. 1 s gives the whole
+// in isolation, but the semantic retriever includes an embedding
+// endpoint round trip. 1 s gives the whole
 // pipeline headroom without making genuinely stuck retrievers
 // invisible.
 const PER_RETRIEVER_TIMEOUT_MS: u32 = 1_000;

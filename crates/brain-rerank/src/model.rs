@@ -26,8 +26,7 @@ use candle_transformers::models::xlm_roberta::{
 use thiserror::Error;
 use tokenizers::{PaddingParams, Tokenizer, TruncationParams};
 
-/// File names inside the model directory. Same convention as
-/// `brain-embed` for BGE-small.
+/// Required file names inside the cross-encoder model directory.
 const CONFIG_FILE: &str = "config.json";
 const TOKENIZER_FILE: &str = "tokenizer.json";
 const WEIGHTS_FILE: &str = "model.safetensors";

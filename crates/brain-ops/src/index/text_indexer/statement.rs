@@ -17,6 +17,8 @@ use flume::{bounded, Receiver, Sender};
 use tantivy::schema::Field;
 use tantivy::{IndexWriter, TantivyDocument, TantivyError, Term};
 use thiserror::Error;
+#[cfg(target_os = "linux")]
+use tracing::Instrument as _;
 use tracing::{error, warn};
 
 use super::{CommitPolicy, DEFAULT_QUEUE_CAPACITY};
@@ -148,6 +150,8 @@ impl StatementFields {
 
 /// Glommio-local spawn entry point used by the server's shard
 /// spawn path (Linux only).
+///
+/// The drain task runs inside the span that is current when this helper is called.
 #[cfg(target_os = "linux")]
 pub fn spawn_statement_text_indexer_local(
     indexes: Arc<brain_index::LexicalIndexes>,
@@ -156,9 +160,12 @@ pub fn spawn_statement_text_indexer_local(
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
 ) -> glommio::Task<()> {
-    glommio::spawn_local(async move {
-        run_statement_text_indexer(indexes, rx, policy, shutdown, control).await;
-    })
+    glommio::spawn_local(
+        async move {
+            run_statement_text_indexer(indexes, rx, policy, shutdown, control).await;
+        }
+        .in_current_span(),
+    )
 }
 
 /// Run the namespace writer drain loop. The caller spawns this on the

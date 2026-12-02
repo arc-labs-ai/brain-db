@@ -333,7 +333,7 @@ mod tests {
 
     /// Build a normalized 1024-dim vector with a single "1.0" peak at
     /// index `seed % VECTOR_DIM`, matching the entity/statement HNSW
-    /// fixtures (BGE outputs are L2-normalised; one-hot approximates it).
+    /// fixtures (the embedder's outputs are L2-normalised; one-hot approximates it).
     fn one_hot(seed: usize) -> [f32; VECTOR_DIM] {
         let mut v = [0.0; VECTOR_DIM];
         v[seed % VECTOR_DIM] = 1.0;
@@ -358,7 +358,7 @@ mod tests {
     /// Here every vector shares one axis with the query and tilts away from it
     /// by a distinct amount, so cosine similarity is strictly decreasing in
     /// `n` and every pair is distinguishable. That is also the shape of the
-    /// real input: BGE embeddings are L2-normalised and clustered, never
+    /// real input: the embedder's outputs are L2-normalised and clustered, never
     /// mutually orthogonal. Unit norm holds exactly, since
     /// `(1 - t^2) + t^2 == 1`.
     fn graded(n: usize) -> [f32; VECTOR_DIM] {

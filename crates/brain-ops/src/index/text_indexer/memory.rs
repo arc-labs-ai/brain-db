@@ -20,6 +20,8 @@ use tantivy::index::SegmentId;
 use tantivy::schema::Field;
 use tantivy::{IndexWriter, TantivyDocument, TantivyError, Term};
 use thiserror::Error;
+#[cfg(target_os = "linux")]
+use tracing::Instrument as _;
 use tracing::{error, warn};
 
 use super::{CommitPolicy, DEFAULT_QUEUE_CAPACITY};
@@ -232,6 +234,8 @@ impl MemoryFields {
 /// Spawn the drain loop using `glommio::spawn_local` and hand the
 /// caller its [`glommio::Task`]. Server-side path.
 ///
+/// The drain task runs inside the span that is current when this helper is called.
+///
 /// **The task must be awaited at shard teardown.** Detaching it loses
 /// the final commit: a Glommio executor polls its main future to
 /// completion and then drops whatever tasks are still pending, so an op
@@ -250,9 +254,12 @@ pub fn spawn_memory_text_indexer_local(
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
 ) -> glommio::Task<()> {
-    glommio::spawn_local(async move {
-        run_memory_text_indexer(indexes, rx, policy, shutdown, control).await;
-    })
+    glommio::spawn_local(
+        async move {
+            run_memory_text_indexer(indexes, rx, policy, shutdown, control).await;
+        }
+        .in_current_span(),
+    )
 }
 
 /// Run the namespace writer drain loop. The caller spawns this on the

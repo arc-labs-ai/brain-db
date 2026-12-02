@@ -29,11 +29,9 @@
 //!
 //! ## Environment
 //!
-//! There is exactly one log-level knob with one env override: the
-//! config `[monitoring.logging] level` is the source of truth, and
-//! `BRAIN_LOG` overrides it at runtime. `RUST_LOG` is never read — a
-//! second env var silently winning over the configured level is the
-//! surprise this refuses.
+//! `[monitoring.logging] level` accepts `EnvFilter` directives such as
+//! `info,brain_server=debug`. Set `BRAIN__MONITORING__LOGGING__LEVEL` to
+//! override the TOML value. `RUST_LOG` is ignored.
 
 #![cfg(target_os = "linux")]
 
@@ -89,17 +87,18 @@ impl LogFormat {
     }
 }
 
-/// Build an [`EnvFilter`] with `default_level` (the configured
-/// `[monitoring.logging] level`) as the source of truth and `BRAIN_LOG`
-/// as the single runtime override. `RUST_LOG` is intentionally ignored
-/// so there is exactly one way to set the level.
-fn build_filter(default_level: &str) -> EnvFilter {
-    if let Ok(s) = std::env::var("BRAIN_LOG") {
-        if let Ok(f) = EnvFilter::try_new(s) {
-            return f;
-        }
-    }
-    EnvFilter::new(default_level)
+/// Default levels for third-party crates, applied beneath the operator's
+/// `[monitoring.logging] level`. An operator directive naming the same crate wins.
+const THIRD_PARTY_DIRECTIVES: &[&str] = &["hnsw_rs=warn"];
+
+fn build_filter(level: &str) -> EnvFilter {
+    let defaults = THIRD_PARTY_DIRECTIVES.join(",");
+    EnvFilter::new(format!("{defaults},{level}"))
+}
+
+fn json_output(
+) -> fmt::Layer<Registry, fmt::format::JsonFields, fmt::format::Format<fmt::format::Json>> {
+    fmt::layer().with_target(true).json().with_span_list(true)
 }
 
 /// Assemble the reconfigurable *output* layer: a formatter (compact or JSON)
@@ -109,7 +108,7 @@ fn build_filter(default_level: &str) -> EnvFilter {
 fn build_output(format: LogFormat, otel: Option<OtelLayer>) -> BoxedLayer {
     let fmt_layer: BoxedLayer = match format {
         LogFormat::Compact => Box::new(fmt::layer().with_target(true)),
-        LogFormat::Json => Box::new(fmt::layer().with_target(true).json()),
+        LogFormat::Json => Box::new(json_output()),
     };
     let mut layers: Vec<BoxedLayer> = vec![fmt_layer];
     if let Some(o) = otel {
@@ -133,7 +132,7 @@ pub struct LoggingHandle {
 }
 
 /// Install the single global subscriber with reload handles. Defaults to a
-/// `compact` formatter at `info` (honoring `BRAIN_LOG`) so startup errors
+/// `compact` formatter at `info` so startup errors
 /// before config load are captured. Idempotent: only the first call wins;
 /// the returned handle reconfigures whichever subscriber is live.
 #[must_use = "reconfigure the returned handle after loading config, or logging stays at the compact/info default"]
@@ -176,9 +175,8 @@ impl LoggingHandle {
     /// logging knob safe to change on a live server: the `EnvFilter` layer
     /// is independent of the output layer, so swapping it never disturbs an
     /// already-attached trace exporter. `level` is a standard
-    /// `EnvFilter`/`RUST_LOG`-style directive (e.g. `debug`,
-    /// `brain=trace,info`). Honors the `BRAIN_LOG` override exactly as at
-    /// boot. Returns whether the reload applied.
+    /// `EnvFilter` directive (e.g. `debug`, `info,brain_server=trace`).
+    /// Returns whether the reload applied.
     pub fn set_level(&self, level: &str) -> bool {
         let applied = self.filter.reload(build_filter(level)).is_ok();
         info!(level = %level, applied, "log level reloaded live");
@@ -225,8 +223,80 @@ impl LoggingHandle {
 }
 
 #[cfg(test)]
+mod capture {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::{self, Write};
+    use std::sync::OnceLock;
+    use tracing_subscriber::filter::LevelFilter;
+
+    static SUBSCRIBER: OnceLock<()> = OnceLock::new();
+
+    thread_local! {
+        static BUFFER: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+
+    struct CaptureWriter;
+
+    impl Write for CaptureWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            BUFFER.with_borrow_mut(|buffer| {
+                if let Some(buffer) = buffer {
+                    buffer.extend_from_slice(bytes);
+                }
+            });
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Captures this thread's INFO-and-above events emitted by `emit`.
+    pub fn capture_json(emit: impl FnOnce()) -> Vec<serde_json::Value> {
+        SUBSCRIBER.get_or_init(|| {
+            let subscriber = tracing_subscriber::registry()
+                .with(json_output().with_writer(|| CaptureWriter))
+                .with(LevelFilter::INFO);
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("capture_json installs the test process's only global subscriber");
+        });
+
+        BUFFER.with_borrow_mut(|buffer| *buffer = Some(Vec::new()));
+        emit();
+        let bytes = BUFFER.with_borrow_mut(|buffer| buffer.take().expect("capture buffer"));
+        std::str::from_utf8(&bytes)
+            .expect("UTF-8 log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSON log line"))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+pub use capture::capture_json;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_json_encodes_lists_as_strings_and_optional_numbers_when_present() {
+        let events = capture_json(|| {
+            let worker_names = ["checkpoint", "compaction"];
+            tracing::info!(
+                worker_names = %worker_names.join(","),
+                cores = Some(15_u64),
+                available_memory_bytes = None::<u64>,
+                "structured fields"
+            );
+        });
+        let fields = &events[0]["fields"];
+        assert_eq!(fields["worker_names"], "checkpoint,compaction");
+        assert_eq!(fields["cores"], 15);
+        assert!(fields.get("available_memory_bytes").is_none());
+    }
 
     #[test]
     fn parse_compact_is_default() {
@@ -247,6 +317,21 @@ mod tests {
         assert_eq!(fmt, LogFormat::Compact);
         assert!(warn.is_some(), "unknown format must surface a warning");
         assert!(warn.unwrap().contains("yaml"));
+    }
+
+    #[test]
+    fn third_party_noise_is_filtered_unless_explicitly_enabled() {
+        for (level, hnsw_info_enabled) in [("info", false), ("info,hnsw_rs=info", true)] {
+            let subscriber = Registry::default().with(build_filter(level));
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(tracing::enabled!(target: "brain_server", tracing::Level::INFO));
+                assert!(tracing::enabled!(target: "hnsw_rs::hnsw", tracing::Level::WARN));
+                assert_eq!(
+                    tracing::enabled!(target: "hnsw_rs::hnsw", tracing::Level::INFO),
+                    hnsw_info_enabled,
+                );
+            });
+        }
     }
 
     #[test]

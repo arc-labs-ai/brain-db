@@ -205,26 +205,27 @@ async fn start_admin_with_shards(n_shards: usize) -> Bringup {
 
 /// Single-shot GET. Returns (status_code, body).
 async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
+    let (code, _, body) = http_request(addr, "GET", path).await;
+    (code, body)
+}
+
+/// Single-shot public request. Returns status, headers and body.
+async fn http_request(addr: SocketAddr, method: &str, path: &str) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
-    let req = format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");
+    let req = format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.expect("send");
     stream.flush().await.expect("flush");
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.expect("read");
-    let response = String::from_utf8_lossy(&buf).into_owned();
-    // Parse status code from the first line.
-    let first_line = response.lines().next().unwrap_or("");
-    let code = first_line
-        .split(' ')
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    // Split off the body after the first blank line.
-    let body = response
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_owned())
-        .unwrap_or_default();
-    (code, body)
+    let response = std::str::from_utf8(&buf).expect("UTF-8 response");
+    let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+    let code = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("HTTP status code");
+    (code, headers.to_owned(), body.to_owned())
 }
 
 /// Admin bearer token configured by `config::Config::for_tests`. Every
@@ -270,12 +271,57 @@ async fn http_send(addr: SocketAddr, method: &str, path: &str) -> (u16, String) 
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn healthz_returns_ok() {
+async fn healthz_reports_liveness_with_no_shards() {
     let server = start_admin_only().await;
-    let (code, body) = http_get(server.admin_addr, "/healthz").await;
-    assert_eq!(code, 200);
-    assert_eq!(body.trim(), "ok");
+    let body = health_probe(server.admin_addr, "/healthz", 200).await;
+    assert_eq!(body["status"], "pass");
+    assert_eq!(body["releaseId"], env!("CARGO_PKG_VERSION"));
     server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readyz_reports_serving_shards() {
+    let shard_count = 1;
+    let server = start_admin_with_shards(shard_count).await;
+    let body = health_probe(server.admin_addr, "/readyz", 200).await;
+    assert_eq!(body["status"], "pass");
+    let check = &body["checks"]["shards:alive"][0];
+    assert_eq!(check["observedValue"], shard_count);
+    assert_eq!(check["status"], "pass");
+    assert!(body.get("output").is_none());
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readyz_fails_with_no_shards() {
+    let server = start_admin_only().await;
+    let body = health_probe(server.admin_addr, "/readyz", 503).await;
+    assert_eq!(body["status"], "fail");
+    assert_eq!(body["checks"]["shards:alive"][0]["status"], "fail");
+    assert_eq!(body["output"], "no shards");
+    server.stop().await;
+}
+
+async fn health_probe(addr: SocketAddr, path: &str, expected_status: u16) -> serde_json::Value {
+    let (code, headers, body) = http_request(addr, "GET", path).await;
+    assert_eq!(code, expected_status);
+    assert_health_headers(&headers);
+
+    let (code, headers, head_body) = http_request(addr, "HEAD", path).await;
+    assert_eq!(code, expected_status);
+    assert_health_headers(&headers);
+    assert!(head_body.is_empty());
+
+    serde_json::from_str(&body).expect("health response JSON")
+}
+
+fn assert_health_headers(headers: &str) {
+    assert!(headers
+        .lines()
+        .any(|line| line.eq_ignore_ascii_case("content-type: application/health+json")));
+    assert!(headers
+        .lines()
+        .any(|line| line.eq_ignore_ascii_case("cache-control: no-store")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

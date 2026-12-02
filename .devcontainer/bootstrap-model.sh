@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 #
-# Download the models Brain refuses to start without:
+# Download the NER and reranker models:
 #
-#   1. Embedding model — BGE-small-en-v1.5
-#   2. NER model       — urchade/gliner_small-v2.1 (zero-shot NER,
+#   1. NER model       — urchade/gliner_small-v2.1 (zero-shot NER,
 #                        DeBERTa-v3-small backbone)
-#   3. Reranker        — BAAI/bge-reranker-base (cross-encoder,
+#   2. Reranker        — BAAI/bge-reranker-base (cross-encoder,
 #                        BertForSequenceClassification, num_labels=1)
 #                        — drives the W2.2 rerank pass
 #
@@ -13,20 +12,12 @@
 # qnames, passed per `predict()` call. No per-schema retraining,
 # no OntoNotes relabel layer.
 #
-# brain-server refuses to start without all three on disk: the
-# embedder and NER are always required, and the reranker is required
-# whenever `[rerank] enabled = true` — which is the default. An
-# enabled-but-missing reranker is a hard spawn failure, so this script
-# fetches it by default. Operators who set `[rerank] enabled = false`
-# skip the ~1.1 GiB download with --no-rerank. This is the one-line
-# bootstrap for new operators and dev containers.
+# brain-server requires the NER model on disk. An enabled reranker
+# requires its model on disk or the shard refuses to start. This script
+# downloads both by default; --no-rerank downloads only NER for
+# configurations with `[rerank] enabled = false`.
 #
 # What it places where:
-#
-#   $XDG_DATA_HOME/brain/models/bge-small-en-v1.5/
-#                          ├── config.json
-#                          ├── tokenizer.json
-#                          └── model.safetensors      (~130 MiB)
 #
 #   $XDG_DATA_HOME/brain/models/gliner-small-v2.1/
 #                          ├── pytorch_model.bin      (~611 MiB, fp32 pickle; loaded by candle)
@@ -42,20 +33,16 @@
 #
 #   ($XDG_DATA_HOME defaults to $HOME/.local/share)
 #
-# Override destinations with $BRAIN_EMBED_MODEL_DIR,
-# $BRAIN_NER_MODEL_PATH, and $BRAIN_RERANK_MODEL_DIR respectively.
-# When set, brain-server uses the env value verbatim — no XDG
-# resolution. When unset (the common case) brain-server auto-
-# discovers each model at the XDG default location, so the typical
-# operator flow is: run this script once, then start the server
-# with no env vars at all.
+# Override destinations with $BRAIN_NER_MODEL_PATH and
+# $BRAIN_RERANK_MODEL_DIR respectively. When set, brain-server uses
+# the env value verbatim; otherwise it discovers these models at
+# their XDG default locations.
 #
 # Usage:
-#   ./.devcontainer/bootstrap-model.sh                  # embed + ner + reranker (default)
-#   ./.devcontainer/bootstrap-model.sh --only embed     # embedding only
+#   ./.devcontainer/bootstrap-model.sh                  # NER + reranker (default)
 #   ./.devcontainer/bootstrap-model.sh --only ner       # NER only
 #   ./.devcontainer/bootstrap-model.sh --only rerank    # reranker only
-#   ./.devcontainer/bootstrap-model.sh --no-rerank      # embed + ner; skip the ~1.1 GiB reranker
+#   ./.devcontainer/bootstrap-model.sh --no-rerank      # NER only; skip the ~1.1 GiB reranker
 #   ./.devcontainer/bootstrap-model.sh --force          # re-download even if files exist
 #   ./.devcontainer/bootstrap-model.sh --verify         # check existing files; no download
 
@@ -65,28 +52,6 @@ set -euo pipefail
 # Model configuration. Each model is a named scope; selecting which
 # scopes to process happens via --only.
 # ---------------------------------------------------------------------------
-
-configure_embed() {
-  MODEL_KEY="embed"
-  MODEL_REPO="BAAI/bge-small-en-v1.5"
-  MODEL_NAME="bge-small-en-v1.5"
-  HF_BASE="https://huggingface.co/${MODEL_REPO}/resolve/main"
-  FILES_REMOTE=(config.json tokenizer.json model.safetensors)
-  FILES_VERIFY=("${FILES_REMOTE[@]}")
-  WEIGHT_FLOOR=10000000
-
-  if [[ -n "${BRAIN_EMBED_MODEL_DIR:-}" ]]; then
-    DEST="${BRAIN_EMBED_MODEL_DIR}"
-  elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
-    DEST="${XDG_DATA_HOME}/brain/models/${MODEL_NAME}"
-  else
-    DEST="${HOME}/.local/share/brain/models/${MODEL_NAME}"
-  fi
-
-  ENV_NAME="BRAIN_EMBED_MODEL_DIR"
-  ENV_VALUE="${BRAIN_EMBED_MODEL_DIR:-}"
-  POST_STEP=""
-}
 
 configure_rerank() {
   MODEL_KEY="rerank"
@@ -161,14 +126,14 @@ while [[ $i -lt $# ]]; do
     --only)
       i=$((i + 1))
       if [[ $i -ge $# ]]; then
-        echo "error: --only requires an argument (embed | ner | rerank)" >&2
+        echo "error: --only requires an argument (ner | rerank)" >&2
         exit 2
       fi
       ONLY="${args[$i]}"
       case "$ONLY" in
-        embed|ner|rerank) ;;
+        ner|rerank) ;;
         *)
-          echo "error: --only must be 'embed', 'ner', or 'rerank', got: $ONLY" >&2
+          echo "error: --only must be 'ner' or 'rerank', got: $ONLY" >&2
           exit 2
           ;;
       esac
@@ -187,12 +152,9 @@ while [[ $i -lt $# ]]; do
 done
 
 SCOPES=()
-if [[ -z "$ONLY" || "$ONLY" == "embed" ]];  then SCOPES+=(embed);  fi
 if [[ -z "$ONLY" || "$ONLY" == "ner" ]];    then SCOPES+=(ner);    fi
-# The reranker is on by default — the server's `[rerank]` section
-# defaults to enabled, and an enabled-but-missing reranker is a hard
-# spawn failure. --no-rerank skips the ~1.1 GiB download for operators
-# who set `[rerank] enabled = false`; --only rerank fetches just it.
+# Download the reranker by default. --no-rerank selects NER only;
+# --only rerank selects the reranker alone.
 if [[ "$ONLY" == "rerank" ]] || { [[ -z "$ONLY" ]] && [[ "$EXCLUDE_RERANK" -eq 0 ]]; }; then
   SCOPES+=(rerank)
 fi
@@ -390,10 +352,10 @@ download_scope() {
     fi
   done
 
-  # For embed + rerank scopes, sanity-check the safetensors file
+  # For the reranker, sanity-check the safetensors file
   # directly. For NER (GLiNER), the weight check happens after
   # the finalise step (pulls a pickle + tokenizer).
-  if [[ "${MODEL_KEY}" == "embed" || "${MODEL_KEY}" == "rerank" ]]; then
+  if [[ "${MODEL_KEY}" == "rerank" ]]; then
     local weight_size
     weight_size=$(file_size "${DEST}/model.safetensors")
     if [[ "${weight_size}" -lt "${WEIGHT_FLOOR}" ]]; then

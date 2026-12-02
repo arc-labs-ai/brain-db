@@ -8,8 +8,7 @@
 //! - [`build_admin`] — all 34 `/v1/*` route registrations.
 //!   Operationally sensitive (audit log, snapshots, worker control,
 //!   config). Bound to `admin_addr` — loopback in the shipped config.
-//! - [`build_unified`] — both of the above on one router (37
-//!   registrations). Test-only.
+//! - [`build_unified`] — both of the above on one router. Test-only.
 //!
 //! `with_state` and `with_state_prefix` hide the `Arc::clone`
 //! boilerplate that state injection requires when the router has no
@@ -23,17 +22,16 @@ use http::{Method, Request, Response};
 use hyper::body::Incoming;
 
 use crate::admin::handlers::{
-    api_keys, audit, backfill, bounds, config, diagnostics, erasure, extract, healthz, memory,
-    metrics, readyz, rebuild, schema, shard, snapshot, space, worker,
+    api_keys, audit, backfill, bounds, config, diagnostics, erasure, extract,
+    health::{healthz, readyz},
+    memory, metrics, rebuild, schema, shard, snapshot, space, worker,
 };
 use crate::admin::AdminState;
 
 /// `/healthz` + `/readyz` + `/metrics`. Operator-safe to expose.
-/// Three route registrations.
+/// The health probes serve GET and HEAD.
 pub fn build_public(state: Arc<AdminState>) -> Router<Incoming> {
-    let r = Router::new();
-    let r = r.get("/healthz", healthz::handle);
-    let r = with_state(r, Method::GET, "/readyz", state.clone(), readyz::handle);
+    let r = attach_health_probes(Router::new(), state.clone());
     with_state(r, Method::GET, "/metrics", state, metrics::handle)
 }
 
@@ -47,18 +45,16 @@ pub fn build_admin(state: Arc<AdminState>) -> Router<Incoming> {
 /// Test-only: register everything on one router. Production uses two
 /// separate routers via [`build_public`] + [`build_admin`].
 pub fn build_unified(state: Arc<AdminState>) -> Router<Incoming> {
-    let r = Router::new();
+    attach_v1_routes(build_public(state.clone()), state)
+}
 
-    // ──────── /healthz — string OK, no state ───────────────────────────
-    let r = r.get("/healthz", healthz::handle);
-
-    // ──────── /readyz — shard-liveness readiness probe ─────────────────
+/// Register the liveness and shard readiness probes.
+fn attach_health_probes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incoming> {
+    let r = r
+        .get("/healthz", healthz::handle)
+        .route(Method::HEAD, "/healthz", healthz::handle);
     let r = with_state(r, Method::GET, "/readyz", state.clone(), readyz::handle);
-
-    // ──────── /metrics — Prometheus text exposition ────────────────────
-    let r = with_state(r, Method::GET, "/metrics", state.clone(), metrics::handle);
-
-    attach_v1_routes(r, state)
+    with_state(r, Method::HEAD, "/readyz", state, readyz::handle)
 }
 
 /// True iff `req` presents the operator admin secret as

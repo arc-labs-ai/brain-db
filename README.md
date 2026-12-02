@@ -80,25 +80,42 @@ JSON contract and is open source.
 
 ## Running it
 
+From the `brain-db` checkout, use Docker Compose 2.24 or later:
+
 ```bash
 cp .env.example .env     # then fill in the two required values below
-docker compose up -d
+docker compose up -d --build brain
 ```
+
+Compose passes the full `.env` to Brain. For a published image and the
+configuration load order, see [Deploying Brain](DEPLOY.md).
 
 ```bash
 curl -fsS http://127.0.0.1:9091/healthz   # liveness
 curl -fsS http://127.0.0.1:9091/readyz    # 200 once every shard serves
 ```
 
-### Two variables are required before it will boot
+### Required settings at startup
 
-Both are `:?`-guarded in `docker-compose.yml`, so compose refuses to start
-without them. Neither has a default worth guessing.
+The stock Compose launch requires `BRAIN__ADMIN__TOKEN` and
+`BRAIN_EMBED_OPENAI_KEY` in `.env`. The server checks the following settings
+before any startup side effects and reports every missing setting in one error.
 
-| Variable | Why it is required |
+| Setting | How to supply it |
 |---|---|
-| `BRAIN__ADMIN__TOKEN` | Gates every `/v1/*` admin route as `Authorization: Bearer`. The admin listener **refuses to start** without it rather than coming up unauthenticated. |
-| `BRAIN_EMBED_OPENAI_KEY` | The deployment's embedding key. The first boot embeds three frozen probe inputs and binds the data set to the vector space they measure. A throttled or absent key fails the boot, because an arena bound to a guess would accept another model's vectors for the life of the data set. |
+| `[admin] token` | Set a nonblank token in TOML or through `BRAIN__ADMIN__TOKEN`. Every `/v1/*` admin route requires it as a bearer token. |
+| Embedding API key | Set the nonblank variable named by `[embedder] key_env` (typically `BRAIN_EMBED_OPENAI_KEY`), or configure a readable, nonempty file with `[embedder] key_file`. |
+
+On first boot, Brain embeds three frozen probe inputs and binds the data set
+to the vector space they measure. Startup fails if the probe is throttled or
+otherwise unsuccessful.
+
+Compiled defaults have the lowest priority, followed by the selected TOML
+and then nonblank `BRAIN__` overrides. The TOML path comes from `--config`,
+then `BRAIN_CONFIG`, then `config/dev.toml`. Empty and whitespace-only
+`BRAIN__` values count as unset. Unknown `BRAIN__` keys cause an error
+naming the variable. Launchers pass `.env` values into the process
+environment. The server never reads `.env` directly.
 
 The embedding endpoint itself is declared in `[embedder]` — the vendor, a proxy
 or gateway, or a local vLLM or Ollama. Whatever answers there must answer the
@@ -489,7 +506,8 @@ just docker-up            # builds the image, starts the container, runs post-cr
 just docker-shell         # bash inside it
 ```
 
-Inside the container:
+Inside the container, export `BRAIN__ADMIN__TOKEN` and
+`BRAIN_EMBED_OPENAI_KEY` before starting the server.
 
 ```bash
 just verify                                               # fmt-check + build + clippy -D warnings + test + check-skills
@@ -497,8 +515,8 @@ cargo run --bin brain-server -- --config config/dev.toml
 
 curl -s http://127.0.0.1:9091/readyz                      # 200 when all shards serve
 curl -s http://127.0.0.1:9091/metrics | grep '^brain_'
-curl -s -H "Authorization: Bearer dev-admin-token" \
-     http://127.0.0.1:9092/v1/shards                      # admin plane ([admin] token in dev.toml)
+curl -s -H "Authorization: Bearer ${BRAIN__ADMIN__TOKEN}" \
+     http://127.0.0.1:9092/v1/shards                      # admin plane
 ```
 
 `just test` runs [`cargo-nextest`](https://nexte.st) plus doctests. Some tests

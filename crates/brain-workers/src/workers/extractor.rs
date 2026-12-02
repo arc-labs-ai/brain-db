@@ -368,7 +368,7 @@ impl ExtractorWorker {
     /// Wire the resolver's tier-3b embedding path. Without this call
     /// the resolver runs without HNSW + embedder and never returns
     /// `ResolutionTier::Embedding`. Production shards always set this
-    /// from their per-shard `EntityHnswIndex` + the shared BGE
+    /// from their per-shard `EntityHnswIndex` + the shared embedder
     /// dispatcher; tests opt out by leaving the bundle unset.
     #[must_use]
     pub fn with_embed_deps(mut self, deps: EmbeddingDeps) -> Self {
@@ -6008,9 +6008,9 @@ fn embed_predicate_if_absent(
 
 /// Cosine floor for embedding-based predicate consolidation.
 ///
-/// BGE-small places ANTONYMS close in embedding space: `reports_to`↔
-/// `manages`, `likes`↔`dislikes`, `parent_of`↔`child_of` sit around cosine
-/// 0.85–0.90. Merging any of those would be a correctness disaster — it
+/// Embedding models can place antonyms close in embedding space:
+/// `reports_to`↔`manages`, `likes`↔`dislikes`, `parent_of`↔`child_of`.
+/// Merging any of those would be a correctness disaster — it
 /// makes "who does X report to" and "who does X manage" return the same
 /// answer. The floor is therefore deliberately high: it should catch only
 /// morphological / near-identical surface variants (`keen_on`/`keen_about`),
@@ -8515,7 +8515,7 @@ mod tests {
 
     /// A unit vector at angle `theta` (radians) in the x/y plane, padded with
     /// zeros — a compact way to hand-set an exact cosine between two vectors
-    /// (cos of the angle between them) without shipping real BGE outputs.
+    /// (cos of the angle between them) without calling the embedding endpoint.
     fn unit_at(theta: f32) -> Vec<f32> {
         vec![theta.cos(), theta.sin(), 0.0]
     }

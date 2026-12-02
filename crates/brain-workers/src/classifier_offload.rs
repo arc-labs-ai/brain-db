@@ -23,6 +23,7 @@
 use std::sync::Arc;
 
 use brain_extractors::{ClassifiedBatchFuture, ClassifierModel, ClassifierOffload, ExtractorError};
+use tracing::Instrument;
 
 /// Runs the classifier's batched forward pass on glommio's blocking pool,
 /// leaving the shard's reactor free to answer requests while it runs.
@@ -40,7 +41,7 @@ impl ClassifierOffload for GlommioClassifierOffload {
         labels: Vec<String>,
     ) -> ClassifiedBatchFuture {
         let (tx, rx) = flume::bounded(1);
-        glommio::spawn_local(async move {
+        let classify = async move {
             let classified = glommio::executor()
                 .spawn_blocking(move || {
                     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -52,8 +53,8 @@ impl ClassifierOffload for GlommioClassifierOffload {
                 })
                 .await;
             let _ = tx.send_async(classified).await;
-        })
-        .detach();
+        };
+        glommio::spawn_local(classify.in_current_span()).detach();
 
         Box::pin(async move {
             rx.recv_async().await.unwrap_or_else(|_| {

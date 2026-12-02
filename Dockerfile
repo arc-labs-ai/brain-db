@@ -54,13 +54,15 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+fp16"
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 
+ARG GIT_COMMIT
+
 # BuildKit cache mounts keep ~/.cargo and target/ across image rebuilds.
 # Final binaries must be copied OUT of the cached target/ before the mount
 # is unmounted, otherwise they vanish.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
-    cargo build --release \
+    GIT_COMMIT="$GIT_COMMIT" cargo build --release \
         -p brain-server \
         ${CARGO_FEATURES:+--features ${CARGO_FEATURES}} \
  && mkdir -p /out \
@@ -166,7 +168,7 @@ COPY --from=model --chown=brain:brain /models /opt/brain/models
 USER brain
 WORKDIR /var/lib/brain
 
-# Data plane (binary wire protocol) + public HTTP (/healthz + /metrics).
+# Data plane (binary wire protocol) + public HTTP (/healthz, /readyz, /metrics).
 # `admin_addr` (default 9092 — /v1/* routes) is loopback-only by
 # config and is not EXPOSEd: reach it via `docker exec brain ...`.
 EXPOSE 8080 9091
@@ -186,8 +188,6 @@ VOLUME ["/var/lib/brain/data", "/var/lib/brain/destruction-log"]
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/brain-server"]
 CMD ["--config", "/etc/brain/config.toml"]
 
-# Probes the HTTP server on the metrics port. /healthz is the
-# canonical liveness signal (spec §14/02). Tunables below match
-# the production guide; override in compose / k8s if needed.
+# /readyz on the public HTTP port gates container health on shard readiness.
 HEALTHCHECK --interval=10s --timeout=3s --start-period=30s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:9091/healthz || exit 1
+    CMD curl -fsS http://127.0.0.1:9091/readyz || exit 1

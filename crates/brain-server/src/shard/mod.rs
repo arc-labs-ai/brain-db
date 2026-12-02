@@ -123,7 +123,7 @@ use self::adapters::{
 use flume::{Receiver, Sender};
 use glommio::{ExecutorJoinHandle, LocalExecutorBuilder, Placement, PoolPlacement};
 use redb::ReadableTable;
-use tracing::{error, info, warn, Instrument as _};
+use tracing::{debug, error, info, warn, Instrument as _};
 
 // ---------------------------------------------------------------------------
 // Request type.
@@ -585,7 +585,8 @@ pub struct ShardSpawnConfig {
     pub confidence_sweep: ConfidenceSweepSpawnConfig,
     /// LLM extractor response-cache TTL sweep cadence.
     pub llm_cache_sweep: LlmCacheSweepSpawnConfig,
-    /// Extractor pipeline tuning (resolver / classifier / HyPE).
+    classifier: ShardClassifier,
+    /// Extractor pipeline tuning (resolver / HyPE).
     pub extractor_tuning: ExtractorTuningSpawnConfig,
     /// Index-pipeline tuning (tantivy commit cadence).
     pub index: IndexSpawnConfig,
@@ -910,25 +911,31 @@ impl Default for LlmCacheSweepSpawnConfig {
     }
 }
 
-/// Knobs ferried from `Config.extractors.resolver` + `.classifier` +
-/// `.hype` into the spawn path. Tunes the extractor pipeline's
-/// resolution / classification / HyPE behaviour.
+/// A classifier and the configuration reported for that model.
+#[derive(Clone, Default)]
+pub struct ShardClassifier {
+    config: brain_extractors::ClassifierConfig,
+    model: Option<Arc<dyn brain_extractors::ClassifierModel>>,
+}
+
+impl ShardClassifier {
+    /// Bundle a loaded model with its diagnostic configuration.
+    pub fn new(
+        config: brain_extractors::ClassifierConfig,
+        model: Arc<dyn brain_extractors::ClassifierModel>,
+    ) -> Self {
+        Self {
+            config,
+            model: Some(model),
+        }
+    }
+}
+
+/// Knobs for entity resolution and HyPE generation.
 #[derive(Clone, Debug)]
 pub struct ExtractorTuningSpawnConfig {
     /// Tier-3 entity-resolution cosine floor.
     pub resolver_embed_threshold: f32,
-    /// Explicit NER model directory override (`None` → XDG discovery).
-    pub classifier_model_path: Option<String>,
-    /// GLiNER post-sigmoid acceptance threshold.
-    pub classifier_threshold: f32,
-    /// Whether a missing classifier model is fatal.
-    ///
-    /// `true` on the real boot path (`main.rs`): a brain-server that starts is
-    /// one that extracts at full strength, and a missing model is loud rather
-    /// than inferable from one INFO line. `false` by default so tests can spawn
-    /// shards without the ~590MB GLiNER weights on disk — they exercise the
-    /// pattern tier, not the classifier.
-    pub classifier_required: bool,
     /// Hypothetical questions generated per memory at write time.
     pub hype_num_questions: usize,
 }
@@ -937,9 +944,6 @@ impl Default for ExtractorTuningSpawnConfig {
     fn default() -> Self {
         Self {
             resolver_embed_threshold: brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD,
-            classifier_model_path: None,
-            classifier_threshold: brain_extractors::classifier::DEFAULT_GLINER_THRESHOLD,
-            classifier_required: false,
             hype_num_questions: 6,
         }
     }
@@ -989,6 +993,7 @@ impl ShardSpawnConfig {
             ambiguity_resolver: AmbiguityResolverSpawnConfig::default(),
             confidence_sweep: ConfidenceSweepSpawnConfig::default(),
             llm_cache_sweep: LlmCacheSweepSpawnConfig::default(),
+            classifier: ShardClassifier::default(),
             extractor_tuning: ExtractorTuningSpawnConfig::default(),
             index: IndexSpawnConfig::default(),
             dispatcher,
@@ -1001,6 +1006,13 @@ impl ShardSpawnConfig {
             // needs writes to land attaches a source explicitly.
             key_sources: None,
         }
+    }
+
+    /// Attach the process-wide classifier.
+    #[must_use]
+    pub fn with_classifier(mut self, classifier: ShardClassifier) -> Self {
+        self.classifier = classifier;
+        self
     }
 
     /// Attach what supplies each namespace store's key sources.
@@ -2037,13 +2049,7 @@ impl ShardJoiner {
         let Some(h) = self.handle.take() else {
             return Ok(());
         };
-        match h.join() {
-            Ok(()) => {
-                info!(shard_id = self.shard_id, "shard joined cleanly");
-                Ok(())
-            }
-            Err(e) => Err(ShardError::Join(e.to_string())),
-        }
+        h.join().map_err(|e| ShardError::Join(e.to_string()))
     }
 }
 
@@ -2063,7 +2069,6 @@ impl Drop for ShardJoiner {
 // ---------------------------------------------------------------------------
 
 struct Shard {
-    shard_id: ShardId,
     /// `Rc<RefCell<…>>` so the shard's worker adapters — `ShardSnapshotSource`
     /// among them — can hold an
     /// independent handle into the same on-disk arena. The main loop's
@@ -2582,7 +2587,7 @@ impl Shard {
         let mut oldest_age_secs = 0u64;
         for store in self.ops.executor.stores.sweep_targets() {
             let Ok(rtxn) = store.read_txn().inspect_err(|e| {
-                warn!(shard_id = self.shard_id, error = %e, "extraction backlog read_txn failed");
+                warn!(error = %e, "extraction backlog read_txn failed");
             }) else {
                 continue;
             };
@@ -2591,7 +2596,7 @@ impl Shard {
                 brain_metadata::EXTRACTION_BACKLOG_SCAN_CAP,
             )
             .inspect_err(|e| {
-                warn!(shard_id = self.shard_id, error = %e, "extraction backlog read failed");
+                warn!(error = %e, "extraction backlog read failed");
             }) else {
                 continue;
             };
@@ -2669,12 +2674,7 @@ impl Shard {
             T::EntityHnsw => {
                 let start = std::time::Instant::now();
                 let stores = self.tenant_stores()?;
-                let entries = rebuild::rebuild_entity_hnsw(
-                    &self.entity_hnsw,
-                    &stores,
-                    embedder,
-                    self.shard_id,
-                )?;
+                let entries = rebuild::rebuild_entity_hnsw(&self.entity_hnsw, &stores, embedder)?;
                 Ok(RebuildReport {
                     entries,
                     elapsed_ms: start.elapsed().as_millis() as u64,
@@ -2683,7 +2683,7 @@ impl Shard {
             T::HypeHnsw => {
                 let start = std::time::Instant::now();
                 let stores = self.tenant_stores()?;
-                let entries = rebuild::rebuild_hype_hnsw(&self.hype_hnsw, &stores, self.shard_id)?;
+                let entries = rebuild::rebuild_hype_hnsw(&self.hype_hnsw, &stores)?;
                 Ok(RebuildReport {
                     entries,
                     elapsed_ms: start.elapsed().as_millis() as u64,
@@ -2695,7 +2695,6 @@ impl Shard {
                 let entries = rebuild::rebuild_statement_question_hnsw(
                     &self.statement_question_hnsw,
                     &stores,
-                    self.shard_id,
                 )?;
                 Ok(RebuildReport {
                     entries,
@@ -2710,17 +2709,11 @@ impl Shard {
                 // indexes intact (each target swaps atomically).
                 entries += self.do_rebuild_memory().await?.entries;
                 let stores = self.tenant_stores()?;
-                entries += rebuild::rebuild_entity_hnsw(
-                    &self.entity_hnsw,
-                    &stores,
-                    embedder,
-                    self.shard_id,
-                )?;
-                entries += rebuild::rebuild_hype_hnsw(&self.hype_hnsw, &stores, self.shard_id)?;
+                entries += rebuild::rebuild_entity_hnsw(&self.entity_hnsw, &stores, embedder)?;
+                entries += rebuild::rebuild_hype_hnsw(&self.hype_hnsw, &stores)?;
                 entries += rebuild::rebuild_statement_question_hnsw(
                     &self.statement_question_hnsw,
                     &stores,
-                    self.shard_id,
                 )?;
                 Ok(RebuildReport {
                     entries,
@@ -2820,7 +2813,6 @@ impl Shard {
                 Ok(rows) => entries += rows,
                 Err(error) => {
                     tracing::error!(
-                        shard_id = self.shard_id,
                         namespace = namespace.raw(),
                         %error,
                         "namespace lexical rebuild failed; remaining namespaces still run",
@@ -2834,7 +2826,6 @@ impl Shard {
             return Err(error);
         }
         tracing::info!(
-            shard_id = self.shard_id,
             ?target,
             entries,
             elapsed_ms = start.elapsed().as_millis() as u64,
@@ -3087,10 +3078,9 @@ static FANOUT_LAGGED_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// bump the process-global counter and emit a warning. Called from the
 /// per-shard fanout task's `Lagged` arm instead of silently continuing, so a
 /// dropped event is always at least logged and counted.
-fn record_fanout_lag(shard_id: ShardId, skipped: u64) {
+fn record_fanout_lag(skipped: u64) {
     FANOUT_LAGGED_EVENTS.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
     warn!(
-        shard_id,
         skipped,
         "shard fanout lagged: broadcast subscriber dropped events; live subscribers see an LSN gap and must resync"
     );
@@ -3102,24 +3092,15 @@ fn fanout_lagged_events() -> u64 {
     FANOUT_LAGGED_EVENTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Interpret the WAL-readiness signal the shard executor closure sends back
-/// after it opens (or fails to open) its WAL.
-///
-/// - `Ok(Ok(()))` — WAL open; the shard is building the rest of its stack.
-/// - `Ok(Err(e))` — WAL IO failure; the closure returned early. Surfaced as
-///   [`ShardError::WalInit`] so the spawn fails fast instead of serving a
-///   dead shard.
-/// - `Err(_)` — the sender was dropped before signalling: the executor
-///   thread exited or unwound (e.g. an earlier in-closure `.expect()`
-///   panicked) before reaching WAL init. Also a dead shard, so fail the spawn.
-fn interpret_wal_ready(
+/// Require the executor to complete initialization and report any WAL IO failure.
+fn interpret_shard_ready(
     signal: Result<Result<(), WalError>, flume::RecvError>,
 ) -> Result<(), ShardError> {
     match signal {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(ShardError::WalInit(err)),
         Err(_) => Err(ShardError::Spawn(
-            "shard executor exited before WAL init completed".to_string(),
+            "shard executor exited before becoming ready".to_string(),
         )),
     }
 }
@@ -3214,7 +3195,7 @@ fn reconcile_namespace_catalog(shard_root: &Path, metadata: &MetadataDb) -> Resu
             source: std::io::Error::other(error.to_string()),
         }
     })?;
-    info!(
+    debug!(
         namespaces = reconciled.len(),
         "namespace catalog reconciled with the metadata store"
     );
@@ -3523,12 +3504,124 @@ impl RecoverySinks for ShardRecoverySinks {
 // Public spawn entry point
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct ShardBootSummary {
+    arena_capacity: u64,
+    arena_used: u64,
+    memory_hnsw: usize,
+    entity_hnsw: usize,
+    hype_hnsw: usize,
+    statement_hnsw: usize,
+    question_bridge: usize,
+    lexical_indexes: usize,
+    lexical_initialised: usize,
+    lexical_rebuilt: usize,
+    wal_replayed: u64,
+    wal_skipped: u64,
+    wal_discarded: u64,
+    next_lsn: u64,
+    workers: usize,
+    init_ms: u64,
+}
+
+enum BootIndex {
+    Entity,
+    Hype,
+    QuestionBridge,
+}
+
+impl ShardBootSummary {
+    fn record_wal(
+        &mut self,
+        report: Option<&brain_storage::recovery::RecoveryReport>,
+        next_lsn: u64,
+    ) {
+        if let Some(report) = report {
+            self.wal_replayed = report.records_replayed;
+            self.wal_skipped = report.records_skipped;
+            self.wal_discarded = report.records_discarded;
+        }
+        self.next_lsn = next_lsn;
+    }
+
+    fn record_arena(&mut self, arena: &ArenaFile, allocator: &SlotAllocator) {
+        self.arena_capacity = arena.capacity_slots();
+        self.arena_used = allocator.used_count();
+    }
+
+    fn record_lexical(&mut self, recovery: &tantivy_recovery::RecoverySummary) {
+        self.lexical_indexes = recovery.index_count();
+        self.lexical_initialised = recovery.initialised_count();
+        self.lexical_rebuilt = recovery.rebuilt_count();
+    }
+
+    fn record_runtime(&mut self, memory_hnsw: usize, statement_hnsw: usize, workers: usize) {
+        self.memory_hnsw = memory_hnsw;
+        self.statement_hnsw = statement_hnsw;
+        self.workers = workers;
+    }
+
+    fn finish(&mut self, init_started: std::time::Instant) {
+        self.init_ms = init_started.elapsed().as_millis() as u64;
+    }
+
+    fn record_index(&mut self, index: BootIndex, result: Result<usize, String>) {
+        let (name, count) = match index {
+            BootIndex::Entity => ("entity HNSW", &mut self.entity_hnsw),
+            BootIndex::Hype => ("HyPE HNSW", &mut self.hype_hnsw),
+            BootIndex::QuestionBridge => ("statement question-bridge", &mut self.question_bridge),
+        };
+        match result {
+            Ok(indexed) => *count = indexed,
+            Err(e) => {
+                error!(index = name, error = %e, "startup rebuild failed; capability degraded")
+            }
+        }
+    }
+
+    fn log_index_recovery(index: &str, rows: u64, reason: &dyn std::fmt::Display) {
+        if rows > 0 {
+            warn!(index, rows, %reason, "index recovery applied");
+        } else {
+            debug!(index, rows, %reason, "index recovery found no rows");
+        }
+    }
+
+    fn log(&self) {
+        info!(
+            arena_capacity = self.arena_capacity,
+            arena_used = self.arena_used,
+            memory_hnsw = self.memory_hnsw,
+            entity_hnsw = self.entity_hnsw,
+            hype_hnsw = self.hype_hnsw,
+            statement_hnsw = self.statement_hnsw,
+            question_bridge = self.question_bridge,
+            lexical_indexes = self.lexical_indexes,
+            lexical_initialised = self.lexical_initialised,
+            lexical_rebuilt = self.lexical_rebuilt,
+            wal_replayed = self.wal_replayed,
+            wal_skipped = self.wal_skipped,
+            wal_discarded = self.wal_discarded,
+            next_lsn = self.next_lsn,
+            workers = self.workers,
+            init_ms = self.init_ms,
+            "shard ready"
+        );
+    }
+}
+
 /// Open the shard's data directory + arena, then launch its `LocalExecutor`
 /// on a dedicated OS thread.
 pub fn spawn_shard(
     shard_id: ShardId,
     cfg: ShardSpawnConfig,
 ) -> Result<(ShardHandle, ShardJoiner), ShardError> {
+    let init_started = std::time::Instant::now();
+    let span = tracing::info_span!("shard", shard_id);
+    let _entered = span.enter();
+    let executor_span = span.clone();
+    let mut summary = ShardBootSummary::default();
+
     // ---- 1. Directory layout ------------------------------------------------
     //
     // `ensure_dirs` mkdir-p's the shard root, `wal/`, and
@@ -3547,8 +3640,7 @@ pub fn spawn_shard(
     // ---- 3. Arena open / create -------------------------------------------
     let arena_path = paths.arena();
     let mut arena = ArenaFile::open(&arena_path, shard_uuid, cfg.arena_initial_capacity_slots)?;
-    info!(
-        shard_id,
+    debug!(
         path = %arena_path.display(),
         capacity = arena.capacity_slots(),
         "arena opened"
@@ -3602,15 +3694,16 @@ pub fn spawn_shard(
             arena.bind_embedding_model(fp)?;
         }
     }
+    let fingerprint_hex =
+        |fp: [u8; 16]| -> String { fp.iter().map(|byte| format!("{byte:02x}")).collect() };
     match embedding_model_fp_active {
         Some(fp) if fp == loaded_model_fp => {
-            info!(shard_id, embedding_model_fp = ?fp, "shard embedding model");
+            debug!(embedding_model_fp = %fingerprint_hex(fp), "shard embedding model");
         }
         Some(fp) => {
             error!(
-                shard_id,
-                stored_embedding_model_fp = ?fp,
-                loaded_embedding_model_fp = ?loaded_model_fp,
+                stored_embedding_model_fp = %fingerprint_hex(fp),
+                loaded_embedding_model_fp = %fingerprint_hex(loaded_model_fp),
                 "loaded embedding model is not the one this shard's vectors came from; every \
                  vector-bearing write and every semantic query will be refused until the \
                  original model is restored or the data set is re-ingested"
@@ -3643,7 +3736,6 @@ pub fn spawn_shard(
             None => {
                 tracing::error!(
                     target: "brain_server::shard",
-                    shard_id,
                     "no key material is configured: this shard provisions no space, \
                      mints no key and serves no entity graph. Set [keystore] dir and \
                      [keystore] replica_dir.",
@@ -3679,24 +3771,26 @@ pub fn spawn_shard(
         // the same.
         let sinks = ShardRecoverySinks::new(stores.clone());
         let (report, alloc) = recover(&mut arena, &wal_dir, shard_uuid, &sinks)?;
-        info!(
-            shard_id,
+        debug!(
             records_replayed = report.records_replayed,
             records_skipped = report.records_skipped,
             records_discarded = report.records_discarded,
             next_lsn = report.next_lsn,
-            tail_segment_seq = ?report.tail.map(|tail| tail.segment_seq),
-            tail_offset = ?report.tail.map(|tail| tail.offset),
+            tail_segment_seq = report.tail.map(|tail| tail.segment_seq),
+            tail_offset = report.tail.map(|tail| tail.offset),
             "WAL recovery complete"
         );
         next_lsn_after_recovery = report.next_lsn;
+        summary.record_wal(Some(&report), next_lsn_after_recovery);
         recovered_tail = report.tail;
         alloc
     } else {
         next_lsn_after_recovery = 1;
+        summary.record_wal(None, next_lsn_after_recovery);
         recovered_tail = None;
         SlotAllocator::rebuild_from_arena(&arena)
     };
+    summary.record_arena(&arena, &allocator);
     reconcile_namespace_catalog(&dir, &metadata)?;
 
     // ---- 4b. Lexical registry + recovery (must succeed at spawn) ---------
@@ -3722,12 +3816,14 @@ pub fn spawn_shard(
             .pairs()
             .map(|(namespace, store)| (namespace, store.as_ref()))
             .collect();
-        crate::shard::tantivy_recovery::recover_tantivy_on_open(
+        let lexical_recovery = crate::shard::tantivy_recovery::recover_tantivy_on_open(
             &lexical_indexes,
             &lexical_dirs,
             &namespaces,
         )
         .map_err(|source| ShardError::TantivyRecoveryFailed { source })?;
+        summary.record_lexical(&lexical_recovery);
+        lexical_recovery.log();
     }
     // One retriever over the same registry the indexer workers write
     // through, so the read path and the rebuild path share one view of every
@@ -3761,7 +3857,8 @@ pub fn spawn_shard(
     let ambiguity_resolver_spawn_cfg = cfg.ambiguity_resolver;
     let confidence_sweep_spawn_cfg = cfg.confidence_sweep;
     let llm_cache_sweep_spawn_cfg = cfg.llm_cache_sweep;
-    let extractor_tuning_spawn_cfg = cfg.extractor_tuning.clone();
+    let extractor_tuning_spawn_cfg = cfg.extractor_tuning;
+    let classifier = cfg.classifier;
     let index_spawn_cfg = cfg.index;
     let maintenance_worker_configs = cfg.maintenance_worker_configs;
 
@@ -3779,7 +3876,6 @@ pub fn spawn_shard(
             Ok(Some(encoder)) => {
                 tracing::info!(
                     target: "brain_server::shard",
-                    shard_id,
                     "cross-encoder loaded; rerank capability online",
                 );
                 // Move the encoder onto its own thread: the forward
@@ -3809,11 +3905,6 @@ pub fn spawn_shard(
             }
         }
     } else {
-        tracing::info!(
-            target: "brain_server::shard",
-            shard_id,
-            "rerank disabled by config; recall orders by RRF alone",
-        );
         brain_ops::CrossEncoderSlot::Disabled
     };
     let cross_encoder_for_closure = cross_encoder_slot.clone();
@@ -3933,30 +4024,10 @@ pub fn spawn_shard(
     let tantivy_dir_for_closure = dir.clone();
     let shard_root_for_closure = dir.clone();
     let stores_for_closure = stores.clone();
-    // WAL open/create runs *inside* the Glommio executor closure below —
-    // it needs the executor's io_uring reactor to `.await`, and it depends
-    // on `next_lsn_after_recovery` / `recovered_tail` produced by the
-    // recovery pass above. That means it can't be hoisted outside the closure
-    // like the tantivy/rerank init. To keep a WAL IO failure (permissions,
-    // ENOSPC, an FS without O_DIRECT/io_uring support) from panicking the
-    // shard thread *after* `spawn` already returned `Ok` — which would leave
-    // `spawn_shard` reporting success while the shard is dead — the closure
-    // reports the outcome of WAL init back over this channel. `spawn_shard`
-    // blocks on it below and fails the spawn (fail-fast) instead of serving a
-    // dead shard. A `RecvError` (sender dropped) means the closure unwound
-    // before signalling — e.g. an earlier in-closure panic — which is also
-    // treated as a spawn failure.
-    let (wal_ready_tx, wal_ready_rx) = flume::bounded::<Result<(), WalError>>(1);
-    let join_handle = LocalExecutorBuilder::new(placement)
-        // Everything this shard moves off its reactor shares this pool, and
-        // how wide it is belongs to the machine's layout rather than to this
-        // call site: see `machine::SHARD_BLOCKING_THREADS`, which is also the
-        // figure the CPU embedder's pass bound is read from.
-        .blocking_thread_pool_placement(PoolPlacement::Unbound(
-            crate::machine::SHARD_BLOCKING_THREADS,
-        ))
-        .name(&format!("brain-shard-{shard_id}"))
-        .spawn(move || async move {
+    // The executor reports WAL open errors and signals success when the shard is ready.
+    let (shard_ready_tx, shard_ready_rx) = flume::bounded::<Result<(), WalError>>(1);
+    let run_shard = move || {
+        let run = async move {
             // Build per-shard HNSW; tombstones rebuilt by HnswMaintenanceWorker.
             let (hnsw_shared, hnsw_writer) =
                 SharedHnsw::new(index_params_for_closure).expect("SharedHnsw::new");
@@ -3968,24 +4039,22 @@ pub fn spawn_shard(
             // the queue replays the still-pending rows; rows already
             // embedded fall through the worker's idempotent
             // `contains`-check no-op.
-            let statement_hnsw_for_shard: Arc<parking_lot::RwLock<StatementHnswIndex>> = Arc::new(
-                parking_lot::RwLock::new(
+            let statement_hnsw_for_shard: Arc<parking_lot::RwLock<StatementHnswIndex>> =
+                Arc::new(parking_lot::RwLock::new(
                     StatementHnswIndex::new(StatementHnswParams::default_v1())
                         .expect("StatementHnswIndex::new"),
-                ),
-            );
+                ));
             // Per-shard EntityHnswIndex. Read by the extractor's
             // resolver Tier 3b (embedding tie-break) and written by
             // the resolver itself on every new entity create. In-
             // memory only — on restart the index reseeds via the
             // resolver's tier-4 path the first time each surface
             // form is re-extracted.
-            let entity_hnsw_for_shard: Arc<parking_lot::RwLock<EntityHnswIndex>> = Arc::new(
-                parking_lot::RwLock::new(
+            let entity_hnsw_for_shard: Arc<parking_lot::RwLock<EntityHnswIndex>> =
+                Arc::new(parking_lot::RwLock::new(
                     EntityHnswIndex::new(EntityHnswParams::default_v1())
                         .expect("EntityHnswIndex::new"),
-                ),
-            );
+                ));
             // Per-shard HyPE pool (hypothetical-question embeddings).
             // Written by the extractor worker's HyPE generator when
             // generation is enabled; probed by the semantic retriever on
@@ -3993,12 +4062,11 @@ pub fn spawn_shard(
             // durable `hype_question_vectors` rows. Always constructed: a
             // read probe of an empty pool is a cheap no-op, so reads can
             // probe unconditionally even on a shard that isn't generating.
-            let hype_hnsw_for_shard: Arc<parking_lot::RwLock<HypeHnswIndex>> = Arc::new(
-                parking_lot::RwLock::new(
+            let hype_hnsw_for_shard: Arc<parking_lot::RwLock<HypeHnswIndex>> =
+                Arc::new(parking_lot::RwLock::new(
                     HypeHnswIndex::new(brain_index::hype_default_params())
                         .expect("HypeHnswIndex::new"),
-                ),
-            );
+                ));
             // Per-shard per-statement question-bridge pool. Always
             // constructed: the bridge is load-bearing for slot / temporal
             // reads exactly like HyPE — a write step that populates it and a
@@ -4047,11 +4115,10 @@ pub fn spawn_shard(
             // resolved per walk from the store set rather than from one
             // handle, so a walk never answers out of a tenant it was not
             // scoped to.
-            let graph_retriever_for_ops: Arc<dyn brain_index::GraphRetriever> = Arc::new(
-                brain_ops::index::graph_retriever::BrainGraphRetriever::new(
+            let graph_retriever_for_ops: Arc<dyn brain_index::GraphRetriever> =
+                Arc::new(brain_ops::index::graph_retriever::BrainGraphRetriever::new(
                     stores_for_closure.clone(),
-                ),
-            );
+                ));
             // Per-shard writer wraps metadata + hnsw_writer. The
             // Memory ids carry tenant and slot identity; LINK, UNLINK, and
             // FORGET execute on the request space's shard.
@@ -4181,7 +4248,6 @@ pub fn spawn_shard(
             if llm_deps.resolver.is_none() {
                 tracing::warn!(
                     target: "brain_server::shard",
-                    shard_id,
                     "no LLM credential store wired; extraction, HyPE and entity \
                      disambiguation are off. Writes still land and the non-model \
                      derivation stages still run",
@@ -4218,93 +4284,17 @@ pub fn spawn_shard(
             // rebuilds while the live indexes keep serving reads.
             let lexical_indexes_for_ops = lexical_indexes_for_closure;
 
-            // Resolve the classifier model config. Cascades through
-            // `[extractors.classifier] model_path` (operator override)
-            // and the XDG default location populated by
-            // `.devcontainer/bootstrap-model.sh`, mirroring the bootstrap
-            // script's own resolution order so an operator who ran the
-            // script gets a working classifier on the next boot without
-            // exporting an env var. Built once and reused: the loaded
-            // `Arc<dyn ClassifierModel>` feeds the `MaterializeDeps`
-            // (so classifier-kind extractor rows decode into wired
-            // extractors instead of degraded ones) and the same
-            // `ClassifierConfig` stays on the OpsContext for diagnostic
-            // reporting.
-            // An explicit `[extractors.classifier] model_path` override
-            // wins; otherwise fall back to the XDG-cascade discovery the
-            // bootstrap script writes to. The configured acceptance
-            // threshold is stamped on whichever config wins.
-            let mut classifier_config =
-                match &extractor_tuning_spawn_cfg.classifier_model_path {
-                    Some(path) if !path.is_empty() => {
-                        brain_extractors::ClassifierConfig::with_model_path(
-                            std::path::PathBuf::from(path),
-                        )
-                    }
-                    _ => brain_extractors::ClassifierConfig::auto_discover(),
-                };
-            classifier_config.threshold = extractor_tuning_spawn_cfg.classifier_threshold;
-
-            // Load the NER backbone if the operator configured one.
-            // Fail-stop when the path is set but loading fails:
-            // silently degrading to the pattern-only tier when the
-            // operator asked for the classifier produces wrong audit
-            // status on every ENCODE and hides the misconfiguration.
-            let classifier_model: Option<Arc<dyn brain_extractors::ClassifierModel>> =
-                if classifier_config.has_path() {
-                    let m = brain_extractors::GlinerClassifier::load(&classifier_config)
-                        .unwrap_or_else(|e| {
-                            panic!(
-                                "classifier model load failed at {}: {e}",
-                                classifier_config.model_path().display()
-                            )
-                        });
-                    tracing::info!(
-                        target: "brain_server::shard",
-                        model_path = %classifier_config.model_path().display(),
-                        "classifier tier wired",
-                    );
-                    Some(Arc::new(m))
-                } else if extractor_tuning_spawn_cfg.classifier_required {
-                    // No model on the real boot path: fail stop. The classifier
-                    // is a required tier, not an enhancement.
-                    //
-                    // Logging "classifier tier inactive" and carrying on with
-                    // the pattern tier alone is the failure mode that shipped in
-                    // v0.1.0: the published image carried no GLiNER weights,
-                    // every ENCODE ran a weaker extractor, the server reported
-                    // itself healthy, and GET_CAPABILITIES said
-                    // `classifier_extractor: true` because the tier exists in
-                    // the build. Nothing distinguished "running correctly" from
-                    // "running degraded" except one INFO line at boot.
-                    //
-                    // The embedder already fails stop for the same reason. Making
-                    // the two consistent means a Brain that starts is a Brain that
-                    // extracts at full strength, and a missing model is loud.
-                    let expected = brain_extractors::default_xdg_model_dir()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "<unknown: set HOME or XDG_DATA_HOME>".to_string());
-                    panic!(
-                        "classifier (NER) model not found. Brain requires it: the \
-                         classifier tier of the extractor pipeline is mandatory, and \
-                         running without it silently degrades every write. Looked at \
-                         {expected} and found no model. Set \
-                         [extractors.classifier] model_path, or install the model \
-                         there with .devcontainer/bootstrap-model.sh ner. The \
-                         published container image ships it at \
-                         /opt/brain/models/gliner-small-v2.1."
-                    );
-                } else {
-                    // Only reachable from tests and embedders that opt out via
-                    // `classifier_required: false`. The real server never takes
-                    // this branch.
-                    tracing::info!(
-                        target: "brain_server::shard",
-                        "classifier tier inactive (classifier_required = false); \
-                         only the pattern tier will contribute",
-                    );
-                    None
-                };
+            let ShardClassifier {
+                config: classifier_config,
+                model: classifier_model,
+            } = classifier;
+            if classifier_model.is_none() {
+                tracing::info!(
+                    target: "brain_server::shard",
+                    "classifier tier inactive; \
+                     only the pattern tier will contribute",
+                );
+            }
 
             // Captured out of the registry-build block below so the
             // extractor worker can rebuild the registry live on a
@@ -4329,8 +4319,8 @@ pub fn spawn_shard(
                 );
                 drop(rtxn);
 
-                let materialize_deps = llm_deps
-                    .into_materialize_deps(classifier_model, entity_type_qnames);
+                let materialize_deps =
+                    llm_deps.into_materialize_deps(classifier_model, entity_type_qnames);
                 // Stash a clone for the worker's live rebuild path; the
                 // build below only borrows it.
                 extractor_rebuild_deps = materialize_deps.clone();
@@ -4525,8 +4515,7 @@ pub fn spawn_shard(
             // (which drives its checkpoint walk). It's a provisioned C2
             // worker — `run_cycle` no-ops when no run is active — and not
             // in the C0 always-on set, so it stays controllable.
-            let backfill_worker =
-                Rc::new(brain_workers::workers::backfill::BackfillWorker::new());
+            let backfill_worker = Rc::new(brain_workers::workers::backfill::BackfillWorker::new());
 
             let mut executor_ctx = ExecutorContext::new(
                 dispatcher.clone(),
@@ -4624,7 +4613,7 @@ pub fn spawn_shard(
             {
                 let event_bus = ops.events.clone();
                 let events_tx = events_tx.clone();
-                __fanout_task = Some(glommio::spawn_local(async move {
+                let fanout = async move {
                     let mut rx = event_bus.receiver();
                     loop {
                         match rx.recv().await {
@@ -4636,22 +4625,17 @@ pub fn spawn_shard(
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                record_fanout_lag(shard_id, skipped);
+                                record_fanout_lag(skipped);
                                 continue;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
-                }));
+                };
+                __fanout_task = Some(glommio::spawn_local(fanout.in_current_span()));
             }
 
-            // Open or create the WAL. A genuine IO failure here (bad perms,
-            // ENOSPC, an FS without O_DIRECT/io_uring support) must fail the
-            // spawn rather than panic this thread behind an already-returned
-            // `Ok` from `spawn`. Report the outcome over `wal_ready_tx`;
-            // `spawn_shard` blocks on the receiver and turns an `Err` into a
-            // spawn failure. On the error path we end the closure early so the
-            // executor thread exits cleanly instead of unwinding.
+            // The shard must open its WAL before accepting requests.
             let wal_open_result = if segments_present {
                 Wal::open_existing(
                     &wal_dir_for_executor,
@@ -4665,14 +4649,9 @@ pub fn spawn_shard(
                 Wal::create_with_config(&wal_dir_for_executor, shard_uuid, wal_config).await
             };
             let wal = match wal_open_result {
-                Ok(wal) => {
-                    // Best-effort: if the receiver is gone the spawn was
-                    // already abandoned, so there is nothing to serve.
-                    let _ = wal_ready_tx.send(Ok(()));
-                    wal
-                }
+                Ok(wal) => wal,
                 Err(err) => {
-                    let _ = wal_ready_tx.send(Err(err));
+                    let _ = shard_ready_tx.send(Err(err));
                     return;
                 }
             };
@@ -4699,7 +4678,7 @@ pub fn spawn_shard(
             // hits zero.
             let wal_cell_for_drain = wal_cell.clone();
             let redb_committed_watermark_for_drain = redb_committed_watermark.clone();
-            let __wal_drain_task = glommio::spawn_local(async move {
+            let wal_drain = async move {
                 while let Ok(msg) = wal_drain_rx.recv_async().await {
                     // Reclaim is an irreversible decision: losing its submitting
                     // future must not let a checkpoint skip unapplied teardown.
@@ -4753,7 +4732,8 @@ pub fn spawn_shard(
                         let _ = msg.reply.send(outcome);
                     }
                 }
-            });
+            };
+            let __wal_drain_task = glommio::spawn_local(wal_drain.in_current_span());
 
             // Build real worker adapters.
             //
@@ -4774,95 +4754,90 @@ pub fn spawn_shard(
             // fallback is the same code that landed in c500012 — it's
             // the original v1 path and is correct on its own.
             let snapshot_loaded = match find_latest_snapshot_dir(&snapshots_root_for_executor) {
-                Some(snap_dir) => match brain_index::SharedHnsw::load_snapshot(
-                    &snap_dir,
-                    "hnsw",
-                    shard_uuid,
-                ) {
-                    Ok((loaded_idx, taken_at_lsn)) => {
-                        let loaded_len = loaded_idx.len();
-                        // Capture the snapshot's memory ids BEFORE the swap
-                        // moves the index into the published main. Any of
-                        // these that redb marks inactive as of the recovered
-                        // tail is a memory FORGOTTEN after `taken_at_lsn`:
-                        // the snapshot still holds it active, so it must be
-                        // re-tombstoned below or it becomes a ghost node (a
-                        // live top-k slot diverging from redb indefinitely).
-                        let snapshot_ids: Vec<brain_core::MemoryId> = loaded_idx
-                            .id_map()
-                            .iter_forward()
-                            .map(|(bytes, _)| brain_core::MemoryId::from_be_bytes(bytes))
-                            .collect();
-                        hnsw_shared.swap(loaded_idx);
-                        // Tail-replay: any arena entry whose memory_id
-                        // isn't in the loaded main is a write that
-                        // landed between `taken_at_lsn` and the crash.
-                        // Push them into pending via the recovery insert
-                        // path — boot is single-threaded so this is safe.
-                        let mut tail = 0usize;
-                        match redb_rebuild_source.snapshot_vectors().await {
-                            Ok(arena_vectors) => {
-                                for (mid, v) in arena_vectors {
-                                    if !hnsw_shared.contains(mid) {
-                                        hnsw_shared.insert_recovery(mid, &v);
-                                        tail += 1;
+                Some(snap_dir) => {
+                    match brain_index::SharedHnsw::load_snapshot(&snap_dir, "hnsw", shard_uuid) {
+                        Ok((loaded_idx, taken_at_lsn)) => {
+                            let loaded_len = loaded_idx.len();
+                            // Capture the snapshot's memory ids BEFORE the swap
+                            // moves the index into the published main. Any of
+                            // these that redb marks inactive as of the recovered
+                            // tail is a memory FORGOTTEN after `taken_at_lsn`:
+                            // the snapshot still holds it active, so it must be
+                            // re-tombstoned below or it becomes a ghost node (a
+                            // live top-k slot diverging from redb indefinitely).
+                            let snapshot_ids: Vec<brain_core::MemoryId> = loaded_idx
+                                .id_map()
+                                .iter_forward()
+                                .map(|(bytes, _)| brain_core::MemoryId::from_be_bytes(bytes))
+                                .collect();
+                            hnsw_shared.swap(loaded_idx);
+                            // Tail-replay: any arena entry whose memory_id
+                            // isn't in the loaded main is a write that
+                            // landed between `taken_at_lsn` and the crash.
+                            // Push them into pending via the recovery insert
+                            // path — boot is single-threaded so this is safe.
+                            let mut tail = 0usize;
+                            match redb_rebuild_source.snapshot_vectors().await {
+                                Ok(arena_vectors) => {
+                                    for (mid, v) in arena_vectors {
+                                        if !hnsw_shared.contains(mid) {
+                                            hnsw_shared.insert_recovery(mid, &v);
+                                            tail += 1;
+                                        }
+                                    }
+                                    debug!(
+                                        taken_at_lsn,
+                                        loaded = loaded_len,
+                                        snap_dir = %snap_dir.display(),
+                                        "memory HNSW snapshot loaded"
+                                    );
+                                    if tail > 0 {
+                                        debug!(tail_replayed = tail, taken_at_lsn, "memory HNSW restored vectors written after the snapshot");
                                     }
                                 }
-                                info!(
-                                    shard_id,
-                                    taken_at_lsn,
-                                    loaded = loaded_len,
-                                    tail_replayed = tail,
-                                    snap_dir = %snap_dir.display(),
-                                    "memory HNSW: loaded snapshot + tail-replayed arena"
-                                );
+                                Err(e) => warn!(
+                                    error = ?e,
+                                    "memory HNSW: tail-replay arena scan failed; loaded snapshot \
+                                     alone may miss writes past taken_at_lsn"
+                                ),
                             }
-                            Err(e) => warn!(
-                                shard_id,
-                                error = ?e,
-                                "memory HNSW: tail-replay arena scan failed; loaded snapshot \
-                                 alone may miss writes past taken_at_lsn"
-                            ),
+                            // Post-snapshot FORGET reconciliation: re-apply every
+                            // delete that landed after `taken_at_lsn`. The arena
+                            // tail above only carries ACTIVE memories, so an
+                            // inactive redb row for a snapshot id is invisible to
+                            // it; tombstone those ids so the HNSW active set
+                            // converges to the redb active set.
+                            match reconcile_forgotten_memories(
+                                &hnsw_shared,
+                                &metadata,
+                                &snapshot_ids,
+                            ) {
+                                Ok(retombstoned) if retombstoned > 0 => debug!(
+                                    retombstoned,
+                                    "memory HNSW: re-applied post-snapshot FORGETs"
+                                ),
+                                Ok(_) => {}
+                                Err(e) => warn!(
+                                    error = %e,
+                                    "memory HNSW: FORGET reconciliation failed; snapshot may \
+                                     retain ghost nodes"
+                                ),
+                            }
+                            true
                         }
-                        // Post-snapshot FORGET reconciliation: re-apply every
-                        // delete that landed after `taken_at_lsn`. The arena
-                        // tail above only carries ACTIVE memories, so an
-                        // inactive redb row for a snapshot id is invisible to
-                        // it; tombstone those ids so the HNSW active set
-                        // converges to the redb active set.
-                        match reconcile_forgotten_memories(
-                            &hnsw_shared,
-                            &metadata,
-                            &snapshot_ids,
-                        ) {
-                            Ok(retombstoned) if retombstoned > 0 => info!(
-                                shard_id,
-                                retombstoned,
-                                "memory HNSW: re-applied post-snapshot FORGETs"
-                            ),
-                            Ok(_) => {}
-                            Err(e) => warn!(
-                                shard_id,
+                        Err(e) => {
+                            warn!(
                                 error = %e,
-                                "memory HNSW: FORGET reconciliation failed; snapshot may \
-                                 retain ghost nodes"
-                            ),
+                                snap_dir = %snap_dir.display(),
+                                "memory HNSW: snapshot load failed; falling back to arena rebuild"
+                            );
+                            false
                         }
-                        true
                     }
-                    Err(e) => {
-                        warn!(
-                            shard_id,
-                            error = %e,
-                            snap_dir = %snap_dir.display(),
-                            "memory HNSW: snapshot load failed; falling back to arena rebuild"
-                        );
-                        false
-                    }
-                },
+                }
                 None => false, // no snapshot exists yet — fresh shard or
-                                // checkpoint hasn't run; full rebuild
-                                // below is the v1 path.
+                               // checkpoint hasn't run; full rebuild
+                               // below is the v1 path.
             };
 
             if !snapshot_loaded {
@@ -4874,34 +4849,29 @@ pub fn spawn_shard(
                     Ok(vectors) if !vectors.is_empty() => {
                         let params = hnsw_shared.params();
                         let reseeded = vectors.len();
-                        let outcome =
-                            hnsw_shared.flush_with_rebuild(move |pending_snapshot| {
-                                let mut combined = vectors;
-                                // Pending is empty pre-serving, but fold
-                                // defensively so a stray insert can't be
-                                // lost: arena vectors are authoritative.
-                                let arena_ids: std::collections::HashSet<brain_core::MemoryId> =
-                                    combined.iter().map(|(id, _)| *id).collect();
-                                for entry in pending_snapshot {
-                                    if !entry.tombstoned
-                                        && !arena_ids.contains(&entry.memory_id)
-                                    {
-                                        combined.push((entry.memory_id, entry.vector));
-                                    }
+                        let outcome = hnsw_shared.flush_with_rebuild(move |pending_snapshot| {
+                            let mut combined = vectors;
+                            // Pending is empty pre-serving, but fold
+                            // defensively so a stray insert can't be
+                            // lost: arena vectors are authoritative.
+                            let arena_ids: std::collections::HashSet<brain_core::MemoryId> =
+                                combined.iter().map(|(id, _)| *id).collect();
+                            for entry in pending_snapshot {
+                                if !entry.tombstoned && !arena_ids.contains(&entry.memory_id) {
+                                    combined.push((entry.memory_id, entry.vector));
                                 }
-                                let (idx, _) =
-                                    brain_index::rebuild::rebuild_impl(params, combined)?;
-                                Ok(idx)
-                            });
+                            }
+                            let (idx, _) = brain_index::rebuild::rebuild_impl(params, combined)?;
+                            Ok(idx)
+                        });
                         match outcome {
-                            Ok(report) => info!(
-                                shard_id,
+                            Ok(report) => warn!(
                                 reseeded,
                                 new_epoch = report.new_epoch,
-                                "memory HNSW rebuilt from arena on startup (fallback)"
+                                reason = "no usable snapshot",
+                                "memory HNSW rebuilt from arena"
                             ),
                             Err(e) => error!(
-                                shard_id,
                                 error = ?e,
                                 "memory HNSW startup rebuild failed; semantic recall \
                                  degraded until the next maintenance rebuild"
@@ -4909,13 +4879,9 @@ pub fn spawn_shard(
                         }
                     }
                     Ok(_) => {
-                        info!(
-                            shard_id,
-                            "no arena vectors to rebuild; memory HNSW starts empty"
-                        );
+                        debug!("memory HNSW starts empty");
                     }
                     Err(e) => error!(
-                        shard_id,
                         error = ?e,
                         "memory HNSW startup rebuild: arena snapshot failed; semantic \
                          recall degraded"
@@ -4938,36 +4904,30 @@ pub fn spawn_shard(
             // one namespace is published as though that tenant had no rows.
             match self::rebuild::NamespaceSweep::complete(&stores, &shard_root_for_closure) {
                 Ok(tenant_stores) => {
-                    self::rebuild::log_boot_result(
-                        shard_id,
-                        "entity HNSW",
+                    summary.record_index(
+                        BootIndex::Entity,
                         self::rebuild::load_or_rebuild_entity_hnsw(
                             &entity_hnsw_for_shard,
                             &tenant_stores,
                             dispatcher.as_ref(),
-                            shard_id,
                             shard_uuid,
                             derived_snap_dir.as_deref(),
                         ),
                     );
-                    self::rebuild::log_boot_result(
-                        shard_id,
-                        "HyPE HNSW",
+                    summary.record_index(
+                        BootIndex::Hype,
                         self::rebuild::load_or_rebuild_hype_hnsw(
                             &hype_hnsw_for_shard,
                             &tenant_stores,
-                            shard_id,
                             shard_uuid,
                             derived_snap_dir.as_deref(),
                         ),
                     );
-                    self::rebuild::log_boot_result(
-                        shard_id,
-                        "statement question-bridge",
+                    summary.record_index(
+                        BootIndex::QuestionBridge,
                         self::rebuild::load_or_rebuild_statement_question_hnsw(
                             &statement_question_hnsw_for_shard,
                             &tenant_stores,
-                            shard_id,
                             shard_uuid,
                             derived_snap_dir.as_deref(),
                         ),
@@ -4977,19 +4937,17 @@ pub fn spawn_shard(
                     // restored the index; the worker then rebuilds statement
                     // vectors from the live authoritative statements. The queue
                     // is per store, so each namespace seeds its own.
-                    if !self::rebuild::load_statement_hnsw(
+                    if let Err(reason) = self::rebuild::load_statement_hnsw(
                         &statement_hnsw_for_shard,
                         &tenant_stores,
-                        shard_id,
                         shard_uuid,
                         dispatcher.fingerprint(),
                         derived_snap_dir.as_deref(),
                     ) {
-                        self::rebuild::seed_statement_embed_queues(shard_id, &tenant_stores);
+                        tenant_stores.seed_statement_embed_queues(&reason);
                     }
                 }
                 Err(e) => error!(
-                    shard_id,
                     error = %e,
                     "derived-index recovery refused: the per-namespace stores could not be \
                      swept completely. The entity, HyPE and statement-question indexes stay \
@@ -5128,10 +5086,11 @@ pub fn spawn_shard(
             // runs. Closes the tombstone-grace-then-reclaim loop on the
             // statement side, mirroring slot reclamation for memories.
             if statement_reclaim_spawn_cfg.enabled {
-                let worker = brain_workers::workers::statement_reclaim::StatementReclaimWorker::new()
-                    .set_enabled(true)
-                    .with_grace_seconds(statement_reclaim_spawn_cfg.grace_seconds)
-                    .with_period_seconds(statement_reclaim_spawn_cfg.period_seconds);
+                let worker =
+                    brain_workers::workers::statement_reclaim::StatementReclaimWorker::new()
+                        .set_enabled(true)
+                        .with_grace_seconds(statement_reclaim_spawn_cfg.grace_seconds)
+                        .with_period_seconds(statement_reclaim_spawn_cfg.period_seconds);
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register StatementReclaimWorker");
@@ -5273,9 +5232,7 @@ pub fn spawn_shard(
                     schema_flag_sweep_receiver,
                 )
                 .with_metrics(schema_migration_metrics.clone())
-                .with_reextract_on_schema_change(
-                    extractor_spawn_cfg.reextract_on_schema_change,
-                );
+                .with_reextract_on_schema_change(extractor_spawn_cfg.reextract_on_schema_change);
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register SchemaMigrationWorker");
@@ -5300,7 +5257,8 @@ pub fn spawn_shard(
             // registration the stale-statement count is never emitted.
             {
                 let worker =
-                    brain_workers::workers::stale_extraction_detector::StaleExtractionDetector::new();
+                    brain_workers::workers::stale_extraction_detector::StaleExtractionDetector::new(
+                    );
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register StaleExtractionDetector");
@@ -5375,8 +5333,7 @@ pub fn spawn_shard(
                     drain_per_cycle: extractor_spawn_cfg.drain_per_cycle,
                     skip_already_extracted: extractor_spawn_cfg.skip_already_extracted,
                     batch_size: extractor_spawn_cfg.batch_size,
-                    hype_refresh_per_cycle:
-                        brain_workers::DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE,
+                    hype_refresh_per_cycle: brain_workers::DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE,
                 };
                 let mut extractor_worker = ExtractorWorker::new(rx)
                     .with_config(worker_cfg)
@@ -5390,8 +5347,8 @@ pub fn spawn_shard(
                     .with_question_bridge(statement_question_hnsw_for_shard.clone());
                 // Give the worker the deps to rebuild the registry live when a
                 // SCHEMA_UPLOAD declares a new extractor — no restart needed.
-                extractor_worker = extractor_worker
-                    .with_registry_rebuild_deps(extractor_rebuild_deps.clone());
+                extractor_worker =
+                    extractor_worker.with_registry_rebuild_deps(extractor_rebuild_deps.clone());
                 if let Some(d) = entity_disambiguator_for_worker.clone() {
                     extractor_worker = extractor_worker.with_entity_disambiguator(d);
                 }
@@ -5408,8 +5365,11 @@ pub fn spawn_shard(
                     causal_edge_metrics_for_closure.clone(),
                 ) {
                     use std::collections::HashSet;
-                    let whitelist: HashSet<(String, String)> =
-                        causal_edge_spawn_cfg.whitelist_qnames.iter().cloned().collect();
+                    let whitelist: HashSet<(String, String)> = causal_edge_spawn_cfg
+                        .whitelist_qnames
+                        .iter()
+                        .cloned()
+                        .collect();
                     let feed = brain_workers::extractor::CausalEdgeFeed {
                         sender: tx,
                         metrics,
@@ -5450,14 +5410,9 @@ pub fn spawn_shard(
                             num_questions,
                         );
                         extractor_worker = extractor_worker.with_hype(generator);
-                        info!(
-                            shard_id,
-                            num_questions, "HyPE write-time generation enabled (mandatory)"
-                        );
                     }
                     _ => tracing::warn!(
                         target: "brain_server::shard",
-                        shard_id,
                         "HyPE (mandatory) is inoperative: no credential resolver or cache. \
                          The server entry point wires both; reaching here means spawn_shard \
                          was used directly without them",
@@ -5502,14 +5457,13 @@ pub fn spawn_shard(
                     .expect("register CausalEdgeWorker");
             }
 
-            info!(
-                shard_id,
-                workers = scheduler.len(),
-                "per-shard scheduler online"
+            debug!(worker_names = %scheduler.roster().join(","), "per-shard scheduler online");
+            summary.record_runtime(
+                hnsw_shared.len(),
+                statement_hnsw_for_shard.read().len(),
+                scheduler.len(),
             );
-
             let shard = Shard {
-                shard_id,
                 arena: arena_cell,
                 allocator,
                 wal: wal_cell,
@@ -5531,13 +5485,26 @@ pub fn spawn_shard(
                 memory_text_control: __memory_text_control,
                 statement_text_control: __statement_text_control,
             };
+            summary.finish(init_started);
+            summary.log();
+            let _ = shard_ready_tx.send(Ok(()));
             shard_main_loop(shard, rx, max_in_flight).await;
-        })
+        };
+        run.instrument(executor_span)
+    };
+    let join_handle = LocalExecutorBuilder::new(placement)
+        // Everything this shard moves off its reactor shares this pool, and
+        // how wide it is belongs to the machine's layout rather than to this
+        // call site: see `machine::SHARD_BLOCKING_THREADS`, which is also the
+        // figure the CPU embedder's pass bound is read from.
+        .blocking_thread_pool_placement(PoolPlacement::Unbound(
+            crate::machine::SHARD_BLOCKING_THREADS,
+        ))
+        .name(&format!("brain-shard-{shard_id}"))
+        .spawn(run_shard)
         .map_err(|e| ShardError::Spawn(e.to_string()))?;
-    // Block until the shard signals its WAL is open (fail-fast readiness).
-    // A WAL IO failure, or the executor thread exiting before it signalled,
-    // fails the spawn here instead of leaving a dead shard serving requests.
-    interpret_wal_ready(wal_ready_rx.recv())?;
+    // Publish the handle after the executor has finished initialization.
+    interpret_shard_ready(shard_ready_rx.recv())?;
     let handle = ShardHandle {
         namespace_stores: Some(stores),
         erasure_writer,
@@ -5609,11 +5576,11 @@ where
     Fut: Future<Output = ()> + 'static,
 {
     let _ = permit_rx.recv_async().await;
-    glommio::spawn_local(async move {
+    let request = async move {
         future_factory().await;
         let _ = permit_tx.send_async(()).await;
-    })
-    .detach();
+    };
+    glommio::spawn_local(request.in_current_span()).detach();
 }
 
 async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_flight: usize) {
@@ -5623,18 +5590,12 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
             .send(())
             .expect("permit channel just created with this capacity");
     }
-    info!(
-        shard_id = shard.shard_id,
-        max_in_flight, "shard executor entering main loop"
-    );
+    debug!(max_in_flight, "shard executor entering main loop");
     while let Ok(req) = rx.recv_async().await {
         match req {
             ShardRequest::Ping { reply_tx } => {
                 if reply_tx.send_async(()).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "Ping reply dropped (caller gone)"
-                    );
+                    warn!("Ping reply dropped (caller gone)");
                 }
             }
             ShardRequest::GetMemoryVector {
@@ -5645,10 +5606,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
             } => {
                 let vector = shard.memory_vector_for(&namespace, space, memory_id).await;
                 if reply_tx.send_async(vector).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "GetMemoryVector reply dropped (caller gone)"
-                    );
+                    warn!("GetMemoryVector reply dropped (caller gone)");
                 }
             }
             ShardRequest::AllocSlot { reply_tx } => {
@@ -5663,10 +5621,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                         .map_err(ShardOpError::from)
                 };
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "AllocSlot reply dropped (caller gone)"
-                    );
+                    warn!("AllocSlot reply dropped (caller gone)");
                 }
             }
             ShardRequest::SchedulerSnapshot { reply_tx } => {
@@ -5676,10 +5631,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     .map(|s| s.metrics_snapshot())
                     .unwrap_or_default();
                 if reply_tx.send_async(snap).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "SchedulerSnapshot reply dropped (caller gone)"
-                    );
+                    warn!("SchedulerSnapshot reply dropped (caller gone)");
                 }
             }
             ShardRequest::TakeSnapshot { reply_tx } => {
@@ -5688,10 +5640,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     Err(e) => Err(e.to_string()),
                 };
                 if reply_tx.send_async(result).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "TakeSnapshot reply dropped (caller gone)"
-                    );
+                    warn!("TakeSnapshot reply dropped (caller gone)");
                 }
             }
             ShardRequest::ListSnapshots { reply_tx } => {
@@ -5707,10 +5656,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     Err(e) => Err(e.to_string()),
                 };
                 if reply_tx.send_async(result).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "ListSnapshots reply dropped (caller gone)"
-                    );
+                    warn!("ListSnapshots reply dropped (caller gone)");
                 }
             }
             ShardRequest::DeleteSnapshot { id, reply_tx } => {
@@ -5723,10 +5669,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     Err(e) => Err(e.to_string()),
                 };
                 if reply_tx.send_async(result).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "DeleteSnapshot reply dropped (caller gone)"
-                    );
+                    warn!("DeleteSnapshot reply dropped (caller gone)");
                 }
             }
             ShardRequest::HnswSnapshot { reply_tx } => {
@@ -5735,28 +5678,19 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     tombstone_count: shard.hnsw_shared.tombstone_count() as u64,
                 };
                 if reply_tx.send_async(counts).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "HnswSnapshot reply dropped (caller gone)"
-                    );
+                    warn!("HnswSnapshot reply dropped (caller gone)");
                 }
             }
             ShardRequest::StorageStats { reply_tx } => {
                 let stats = shard.storage_stats();
                 if reply_tx.send_async(stats).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "StorageStats reply dropped (caller gone)"
-                    );
+                    warn!("StorageStats reply dropped (caller gone)");
                 }
             }
             ShardRequest::ExtractionBacklog { reply_tx } => {
                 let backlog = shard.extraction_backlog();
                 if reply_tx.send_async(backlog).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "ExtractionBacklog reply dropped (caller gone)"
-                    );
+                    warn!("ExtractionBacklog reply dropped (caller gone)");
                 }
             }
             ShardRequest::PredicateReview { reply_tx } => {
@@ -5778,7 +5712,6 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     match read {
                         Ok(rows) => queue.extend(rows),
                         Err(e) => warn!(
-                            shard_id = shard.shard_id,
                             store = %store.path().display(),
                             error = %e,
                             "predicate review queue read failed"
@@ -5786,10 +5719,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     }
                 }
                 if reply_tx.send_async(queue).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "PredicateReview reply dropped (caller gone)"
-                    );
+                    warn!("PredicateReview reply dropped (caller gone)");
                 }
             }
             ShardRequest::WorkerControl {
@@ -5806,10 +5736,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     None => false,
                 };
                 if reply_tx.send_async(applied).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "WorkerControl reply dropped (caller gone)"
-                    );
+                    warn!("WorkerControl reply dropped (caller gone)");
                 }
             }
             ShardRequest::ExtractBackfill {
@@ -5819,10 +5746,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
             } => {
                 let out = run_extract_backfill(&shard, selector, namespace.as_deref()).await;
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "ExtractBackfill reply dropped (caller gone)"
-                    );
+                    warn!("ExtractBackfill reply dropped (caller gone)");
                 }
             }
             ShardRequest::RestoreMemory {
@@ -5832,10 +5756,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
             } => {
                 let out = run_restore_memory(&shard, memory_id, &namespace).await;
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "RestoreMemory reply dropped (caller gone)"
-                    );
+                    warn!("RestoreMemory reply dropped (caller gone)");
                 }
             }
             ShardRequest::BackfillSubmit { request, reply_tx } => {
@@ -5849,10 +5770,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     None => Err("backfill worker not provisioned on this shard".to_owned()),
                 };
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "BackfillSubmit reply dropped (caller gone)"
-                    );
+                    warn!("BackfillSubmit reply dropped (caller gone)");
                 }
             }
             ShardRequest::BackfillCancel { id, reply_tx } => {
@@ -5861,10 +5779,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     None => Err("backfill worker not provisioned on this shard".to_owned()),
                 };
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "BackfillCancel reply dropped (caller gone)"
-                    );
+                    warn!("BackfillCancel reply dropped (caller gone)");
                 }
             }
             ShardRequest::BackfillProgressSnapshot { reply_tx } => {
@@ -5873,29 +5788,19 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     None => Err("backfill worker not provisioned on this shard".to_owned()),
                 };
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "BackfillProgressSnapshot reply dropped (caller gone)"
-                    );
+                    warn!("BackfillProgressSnapshot reply dropped (caller gone)");
                 }
             }
             ShardRequest::RebuildHnsw { reply_tx } => {
                 let result = shard.do_rebuild_memory().await;
                 if reply_tx.send_async(result).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "RebuildHnsw reply dropped (caller gone)"
-                    );
+                    warn!("RebuildHnsw reply dropped (caller gone)");
                 }
             }
             ShardRequest::RebuildIndex { target, reply_tx } => {
                 let result = shard.do_rebuild_index(target).await;
                 if reply_tx.send_async(result).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        ?target,
-                        "RebuildIndex reply dropped (caller gone)"
-                    );
+                    warn!(?target, "RebuildIndex reply dropped (caller gone)");
                 }
             }
             ShardRequest::AbortOrphanedTxns {
@@ -5912,10 +5817,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     .abort_orphaned_for_connection(connection_id)
                     .len();
                 if reply_tx.send_async(aborted).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "AbortOrphanedTxns reply dropped (caller gone)"
-                    );
+                    warn!("AbortOrphanedTxns reply dropped (caller gone)");
                 }
             }
             ShardRequest::AuditQuery {
@@ -5926,10 +5828,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
             } => {
                 let out = shard.run_audit_query(selector, limit, cursor);
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "AuditQuery reply dropped (caller gone)"
-                    );
+                    warn!("AuditQuery reply dropped (caller gone)");
                 }
             }
             ShardRequest::DispatchOp {
@@ -5973,7 +5872,6 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                 };
                 let ops = shard.ops.clone();
                 let arena = shard.arena.clone();
-                let shard_id = shard.shard_id;
                 // Parking this receive also parks Ping, AllocSlot, and the
                 // other cheap requests. In-order service of a saturated shard
                 // is preferable to a second scheduling lane with unreasoned
@@ -5997,14 +5895,13 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                         };
                         if zeroed {
                             tracing::debug!(
-                                shard_id,
                                 memory_id = ?id,
                                 "hard forget: zeroed arena slot at rest"
                             );
                         }
                     }
                     if reply_tx.send_async(out).await.is_err() {
-                        warn!(shard_id, "DispatchOp reply dropped (caller gone)");
+                        warn!("DispatchOp reply dropped (caller gone)");
                     }
                 })
                 .await;
@@ -6023,10 +5920,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     .instrument(parent_span)
                     .await;
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "RecallGather reply dropped (caller gone)"
-                    );
+                    warn!("RecallGather reply dropped (caller gone)");
                 }
             }
             ShardRequest::RecallShapeMerged {
@@ -6044,10 +5938,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                 .instrument(parent_span)
                 .await;
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "RecallShapeMerged reply dropped (caller gone)"
-                    );
+                    warn!("RecallShapeMerged reply dropped (caller gone)");
                 }
             }
             ShardRequest::AppendWalRecord { record, reply_tx } => {
@@ -6082,14 +5973,14 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     }
                 };
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "AppendWalRecord reply dropped (caller gone)"
-                    );
+                    warn!("AppendWalRecord reply dropped (caller gone)");
                 }
             }
         }
     }
+    let shutdown_started = std::time::Instant::now();
+    debug!("shard main loop exiting (channel closed)");
+
     // Every detached dispatch returns its permit as its final statement, so holding all
     // max_in_flight permits proves that no dispatch is still in flight; no task-handle
     // bookkeeping is needed. This must complete before teardown begins because the
@@ -6109,15 +6000,16 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
     //   - WAL committer closes after the snapshot's BEGIN/END are acked.
     //   - Arena msync runs last so all pre-msync writes (including the
     //     snapshot's redb checkpoint flag) are visible to a fresh process.
-    if let Some(scheduler) = shard.scheduler.take() {
-        if let Err(e) = scheduler.shutdown().await {
-            warn!(
-                shard_id = shard.shard_id,
-                error = %e,
-                "scheduler shutdown failed"
-            );
-        }
-    }
+    let scheduler_drained = match shard.scheduler.take() {
+        Some(scheduler) => match scheduler.shutdown().await {
+            Ok(drained) => drained,
+            Err(e) => {
+                warn!(error = %e, "scheduler shutdown failed");
+                false
+            }
+        },
+        None => true,
+    };
     // Final snapshot, only if there's something to snapshot. Mirrors the
     // worker's empty-HNSW guard: a shard that never received an encode
     // has no semantic state worth checkpointing, and writing
@@ -6128,7 +6020,6 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
     if !shard.ops.executor.index.is_empty() {
         if let Err(e) = shard.snapshot_source.take_snapshot().await {
             warn!(
-                shard_id = shard.shard_id,
                 error = ?e,
                 "final snapshot at shutdown failed; next start will replay more WAL"
             );
@@ -6168,7 +6059,6 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
         .is_ok();
         if !flushed {
             error!(
-                shard_id = shard.shard_id,
                 indexer = label,
                 timeout_ms = LEXICAL_FLUSH_TIMEOUT.as_millis() as u64,
                 "lexical indexer did not flush within timeout; \
@@ -6209,23 +6099,15 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
     let wal = shard.wal.borrow_mut().take();
     if let Some(wal) = wal {
         if let Err(e) = wal.shutdown().await {
-            warn!(
-                shard_id = shard.shard_id,
-                error = %e,
-                "wal shutdown failed"
-            );
+            warn!(error = %e, "wal shutdown failed");
         }
     }
     if let Err(e) = shard.arena.borrow().msync_all() {
-        warn!(
-            shard_id = shard.shard_id,
-            error = %e,
-            "msync_all at shutdown failed"
-        );
+        warn!(error = %e, "msync_all at shutdown failed");
     }
     info!(
-        shard_id = shard.shard_id,
-        "shard main loop exiting (channel closed)"
+        duration_ms = shutdown_started.elapsed().as_millis() as u64,
+        scheduler_drained, "shard stopped"
     );
 }
 
@@ -6924,8 +6806,38 @@ mod tests {
     }
 
     #[test]
-    fn wal_ready_ok_yields_ok() {
-        assert!(interpret_wal_ready(Ok(Ok(()))).is_ok());
+    fn empty_shard_summary_logs_index_counts_at_info() {
+        let events = crate::logging::capture_json(|| {
+            tracing::info_span!("shard", shard_id = 7).in_scope(|| {
+                let mut summary = ShardBootSummary::default();
+                summary.record_wal(None, 1);
+                summary.log();
+            });
+        });
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event["level"], "INFO");
+        assert_eq!(event["span"]["shard_id"], 7);
+        assert_eq!(event["fields"]["message"], "shard ready");
+        for index in [
+            "arena_used",
+            "memory_hnsw",
+            "entity_hnsw",
+            "hype_hnsw",
+            "statement_hnsw",
+            "question_bridge",
+            "lexical_indexes",
+            "lexical_initialised",
+            "lexical_rebuilt",
+        ] {
+            assert_eq!(event["fields"][index], 0, "{index}");
+        }
+        assert_eq!(event["fields"]["next_lsn"], 1);
+    }
+
+    #[test]
+    fn shard_ready_ok_yields_ok() {
+        assert!(interpret_shard_ready(Ok(Ok(()))).is_ok());
     }
 
     #[test]
@@ -6975,24 +6887,24 @@ mod tests {
     }
 
     #[test]
-    fn wal_ready_io_failure_fails_spawn() {
+    fn shard_ready_io_failure_fails_spawn() {
         // A WAL open/create IO failure reported by the closure must surface
         // as a spawn error, not a silently-dead serving shard.
         let err = WalError::NoSegmentsFound {
             dir: std::path::PathBuf::from("/nonexistent/wal"),
         };
-        let out = interpret_wal_ready(Ok(Err(err)));
+        let out = interpret_shard_ready(Ok(Err(err)));
         assert!(matches!(out, Err(ShardError::WalInit(_))));
     }
 
     #[test]
-    fn wal_ready_sender_dropped_fails_spawn() {
+    fn shard_ready_sender_dropped_fails_spawn() {
         // If the executor thread exits before signalling (e.g. an earlier
         // in-closure panic drops the sender), the spawn must still fail
         // rather than proceed to build a handle over a dead shard.
         let (tx, rx) = flume::bounded::<Result<(), WalError>>(1);
         drop(tx);
-        let out = interpret_wal_ready(rx.recv());
+        let out = interpret_shard_ready(rx.recv());
         assert!(matches!(out, Err(ShardError::Spawn(_))));
     }
 
@@ -7272,8 +7184,8 @@ mod tests {
         // observable trace (counter + warn). Assert on a delta because the
         // counter is process-global and other tests may touch it in parallel.
         let before = fanout_lagged_events();
-        record_fanout_lag(0, 3);
-        record_fanout_lag(0, 5);
+        record_fanout_lag(3);
+        record_fanout_lag(5);
         let after = fanout_lagged_events();
         assert_eq!(
             after - before,
