@@ -361,44 +361,4 @@ mod tests {
             }
         })
     }
-
-    #[test]
-    fn dispatch_substrate_admin_variant_rejected_as_http_only() {
-        use crate::test_support::run_in_glommio;
-        run_in_glommio(|| async {
-            let ctx = fake_context();
-            let req = brain_protocol::envelope::request::RequestBody::AdminStats(
-                brain_protocol::envelope::request::AdminStatsRequest {
-                    detail: brain_protocol::envelope::request::StatsDetail::Summary,
-                },
-            );
-            // Substrate admin ops are served over the HTTP admin listener, not
-            // the wire — dispatch rejects them with a clear InvalidRequest.
-            match dispatch(req, RequestCaller::for_tests(), &ctx).await {
-                Err(OpError::InvalidRequest(msg)) => assert!(msg.contains("admin")),
-                other => panic!("expected InvalidRequest (admin is HTTP-only), got {other:?}"),
-            }
-
-            // Backfill control is part of the same HTTP-only admin plane
-            // (the resumable worker is driven from `/v1/backfill`); the wire
-            // opcode must reject the same way — NOT dangle on
-            // `NotYetImplemented`, and NOT drive the worker over the wire.
-            // Pinned explicitly so a future split of the shared match arm
-            // can't silently regress it.
-            let backfill = brain_protocol::envelope::request::RequestBody::AdminBackfill(
-                brain_protocol::envelope::request::AdminBackfillRequest {
-                    scope: brain_protocol::envelope::request::BackfillScope::All,
-                    extractor_ids: vec![1],
-                    dry_run: true,
-                    request_id: [0u8; 16],
-                },
-            );
-            match dispatch(backfill, RequestCaller::for_tests(), &ctx).await {
-                Err(OpError::InvalidRequest(msg)) => assert!(msg.contains("admin")),
-                other => {
-                    panic!("expected InvalidRequest for AdminBackfill (HTTP-only), got {other:?}")
-                }
-            }
-        })
-    }
 }

@@ -400,26 +400,6 @@ pub enum StageAuditStatus {
     Skipped = 3,
 }
 
-/// — `IntegrityIssue::IntegrityIssueType`.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum IntegrityIssueType {
-    VectorCorruption,
-    TextCorruption,
-    StaleEdge,
-    OrphanIndex,
-    SchemaVersionMismatch,
-    Other(String),
-}
-
-/// — `AdminMigrateEmbeddingsResponseFrame::MigrationStatus`.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum MigrationStatus {
-    InProgress,
-    Completed,
-    Failed(String),
-    Cancelled,
-}
-
 /// Wire-encoded mirror of [`crate::error::ErrorCategory`]. The
 /// canonical type is intentionally `#[non_exhaustive]` for forward-
 /// compatibility, so the wire needs a stable repr while received integers

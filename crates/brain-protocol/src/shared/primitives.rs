@@ -90,23 +90,3 @@ pub enum CancellationReason {
     Timeout,
     Other(String),
 }
-
-/// — admin stats verbosity.
-#[derive(
-    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
-)]
-#[repr(u8)]
-pub enum StatsDetail {
-    Summary = 0,
-    PerShard = 1,
-    PerContext = 2,
-    Full = 3,
-}
-
-/// — integrity-check scope.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum CheckScope {
-    QuickSample,
-    PerShard(Vec<u8>),
-    Full,
-}

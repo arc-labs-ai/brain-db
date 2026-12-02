@@ -5,14 +5,10 @@
 //!
 //! The in-scope set is every type reachable from a request body, not every type
 //! whose name ends in `Request`, so a view type is guarded from the moment a
-//! request nests it. Today that is 92 types carrying 408 fields, of which 336
-//! are mandatory keys.
+//! request nests it.
 //!
-//! A tuple-style enum variant's payload struct is followed, but a struct-like
-//! variant's inline fields are not, because they are not `pub` fields and no
-//! declaration-level field scan sees them. `BackfillScope::MemoryRange {
-//! start, end_inclusive }`, reached from `AdminBackfillRequest`, is the one
-//! place in the crate where that matters.
+//! A tuple-style enum variant's payload struct is followed; inline fields of
+//! struct-like enum variants are not covered by the declaration field scan.
 //!
 //! Response-direction types are not covered here at all.
 
@@ -27,42 +23,9 @@ use std::path::Path;
 const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("ActAs", &["namespace", "space"]),
     ("AdminApproveMergeRequest", &["proposal_id", "request_id"]),
-    ("AdminBackfillCancelRequest", &["backfill_id", "request_id"]),
-    (
-        "AdminBackfillRequest",
-        &["scope", "extractor_ids", "dry_run", "request_id"],
-    ),
-    (
-        "AdminCreateSessionRequest",
-        &["name", "description", "request_id"],
-    ),
-    (
-        "AdminIntegrityCheckRequest",
-        &["scope", "repair_if_possible"],
-    ),
     ("AdminListMergeProposalsRequest", &["limit"]),
     ("AdminListPendingContradictionsRequest", &["limit"]),
-    (
-        "AdminListTombstonedRequest",
-        &["session_id", "max_age_seconds", "limit"],
-    ),
-    (
-        "AdminMigrateEmbeddingsRequest",
-        &["target_model", "batch_size", "rate_limit_qps"],
-    ),
-    ("AdminMoveMemoryRequest", &["memory_id", "new_session_id"]),
-    ("AdminReclassifyRequest", &["memory_id", "new_kind"]),
     ("AdminRejectMergeRequest", &["proposal_id", "request_id"]),
-    ("AdminRenameSessionRequest", &["session_id", "new_name"]),
-    (
-        "AdminRestoreRequest",
-        &["snapshot_name", "target_shard", "request_id"],
-    ),
-    (
-        "AdminSnapshotRequest",
-        &["snapshot_name", "target_path", "include_wal", "request_id"],
-    ),
-    ("AdminStatsRequest", &["detail"]),
     ("AuthPayload", &["method", "credentials"]),
     ("ByeRequest", &["reason"]),
     ("CancelStreamRequest", &["target_stream_id", "reason"]),
@@ -245,7 +208,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "text_contains",
         ],
     ),
-    ("ModelIdentifier", &["name", "fingerprint"]),
     ("MtlsClaim", &["cert_fingerprint", "asserted_subject"]),
     ("PingRequest", &["client_timestamp_unix_nanos"]),
     (
@@ -716,20 +678,21 @@ fn every_mandatory_request_key_is_in_the_ledger() {
         .flat_map(|fields| fields.iter())
         .filter(|(_, defaulted)| !defaulted)
         .count();
+    // The ledger covers request-reachable structs and fields.
     // The covered type floor also catches lost enum edges and field types that
     // would otherwise shrink the guarded surface without a ledger failure.
     assert!(
-        fields.len() >= 88,
+        fields.len() >= 75,
         "only {} in-scope structs parsed; the parser is broken, not the protocol",
         fields.len()
     );
     assert!(
-        total_fields >= 380,
+        total_fields >= 347,
         "only {} request fields parsed; the parser is broken, not the protocol",
         total_fields
     );
     assert!(
-        mandatory_fields >= 320,
+        mandatory_fields >= 287,
         "only {} mandatory request fields found; the parser is broken, not the protocol",
         mandatory_fields
     );

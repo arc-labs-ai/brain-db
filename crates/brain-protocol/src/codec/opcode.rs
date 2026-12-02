@@ -22,18 +22,6 @@
 //! `0x7A–0x7F` (server-bound) and `0xFA–0xFE` (client-bound). `0x00FF`
 //! is `Error` and is not part of that run.
 //!
-//! ## Opcodes with no operation behind them
-//!
-//! An opcode in this table decodes; it does not follow that the server
-//! implements it. Four embedding-layer admin pairs —
-//! [`Opcode::AdminTokenizeReq`], [`Opcode::AdminRegisterModelReq`],
-//! [`Opcode::AdminAbortMigrationReq`] and
-//! [`Opcode::AdminRetireFingerprintReq`], with their `*Resp`
-//! counterparts at `0x00EA–0x00ED` — exist only here. None has a
-//! `RequestBody` variant, a dispatch arm or a handler, so a client
-//! cannot construct a request for one and the server cannot serve one.
-//! A client must not treat their presence as a capability.
-
 use crate::error::ProtocolError;
 
 /// Wire-protocol opcode.
@@ -100,46 +88,6 @@ pub enum Opcode {
     // Stream control
     CancelStream = 0x0050,
     CancelStreamAck = 0x00D0,
-
-    // Admin operations
-    AdminStatsReq = 0x0060,
-    AdminStatsResp = 0x00E0,
-    AdminSnapshotReq = 0x0061,
-    AdminSnapshotResp = 0x00E1,
-    AdminRestoreReq = 0x0062,
-    AdminRestoreResp = 0x00E2,
-    AdminIntegrityCheckReq = 0x0063,
-    AdminIntegrityCheckResp = 0x00E3,
-    AdminMigrateEmbeddingsReq = 0x0064,
-    AdminMigrateEmbeddingsResp = 0x00E4,
-    AdminCreateSessionReq = 0x0065,
-    AdminCreateSessionResp = 0x00E5,
-    AdminRenameSessionReq = 0x0066,
-    AdminRenameSessionResp = 0x00E6,
-    AdminMoveMemoryReq = 0x0067,
-    AdminMoveMemoryResp = 0x00E7,
-    AdminReclassifyReq = 0x0068,
-    AdminReclassifyResp = 0x00E8,
-    AdminListTombstonedReq = 0x0069,
-    AdminListTombstonedResp = 0x00E9,
-    // Embedding-layer admin ops. These four pairs have no `RequestBody`
-    // variant and no handler anywhere: the discriminants are reserved
-    // and nothing serves them. See the module header.
-    AdminTokenizeReq = 0x006A,
-    AdminTokenizeResp = 0x00EA,
-    AdminRegisterModelReq = 0x006B,
-    AdminRegisterModelResp = 0x00EB,
-    AdminAbortMigrationReq = 0x006C,
-    AdminAbortMigrationResp = 0x00EC,
-    AdminRetireFingerprintReq = 0x006D,
-    AdminRetireFingerprintResp = 0x00ED,
-    // Operator control surface for the per-shard backfill worker:
-    // re-run extractors over a `(memory_range × extractor_ids)` grid
-    // and cancel an in-flight run by request id.
-    AdminBackfillReq = 0x006E,
-    AdminBackfillResp = 0x00EE,
-    AdminBackfillCancelReq = 0x006F,
-    AdminBackfillCancelResp = 0x00EF,
 
     // Space & session registry (cognitive namespace, non-admin, scoped to
     // the caller's (namespace, space)). Allocated from the reserved
@@ -314,7 +262,7 @@ pub enum Opcode {
 
 impl Opcode {
     /// Decode a u16 opcode value. Returns [`ProtocolError::UnknownOpcode`]
-    /// for values not assigned in the spec table.
+    /// for values not assigned in the wire table.
     pub fn from_u16(v: u16) -> Result<Self, ProtocolError> {
         Ok(match v {
             // Cognitive + connection + admin namespace.
@@ -365,39 +313,6 @@ impl Opcode {
 
             0x0050 => Self::CancelStream,
             0x00D0 => Self::CancelStreamAck,
-
-            0x0060 => Self::AdminStatsReq,
-            0x00E0 => Self::AdminStatsResp,
-            0x0061 => Self::AdminSnapshotReq,
-            0x00E1 => Self::AdminSnapshotResp,
-            0x0062 => Self::AdminRestoreReq,
-            0x00E2 => Self::AdminRestoreResp,
-            0x0063 => Self::AdminIntegrityCheckReq,
-            0x00E3 => Self::AdminIntegrityCheckResp,
-            0x0064 => Self::AdminMigrateEmbeddingsReq,
-            0x00E4 => Self::AdminMigrateEmbeddingsResp,
-            0x0065 => Self::AdminCreateSessionReq,
-            0x00E5 => Self::AdminCreateSessionResp,
-            0x0066 => Self::AdminRenameSessionReq,
-            0x00E6 => Self::AdminRenameSessionResp,
-            0x0067 => Self::AdminMoveMemoryReq,
-            0x00E7 => Self::AdminMoveMemoryResp,
-            0x0068 => Self::AdminReclassifyReq,
-            0x00E8 => Self::AdminReclassifyResp,
-            0x0069 => Self::AdminListTombstonedReq,
-            0x00E9 => Self::AdminListTombstonedResp,
-            0x006A => Self::AdminTokenizeReq,
-            0x00EA => Self::AdminTokenizeResp,
-            0x006B => Self::AdminRegisterModelReq,
-            0x00EB => Self::AdminRegisterModelResp,
-            0x006C => Self::AdminAbortMigrationReq,
-            0x00EC => Self::AdminAbortMigrationResp,
-            0x006D => Self::AdminRetireFingerprintReq,
-            0x00ED => Self::AdminRetireFingerprintResp,
-            0x006E => Self::AdminBackfillReq,
-            0x00EE => Self::AdminBackfillResp,
-            0x006F => Self::AdminBackfillCancelReq,
-            0x00EF => Self::AdminBackfillCancelResp,
 
             0x0070 => Self::SpaceCreateReq,
             0x00F0 => Self::SpaceCreateResp,
@@ -567,19 +482,7 @@ impl Opcode {
         !self.is_request()
     }
 
-    /// True if this opcode is in the admin range:
-    /// low byte `0x60..=0x6F` (req) or `0xE0..=0xEF` (resp),
-    /// namespace `0x00`. Widened past `0x6D / 0xED` when the
-    /// backfill-control opcodes (`ADMIN_BACKFILL`,
-    /// `ADMIN_BACKFILL_CANCEL`) landed.
-    ///
-    /// `SchemaReplace` (`0x0127` / `0x01A7`) and `SchemaDrop` (`0x0125` /
-    /// `0x01A5`) are admin-only by design — the destructive namespace
-    /// reset and the single-declaration narrow — but their low bytes fall
-    /// outside the typed-graph admin range, so they are called out
-    /// explicitly. The additive
-    /// `SchemaUpload`/`SchemaGet`/`SchemaList`/`SchemaValidate` and the
-    /// `Extractor*` introspection ops are intentionally *not* admin.
+    /// True for typed-graph reconciliation and destructive schema operations.
     #[inline]
     #[must_use]
     pub fn is_admin(self) -> bool {
@@ -589,8 +492,7 @@ impl Opcode {
                 | Opcode::SchemaReplaceResp
                 | Opcode::SchemaDropReq
                 | Opcode::SchemaDropResp
-        ) || (self.namespace() == 0x00 && matches!(self.low_byte(), 0x60..=0x6F | 0xE0..=0xEF))
-            || (self.namespace() == 0x01 && matches!(self.low_byte(), 0x70..=0x7F | 0xF0..=0xFF))
+        ) || (self.namespace() == 0x01 && matches!(self.low_byte(), 0x70..=0x7F | 0xF0..=0xFF))
     }
 
     /// True if this opcode is in the typed-graph namespace (`0x01xx`).
@@ -684,39 +586,6 @@ mod tests {
         // Stream control
         (0x0050, Opcode::CancelStream),
         (0x00D0, Opcode::CancelStreamAck),
-        // Admin
-        (0x0060, Opcode::AdminStatsReq),
-        (0x00E0, Opcode::AdminStatsResp),
-        (0x0061, Opcode::AdminSnapshotReq),
-        (0x00E1, Opcode::AdminSnapshotResp),
-        (0x0062, Opcode::AdminRestoreReq),
-        (0x00E2, Opcode::AdminRestoreResp),
-        (0x0063, Opcode::AdminIntegrityCheckReq),
-        (0x00E3, Opcode::AdminIntegrityCheckResp),
-        (0x0064, Opcode::AdminMigrateEmbeddingsReq),
-        (0x00E4, Opcode::AdminMigrateEmbeddingsResp),
-        (0x0065, Opcode::AdminCreateSessionReq),
-        (0x00E5, Opcode::AdminCreateSessionResp),
-        (0x0066, Opcode::AdminRenameSessionReq),
-        (0x00E6, Opcode::AdminRenameSessionResp),
-        (0x0067, Opcode::AdminMoveMemoryReq),
-        (0x00E7, Opcode::AdminMoveMemoryResp),
-        (0x0068, Opcode::AdminReclassifyReq),
-        (0x00E8, Opcode::AdminReclassifyResp),
-        (0x0069, Opcode::AdminListTombstonedReq),
-        (0x00E9, Opcode::AdminListTombstonedResp),
-        (0x006A, Opcode::AdminTokenizeReq),
-        (0x00EA, Opcode::AdminTokenizeResp),
-        (0x006B, Opcode::AdminRegisterModelReq),
-        (0x00EB, Opcode::AdminRegisterModelResp),
-        (0x006C, Opcode::AdminAbortMigrationReq),
-        (0x00EC, Opcode::AdminAbortMigrationResp),
-        (0x006D, Opcode::AdminRetireFingerprintReq),
-        (0x00ED, Opcode::AdminRetireFingerprintResp),
-        (0x006E, Opcode::AdminBackfillReq),
-        (0x00EE, Opcode::AdminBackfillResp),
-        (0x006F, Opcode::AdminBackfillCancelReq),
-        (0x00EF, Opcode::AdminBackfillCancelResp),
         // Space & session registry
         (0x0070, Opcode::SpaceCreateReq),
         (0x00F0, Opcode::SpaceCreateResp),
@@ -896,8 +765,6 @@ mod tests {
 
     #[test]
     fn admin_range_predicate() {
-        assert!(Opcode::AdminStatsReq.is_admin());
-        assert!(Opcode::AdminListTombstonedResp.is_admin());
         assert!(!Opcode::EncodeReq.is_admin());
         assert!(!Opcode::Ping.is_admin());
         assert!(!Opcode::Error.is_admin());
@@ -932,32 +799,10 @@ mod tests {
     #[test]
     fn typed_graph_predicate_split() {
         assert!(!Opcode::EncodeReq.is_typed_graph());
-        assert!(!Opcode::AdminStatsReq.is_typed_graph());
         assert!(Opcode::EntityCreateReq.is_typed_graph());
         assert!(Opcode::EntityRenameResp.is_typed_graph());
         assert!(Opcode::StatementCreateReq.is_typed_graph());
         assert!(Opcode::QueryExplainReq.is_typed_graph());
-    }
-
-    #[test]
-    fn admin_range_includes_embedding_admin_ops() {
-        // The four embedding-layer admin opcodes added alongside the
-        // canonical admin range. They MUST classify as admin so dispatch
-        // and authorization wrappers find them.
-        assert!(Opcode::AdminTokenizeReq.is_admin());
-        assert!(Opcode::AdminTokenizeResp.is_admin());
-        assert!(Opcode::AdminRegisterModelReq.is_admin());
-        assert!(Opcode::AdminRegisterModelResp.is_admin());
-        assert!(Opcode::AdminAbortMigrationReq.is_admin());
-        assert!(Opcode::AdminAbortMigrationResp.is_admin());
-        assert!(Opcode::AdminRetireFingerprintReq.is_admin());
-        assert!(Opcode::AdminRetireFingerprintResp.is_admin());
-        // The backfill-control opcodes widened the range to 0x6F / 0xEF;
-        // confirm they classify as admin too.
-        assert!(Opcode::AdminBackfillReq.is_admin());
-        assert!(Opcode::AdminBackfillResp.is_admin());
-        assert!(Opcode::AdminBackfillCancelReq.is_admin());
-        assert!(Opcode::AdminBackfillCancelResp.is_admin());
     }
 
     /// Drift guard: every enum variant MUST appear in `ALL`. If a new

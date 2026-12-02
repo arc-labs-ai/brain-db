@@ -1,11 +1,9 @@
 //! Admin memory-restore handler — the acked production trigger for the
 //! FORGET soft-cascade revert.
 //!
-//! This is *not* a wire op. The `AdminRestore` opcode stays permanently
-//! rejected on the wire (admin lives on the HTTP plane); the admin HTTP
-//! listener drives `POST /v1/memories/{id}/restore` through each shard's
-//! message loop, which calls [`handle_admin_restore`] on the shard
-//! executor.
+//! The admin HTTP listener drives `POST /v1/memories/{id}/restore`
+//! through each shard's message loop, which calls [`handle_admin_restore`]
+//! on the shard executor.
 //!
 //! The revert has two halves. This handler un-tombstones the *memory row*
 //! itself through the unified writer (a WAL-durable [`Phase::RestoreMemory`]),

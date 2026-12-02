@@ -8,8 +8,7 @@
 //! ## Streaming
 //!
 //! Several opcodes stream multiple response frames over a single stream
-//! (`RECALL_RESP`, `PLAN_RESP`, `REASON_RESP`, `SUBSCRIBE_EVENT`,
-//! `ADMIN_MIGRATE_EMBEDDINGS_RESP`, `ADMIN_LIST_TOMBSTONED_RESP`). Each
+//! (`RECALL_RESP`, `PLAN_RESP`, `REASON_RESP`, `SUBSCRIBE_EVENT`). Each
 //! emitted frame is one variant payload; the *last* frame of a stream
 //! sets the header's `EOS` flag and the body's `is_final = true`.
 //! [`ResponseBody::is_final`] surfaces the body-side signal so a
@@ -97,22 +96,10 @@ pub enum ResponseBody {
     CancelStreamAck(CancelStreamAck),
     Pong(PongResponse),
     ServerPing(ServerPingResponse),
-    AdminStats(AdminStatsResponse),
-    AdminSnapshot(AdminSnapshotResponse),
-    AdminRestore(AdminRestoreResponse),
-    AdminIntegrityCheck(AdminIntegrityCheckResponse),
-    AdminMigrateEmbeddings(AdminMigrateEmbeddingsResponseFrame),
-    AdminCreateSession(AdminCreateSessionResponse),
-    AdminRenameSession(AdminRenameSessionResponse),
-    AdminMoveMemory(AdminMoveMemoryResponse),
-    AdminReclassify(AdminReclassifyResponse),
-    AdminListTombstoned(AdminListTombstonedResponseFrame),
     AdminListMergeProposals(AdminListMergeProposalsResponse),
     AdminApproveMerge(AdminApproveMergeResponse),
     AdminRejectMerge(AdminRejectMergeResponse),
     AdminListPendingContradictions(AdminListPendingContradictionsResponse),
-    AdminBackfill(AdminBackfillResponse),
-    AdminBackfillCancel(AdminBackfillCancelResponse),
 
     // Typed-graph namespace.
     EntityCreate(EntityCreateResponse),
@@ -224,22 +211,10 @@ impl ResponseBody {
             Self::CancelStreamAck(_) => Opcode::CancelStreamAck,
             Self::Pong(_) => Opcode::Pong,
             Self::ServerPing(_) => Opcode::ServerPing,
-            Self::AdminStats(_) => Opcode::AdminStatsResp,
-            Self::AdminSnapshot(_) => Opcode::AdminSnapshotResp,
-            Self::AdminRestore(_) => Opcode::AdminRestoreResp,
-            Self::AdminIntegrityCheck(_) => Opcode::AdminIntegrityCheckResp,
-            Self::AdminMigrateEmbeddings(_) => Opcode::AdminMigrateEmbeddingsResp,
-            Self::AdminCreateSession(_) => Opcode::AdminCreateSessionResp,
-            Self::AdminRenameSession(_) => Opcode::AdminRenameSessionResp,
-            Self::AdminMoveMemory(_) => Opcode::AdminMoveMemoryResp,
-            Self::AdminReclassify(_) => Opcode::AdminReclassifyResp,
-            Self::AdminListTombstoned(_) => Opcode::AdminListTombstonedResp,
             Self::AdminListMergeProposals(_) => Opcode::AdminListMergeProposalsResp,
             Self::AdminApproveMerge(_) => Opcode::AdminApproveMergeResp,
             Self::AdminRejectMerge(_) => Opcode::AdminRejectMergeResp,
             Self::AdminListPendingContradictions(_) => Opcode::AdminListPendingContradictionsResp,
-            Self::AdminBackfill(_) => Opcode::AdminBackfillResp,
-            Self::AdminBackfillCancel(_) => Opcode::AdminBackfillCancelResp,
             Self::EntityCreate(_) => Opcode::EntityCreateResp,
             Self::EntityGet(_) => Opcode::EntityGetResp,
             Self::EntityUpdate(_) => Opcode::EntityUpdateResp,
@@ -294,8 +269,7 @@ impl ResponseBody {
         }
     }
 
-    /// `Some(is_final)` for streaming variants (recall / plan / reason /
-    /// admin-migrate / admin-list-tombstoned). `None` for unary or
+    /// `Some(is_final)` for streaming variants. `None` for unary or
     /// open-ended variants — subscription events have no body-side
     /// `is_final` (the EOS flag in the frame header carries it).
     #[must_use]
@@ -304,8 +278,6 @@ impl ResponseBody {
             Self::Recall(r) => Some(r.is_final),
             Self::Plan(r) => Some(r.is_final),
             Self::Reason(r) => Some(r.is_final),
-            Self::AdminMigrateEmbeddings(r) => Some(r.is_final),
-            Self::AdminListTombstoned(r) => Some(r.is_final),
             Self::StatementHistory(r) => Some(r.is_final),
             Self::StatementList(r) => Some(r.is_final),
             Self::RelationListFrom(r) => Some(r.is_final),
@@ -346,22 +318,10 @@ impl ResponseBody {
             Self::CancelStreamAck(r) => to_cbor_bytes(r),
             Self::Pong(r) => to_cbor_bytes(r),
             Self::ServerPing(r) => to_cbor_bytes(r),
-            Self::AdminStats(r) => to_cbor_bytes(r),
-            Self::AdminSnapshot(r) => to_cbor_bytes(r),
-            Self::AdminRestore(r) => to_cbor_bytes(r),
-            Self::AdminIntegrityCheck(r) => to_cbor_bytes(r),
-            Self::AdminMigrateEmbeddings(r) => to_cbor_bytes(r),
-            Self::AdminCreateSession(r) => to_cbor_bytes(r),
-            Self::AdminRenameSession(r) => to_cbor_bytes(r),
-            Self::AdminMoveMemory(r) => to_cbor_bytes(r),
-            Self::AdminReclassify(r) => to_cbor_bytes(r),
-            Self::AdminListTombstoned(r) => to_cbor_bytes(r),
             Self::AdminListMergeProposals(r) => to_cbor_bytes(r),
             Self::AdminApproveMerge(r) => to_cbor_bytes(r),
             Self::AdminRejectMerge(r) => to_cbor_bytes(r),
             Self::AdminListPendingContradictions(r) => to_cbor_bytes(r),
-            Self::AdminBackfill(r) => to_cbor_bytes(r),
-            Self::AdminBackfillCancel(r) => to_cbor_bytes(r),
             Self::EntityCreate(r) => to_cbor_bytes(r),
             Self::EntityGet(r) => to_cbor_bytes(r),
             Self::EntityUpdate(r) => to_cbor_bytes(r),
@@ -443,18 +403,6 @@ impl ResponseBody {
             Opcode::CancelStreamAck => Self::CancelStreamAck(from_cbor_bytes(bytes)?),
             Opcode::Pong => Self::Pong(from_cbor_bytes(bytes)?),
             Opcode::ServerPing => Self::ServerPing(from_cbor_bytes(bytes)?),
-            Opcode::AdminStatsResp => Self::AdminStats(from_cbor_bytes(bytes)?),
-            Opcode::AdminSnapshotResp => Self::AdminSnapshot(from_cbor_bytes(bytes)?),
-            Opcode::AdminRestoreResp => Self::AdminRestore(from_cbor_bytes(bytes)?),
-            Opcode::AdminIntegrityCheckResp => Self::AdminIntegrityCheck(from_cbor_bytes(bytes)?),
-            Opcode::AdminMigrateEmbeddingsResp => {
-                Self::AdminMigrateEmbeddings(from_cbor_bytes(bytes)?)
-            }
-            Opcode::AdminCreateSessionResp => Self::AdminCreateSession(from_cbor_bytes(bytes)?),
-            Opcode::AdminRenameSessionResp => Self::AdminRenameSession(from_cbor_bytes(bytes)?),
-            Opcode::AdminMoveMemoryResp => Self::AdminMoveMemory(from_cbor_bytes(bytes)?),
-            Opcode::AdminReclassifyResp => Self::AdminReclassify(from_cbor_bytes(bytes)?),
-            Opcode::AdminListTombstonedResp => Self::AdminListTombstoned(from_cbor_bytes(bytes)?),
             Opcode::AdminListMergeProposalsResp => {
                 Self::AdminListMergeProposals(from_cbor_bytes(bytes)?)
             }
@@ -463,8 +411,6 @@ impl ResponseBody {
             Opcode::AdminListPendingContradictionsResp => {
                 Self::AdminListPendingContradictions(from_cbor_bytes(bytes)?)
             }
-            Opcode::AdminBackfillResp => Self::AdminBackfill(from_cbor_bytes(bytes)?),
-            Opcode::AdminBackfillCancelResp => Self::AdminBackfillCancel(from_cbor_bytes(bytes)?),
             Opcode::EntityCreateResp => Self::EntityCreate(from_cbor_bytes(bytes)?),
             Opcode::EntityGetResp => Self::EntityGet(from_cbor_bytes(bytes)?),
             Opcode::EntityUpdateResp => Self::EntityUpdate(from_cbor_bytes(bytes)?),
@@ -534,9 +480,7 @@ impl ResponseBody {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::envelope::request::{
-        EdgeKindWire, ForgetMode, MemoryKindWire, WireMemoryId, WireUuid,
-    };
+    use crate::envelope::request::{EdgeKindWire, MemoryKindWire, WireMemoryId, WireUuid};
 
     fn round_trip(body: ResponseBody) {
         let bytes = body.encode();
@@ -947,128 +891,6 @@ mod tests {
 
     #[test]
     fn admin_responses_round_trip() {
-        round_trip(ResponseBody::AdminStats(AdminStatsResponse {
-            summary: StatsSummary {
-                total_memories: 1_000_000,
-                total_active_memories: 999_000,
-                total_tombstoned_memories: 1_000,
-                total_sessions: 10,
-                encode_qps: 100.5,
-                recall_qps: 50.25,
-                p99_encode_latency_ms: 2.0,
-                p99_recall_latency_ms: 5.0,
-                resident_memory_bytes: 1024 * 1024 * 1024,
-                disk_used_bytes: 10_u64.pow(10),
-            },
-            per_shard: Some(vec![ShardStats {
-                shard_id: 0,
-                memory_count: 100_000,
-                salience_distribution: SalienceHistogram { buckets: [10; 10] },
-                wal_segment_count: 5,
-                last_checkpoint_lsn: 1_000_000,
-                arena_used_bytes: 1024 * 1024,
-            }]),
-            per_session: Some(vec![SessionStats {
-                session_id: 4_u64,
-                name: "default".into(),
-                memory_count: 100,
-                last_encoded_at_unix_nanos: 1,
-                last_recalled_at_unix_nanos: 2,
-            }]),
-            server_uptime_seconds: 3600,
-            server_version: "0.1.0".into(),
-        }));
-        round_trip(ResponseBody::AdminSnapshot(AdminSnapshotResponse {
-            snapshot_id: sample_uuid(5),
-            snapshot_name: "nightly".into(),
-            snapshot_path: "/var/brain/snapshots/2026-05-10".into(),
-            started_at_unix_nanos: 1,
-            completed_at_unix_nanos: 2,
-            bytes_written: 1_000_000,
-            used_reflink: true,
-        }));
-        round_trip(ResponseBody::AdminRestore(AdminRestoreResponse {
-            snapshot_name: "nightly".into(),
-            shards_restored: vec![0, 1, 2],
-            completed_at_unix_nanos: 3,
-            memories_restored: 1_000_000,
-        }));
-        round_trip(ResponseBody::AdminIntegrityCheck(
-            AdminIntegrityCheckResponse {
-                scope: crate::envelope::request::CheckScope::Full,
-                issues_found: vec![IntegrityIssue {
-                    issue_type: IntegrityIssueType::VectorCorruption,
-                    affected_memory_id: Some(sample_memory_id()),
-                    affected_shard_id: Some(0),
-                    description: "vector failed norm check".into(),
-                    repaired: false,
-                }],
-                issues_repaired: 0,
-                completed_at_unix_nanos: 4,
-            },
-        ));
-        round_trip(ResponseBody::AdminMigrateEmbeddings(
-            AdminMigrateEmbeddingsResponseFrame {
-                is_final: false,
-                progress: MigrationProgress {
-                    total_memories: 100_000,
-                    migrated_so_far: 25_000,
-                    failed_so_far: 0,
-                    current_qps: 1000.0,
-                    estimated_remaining_seconds: 75,
-                },
-                status: None,
-            },
-        ));
-        round_trip(ResponseBody::AdminMigrateEmbeddings(
-            AdminMigrateEmbeddingsResponseFrame {
-                is_final: true,
-                progress: MigrationProgress {
-                    total_memories: 100_000,
-                    migrated_so_far: 100_000,
-                    failed_so_far: 0,
-                    current_qps: 0.0,
-                    estimated_remaining_seconds: 0,
-                },
-                status: Some(MigrationStatus::Completed),
-            },
-        ));
-        round_trip(ResponseBody::AdminCreateSession(
-            AdminCreateSessionResponse {
-                session_id: 6_u64,
-                name: "personal".into(),
-            },
-        ));
-        round_trip(ResponseBody::AdminRenameSession(
-            AdminRenameSessionResponse {
-                session_id: 7_u64,
-                new_name: "renamed".into(),
-                old_name: "original".into(),
-            },
-        ));
-        round_trip(ResponseBody::AdminMoveMemory(AdminMoveMemoryResponse {
-            memory_id: sample_memory_id(),
-            new_session_id: 8_u64,
-            old_session_id: 9_u64,
-        }));
-        round_trip(ResponseBody::AdminReclassify(AdminReclassifyResponse {
-            memory_id: sample_memory_id(),
-            new_kind: MemoryKindWire::Consolidated,
-            old_kind: MemoryKindWire::Episodic,
-        }));
-        round_trip(ResponseBody::AdminListTombstoned(
-            AdminListTombstonedResponseFrame {
-                memory: TombstonedMemoryInfo {
-                    memory_id: sample_memory_id(),
-                    text: "forgotten".into(),
-                    forgot_at_unix_nanos: 5,
-                    forget_mode: ForgetMode::Soft,
-                    age_seconds: 3600,
-                    eligible_for_reclaim: false,
-                },
-                is_final: false,
-            },
-        ));
         round_trip(ResponseBody::AdminListMergeProposals(
             AdminListMergeProposalsResponse {
                 proposals: vec![MergeProposalView {
@@ -1102,31 +924,6 @@ mod tests {
                     detected_at_unix_nanos: 1234,
                     outcome: 0,
                 }],
-            },
-        ));
-        round_trip(ResponseBody::AdminBackfill(AdminBackfillResponse {
-            backfill_id: sample_uuid(31),
-            progress: BackfillProgress {
-                running: true,
-                completed: 12,
-                failed: 1,
-                skipped_already_completed: 4,
-                last_processed_memory_id_present: true,
-                last_processed_memory_id: sample_memory_id(),
-            },
-        }));
-        round_trip(ResponseBody::AdminBackfillCancel(
-            AdminBackfillCancelResponse {
-                backfill_id: sample_uuid(32),
-                cancelled: true,
-                progress: BackfillProgress::idle(),
-            },
-        ));
-        round_trip(ResponseBody::AdminBackfillCancel(
-            AdminBackfillCancelResponse {
-                backfill_id: sample_uuid(33),
-                cancelled: false,
-                progress: BackfillProgress::idle(),
             },
         ));
     }

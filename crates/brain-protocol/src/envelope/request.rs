@@ -97,22 +97,10 @@ pub enum RequestBody {
     Ping(PingRequest),
     ClientPong(ClientPongRequest),
     Bye(ByeRequest),
-    AdminStats(AdminStatsRequest),
-    AdminSnapshot(AdminSnapshotRequest),
-    AdminRestore(AdminRestoreRequest),
-    AdminIntegrityCheck(AdminIntegrityCheckRequest),
-    AdminMigrateEmbeddings(AdminMigrateEmbeddingsRequest),
-    AdminCreateSession(AdminCreateSessionRequest),
-    AdminRenameSession(AdminRenameSessionRequest),
-    AdminMoveMemory(AdminMoveMemoryRequest),
-    AdminReclassify(AdminReclassifyRequest),
-    AdminListTombstoned(AdminListTombstonedRequest),
     AdminListMergeProposals(AdminListMergeProposalsRequest),
     AdminApproveMerge(AdminApproveMergeRequest),
     AdminRejectMerge(AdminRejectMergeRequest),
     AdminListPendingContradictions(AdminListPendingContradictionsRequest),
-    AdminBackfill(AdminBackfillRequest),
-    AdminBackfillCancel(AdminBackfillCancelRequest),
 
     // Typed-graph namespace.
     EntityCreate(EntityCreateRequest),
@@ -217,22 +205,10 @@ impl RequestBody {
             Self::Ping(_) => Opcode::Ping,
             Self::ClientPong(_) => Opcode::ClientPong,
             Self::Bye(_) => Opcode::Bye,
-            Self::AdminStats(_) => Opcode::AdminStatsReq,
-            Self::AdminSnapshot(_) => Opcode::AdminSnapshotReq,
-            Self::AdminRestore(_) => Opcode::AdminRestoreReq,
-            Self::AdminIntegrityCheck(_) => Opcode::AdminIntegrityCheckReq,
-            Self::AdminMigrateEmbeddings(_) => Opcode::AdminMigrateEmbeddingsReq,
-            Self::AdminCreateSession(_) => Opcode::AdminCreateSessionReq,
-            Self::AdminRenameSession(_) => Opcode::AdminRenameSessionReq,
-            Self::AdminMoveMemory(_) => Opcode::AdminMoveMemoryReq,
-            Self::AdminReclassify(_) => Opcode::AdminReclassifyReq,
-            Self::AdminListTombstoned(_) => Opcode::AdminListTombstonedReq,
             Self::AdminListMergeProposals(_) => Opcode::AdminListMergeProposalsReq,
             Self::AdminApproveMerge(_) => Opcode::AdminApproveMergeReq,
             Self::AdminRejectMerge(_) => Opcode::AdminRejectMergeReq,
             Self::AdminListPendingContradictions(_) => Opcode::AdminListPendingContradictionsReq,
-            Self::AdminBackfill(_) => Opcode::AdminBackfillReq,
-            Self::AdminBackfillCancel(_) => Opcode::AdminBackfillCancelReq,
             Self::EntityCreate(_) => Opcode::EntityCreateReq,
             Self::EntityGet(_) => Opcode::EntityGetReq,
             Self::EntityUpdate(_) => Opcode::EntityUpdateReq,
@@ -319,22 +295,10 @@ impl RequestBody {
             Self::Ping(r) => to_cbor_bytes(r),
             Self::ClientPong(r) => to_cbor_bytes(r),
             Self::Bye(r) => to_cbor_bytes(r),
-            Self::AdminStats(r) => to_cbor_bytes(r),
-            Self::AdminSnapshot(r) => to_cbor_bytes(r),
-            Self::AdminRestore(r) => to_cbor_bytes(r),
-            Self::AdminIntegrityCheck(r) => to_cbor_bytes(r),
-            Self::AdminMigrateEmbeddings(r) => to_cbor_bytes(r),
-            Self::AdminCreateSession(r) => to_cbor_bytes(r),
-            Self::AdminRenameSession(r) => to_cbor_bytes(r),
-            Self::AdminMoveMemory(r) => to_cbor_bytes(r),
-            Self::AdminReclassify(r) => to_cbor_bytes(r),
-            Self::AdminListTombstoned(r) => to_cbor_bytes(r),
             Self::AdminListMergeProposals(r) => to_cbor_bytes(r),
             Self::AdminApproveMerge(r) => to_cbor_bytes(r),
             Self::AdminRejectMerge(r) => to_cbor_bytes(r),
             Self::AdminListPendingContradictions(r) => to_cbor_bytes(r),
-            Self::AdminBackfill(r) => to_cbor_bytes(r),
-            Self::AdminBackfillCancel(r) => to_cbor_bytes(r),
             Self::EntityCreate(r) => to_cbor_bytes(r),
             Self::EntityGet(r) => to_cbor_bytes(r),
             Self::EntityUpdate(r) => to_cbor_bytes(r),
@@ -422,18 +386,6 @@ impl RequestBody {
             Opcode::Ping => Self::Ping(from_cbor_bytes(bytes)?),
             Opcode::ClientPong => Self::ClientPong(from_cbor_bytes(bytes)?),
             Opcode::Bye => Self::Bye(from_cbor_bytes(bytes)?),
-            Opcode::AdminStatsReq => Self::AdminStats(from_cbor_bytes(bytes)?),
-            Opcode::AdminSnapshotReq => Self::AdminSnapshot(from_cbor_bytes(bytes)?),
-            Opcode::AdminRestoreReq => Self::AdminRestore(from_cbor_bytes(bytes)?),
-            Opcode::AdminIntegrityCheckReq => Self::AdminIntegrityCheck(from_cbor_bytes(bytes)?),
-            Opcode::AdminMigrateEmbeddingsReq => {
-                Self::AdminMigrateEmbeddings(from_cbor_bytes(bytes)?)
-            }
-            Opcode::AdminCreateSessionReq => Self::AdminCreateSession(from_cbor_bytes(bytes)?),
-            Opcode::AdminRenameSessionReq => Self::AdminRenameSession(from_cbor_bytes(bytes)?),
-            Opcode::AdminMoveMemoryReq => Self::AdminMoveMemory(from_cbor_bytes(bytes)?),
-            Opcode::AdminReclassifyReq => Self::AdminReclassify(from_cbor_bytes(bytes)?),
-            Opcode::AdminListTombstonedReq => Self::AdminListTombstoned(from_cbor_bytes(bytes)?),
             Opcode::AdminListMergeProposalsReq => {
                 Self::AdminListMergeProposals(from_cbor_bytes(bytes)?)
             }
@@ -442,8 +394,6 @@ impl RequestBody {
             Opcode::AdminListPendingContradictionsReq => {
                 Self::AdminListPendingContradictions(from_cbor_bytes(bytes)?)
             }
-            Opcode::AdminBackfillReq => Self::AdminBackfill(from_cbor_bytes(bytes)?),
-            Opcode::AdminBackfillCancelReq => Self::AdminBackfillCancel(from_cbor_bytes(bytes)?),
             Opcode::EntityCreateReq => Self::EntityCreate(from_cbor_bytes(bytes)?),
             Opcode::EntityGetReq => Self::EntityGet(from_cbor_bytes(bytes)?),
             Opcode::EntityUpdateReq => Self::EntityUpdate(from_cbor_bytes(bytes)?),
@@ -668,22 +618,10 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::Ping(_) => None,
         RequestBody::ClientPong(_) => None,
         RequestBody::Bye(_) => None,
-        RequestBody::AdminStats(_) => None,
-        RequestBody::AdminSnapshot(_) => None,
-        RequestBody::AdminRestore(_) => None,
-        RequestBody::AdminIntegrityCheck(_) => None,
-        RequestBody::AdminMigrateEmbeddings(_) => None,
-        RequestBody::AdminCreateSession(_) => None,
-        RequestBody::AdminRenameSession(_) => None,
-        RequestBody::AdminMoveMemory(_) => None,
-        RequestBody::AdminReclassify(_) => None,
-        RequestBody::AdminListTombstoned(_) => None,
         RequestBody::AdminListMergeProposals(_) => None,
         RequestBody::AdminApproveMerge(_) => None,
         RequestBody::AdminRejectMerge(_) => None,
         RequestBody::AdminListPendingContradictions(_) => None,
-        RequestBody::AdminBackfill(_) => None,
-        RequestBody::AdminBackfillCancel(_) => None,
     }
 }
 
@@ -991,66 +929,6 @@ mod tests {
 
     #[test]
     fn admin_round_trips() {
-        round_trip(RequestBody::AdminStats(AdminStatsRequest {
-            detail: StatsDetail::PerShard,
-        }));
-        round_trip(RequestBody::AdminSnapshot(AdminSnapshotRequest {
-            snapshot_name: "nightly".into(),
-            target_path: Some("/var/brain/snapshots/2026-05-10".into()),
-            include_wal: true,
-            request_id: sample_uuid(11),
-        }));
-        round_trip(RequestBody::AdminRestore(AdminRestoreRequest {
-            snapshot_name: "nightly".into(),
-            target_shard: Some(2),
-            request_id: sample_uuid(12),
-        }));
-        round_trip(RequestBody::AdminIntegrityCheck(
-            AdminIntegrityCheckRequest {
-                scope: CheckScope::PerShard(vec![0, 1, 2]),
-                repair_if_possible: false,
-            },
-        ));
-        round_trip(RequestBody::AdminIntegrityCheck(
-            AdminIntegrityCheckRequest {
-                scope: CheckScope::QuickSample,
-                repair_if_possible: true,
-            },
-        ));
-        round_trip(RequestBody::AdminMigrateEmbeddings(
-            AdminMigrateEmbeddingsRequest {
-                target_model: ModelIdentifier {
-                    name: "bge-large-en-v1.5".into(),
-                    fingerprint: sample_uuid(13),
-                },
-                batch_size: 100,
-                rate_limit_qps: 0,
-            },
-        ));
-        round_trip(RequestBody::AdminCreateSession(AdminCreateSessionRequest {
-            name: "personal".into(),
-            description: "personal notes".into(),
-            request_id: sample_uuid(14),
-        }));
-        round_trip(RequestBody::AdminRenameSession(AdminRenameSessionRequest {
-            session_id: 15_u64,
-            new_name: "renamed".into(),
-        }));
-        round_trip(RequestBody::AdminMoveMemory(AdminMoveMemoryRequest {
-            memory_id: sample_memory_id(),
-            new_session_id: 16_u64,
-        }));
-        round_trip(RequestBody::AdminReclassify(AdminReclassifyRequest {
-            memory_id: sample_memory_id(),
-            new_kind: MemoryKindWire::Consolidated,
-        }));
-        round_trip(RequestBody::AdminListTombstoned(
-            AdminListTombstonedRequest {
-                session_id: Some(17_u64),
-                max_age_seconds: 3600,
-                limit: 100,
-            },
-        ));
         round_trip(RequestBody::AdminListMergeProposals(
             AdminListMergeProposalsRequest { limit: 50 },
         ));
@@ -1064,27 +942,6 @@ mod tests {
         }));
         round_trip(RequestBody::AdminListPendingContradictions(
             AdminListPendingContradictionsRequest { limit: 50 },
-        ));
-        round_trip(RequestBody::AdminBackfill(AdminBackfillRequest {
-            scope: BackfillScope::All,
-            extractor_ids: vec![1, 2, 3],
-            dry_run: true,
-            request_id: sample_uuid(21),
-        }));
-        round_trip(RequestBody::AdminBackfill(AdminBackfillRequest {
-            scope: BackfillScope::MemoryRange {
-                start: sample_memory_id(),
-                end_inclusive: sample_memory_id().saturating_add(1024),
-            },
-            extractor_ids: vec![7],
-            dry_run: false,
-            request_id: sample_uuid(22),
-        }));
-        round_trip(RequestBody::AdminBackfillCancel(
-            AdminBackfillCancelRequest {
-                backfill_id: sample_uuid(23),
-                request_id: sample_uuid(24),
-            },
         ));
     }
 

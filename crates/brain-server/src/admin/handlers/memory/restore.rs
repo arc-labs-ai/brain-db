@@ -6,8 +6,7 @@
 //! `(namespace, space)` pair the wire path resolves from the caller's API
 //! key, named explicitly on the admin plane.
 //!
-//! Restore is admin-only: the reserved `AdminRestore` wire opcode stays
-//! rejected (admin lives on this HTTP plane). The handler drives each
+//! Restore is admin-only. The handler drives each
 //! shard's `restore_memory`, which validates the id + namespace, refuses a
 //! hard-forgotten or past-grace memory, submits a WAL-durable
 //! un-tombstone, and enqueues the revert cascade for the dependent graph.

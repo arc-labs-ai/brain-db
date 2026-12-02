@@ -489,10 +489,8 @@ pub async fn dispatch(
 
         // -----------------------------------------------------------
         // Typed-graph admin ops — per-shard reconciliation, served here.
-        // All four read or decide rows this shard owns, so each answers
-        // inline rather than on the HTTP admin listener the substrate admin
-        // range is routed to. Each is scoped to the caller's own
-        // `(namespace, space)`.
+        // All four read or decide rows this shard owns. Each is scoped to
+        // the caller's own `(namespace, space)`.
         // -----------------------------------------------------------
         RequestBody::AdminListMergeProposals(r) => {
             handle_list_merge_proposals(r, ctx).await.map(single)
@@ -502,38 +500,6 @@ pub async fn dispatch(
         RequestBody::AdminListPendingContradictions(r) => {
             handle_list_pending_contradictions(r, ctx).map(single)
         }
-
-        // Substrate admin ops (stats / snapshot / restore / integrity-check /
-        // migrate-embeddings / context create+rename / move-memory / reclassify
-        // / list-tombstoned / backfill control) are NOT wire operations. The
-        // operator control plane is the HTTP admin listener (the SDK +
-        // observability specs make admin HTTP-only — "Brain ships no CLI;
-        // operators administer over the admin API"). The opcodes remain
-        // allocated in the wire table for namespace stability, but a client
-        // that sends one is on the wrong plane: reject it permanently and point
-        // at HTTP, rather than implying "coming later". (The typed-graph admin
-        // family and SCHEMA_REPLACE ARE genuine per-shard wire ops, dispatched
-        // above.)
-        //
-        // Backfill control (submit / cancel) rejects here too: the resumable
-        // BackfillWorker is driven from the HTTP admin listener
-        // (`POST/GET/DELETE /v1/backfill`), which reaches the same per-shard
-        // worker handle through the shard's message loop. It is not a wire op.
-        RequestBody::AdminStats(_)
-        | RequestBody::AdminSnapshot(_)
-        | RequestBody::AdminRestore(_)
-        | RequestBody::AdminIntegrityCheck(_)
-        | RequestBody::AdminMigrateEmbeddings(_)
-        | RequestBody::AdminCreateSession(_)
-        | RequestBody::AdminRenameSession(_)
-        | RequestBody::AdminMoveMemory(_)
-        | RequestBody::AdminReclassify(_)
-        | RequestBody::AdminListTombstoned(_)
-        | RequestBody::AdminBackfill(_)
-        | RequestBody::AdminBackfillCancel(_) => Err(OpError::InvalidRequest(
-            "admin operations are served over the HTTP admin listener, not the wire protocol"
-                .to_owned(),
-        )),
 
         // -----------------------------------------------------------
         // typed-graph phases.
@@ -1209,25 +1175,11 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         // Read-only namespace configuration.
         RequestBody::ExtractorList(_) => (perm_bits::INTROSPECT, "INTROSPECT"),
 
-        // Operational control within the caller's scope.
-        RequestBody::AdminBackfillCancel(_) => (perm_bits::MAINTENANCE, "MAINTENANCE"),
-
         // Admin ops — admin-only.
-        RequestBody::AdminStats(_)
-        | RequestBody::AdminSnapshot(_)
-        | RequestBody::AdminRestore(_)
-        | RequestBody::AdminIntegrityCheck(_)
-        | RequestBody::AdminMigrateEmbeddings(_)
-        | RequestBody::AdminCreateSession(_)
-        | RequestBody::AdminRenameSession(_)
-        | RequestBody::AdminMoveMemory(_)
-        | RequestBody::AdminReclassify(_)
-        | RequestBody::AdminListTombstoned(_)
-        | RequestBody::AdminListMergeProposals(_)
+        RequestBody::AdminListMergeProposals(_)
         | RequestBody::AdminApproveMerge(_)
         | RequestBody::AdminRejectMerge(_)
-        | RequestBody::AdminListPendingContradictions(_)
-        | RequestBody::AdminBackfill(_) => (perm_bits::ADMIN, "ADMIN"),
+        | RequestBody::AdminListPendingContradictions(_) => (perm_bits::ADMIN, "ADMIN"),
 
         // Connection-lifecycle ops never reach the dispatcher in
         // production (the network layer handles them inline); the
@@ -1421,10 +1373,9 @@ mod tests {
     }
 
     #[test]
-    fn scoped_permissions_gate_schema_introspection_and_maintenance() {
+    fn scoped_permissions_gate_schema_and_introspection() {
         use brain_protocol::{
-            AdminBackfillCancelRequest, ExtractorListRequest, SchemaDropRequest,
-            SchemaReplaceRequest, SchemaScope,
+            ExtractorListRequest, SchemaDropRequest, SchemaReplaceRequest, SchemaScope,
         };
 
         let cases = [
@@ -1456,14 +1407,6 @@ mod tests {
                 RequestBody::ExtractorList(ExtractorListRequest { act_as: None }),
                 perm_bits::INTROSPECT,
                 "INTROSPECT",
-            ),
-            (
-                RequestBody::AdminBackfillCancel(AdminBackfillCancelRequest {
-                    backfill_id: [3; 16],
-                    request_id: [4; 16],
-                }),
-                perm_bits::MAINTENANCE,
-                "MAINTENANCE",
             ),
         ];
 

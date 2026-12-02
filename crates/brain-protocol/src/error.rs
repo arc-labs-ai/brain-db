@@ -185,7 +185,7 @@ pub enum ErrorCode {
     Overloaded,
     Restarting,
     Maintenance,
-    /// Reserved for admin / diagnostic surfaces (`/health`, `ADMIN_STATS`)
+    /// Reserved for admin / diagnostic surfaces (`/health`)
     /// when a shard reports a degraded retriever set — e.g. tantivy
     /// segment corruption or a graph-store `pwritev2` failure observed
     /// after spawn. Never returned to a normal RECALL: shards refuse to

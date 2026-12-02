@@ -1,58 +1,19 @@
-//! Every opcode the spec tabulates must exist in the `Opcode` enum.
-//!
-//! `spec/` is authoritative and the code follows it. Nothing enforced that:
-//! `opcode.rs`'s own `ALL` table guards the enum against *itself*, which
-//! catches a variant added without a row, and cannot catch an opcode the spec
-//! declares that was never implemented at all. Those are two independent
-//! transcriptions of one contract with nothing in between — the arrangement
-//! that has produced every drift found in this codebase and its SDKs.
-//!
-//! # Direction
-//!
-//! This asserts spec → enum only, deliberately. The spec declares opcodes in
-//! three different shapes:
-//!
-//!   1. table rows — `| 0x0001 | `HELLO` | C → S | … |`
-//!   2. prose — ``SPACE_CREATE 0x0070` · `SPACE_LIST 0x0071``
-//!   3. by convention — "Responses live at `0x01F0–0x01FF`"
-//!
-//! Only the first is unambiguous to parse. A reverse check (enum → spec) run
-//! against table rows alone reports every prose-declared and
-//! convention-declared opcode as missing: 46 false positives, including all 34
-//! typed-graph responses and the entire tenancy range, all of which are
-//! properly specified. So the reverse direction is left to human review rather
-//! than asserted badly — a check with a 75% false-positive rate is one people
-//! learn to ignore, which is worse than no check.
-//!
-//! The direction kept is the one that matters anyway: the spec promising
-//! something the server does not implement.
+//! Compare active wire identities with opcode tables and reserved ranges in
+//! the maintainer-owned specification. Retired identities must remain unknown.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use brain_protocol::codec::opcode::Opcode;
 
-/// Tabulated in the spec and deliberately not implemented.
-///
-/// Empty, and that is the point: the spec was reconciled against this enum, so
-/// every opcode it tabulates is one the server can actually be sent.
-///
-/// What used to live here was the typed-graph admin range. `spec/` declared
-/// nine opcodes at `0x0170–0x0178` and exactly one of them —
-/// `ADMIN_LIST_PENDING_CONTRADICTIONS` (`0x0178`) — existed. The other eight
-/// have been removed from the spec rather than excused here. The merge-review
-/// trio at `0x0170–0x0172` was later implemented and the spec allocates it;
-/// `0x0173–0x0177` are documented as unallocated.
-///
-/// One of the eight was not missing at all. `ADMIN_BACKFILL` was tabulated
-/// twice — at `0x0176` in the typed-graph admin range, where nothing
-/// implemented it, and at `0x006E` in the substrate admin range, where it is
-/// implemented with a scope selector, an extractor-id list, a dry-run flag and
-/// a cancel verb at `0x006F`. The spec declared one operation at two opcodes;
-/// it now declares it at the one that exists.
-///
-/// A future gap goes here with its reason, not without one.
-const UNIMPLEMENTED: &[(u16, &str)] = &[];
+/// Wire identities unavailable to requests and responses.
+const RETIRED_RANGES: &[(u16, u16)] = &[(0x0060, 0x006F), (0x00E0, 0x00EF)];
+
+fn is_retired(value: u16) -> bool {
+    RETIRED_RANGES
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&value))
+}
 
 fn spec_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec")
@@ -123,12 +84,10 @@ fn the_spec_is_readable_and_tabulates_opcodes() {
 }
 
 #[test]
-fn every_tabulated_opcode_exists_in_the_enum() {
-    let excused: BTreeMap<u16, &str> = UNIMPLEMENTED.iter().copied().collect();
-
+fn every_active_tabulated_opcode_exists_in_the_enum() {
     let missing: Vec<String> = tabulated_opcodes()
         .into_iter()
-        .filter(|(value, _)| !excused.contains_key(value))
+        .filter(|(value, _)| !is_retired(*value))
         .filter(|(value, _)| Opcode::from_u16(*value).is_err())
         .map(|(value, name)| format!("  {value:#06x}  {name}"))
         .collect();
@@ -136,51 +95,21 @@ fn every_tabulated_opcode_exists_in_the_enum() {
     assert!(
         missing.is_empty(),
         "{} opcode(s) are tabulated in the spec but absent from the `Opcode` \
-         enum. The spec is authoritative, so these are unimplemented surface — \
-         add them, or add them to UNIMPLEMENTED with the reason:\n{}",
+         enum. Reconcile the active wire table with the specification:\n{}",
         missing.len(),
         missing.join("\n")
     );
 }
 
 #[test]
-fn the_unimplemented_list_does_not_outlive_the_gap() {
-    // An entry that now exists has been implemented. Leaving it listed makes
-    // the list stop meaning "not implemented", which is how a gap register
-    // decays into noise nobody reads.
-    let implemented: Vec<String> = UNIMPLEMENTED
-        .iter()
-        .filter(|(value, _)| Opcode::from_u16(*value).is_ok())
-        .map(|(value, name)| format!("  {value:#06x}  {name}"))
-        .collect();
-
-    assert!(
-        implemented.is_empty(),
-        "these opcodes now exist, so they are no longer unimplemented — delete \
-         them from UNIMPLEMENTED:\n{}",
-        implemented.join("\n")
-    );
-}
-
-#[test]
-fn every_unimplemented_entry_is_actually_tabulated() {
-    // An excuse for an opcode the spec does not declare would hide nothing and
-    // mislead the next reader, and a typo'd value silently excuses the wrong
-    // one while leaving the real gap unguarded.
-    let tabulated = tabulated_opcodes();
-    for (value, name) in UNIMPLEMENTED {
-        let found = tabulated.get(value);
-        assert!(
-            found.is_some(),
-            "UNIMPLEMENTED lists {value:#06x} {name}, which no spec table declares"
-        );
-        assert_eq!(
-            found.map(String::as_str),
-            Some(*name),
-            "UNIMPLEMENTED calls {value:#06x} `{name}`, the spec calls it \
-             `{}` — one of them is wrong",
-            found.map(String::as_str).unwrap_or("?")
-        );
+fn retired_wire_identities_are_unknown() {
+    for &(lo, hi) in RETIRED_RANGES {
+        for value in lo..=hi {
+            assert!(
+                matches!(Opcode::from_u16(value), Err(brain_protocol::ProtocolError::UnknownOpcode(v)) if v == value),
+                "retired wire identity {value:#06x} must stay unknown"
+            );
+        }
     }
 }
 
