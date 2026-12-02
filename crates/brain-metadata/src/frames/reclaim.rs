@@ -1,6 +1,7 @@
 //! Pointer-authoritative erasure of sealed memory frames.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::{fs, io};
 
 use brain_core::MemoryId;
@@ -34,9 +35,19 @@ pub struct FrameRefusal {
     pub reason: String,
 }
 
-/// A receipt is complete only when `refused_frame` is absent and the call succeeds.
+/// A successful batch certifies only its selected frames.
+/// Space erasure is certified only by `space_complete`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReclaimReport {
+    /// True only after all source frames were covered without refusal and no
+    /// retirement remains. False requires continuation or refusal repair.
+    pub space_complete: bool,
+    /// Frames inspected in this batch, including unopened dead frames.
+    pub frames_examined: u64,
+    /// Traversal position for the next bounded batch, including after refusal.
+    pub next_batch: Option<ReclaimCursor>,
+    /// A skipped refusal prevents certification; repair it and start a new sweep.
+    pub restart_required: bool,
     /// Dead frames encountered inside pointer-referenced segments, never opened.
     pub frames_dropped_unopened: u64,
     /// Sealed payload bytes of unopened frames omitted from the installed replacement,
@@ -55,6 +66,7 @@ pub struct ReclaimReport {
     /// Segments superseded during this pass, retained for readers of old pointers.
     /// A later pass may retire them once they are unreferenced at pass entry.
     pub segments_superseded_pending_retirement: Vec<u64>,
+    /// Published tip sequence; zero is unspecified when the ceiling is zero.
     pub active_sequence: u64,
     /// An aborted preflight changes no file, tip, or pointer and has zero counters.
     pub refused_frame: Option<FrameRefusal>,
@@ -88,7 +100,7 @@ struct Group {
     selected: BTreeMap<u128, usize>,
 }
 
-/// Erase rows without pointers and collapse referenced segments into one replacement.
+/// Erase rows without pointers in a batch and publish its survivors.
 ///
 /// The caller exclusively owns this space's frame lifecycle for the entire call:
 /// appenders must be closed, and key destruction and other segment/tip writers
@@ -96,12 +108,22 @@ struct Group {
 /// this pass, but must drain before the next pass begins.
 /// Paths and keys must belong to `scope`. A redb write transaction excludes
 /// metadata writers from snapshot acquisition through pointer publication.
-/// Tombstones with pointers survive. Every referenced frame is validated before
-/// any mutation; a refusal is returned in the report and certifies no erasure.
+/// Tombstones with pointers survive. Every referenced frame in the selected batch
+/// validates before any mutation. A refusal abandons the entire pass without
+/// changes and certifies no erasure for that batch. No claim covers frames outside
+/// the batch. This entry point selects an unbounded batch; the bounded entry point
+/// accepts a frame ceiling and a caller-held traversal cursor.
 ///
-/// After a successful pass without refusal, pointers name only live rows;
+/// Space erasure completes only after successive passes have covered the space
+/// and retired outstanding source segments. A caller requiring a certified-clean
+/// space must continue until `space_complete` is true with nothing outstanding.
+/// Drain readers between passes. Keep appenders, metadata writers, key destruction,
+/// and other lifecycle writers excluded throughout a bounded sweep; discard its
+/// cursor and start again if any of them changes the space between passes.
+///
+/// After a successful batch without refusal, its pointers name only live rows;
 /// tombstoned rows retaining pointers count as live. Dropped rows are absent from
-/// the active segment, but their bytes may persist in superseded segments until
+/// the batch replacement, but their bytes may persist in superseded segments until
 /// a later pass. Crypto-shredding makes a destroyed subject's data unreadable;
 /// this pass does not provide that guarantee.
 ///
@@ -138,8 +160,60 @@ fn reclaim_with_hook(
     scope: RowScope,
     paths: &SpacePaths,
     keys: &dyn SubjectDataKeys,
+    hook: impl FnMut(Stage),
+) -> Result<ReclaimReport, ReclaimError> {
+    reclaim_bounded_with_hook(db, scope, paths, keys, usize::MAX, None, hook)
+}
+
+/// A caller-held traversal position, containing no keys or validated bodies.
+/// Resume only within the same exclusively owned space and unchanged sweep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReclaimCursor {
+    segments: Vec<u64>,
+    offset: u64,
+    frame_index: u64,
+    refused: bool,
+}
+
+/// Reclaim at most `frame_ceiling` source frames, counting dead frames as work.
+///
+/// Frames are visited by ascending source segment and byte offset. Replacement
+/// segments are outside this sweep. Resume with `next_batch`; finite source
+/// frames cannot be overtaken by replacement frames. Each batch validates before
+/// publication and retains its source segments for existing readers.
+/// A refusal changes nothing; its next cursor skips that batch (or the remainder
+/// of a segment whose framing cannot be traversed). Certification requires
+/// repairing the refusal and restarting with `None`.
+/// `space_complete` includes source retirement; the final cleanup call may inspect
+/// zero frames. A zero ceiling performs no reads or mutations and certifies nothing.
+/// The lifecycle ownership requirements of [`reclaim_memory_frames`] apply.
+pub fn reclaim_memory_frames_bounded(
+    db: &MetadataDb,
+    scope: RowScope,
+    paths: &SpacePaths,
+    keys: &dyn SubjectDataKeys,
+    frame_ceiling: usize,
+    cursor: Option<ReclaimCursor>,
+) -> Result<ReclaimReport, ReclaimError> {
+    reclaim_bounded_with_hook(db, scope, paths, keys, frame_ceiling, cursor, |_| {})
+}
+
+fn reclaim_bounded_with_hook(
+    db: &MetadataDb,
+    scope: RowScope,
+    paths: &SpacePaths,
+    keys: &dyn SubjectDataKeys,
+    frame_ceiling: usize,
+    cursor: Option<ReclaimCursor>,
     mut hook: impl FnMut(Stage),
 ) -> Result<ReclaimReport, ReclaimError> {
+    if frame_ceiling == 0 {
+        return Ok(ReclaimReport {
+            restart_required: cursor.as_ref().is_some_and(|cursor| cursor.refused),
+            next_batch: cursor,
+            ..Default::default()
+        });
+    }
     let wtxn = db.write_txn()?;
     let snapshot = db.read_txn()?;
     let rows = memory_vector_pointer_scan_space(&snapshot, scope)?;
@@ -152,18 +226,67 @@ fn reclaim_with_hook(
         }
         .into());
     }
+    let referenced: BTreeSet<_> = rows.iter().map(|(_, p)| p.segment).collect();
+    let mut cursor = cursor.unwrap_or_else(|| ReclaimCursor {
+        segments: referenced.iter().copied().collect(),
+        offset: brain_storage::frames::format::SEGMENT_HEADER_BYTES as u64,
+        frame_index: 0,
+        refused: false,
+    });
+    let batch = match read_batch(
+        paths,
+        scope,
+        tip,
+        &rows.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
+        &mut cursor,
+        frame_ceiling,
+    ) {
+        Ok(batch) => batch,
+        Err((pointer, reason)) => {
+            cursor.refused = true;
+            if cursor.segments.first() == Some(&pointer.segment) {
+                cursor.segments.remove(0);
+                cursor.offset = brain_storage::frames::format::SEGMENT_HEADER_BYTES as u64;
+                cursor.frame_index = 0;
+            }
+            let mut report = refused(tip, pointer, None, reason);
+            report.restart_required = true;
+            report.next_batch = Some(cursor);
+            return Ok(report);
+        }
+    };
     let mut report = ReclaimReport {
         active_sequence: tip.sequence,
+        frames_examined: batch.examined,
+        frames_dropped_unopened: batch.dropped,
+        dead_frame_sealed_bytes_omitted_from_replacement: batch.dead_bytes,
+        restart_required: cursor.refused,
+        next_batch: Some(cursor.clone()),
         ..Default::default()
     };
+    let mut batch_pointers = BTreeSet::new();
+    for (&sequence, &(start, end)) in &batch.ranges {
+        for (_, pointer) in &rows {
+            if pointer.segment == sequence
+                && pointer.frame_offset >= start
+                && pointer.frame_offset < end
+            {
+                batch_pointers.insert((sequence, pointer.frame_offset));
+            }
+        }
+    }
     let mut pointers = BTreeMap::new();
     let mut frames: BTreeMap<(u64, u64), Vec<LiveRow>> = BTreeMap::new();
     for (row, pointer) in rows {
+        if !batch_pointers.contains(&(pointer.segment, pointer.frame_offset)) {
+            continue;
+        }
         let subject = match (pointer.sealed_under, row.subject()) {
             (SealedUnder::Space, None) => None,
             (SealedUnder::Subject, Some(subject)) => Some(subject),
             _ => {
-                return Ok(refused(
+                return Ok(refused_batch(
+                    &cursor,
                     tip,
                     pointer,
                     None,
@@ -181,40 +304,10 @@ fn reclaim_with_hook(
             .or_default()
             .push((row.memory_id().raw(), pointer, key));
     }
-    let referenced: BTreeSet<_> = pointers.values().map(|(p, _)| p.segment).collect();
-    let live: BTreeSet<_> = pointers.keys().copied().collect();
+    let selected_segments: BTreeSet<_> = pointers.values().map(|(p, _)| p.segment).collect();
     let crypto = FrameCrypto::new(scope, keys);
     let mut groups: Vec<Group> = Vec::new();
-    for &sequence in &referenced {
-        let representative = pointers
-            .values()
-            .find(|(p, _)| p.segment == sequence)
-            .unwrap()
-            .0;
-        if sequence > tip.sequence {
-            return Ok(refused(
-                tip,
-                representative,
-                None,
-                "pointer names unpublished segment",
-            ));
-        }
-        let segment = match VectorSegment::open_read_only(paths, scope.space(), sequence) {
-            Ok(segment) => segment,
-            Err(error) => return Ok(refused(tip, representative, None, error)),
-        };
-        let stored = match segment.read_all() {
-            Ok(stored) => stored,
-            Err(error) => return Ok(refused(tip, representative, None, error)),
-        };
-        if sequence == tip.sequence && segment.frame_count() != tip.frames {
-            return Ok(refused(
-                tip,
-                representative,
-                None,
-                "active segment requires appender recovery",
-            ));
-        }
+    for (&sequence, stored) in &batch.frames {
         for frame in stored {
             let Some(wanted) = frames.remove(&(sequence, frame.offset)) else {
                 report.frames_dropped_unopened += 1;
@@ -225,7 +318,8 @@ fn reclaim_with_hook(
             let (_, pointer, key) = wanted[0];
             let index = Some(frame.frame_index);
             if wanted.iter().any(|(_, _, other)| *other != key) {
-                return Ok(refused(
+                return Ok(refused_batch(
+                    &cursor,
                     tip,
                     pointer,
                     index,
@@ -243,15 +337,16 @@ fn reclaim_with_hook(
                 &frame.sealed,
             ) {
                 Ok(body) => body,
-                Err(error) => return Ok(refused(tip, pointer, index, error)),
+                Err(error) => return Ok(refused_batch(&cursor, tip, pointer, index, error)),
             };
             let ids = match row_ids(&body) {
                 Ok(ids) => ids,
-                Err(error) => return Ok(refused(tip, pointer, index, error)),
+                Err(error) => return Ok(refused_batch(&cursor, tip, pointer, index, error)),
             };
             for &(id, p, _) in &wanted {
                 if ids.get(usize::from(p.row_index())) != Some(&id) {
-                    return Ok(refused(
+                    return Ok(refused_batch(
+                        &cursor,
                         tip,
                         p,
                         index,
@@ -295,7 +390,8 @@ fn reclaim_with_hook(
         }
     }
     if let Some(wanted) = frames.values().next() {
-        return Ok(refused(
+        return Ok(refused_batch(
+            &cursor,
             tip,
             wanted[0].1,
             None,
@@ -318,11 +414,18 @@ fn reclaim_with_hook(
             Err(error) if error.kind() == io::ErrorKind::NotFound && sequences.is_empty() => true,
             Err(error) => return Err(error.into()),
         };
-    let clean = located_on_active
-        && report.frames_dropped_unopened == 0
-        && groups.iter().all(|group| group.bodies == group.rewritten)
+    let clean = (batch.examined == 0
         && (!referenced.is_empty() || empty_active)
-        && sequences.iter().all(|&s| s <= tip.sequence);
+        && sequences.iter().all(|&s| s <= tip.sequence))
+        || (cursor.segments.is_empty()
+            && selected_segments == referenced
+            && located_on_active
+            && report.frames_dropped_unopened == 0
+            && groups.iter().all(|group| group.bodies == group.rewritten)
+            && (!referenced.is_empty() || empty_active)
+            && sequences.iter().all(|&s| s <= tip.sequence));
+    let mut retained = referenced.clone();
+    retained.extend(cursor.segments.iter().copied());
     drop(snapshot);
     if clean {
         report.compaction = CompactionReport::default();
@@ -331,11 +434,15 @@ fn reclaim_with_hook(
             scope,
             &sequences,
             tip.sequence,
-            &referenced,
+            &retained,
             &BTreeSet::new(),
             &mut report,
         )?;
         drop(wtxn);
+        report.space_complete = cursor.segments.is_empty() && !cursor.refused;
+        if report.space_complete {
+            report.next_batch = None;
+        }
         return Ok(report);
     }
     let highest = sequences
@@ -393,11 +500,11 @@ fn reclaim_with_hook(
     hook(Stage::PointersCommitted);
     report.active_sequence = sequence;
     report.frames_rewritten = report.compaction.frames_read;
-    let now_referenced = if live.is_empty() {
-        BTreeSet::new()
-    } else {
-        BTreeSet::from([sequence])
-    };
+    let mut now_referenced: BTreeSet<_> = memory_vector_pointer_scan_space(&db.read_txn()?, scope)?
+        .into_iter()
+        .map(|(_, p)| p.segment)
+        .collect();
+    now_referenced.extend(cursor.segments.iter().copied());
     retire_below(
         paths,
         scope,
@@ -407,7 +514,158 @@ fn reclaim_with_hook(
         &referenced,
         &mut report,
     )?;
+    report.space_complete = cursor.segments.is_empty()
+        && !cursor.refused
+        && report.segments_superseded_pending_retirement.is_empty();
+    if report.space_complete {
+        report.next_batch = None;
+    }
     Ok(report)
+}
+
+struct BatchFrames {
+    frames: BTreeMap<u64, Vec<brain_storage::frames::segment::SegmentFrame>>,
+    ranges: BTreeMap<u64, (u64, u64)>,
+    examined: u64,
+    dropped: u64,
+    dead_bytes: u64,
+}
+
+fn refused_batch(
+    cursor: &ReclaimCursor,
+    tip: Tip,
+    pointer: VectorPointer,
+    index: Option<u64>,
+    reason: impl ToString,
+) -> ReclaimReport {
+    let mut next = cursor.clone();
+    next.refused = true;
+    ReclaimReport {
+        next_batch: Some(next),
+        restart_required: true,
+        ..refused(tip, pointer, index, reason)
+    }
+}
+
+fn read_batch(
+    paths: &SpacePaths,
+    scope: RowScope,
+    tip: Tip,
+    pointers: &[VectorPointer],
+    cursor: &mut ReclaimCursor,
+    ceiling: usize,
+) -> Result<BatchFrames, (VectorPointer, String)> {
+    use brain_storage::frames::format::{SegmentHeader, SEGMENT_HEADER_BYTES};
+    use brain_storage::frames::segment::SegmentFrame;
+    use brain_storage::frames::{FRAME_LEN_BYTES, FRAME_NONCE_BYTES};
+
+    let mut batch = BatchFrames {
+        frames: BTreeMap::new(),
+        ranges: BTreeMap::new(),
+        examined: 0,
+        dropped: 0,
+        dead_bytes: 0,
+    };
+    while batch.examined < u64::try_from(ceiling).unwrap_or(u64::MAX) {
+        let Some(&sequence) = cursor.segments.first() else {
+            break;
+        };
+        let representative = pointers
+            .iter()
+            .find(|p| p.segment == sequence)
+            .copied()
+            .unwrap_or_else(|| {
+                VectorPointer::new(sequence, cursor.offset, 0, SealedUnder::Space)
+                    .expect("zero row index is valid")
+            });
+        let mut read = || -> Result<(), String> {
+            if sequence > tip.sequence {
+                return Err("pointer names unpublished segment".into());
+            }
+            let mut file =
+                fs::File::open(paths.vector_segment(sequence)).map_err(|e| e.to_string())?;
+            let length = file.metadata().map_err(|e| e.to_string())?.len();
+            let mut raw = [0; SEGMENT_HEADER_BYTES];
+            file.read_exact(&mut raw).map_err(|e| e.to_string())?;
+            let header = SegmentHeader::from_bytes(&raw).map_err(|e| e.to_string())?;
+            header
+                .accept(*scope.space().0.as_bytes())
+                .map_err(|e| e.to_string())?;
+            if header.sequence != sequence {
+                return Err("segment sequence disagrees with pathname".into());
+            }
+            let start = cursor.offset;
+            while cursor.offset < length
+                && batch.examined < u64::try_from(ceiling).unwrap_or(u64::MAX)
+            {
+                file.seek(SeekFrom::Start(cursor.offset))
+                    .map_err(|e| e.to_string())?;
+                let mut nonce = [0; FRAME_NONCE_BYTES];
+                let mut size = [0; FRAME_LEN_BYTES];
+                file.read_exact(&mut nonce).map_err(|e| e.to_string())?;
+                file.read_exact(&mut size).map_err(|e| e.to_string())?;
+                let size = u32::from_le_bytes(size) as usize;
+                let next = cursor
+                    .offset
+                    .checked_add((FRAME_NONCE_BYTES + FRAME_LEN_BYTES) as u64)
+                    .and_then(|offset| offset.checked_add(size as u64))
+                    .filter(|&end| end <= length)
+                    .ok_or("truncated frame payload")?;
+                batch.examined += 1;
+                if pointers
+                    .iter()
+                    .any(|p| p.segment == sequence && p.frame_offset == cursor.offset)
+                {
+                    let mut sealed = vec![0; size];
+                    file.read_exact(&mut sealed).map_err(|e| e.to_string())?;
+                    batch
+                        .frames
+                        .entry(sequence)
+                        .or_default()
+                        .push(SegmentFrame {
+                            frame_index: cursor.frame_index,
+                            offset: cursor.offset,
+                            nonce,
+                            sealed,
+                        });
+                } else {
+                    batch.dropped += 1;
+                    batch.dead_bytes += size as u64;
+                }
+                cursor.offset = next;
+                cursor.frame_index += 1;
+            }
+            let end = if cursor.offset == length {
+                u64::MAX
+            } else {
+                cursor.offset
+            };
+            batch.ranges.insert(
+                sequence,
+                (
+                    if start == SEGMENT_HEADER_BYTES as u64 {
+                        0
+                    } else {
+                        start
+                    },
+                    end,
+                ),
+            );
+            if cursor.offset == length {
+                if sequence == tip.sequence && cursor.frame_index != tip.frames {
+                    return Err("active segment requires appender recovery".into());
+                }
+                cursor.segments.remove(0);
+                cursor.offset = SEGMENT_HEADER_BYTES as u64;
+                cursor.frame_index = 0;
+            }
+            Ok(())
+        };
+        if let Err(reason) = read() {
+            return Err((representative, reason));
+        }
+    }
+    Ok(batch)
 }
 
 fn refused(
@@ -710,6 +968,360 @@ mod tests {
         }
     }
 
+    impl Fixture {
+        fn batch(&self, ceiling: usize, cursor: Option<ReclaimCursor>) -> ReclaimReport {
+            reclaim_memory_frames_bounded(
+                &self.db,
+                self.scope,
+                &self.paths,
+                &self.keys,
+                ceiling,
+                cursor,
+            )
+            .unwrap()
+        }
+
+        fn finish_batches(&self, ceiling: usize, mut cursor: Option<ReclaimCursor>) {
+            for _ in 0..32 {
+                let report = self.batch(ceiling, cursor);
+                assert!(report.refused_frame.is_none(), "{report:?}");
+                assert!(!report.restart_required);
+                assert!(report.frames_examined <= ceiling as u64);
+                if report.space_complete {
+                    assert!(report.next_batch.is_none());
+                    assert!(report.segments_superseded_pending_retirement.is_empty());
+                    return;
+                }
+                cursor = Some(report.next_batch.expect("unfinished sweep has a cursor"));
+            }
+            panic!("bounded sweep did not finish");
+        }
+
+        fn disk_state(&self) -> (Vec<u8>, Vec<(u64, Vec<u8>)>) {
+            (
+                fs::read(self.paths.tip()).unwrap(),
+                sequences(&self.paths)
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| (s, fs::read(self.paths.vector_segment(s)).unwrap()))
+                    .collect(),
+            )
+        }
+
+        fn installed_rows(&self) -> Vec<(u128, Vec<f32>)> {
+            let mut rows = Vec::new();
+            for sequence in sequences(&self.paths).unwrap() {
+                let segment =
+                    VectorSegment::open_read_only(&self.paths, self.scope.space(), sequence)
+                        .unwrap();
+                for frame in segment.read_all().unwrap() {
+                    let body = open_frame(
+                        &segment,
+                        &FrameCrypto::new(self.scope, &self.keys),
+                        self.key(None),
+                        frame.offset,
+                        CLASS,
+                    )
+                    .unwrap();
+                    rows.extend(
+                        decode_body(&body)
+                            .unwrap()
+                            .into_iter()
+                            .map(|(id, vector)| (id, vector.to_vec())),
+                    );
+                }
+            }
+            rows.sort_by_key(|(id, _)| *id);
+            rows
+        }
+    }
+
+    #[test]
+    fn below_ceiling_publishes_a_whole_batch_and_preserves_every_pointer() {
+        let f = Fixture::new();
+        f.add_frame(None, &[1, 2]);
+        f.add_frame(None, &[3, 4]);
+        f.forget(2, true);
+        f.forget(4, true);
+        let old = f.pointer(3).unwrap();
+        let report = f.batch(1, None);
+        assert_eq!(report.frames_examined, 1);
+        assert_eq!(report.frames_rewritten, 1);
+        assert!(!report.space_complete);
+        assert!(report.next_batch.is_some());
+        assert_ne!(f.pointer(1).unwrap().segment, old.segment);
+        assert_eq!(f.pointer(3), Some(old));
+        assert_eq!(read_tip(&f.paths).unwrap().sequence, report.active_sequence);
+        assert!(f.paths.vector_segment(report.active_sequence).exists());
+        for id in [1, 3] {
+            f.assert_vector(id);
+        }
+        assert!(f.pointer(2).is_none());
+        assert!(f.pointer(4).is_none());
+    }
+
+    #[test]
+    fn successive_batches_have_the_same_erased_rows_and_vectors_as_unbounded() {
+        let bounded = Fixture::new();
+        let unbounded = Fixture::new();
+        for f in [&bounded, &unbounded] {
+            f.add_frame(None, &[1, 2]);
+            f.add_frame(None, &[3]);
+            f.add_frame(None, &[4, 5]);
+            for id in [2, 3, 5] {
+                f.forget(id, true);
+            }
+        }
+        let first = bounded.batch(1, None);
+        assert_eq!(first.compaction.rows_kept, 1);
+        assert_eq!(first.compaction.rows_dropped, 1);
+        bounded.assert_vector(1);
+        bounded.assert_vector(4);
+        bounded.finish_batches(1, first.next_batch);
+        unbounded.reclaim();
+        assert!(unbounded.reclaim().space_complete);
+        assert_eq!(bounded.installed_rows(), unbounded.installed_rows());
+        for f in [&bounded, &unbounded] {
+            for id in [1, 4] {
+                f.assert_vector(id);
+            }
+            for id in [2, 3, 5] {
+                assert!(f.pointer(id).is_none());
+            }
+            let referenced: BTreeSet<_> = [1, 4].map(|id| f.pointer(id).unwrap().segment).into();
+            assert!(sequences(&f.paths)
+                .unwrap()
+                .iter()
+                .all(|s| referenced.contains(s)));
+        }
+    }
+
+    #[test]
+    fn above_ceiling_completes_clean_space_and_dirty_space_after_reader_retirement() {
+        let clean = Fixture::new();
+        clean.add_frame(None, &[1]);
+        let report = clean.batch(8, None);
+        assert!(report.space_complete);
+        assert!(report.next_batch.is_none());
+        assert!(report.segments_superseded_pending_retirement.is_empty());
+
+        let dirty = Fixture::new();
+        dirty.add_frame(None, &[1, 2]);
+        dirty.forget(2, true);
+        let report = dirty.batch(8, None);
+        assert_eq!(report.frames_examined, 1);
+        assert!(!report.space_complete);
+        assert_eq!(report.segments_superseded_pending_retirement, vec![0]);
+        let cleanup = dirty.batch(8, report.next_batch);
+        assert!(cleanup.space_complete);
+        assert_eq!(cleanup.frames_examined, 0);
+        assert_eq!(cleanup.segments_retired, vec![0]);
+        assert!(cleanup.next_batch.is_none());
+        dirty.assert_vector(1);
+    }
+
+    #[test]
+    fn zero_ceiling_does_not_read_or_change_even_an_unreadable_tip() {
+        let f = Fixture::new();
+        f.add_frame(None, &[1, 2]);
+        f.add_frame(None, &[3]);
+        f.forget(2, true);
+        let first = f.batch(1, None);
+        fs::write(f.paths.tip(), b"unreadable tip").unwrap();
+        let before = f.disk_state();
+        let pointers = [f.pointer(1), f.pointer(3)];
+        let cursor = first.next_batch;
+        let report = f.batch(0, cursor.clone());
+        assert_eq!(
+            report,
+            ReclaimReport {
+                next_batch: cursor,
+                ..Default::default()
+            }
+        );
+        assert_eq!(f.disk_state(), before);
+        assert_eq!([f.pointer(1), f.pointer(3)], pointers);
+        assert_eq!(f.batch(0, None), ReclaimReport::default());
+    }
+
+    #[test]
+    fn refusal_abandons_only_its_batch_and_a_different_batch_can_publish() {
+        let f = Fixture::new();
+        f.add_frame(None, &[1, 2]);
+        f.add_frame(Some(SUBJECT), &[3]);
+        f.add_frame(None, &[4, 5]);
+        f.forget(2, true);
+        f.forget(5, true);
+        let before = f.disk_state();
+        let pointers = [f.pointer(1), f.pointer(3), f.pointer(4)];
+        assert!(f.keys.destroy_subject(SUBJECT));
+        let refused = f.batch(2, None);
+        assert_eq!(refused.refused_frame.as_ref().unwrap().frame_index, Some(1));
+        assert_eq!(refused.frames_rewritten, 0);
+        assert_eq!(refused.frames_examined, 0);
+        assert_eq!(refused.compaction, CompactionReport::default());
+        assert!(!refused.space_complete);
+        assert!(refused.restart_required);
+        assert_eq!(f.disk_state(), before);
+        assert_eq!([f.pointer(1), f.pointer(3), f.pointer(4)], pointers);
+        let next = f.batch(1, refused.next_batch);
+        assert!(next.refused_frame.is_none());
+        assert_eq!(next.frames_rewritten, 1);
+        assert!(next.restart_required);
+        assert!(!next.space_complete);
+        assert_eq!([f.pointer(1), f.pointer(3)], [pointers[0], pointers[1]]);
+        f.assert_vector(1);
+        f.assert_vector(4);
+    }
+
+    #[test]
+    fn deterministic_batches_visit_each_source_frame_once_without_starvation() {
+        let f = Fixture::new();
+        for id in 1..=6 {
+            f.add_frame(None, &[id]);
+        }
+        let original: Vec<_> = (1..=6).map(|id| f.pointer(id).unwrap()).collect();
+        let mut cursor = None;
+        for visited in 1..=6 {
+            let report = f.batch(1, cursor);
+            assert_eq!(report.frames_examined, 1);
+            assert!(report.refused_frame.is_none());
+            for id in 1..=6 {
+                let pointer = f.pointer(id).unwrap();
+                if id <= visited {
+                    assert_ne!(pointer, original[(id - 1) as usize]);
+                } else {
+                    assert_eq!(pointer, original[(id - 1) as usize]);
+                }
+                f.assert_vector(id);
+            }
+            cursor = report.next_batch;
+        }
+        let report = f.batch(1, cursor);
+        assert!(report.space_complete);
+        assert_eq!(report.frames_examined, 0);
+        assert!(!f.paths.vector_segment(0).exists());
+    }
+
+    #[test]
+    fn bounded_publication_retains_old_readers_soft_rows_and_unselected_frames() {
+        let f = Fixture::new();
+        f.add_frame(None, &[1, 2]);
+        f.add_frame(None, &[3]);
+        f.forget(1, false);
+        f.forget(2, true);
+        let old = f.pointer(1).unwrap();
+        let bytes = fs::read(f.paths.vector_segment(old.segment)).unwrap();
+        let report = f.batch(1, None);
+        assert_eq!(
+            fs::read(f.paths.vector_segment(old.segment)).unwrap(),
+            bytes
+        );
+        let segment =
+            VectorSegment::open_read_only(&f.paths, f.scope.space(), old.segment).unwrap();
+        let body = open_frame(
+            &segment,
+            &FrameCrypto::new(f.scope, &f.keys),
+            f.key(None),
+            old.frame_offset,
+            CLASS,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_body(&body).unwrap()[usize::from(old.row_index())].1,
+            Fixture::vector(1)
+        );
+        f.finish_batches(1, report.next_batch);
+        for id in [1, 3] {
+            f.assert_vector(id);
+        }
+        assert!(f
+            .db
+            .read_txn()
+            .unwrap()
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(Fixture::id(1).to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value()
+            .is_tombstoned());
+    }
+
+    #[test]
+    fn dead_frames_consume_the_ceiling_and_segment_order_preserves_frame_bindings() {
+        let f = Fixture::new();
+        let dead = f.add_frame(Some(SUBJECT), &[1]);
+        f.add_frame(None, &[2]);
+        f.forget(1, true);
+        assert!(f.keys.destroy_subject(SUBJECT));
+        drop(VectorSegment::create_exclusive(&f.paths, f.scope.space(), 1).unwrap());
+        write_tip(
+            &f.paths,
+            Tip {
+                sequence: 1,
+                frames: 0,
+                rows: 0,
+            },
+        )
+        .unwrap();
+        f.add_frame(None, &[3]);
+        let old = [f.pointer(2), f.pointer(3)];
+        let first = f.batch(1, None);
+        assert!(first.refused_frame.is_none());
+        assert_eq!(first.frames_examined, 1);
+        assert_eq!(first.frames_dropped_unopened, 1);
+        assert_eq!(first.frames_rewritten, 0);
+        assert_eq!(
+            first.dead_frame_sealed_bytes_omitted_from_replacement,
+            dead.len() as u64
+        );
+        assert_eq!([f.pointer(2), f.pointer(3)], old);
+        let second = f.batch(1, first.next_batch);
+        assert!(second.refused_frame.is_none());
+        assert_ne!(f.pointer(2), old[0]);
+        assert_eq!(f.pointer(3), old[1]);
+        f.assert_vector(2);
+        f.assert_vector(3);
+        f.finish_batches(1, second.next_batch);
+        f.assert_seal_absent(&dead);
+        f.assert_vector(2);
+        f.assert_vector(3);
+    }
+
+    #[test]
+    fn bounded_crashes_preserve_selected_and_unselected_pointer_targets() {
+        for stage in [
+            Stage::ReplacementSynced,
+            Stage::TipPublished,
+            Stage::PointersCommitted,
+        ] {
+            let f = Fixture::new();
+            f.add_frame(None, &[1, 2]);
+            f.add_frame(None, &[3]);
+            f.forget(2, true);
+            let untouched = f.pointer(3);
+            let interrupted = catch_unwind(AssertUnwindSafe(|| {
+                reclaim_bounded_with_hook(&f.db, f.scope, &f.paths, &f.keys, 1, None, |at| {
+                    if at == stage {
+                        panic!("simulated bounded crash");
+                    }
+                })
+                .unwrap();
+            }));
+            assert!(interrupted.is_err());
+            assert_eq!(f.pointer(3), untouched);
+            f.reopen_appender();
+            for id in [1, 3] {
+                f.assert_vector(id);
+            }
+            f.finish_batches(1, None);
+            for id in [1, 3] {
+                f.assert_vector(id);
+            }
+        }
+    }
+
     #[test]
     fn superseded_segment_remains_readable_through_a_precommit_pointer() {
         let f = Fixture::new();
@@ -854,6 +1466,8 @@ mod tests {
         assert_eq!(
             report,
             ReclaimReport {
+                space_complete: true,
+                frames_examined: 1,
                 active_sequence: read_tip(&f.paths).unwrap().sequence,
                 ..Default::default()
             }
