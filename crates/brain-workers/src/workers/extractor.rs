@@ -89,7 +89,8 @@ use brain_metadata::{
 };
 use brain_metadata::{llm_spend_add, tables::llm_spend::llm_spend_stage};
 use brain_ops::apply::encode_helpers::{
-    fetch_extractor_context, ExtractorContextFetchConfig, DEFAULT_EXTRACTOR_CONTEXT_TOP_M,
+    fetch_extractor_context, ExtractorContextError, ExtractorContextFetchConfig,
+    DEFAULT_EXTRACTOR_CONTEXT_TOP_M,
 };
 use brain_ops::apply::{RedbFault, StorageFault};
 use brain_ops::writer::extractor_writes::{
@@ -1241,6 +1242,8 @@ struct RowFacts {
     occurred: Option<u64>,
     namespace_id: u32,
     space: SpaceId,
+    /// Context retrieval reads under the extracted row's namespace and space.
+    scope: brain_metadata::RowScope,
     session_id: SessionId,
     kind: MemoryKind,
     /// What the LLM response cache is keyed by for this memory. `None` for a
@@ -1308,6 +1311,10 @@ fn load_row_facts_in_store(
                             occurred: row.occurred_at_unix_nanos,
                             namespace_id: row.namespace_id,
                             space: row.space_id(),
+                            scope: brain_metadata::RowScope::from_bytes(
+                                row.namespace_id,
+                                row.space_id_bytes,
+                            ),
                             session_id: SessionId::from(row.session_id),
                             kind: row.kind().unwrap_or(MemoryKind::Episodic),
                             cache_keying: brain_metadata::LlmCacheKeying::of_row_unscoped(&row)
@@ -1558,7 +1565,13 @@ async fn drain_batch_in_store(
         Some(
             crate::derivation_probe::timed(
                 crate::derivation_probe::Stage::ContextFetch,
-                fetch_extractor_context_for_batch(ctx, &live_mems, &worker.metrics),
+                fetch_extractor_context_for_batch(
+                    ctx,
+                    store,
+                    &live_mems,
+                    &row_facts,
+                    &worker.metrics,
+                ),
             )
             .await,
         )
@@ -2561,20 +2574,34 @@ fn llm_exts_count(extractors: &[Arc<dyn Extractor>]) -> usize {
 
 /// Per-batch bounded-context fetch. Calls
 /// [`fetch_extractor_context`] for each memory using its own text as
-/// the cue. Failures degrade silently to an empty entry so the LLM
-/// tier still runs (logged + counted via metrics). Returns one entry
-/// per input memory, keyed by `MemoryId`.
+/// the cue and its row's scope in the swept store. A failed fetch or missing
+/// row scope becomes an empty context, logged and counted via metrics, so the
+/// LLM tier still runs. Returns one entry per input memory, keyed by `MemoryId`.
 async fn fetch_extractor_context_for_batch(
     ctx: &WorkerContext,
+    store: &MetadataStore,
     mems: &[CoreMemory],
+    row_facts: &HashMap<MemoryId, RowFacts>,
     metrics: &ExtractorMetrics,
 ) -> HashMap<MemoryId, ExtractorContext> {
     let cfg = ExtractorContextFetchConfig {
         top_m: DEFAULT_EXTRACTOR_CONTEXT_TOP_M,
         same_session_only: true,
     };
-    context_map_from_fetches(mems, metrics, |m| {
-        fetch_extractor_context(&ctx.ops, m.id, m.text.as_deref().unwrap_or(""), cfg)
+    context_map_from_fetches(mems, metrics, |m| async move {
+        let scope = row_facts
+            .get(&m.id)
+            .ok_or(ExtractorContextError::MemoryNotFound(m.id))?
+            .scope;
+        fetch_extractor_context(
+            &ctx.ops,
+            store,
+            scope,
+            m.id,
+            m.text.as_deref().unwrap_or(""),
+            cfg,
+        )
+        .await
     })
     .await
 }
@@ -12496,6 +12523,7 @@ mod tests {
 
         let live: Vec<(usize, MemoryId, Arc<str>)> = vec![(0, mid, Arc::from("hello world"))];
         let facts = load_row_facts(&ctx, &live);
+        assert_eq!(facts[&mid].scope, brain_metadata::RowScope::new(ns, space));
         let mems = build_extraction_core_memories(&live, &facts);
         assert_eq!(mems.len(), 1);
         assert_eq!(
@@ -12610,6 +12638,7 @@ mod tests {
                 occurred: None,
                 namespace_id,
                 space: SpaceId::NIL,
+                scope: brain_metadata::RowScope::from_bytes(namespace_id, [0; 16]),
                 session_id: SessionId(0),
                 kind: MemoryKind::Episodic,
                 cache_keying: None,
