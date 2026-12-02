@@ -25,7 +25,7 @@ use brain_index::{
     SemanticRetrieverConfig, SemanticScope,
 };
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::TextReader;
+use brain_metadata::{MetadataDb, RowScope, TextReader};
 
 use crate::context::OpsContext;
 
@@ -88,6 +88,10 @@ impl From<brain_metadata::MetadataDbError> for ExtractorContextError {
 
 /// Build the bounded LLM extractor context for `memory_id`.
 ///
+/// `store` must hold the memory's row, and `scope` must come from that row's
+/// namespace and space. Neighbor search and text reads use this scope because
+/// background extraction has no caller identity.
+///
 /// Steps:
 ///   1. Look up the memory row to find its `session_id` (needed for
 ///      the `same_session_only` filter — `SemanticRetriever` doesn't
@@ -108,6 +112,8 @@ impl From<brain_metadata::MetadataDbError> for ExtractorContextError {
 ///      this context omits the summary section.
 pub async fn fetch_extractor_context(
     ctx: &OpsContext,
+    store: &MetadataDb,
+    scope: RowScope,
     memory_id: MemoryId,
     cue_text: &str,
     config: ExtractorContextFetchConfig,
@@ -115,12 +121,9 @@ pub async fn fetch_extractor_context(
     let started = Instant::now();
     let retriever = &ctx.semantic_retriever;
 
-    // Step 1 + 5 prep: open one read txn against metadata. The shared
-    // `Arc<MetadataDb>` lets every reader path open its own redb read
-    // txn without serialising on a wrapping mutex.
-    let metadata = ctx.executor.tenant_store()?.clone();
+    // Step 1 + 5 prep: read the session from the memory's owning store.
     let memory_session_id: u64 = {
-        let rtxn = metadata
+        let rtxn = store
             .read_txn()
             .map_err(|e| ExtractorContextError::Metadata(format!("read_txn: {e}")))?;
         let table = rtxn
@@ -145,11 +148,9 @@ pub async fn fetch_extractor_context(
         // recall at this scale.
         ..SemanticRetrieverConfig::default()
     };
-    // Scope the neighbor fetch to the caller's tenant: the enrichment
-    // context handed to the extractor must never surface another
-    // namespace's memories.
+    // The extracted row's namespace bounds its semantic neighbors.
     let filters = SemanticFilters {
-        namespace_id: ctx.executor.caller_namespace.raw(),
+        namespace_id: scope.namespace_id,
         ..SemanticFilters::default()
     };
     let cfg = SemanticRetrieverConfig {
@@ -168,7 +169,7 @@ pub async fn fetch_extractor_context(
     // Step 3-6: materialise neighbor entries inside a fresh read txn so
     // step-1's txn doesn't outlive the await above (Glommio shards
     // are single-threaded but we still keep txns short for redb's GC).
-    let rtxn = metadata
+    let rtxn = store
         .read_txn()
         .map_err(|e| ExtractorContextError::Metadata(format!("read_txn (neighbors): {e}")))?;
     let memories_t = rtxn
@@ -177,7 +178,7 @@ pub async fn fetch_extractor_context(
     // Each neighbour's text is sealed under its own subject's data key, so
     // the fetch needs the key source. A store with none supplies no neighbour
     // context rather than quietly supplying none of it.
-    let texts = TextReader::open(&rtxn, metadata.subject_keys(), ctx.executor.caller_scope())
+    let texts = TextReader::open(&rtxn, store.subject_keys(), scope)
         .map_err(|e| ExtractorContextError::Metadata(format!("open texts: {e}")))?;
 
     let mut neighbors: Vec<NeighborMemory> = Vec::with_capacity(config.top_m);
@@ -298,6 +299,7 @@ mod tests {
     /// the retriever to "see" via `with_hits`.
     struct StubRetriever {
         hits: Vec<RankedItem>,
+        namespace_id: u32,
     }
 
     impl SemanticRetriever for StubRetriever {
@@ -305,9 +307,10 @@ mod tests {
             &self,
             _query: &SemanticQuery,
             _scope: SemanticScope,
-            _config: &SemanticRetrieverConfig,
+            config: &SemanticRetrieverConfig,
             _arena: Option<&dyn brain_index::SpaceVectorSource>,
         ) -> Result<Vec<RankedItem>, SemanticError> {
+            assert_eq!(config.filters.0.namespace_id, self.namespace_id);
             Ok(self.hits.clone())
         }
     }
@@ -340,24 +343,20 @@ mod tests {
     }
 
     fn insert_memory(
-        ctx: &OpsContext,
+        store: &MetadataDb,
+        scope: RowScope,
         id: MemoryId,
         session_id: SessionId,
         text: &str,
         created_at_unix_nanos: u64,
     ) {
-        let wtxn = ctx.executor.tenant_store().unwrap().write_txn().unwrap();
+        let wtxn = store.write_txn().unwrap();
         {
             let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
             let row = MemoryMetadata::new_active(
                 id,
-                brain_core::NamespaceId::SYSTEM,
-                // The caller's own space, not a fresh one. A neighbour's text
-                // is now read inside the caller's scope, so a fixture row in a
-                // random space is a foreign row the fetch correctly refuses —
-                // which is a tenant wall this path did not have while the text
-                // was read by global id with no scope at all.
-                ctx.executor.caller_space,
+                scope.namespace(),
+                scope.space(),
                 session_id,
                 0,
                 id.version(),
@@ -376,7 +375,7 @@ mod tests {
         // comes from the store the read will use.
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &wtxn,
-            ctx.executor.tenant_store().unwrap().subject_keys(),
+            store.subject_keys(),
             id,
             text.as_bytes(),
         )
@@ -399,26 +398,78 @@ mod tests {
     /// spawned thread.
     fn fetch_on_executor(
         ops: &OpsContext,
+        store: &MetadataDb,
+        scope: RowScope,
         memory_id: MemoryId,
         cue_text: &str,
         config: ExtractorContextFetchConfig,
     ) -> Result<ExtractorContext, ExtractorContextError> {
-        glommio::LocalExecutor::default()
-            .run(fetch_extractor_context(ops, memory_id, cue_text, config))
+        glommio::LocalExecutor::default().run(fetch_extractor_context(
+            ops, store, scope, memory_id, cue_text, config,
+        ))
+    }
+
+    #[test]
+    fn fetch_extractor_context_reads_row_scope_with_system_worker() {
+        let (_dir, mut ops) = fresh_ctx();
+        let namespace = brain_core::NamespaceId::from(7);
+        let scope = brain_metadata::RowScope::new(
+            namespace,
+            brain_core::SpaceId::derive_from_string("tenant7", "conversation"),
+        );
+        let store = ops.executor.stores.get(namespace).unwrap();
+        let self_id = MemoryId::pack(0, 1, 0);
+        let neighbor_id = MemoryId::pack(0, 2, 0);
+        insert_memory(&store, scope, self_id, SessionId(7), "self", 100);
+        insert_memory(
+            &store,
+            scope,
+            neighbor_id,
+            SessionId(7),
+            "tenant neighbor",
+            200,
+        );
+        ops.semantic_retriever = Arc::new(StubRetriever {
+            hits: vec![hit(self_id, 0.99), hit(neighbor_id, 0.9)],
+            namespace_id: namespace.raw(),
+        });
+
+        assert_eq!(
+            ops.executor.caller_namespace,
+            brain_core::NamespaceId::SYSTEM,
+        );
+        assert_ne!(scope.space(), ops.executor.caller_space);
+        assert_eq!(ops.executor.stores.sweep_targets().len(), 1);
+        let ec = fetch_on_executor(
+            &ops,
+            &store,
+            scope,
+            self_id,
+            "cue",
+            ExtractorContextFetchConfig::default(),
+        )
+        .expect("context comes from the tenant's store and row scope");
+
+        assert_eq!(ec.neighbors.len(), 1);
+        assert_eq!(ec.neighbors[0].memory_id, neighbor_id);
+        assert_eq!(ec.neighbors[0].text, "tenant neighbor");
+        assert_eq!(ops.executor.stores.sweep_targets().len(), 1);
     }
 
     #[test]
     fn fetch_extractor_context_returns_top_m_neighbors_excluding_self() {
         let (_dir, mut ops) = fresh_ctx();
+        let store = ops.executor.tenant_store().unwrap();
+        let scope = ops.executor.caller_scope();
         let self_id = MemoryId::pack(0, 1, 0);
         let n1 = MemoryId::pack(0, 2, 0);
         let n2 = MemoryId::pack(0, 3, 0);
         let n3 = MemoryId::pack(0, 4, 0);
         let cx = SessionId(7);
-        insert_memory(&ops, self_id, cx, "self", 100);
-        insert_memory(&ops, n1, cx, "neighbor one", 200);
-        insert_memory(&ops, n2, cx, "neighbor two", 300);
-        insert_memory(&ops, n3, cx, "neighbor three", 400);
+        insert_memory(&store, scope, self_id, cx, "self", 100);
+        insert_memory(&store, scope, n1, cx, "neighbor one", 200);
+        insert_memory(&store, scope, n2, cx, "neighbor two", 300);
+        insert_memory(&store, scope, n3, cx, "neighbor three", 400);
 
         let stub = Arc::new(StubRetriever {
             hits: vec![
@@ -427,6 +478,7 @@ mod tests {
                 hit(n2, 0.84),
                 hit(n3, 0.71),
             ],
+            namespace_id: scope.namespace_id,
         });
         ops.semantic_retriever = stub;
 
@@ -434,7 +486,8 @@ mod tests {
             top_m: 10,
             same_session_only: true,
         };
-        let ec = fetch_on_executor(&ops, self_id, "cue", cfg).expect("fetch succeeds");
+        let ec =
+            fetch_on_executor(&ops, &store, scope, self_id, "cue", cfg).expect("fetch succeeds");
 
         assert_eq!(ec.neighbors.len(), 3, "self dropped, three real neighbors");
         let ids: Vec<MemoryId> = ec.neighbors.iter().map(|n| n.memory_id).collect();
@@ -453,15 +506,32 @@ mod tests {
     #[test]
     fn fetch_extractor_context_respects_same_session_only() {
         let (_dir, mut ops) = fresh_ctx();
+        let store = ops.executor.tenant_store().unwrap();
+        let scope = ops.executor.caller_scope();
         let self_id = MemoryId::pack(0, 1, 0);
         let near_ctx = MemoryId::pack(0, 2, 0);
         let far_ctx = MemoryId::pack(0, 3, 0);
-        insert_memory(&ops, self_id, SessionId(7), "self", 100);
-        insert_memory(&ops, near_ctx, SessionId(7), "same-context neighbor", 200);
-        insert_memory(&ops, far_ctx, SessionId(8), "other-context neighbor", 300);
+        insert_memory(&store, scope, self_id, SessionId(7), "self", 100);
+        insert_memory(
+            &store,
+            scope,
+            near_ctx,
+            SessionId(7),
+            "same-context neighbor",
+            200,
+        );
+        insert_memory(
+            &store,
+            scope,
+            far_ctx,
+            SessionId(8),
+            "other-context neighbor",
+            300,
+        );
 
         let stub = Arc::new(StubRetriever {
             hits: vec![hit(near_ctx, 0.9), hit(far_ctx, 0.8)],
+            namespace_id: scope.namespace_id,
         });
         ops.semantic_retriever = stub;
 
@@ -469,7 +539,8 @@ mod tests {
             top_m: 10,
             same_session_only: true,
         };
-        let ec = fetch_on_executor(&ops, self_id, "cue", cfg).expect("fetch succeeds");
+        let ec =
+            fetch_on_executor(&ops, &store, scope, self_id, "cue", cfg).expect("fetch succeeds");
         assert_eq!(ec.neighbors.len(), 1, "cross-context neighbor dropped");
         assert_eq!(ec.neighbors[0].memory_id, near_ctx);
 
@@ -478,24 +549,29 @@ mod tests {
             top_m: 10,
             same_session_only: false,
         };
-        let ec = fetch_on_executor(&ops, self_id, "cue", cfg).expect("fetch succeeds");
+        let ec =
+            fetch_on_executor(&ops, &store, scope, self_id, "cue", cfg).expect("fetch succeeds");
         assert_eq!(ec.neighbors.len(), 2);
     }
 
     #[test]
     fn fetch_extractor_context_returns_empty_for_first_memory() {
         let (_dir, mut ops) = fresh_ctx();
+        let store = ops.executor.tenant_store().unwrap();
+        let scope = ops.executor.caller_scope();
         let self_id = MemoryId::pack(0, 1, 0);
-        insert_memory(&ops, self_id, SessionId(7), "only memory", 100);
+        insert_memory(&store, scope, self_id, SessionId(7), "only memory", 100);
 
         // Retriever returns only the self-match — which we drop.
         let stub = Arc::new(StubRetriever {
             hits: vec![hit(self_id, 0.99)],
+            namespace_id: scope.namespace_id,
         });
         ops.semantic_retriever = stub;
 
         let cfg = ExtractorContextFetchConfig::default();
-        let ec = fetch_on_executor(&ops, self_id, "cue", cfg).expect("fetch succeeds");
+        let ec =
+            fetch_on_executor(&ops, &store, scope, self_id, "cue", cfg).expect("fetch succeeds");
         assert!(
             ec.neighbors.is_empty(),
             "first memory has no priors to anchor on",
@@ -507,21 +583,34 @@ mod tests {
     #[test]
     fn fetch_extractor_context_caps_at_top_m() {
         let (_dir, mut ops) = fresh_ctx();
+        let store = ops.executor.tenant_store().unwrap();
+        let scope = ops.executor.caller_scope();
         let self_id = MemoryId::pack(0, 1, 0);
-        insert_memory(&ops, self_id, SessionId(7), "self", 100);
+        insert_memory(&store, scope, self_id, SessionId(7), "self", 100);
         let mut hits = vec![hit(self_id, 0.99)];
         for slot in 2..=15u64 {
             let id = MemoryId::pack(0, slot, 0);
-            insert_memory(&ops, id, SessionId(7), &format!("n{slot}"), 100 + slot);
+            insert_memory(
+                &store,
+                scope,
+                id,
+                SessionId(7),
+                &format!("n{slot}"),
+                100 + slot,
+            );
             hits.push(hit(id, 0.9 - (slot as f32) * 0.01));
         }
-        ops.semantic_retriever = Arc::new(StubRetriever { hits });
+        ops.semantic_retriever = Arc::new(StubRetriever {
+            hits,
+            namespace_id: scope.namespace_id,
+        });
 
         let cfg = ExtractorContextFetchConfig {
             top_m: 5,
             same_session_only: true,
         };
-        let ec = fetch_on_executor(&ops, self_id, "cue", cfg).expect("fetch succeeds");
+        let ec =
+            fetch_on_executor(&ops, &store, scope, self_id, "cue", cfg).expect("fetch succeeds");
         assert_eq!(ec.neighbors.len(), 5, "top_m is the hard cap");
     }
 
