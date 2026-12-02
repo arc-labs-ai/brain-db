@@ -489,8 +489,10 @@ pub async fn dispatch(
 
         // -----------------------------------------------------------
         // Typed-graph admin ops — per-shard reconciliation, served here.
-        // All four read or decide rows this shard owns. Each is scoped to
-        // the caller's own `(namespace, space)`.
+        // All four read or decide rows this shard owns, in the connection
+        // principal's own `(namespace, space)`. Each requires ADMIN, which no
+        // delegation can carry, so these answer for whoever holds the key and
+        // never for a caller a gateway is acting on behalf of.
         // -----------------------------------------------------------
         RequestBody::AdminListMergeProposals(r) => {
             handle_list_merge_proposals(r, ctx).await.map(single)
