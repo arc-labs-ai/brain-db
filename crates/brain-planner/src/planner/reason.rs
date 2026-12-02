@@ -9,7 +9,7 @@ use crate::context::PlannerContext;
 use crate::cost;
 use crate::error::PlanError;
 use crate::plan::{
-    common::RecallSubStep,
+    common::{RecallSubStep, SessionScope},
     path::{EvidenceResponseStep, TraversalStep},
     reason::{
         default_contradicts_edge_kinds, default_supports_edge_kinds, AggregationStep, ReasonPlan,
@@ -20,6 +20,12 @@ use crate::plan::{
     FilterStage, SortKey,
 };
 
+/// A session filter restricts committed and pending memories, typed statements,
+/// and entity name mentions, including memory-id seeds. Absent or empty lists
+/// admit all sessions. Memory relations and entity identities have no session: they
+/// remain available as graph structure under any filter; names use scoped mentions.
+/// Predicate definitions, lookup indexes and contradiction membership records
+/// are sessionless structure and remain available under any evidence scope.
 pub fn plan_reason_inner(
     req: &ReasonRequest,
     ctx: &PlannerContext,
@@ -56,6 +62,14 @@ pub fn plan_reason_inner(
     };
 
     Ok(ReasonPlan {
+        session_scope: SessionScope(
+            req.session_filter
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        ),
         observation: req.observation.clone(),
         depth: req.depth,
         confidence_threshold: req.confidence_threshold,
@@ -72,16 +86,6 @@ pub fn plan_reason_inner(
 }
 
 fn validate(req: &ReasonRequest, config: &PlannerConfig) -> Result<(), PlanError> {
-    if req
-        .session_filter
-        .as_ref()
-        .is_some_and(|ids| !ids.is_empty())
-    {
-        return Err(PlanError::InvalidParameters {
-            field: "session_filter",
-            reason: "REASON does not support session-scoped evidence".to_string(),
-        });
-    }
     if req.depth == 0 {
         return Err(PlanError::InvalidParameters {
             field: "depth",
@@ -208,6 +212,14 @@ mod tests {
 
     fn assert_default_request_shape(req: ReasonRequest) {
         let plan = plan_reason_inner(&req, &PlannerContext::default()).unwrap();
+        assert_eq!(
+            plan.session_scope.0,
+            req.session_filter
+                .unwrap_or_default()
+                .into_iter()
+                .map(Into::into)
+                .collect::<Vec<brain_core::SessionId>>()
+        );
         assert!(plan.embedding.is_some());
         assert!(plan.base_recall.is_some());
         assert_eq!(plan.supports_traversal.max_depth, 3);
@@ -224,21 +236,20 @@ mod tests {
     }
 
     #[test]
-    fn non_empty_session_filter_rejected() {
-        for by_memory_id in [false, true] {
-            let mut r = base_request();
-            r.session_filter = Some(vec![7]);
-            if by_memory_id {
-                r.observation = ObservationInput::ByMemoryId(MemoryId::from(7u128).raw());
-            }
-            match plan_reason_inner(&r, &PlannerContext::default()) {
-                Err(PlanError::InvalidParameters { field, reason }) => {
-                    assert_eq!(field, "session_filter");
-                    assert_eq!(reason, "REASON does not support session-scoped evidence");
-                }
-                other => panic!("expected InvalidParameters, got {other:?}"),
-            }
-        }
+    fn scoped_request_keeps_default_request_shape() {
+        let mut r = base_request();
+        r.session_filter = Some(vec![7]);
+        assert_default_request_shape(r);
+    }
+
+    #[test]
+    fn scoped_memory_id_request_succeeds_without_recall() {
+        let mut r = base_request();
+        r.session_filter = Some(vec![7]);
+        r.observation = ObservationInput::ByMemoryId(MemoryId::from(7u128).raw());
+        let plan = plan_reason_inner(&r, &PlannerContext::default()).unwrap();
+        assert!(plan.base_recall.is_none());
+        assert_eq!(plan.session_scope, SessionScope(vec![7.into()]));
     }
 
     #[test]

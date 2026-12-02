@@ -25,6 +25,7 @@ use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::TextReader;
 use brain_protocol::envelope::request::PlanState;
 
+use crate::plan::common::SessionScope;
 use crate::plan::path::PathPlan;
 use crate::vsa::{cosine_to_centroid, semantic_centroid};
 
@@ -98,8 +99,8 @@ pub async fn execute_path(
     //    anchors never collapse onto each other just because the ANN
     //    neighbourhoods of two different cues overlap.
     let (starts, goals) = disjoint_endpoints(
-        resolve_endpoint(&plan.start, ctx)?,
-        resolve_endpoint(&plan.goal, ctx)?,
+        resolve_endpoint(&plan.start, &plan.session_scope, ctx)?,
+        resolve_endpoint(&plan.goal, &plan.session_scope, ctx)?,
     );
 
     if starts.is_empty() || goals.is_empty() {
@@ -129,6 +130,7 @@ pub async fn execute_path(
         plan.budget.max_wall_time_ms as u64,
         plan.traversal.max_paths,
         goal_centroid.as_ref(),
+        &plan.session_scope,
         ctx,
         trace,
     )?;
@@ -160,6 +162,39 @@ pub async fn execute_path(
         status: bfs.status,
         trace: bfs.trace,
     })
+}
+
+/// A committed or pending memory is evidence owned by the caller and by an
+/// admitted session. Missing rows and in-flight deletions are not evidence.
+/// Relation rows have no session and remain traversable between admitted memories.
+pub(super) fn memory_allowed(
+    rtxn: &redb::ReadTransaction,
+    ctx: &ExecutorContext,
+    id: MemoryId,
+    sessions: &SessionScope,
+) -> Result<bool, ExecError> {
+    if let Some(snap) = &ctx.txn {
+        if snap.tombstoned.contains(&id) {
+            return Ok(false);
+        }
+    }
+    let table = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    let row = table
+        .get(id.to_be_bytes())
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    if let Some(row) = row {
+        let row = row.value();
+        return Ok(row.namespace_id == ctx.caller_namespace.raw()
+            && row.space_id_bytes == <[u8; 16]>::from(ctx.caller_space)
+            && sessions.contains(row.session_id.into()));
+    }
+    Ok(ctx
+        .txn
+        .as_ref()
+        .and_then(|snap| snap.pending_memories.get(&id))
+        .is_some_and(|pending| sessions.contains(pending.session_id)))
 }
 
 // ---------------------------------------------------------------------------
@@ -237,8 +272,13 @@ fn disjoint_endpoints(
 /// descending order.
 fn resolve_endpoint(
     state: &PlanState,
+    sessions: &SessionScope,
     ctx: &ExecutorContext,
 ) -> Result<Vec<(MemoryId, f32)>, ExecError> {
+    let store = ctx.tenant_store()?;
+    let rtxn = store
+        .read_txn()
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     match state {
         PlanState::ByMemoryId(raw) => {
             let id = MemoryId::from(*raw);
@@ -256,7 +296,7 @@ fn resolve_endpoint(
             // tenant's subgraph text. An out-of-scope (or missing) id yields an
             // empty endpoint — indistinguishable from tombstoned, so it leaks
             // nothing (not even existence).
-            if !ctx.memory_in_caller_scope(id) {
+            if !memory_allowed(&rtxn, ctx, id, sessions)? {
                 return Ok(Vec::new());
             }
             Ok(vec![(id, 1.0)])
@@ -271,10 +311,13 @@ fn resolve_endpoint(
             // The shard HNSW is tenant-blind; keep only the caller's own
             // memories as endpoints so a text seed can't anchor on a
             // foreign-tenant memory.
-            Ok(hits
-                .into_iter()
-                .filter(|(id, _)| ctx.memory_in_caller_scope(*id))
-                .collect())
+            let mut scoped = Vec::with_capacity(hits.len());
+            for hit in hits {
+                if memory_allowed(&rtxn, ctx, hit.0, sessions)? {
+                    scoped.push(hit);
+                }
+            }
+            Ok(scoped)
         }
         PlanState::ByVector { .. } => Err(ExecError::Unsupported(
             "PLAN endpoint ByVector — wire vector window not yet exposed to the executor",
@@ -317,6 +360,7 @@ fn run_bidirectional_bfs(
     max_wall_time_ms: u64,
     max_paths: usize,
     goal_centroid: Option<&[f32; VECTOR_DIM]>,
+    sessions: &SessionScope,
     ctx: &ExecutorContext,
     trace: bool,
 ) -> Result<BfsRaw, ExecError> {
@@ -445,9 +489,7 @@ fn run_bidirectional_bfs(
             };
 
             // Drop committed tombstoned memories from PLAN traversals.
-            // Outside an active txn this is the only filter; inside
-            // one, the `snap.tombstoned` retain below layers in-flight
-            // tombstones on top.
+            // In-flight tombstones are applied after pending links are added.
             neighbours.retain(|(_, other, _)| !ctx.index.is_tombstoned(*other));
 
             // Layer the txn snapshot on top: add pending links matching
@@ -472,6 +514,14 @@ fn run_bidirectional_bfs(
                 // dropped above).
                 neighbours.retain(|(_, other, _)| !snap.tombstoned.contains(other));
             }
+
+            let mut scoped = Vec::with_capacity(neighbours.len());
+            for neighbour in neighbours {
+                if memory_allowed(&rtxn, ctx, neighbour.1, sessions)? {
+                    scoped.push(neighbour);
+                }
+            }
+            let mut neighbours = scoped;
 
             // Forward-frontier only: spend the budget on neighbours
             // whose memory text aligns with the goal direction first.
@@ -1055,5 +1105,284 @@ mod tests {
         let (s, g) = disjoint_endpoints(Vec::new(), vec![(id(2), 0.8)]);
         assert!(s.is_empty());
         assert_eq!(g, set(&[2]));
+    }
+}
+
+#[cfg(test)]
+pub(super) mod scope_tests {
+    use super::*;
+    use crate::executor::context::{FixtureKeySources, PendingMemorySnapshot, TxnSnapshot};
+    use crate::executor::writer::{WriterError, WriterHandle};
+    use brain_core::{MemoryKind, SessionId, SpaceId};
+    use brain_embed::Dispatcher;
+    use brain_index::{IndexParams, SharedHnsw};
+    use brain_metadata::tables::edge::{link, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
+    use brain_metadata::{tables::memory::MemoryMetadata, MetadataDb};
+    use brain_protocol::envelope::request::{PlanBudget, PlanRequest};
+    use std::sync::Arc;
+
+    struct Embedder;
+    impl Dispatcher for Embedder {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async {
+                let mut v = [0.0; VECTOR_DIM];
+                v[0] = 1.0;
+                Ok(v)
+            })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                let mut out = Vec::new();
+                for text in texts {
+                    out.push(self.embed(text).await?);
+                }
+                Ok(out)
+            })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+    struct NoWriter;
+    impl WriterHandle for NoWriter {
+        fn reserve_memory_id<'a>(
+            &'a self,
+            _: brain_core::NamespaceId,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<MemoryId, WriterError>> + 'a>>
+        {
+            Box::pin(async { panic!("read-only fixture") })
+        }
+    }
+    pub(in crate::executor) struct Fixture {
+        pub ctx: ExecutorContext,
+        pub ids: Vec<MemoryId>,
+        _dir: tempfile::TempDir,
+    }
+    pub(in crate::executor) fn fixture(
+        sessions: &[u64],
+        edges: &[(usize, EdgeKind, usize)],
+    ) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let (index, _writer) =
+            SharedHnsw::from_index(brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap());
+        let ctx = ExecutorContext::new(Arc::new(Embedder), index, db, Arc::new(NoWriter))
+            .with_key_sources(Arc::new(FixtureKeySources));
+        let store = ctx.tenant_store().unwrap();
+        let ids: Vec<_> = (1..=sessions.len())
+            .map(|i| MemoryId::from(i as u128))
+            .collect();
+        let wtxn = store.write_txn().unwrap();
+        for (i, &session) in sessions.iter().enumerate() {
+            let row = MemoryMetadata::new_active(
+                ids[i],
+                ctx.caller_namespace,
+                SpaceId::default(),
+                SessionId(session),
+                (i + 1) as u64,
+                1,
+                None,
+                brain_core::TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                32,
+                1_000_000 + i as u64,
+            );
+            wtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(ids[i].to_be_bytes(), row)
+                .unwrap();
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &wtxn,
+                store.subject_keys(),
+                ids[i],
+                b"OAuth login flow is blocked",
+            )
+            .unwrap();
+        }
+        {
+            let mut forward = wtxn.open_table(EDGES_TABLE).unwrap();
+            let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE).unwrap();
+            for &(a, kind, b) in edges {
+                link(
+                    &mut forward,
+                    &mut reverse,
+                    brain_core::NodeRef::Memory(ids[a]),
+                    brain_core::EdgeKindRef::Builtin(kind),
+                    brain_core::NodeRef::Memory(ids[b]),
+                    brain_metadata::tables::edge::zero_disambiguator(),
+                    &EdgeData::new(
+                        1.0,
+                        brain_metadata::tables::edge::origin::EXPLICIT,
+                        brain_metadata::tables::edge::derived_by::CLIENT,
+                        1,
+                    ),
+                )
+                .unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+        let mut vector = [0.0; VECTOR_DIM];
+        vector[0] = 1.0;
+        for &id in &ids {
+            ctx.index.insert_recovery(id, &vector);
+        }
+        Fixture {
+            ctx,
+            ids,
+            _dir: dir,
+        }
+    }
+    pub(super) fn plan(f: &Fixture, filter: Option<Vec<u64>>, goal: usize) -> PathPlan {
+        crate::planner::path::plan_path_inner(
+            &PlanRequest {
+                start: PlanState::ByMemoryId(f.ids[0].raw()),
+                goal: PlanState::ByMemoryId(f.ids[goal].raw()),
+                session_filter: filter,
+                budget: PlanBudget {
+                    max_steps: 4,
+                    max_wall_time_ms: 10_000,
+                    max_branches_explored: 32,
+                },
+                strategy_hint: None,
+                request_id: None,
+                txn_id: None,
+                act_as: None,
+                trace: false,
+            },
+            &crate::context::PlannerContext::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn scoped_path_traverses_sessionless_edges_and_excludes_foreign_memory() {
+        block_on(async {
+            let f = fixture(
+                &[7, 7, 8],
+                &[(0, EdgeKind::Caused, 1), (0, EdgeKind::Caused, 2)],
+            );
+            let scoped = execute_path(plan(&f, Some(vec![7]), 1), &f.ctx, true)
+                .await
+                .unwrap();
+            assert_eq!(scoped.status, PlanStatus::GoalReached);
+            assert_eq!(scoped.paths[0].nodes, f.ids[..2]);
+            assert!(scoped
+                .trace
+                .unwrap()
+                .explored
+                .iter()
+                .all(|n| n.memory_id != f.ids[2]));
+            let unscoped = execute_path(plan(&f, None, 2), &f.ctx, false)
+                .await
+                .unwrap();
+            assert_eq!(unscoped.paths[0].nodes, vec![f.ids[0], f.ids[2]]);
+            let empty = execute_path(plan(&f, Some(vec![]), 2), &f.ctx, false)
+                .await
+                .unwrap();
+            assert_eq!(empty.paths[0].nodes, unscoped.paths[0].nodes);
+            assert_eq!(empty.paths[0].score, unscoped.paths[0].score);
+        });
+    }
+
+    #[test]
+    fn scoped_path_cannot_cross_foreign_session_intermediate() {
+        block_on(async {
+            let f = fixture(
+                &[7, 8, 7],
+                &[(0, EdgeKind::Caused, 1), (1, EdgeKind::Caused, 2)],
+            );
+            assert!(!execute_path(plan(&f, None, 2), &f.ctx, false)
+                .await
+                .unwrap()
+                .paths
+                .is_empty());
+            let scoped = execute_path(plan(&f, Some(vec![7]), 2), &f.ctx, false)
+                .await
+                .unwrap();
+            assert_eq!(scoped.status, PlanStatus::NoPathFound);
+            assert!(scoped.paths.is_empty());
+        });
+    }
+
+    #[test]
+    fn scoped_memory_id_seed_and_unknown_session_return_no_path() {
+        block_on(async {
+            let f = fixture(&[7, 8], &[(0, EdgeKind::Caused, 1)]);
+            for sessions in [vec![8], vec![99]] {
+                let p = plan(&f, Some(sessions), 1);
+                assert!(p.starting_recall.is_none());
+                let result = execute_path(p, &f.ctx, false).await.unwrap();
+                assert!(result.paths.is_empty());
+                assert_eq!(result.status, PlanStatus::NoPathFound);
+            }
+        });
+    }
+
+    #[test]
+    fn pending_memory_evidence_uses_its_snapshot_session() {
+        block_on(async {
+            let mut f = fixture(&[7], &[]);
+            let pending = MemoryId::from(100u128);
+            let mut snap = TxnSnapshot::default();
+            snap.pending_memories.insert(
+                pending,
+                PendingMemorySnapshot {
+                    vector: [0.0; VECTOR_DIM],
+                    salience: 0.5,
+                    kind: MemoryKind::Episodic,
+                    session_id: SessionId(8),
+                    created_at_unix_nanos: 1,
+                },
+            );
+            snap.pending_links
+                .push((f.ids[0], EdgeKind::Caused, pending, 1.0));
+            f.ctx = f.ctx.with_txn(Arc::new(snap));
+            let mut p = plan(&f, None, 0);
+            p.goal = PlanState::ByMemoryId(pending.raw());
+            assert_eq!(
+                execute_path(p.clone(), &f.ctx, false).await.unwrap().paths[0].nodes,
+                vec![f.ids[0], pending]
+            );
+            p.session_scope = SessionScope(vec![SessionId(7)]);
+            assert!(execute_path(p, &f.ctx, false)
+                .await
+                .unwrap()
+                .paths
+                .is_empty());
+        });
+    }
+}
+
+#[cfg(test)]
+mod scoped_text_tests {
+    use super::*;
+    #[test]
+    fn text_endpoints_admit_only_session_evidence() {
+        let f = scope_tests::fixture(&[7, 8], &[]);
+        let text = PlanState::ByText("OAuth login flow".into());
+        assert_eq!(
+            resolve_endpoint(&text, &SessionScope(vec![7.into()]), &f.ctx)
+                .unwrap()
+                .iter()
+                .map(|h| h.0)
+                .collect::<Vec<_>>(),
+            vec![f.ids[0]]
+        );
+        assert_eq!(
+            resolve_endpoint(&text, &SessionScope::default(), &f.ctx)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            resolve_endpoint(&text, &SessionScope(vec![99.into()]), &f.ctx)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

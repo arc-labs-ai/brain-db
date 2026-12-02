@@ -59,3 +59,29 @@ pub struct RecallSubStep {
     pub shard: super::recall::ShardSearchStep,
     pub merge: super::recall::MergeStep,
 }
+
+/// Sessions whose evidence a traversal may consider. Empty admits every session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionScope(pub Vec<SessionId>);
+
+impl SessionScope {
+    #[must_use]
+    pub fn contains(&self, session: SessionId) -> bool {
+        self.0.is_empty() || self.0.contains(&session)
+    }
+}
+
+#[cfg(test)]
+mod session_scope_tests {
+    use super::*;
+
+    #[test]
+    fn session_membership_includes_zero_and_empty_is_unrestricted() {
+        let scope = SessionScope(vec![SessionId(0), SessionId(7)]);
+        assert!(scope.contains(SessionId(0)));
+        assert!(scope.contains(SessionId(7)));
+        assert!(!scope.contains(SessionId(8)));
+        assert!(SessionScope::default().contains(SessionId(0)));
+        assert!(SessionScope::default().contains(SessionId(8)));
+    }
+}

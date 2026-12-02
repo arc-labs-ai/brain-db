@@ -360,6 +360,7 @@ fn path_plan_capped(
     max_paths: usize,
 ) -> PathPlan {
     PathPlan {
+        session_scope: Default::default(),
         start: PlanState::ByMemoryId(start.into()),
         goal: PlanState::ByMemoryId(goal.into()),
         budget: PlanBudget {
@@ -388,6 +389,7 @@ fn path_plan_capped(
 
 fn reason_plan(observation_id: MemoryId, max_inferences: u32) -> ReasonPlan {
     ReasonPlan {
+        session_scope: Default::default(),
         observation: ObservationInput::ByMemoryId(observation_id.into()),
         depth: 2,
         confidence_threshold: 0.0,

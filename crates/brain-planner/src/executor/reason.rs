@@ -25,13 +25,18 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
-use brain_core::{EdgeKind, MemoryId};
+use brain_core::{EdgeKind, MemoryId, Statement, StatementId};
 use brain_embed::VECTOR_DIM;
+use brain_metadata::schema::predicate::predicate_get;
+use brain_metadata::statement::statement_get;
 use brain_metadata::tables::edge::list_memory_edges_from;
+use brain_metadata::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
 use brain_metadata::RowScope;
 use brain_metadata::TextReader;
 use brain_protocol::envelope::request::ObservationInput;
 
+use super::path::memory_allowed;
+use crate::plan::common::SessionScope;
 use crate::plan::reason::ReasonPlan;
 use crate::vsa::{cosine_to_centroid, semantic_centroid, Codebook};
 
@@ -213,7 +218,13 @@ pub async fn execute_reason(
             let rtxn = store
                 .read_txn()
                 .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-            let pass = stance::stance_pass(
+            let rows = scoped_evidence::Rows {
+                rtxn: &rtxn,
+                ctx,
+                sessions: &plan.session_scope,
+            };
+            let pass = scoped_evidence::stance_pass(
+                &rows,
                 &rtxn,
                 store.subject_keys(),
                 scope,
@@ -279,6 +290,7 @@ pub async fn execute_reason(
         started,
         wall_ms,
         base_centroid.as_ref(),
+        &plan.session_scope,
         trace,
     )?;
 
@@ -296,6 +308,7 @@ pub async fn execute_reason(
         started,
         wall_ms,
         base_centroid.as_ref(),
+        &plan.session_scope,
         trace,
     )?;
     if trace {
@@ -337,9 +350,13 @@ pub async fn execute_reason(
         .as_ref()
         .zip(analogical_keys)
         .and_then(|(rtxn, keys)| match &plan.observation {
-            ObservationInput::ByMemoryId(raw) => {
-                analogical::resolve_statement_triple(rtxn, keys, scope, MemoryId::from(*raw))
-            }
+            ObservationInput::ByMemoryId(raw) => resolve_statement_triple(
+                rtxn,
+                keys,
+                scope,
+                MemoryId::from(*raw),
+                &plan.session_scope,
+            ),
             // No natural memory id to bridge to a statement for a
             // ByText observation; analogical fit stays neutral for
             // every item in this call (handled by `analogical_fit`'s
@@ -353,6 +370,7 @@ pub async fn execute_reason(
             rtxn,
             keys,
             scope,
+            &plan.session_scope,
             observation_triple.as_ref(),
             &mut codebook,
             &mut scoring_trace,
@@ -363,6 +381,7 @@ pub async fn execute_reason(
             rtxn,
             keys,
             scope,
+            &plan.session_scope,
             observation_triple.as_ref(),
             &mut codebook,
             &mut scoring_trace,
@@ -421,6 +440,7 @@ pub async fn execute_reason(
         derive_inferences(
             ctx,
             scope,
+            &plan.session_scope,
             &observation_profile,
             &supporting,
             &contradicting,
@@ -556,9 +576,11 @@ fn push_direct(
 /// as before. A seed memory whose text exists and **cannot be opened**
 /// refuses: a dropped seed would quietly shrink the claim set over exactly
 /// the memories a destroyed key covers.
+#[allow(clippy::too_many_arguments)]
 fn derive_inferences(
     ctx: &ExecutorContext,
     scope: RowScope,
+    sessions: &SessionScope,
     observation: &stance::Profile,
     supporting: &[EvidenceItem],
     contradicting: &[EvidenceItem],
@@ -582,7 +604,8 @@ fn derive_inferences(
     let mut seeds: Vec<MemoryId> = Vec::new();
     let mut stanced: Vec<stance::StancedItem> = Vec::new();
     for item in supporting.iter().chain(contradicting.iter()) {
-        if seeds.contains(&item.memory_id) {
+        if seeds.contains(&item.memory_id) || !memory_allowed(&rtxn, ctx, item.memory_id, sessions)?
+        {
             continue;
         }
         seeds.push(item.memory_id);
@@ -620,16 +643,22 @@ fn derive_inferences(
             })
             .collect()
     };
-    let out: Vec<DerivedInference> = stance::derive_claims(&rtxn, entity_keys, scope, &sources)
-        .into_iter()
-        .map(|c| DerivedInference {
-            claim: c.claim,
-            supporting: to_items(c.supporting),
-            contradicting: to_items(c.contradicting),
-            confidence: c.confidence,
-            inference_kind: InferenceKind::EvidenceAccumulation,
-        })
-        .collect();
+    let rows = scoped_evidence::Rows {
+        rtxn: &rtxn,
+        ctx,
+        sessions,
+    };
+    let out: Vec<DerivedInference> =
+        scoped_evidence::derive_claims(&rows, &rtxn, entity_keys, scope, &sources)
+            .into_iter()
+            .map(|c| DerivedInference {
+                claim: c.claim,
+                supporting: to_items(c.supporting),
+                contradicting: to_items(c.contradicting),
+                confidence: c.confidence,
+                inference_kind: InferenceKind::EvidenceAccumulation,
+            })
+            .collect();
     Ok(out)
 }
 
@@ -651,6 +680,10 @@ type ResolveBaseResult =
     Result<(HashMap<MemoryId, f32>, Vec<MemoryId>, ReasonTraceBase), ExecError>;
 
 fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> ResolveBaseResult {
+    let store = ctx.tenant_store()?;
+    let rtxn = store
+        .read_txn()
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     match &plan.observation {
         ObservationInput::ByMemoryId(raw) => {
             let id = MemoryId::from(*raw);
@@ -663,7 +696,7 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
             // Tenant wall: a foreign-tenant seed id would let REASON aggregate
             // over another tenant's subgraph. Out-of-scope (or missing) → empty
             // base, indistinguishable from tombstoned (leaks nothing).
-            if !ctx.memory_in_caller_scope(id) {
+            if !memory_allowed(&rtxn, ctx, id, &plan.session_scope)? {
                 return Ok((HashMap::new(), Vec::new(), ReasonTraceBase::default()));
             }
             let mut map = HashMap::with_capacity(1);
@@ -693,14 +726,12 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
                 .max_supporting
                 .saturating_add(plan.aggregation.max_contradicting)
                 .max(1);
-            let hits: Vec<(MemoryId, f32)> = ctx
-                .index
-                .search_active(&vector, k, Some(BASE_RECALL_EF))
-                .into_iter()
-                // The shard HNSW is tenant-blind; keep only the caller's own
-                // memories as base candidates.
-                .filter(|(id, _)| ctx.memory_in_caller_scope(*id))
-                .collect();
+            let mut hits = Vec::new();
+            for hit in ctx.index.search_active(&vector, k, Some(BASE_RECALL_EF)) {
+                if memory_allowed(&rtxn, ctx, hit.0, &plan.session_scope)? {
+                    hits.push(hit);
+                }
+            }
             let base_trace = if trace {
                 let ids: Vec<MemoryId> = hits.iter().map(|(id, _)| *id).collect();
                 let texts = fetch_trace_texts(&ids, ctx)?;
@@ -781,6 +812,7 @@ fn walk_outward(
     started: Instant,
     wall_ms: u64,
     base_centroid: Option<&[f32; VECTOR_DIM]>,
+    sessions: &SessionScope,
     trace: bool,
 ) -> Result<
     (
@@ -864,8 +896,7 @@ fn walk_outward(
         }
 
         // Drop committed tombstoned memories from REASON traversals.
-        // Outside an active txn this is the only filter; inside one,
-        // the snap retain below layers in-flight tombstones on top.
+        // In-flight tombstones are applied after pending links are added.
         if trace {
             let mut kept = Vec::with_capacity(neighbours.len());
             for (k, t, w) in neighbours {
@@ -899,6 +930,9 @@ fn walk_outward(
         }
 
         for (kind, next, weight) in neighbours {
+            if !memory_allowed(&rtxn, ctx, next, sessions)? {
+                continue;
+            }
             if visited.contains_key(&next) {
                 if trace {
                     walk_trace
@@ -1054,6 +1088,7 @@ fn apply_analogical_fit(
     rtxn: &redb::ReadTransaction,
     keys: &dyn brain_metadata::EntityKeys,
     scope: RowScope,
+    sessions: &SessionScope,
     observation_triple: Option<&EvidenceTriple>,
     codebook: &mut Codebook,
     scoring_trace: &mut [ReasonTraceScoreBreakdown],
@@ -1061,7 +1096,7 @@ fn apply_analogical_fit(
 ) {
     for item in items.iter_mut() {
         let candidate_triple =
-            analogical::resolve_statement_triple(rtxn, keys, scope, item.memory_id);
+            resolve_statement_triple(rtxn, keys, scope, item.memory_id, sessions);
         let fit =
             analogical::analogical_fit(observation_triple, candidate_triple.as_ref(), codebook);
         item.score *= fit;
@@ -1232,3 +1267,959 @@ fn topic_alignment_factor(
 // ---------------------------------------------------------------------------
 // Tests live in `crates/brain-planner/tests/reason_executor.rs`.
 // ---------------------------------------------------------------------------
+
+/// Statements are scoped by their own stored session, independently of the
+/// sessions of the memories cited as evidence. Session zero is ordinary membership.
+fn statement_allowed(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    id: StatementId,
+    sessions: &SessionScope,
+) -> bool {
+    let Ok(table) = rtxn.open_table(STATEMENTS_TABLE) else {
+        return false;
+    };
+    let Ok(Some(row)) = table.get(id.to_bytes()) else {
+        return false;
+    };
+    let row = row.value();
+    row.namespace_id == scope.namespace_id
+        && row.space_id_bytes == scope.space_id_bytes
+        && sessions.contains(row.session_id.into())
+}
+
+fn resolve_statement_triple(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::EntityKeys,
+    scope: RowScope,
+    memory_id: MemoryId,
+    sessions: &SessionScope,
+) -> Option<EvidenceTriple> {
+    let evidence_table = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).ok()?;
+    let mid = memory_id.to_be_bytes();
+    let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
+    let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
+    let Ok(range) = evidence_table.range(lo..=hi) else {
+        return None;
+    };
+
+    let mut best: Option<Statement> = None;
+    for entry in range {
+        let Ok((k, _v)) = entry else { continue };
+        let (_ns, _space, _mem, sid_bytes) = k.value();
+        let sid = StatementId::from_bytes(sid_bytes);
+        let Ok(Some(stmt)) = statement_get(rtxn, sid) else {
+            continue;
+        };
+        if stmt.tombstoned || !statement_allowed(rtxn, scope, stmt.id, sessions) {
+            continue;
+        }
+        match &best {
+            Some(b) if b.confidence >= stmt.confidence => {}
+            _ => best = Some(stmt),
+        }
+    }
+    let stmt = best?;
+    let subject = render_scoped_subject(rtxn, keys, &stmt.subject, sessions)?;
+    let predicate = predicate_get(rtxn, stmt.predicate)
+        .ok()
+        .flatten()?
+        .canonical();
+    let object = render_scoped_object(rtxn, keys, &stmt.object, sessions)?;
+    Some(EvidenceTriple {
+        subject,
+        predicate,
+        object,
+    })
+}
+
+/// Session-scoped statement and memory reads for stance and derived claims.
+mod scoped_evidence {
+    use super::*;
+    use brain_core::{StatementObject, SubjectRef};
+    use brain_metadata::statement::{
+        read_evidence_ids, statement_list, statements_contesting, StatementListFilter,
+    };
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    use brain_metadata::MemoryPayloadError;
+    use stance::{
+        classify, memory_text, salient_tokens, ClaimSources, Polarity, Profile, Stance, StancePass,
+        StancedItem, OLDER_CONTRADICTION_FACTOR, STALE_FACTOR,
+    };
+
+    const OUTWARD_STATEMENTS_PER_SUBJECT: usize = 64;
+    const OUTWARD_MAX_SUBJECTS: usize = 16;
+
+    pub(super) struct Rows<'a> {
+        pub rtxn: &'a redb::ReadTransaction,
+        pub ctx: &'a ExecutorContext,
+        pub sessions: &'a SessionScope,
+    }
+
+    impl Rows<'_> {
+        fn memory(&self, id: MemoryId) -> bool {
+            memory_allowed(self.rtxn, self.ctx, id, self.sessions).unwrap_or(false)
+        }
+
+        fn statement(&self, scope: RowScope, id: StatementId) -> bool {
+            statement_allowed(self.rtxn, scope, id, self.sessions)
+        }
+    }
+
+    fn memory_time(
+        rows: &Rows<'_>,
+        rtxn: &redb::ReadTransaction,
+        scope: RowScope,
+        id: MemoryId,
+    ) -> Option<u64> {
+        if !rows.memory(id) {
+            return None;
+        }
+        let table = rtxn.open_table(MEMORIES_TABLE).ok()?;
+        let guard = table.get(id.to_be_bytes()).ok()??;
+        let row = guard.value();
+        if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
+            return None;
+        }
+        Some(
+            row.occurred_at_unix_nanos
+                .filter(|t| *t > 0)
+                .unwrap_or(row.created_at_unix_nanos),
+        )
+    }
+
+    fn statements_for_memory(
+        rows: &Rows<'_>,
+        rtxn: &redb::ReadTransaction,
+        scope: RowScope,
+        memory: MemoryId,
+    ) -> Vec<Statement> {
+        let Ok(table) = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) else {
+            return Vec::new();
+        };
+        let mid = memory.to_be_bytes();
+        let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
+        let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
+        let Ok(range) = table.range(lo..=hi) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in range {
+            let Ok((k, _)) = entry else { continue };
+            let (_, _, _, sid) = k.value();
+            if let Ok(Some(stmt)) = statement_get(rtxn, StatementId::from_bytes(sid)) {
+                if !stmt.tombstoned && rows.statement(scope, stmt.id) {
+                    out.push(stmt);
+                }
+            }
+        }
+        out
+    }
+
+    fn evidence_memories(
+        rows: &Rows<'_>,
+        rtxn: &redb::ReadTransaction,
+        scope: RowScope,
+        stmt: &Statement,
+    ) -> Vec<MemoryId> {
+        read_evidence_ids(rtxn, scope, &stmt.evidence)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| memory_time(rows, rtxn, scope, *m).is_some())
+            .collect()
+    }
+
+    fn statement_is_closed(stmt: &Statement, now: u64) -> bool {
+        stmt.superseded_by.is_some() || stmt.valid_to_unix_nanos.is_some_and(|t| t > 0 && t <= now)
+    }
+
+    fn conflicting_fact_memories(
+        rows: &Rows<'_>,
+        rtxn: &redb::ReadTransaction,
+        scope: RowScope,
+        stmt: &Statement,
+    ) -> Vec<MemoryId> {
+        let SubjectRef::Entity(subject) = stmt.subject else {
+            return Vec::new();
+        };
+        let Ok(rivals) = statements_contesting(rtxn, scope, subject, stmt.predicate) else {
+            return Vec::new();
+        };
+        rivals
+            .iter()
+            .filter(|r| rows.statement(scope, r.id) && r.id != stmt.id && r.object != stmt.object)
+            .flat_map(|r| evidence_memories(rows, rtxn, scope, r))
+            .collect()
+    }
+
+    pub(super) fn stance_pass(
+        rows: &Rows<'_>,
+        rtxn: &redb::ReadTransaction,
+        keys: Option<&dyn brain_metadata::SubjectDataKeys>,
+        scope: RowScope,
+        observation: &Profile,
+        base: &[(MemoryId, f32)],
+        now: u64,
+    ) -> Result<StancePass, MemoryPayloadError> {
+        let texts = TextReader::open(rtxn, keys, scope)?;
+        let mut items: Vec<StancedItem> = Vec::with_capacity(base.len());
+        for &(id, sim) in base {
+            if !rows.memory(id) {
+                continue;
+            }
+            let Some(text) = memory_text(&texts, id)? else {
+                continue;
+            };
+            let Some(time) = memory_time(rows, rtxn, scope, id) else {
+                continue;
+            };
+            let profile = Profile::of(&text);
+            let stance = classify(observation, &text, sim);
+            items.push(StancedItem {
+                memory_id: id,
+                score: sim.clamp(0.0, 1.0),
+                stance,
+                time,
+                polarity: profile.polarity,
+                tokens: profile.tokens,
+            });
+        }
+
+        let mut extra_contra: Vec<StancedItem> = Vec::new();
+        let known: HashSet<MemoryId> = items.iter().map(|i| i.memory_id).collect();
+        for item in items.iter_mut().filter(|i| i.stance == Stance::Supports) {
+            let mut stale = false;
+            for stmt in statements_for_memory(rows, rtxn, scope, item.memory_id) {
+                if statement_is_closed(&stmt, now) {
+                    stale = true;
+                }
+                for rival in conflicting_fact_memories(rows, rtxn, scope, &stmt) {
+                    let Some(t) = memory_time(rows, rtxn, scope, rival) else {
+                        continue;
+                    };
+                    if t <= item.time {
+                        continue;
+                    }
+                    stale = true;
+                    if !known.contains(&rival) && !extra_contra.iter().any(|c| c.memory_id == rival)
+                    {
+                        let tokens = memory_text(&texts, rival)?
+                            .map(|t| salient_tokens(&t))
+                            .unwrap_or_default();
+                        extra_contra.push(StancedItem {
+                            memory_id: rival,
+                            score: item.score * stmt.confidence.clamp(0.0, 1.0),
+                            stance: Stance::Contradicts,
+                            time: t,
+                            polarity: Polarity::Neutral,
+                            tokens,
+                        });
+                    }
+                }
+            }
+            if stale {
+                item.score *= STALE_FACTOR;
+            }
+        }
+
+        let mut supporting: Vec<StancedItem> = Vec::new();
+        let mut contradicting: Vec<StancedItem> = extra_contra;
+        let mut undetermined: Vec<MemoryId> = Vec::new();
+        let mut unrelated: Vec<MemoryId> = Vec::new();
+        for item in items {
+            match item.stance {
+                Stance::Supports => supporting.push(item),
+                Stance::Contradicts => contradicting.push(item),
+                Stance::Undetermined => undetermined.push(item.memory_id),
+                Stance::Unrelated => unrelated.push(item.memory_id),
+            }
+        }
+
+        let newest_support = supporting.iter().map(|i| i.time).max();
+        let newest_contra = contradicting.iter().map(|i| i.time).max();
+        if let Some(nc) = newest_contra {
+            for s in supporting.iter_mut().filter(|s| s.time < nc) {
+                s.score *= STALE_FACTOR;
+            }
+        }
+        if let Some(ns) = newest_support {
+            for c in contradicting.iter_mut().filter(|c| c.time < ns) {
+                c.score *= STALE_FACTOR;
+            }
+        }
+        Ok(StancePass {
+            supporting,
+            contradicting,
+            undetermined,
+            unrelated,
+        })
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct DerivedClaim {
+        pub claim: String,
+        pub supporting: Vec<(MemoryId, f32)>,
+        pub contradicting: Vec<(MemoryId, f32)>,
+        pub confidence: f32,
+        relevance: usize,
+    }
+
+    fn predicate_words(rtxn: &redb::ReadTransaction, stmt: &Statement) -> Option<String> {
+        let p = predicate_get(rtxn, stmt.predicate).ok().flatten()?;
+        Some(p.name.replace(['_', '-'], " "))
+    }
+
+    fn render_claim(
+        rtxn: &redb::ReadTransaction,
+        keys: &dyn brain_metadata::EntityKeys,
+        stmt: &Statement,
+        sessions: &SessionScope,
+    ) -> Option<String> {
+        if matches!(
+            stmt.object,
+            StatementObject::Memory(_) | StatementObject::Statement(_)
+        ) {
+            return None;
+        }
+        let subject = render_scoped_subject(rtxn, keys, &stmt.subject, sessions)?;
+        let predicate = predicate_words(rtxn, stmt)?;
+        let object = render_scoped_object(rtxn, keys, &stmt.object, sessions)?;
+        Some(format!("{subject} {predicate} {object}"))
+    }
+
+    pub(super) fn derive_claims(
+        rows: &Rows<'_>,
+        rtxn: &redb::ReadTransaction,
+        keys: &dyn brain_metadata::EntityKeys,
+        scope: RowScope,
+        src: &ClaimSources<'_>,
+    ) -> Vec<DerivedClaim> {
+        if src.max_claims == 0 || src.seed_memories.is_empty() {
+            return Vec::new();
+        }
+
+        let mut statements: Vec<Statement> = Vec::new();
+        let mut seen: HashSet<StatementId> = HashSet::new();
+        let mut subjects: Vec<brain_core::EntityId> = Vec::new();
+        for &m in src.seed_memories {
+            for stmt in statements_for_memory(rows, rtxn, scope, m) {
+                if let SubjectRef::Entity(e) = stmt.subject {
+                    if !subjects.contains(&e) {
+                        subjects.push(e);
+                    }
+                }
+                if seen.insert(stmt.id) {
+                    statements.push(stmt);
+                }
+            }
+        }
+        for subject in subjects.into_iter().take(OUTWARD_MAX_SUBJECTS) {
+            let filter = StatementListFilter {
+                subject: Some(subject),
+                current_only: true,
+                limit: OUTWARD_STATEMENTS_PER_SUBJECT,
+                ..StatementListFilter::default()
+            };
+            for stmt in statement_list(rtxn, scope, &filter).unwrap_or_default() {
+                if !stmt.tombstoned && rows.statement(scope, stmt.id) && seen.insert(stmt.id) {
+                    statements.push(stmt);
+                }
+            }
+        }
+
+        let mut by_claim: HashMap<String, DerivedClaim> = HashMap::new();
+        for stmt in &statements {
+            let Some(claim) = render_claim(rtxn, keys, stmt, rows.sessions) else {
+                continue;
+            };
+            let claim_profile = Profile::of(&claim);
+            if !claim_profile.tokens.is_empty() && claim_profile.tokens == src.observation.tokens {
+                continue;
+            }
+            let relevance = src
+                .observation
+                .tokens
+                .intersection(&claim_profile.tokens)
+                .count();
+            if relevance == 0 {
+                continue;
+            }
+            let evidence = evidence_memories(rows, rtxn, scope, stmt);
+            if evidence.is_empty() {
+                continue;
+            }
+            let newest_evidence = evidence
+                .iter()
+                .filter_map(|m| memory_time(rows, rtxn, scope, *m))
+                .max()
+                .unwrap_or(0);
+
+            let mut contradicting: Vec<(MemoryId, f32)> = Vec::new();
+            let mut newer_contra = false;
+            let mut older_contra = false;
+            for rival in conflicting_fact_memories(rows, rtxn, scope, stmt) {
+                let t = memory_time(rows, rtxn, scope, rival).unwrap_or(0);
+                if t > newest_evidence {
+                    newer_contra = true;
+                } else {
+                    older_contra = true;
+                }
+                contradicting.push((rival, stmt.confidence));
+            }
+            if claim_profile.polarity != Polarity::Neutral {
+                for item in src.stanced {
+                    if evidence.contains(&item.memory_id)
+                        || !matches!(
+                            (claim_profile.polarity, item.polarity),
+                            (Polarity::Negative, Polarity::Resolved)
+                                | (Polarity::Resolved, Polarity::Negative)
+                        )
+                        || (claim_profile.tokens.is_empty()
+                            || claim_profile.tokens.intersection(&item.tokens).count()
+                                < claim_profile.tokens.len().min(2))
+                    {
+                        continue;
+                    }
+                    if item.time > newest_evidence {
+                        newer_contra = true;
+                    } else {
+                        older_contra = true;
+                    }
+                    contradicting.push((item.memory_id, item.score));
+                }
+            }
+
+            let mut confidence = stmt.confidence.clamp(0.0, 1.0);
+            if statement_is_closed(stmt, src.now) || newer_contra {
+                confidence *= STALE_FACTOR;
+            } else if older_contra {
+                confidence *= OLDER_CONTRADICTION_FACTOR;
+            }
+
+            let entry = by_claim
+                .entry(claim.to_lowercase())
+                .or_insert_with(|| DerivedClaim {
+                    claim: claim.clone(),
+                    supporting: Vec::new(),
+                    contradicting: Vec::new(),
+                    confidence,
+                    relevance,
+                });
+            entry.confidence = entry.confidence.max(confidence);
+            for m in evidence {
+                if !entry.supporting.iter().any(|(id, _)| *id == m) {
+                    entry.supporting.push((m, stmt.confidence));
+                }
+            }
+            for (m, w) in contradicting {
+                if !entry.contradicting.iter().any(|(id, _)| *id == m)
+                    && !entry.supporting.iter().any(|(id, _)| *id == m)
+                {
+                    entry.contradicting.push((m, w));
+                }
+            }
+        }
+
+        let mut claims: Vec<DerivedClaim> = by_claim.into_values().collect();
+        claims.sort_by(|a, b| {
+            b.relevance
+                .cmp(&a.relevance)
+                .then(
+                    b.confidence
+                        .partial_cmp(&a.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then_with(|| a.claim.cmp(&b.claim))
+        });
+        claims.truncate(src.max_claims);
+        claims
+    }
+}
+
+/// Entity identities are structure; their names come only from admitted,
+/// live, readable mention evidence. An identity without such a mention is unnamed.
+fn render_scoped_entity(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::EntityKeys,
+    id: brain_core::EntityId,
+    sessions: &SessionScope,
+) -> Option<String> {
+    use brain_metadata::entity::ops::{
+        entity_identity_get, entity_mentions, rendered_name_from, MentionResidency,
+    };
+    let identity = entity_identity_get(rtxn, id).ok()??;
+    let mentions: Vec<_> = entity_mentions(rtxn, id)
+        .ok()?
+        .into_iter()
+        .filter(|mention| sessions.contains(mention.session_id.into()))
+        .collect();
+    rendered_name_from(identity.scope(), keys, &mentions, MentionResidency::Live)
+        .map(|name| name.canonical_name)
+}
+
+fn render_scoped_subject(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::EntityKeys,
+    subject: &brain_core::SubjectRef,
+    sessions: &SessionScope,
+) -> Option<String> {
+    match subject {
+        brain_core::SubjectRef::Entity(id) => render_scoped_entity(rtxn, keys, *id, sessions),
+        brain_core::SubjectRef::Memory(_) | brain_core::SubjectRef::Pending(_) => None,
+    }
+}
+
+fn render_scoped_object(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::EntityKeys,
+    object: &brain_core::StatementObject,
+    sessions: &SessionScope,
+) -> Option<String> {
+    match object {
+        brain_core::StatementObject::Entity(id) => render_scoped_entity(rtxn, keys, *id, sessions),
+        _ => analogical::render_object(rtxn, keys, object),
+    }
+}
+
+#[cfg(test)]
+mod session_scope_tests {
+    use super::super::path::scope_tests::{fixture, Fixture};
+    use super::*;
+    use brain_core::{
+        EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, SessionId, StatementKind,
+        StatementObject, StatementValue, SubjectRef,
+    };
+    use brain_metadata::entity::ops::{entity_put, MentionWrite};
+    use brain_protocol::envelope::request::ReasonRequest;
+
+    #[test]
+    fn stance_rivals_require_both_statement_and_memory_session_membership() {
+        use brain_metadata::tables::contradiction::{
+            contest_index_key, contradiction_outcome, ContradictionAudit,
+            STATEMENT_CONTRADICTION_AUDIT_TABLE,
+        };
+        for (rival_memory_session, rival_statement_session) in [(7, 8), (8, 7)] {
+            let f = fixture(&[7, rival_memory_session], &[]);
+            let entity = name(&f, 7, "OAuth login flow");
+            let seed = statement(&f, entity, 0, 7, 0.9, "Acme");
+            let rival = statement(&f, entity, 1, rival_statement_session, 0.9, "Stripe");
+            let store = f.ctx.tenant_store().unwrap();
+            let wtxn = store.write_txn().unwrap();
+            let predicate = predicate_get_or_create(&wtxn);
+            wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)
+                .unwrap()
+                .insert(
+                    contest_index_key(f.ctx.caller_scope(), entity, predicate),
+                    ContradictionAudit {
+                        audit_id_bytes: [1; 16],
+                        subject_bytes: entity.to_bytes(),
+                        predicate_id: predicate.raw(),
+                        contradicting_statement_ids: vec![seed.to_bytes(), rival.to_bytes()],
+                        detected_at_unix_nanos: 1,
+                        resolved_at_unix_nanos: None,
+                        outcome: contradiction_outcome::PENDING,
+                    },
+                )
+                .unwrap();
+            wtxn.commit().unwrap();
+            let rtxn = store.read_txn().unwrap();
+            let observation = stance::Profile::of("OAuth login flow is blocked");
+            let base = [(f.ids[0], 1.0)];
+            let unscoped = stance::stance_pass(
+                &rtxn,
+                store.subject_keys(),
+                f.ctx.caller_scope(),
+                &observation,
+                &base,
+                now_unix_nanos(),
+            )
+            .unwrap();
+            assert_eq!(unscoped.contradicting.len(), 1);
+            let sessions = SessionScope(vec![7.into()]);
+            let rows = scoped_evidence::Rows {
+                rtxn: &rtxn,
+                ctx: &f.ctx,
+                sessions: &sessions,
+            };
+            let scoped = scoped_evidence::stance_pass(
+                &rows,
+                &rtxn,
+                store.subject_keys(),
+                f.ctx.caller_scope(),
+                &observation,
+                &base,
+                now_unix_nanos(),
+            )
+            .unwrap();
+            assert!(scoped.contradicting.is_empty());
+            assert_eq!(scoped.supporting[0].score, 1.0);
+        }
+    }
+
+    #[test]
+    fn reason_pending_evidence_and_pending_seed_use_snapshot_session() {
+        block_on(async {
+            use crate::executor::context::{PendingMemorySnapshot, TxnSnapshot};
+            let mut f = fixture(&[7], &[]);
+            let pending = MemoryId::from(100u128);
+            let mut snap = TxnSnapshot::default();
+            snap.pending_memories.insert(
+                pending,
+                PendingMemorySnapshot {
+                    vector: [0.0; VECTOR_DIM],
+                    salience: 0.5,
+                    kind: brain_core::MemoryKind::Episodic,
+                    session_id: SessionId(8),
+                    created_at_unix_nanos: 1,
+                },
+            );
+            snap.pending_links
+                .push((f.ids[0], EdgeKind::Supports, pending, 1.0));
+            f.ctx = f.ctx.with_txn(std::sync::Arc::new(snap));
+            let unscoped = execute_reason(plan(&f, None), &f.ctx, false).await.unwrap();
+            assert!(unscoped.supporting.iter().any(|e| e.memory_id == pending));
+            let scoped = execute_reason(plan(&f, Some(vec![7])), &f.ctx, false)
+                .await
+                .unwrap();
+            assert!(scoped.supporting.iter().all(|e| e.memory_id != pending));
+            let mut p = plan(&f, Some(vec![8]));
+            p.observation = ObservationInput::ByMemoryId(pending.raw());
+            assert_eq!(
+                execute_reason(p.clone(), &f.ctx, false)
+                    .await
+                    .unwrap()
+                    .base_memories,
+                vec![pending]
+            );
+            p.session_scope = SessionScope(vec![7.into()]);
+            assert!(execute_reason(p, &f.ctx, false)
+                .await
+                .unwrap()
+                .base_memories
+                .is_empty());
+        });
+    }
+
+    #[test]
+    fn derived_claims_filter_cited_memory_sessions_independently_of_statement_sessions() {
+        block_on(async {
+            let f = fixture(&[7, 8], &[]);
+            let entity = name(&f, 7, "OAuth login flow");
+            statement(&f, entity, 0, 7, 0.9, "Acme");
+            statement(&f, entity, 1, 7, 0.9, "Stripe");
+            let unscoped = execute_reason(plan(&f, None), &f.ctx, false).await.unwrap();
+            assert!(unscoped.derived.iter().any(|d| d.claim.contains("Stripe")));
+            let scoped = execute_reason(plan(&f, Some(vec![7])), &f.ctx, false)
+                .await
+                .unwrap();
+            assert!(scoped.derived.iter().any(|d| d.claim.contains("Acme")));
+            assert!(scoped.derived.iter().all(|d| !d.claim.contains("Stripe")));
+            assert!(scoped
+                .derived
+                .iter()
+                .flat_map(|d| d.supporting.iter().chain(d.contradicting.iter()))
+                .all(|e| e.memory_id != f.ids[1]));
+        });
+    }
+
+    fn plan(f: &Fixture, filter: Option<Vec<u64>>) -> ReasonPlan {
+        crate::planner::reason::plan_reason_inner(
+            &ReasonRequest {
+                observation: ObservationInput::ByMemoryId(f.ids[0].raw()),
+                depth: 3,
+                confidence_threshold: 0.0,
+                session_filter: filter,
+                max_inferences: 5,
+                budget_wall_time_ms: 10_000,
+                request_id: None,
+                txn_id: None,
+                act_as: None,
+                trace: false,
+            },
+            &crate::context::PlannerContext::default(),
+        )
+        .unwrap()
+    }
+
+    fn name(f: &Fixture, session: u64, spelling: &str) -> EntityId {
+        let store = f.ctx.tenant_store().unwrap();
+        let wtxn = store.write_txn().unwrap();
+        let id = EntityId::new();
+        entity_put(
+            &wtxn,
+            store.entity_keys().unwrap(),
+            f.ctx.caller_scope(),
+            id,
+            EntityType::PERSON_ID,
+            &MentionWrite::named(
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId(session),
+                f.ids[0],
+                1,
+                spelling,
+            ),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn statement(
+        f: &Fixture,
+        subject: EntityId,
+        memory: usize,
+        session: u64,
+        confidence: f32,
+        object: &str,
+    ) -> StatementId {
+        let store = f.ctx.tenant_store().unwrap();
+        let wtxn = store.write_txn().unwrap();
+        let predicate = predicate_get_or_create(&wtxn);
+        let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+            f.ids[memory],
+            brain_core::SourceGroup::from_group_id(1),
+            confidence,
+            1,
+            ExtractorId::from(0),
+        )]);
+        let stmt = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text(object.into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+            confidence,
+            evidence,
+            ExtractorId::from(0),
+            1,
+            1,
+        );
+        let id = brain_metadata::statement::statement_create(
+            &wtxn,
+            f.ctx.caller_scope(),
+            SessionId(session),
+            &stmt,
+            1,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn predicate_get_or_create(wtxn: &redb::WriteTransaction) -> brain_core::PredicateId {
+        brain_metadata::schema::predicate::predicate_intern(
+            wtxn,
+            brain_metadata::DeclScope::base("test"),
+            "works_at",
+            Some(StatementKind::Fact),
+            2,
+            1,
+            "",
+            false,
+            1,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reason_scopes_both_walks_and_keeps_sessionless_edges() {
+        block_on(async {
+            let f = fixture(
+                &[7, 7, 8, 7, 8],
+                &[
+                    (0, EdgeKind::Supports, 1),
+                    (0, EdgeKind::Supports, 2),
+                    (0, EdgeKind::Contradicts, 3),
+                    (0, EdgeKind::Contradicts, 4),
+                ],
+            );
+            let scoped = execute_reason(plan(&f, Some(vec![7])), &f.ctx, true)
+                .await
+                .unwrap();
+            assert_eq!(scoped.base_memories, vec![f.ids[0]]);
+            assert_eq!(
+                scoped
+                    .supporting
+                    .iter()
+                    .map(|e| e.memory_id)
+                    .collect::<HashSet<_>>(),
+                [f.ids[0], f.ids[1]].into_iter().collect::<HashSet<_>>()
+            );
+            assert_eq!(
+                scoped
+                    .contradicting
+                    .iter()
+                    .map(|e| e.memory_id)
+                    .collect::<Vec<_>>(),
+                vec![f.ids[3]]
+            );
+            let unscoped = execute_reason(plan(&f, None), &f.ctx, false).await.unwrap();
+            assert_eq!(unscoped.supporting.len(), 3);
+            assert_eq!(unscoped.contradicting.len(), 2);
+            let empty = execute_reason(plan(&f, Some(vec![])), &f.ctx, false)
+                .await
+                .unwrap();
+            assert_eq!(empty.supporting.len(), unscoped.supporting.len());
+            assert_eq!(empty.contradicting.len(), unscoped.contradicting.len());
+            assert_eq!(empty.confidence, unscoped.confidence);
+        });
+    }
+
+    #[test]
+    fn reason_memory_id_seed_and_unknown_session_are_scoped() {
+        block_on(async {
+            let f = fixture(&[7, 8], &[(0, EdgeKind::Supports, 1)]);
+            for sessions in [vec![8], vec![99]] {
+                let p = plan(&f, Some(sessions));
+                assert!(p.base_recall.is_none());
+                let result = execute_reason(p, &f.ctx, true).await.unwrap();
+                assert!(result.base_memories.is_empty());
+                assert!(result.supporting.is_empty());
+                assert!(result.contradicting.is_empty());
+                assert!(result.derived.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn reason_text_base_is_scoped_before_stance_and_trace() {
+        block_on(async {
+            let f = fixture(&[7, 8], &[]);
+            for (filter, expected) in [(None, 2), (Some(vec![7]), 1), (Some(vec![99]), 0)] {
+                let mut p = plan(&f, filter);
+                p.observation = ObservationInput::ByText("OAuth login flow is blocked".into());
+                let result = execute_reason(p, &f.ctx, true).await.unwrap();
+                assert_eq!(result.base_memories.len(), expected);
+                assert_eq!(result.supporting.len(), expected);
+                assert_eq!(result.trace.unwrap().base.candidates.len(), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn analogical_resolution_filters_statement_session_before_best_confidence() {
+        let f = fixture(&[7], &[]);
+        let entity = name(&f, 7, "Alice");
+        statement(&f, entity, 0, 7, 0.5, "admitted");
+        statement(&f, entity, 0, 8, 0.9, "excluded");
+        let store = f.ctx.tenant_store().unwrap();
+        let rtxn = store.read_txn().unwrap();
+        let resolve = |sessions| {
+            resolve_statement_triple(
+                &rtxn,
+                store.entity_keys().unwrap(),
+                f.ctx.caller_scope(),
+                f.ids[0],
+                &SessionScope(sessions),
+            )
+        };
+        assert_eq!(resolve(vec![]).unwrap().object, "excluded");
+        assert_eq!(resolve(vec![7.into()]).unwrap().object, "admitted");
+        assert!(resolve(vec![99.into()]).is_none());
+    }
+
+    #[test]
+    fn statement_backed_reason_keeps_foreign_statements_out_of_analogical_scores_and_claims() {
+        block_on(async {
+            let f = fixture(&[7, 7], &[(0, EdgeKind::Supports, 1)]);
+            let entity = name(&f, 7, "OAuth login flow");
+            statement(&f, entity, 0, 7, 0.9, "Acme");
+            statement(&f, entity, 1, 8, 0.9, "Stripe");
+            let result = execute_reason(plan(&f, Some(vec![7])), &f.ctx, true)
+                .await
+                .unwrap();
+            let candidate = result
+                .trace
+                .unwrap()
+                .scoring
+                .into_iter()
+                .find(|e| e.memory_id == f.ids[1])
+                .unwrap();
+            assert_eq!(candidate.analogical_fit, 1.0);
+            assert!(result.derived.iter().all(|d| !d.claim.contains("Stripe")));
+            assert!(result.derived.iter().any(|d| d.claim.contains("Acme")));
+            let unscoped = execute_reason(plan(&f, None), &f.ctx, true).await.unwrap();
+            assert!(unscoped.derived.iter().any(|d| d.claim.contains("Stripe")));
+            let p = plan(&f, Some(vec![7]));
+            let store = f.ctx.tenant_store().unwrap();
+            let rtxn = store.read_txn().unwrap();
+            let keys = store.entity_keys().unwrap();
+            let obs = resolve_statement_triple(
+                &rtxn,
+                keys,
+                f.ctx.caller_scope(),
+                f.ids[0],
+                &SessionScope::default(),
+            )
+            .unwrap();
+            let cand = resolve_statement_triple(
+                &rtxn,
+                keys,
+                f.ctx.caller_scope(),
+                f.ids[1],
+                &SessionScope::default(),
+            )
+            .unwrap();
+            let expected = analogical::analogical_fit(
+                Some(&obs),
+                Some(&cand),
+                &mut Codebook::new(analogical::ANALOGICAL_CODEBOOK_SEED),
+            );
+            assert_eq!(
+                unscoped
+                    .trace
+                    .unwrap()
+                    .scoring
+                    .iter()
+                    .find(|e| e.memory_id == f.ids[1])
+                    .unwrap()
+                    .analogical_fit,
+                expected
+            );
+            assert!(p.base_recall.is_none());
+        });
+    }
+
+    #[test]
+    fn mention_sessions_scope_names_without_scoping_identity() {
+        let f = fixture(&[7], &[]);
+        let entity = name(&f, 8, "Outside name");
+        let store = f.ctx.tenant_store().unwrap();
+        let wtxn = store.write_txn().unwrap();
+        brain_metadata::entity::ops::entity_mention_record(
+            &wtxn,
+            store.entity_keys().unwrap(),
+            entity,
+            &MentionWrite::named(
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId(7),
+                f.ids[0],
+                2,
+                "Inside name",
+            ),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let rtxn = store.read_txn().unwrap();
+        let keys = store.entity_keys().unwrap();
+        assert!(
+            brain_metadata::entity::ops::entity_identity_get(&rtxn, entity)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            render_scoped_entity(&rtxn, keys, entity, &SessionScope::default()).as_deref(),
+            Some("Outside name")
+        );
+        assert_eq!(
+            render_scoped_entity(&rtxn, keys, entity, &SessionScope(vec![7.into()])).as_deref(),
+            Some("Inside name")
+        );
+        assert!(
+            render_scoped_entity(&rtxn, keys, entity, &SessionScope(vec![99.into()])).is_none()
+        );
+    }
+}
