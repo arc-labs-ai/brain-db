@@ -1376,6 +1376,8 @@ mod linux_main {
                 grace_seconds: cfg.workers.statement_reclaim.grace_seconds,
                 period_seconds: cfg.workers.statement_reclaim.period_seconds,
             };
+            spawn_cfg.frame_reclaim = cfg.workers.frame_reclaim.worker_config();
+            spawn_cfg.frame_reclaim_knobs = cfg.workers.frame_reclaim.knobs();
             spawn_cfg.supersession_sweeper = SupersessionSweeperSpawnConfig {
                 enabled: cfg.workers.supersession_sweeper.enabled,
                 retention_seconds: cfg.workers.supersession_sweeper.retention_seconds,

@@ -1,22 +1,67 @@
 //! Reclaims dead memory-frame bytes under per-space write exclusion.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{NamespaceId, SpaceId};
+use brain_metadata::frames::reclaim::{reclaim_memory_frames_bounded, ReclaimCursor};
 use brain_metadata::tables::space::{space_range_bounds, SPACES_TABLE};
+use brain_metadata::tables::vector_pointer::memory_vector_pointer_scan_space;
 use brain_ops::RealWriterHandle;
+use brain_storage::frames::{segment::read_tip, Tip};
 
 use crate::{Worker, WorkerConfig, WorkerContext, WorkerError, WorkerKind};
 
+type PointerState = Vec<(
+    [u8; 16],
+    Option<brain_core::SubjectId>,
+    brain_metadata::VectorPointer,
+)>;
+
+struct SpaceSweep {
+    tip: Tip,
+    pointers: PointerState,
+    cursor: Option<ReclaimCursor>,
+    complete: bool,
+}
+
+fn pointer_state(
+    store: &brain_metadata::MetadataDb,
+    scope: brain_metadata::RowScope,
+) -> Result<PointerState, WorkerError> {
+    Ok(
+        memory_vector_pointer_scan_space(&store.read_txn().map_err(internal)?, scope)
+            .map_err(internal)?
+            .into_iter()
+            .map(|(row, pointer)| (row.memory_id_bytes, row.subject(), pointer))
+            .collect(),
+    )
+}
+
+/// Limits source-frame work under each space's write exclusion.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameReclaimKnobs {
+    /// Maximum source frames inspected per pass; defaults to 64.
+    pub frame_ceiling: usize,
+}
+
+impl Default for FrameReclaimKnobs {
+    fn default() -> Self {
+        Self { frame_ceiling: 64 }
+    }
+}
+
 pub struct FrameReclaimWorker {
     config: WorkerConfig,
+    knobs: FrameReclaimKnobs,
     enabled: bool,
     writer: Arc<RealWriterHandle>,
     cursor: Cell<Option<(NamespaceId, SpaceId)>>,
+    sweeps: RefCell<HashMap<(NamespaceId, SpaceId), SpaceSweep>>,
 }
 
 impl FrameReclaimWorker {
@@ -25,9 +70,11 @@ impl FrameReclaimWorker {
     pub fn new(writer: Arc<RealWriterHandle>) -> Self {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::FrameReclaim),
+            knobs: FrameReclaimKnobs::default(),
             enabled: false,
             writer,
             cursor: Cell::new(None),
+            sweeps: RefCell::new(HashMap::new()),
         }
     }
 
@@ -36,6 +83,17 @@ impl FrameReclaimWorker {
         self.enabled = config.enabled;
         self.config = config;
         self
+    }
+
+    #[must_use]
+    pub fn with_knobs(mut self, knobs: FrameReclaimKnobs) -> Self {
+        self.knobs = knobs;
+        self
+    }
+
+    #[must_use]
+    pub fn knobs(&self) -> FrameReclaimKnobs {
+        self.knobs
     }
 
     #[must_use]
@@ -56,8 +114,16 @@ impl FrameReclaimWorker {
         self
     }
 
+    /// A changed tip or pointer set starts a new sweep of the space. Repeating
+    /// covered frames preserves erasure; resuming past newly forgotten frames
+    /// can leave their bytes on disk permanently. A refusal certifies no clean
+    /// space and its continuation is never retained.
     async fn reclaim_once(&self, ctx: &WorkerContext) -> Result<usize, WorkerError> {
-        if !self.enabled || !self.config.enabled || self.config.batch_size == 0 {
+        if !self.enabled
+            || !self.config.enabled
+            || self.config.batch_size == 0
+            || self.knobs.frame_ceiling == 0
+        {
             return Ok(0);
         }
         let start = Instant::now();
@@ -76,6 +142,9 @@ impl FrameReclaimWorker {
                 ));
             }
         }
+        self.sweeps
+            .borrow_mut()
+            .retain(|key, _| spaces.contains(key));
         spaces.sort_by_key(|(namespace, space)| (namespace.raw(), *space.0.as_bytes()));
         if let Some((namespace, space)) = self.cursor.get() {
             let cursor = (namespace.raw(), *space.0.as_bytes());
@@ -85,8 +154,8 @@ impl FrameReclaimWorker {
             spaces.rotate_left(split);
         }
         let mut visited = 0;
-        // At most batch_size spaces acquire exclusion per cycle. A space's
-        // complete pass is indivisible; this bounds visits, not its bytes or time.
+        // Each cycle acquires exclusion for at most batch_size spaces; each
+        // pass inspects at most frame_ceiling source frames.
         for (namespace, space) in spaces.into_iter().take(self.config.batch_size) {
             if ctx.is_shutdown() || start.elapsed() >= self.config.max_runtime {
                 break;
@@ -100,13 +169,40 @@ impl FrameReclaimWorker {
                 WorkerError::Internal("frame reclaim requires payload keys".into())
             })?;
             let pass = self.writer.frame_reclaim_pass(namespace, space).await;
-            let report = brain_metadata::reclaim_memory_frames(
+            self.cursor.set(Some((namespace, space)));
+            let scope = brain_metadata::RowScope::new(namespace, space);
+            let previous = self.sweeps.borrow_mut().remove(&(namespace, space));
+            let tip = read_tip(&paths).map_err(internal)?;
+            let pointers = pointer_state(&store, scope)?;
+            let previous = previous.filter(|sweep| sweep.tip == tip && sweep.pointers == pointers);
+            if previous.as_ref().is_some_and(|sweep| sweep.complete) {
+                self.sweeps
+                    .borrow_mut()
+                    .insert((namespace, space), previous.unwrap());
+                drop(pass);
+                futures_lite::future::yield_now().await;
+                continue;
+            }
+            let report = reclaim_memory_frames_bounded(
                 &store,
-                brain_metadata::RowScope::new(namespace, space),
+                scope,
                 &paths,
                 keys,
+                self.knobs.frame_ceiling,
+                previous.and_then(|sweep| sweep.cursor),
             )
             .map_err(internal)?;
+            if !report.restart_required {
+                self.sweeps.borrow_mut().insert(
+                    (namespace, space),
+                    SpaceSweep {
+                        tip: read_tip(&paths).map_err(internal)?,
+                        pointers: pointer_state(&store, scope)?,
+                        cursor: report.next_batch.clone(),
+                        complete: report.space_complete,
+                    },
+                );
+            }
             drop(pass);
             if let Some(refused) = &report.refused_frame {
                 tracing::warn!(
@@ -116,10 +212,9 @@ impl FrameReclaimWorker {
                     "frame reclaim refused live frame"
                 );
             } else {
-                tracing::debug!(?namespace, ?space, ?report, "frame reclaim completed");
+                tracing::debug!(?namespace, ?space, ?report, "frame reclaim batch finished");
             }
             visited += 1;
-            self.cursor.set(Some((namespace, space)));
             futures_lite::future::yield_now().await;
         }
         Ok(visited)
@@ -156,7 +251,6 @@ mod tests {
     use brain_metadata::tables::space::{space_key, SpaceMetadata};
     use brain_ops::write::phase::TombstoneMode;
     use brain_ops::write::{Phase, TombstoneTarget, Write, WriteId};
-    use brain_storage::frames::segment::read_tip;
     use std::rc::Rc;
     use std::sync::atomic::AtomicBool;
 
@@ -187,12 +281,15 @@ mod tests {
         let (_dir, fx) = fixture();
         let worker = FrameReclaimWorker {
             config: WorkerConfig::defaults_for(WorkerKind::FrameReclaim),
+            knobs: FrameReclaimKnobs::default(),
             enabled: false,
             writer: fx.writer,
             cursor: Cell::new(None),
+            sweeps: RefCell::new(HashMap::new()),
         };
         assert!(!worker.enabled);
         assert!(!worker.config.enabled);
+        assert_eq!(worker.knobs().frame_ceiling, 64);
     }
 
     #[test]
@@ -207,7 +304,7 @@ mod tests {
         Phase::UpsertMemory {
             id: MemoryId::pack(0, n, 0),
             text: format!("memory {n}"),
-            vector: Box::new([0.25; VECTOR_DIM]),
+            vector: Box::new([n as f32 / 16.0; VECTOR_DIM]),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId::DEFAULT,
@@ -348,7 +445,7 @@ mod tests {
             std::fs::read(paths.vector_segment(tip.sequence)).unwrap(),
             bytes
         );
-        assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 1);
+        assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 0);
         assert_eq!(read_tip(&paths).unwrap(), tip);
         assert_eq!(
             std::fs::read(paths.vector_segment(tip.sequence)).unwrap(),
@@ -362,5 +459,295 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_tip(&paths).unwrap().rows, 2);
+        assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 1);
+    }
+
+    fn bounded_worker(writer: Arc<RealWriterHandle>, batch_size: usize) -> FrameReclaimWorker {
+        FrameReclaimWorker::new(writer)
+            .with_config(WorkerConfig {
+                enabled: true,
+                batch_size,
+                ..WorkerConfig::defaults_for(WorkerKind::FrameReclaim)
+            })
+            .with_knobs(FrameReclaimKnobs { frame_ceiling: 1 })
+    }
+
+    async fn write_memory(
+        writer: &RealWriterHandle,
+        namespace: NamespaceId,
+        space: SpaceId,
+        n: u64,
+    ) {
+        writer
+            .submit(
+                Write::from_phases(WriteId::new(), space, vec![upsert(n)])
+                    .with_namespace(namespace),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn forget_memory(
+        writer: &RealWriterHandle,
+        namespace: NamespaceId,
+        space: SpaceId,
+        n: u64,
+    ) {
+        writer
+            .submit(
+                Write::from_phases(
+                    WriteId::new(),
+                    space,
+                    vec![Phase::Tombstone {
+                        target: TombstoneTarget::Memory {
+                            id: MemoryId::pack(0, n, 0),
+                            mode: TombstoneMode::Hard,
+                        },
+                        reason: 0,
+                        at_unix_nanos: 1_700_000_000_001,
+                    }],
+                )
+                .with_namespace(namespace),
+            )
+            .await
+            .unwrap();
+    }
+
+    fn pointer(store: &brain_metadata::MetadataDb, n: u64) -> brain_metadata::VectorPointer {
+        brain_metadata::memory_vector_pointer_get(
+            &store.read_txn().unwrap(),
+            MemoryId::pack(0, n, 0),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn assert_vector(
+        store: &brain_metadata::MetadataDb,
+        namespace: NamespaceId,
+        space: SpaceId,
+        paths: &brain_storage::layout::SpacePaths,
+        n: u64,
+    ) {
+        use brain_storage::frames::{
+            decode_body, pipeline::open_frame, segment::VectorSegment, writer::FrameKey,
+        };
+        let p = pointer(store, n);
+        let segment = VectorSegment::open_read_only(paths, space, p.segment).unwrap();
+        let body = open_frame(
+            &segment,
+            &brain_metadata::FrameCrypto::new(
+                brain_metadata::RowScope::new(namespace, space),
+                store.subject_keys().unwrap(),
+            ),
+            FrameKey {
+                space,
+                subject: None,
+            },
+            p.frame_offset,
+            "memory_embedding",
+        )
+        .unwrap();
+        assert_eq!(
+            decode_body(&body).unwrap()[usize::from(p.row_index())],
+            (MemoryId::pack(0, n, 0).raw(), [n as f32 / 16.0; VECTOR_DIM])
+        );
+    }
+
+    async fn finish_space(
+        worker: &FrameReclaimWorker,
+        ctx: &WorkerContext,
+        key: (NamespaceId, SpaceId),
+    ) {
+        for _ in 0..32 {
+            if worker.sweeps.borrow().get(&key).is_some_and(|s| s.complete) {
+                return;
+            }
+            worker.run_cycle(ctx).await.unwrap();
+        }
+        panic!("space did not complete its bounded sweep");
+    }
+
+    #[tokio::test]
+    async fn bounded_cycles_finish_and_preserve_every_vector() {
+        let (_dir, fx) = fixture();
+        let space = SpaceId::new();
+        let (writer, ctx, store, paths) = context(fx, space);
+        let namespace = ctx.ops.executor.caller_namespace;
+        for n in 1..=3 {
+            write_memory(&writer, namespace, space, n).await;
+        }
+        let original: Vec<_> = (1..=3).map(|n| pointer(&store, n)).collect();
+        let worker = bounded_worker(writer, 1);
+        for cycle in 1..=3 {
+            assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 1);
+            for n in 1..=3 {
+                assert_eq!(pointer(&store, n) != original[n as usize - 1], n <= cycle);
+                assert_vector(&store, namespace, space, &paths, n);
+            }
+        }
+        finish_space(&worker, &ctx, (namespace, space)).await;
+        assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 0);
+        for n in 1..=3 {
+            assert_vector(&store, namespace, space, &paths, n);
+        }
+    }
+
+    #[tokio::test]
+    async fn append_between_cycles_restarts_and_removes_new_forgotten_frame() {
+        use brain_storage::frames::segment::VectorSegment;
+        let (_dir, fx) = fixture();
+        let space = SpaceId::new();
+        let (writer, ctx, store, paths) = context(fx, space);
+        let namespace = ctx.ops.executor.caller_namespace;
+        for n in 1..=3 {
+            write_memory(&writer, namespace, space, n).await;
+        }
+        let worker = bounded_worker(writer.clone(), 1);
+        worker.run_cycle(&ctx).await.unwrap();
+        let tip = read_tip(&paths).unwrap();
+        let pointers =
+            pointer_state(&store, brain_metadata::RowScope::new(namespace, space)).unwrap();
+        let second = pointer(&store, 2);
+        write_memory(&writer, namespace, space, 4).await;
+        let p = pointer(&store, 4);
+        let segment = VectorSegment::open_read_only(&paths, space, p.segment).unwrap();
+        let (_, forgotten_seal) = segment.read_at(p.frame_offset).unwrap();
+        drop(segment);
+        forget_memory(&writer, namespace, space, 4).await;
+        assert_ne!(read_tip(&paths).unwrap(), tip);
+        assert_eq!(
+            pointer_state(&store, brain_metadata::RowScope::new(namespace, space)).unwrap(),
+            pointers
+        );
+        worker.run_cycle(&ctx).await.unwrap();
+        assert_eq!(
+            pointer(&store, 2),
+            second,
+            "restart covers the first source frame again"
+        );
+        finish_space(&worker, &ctx, (namespace, space)).await;
+        for n in 1..=3 {
+            assert_vector(&store, namespace, space, &paths, n);
+        }
+        for entry in std::fs::read_dir(paths.vectors()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("vec") {
+                let bytes = std::fs::read(path).unwrap();
+                assert!(!bytes
+                    .windows(forgotten_seal.len())
+                    .any(|w| w == forgotten_seal));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interleaved_spaces_keep_independent_cursors() {
+        let (_dir, fx) = fixture();
+        let spaces = [SpaceId::from([1; 16]), SpaceId::from([2; 16])];
+        let (writer, ctx, store, paths) = context(fx, spaces[0]);
+        let namespace = ctx.ops.executor.caller_namespace;
+        let txn = store.write_txn().unwrap();
+        txn.open_table(SPACES_TABLE)
+            .unwrap()
+            .insert(
+                space_key(namespace.raw(), *spaces[1].0.as_bytes()),
+                SpaceMetadata::new(1, "second".into(), None),
+            )
+            .unwrap();
+        txn.commit().unwrap();
+        for (i, space) in spaces.iter().enumerate() {
+            for n in 1..=3 {
+                write_memory(&writer, namespace, *space, i as u64 * 3 + n).await;
+            }
+        }
+        let worker = bounded_worker(writer, 1);
+        let original = [pointer(&store, 2), pointer(&store, 5)];
+        worker.run_cycle(&ctx).await.unwrap();
+        let first_cursor = worker.sweeps.borrow()[&(namespace, spaces[0])]
+            .cursor
+            .clone();
+        worker.run_cycle(&ctx).await.unwrap();
+        assert_eq!(
+            worker.sweeps.borrow()[&(namespace, spaces[0])].cursor,
+            first_cursor
+        );
+        worker.run_cycle(&ctx).await.unwrap();
+        assert_ne!(pointer(&store, 2), original[0]);
+        assert_eq!(pointer(&store, 5), original[1]);
+        worker.run_cycle(&ctx).await.unwrap();
+        assert_ne!(pointer(&store, 5), original[1]);
+        for space in spaces {
+            finish_space(&worker, &ctx, (namespace, space)).await;
+        }
+        let second_paths = ctx
+            .ops
+            .executor
+            .stores
+            .namespace_paths(namespace)
+            .unwrap()
+            .space(spaces[1]);
+        for n in 1..=3 {
+            assert_vector(&store, namespace, spaces[0], &paths, n);
+        }
+        for n in 4..=6 {
+            assert_vector(&store, namespace, spaces[1], &second_paths, n);
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_required_discards_cursor_and_retries_repaired_frame() {
+        let (_dir, fx) = fixture();
+        let space = SpaceId::new();
+        let (writer, ctx, store, paths) = context(fx, space);
+        let namespace = ctx.ops.executor.caller_namespace;
+        for n in 1..=3 {
+            write_memory(&writer, namespace, space, n).await;
+        }
+        let worker = bounded_worker(writer, 1);
+        worker.run_cycle(&ctx).await.unwrap();
+        assert!(worker.sweeps.borrow()[&(namespace, space)].cursor.is_some());
+        let second = pointer(&store, 2);
+        let path = paths.vector_segment(second.segment);
+        let original = std::fs::read(&path).unwrap();
+        let mut corrupt = original.clone();
+        corrupt[second.frame_offset as usize] ^= 1;
+        std::fs::write(&path, corrupt).unwrap();
+        worker.run_cycle(&ctx).await.unwrap();
+        assert!(!worker.sweeps.borrow().contains_key(&(namespace, space)));
+        assert_eq!(pointer(&store, 2), second);
+        std::fs::write(path, original).unwrap();
+        worker.run_cycle(&ctx).await.unwrap();
+        assert_eq!(pointer(&store, 2), second);
+        worker.run_cycle(&ctx).await.unwrap();
+        assert_ne!(pointer(&store, 2), second);
+        finish_space(&worker, &ctx, (namespace, space)).await;
+        for n in 1..=3 {
+            assert_vector(&store, namespace, space, &paths, n);
+        }
+    }
+
+    #[tokio::test]
+    async fn hard_forget_invalidates_completed_space_without_tip_change() {
+        let (_dir, fx) = fixture();
+        let space = SpaceId::new();
+        let (writer, ctx, store, paths) = context(fx, space);
+        let namespace = ctx.ops.executor.caller_namespace;
+        write_memory(&writer, namespace, space, 1).await;
+        let worker = bounded_worker(writer.clone(), 1);
+        finish_space(&worker, &ctx, (namespace, space)).await;
+        assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 0);
+        let tip = read_tip(&paths).unwrap();
+        let old_path = paths.vector_segment(tip.sequence);
+        forget_memory(&writer, namespace, space, 1).await;
+        assert_eq!(read_tip(&paths).unwrap(), tip);
+        assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 1);
+        finish_space(&worker, &ctx, (namespace, space)).await;
+        assert!(!old_path.exists());
+        assert!(
+            pointer_state(&store, brain_metadata::RowScope::new(namespace, space))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

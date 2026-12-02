@@ -107,6 +107,7 @@ use brain_workers::cache_evict::CacheEvictionSource;
 use brain_workers::hnsw_maint::RebuildSource;
 use brain_workers::snapshot::SnapshotSource;
 use brain_workers::wal_retention::WalRetentionSource;
+use brain_workers::workers::frame_reclaim::FrameReclaimKnobs;
 use brain_workers::{
     AccessBoostWorker, AutoEdgeKnobs, AutoEdgeWorker, CacheEvictionWorker, ConsolidationWorker,
     CounterReconcileWorker, DecayWorker, DisabledCacheEvictionSource, DisabledSummarizer,
@@ -578,6 +579,8 @@ pub struct ShardSpawnConfig {
     pub statement_reclaim: StatementReclaimSpawnConfig,
     /// Memory-frame reclamation is disabled unless explicitly provisioned.
     pub frame_reclaim: WorkerConfig,
+    /// Source-frame limit for each frame-reclaim write exclusion.
+    pub frame_reclaim_knobs: FrameReclaimKnobs,
     pub predicate_gc: PredicateGcSpawnConfig,
     /// Superseded-statement GC worker knobs. Off by default.
     pub supersession_sweeper: SupersessionSweeperSpawnConfig,
@@ -991,6 +994,7 @@ impl ShardSpawnConfig {
             causal_edge: CausalEdgeSpawnConfig::default(),
             statement_reclaim: StatementReclaimSpawnConfig::default(),
             frame_reclaim: WorkerConfig::defaults_for(WorkerKind::FrameReclaim),
+            frame_reclaim_knobs: FrameReclaimKnobs::default(),
             predicate_gc: PredicateGcSpawnConfig::default(),
             supersession_sweeper: SupersessionSweeperSpawnConfig::default(),
             ambiguity_resolver: AmbiguityResolverSpawnConfig::default(),
@@ -3856,6 +3860,7 @@ pub fn spawn_shard(
     let causal_edge_spawn_cfg_for_closure = cfg.causal_edge.clone();
     let statement_reclaim_spawn_cfg = cfg.statement_reclaim;
     let frame_reclaim_spawn_cfg = cfg.frame_reclaim;
+    let frame_reclaim_knobs = cfg.frame_reclaim_knobs;
     let predicate_gc_spawn_cfg = cfg.predicate_gc;
     let supersession_sweeper_spawn_cfg = cfg.supersession_sweeper;
     let ambiguity_resolver_spawn_cfg = cfg.ambiguity_resolver;
@@ -5104,7 +5109,7 @@ pub fn spawn_shard(
             if frame_reclaim_spawn_cfg.enabled {
                 let worker = brain_workers::FrameReclaimWorker::new(real_writer.clone())
                     .with_config(frame_reclaim_spawn_cfg)
-                    .set_enabled(true);
+                    .with_knobs(frame_reclaim_knobs);
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register FrameReclaimWorker");

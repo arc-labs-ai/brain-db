@@ -318,6 +318,18 @@ max_related_statements_per_entity = 5
 # grace_seconds = 2592000   # 30 days
 # period_seconds = 86400    # 1 day sweep cadence
 
+# Per-shard reclamation of dead memory-frame bytes after hard FORGET.
+# A pass rewrites a space's frame segment and excludes writes to that space
+# for its duration. The segment it superseded stays on disk until a later
+# pass retires it.
+[workers.frame_reclaim]
+# Enabled by default: reclamation makes hard FORGET remove vector bytes.
+enabled = true
+# Daily sweep limits write exclusion from segment rewrites; avoid aggressive cadences.
+period_seconds = 86400
+# Spaces visited per cycle; 16 bounds the cycle's space visit budget.
+batch_size = 16
+
 # Per-shard coined-predicate GC. Reclaims ImplicitFromWrite predicates that no
 # live statement references; schema-declared predicates are never touched. Off —
 # those unreferenced names are the shortlist worth promoting into a schema, so an

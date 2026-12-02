@@ -31,6 +31,9 @@ use brain_workers::{WorkerConfig, WorkerKind};
 // parser and CLI can still be checked and used there.
 #[cfg(target_os = "linux")]
 mod worker_defaults {
+    pub const FRAME_RECLAIM_ENABLED: bool = true;
+    pub const FRAME_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
+    pub const FRAME_RECLAIM_BATCH_SIZE: usize = 16;
     pub use brain_extractors::classifier::DEFAULT_GLINER_THRESHOLD as GLINER_THRESHOLD;
     pub use brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD;
     use brain_metadata::tables::extractor_audit::TransientRetryBudget;
@@ -71,6 +74,9 @@ mod worker_defaults {
 
 #[cfg(not(target_os = "linux"))]
 mod worker_defaults {
+    pub const FRAME_RECLAIM_ENABLED: bool = true;
+    pub const FRAME_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
+    pub const FRAME_RECLAIM_BATCH_SIZE: usize = 16;
     pub const GLINER_THRESHOLD: f32 = 0.5;
     pub const EMBED_RESOLVE_THRESHOLD: f32 = 0.78;
     pub const TEXT_INDEX_COMMIT_MS: u64 = 1000;
@@ -958,6 +964,9 @@ pub struct WorkersConfig {
     /// retract grace window. Off by default. Section may be omitted.
     #[serde(default)]
     pub statement_reclaim: StatementReclaimWorkerConfig,
+    /// Physical reclamation of dead memory-frame bytes. On by default.
+    #[serde(default)]
+    pub frame_reclaim: FrameReclaimWorkerConfig,
     #[serde(default)]
     pub predicate_gc: PredicateGcWorkerConfig,
     /// Entity merge-review-queue sweeper cadence. Section may be
@@ -1180,6 +1189,76 @@ fn default_statement_reclaim_grace_seconds() -> u64 {
 }
 fn default_statement_reclaim_period_seconds() -> u64 {
     worker_defaults::STATEMENT_RECLAIM_PERIOD_SECONDS
+}
+
+/// `[workers.frame_reclaim]` TOML section. Reclaims dead memory-frame bytes.
+/// A pass rewrites a space's frame segment, excludes writes to that space for
+/// its duration, and leaves the segment it superseded on disk until a later
+/// pass retires it. Section may be omitted; reclamation defaults to enabled.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FrameReclaimWorkerConfig {
+    /// Master switch. Defaults to `true`: reclamation is what makes hard
+    /// FORGET remove a memory's vector bytes, so an engine that ships it off
+    /// does not keep the promise FORGET makes.
+    #[serde(default = "default_frame_reclaim_enabled")]
+    pub enabled: bool,
+    /// Sweep cadence in seconds; daily (86,400) limits write exclusion from segment rewrites.
+    #[serde(default = "default_frame_reclaim_period_seconds")]
+    pub period_seconds: u64,
+    /// Spaces visited per cycle; defaults to 16, bounding spaces under write exclusion per cycle.
+    #[serde(default = "default_frame_reclaim_batch_size")]
+    pub batch_size: usize,
+    /// Source frames per write exclusion; 64 bounds frame work before space writes resume.
+    #[serde(default = "default_frame_reclaim_frame_ceiling")]
+    pub frame_ceiling: usize,
+}
+
+impl Default for FrameReclaimWorkerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_frame_reclaim_enabled(),
+            period_seconds: default_frame_reclaim_period_seconds(),
+            batch_size: default_frame_reclaim_batch_size(),
+            frame_ceiling: default_frame_reclaim_frame_ceiling(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl FrameReclaimWorkerConfig {
+    /// Scheduler settings passed through `ShardSpawnConfig` to the worker builder.
+    #[must_use]
+    pub fn worker_config(&self) -> WorkerConfig {
+        WorkerConfig {
+            enabled: self.enabled,
+            interval: std::time::Duration::from_secs(self.period_seconds),
+            batch_size: self.batch_size,
+            ..WorkerConfig::defaults_for(WorkerKind::FrameReclaim)
+        }
+    }
+
+    /// Frame-work limit passed through `ShardSpawnConfig` to the worker builder.
+    #[must_use]
+    pub fn knobs(&self) -> brain_workers::workers::frame_reclaim::FrameReclaimKnobs {
+        brain_workers::workers::frame_reclaim::FrameReclaimKnobs {
+            frame_ceiling: self.frame_ceiling,
+        }
+    }
+}
+
+fn default_frame_reclaim_enabled() -> bool {
+    worker_defaults::FRAME_RECLAIM_ENABLED
+}
+fn default_frame_reclaim_period_seconds() -> u64 {
+    worker_defaults::FRAME_RECLAIM_PERIOD_SECONDS
+}
+fn default_frame_reclaim_batch_size() -> usize {
+    worker_defaults::FRAME_RECLAIM_BATCH_SIZE
+}
+
+fn default_frame_reclaim_frame_ceiling() -> usize {
+    64
 }
 
 /// `[workers.ambiguity_resolver]` TOML section. Controls the entity
@@ -2521,6 +2600,19 @@ impl Config {
             "workers.statement_reclaim.period_seconds",
             w.statement_reclaim.period_seconds,
         )?;
+        require_nonzero(
+            "workers.frame_reclaim.period_seconds",
+            w.frame_reclaim.period_seconds,
+        )?;
+        require_nonzero(
+            "workers.frame_reclaim.batch_size",
+            w.frame_reclaim.batch_size as u64,
+        )?;
+
+        require_nonzero(
+            "workers.frame_reclaim.frame_ceiling",
+            w.frame_reclaim.frame_ceiling as u64,
+        )?;
 
         // Every LLM round-trip is bounded by this; a zero timeout would fail
         // instantly, hanging the consolidation worker on retries.
@@ -2541,6 +2633,133 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, Deserialize, Serialize)]
+    struct FrameReclaimTestConfig {
+        #[serde(default)]
+        workers: WorkersConfig,
+    }
+
+    #[test]
+    fn omitted_frame_reclaim_section_defaults_to_enabled() {
+        for document in ["", "[workers]\n"] {
+            let cfg: FrameReclaimTestConfig = toml::from_str(document).unwrap();
+            assert!(cfg.workers.frame_reclaim.enabled);
+            assert_eq!(cfg.workers.frame_reclaim.period_seconds, 86_400);
+            assert_eq!(cfg.workers.frame_reclaim.batch_size, 16);
+            assert_eq!(cfg.workers.frame_reclaim.frame_ceiling, 64);
+            assert_eq!(
+                cfg.workers.frame_reclaim,
+                FrameReclaimWorkerConfig::default()
+            );
+        }
+    }
+
+    #[test]
+    fn frame_reclaim_fields_override_defaults_and_round_trip() {
+        for (field, value) in [
+            ("enabled", "false"),
+            ("period_seconds", "172800"),
+            ("batch_size", "3"),
+            ("frame_ceiling", "7"),
+        ] {
+            let cfg: FrameReclaimTestConfig =
+                toml::from_str(&format!("[workers.frame_reclaim]\n{field} = {value}\n")).unwrap();
+            let expected = match field {
+                "enabled" => FrameReclaimWorkerConfig {
+                    enabled: false,
+                    ..FrameReclaimWorkerConfig::default()
+                },
+                "period_seconds" => FrameReclaimWorkerConfig {
+                    period_seconds: 172_800,
+                    ..FrameReclaimWorkerConfig::default()
+                },
+                "batch_size" => FrameReclaimWorkerConfig {
+                    batch_size: 3,
+                    ..FrameReclaimWorkerConfig::default()
+                },
+                "frame_ceiling" => FrameReclaimWorkerConfig {
+                    frame_ceiling: 7,
+                    ..FrameReclaimWorkerConfig::default()
+                },
+                _ => unreachable!(),
+            };
+            assert_eq!(cfg.workers.frame_reclaim, expected);
+            let encoded = toml::to_string(&cfg).unwrap();
+            let decoded: FrameReclaimTestConfig = toml::from_str(&encoded).unwrap();
+            assert_eq!(decoded.workers.frame_reclaim, expected);
+        }
+    }
+
+    #[test]
+    fn frame_reclaim_rejects_zero_frame_ceiling() {
+        let parsed: FrameReclaimTestConfig =
+            toml::from_str("[workers.frame_reclaim]\nframe_ceiling = 0\n").unwrap();
+        let mut cfg = Config::for_tests();
+        cfg.workers.frame_reclaim = parsed.workers.frame_reclaim;
+        let error = cfg.validate_post().unwrap_err().to_string();
+        assert!(
+            error.contains("workers.frame_reclaim.frame_ceiling"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn frame_reclaim_rejects_unknown_fields() {
+        let error =
+            toml::from_str::<FrameReclaimTestConfig>("[workers.frame_reclaim]\nunknown = 1\n")
+                .unwrap_err();
+        assert!(error.to_string().contains("unknown field `unknown`"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn frame_reclaim_configuration_reaches_worker_builder() {
+        use brain_workers::Worker;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct UnusedDispatcher;
+        impl brain_embed::Dispatcher for UnusedDispatcher {
+            fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+                panic!("frame reclaim does not embed")
+            }
+            fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                panic!("frame reclaim does not embed")
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0; 16]
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let parts = brain_workers::test_support::shard_parts(dir.path());
+        let writer = Arc::new(brain_ops::RealWriterHandle::new(
+            parts.stores,
+            parts.hnsw_writer,
+        ));
+        for enabled in [true, false] {
+            let cfg: FrameReclaimTestConfig = toml::from_str(&format!(
+                "[workers.frame_reclaim]\nenabled = {enabled}\nperiod_seconds = 172800\nbatch_size = 3\nframe_ceiling = 7\n"
+            ))
+            .unwrap();
+            let mut spawn =
+                crate::shard::ShardSpawnConfig::new(dir.path(), Arc::new(UnusedDispatcher));
+            spawn.frame_reclaim = cfg.workers.frame_reclaim.worker_config();
+            spawn.frame_reclaim_knobs = cfg.workers.frame_reclaim.knobs();
+            let worker = brain_workers::FrameReclaimWorker::new(writer.clone())
+                .with_config(spawn.frame_reclaim)
+                .with_knobs(spawn.frame_reclaim_knobs);
+            let received = worker.config();
+            assert_eq!(received.enabled, enabled);
+            assert_eq!(received.interval, Duration::from_secs(172_800));
+            assert_eq!(received.batch_size, 3);
+            assert_eq!(worker.knobs().frame_ceiling, 7);
+        }
+    }
 
     /// Every `[hnsw]` field must arrive at the index. This is the regression
     /// guard for the original defect: the section was parsed, validated and
@@ -2632,6 +2851,7 @@ mod tests {
             temporal_edge: _,
             causal_edge: _,
             statement_reclaim: _,
+            frame_reclaim: _,
             predicate_gc: _,
             ambiguity_resolver: _,
             confidence_sweep: _,

@@ -302,3 +302,26 @@ impl WorkerConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{workers::decay::DecayWorker, Worker};
+
+    #[test]
+    fn shared_config_literal_configures_decay_worker() {
+        let config = WorkerConfig {
+            enabled: true,
+            interval: Duration::from_secs(17),
+            batch_size: 3,
+            max_runtime: Duration::from_millis(250),
+        };
+        let worker = DecayWorker::new().with_config(config);
+        let received = worker.config();
+        assert_eq!(worker.kind(), WorkerKind::Decay);
+        assert!(received.enabled);
+        assert_eq!(received.interval, Duration::from_secs(17));
+        assert_eq!(received.batch_size, 3);
+        assert_eq!(received.max_runtime, Duration::from_millis(250));
+    }
+}
