@@ -65,7 +65,11 @@ pub fn plan_path_inner(req: &PlanRequest, ctx: &PlannerContext) -> Result<PathPl
 }
 
 fn validate(req: &PlanRequest, config: &PlannerConfig) -> Result<(), PlanError> {
-    if req.session_filter.as_ref().is_some_and(|ids| !ids.is_empty()) {
+    if req
+        .session_filter
+        .as_ref()
+        .is_some_and(|ids| !ids.is_empty())
+    {
         return Err(PlanError::InvalidParameters {
             field: "session_filter",
             reason: "PLAN does not support session-scoped evidence".to_string(),

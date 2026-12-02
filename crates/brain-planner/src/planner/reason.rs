@@ -72,7 +72,11 @@ pub fn plan_reason_inner(
 }
 
 fn validate(req: &ReasonRequest, config: &PlannerConfig) -> Result<(), PlanError> {
-    if req.session_filter.as_ref().is_some_and(|ids| !ids.is_empty()) {
+    if req
+        .session_filter
+        .as_ref()
+        .is_some_and(|ids| !ids.is_empty())
+    {
         return Err(PlanError::InvalidParameters {
             field: "session_filter",
             reason: "REASON does not support session-scoped evidence".to_string(),

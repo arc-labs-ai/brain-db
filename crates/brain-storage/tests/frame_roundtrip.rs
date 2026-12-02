@@ -388,7 +388,13 @@ mod tests {
             refusal => panic!("expected a truncated frame refusal, found {refusal:?}"),
         }
         let mut intact_bodies = Vec::new();
-        for (offset, expected_nonce, expected_body) in &frames[..2] {
+        for brain_storage::frames::segment::SegmentFrame {
+            offset,
+            nonce: expected_nonce,
+            sealed: expected_body,
+            ..
+        } in &frames[..2]
+        {
             let (found_nonce, found_body) = segment.read_at(*offset).unwrap();
             assert_eq!(found_nonce, *expected_nonce);
             assert_eq!(&found_body, expected_body);
