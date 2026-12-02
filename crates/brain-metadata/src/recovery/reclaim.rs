@@ -58,6 +58,7 @@ use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
 use crate::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
 use crate::tables::text::TEXTS_TABLE;
+use crate::tables::vector_pointer::memory_vector_pointer_remove;
 
 use super::memory::copy_sealed_into;
 use super::transient;
@@ -67,6 +68,11 @@ impl MetadataDb {
     /// The row removal and retirement commit together; repeated application is safe.
     /// Citing statements end in the state the FORGET cascade would leave them in,
     /// regardless of which runs first.
+    ///
+    /// Removes the vector pointer; an absent pointer is a no-op. This does not
+    /// reclaim frame bytes: the frame retains the row's sealed vector until
+    /// compaction rewrites it. Erasure relies on destroying the sealing key, not
+    /// overwriting the frame.
     pub fn apply_reclaim(&self, lsn: u64, p: &ReclaimPayload) -> Result<(), MetadataSinkError> {
         p.validate()
             .map_err(|reason| MetadataSinkError::Corruption(reason.into()))?;
@@ -109,6 +115,7 @@ impl MetadataDb {
             // By-id cleanup is safe even if a prior apply already removed the row.
             memory_payload::remove_artifacts(&wtxn, p.memory_id).map_err(transient)?;
             memory_payload::remove_vector(&wtxn, p.memory_id).map_err(transient)?;
+            memory_vector_pointer_remove(&wtxn, p.memory_id).map_err(transient)?;
             purge_adjacent_edges(&wtxn, p.memory_id)?;
             {
                 let mut texts = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;
@@ -418,6 +425,9 @@ mod tests {
     use crate::tables::statement::{
         confidence_bucket, evidence_overflow_key, statement_from_metadata, EvidenceEntryRow,
         StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
+    };
+    use crate::tables::vector_pointer::{
+        memory_vector_pointer_get, memory_vector_pointer_put, SealedUnder, VectorPointer,
     };
     use crate::test_support;
     use crate::DeclScope;
@@ -1147,6 +1157,39 @@ mod tests {
             "a replayed reclaim must not hand a slot a version below the one already recorded, \
              because a lower version re-issues an identifier the slot has used",
         );
+    }
+
+    #[test]
+    fn reclaim_removes_vector_pointer_and_accepts_its_absence() {
+        for has_pointer in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_db(&dir);
+            let enc = sample_encode(1, 1);
+            let id = enc.memory_id;
+            db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+            let pointer =
+                has_pointer.then(|| VectorPointer::new(1, 0, 0, SealedUnder::Space).unwrap());
+            let wtxn = db.write_txn().unwrap();
+            if let Some(pointer) = pointer {
+                memory_vector_pointer_put(&wtxn, id, pointer).unwrap();
+            }
+            wtxn.commit().unwrap();
+            assert_eq!(
+                memory_vector_pointer_get(&db.read_txn().unwrap(), id).unwrap(),
+                pointer,
+            );
+
+            reclaim(&db, 2, id);
+
+            let rtxn = db.read_txn().unwrap();
+            assert!(memory_vector_pointer_get(&rtxn, id).unwrap().is_none());
+            assert!(rtxn
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .get(&id.to_be_bytes())
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[test]
