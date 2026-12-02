@@ -20,7 +20,7 @@ use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
 
 use crate::admin::query;
-use crate::admin::util::{json_response, not_implemented, text_response};
+use crate::admin::util::{error_response, json_response, not_implemented};
 use crate::admin::AdminState;
 
 /// The one dotted key path this endpoint can apply to a running server.
@@ -32,7 +32,7 @@ pub async fn set(
 ) -> brain_http::Result<Response<ResponseBody>> {
     let query_str = req.uri().query().unwrap_or("").to_owned();
     let Some(key) = query::config_key(&query_str) else {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "missing ?key=<dotted.path>\n",
         ));
@@ -47,14 +47,14 @@ pub async fn set(
     }
 
     let Some(value) = query::config_value(&query_str) else {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "missing ?value=<level> (e.g. debug, brain=trace,info)\n",
         ));
     };
 
     let Some(apply_log_level) = state.apply_log_level.as_ref() else {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "config set unavailable: logging reload handle not wired\n",
         ));
@@ -62,7 +62,7 @@ pub async fn set(
 
     let applied = apply_log_level(value);
     if !applied {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "failed to apply log level (subscriber unavailable)\n",
         ));

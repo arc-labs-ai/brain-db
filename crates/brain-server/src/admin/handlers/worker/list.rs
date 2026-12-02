@@ -18,7 +18,7 @@ use hyper::body::Incoming;
 use tracing::warn;
 
 use crate::admin::query;
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 
 pub async fn list(
@@ -28,7 +28,7 @@ pub async fn list(
     let query_str = req.uri().query().unwrap_or("").to_owned();
     let shard_filter = match query::shard_optional(&query_str) {
         Ok(s) => s,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
 
     let mut workers: Vec<String> = Vec::new();
@@ -59,7 +59,7 @@ pub async fn list(
     // empty worker list that reads like "no workers running". The per-shard
     // detail is already logged; keep it off the wire.
     if attempted > 0 && shard_errors.len() == attempted {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "worker listing failed\n",
         ));

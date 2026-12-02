@@ -23,7 +23,7 @@ use hyper::body::Incoming;
 use serde_json::Value;
 use tracing::{info, warn};
 
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 use crate::config::Config;
 
@@ -35,13 +35,13 @@ pub async fn reload(
     state: Arc<AdminState>,
 ) -> brain_http::Result<Response<ResponseBody>> {
     let Some(path) = state.config_path.as_ref() else {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "config reload unavailable: server started without a config file path\n",
         ));
     };
     let Some(apply_log_level) = state.apply_log_level.as_ref() else {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "config reload unavailable: logging reload handle not wired\n",
         ));
@@ -51,7 +51,7 @@ pub async fn reload(
         Ok((cfg, _)) => cfg,
         Err(e) => {
             warn!(error = %e, path = %path.display(), "config reload: re-read failed");
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 &format!("config reload failed: {e}\n"),
             ));
@@ -106,7 +106,7 @@ pub async fn reload(
 
 fn serialize_err(e: &serde_json::Error) -> Response<ResponseBody> {
     warn!(error = %e, "config reload: serialize failed");
-    text_response(
+    error_response(
         StatusCode::INTERNAL_SERVER_ERROR,
         "config serialize failed\n",
     )

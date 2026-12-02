@@ -21,7 +21,7 @@ use tracing::warn;
 
 use crate::admin::handlers::config::walk;
 use crate::admin::query;
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 
 /// Object keys whose values are secrets and must never be serialized to a
@@ -95,7 +95,7 @@ pub async fn get(
         }
         Err(e) => {
             warn!(error = %e, "config serialize failed");
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "config serialize failed\n",
             ));
@@ -106,7 +106,7 @@ pub async fn get(
         Some(path) => match walk(&cfg_json, path) {
             Some(v) => v.clone(),
             None => {
-                return Ok(text_response(
+                return Ok(error_response(
                     StatusCode::NOT_FOUND,
                     &format!("unknown config key `{path}`\n"),
                 ));
@@ -115,7 +115,12 @@ pub async fn get(
     };
     let body = match serde_json::to_string(&value) {
         Ok(s) => s + "\n",
-        Err(_) => return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "encode\n")),
+        Err(_) => {
+            return Ok(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "encode\n",
+            ))
+        }
     };
     Ok(json_response(StatusCode::OK, body))
 }

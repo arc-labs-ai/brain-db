@@ -19,7 +19,7 @@ use crate::admin::handlers::audit::{
     encode_cursor, page_to_json, parse_params, AuditParams, ShardPos, EXPORT_MAX_ROWS,
     EXPORT_PAGE_LIMIT,
 };
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 use crate::shard::{AuditCursor, AuditPage};
 
@@ -32,7 +32,7 @@ pub async fn export(
     // irrelevant to a bulk pull.
     let params = match parse_params(&query_str, EXPORT_PAGE_LIMIT, EXPORT_PAGE_LIMIT) {
         Ok(p) => p,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
 
     match params.shard {
@@ -49,10 +49,13 @@ async fn single_shard(
 ) -> brain_http::Result<Response<ResponseBody>> {
     let start = match params.cursor.as_deref().map(decode_cursor).transpose() {
         Ok(c) => c,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
     let Some(shard) = state.shards.get(shard_id) else {
-        return Ok(text_response(StatusCode::NOT_FOUND, "shard out of range\n"));
+        return Ok(error_response(
+            StatusCode::NOT_FOUND,
+            "shard out of range\n",
+        ));
     };
 
     let mut ext_rows = Vec::new();
@@ -68,7 +71,7 @@ async fn single_shard(
             Ok(p) => p,
             Err(e) => {
                 warn!(error = %e, "audit export failed");
-                return Ok(text_response(
+                return Ok(error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "audit export failed\n",
                 ));
@@ -111,7 +114,7 @@ async fn deployment_wide(
     let mut positions = match params.cursor.as_deref() {
         Some(raw) => match decode_compound_cursor(raw, n) {
             Ok(p) => p,
-            Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+            Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
         },
         None => vec![ShardPos::Start; n],
     };
@@ -132,7 +135,7 @@ async fn deployment_wide(
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %e, "audit export failed");
-                return Ok(text_response(
+                return Ok(error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "audit export failed\n",
                 ));

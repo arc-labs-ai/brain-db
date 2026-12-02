@@ -48,7 +48,7 @@ use hyper::body::Incoming;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::admin::util::{json_response, not_implemented, text_response};
+use crate::admin::util::{error_response, json_response, not_implemented};
 use crate::admin::AdminState;
 
 pub async fn by_id(
@@ -61,10 +61,7 @@ pub async fn by_id(
             "per-space stats (needs space_id secondary index)",
         )),
         m if m == Method::DELETE => Ok(delete(req, state).await),
-        _ => Ok(text_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed\n",
-        )),
+        _ => Ok(brain_http::problem::method_not_allowed("DELETE, GET")),
     }
 }
 
@@ -80,12 +77,12 @@ async fn delete(req: Request<Incoming>, state: Arc<AdminState>) -> Response<Resp
         .trim_start_matches("/v1/spaces/")
         .to_owned();
     if id_str.is_empty() {
-        return text_response(StatusCode::BAD_REQUEST, "missing space id in path\n");
+        return error_response(StatusCode::BAD_REQUEST, "missing space id in path\n");
     }
     let path_uuid = match Uuid::parse_str(&id_str) {
         Ok(u) => u,
         Err(e) => {
-            return text_response(
+            return error_response(
                 StatusCode::BAD_REQUEST,
                 &format!("invalid space id `{id_str}`: {e}\n"),
             )
@@ -100,7 +97,7 @@ async fn delete(req: Request<Incoming>, state: Arc<AdminState>) -> Response<Resp
     let namespace = match namespace_param(query) {
         Some(ns) if !ns.is_empty() => ns,
         _ => {
-            return text_response(
+            return error_response(
                 StatusCode::BAD_REQUEST,
                 "missing namespace; pass ?namespace=<name>\n",
             )
@@ -164,7 +161,7 @@ async fn delete(req: Request<Incoming>, state: Arc<AdminState>) -> Response<Resp
         // Total miss: some shard errored and no shard found or forgot
         // anything, so the cascade accomplished nothing. Per-shard detail is
         // already logged; keep it off the wire.
-        return text_response(
+        return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "space cascade delete failed\n",
         );
@@ -180,7 +177,7 @@ async fn delete(req: Request<Incoming>, state: Arc<AdminState>) -> Response<Resp
             "no such space in this namespace; if this is the control plane's \
              space id, add ?by=external\n"
         };
-        return text_response(StatusCode::NOT_FOUND, hint);
+        return error_response(StatusCode::NOT_FOUND, hint);
     }
 
     // The cascade applied somewhere (existed or forgot rows on at least one

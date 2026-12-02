@@ -50,6 +50,7 @@
 pub mod body;
 pub mod error;
 pub mod observability;
+pub mod problem;
 pub mod service;
 
 #[cfg(feature = "server")]

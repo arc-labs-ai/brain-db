@@ -8,19 +8,19 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use http::{Response, StatusCode};
 use hyper::body::Incoming;
 use tracing::Instrument;
 
-use crate::body::{full, ResponseBody};
+use crate::body::ResponseBody;
 use crate::observability;
+use crate::problem::problem;
 use crate::router::Router;
 
 /// Run one request through the router with the per-request timeout
 /// from the connection's `ServerLimits`. Returns `Infallible` so it
 /// fits hyper's `service_fn` shape directly; errors inside the router
-/// are converted to canned status responses by the router itself.
+/// are converted to problem responses by the router itself.
 ///
 /// The body is wrapped in a per-request OTel span (`http.request`)
 /// with `http.response.status_code` recorded after the handler
@@ -46,10 +46,8 @@ pub(crate) async fn handle_request(
 }
 
 fn timeout_response(after: Duration) -> Response<ResponseBody> {
-    let body = format!("{{\"error\":\"request timed out after {after:?}\"}}\n");
-    Response::builder()
-        .status(StatusCode::GATEWAY_TIMEOUT)
-        .header("content-type", "application/json; charset=utf-8")
-        .body(full(Bytes::from(body)))
-        .expect("static response always builds")
+    problem(
+        StatusCode::GATEWAY_TIMEOUT,
+        &format!("request timed out after {after:?}"),
+    )
 }
