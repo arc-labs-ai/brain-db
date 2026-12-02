@@ -277,9 +277,9 @@ impl FrameAppender {
     ///
     /// A key from another space is refused. Filling a key's buffer seals only
     /// that key's frame. A seal refusal does not accept the offered row. An
-    /// append failure can require recovery; the journal covers unacknowledged
-    /// writes. A tip publication failure accepts the row into a durable frame;
-    /// retry `flush` before offering another row.
+    /// append failure can require recovery. Rows left staged are not durable;
+    /// flush to seal and sync them. A tip publication failure accepts the row into
+    /// a durable frame; retry `flush` before offering another row.
     pub fn push<S: FrameSealer>(
         &mut self,
         sealer: &S,
@@ -333,8 +333,8 @@ impl FrameAppender {
 
     /// Rows staged across all keys but not yet in any durable frame.
     ///
-    /// A reader covers these from the journal. Rows awaiting tip publication
-    /// are already in a durable frame and are excluded.
+    /// Staged rows are not durable until a flush seals and syncs them. Rows
+    /// awaiting tip publication are already in a durable frame and are excluded.
     #[must_use]
     pub fn staged(&self) -> usize {
         self.writers.iter().map(FrameWriter::len).sum()
