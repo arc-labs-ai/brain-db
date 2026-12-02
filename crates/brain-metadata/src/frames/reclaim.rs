@@ -39,15 +39,22 @@ pub struct FrameRefusal {
 pub struct ReclaimReport {
     /// Dead frames encountered inside pointer-referenced segments, never opened.
     pub frames_dropped_unopened: u64,
-    /// Sealed payload lengths of those frames, including tags and key selectors.
-    /// Excludes framing, segment headers, and unreferenced segments never read.
-    pub dead_frame_sealed_bytes_removed: u64,
+    /// Sealed payload bytes of unopened frames omitted from the installed replacement,
+    /// including tags and key selectors. These bytes remain in pending segments.
+    /// Excludes framing, segment headers, and unreferenced segments never read;
+    /// retirement on a later pass does not recount these bytes.
+    pub dead_frame_sealed_bytes_omitted_from_replacement: u64,
     /// Opened input frames whose survivors were installed in the replacement.
     pub frames_rewritten: u64,
     /// Opened plaintext accounting from the installed rewrite plan only.
     /// Its row counts exclude unopened frames whose row counts are unknowable.
+    /// Reclaimed plaintext bytes describe the replacement, not physical deletion.
     pub compaction: CompactionReport,
+    /// Segment sequences whose files were actually retired during this pass.
     pub segments_retired: Vec<u64>,
+    /// Segments superseded during this pass, retained for readers of old pointers.
+    /// A later pass may retire them once they are unreferenced at pass entry.
+    pub segments_superseded_pending_retirement: Vec<u64>,
     pub active_sequence: u64,
     /// An aborted preflight changes no file, tip, or pointer and has zero counters.
     pub refused_frame: Option<FrameRefusal>,
@@ -84,15 +91,24 @@ struct Group {
 /// Erase rows without pointers and collapse referenced segments into one replacement.
 ///
 /// The caller exclusively owns this space's frame lifecycle for the entire call:
-/// appenders must be closed, readers using old pointers must have drained, and
-/// key destruction and other segment/tip writers must be serialized with it.
+/// appenders must be closed, and key destruction and other segment/tip writers
+/// must be serialized with it. Readers may finish using pointers superseded by
+/// this pass, but must drain before the next pass begins.
 /// Paths and keys must belong to `scope`. A redb write transaction excludes
 /// metadata writers from snapshot acquisition through pointer publication.
 /// Tombstones with pointers survive. Every referenced frame is validated before
 /// any mutation; a refusal is returned in the report and certifies no erasure.
 ///
+/// After a successful pass without refusal, pointers name only live rows;
+/// tombstoned rows retaining pointers count as live. Dropped rows are absent from
+/// the active segment, but their bytes may persist in superseded segments until
+/// a later pass. Crypto-shredding makes a destroyed subject's data unreadable;
+/// this pass does not provide that guarantee.
+///
 /// The replacement is durable before its tip, and the tip before one atomic
-/// pointer commit. Retirement removes only unreferenced segments below the tip.
+/// pointer commit. Retirement removes only segments below the tip that were
+/// already unreferenced at pass entry and remain unreferenced after publication.
+/// Segments superseded by this pass remain on disk pending a later pass.
 /// No crash state produced by this pass makes `FrameAppender::open` refuse the
 /// space: unpublished replacements above the tip are retired on open; published
 /// replacements preserve old pointer targets until a subsequent pass relocates
@@ -202,7 +218,8 @@ fn reclaim_with_hook(
         for frame in stored {
             let Some(wanted) = frames.remove(&(sequence, frame.offset)) else {
                 report.frames_dropped_unopened += 1;
-                report.dead_frame_sealed_bytes_removed += frame.sealed.len() as u64;
+                report.dead_frame_sealed_bytes_omitted_from_replacement +=
+                    frame.sealed.len() as u64;
                 continue;
             };
             let (_, pointer, key) = wanted[0];
@@ -315,6 +332,7 @@ fn reclaim_with_hook(
             &sequences,
             tip.sequence,
             &referenced,
+            &BTreeSet::new(),
             &mut report,
         )?;
         drop(wtxn);
@@ -386,6 +404,7 @@ fn reclaim_with_hook(
         &sequences,
         sequence,
         &now_referenced,
+        &referenced,
         &mut report,
     )?;
     Ok(report)
@@ -425,13 +444,16 @@ fn retire_below(
     sequences: &[u64],
     active: u64,
     referenced: &BTreeSet<u64>,
+    superseded: &BTreeSet<u64>,
     report: &mut ReclaimReport,
 ) -> Result<(), ReclaimError> {
     for &sequence in sequences {
-        if sequence < active
-            && !referenced.contains(&sequence)
-            && VectorSegment::retire(paths, scope.space(), sequence)?
-        {
+        if sequence >= active || referenced.contains(&sequence) {
+            continue;
+        }
+        if superseded.contains(&sequence) {
+            report.segments_superseded_pending_retirement.push(sequence);
+        } else if VectorSegment::retire(paths, scope.space(), sequence)? {
             report.segments_retired.push(sequence);
         }
     }
@@ -689,6 +711,165 @@ mod tests {
     }
 
     #[test]
+    fn superseded_segment_remains_readable_through_a_precommit_pointer() {
+        let f = Fixture::new();
+        f.add_frame(None, &[1, 2]);
+        f.forget(2, true);
+        let snapshot = f.db.read_txn().unwrap();
+        let old_pointer = memory_vector_pointer_get(&snapshot, Fixture::id(1))
+            .unwrap()
+            .unwrap();
+        let old_bytes = fs::read(f.paths.vector_segment(old_pointer.segment)).unwrap();
+
+        let report = f.reclaim();
+
+        assert!(report.segments_retired.is_empty());
+        assert_eq!(
+            report.segments_superseded_pending_retirement,
+            vec![old_pointer.segment]
+        );
+        assert_ne!(f.pointer(1).unwrap().segment, old_pointer.segment);
+        assert_eq!(
+            memory_vector_pointer_get(&snapshot, Fixture::id(1)).unwrap(),
+            Some(old_pointer)
+        );
+        assert_eq!(
+            fs::read(f.paths.vector_segment(old_pointer.segment)).unwrap(),
+            old_bytes
+        );
+        let segment =
+            VectorSegment::open_read_only(&f.paths, f.scope.space(), old_pointer.segment).unwrap();
+        let body = open_frame(
+            &segment,
+            &FrameCrypto::new(f.scope, &f.keys),
+            f.key(None),
+            old_pointer.frame_offset,
+            CLASS,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_body(&body).unwrap()[usize::from(old_pointer.row_index())],
+            (Fixture::id(1).raw(), Fixture::vector(1))
+        );
+    }
+
+    #[test]
+    fn next_pass_retires_pending_segment_and_removes_forgotten_frame_bytes() {
+        let f = Fixture::new();
+        f.add_frame(None, &[1]);
+        let dead = f.add_frame(None, &[2]);
+        f.forget(2, true);
+
+        let first = f.reclaim();
+        assert_eq!(first.frames_dropped_unopened, 1);
+        assert_eq!(
+            first.dead_frame_sealed_bytes_omitted_from_replacement,
+            dead.len() as u64
+        );
+        assert!(first.segments_retired.is_empty());
+        assert_eq!(first.segments_superseded_pending_retirement, vec![0]);
+        assert!(fs::read(f.paths.vector_segment(0))
+            .unwrap()
+            .windows(dead.len())
+            .any(|window| window == dead));
+        let active = fs::read(f.paths.vector_segment(first.active_sequence)).unwrap();
+        assert!(!active.windows(dead.len()).any(|window| window == dead));
+
+        let second = f.reclaim();
+        assert_eq!(second.segments_retired, vec![0]);
+        assert!(second.segments_superseded_pending_retirement.is_empty());
+        assert_eq!(second.frames_dropped_unopened, 0);
+        assert_eq!(second.dead_frame_sealed_bytes_omitted_from_replacement, 0);
+        assert!(!f.paths.vector_segment(0).exists());
+        f.assert_seal_absent(&dead);
+        f.assert_vector(1);
+        assert_eq!(read_tip(&f.paths).unwrap().sequence, first.active_sequence);
+        assert_eq!(
+            fs::read(f.paths.vector_segment(first.active_sequence)).unwrap(),
+            active
+        );
+    }
+
+    #[test]
+    fn retirement_preserves_live_pointer_target_and_unreferenced_tip_across_two_passes() {
+        let f = Fixture::new();
+        f.add_frame(None, &[1]);
+        for sequence in [1, 2] {
+            drop(VectorSegment::create_exclusive(&f.paths, f.scope.space(), sequence).unwrap());
+        }
+        let tip = Tip {
+            sequence: 2,
+            frames: 0,
+            rows: 0,
+        };
+        write_tip(&f.paths, tip).unwrap();
+        let live_bytes = fs::read(f.paths.vector_segment(0)).unwrap();
+        let tip_bytes = fs::read(f.paths.vector_segment(2)).unwrap();
+        for pass in 0..2 {
+            let referenced = BTreeSet::from([f.pointer(1).unwrap().segment]);
+            let mut report = ReclaimReport::default();
+            retire_below(
+                &f.paths,
+                f.scope,
+                &sequences(&f.paths).unwrap(),
+                tip.sequence,
+                &referenced,
+                &BTreeSet::new(),
+                &mut report,
+            )
+            .unwrap();
+            assert_eq!(
+                report.segments_retired,
+                if pass == 0 { vec![1] } else { vec![] }
+            );
+            assert!(report.segments_superseded_pending_retirement.is_empty());
+            assert_eq!(fs::read(f.paths.vector_segment(0)).unwrap(), live_bytes);
+            assert_eq!(fs::read(f.paths.vector_segment(2)).unwrap(), tip_bytes);
+            assert_eq!(read_tip(&f.paths).unwrap(), tip);
+            f.assert_vector(1);
+        }
+    }
+
+    #[test]
+    fn settled_pass_retires_nothing_and_preserves_tip_and_segment_bytes() {
+        let f = Fixture::new();
+        f.add_frame(None, &[1, 2]);
+        f.forget(2, true);
+        f.reclaim();
+        assert_eq!(f.reclaim().segments_retired, vec![0]);
+        let tip = fs::read(f.paths.tip()).unwrap();
+        let before: Vec<_> = sequences(&f.paths)
+            .unwrap()
+            .into_iter()
+            .map(|sequence| {
+                (
+                    sequence,
+                    fs::read(f.paths.vector_segment(sequence)).unwrap(),
+                )
+            })
+            .collect();
+
+        let report = f.reclaim();
+
+        assert_eq!(
+            report,
+            ReclaimReport {
+                active_sequence: read_tip(&f.paths).unwrap().sequence,
+                ..Default::default()
+            }
+        );
+        assert_eq!(fs::read(f.paths.tip()).unwrap(), tip);
+        assert_eq!(
+            sequences(&f.paths).unwrap(),
+            before.iter().map(|(s, _)| *s).collect::<Vec<_>>()
+        );
+        for (sequence, bytes) in before {
+            assert_eq!(fs::read(f.paths.vector_segment(sequence)).unwrap(), bytes);
+        }
+        f.assert_vector(1);
+    }
+
+    #[test]
     fn dead_frame_is_dropped_unopened_even_after_its_key_is_destroyed() {
         let f = Fixture::new();
         f.add_frame(None, &[1]);
@@ -697,10 +878,22 @@ mod tests {
         assert!(f.keys.destroy_subject(SUBJECT));
         let report = f.reclaim();
         assert_eq!(report.frames_dropped_unopened, 1);
-        assert_eq!(report.dead_frame_sealed_bytes_removed, dead.len() as u64);
-        assert!(report.dead_frame_sealed_bytes_removed > 0);
+        assert_eq!(
+            report.dead_frame_sealed_bytes_omitted_from_replacement,
+            dead.len() as u64
+        );
+        assert!(report.dead_frame_sealed_bytes_omitted_from_replacement > 0);
         assert_eq!(report.compaction.bytes_reclaimed, 0);
-        assert_eq!(report.segments_retired, vec![0]);
+        assert!(report.segments_retired.is_empty());
+        assert_eq!(report.segments_superseded_pending_retirement, vec![0]);
+        assert!(fs::read(f.paths.vector_segment(0))
+            .unwrap()
+            .windows(dead.len())
+            .any(|window| window == dead));
+        let retired = f.reclaim();
+        assert_eq!(retired.segments_retired, vec![0]);
+        assert!(retired.segments_superseded_pending_retirement.is_empty());
+        assert_eq!(retired.dead_frame_sealed_bytes_omitted_from_replacement, 0);
         f.assert_seal_absent(&dead);
         assert!(f.pointer(2).is_none());
         f.assert_vector(1);
@@ -715,7 +908,7 @@ mod tests {
         assert_eq!(report.compaction.rows_kept, 2);
         assert_eq!(report.compaction.rows_dropped, 1);
         assert!(report.compaction.bytes_reclaimed > 0);
-        assert_eq!(report.dead_frame_sealed_bytes_removed, 0);
+        assert_eq!(report.dead_frame_sealed_bytes_omitted_from_replacement, 0);
         for n in [1, 3] {
             assert_eq!(f.pointer(n).unwrap().segment, report.active_sequence);
             f.assert_vector(n);
@@ -732,7 +925,11 @@ mod tests {
         f.forget(2, true);
         let report = f.reclaim();
         assert_eq!(report.compaction.rows_kept, 3);
-        assert_eq!(sequences(&f.paths).unwrap(), vec![report.active_sequence]);
+        assert_eq!(
+            sequences(&f.paths).unwrap(),
+            vec![0, report.active_sequence]
+        );
+        assert_eq!(report.segments_superseded_pending_retirement, vec![0]);
         for n in [1, 3, 4] {
             f.assert_vector(n);
         }
@@ -826,9 +1023,10 @@ mod tests {
         let second = f.reclaim();
         assert_eq!(second.active_sequence, first.active_sequence);
         assert_eq!(second.frames_dropped_unopened, 0);
-        assert_eq!(second.dead_frame_sealed_bytes_removed, 0);
+        assert_eq!(second.dead_frame_sealed_bytes_omitted_from_replacement, 0);
         assert_eq!(second.compaction, CompactionReport::default());
-        assert!(second.segments_retired.is_empty());
+        assert_eq!(second.segments_retired, vec![0]);
+        assert!(second.segments_superseded_pending_retirement.is_empty());
         assert_eq!(fs::read(f.paths.tip()).unwrap(), tip);
         assert_eq!(
             fs::read(f.paths.vector_segment(first.active_sequence)).unwrap(),
@@ -847,6 +1045,7 @@ mod tests {
         assert_eq!(report.frames_dropped_unopened, 1);
         assert!(f.pointer(2).unwrap().frame_offset < old_offset);
         f.assert_vector(2);
+        assert_eq!(f.reclaim().segments_retired, vec![0]);
         f.assert_seal_absent(&dead);
     }
 
@@ -865,12 +1064,14 @@ mod tests {
         f.assert_vector(1);
         let report = f.reclaim();
         assert_eq!(report.active_sequence, 2);
-        assert_eq!(report.segments_retired, vec![0, 1]);
+        assert_eq!(report.segments_retired, vec![1]);
+        assert_eq!(report.segments_superseded_pending_retirement, vec![0]);
         assert_eq!(report.compaction.rows_kept, 1);
         assert_eq!(report.frames_dropped_unopened, 1);
-        assert_eq!(sequences(&f.paths).unwrap(), vec![2]);
+        assert_eq!(sequences(&f.paths).unwrap(), vec![0, 2]);
         assert_eq!(f.pointer(1).unwrap().segment, 2);
         f.assert_vector(1);
+        assert_eq!(f.reclaim().segments_retired, vec![0]);
         f.assert_seal_absent(&dead);
         f.reopen_appender();
     }
@@ -887,7 +1088,8 @@ mod tests {
         assert_eq!(f.pointer(1).unwrap().segment, 0);
         assert_eq!(f.pointer(3).unwrap().segment, 1);
         let report = f.reclaim();
-        assert_eq!(report.segments_retired, vec![0, 1]);
+        assert!(report.segments_retired.is_empty());
+        assert_eq!(report.segments_superseded_pending_retirement, vec![0, 1]);
         assert_eq!(report.compaction.rows_kept, 2);
         for n in [1, 3] {
             f.assert_vector(n);
@@ -912,6 +1114,7 @@ mod tests {
         );
         assert_eq!(p1.row_index(), 0);
         assert_eq!(p3.row_index(), 1);
+        assert_eq!(f.reclaim().segments_retired, vec![0, 1]);
         f.assert_seal_absent(&dead);
         f.reopen_appender();
     }
@@ -924,8 +1127,9 @@ mod tests {
         fs::write(f.paths.vector_segment(7), b"incomplete crashed replacement").unwrap();
         let report = f.reclaim();
         assert_eq!(report.active_sequence, 8);
-        assert_eq!(report.segments_retired, vec![0, 7]);
-        assert_eq!(sequences(&f.paths).unwrap(), vec![8]);
+        assert_eq!(report.segments_retired, vec![7]);
+        assert_eq!(report.segments_superseded_pending_retirement, vec![0]);
+        assert_eq!(sequences(&f.paths).unwrap(), vec![0, 8]);
         f.assert_vector(1);
         f.reopen_appender();
     }
