@@ -22,7 +22,7 @@
 //! same file, inside **I2**'s snapshot set. The two land together.
 //!
 //! The embedding itself is **not** here: it lives once, in
-//! [`memory_vectors`](super::memory_vector), as a flat byte run. A copy in
+//! the space's sealed frames, selected by its metadata pointer. A copy in
 //! this bundle would put a 1024-float JSON array on the write path for a
 //! reader that is better served by a point lookup. The bundle uses
 //! `brain_protocol::EncodeStageArtifact` as its serialized shape.

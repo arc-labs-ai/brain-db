@@ -17,7 +17,6 @@ use brain_core::{
 use brain_metadata::tables::edge::EDGES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
 use brain_metadata::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
 use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::{MemoryPayload, MemoryPayloadError, MetadataDb, RowScope};
@@ -657,18 +656,6 @@ fn a_boot_with_no_payload_key_copies_the_ciphertext_in_and_the_read_refuses() {
         ),
         "a record naming no subject lands under the space half of the key tree",
     );
-    assert!(
-        matches!(
-            rtxn.open_table(MEMORY_VECTORS_TABLE)
-                .unwrap()
-                .get(&id.to_be_bytes())
-                .unwrap()
-                .expect("the record's embedding is copied in, not skipped")
-                .value(),
-            MemoryPayload::Space(_)
-        ),
-        "and so does its embedding",
-    );
     assert_eq!(
         brain_metadata::TextReader::open(&rtxn, meta.subject_keys(), record_scope(byte))
             .unwrap()
@@ -678,13 +665,11 @@ fn a_boot_with_no_payload_key_copies_the_ciphertext_in_and_the_read_refuses() {
         "the read says the key that opens this is gone — not that nothing is \
          stored, which is the answer that proves nothing",
     );
-    assert_eq!(
-        brain_metadata::VectorReader::open(&rtxn, meta.subject_keys(), record_scope(byte))
+    assert!(
+        brain_metadata::memory_frames::read_memory_frame(&meta, &rtxn, id)
             .unwrap()
-            .get(id)
-            .err(),
-        Some(MemoryPayloadError::NoSpaceKey),
-        "and the embedding refuses on the same terms",
+            .is_none(),
+        "replay cannot create a frame under a destroyed key"
     );
     assert!(
         rtxn.open_table(MEMORY_ARTIFACTS_TABLE)

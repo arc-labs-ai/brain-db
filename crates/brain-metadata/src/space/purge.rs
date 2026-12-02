@@ -79,7 +79,6 @@ use crate::tables::memory::{
     MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
 use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
 use crate::tables::merge::{ENTITY_MERGE_AUDIT_OVERFLOW, MERGE_LOG_TABLE};
 use crate::tables::merge_review_queue::{
     proposal_status, MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE,
@@ -632,7 +631,6 @@ fn purge_memories(
         }
         wtxn.open_table(MEMORIES_TABLE)?.remove(id)?;
         wtxn.open_table(TEXTS_TABLE)?.remove(id)?;
-        wtxn.open_table(MEMORY_VECTORS_TABLE)?.remove(id)?;
         memory_vector_pointer_remove(wtxn, MemoryId::from_be_bytes(*id))?;
         wtxn.open_table(MEMORY_ARTIFACTS_TABLE)?.remove(id)?;
         wtxn.open_table(EXTRACTION_QUEUE_TABLE)?.remove(id)?;
@@ -1352,7 +1350,6 @@ mod tests {
         memory_scope_index_put, space_timeline_key, MemoryMetadata, MEMORIES_BY_SCOPE_TABLE,
     };
     use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-    use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
     use crate::tables::merge::{actor_kind, MergeAuditOverflow, MergeRecord};
     use crate::tables::merge_review_queue::proposal_tier;
     use crate::tables::predicate::{PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE};
@@ -1691,17 +1688,11 @@ mod tests {
                 let id = MemoryId::from_be_bytes(bytes);
                 payload::put_text_keyed(&wtxn, keys, &keying, id, text.as_bytes())
                     .expect("text row");
-                payload::put_vector_keyed(&wtxn, keys, &keying, id, &[0u8; VECTOR_DIM * 4])
+                crate::memory_frames::append_memory_frame(db, &wtxn, id, &[0.0; VECTOR_DIM])
                     .expect("vector row");
                 payload::put_artifacts_keyed(&wtxn, keys, &keying, id, b"{}")
                     .expect("artifact row");
             }
-            memory_vector_pointer_put(
-                &wtxn,
-                id,
-                VectorPointer::new(1, 0, u16::from(index), SealedUnder::Space).unwrap(),
-            )
-            .expect("vector pointer");
             wtxn.open_table(EXTRACTION_QUEUE_TABLE)
                 .expect("queue")
                 .insert(&bytes, &T0)
@@ -2579,7 +2570,6 @@ mod tests {
             ),
             count!("memories_by_scope", MEMORIES_BY_SCOPE_TABLE),
             count!("texts", TEXTS_TABLE),
-            count!("memory_vectors", MEMORY_VECTORS_TABLE),
             count!("memory_vector_pointers", MEMORY_VECTOR_POINTERS_TABLE),
             count!("memory_artifacts", MEMORY_ARTIFACTS_TABLE),
             count!("extraction_queue", EXTRACTION_QUEUE_TABLE),

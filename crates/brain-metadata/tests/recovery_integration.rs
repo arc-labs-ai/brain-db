@@ -33,7 +33,6 @@ use brain_metadata::tables::memory::{
     flags, space_timeline_key, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
 };
 use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
 use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
 use brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE;
 use brain_metadata::tables::text::TEXTS_TABLE;
@@ -438,19 +437,6 @@ fn scenario_encode_replay_restores_derived_state() {
             mem.memory_id_bytes,
         );
 
-        // The stored vector is a sealed payload, so it is opened rather than
-        // cast: `VectorReader` is the only way in or out of the table.
-        {
-            let vectors = rtxn.open_table(MEMORY_VECTORS_TABLE).unwrap();
-            assert!(matches!(
-                vectors
-                    .get(&id.to_be_bytes())
-                    .unwrap()
-                    .expect("recovered vector")
-                    .value(),
-                MemoryPayload::Space(_)
-            ));
-        }
         let vector_bytes = open_vector(&rtxn, &meta, id).expect("recovered vector");
         let decoded_vector: Vec<f32> = vector_bytes
             .as_chunks::<4>()
@@ -505,13 +491,7 @@ fn scenario_encode_replay_restores_derived_state() {
             .unwrap()
             .expect("a text row")
             .value();
-        let stored_vector = rtxn
-            .open_table(MEMORY_VECTORS_TABLE)
-            .unwrap()
-            .get(&id.to_be_bytes())
-            .unwrap()
-            .expect("a vector row")
-            .value();
+        let stored_vector = brain_metadata::memory_vector_pointer_get(&rtxn, id).unwrap();
 
         (
             stored_text,
@@ -556,13 +536,7 @@ fn scenario_encode_replay_restores_derived_state() {
             .unwrap()
             .expect("a text row after replay")
             .value();
-        let stored_vector = rtxn
-            .open_table(MEMORY_VECTORS_TABLE)
-            .unwrap()
-            .get(&id.to_be_bytes())
-            .unwrap()
-            .expect("a vector row after replay")
-            .value();
+        let stored_vector = brain_metadata::memory_vector_pointer_get(&rtxn, id).unwrap();
         let artifact_json = open_bundle(&rtxn, &meta, id).expect("artifact after replay");
         (
             stored_text,
@@ -1705,8 +1679,8 @@ fn scenario_m_without_a_recorded_checkpoint_every_segment_is_still_needed() {
 // stored bytes to a plaintext. Each of these takes the keying from the
 // memory row's OWN scope, which is what the associated data binds — and which
 // is the scope the PRODUCER sealed under, since replay copies a record's text
-// and embedding in rather than re-sealing them. The write-artifact bundle is
-// the one class replay seals itself.
+// in. Replay opens the WAL embedding to seal its frame, and produces its
+// write-artifact bundle under the same owning key.
 // ---------------------------------------------------------------------------
 
 /// One memory's sealed text, opened against its own row's scope.
@@ -1730,11 +1704,10 @@ fn open_vector(
     id: brain_core::MemoryId,
 ) -> Option<Vec<u8>> {
     let row = memory_row(rtxn, id)?;
-    brain_metadata::VectorReader::open(rtxn, meta.subject_keys(), row_scope(&row))
-        .unwrap()
+    brain_metadata::memory_frames::MemoryFrameReader::new(meta, rtxn, row_scope(&row))
         .get_of_row(&row)
         .unwrap()
-        .map(|b| b.to_vec())
+        .map(|v| v.into_iter().flat_map(f32::to_le_bytes).collect())
 }
 
 /// One memory's sealed write-artifact bundle, opened the same way.

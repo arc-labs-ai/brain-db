@@ -5,7 +5,7 @@
 //! the payload router that fixes the sealing half landed only after a boot
 //! replay was found to be producing memories with no text, no write-artifact
 //! bundle and no embedding — which also took the startup index reseed to zero
-//! nodes, because the reseed reads the sealed by-id embedding. A class with no
+//! nodes, because the reseed reads the pointer-selected frame embedding. A class with no
 //! assertion either way is how that happens, so this file asserts every
 //! durable class a memory owns, in both columns:
 //!
@@ -60,7 +60,9 @@ use brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE;
 use brain_metadata::{AidsCache, MetadataDb, RowScope, AIDS_CACHE_FILE};
 use brain_protocol::envelope::response::EncodeStageArtifact;
 use brain_storage::arena::file::ArenaFile;
-use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
+use brain_storage::recovery::{
+    recover, MetadataSink, MetadataSinkError, RecoveryError, RecoverySinks, SinkRouteError,
+};
 use brain_storage::wal::payload::{EdgePayload, EncodePayload, WalPayload};
 use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::wal::Wal;
@@ -340,18 +342,10 @@ fn open_text(db: &MetadataDb, id: MemoryId) -> Option<Vec<u8>> {
 fn open_vector(db: &MetadataDb, id: MemoryId) -> Option<Vec<f32>> {
     let rtxn = db.read_txn().expect("read txn");
     let row = row(db, id)?;
-    brain_metadata::VectorReader::open(&rtxn, db.subject_keys(), scope())
-        .expect("vector reader")
+    brain_metadata::memory_frames::MemoryFrameReader::new(db, &rtxn, scope())
         .get_of_row(&row)
         .expect("a present embedding must open")
-        .map(|bytes| {
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect()
-        })
+        .map(|v| v.to_vec())
 }
 
 fn open_bundle(db: &MetadataDb, id: MemoryId) -> Option<EncodeStageArtifact> {
@@ -469,7 +463,7 @@ fn a_subjectless_memorys_text_is_readable_after_restart_under_the_space_key() {
 }
 
 // ---------------------------------------------------------------------------
-// The by-id EMBEDDING, and the arena copy.
+// The frame embedding, and the arena's slot metadata.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -478,7 +472,7 @@ fn a_replayed_memorys_embedding_is_readable_after_restart() {
     let expected = fixture_vector();
 
     let db = env.open();
-    let after_replay = open_vector(&db, id).expect("replay seals the by-id embedding");
+    let after_replay = open_vector(&db, id).expect("replay seals the frame embedding");
     assert_eq!(after_replay.len(), brain_core::VECTOR_DIM);
     assert!(
         after_replay
@@ -499,7 +493,7 @@ fn a_replayed_memorys_embedding_is_readable_after_restart() {
 
 /// The embedding is the class whose loss took the startup index reseed to zero
 /// nodes, so assert the property the reseed actually depends on: that EVERY
-/// memory row in the store has an openable vector. A reseed reads the by-id
+/// memory row in the store has an openable vector. A reseed reads the frame
 /// row, not the arena, so a row with an unreadable vector is a memory that
 /// comes back invisible to semantic recall.
 #[test]
@@ -522,8 +516,7 @@ fn every_replayed_memory_row_has_an_openable_embedding_for_the_startup_reseed() 
     let db = env.open();
     let rtxn = db.read_txn().expect("read txn");
     let memories = rtxn.open_table(MEMORIES_TABLE).expect("memories");
-    let reader = brain_metadata::VectorReader::open(&rtxn, db.subject_keys(), scope())
-        .expect("vector reader");
+    let reader = brain_metadata::memory_frames::MemoryFrameReader::new(&db, &rtxn, scope());
     let mut rows = 0usize;
     let mut openable = 0usize;
     for entry in memories.iter().expect("iter") {
@@ -540,7 +533,7 @@ fn every_replayed_memory_row_has_an_openable_embedding_for_the_startup_reseed() 
     assert_eq!(rows, 5, "five ENCODEs replayed");
     assert_eq!(
         openable, rows,
-        "the startup reseed reads the by-id embedding, so a row whose vector \
+        "the startup reseed reads the frame embedding, so a row whose vector \
          will not open is a memory that comes back with no semantic recall",
     );
 }
@@ -554,7 +547,7 @@ fn every_replayed_memory_row_has_an_openable_embedding_for_the_startup_reseed() 
 /// plaintext vector into it, it was the only durable plaintext embedding in
 /// that set. Now the record's embedding is a ciphertext and recovery copies
 /// nothing: the slot keeps occupancy, a version, a model fingerprint and
-/// timestamps, and the embedding's one durable home is the sealed by-id row.
+/// timestamps, and the embedding's one durable home is the sealed frame.
 ///
 /// Both halves are asserted on purpose. "Not plaintext" alone would pass for
 /// an arena holding ciphertext in a fixed-width `f32` run, which would put
@@ -699,14 +692,12 @@ fn a_record_whose_subjects_key_is_gone_rebuilds_its_row_and_refuses_its_payload(
          an absence",
     );
 
-    let vector = brain_metadata::VectorReader::open(&rtxn, db.subject_keys(), scope())
-        .expect("vector reader")
-        .get_of_row(&row);
+    let vector =
+        brain_metadata::memory_frames::MemoryFrameReader::new(&db, &rtxn, scope()).get_of_row(&row);
     assert_eq!(
-        vector.err(),
-        Some(brain_metadata::MemoryPayloadError::NoSubjectKey),
-        "and so does the embedding, which §14 says reconstructs an \
-         approximation of that same text",
+        vector.unwrap(),
+        None,
+        "the replayed row has no vector because its subject key is destroyed",
     );
 
     assert!(
@@ -722,11 +713,8 @@ fn a_record_whose_subjects_key_is_gone_rebuilds_its_row_and_refuses_its_payload(
 
 /// The binding refuses a record moved to another scope.
 ///
-/// The ciphertext is bound to `space : memory : subject`, so a record replayed
-/// under a different space rebuilds a row whose own scope no longer matches
-/// the seal — and the payload refuses rather than decrypting as that row's
-/// content. The key is present throughout: this is the binding doing the
-/// work, not a missing key.
+/// Replay refuses a payload sealed for another space and commits no memory row.
+/// The key is present throughout; the refusal identifies a misplaced record.
 #[test]
 fn the_binding_refuses_a_record_replayed_into_another_space() {
     const OTHER_SPACE: [u8; 16] = [0x7D; 16];
@@ -737,29 +725,92 @@ fn the_binding_refuses_a_record_replayed_into_another_space() {
     // Sealed for SPACE, replayed as OTHER_SPACE.
     payload.space_id = SpaceId::from(OTHER_SPACE);
     env.write_wal(vec![record(WalPayload::Encode(payload), T0)]);
-    {
-        let db = env.open();
-        env.replay_into(&db);
-    }
 
     let db = env.open();
-    let row = row(&db, id).expect("the row is rebuilt under the space the record names");
-    assert_eq!(row.space_id_bytes, OTHER_SPACE);
-
-    let rtxn = db.read_txn().expect("read txn");
-    let text = brain_metadata::TextReader::open(
-        &rtxn,
-        db.subject_keys(),
-        RowScope::from_bytes(NAMESPACE, OTHER_SPACE),
-    )
-    .expect("text reader")
-    .get_of_row(&row);
-    assert_eq!(
-        text.err(),
-        Some(brain_metadata::MemoryPayloadError::Unreadable),
-        "a payload relocated to another space fails to open rather than \
-         decrypting as that space's content",
+    let error = refused_replay(&env, &db);
+    assert!(
+        matches!(error, MetadataSinkError::ScopeMismatch(_)),
+        "{error:?}",
     );
+    assert!(row(&db, id).is_none(), "the refused ENCODE commits no row");
+    assert_eq!(MetadataSink::durable_lsn(db.as_ref()), 0);
+    drop(db);
+
+    let reopened = env.open();
+    assert!(
+        row(&reopened, id).is_none(),
+        "a restart cannot expose a refused row",
+    );
+}
+
+/// The vector has its own scope check even when the text belongs to this record.
+#[test]
+fn replay_refuses_a_vector_sealed_for_another_scope() {
+    for other_scope in [
+        RowScope::from_bytes(NAMESPACE, [0x7D; 16]),
+        RowScope::from_bytes(NAMESPACE + 1, SPACE),
+    ] {
+        let env = Restart::new();
+        let mut payload = encode_payload(1, Some(fixture_subject()));
+        let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+        let foreign = brain_metadata::recovery::memory::seal_encode_payloads(
+            Some(&keys),
+            other_scope,
+            payload.memory_id,
+            memory_subject(payload.subject),
+            FIXTURE_TEXT,
+            &fixture_vector(),
+        )
+        .expect("seal the other scope's payload");
+        payload.sealed_vector = foreign.sealed_vector;
+        env.write_wal(vec![record(WalPayload::Encode(payload), T0)]);
+
+        let db = env.open();
+        let error = refused_replay(&env, &db);
+        assert!(
+            matches!(error, MetadataSinkError::ScopeMismatch(_)),
+            "{error:?}",
+        );
+        assert!(row(&db, memory_id(1)).is_none());
+        assert_eq!(MetadataSink::durable_lsn(db.as_ref()), 0);
+    }
+}
+
+/// A vector that fails authentication in its sealing scope remains corruption.
+#[test]
+fn replay_reports_a_damaged_vector_in_its_own_scope_as_corruption() {
+    use brain_metadata::recovery::memory::{decode_sealed_payload, encode_sealed_payload};
+
+    let env = Restart::new();
+    let mut payload = encode_payload(1, Some(fixture_subject()));
+    let mut sealed = decode_sealed_payload(&payload.sealed_vector).expect("decode vector");
+    match &mut sealed {
+        brain_metadata::MemoryPayload::Subject(secret)
+        | brain_metadata::MemoryPayload::Space(secret) => secret.ciphertext[0] ^= 1,
+    }
+    payload.sealed_vector = encode_sealed_payload(scope(), &sealed);
+    env.write_wal(vec![record(WalPayload::Encode(payload), T0)]);
+
+    let db = env.open();
+    let error = refused_replay(&env, &db);
+    assert_eq!(
+        error,
+        MetadataSinkError::Corruption("payload did not open".into()),
+    );
+    assert!(row(&db, memory_id(1)).is_none());
+    assert_eq!(MetadataSink::durable_lsn(db.as_ref()), 0);
+}
+
+fn refused_replay(env: &Restart, db: &Arc<MetadataDb>) -> MetadataSinkError {
+    let mut arena = env.arena();
+    let sinks = RestartSinks {
+        tenant: Arc::clone(db),
+        shard: Arc::new(env.open_shard_store()),
+    };
+    match recover(&mut arena, &env.wal_dir, SHARD_UUID, &sinks) {
+        Err(RecoveryError::SinkError { source, .. }) => source,
+        other => panic!("expected replay to refuse the record, got {other:?}"),
+    }
 }
 
 /// A subjectless record's payload is sealed under the SPACE-level key, and
@@ -1451,7 +1502,7 @@ fn a_replayed_memorys_lexical_terms_are_deliberately_not_reconstructed_but_their
 /// the row store. What a restart reconstructs is the SOURCE each index is
 /// reseeded from, and that is what this asserts:
 ///
-/// - the memory HNSW reseeds from the by-id embedding — openable, above;
+/// - the memory HNSW reseeds from frame embeddings — openable, above;
 /// - the HyPE pool and the question bridge reseed from `aids.cache` — a cache,
 ///   cold after a drop, asserted above;
 /// - the entity HNSW reseeds from entity vectors in the row store.
@@ -1467,7 +1518,7 @@ fn index_membership_is_not_replayed_and_its_durable_source_is_readable_after_res
     // The memory lane's source.
     assert!(
         open_vector(&db, id).is_some(),
-        "the memory HNSW's reseed source is the sealed by-id embedding",
+        "the memory HNSW's reseed source is the pointer-selected frame embedding",
     );
     // The aid lanes' source: present as a file, cold as a cache.
     assert!(

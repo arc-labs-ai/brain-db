@@ -92,7 +92,12 @@ fn graded(n: usize) -> [f32; VECTOR_DIM] {
 /// the second open.
 fn fresh_metadata() -> (TempDir, NamespaceStores, Arc<MetadataDb>) {
     let dir = TempDir::new().expect("tempdir");
-    let shard = MetadataDb::open(dir.path().join("metadata.redb")).expect("open shard metadata");
+    // The shared store also seals decoy vectors in cross-store isolation tests.
+    let shard = MetadataDb::open(dir.path().join("metadata.redb"))
+        .expect("open shard metadata")
+        .with_entity_keys(Arc::new(
+            brain_metadata::tables::entity_mention::MintingFixtureKeys::new(),
+        ));
     // Every per-memory payload is sealed, including the embedding this file
     // plants, so the resolver has to hand each namespace store a key source.
     let stores = NamespaceStores::new(Arc::new(shard), dir.path().to_path_buf()).with_key_sources(
@@ -131,7 +136,7 @@ fn intern_namespace(stores: &NamespaceStores, name: &str) -> u32 {
 }
 
 /// Empty `SpaceVectorSource`: the single-space lanes resolve vectors from the
-/// live redb artifact store, never from the arena (whose mmap holds only
+/// sealed frame store, while the arena mapping holds only
 /// WAL-recovered vectors, so it is empty for same-run encodes). This mock
 /// exists only to satisfy the shard-read-path gate (`arena.is_some()`);
 /// returning `None` for every slot proves the lanes depend on no arena
@@ -232,7 +237,7 @@ fn write_tombstoned_row(
 
 /// Plant a memory: its `MEMORIES_TABLE` row, its
 /// `MEMORIES_BY_SPACE_TIMELINE_TABLE` key (which both single-space lanes
-/// range-scan), and its live artifact vector (the by-id store the lanes
+/// range-scan), and its vector frame (the durable store the lanes
 /// resolve against). `tombstoned` flips the row's `ACTIVE` flag off, which is
 /// what a soft FORGET leaves behind.
 // Test fixture: the params map 1:1 onto the row/timeline/artifact fields a
@@ -274,7 +279,7 @@ fn plant_space_memory(
 }
 
 /// Plant a memory's row and timeline key with no stored vector — what a space
-/// looks like when the artifact store is momentarily behind its timeline
+/// looks like when no vector pointer was published for its timeline
 /// index.
 fn plant_row_only(metadata: &MetadataDb, slot: u64, space: SpaceId, created_ms: u64) -> MemoryId {
     plant(metadata, slot, 1, space, 0, created_ms, None, false)
@@ -293,7 +298,7 @@ fn plant(
 ) -> MemoryId {
     let wtxn = metadata.write_txn().expect("wtxn");
     let id = plant_in_txn(
-        &wtxn, slot, version, space, session_id, created_ms, vector, tombstoned,
+        metadata, &wtxn, slot, version, space, session_id, created_ms, vector, tombstoned,
     );
     wtxn.commit().expect("commit");
     id
@@ -303,6 +308,7 @@ fn plant(
 /// transaction, so measurement fixtures can commit a batch at a time.
 #[allow(clippy::too_many_arguments)]
 fn plant_in_txn(
+    metadata: &MetadataDb,
     wtxn: &redb::WriteTransaction,
     slot: u64,
     version: u32,
@@ -352,7 +358,7 @@ fn plant_in_txn(
     // Outside the block: the vector seals against the memory row, so this
     // reads MEMORIES and the table above must be closed first.
     if let Some(v) = vector.as_ref() {
-        plant_vector(wtxn, id, v);
+        plant_vector(metadata, wtxn, id, v);
     }
     id
 }
@@ -405,13 +411,13 @@ fn plant_ns(
     }
     // Outside the block: the vector seals against the memory row, so this
     // reads MEMORIES and the table above must be closed first.
-    plant_vector(&wtxn, id, &vector);
+    plant_vector(metadata, &wtxn, id, &vector);
     wtxn.commit().expect("commit");
     id
 }
 
 /// Seed a memory's ENCODE-time embedding where the live write path puts it:
-/// the by-id `memory_vectors` table, **sealed** under whichever key the
+/// its space's sealed frames, under whichever key the
 /// memory row's subject column names, with the little-endian run as the
 /// plaintext. The row must already be in this transaction — the write path's
 /// own rule, not a test convenience.
@@ -443,18 +449,14 @@ fn plant_bare_row(wtxn: &redb::WriteTransaction, id: MemoryId) {
         .expect("insert row");
 }
 
-fn plant_vector(wtxn: &redb::WriteTransaction, id: MemoryId, vector: &[f32; VECTOR_DIM]) {
-    let mut bytes = Vec::with_capacity(VECTOR_DIM * 4);
-    for f in vector {
-        bytes.extend_from_slice(&f.to_le_bytes());
-    }
-    brain_metadata::tables::memory_payload::put_vector_self_scoped(
-        wtxn,
-        Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-        id,
-        &bytes,
-    )
-    .expect("plant vector");
+fn plant_vector(
+    metadata: &MetadataDb,
+    wtxn: &redb::WriteTransaction,
+    id: MemoryId,
+    vector: &[f32; VECTOR_DIM],
+) {
+    brain_metadata::memory_frames::append_memory_frame(metadata, wtxn, id, vector)
+        .expect("plant vector frame");
 }
 
 /// Publish durable frame placements for rows already present in this space.
@@ -1056,9 +1058,7 @@ fn similarity_threshold_drops_low_scores() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn framed_exact_scan_matches_sealed_scores_and_order() {
-    use brain_metadata::tables::memory_payload::remove_vector;
-
+fn frame_repacking_preserves_exact_scores_and_order() {
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
     let count = brain_storage::frames::FRAME_MAX_ROWS + 9;
@@ -1074,6 +1074,7 @@ fn framed_exact_scan_matches_sealed_scores_and_order() {
             _ => std::array::from_fn(|lane| ((lane + slot * 3) % 23) as f32 * 0.3 - 2.0),
         };
         let id = plant_in_txn(
+            &metadata,
             &wtxn,
             slot as u64,
             1,
@@ -1103,12 +1104,6 @@ fn framed_exact_scan_matches_sealed_scores_and_order() {
     assert_eq!(expected[0].len(), count - 3, "dead and NaN scores drop");
 
     frame_memory_rows(&stores, &metadata, space, &rows);
-    // A framed hit must survive with no sealed value to read.
-    let wtxn = metadata.write_txn().unwrap();
-    for &(id, _) in &rows {
-        remove_vector(&wtxn, id).unwrap();
-    }
-    wtxn.commit().unwrap();
     for (query, expected) in queries.into_iter().zip(expected) {
         for (threshold, top_k) in [(-1.0, count), (0.0, 7), (0.5, 3), (-1.0, 0)] {
             config.similarity_threshold = threshold;
@@ -1129,11 +1124,11 @@ fn framed_exact_scan_matches_sealed_scores_and_order() {
 }
 
 #[test]
-fn a_row_without_a_pointer_scores_alongside_framed_rows() {
+fn a_row_without_a_pointer_is_skipped_alongside_framed_rows() {
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
     let framed = plant_space_memory(&metadata, 2, space, 2, graded(16), false);
-    let sealed = plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
+    let unplaced = plant_row_only(&metadata, 1, space, 1);
     let tie = plant_space_memory(&metadata, 3, space, 3, one_hot(0), false);
     frame_memory_rows(
         &stores,
@@ -1143,15 +1138,15 @@ fn a_row_without_a_pointer_scores_alongside_framed_rows() {
     );
     register_space(&metadata, space, 3);
     assert_eq!(
-        brain_metadata::memory_vector_pointer_get(&metadata.read_txn().unwrap(), sealed).unwrap(),
+        brain_metadata::memory_vector_pointer_get(&metadata.read_txn().unwrap(), unplaced).unwrap(),
         None,
     );
     let retriever = build_retriever(stores);
     let mut config = filters_for(space, vec![]);
     config.top_k = 2;
     let result = retrieve_space(&retriever, &config, one_hot(0));
-    assert_eq!(ids(&result), vec![sealed, tie]);
-    assert!(result.iter().all(|hit| hit.score == 1.0));
+    assert_eq!(ids(&result), vec![tie, framed]);
+    assert_eq!(result[0].score, 1.0);
 }
 
 #[test]
@@ -1192,7 +1187,7 @@ fn a_destroyed_frame_key_drops_only_its_rows_and_counts_the_refusal() {
         (3, Some(retained), 8),
         (4, None, 8),
     ] {
-        let id = plant_in_txn(&wtxn, slot, 1, space, session, slot, None, false);
+        let id = plant_in_txn(&metadata, &wtxn, slot, 1, space, session, slot, None, false);
         let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
         let mut row = table.get(id.to_be_bytes()).unwrap().unwrap().value();
         row.subject_bytes = subject.map(SubjectId::to_bytes);
@@ -1341,7 +1336,17 @@ fn exact_scan_latency_attribution_at_cap() {
     for first in (0..rows).step_by(1_000) {
         let wtxn = metadata.write_txn().expect("batch txn");
         for slot in first..(first + 1_000).min(rows) {
-            let id = plant_in_txn(&wtxn, slot, 1, space, 0, slot, Some(one_hot(0)), false);
+            let id = plant_in_txn(
+                &metadata,
+                &wtxn,
+                slot,
+                1,
+                space,
+                0,
+                slot,
+                Some(one_hot(0)),
+                false,
+            );
             framed.push((id, one_hot(0)));
         }
         wtxn.commit().expect("batch commit");
@@ -1592,17 +1597,14 @@ fn unreclaimed_tombstones_count_toward_the_scan_cost_gate() {
 }
 
 // ---------------------------------------------------------------------------
-// Same-run encodes resolve via the artifact store, and an unresolvable
-// exact-scan lane falls through to the shared HNSW.
+// Same-run encodes resolve through frames; unplaced rows are skipped.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn bruteforce_resolves_same_run_encodes_via_artifact_store() {
+fn bruteforce_resolves_same_run_encodes_via_frames() {
     // The regression: a fresh small-space tenant writes memories this run.
-    // Those vectors live only in the redb artifact store (the arena mmap is
-    // populated solely by WAL recovery on restart). A space-scoped RECALL
-    // must still find them — the lane resolves from the artifact store, not
-    // the empty arena.
+    // Their frames and pointers are already durable, so a space-scoped
+    // recall finds them in the same run.
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
     let id = plant_memory(&metadata, 10, 1, space, 0, 100, one_hot(0), false);
@@ -1616,11 +1618,9 @@ fn bruteforce_resolves_same_run_encodes_via_artifact_store() {
 }
 
 #[test]
-fn bruteforce_falls_through_when_no_vector_resolves() {
-    // Space is small and has a live candidate in the timeline, but its
-    // artifact vector is absent (artifact store momentarily behind the
-    // index). The lane must decline (return None) so the shared HNSW —
-    // which carries the live vector — serves the query.
+fn bruteforce_skips_unplaced_rows_even_when_the_shared_graph_holds_them() {
+    // An unplaced row stays outside the exact results even if a stale
+    // shared graph still holds its vector.
     let (_dir, stores, metadata) = fresh_metadata();
     let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
     let space = SpaceId::new();
@@ -1640,9 +1640,10 @@ fn bruteforce_falls_through_when_no_vector_resolves() {
 
     let result = retrieve_space(&retriever, &filters_for(space, vec![]), one_hot(0));
 
-    // Fallthrough reached the shared HNSW, which returned the live hit.
-    assert_eq!(result.len(), 1, "fallthrough must serve via shared HNSW");
-    assert_eq!(result[0].id, RankedItemId::Memory(id));
+    assert!(
+        result.is_empty(),
+        "a missing pointer makes the vector unreachable"
+    );
 }
 
 /// `include_tombstoned` does not widen a read scoped to a single space.
@@ -2189,7 +2190,7 @@ fn the_least_recently_queried_space_is_the_one_evicted() {
     }
 }
 
-/// A row the artifact store has no vector for leaves the graph short of
+/// A row with no frame pointer leaves the graph short of
 /// the space, so the lane declines rather than answer from a partial
 /// graph — and picks the row up once its vector lands.
 #[test]
@@ -2218,7 +2219,7 @@ fn a_row_without_a_stored_vector_declines_the_lane() {
     );
 
     let wtxn = metadata.write_txn().unwrap();
-    plant_vector(&wtxn, late, &graded(0));
+    plant_vector(&metadata, &wtxn, late, &graded(0));
     wtxn.commit().unwrap();
 
     let found = ids(&retrieve_space(&retriever, &config, graded(0)));
@@ -2250,7 +2251,7 @@ fn plant_subject_memory(metadata: &MetadataDb, slot: u64, space: SpaceId) -> Mem
         id.to_be_bytes(),
     )
     .unwrap();
-    plant_vector(&wtxn, id, &graded(0));
+    plant_vector(metadata, &wtxn, id, &graded(0));
     wtxn.commit().unwrap();
     id
 }
@@ -2324,7 +2325,7 @@ fn a_temporarily_unreadable_vector_leaves_coverage_missing_until_its_row_returns
     let live = plant_space_memory(&metadata, 1, space, 1, graded(1), false);
     let retry = plant_space_memory(&metadata, 2, space, 2, graded(0), false);
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    // Keep the ciphertext and timeline but temporarily remove its keying row.
+    // Keep the frame and timeline but temporarily remove its owning row.
     let wtxn = metadata.write_txn().unwrap();
     let row = wtxn
         .open_table(MEMORIES_TABLE)
@@ -2336,16 +2337,12 @@ fn a_temporarily_unreadable_vector_leaves_coverage_missing_until_its_row_returns
     wtxn.commit().unwrap();
     {
         let rtxn = metadata.read_txn().unwrap();
-        let reader = brain_metadata::VectorReader::open(
+        let reader = brain_metadata::memory_frames::MemoryFrameReader::new(
+            &metadata,
             &rtxn,
-            metadata.subject_keys(),
             brain_metadata::RowScope::from_bytes(ns(), space.into()),
-        )
-        .unwrap();
-        assert!(matches!(
-            reader.get(retry),
-            Err(brain_metadata::tables::memory_payload::MemoryPayloadError::NoRow),
-        ));
+        );
+        assert!(matches!(reader.get(retry), Ok(None),));
     }
     let retriever = build_retriever_for_query(stores, graded(0));
     let config = space_config(space);
@@ -2446,7 +2443,7 @@ fn erasure_in_a_small_space_has_no_cached_graph_to_drop() {
 // ---------------------------------------------------------------------------
 
 /// A vector the fixed test embedder never returns (it returns `one_hot(0)`),
-/// so an exact match proves the value came from the by-id artifact store.
+/// so an exact match proves the value came from its sealed frame.
 fn stored_vec() -> [f32; VECTOR_DIM] {
     let mut v = [0.0f32; VECTOR_DIM];
     for (i, slot) in v.iter_mut().enumerate() {
@@ -2456,17 +2453,17 @@ fn stored_vec() -> [f32; VECTOR_DIM] {
 }
 
 #[test]
-fn vector_for_resolves_stored_vector_by_id_not_by_embedding() {
+fn vector_for_resolves_the_pointer_and_frame() {
     let (_dir, stores, metadata) = fresh_metadata();
     let id = MemoryId::pack(0, 1, 0);
-    // Persist the exact ENCODE-time vector by id (the `memory_vectors` row,
-    // which `get_artifact_vector` resolves). No TEXTS row is written, so the
-    // only way to answer is the by-id lookup — a re-embed would have nothing
+    // Persist the exact ENCODE-time vector in its frame (the row
+    // selected by its frame pointer). No TEXTS row is written, so the
+    // only way to answer is the frame lookup — a re-embed would have nothing
     // to read anyway, and would return `one_hot(0)` if it fell through.
     {
         let wtxn = metadata.write_txn().expect("wtxn");
         plant_bare_row(&wtxn, id);
-        plant_vector(&wtxn, id, &stored_vec());
+        plant_vector(&metadata, &wtxn, id, &stored_vec());
         wtxn.commit().expect("commit");
     }
     let retriever = build_retriever(stores);
@@ -2487,83 +2484,36 @@ fn vector_for_resolves_stored_vector_by_id_not_by_embedding() {
 }
 
 #[test]
-fn vector_for_falls_back_to_embedding_when_artifact_absent() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let id = MemoryId::pack(0, 2, 0);
-    // No artifact vector for this id — only a memory row and its text. This
-    // is the fresh-this-run miss: the by-id store has nothing yet, so
-    // vector_for reconstructs from the stored text via the embedder.
-    //
-    // The row is part of the fixture now, not scenery: a text is sealed under
-    // its memory's own subject, and the row is the only thing that names it.
-    {
-        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-        let wtxn = metadata.write_txn().expect("wtxn");
-        {
-            let mut m = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
-            m.insert(
-                &id.to_be_bytes(),
-                MemoryMetadata::new_active(
-                    id,
-                    brain_core::NamespaceId::SYSTEM,
-                    brain_core::SpaceId::from([0u8; 16]),
-                    brain_core::SessionId::from(0),
-                    id.slot(),
-                    id.version(),
-                    None,
-                    brain_core::TrustTier::Observed,
-                    brain_core::MemoryKind::Episodic,
-                    [0u8; 16],
-                    0.5,
-                    12,
-                    1_000,
-                ),
-            )
-            .expect("insert row");
-        }
-        brain_metadata::tables::memory_payload::put_text_self_scoped(
-            &wtxn,
-            Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-            id,
-            b"some passage",
-        )
-        .expect("insert text");
-        wtxn.commit().expect("commit");
-    }
-    let retriever = build_retriever(stores);
-    let got = retriever
-        .vector_for(id)
-        .expect("a text that opens is not a refusal")
-        .expect("vector resolves via fallback");
-    assert_eq!(
-        got,
-        one_hot(0),
-        "fallback path embeds the stored text (fixed embedder returns one_hot(0))",
-    );
-}
-
-#[test]
 fn an_absent_vector_answers_absent_and_an_unopenable_one_answers_refused() {
     let (_dir, stores, metadata) = fresh_metadata();
-    // A row whose vector was sealed under key material this store does not
-    // hold: the payload IS there and will not open, which is what a destroyed
-    // subject key looks like to a reader.
+    // Tampering with a sealed frame refuses the vector, while an absent
+    // pointer has no vector to open.
     let sealed_elsewhere = MemoryId::pack(0, 8, 0);
     {
         let wtxn = metadata.write_txn().expect("wtxn");
         plant_bare_row(&wtxn, sealed_elsewhere);
-        let mut bytes = Vec::with_capacity(VECTOR_DIM * 4);
-        for f in &stored_vec() {
-            bytes.extend_from_slice(&f.to_le_bytes());
-        }
-        brain_metadata::tables::memory_payload::put_vector_self_scoped(
+        brain_metadata::memory_frames::append_memory_frame(
+            &metadata,
             &wtxn,
-            Some(&brain_metadata::tables::entity_mention::InMemoryEntityKeys::new([0xA5; 32])),
             sealed_elsewhere,
-            &bytes,
+            &stored_vec(),
         )
-        .expect("plant a vector under foreign key material");
+        .unwrap();
         wtxn.commit().expect("commit");
+    }
+    {
+        let rtxn = metadata.read_txn().unwrap();
+        let pointer = brain_metadata::memory_vector_pointer_get(&rtxn, sealed_elsewhere)
+            .unwrap()
+            .unwrap();
+        let path = brain_storage::layout::SpacePaths::at(
+            metadata.path().parent().unwrap(),
+            SpaceId::default(),
+        )
+        .vector_segment(pointer.segment);
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(path, bytes).unwrap();
     }
     let retriever = build_retriever(stores);
 
@@ -2572,7 +2522,7 @@ fn an_absent_vector_answers_absent_and_an_unopenable_one_answers_refused() {
     // candidate is worth.
     assert!(
         matches!(retriever.vector_for(MemoryId::pack(0, 9, 0)), Ok(None)),
-        "no by-id vector and no text is an absence",
+        "a row with no pointer has no vector",
     );
 
     // The sealed-elsewhere row is the other answer, and the distinction is
@@ -3173,14 +3123,22 @@ fn vector_for_resolves_the_store_from_the_ids_own_namespace() {
     {
         let wtxn = owner.write_txn().expect("wtxn");
         plant_bare_row(&wtxn, id);
-        plant_vector(&wtxn, id, &stored_vec());
+        plant_vector(&owner, &wtxn, id, &stored_vec());
         wtxn.commit().expect("commit");
     }
     {
         let wtxn = stores.shared().write_txn().expect("wtxn");
         plant_bare_row(&wtxn, id);
-        plant_vector(&wtxn, id, &one_hot(3));
+        plant_vector(stores.shared(), &wtxn, id, &one_hot(3));
         wtxn.commit().expect("commit");
+    }
+    {
+        let rtxn = stores.shared().read_txn().expect("read decoy");
+        assert_eq!(
+            brain_metadata::memory_frames::read_memory_frame(stores.shared(), &rtxn, id)
+                .expect("the shard's decoy frame opens under its own key source"),
+            Some(one_hot(3)),
+        );
     }
 
     let retriever = build_retriever(stores);

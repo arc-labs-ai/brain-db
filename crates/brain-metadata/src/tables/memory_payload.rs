@@ -1,17 +1,8 @@
-//! The three per-memory payload classes: a memory's **text**, its
-//! **write-artifact bundle**, and its **embedding**.
+//! Sealing for memory text, write-artifact bundles, and WAL embeddings.
 //!
-//! §9a's key tree ends in a payload, and these are three of the eight
-//! classes it names. They are sealed by one primitive and in one module
-//! because sealing any one alone would be cosmetic. The artifact bundle
-//! holds the **analyzed term list** for the very text beside it, the only
-//! persisted copy of the aid question text, and the display names of every
-//! node the extraction produced — so the tokens of a sealed text would sit
-//! in the clear in the same file and the same snapshot. And §14's physics
-//! says *a stored embedding reconstructs an approximation of its source
-//! text*, so a plaintext vector beside sealed text is the same leak through
-//! a side door: the by-id `memory_vectors` row is the embedding's only
-//! durable home and the copy the brute-force lane actually reads.
+//! Text and artifacts persist as sealed row payloads. Embeddings use this seal
+//! only in the WAL; their durable vectors live in sealed frames addressed by
+//! metadata pointers. No per-memory vector payload is stored in redb.
 //!
 //! # Which key seals which row
 //!
@@ -373,11 +364,8 @@ pub fn open(
 /// payloads are memory texts, which would be stamped as current and would then
 /// fail per row instead of refusing once.
 ///
-/// **Every sealed table has to be in this answer, and there are now four** —
-/// `entity_mentions`, `texts`, `memory_artifacts` and `memory_vectors`. The
-/// vector table is the one added last, and a store whose only seals were
-/// vectors would have been stamped current and then failed per row. Adding a
-/// fifth sealed table is a change here before it is anywhere else.
+/// The sealed row tables are `entity_mentions`, `texts` and `memory_artifacts`.
+/// Embeddings live in frames and do not participate in this row-payload gate.
 ///
 /// Both `MemoryPayload` variants count: a space-sealed payload is bound to
 /// the same authenticated encoding as a subject-sealed one, so a store that
@@ -392,7 +380,7 @@ pub fn holds_sealed_memory_payloads(
     use redb::{ReadableDatabase, ReadableTable};
 
     let rtxn = db.begin_read()?;
-    for table in [TEXTS_TABLE, MEMORY_ARTIFACTS_TABLE, MEMORY_VECTORS_TABLE] {
+    for table in [TEXTS_TABLE, MEMORY_ARTIFACTS_TABLE] {
         match rtxn.open_table(table) {
             Ok(t) => {
                 if let Some(entry) = t.iter()?.next() {
@@ -437,7 +425,6 @@ pub fn open_of_row(
 
 use super::memory::MEMORIES_TABLE;
 use super::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-use super::memory_vector::MEMORY_VECTORS_TABLE;
 use super::text::TEXTS_TABLE;
 
 fn storage<E: std::fmt::Display>(what: &str, e: &E) -> MemoryPayloadError {
@@ -846,19 +833,4 @@ payload_table_api!(
     open_artifacts_in_write,
     remove_artifacts,
     "Reader for the per-memory write-artifact bundle."
-);
-
-payload_table_api!(
-    MemoryPayloadClass::Vector,
-    MEMORY_VECTORS_TABLE,
-    VectorReader,
-    put_vector,
-    put_vector_keyed,
-    put_vector_self_scoped,
-    open_vector_in_write,
-    remove_vector,
-    "Reader for a memory's by-id embedding — the embedding's only durable \
-     home, and the copy the single-space brute-force lane reads. The \
-     plaintext is a flat little-endian `f32` run; the dimension belongs to \
-     `brain_ops`, so this reader hands back bytes."
 );

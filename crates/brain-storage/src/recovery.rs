@@ -189,6 +189,11 @@ pub enum MetadataSinkError {
     Transient(String),
     #[error("corruption: {0}")]
     Corruption(String),
+    /// The payload is sealed for another namespace or space. This is not damaged
+    /// storage: the record does not belong to the store replaying it. Retrying
+    /// under the same scope cannot make it belong, so replay stops.
+    #[error("scope mismatch: {0}")]
+    ScopeMismatch(String),
 }
 
 /// In-process test sink — records every `(lsn, payload)` pair, deduping

@@ -1,41 +1,9 @@
-//! Recovery apply paths for slot-recycling and consolidation payloads.
-//!
-//! Covers:
-//! - [`ReclaimPayload`] — slot recycle: the memory row and every payload,
-//!   index and graph row addressed by its id leave together, and the slot is
-//!   retired at a version no later occupant can sit below.
-//! - [`ConsolidatePayload`] — insert a freshly-summarised Consolidated
-//!   memory row under the record's own tenant, and copy the record's sealed
-//!   summary text and sealed summary embedding into their durable homes (the
-//!   originating sources stay live until their own tombstone records run).
-//!
-//! ## A summary's payloads are COPIED, not re-sealed
-//!
-//! The consolidation path seals the summary's text and embedding before the
-//! record is appended, under the **space-level payload key**: §8a clusters
-//! within one `(space, subject)`, but a summary names no single contributing
-//! end user and §3c refuses every candidate attribution for one. So replay
-//! inserts the ciphertext verbatim and needs no key, and the binding travels
-//! in the record — which is why the record carries its namespace and its space
-//! in the clear, and why those two are what the row is rebuilt under.
-//!
-//! That buys **cover and not erasure**: a space purge destroys the key, and no
-//! subject erasure can name it. The cover is only real if the space is
-//! recorded as holding the row, so the space-membership index entry is written
-//! in the same transaction — a purge enumerates through it, and a summary
-//! missing from it would be a row whose only stated cover did not reach it.
-//!
-//! Both share the property that they leave the arena slot in a new
-//! version; recovery just lays down the post-state.
-//!
-//! Each writes the memory row and the slot's version in one transaction on
-//! one store, so the pair the id minter depends on is never split: a slot
-//! whose row is gone always carries the version its next occupant must take,
-//! and a slot whose row is present always carries that occupant's own.
+//! Slot reclamation removes a memory's metadata, payloads, indexes, and pointer.
+//! Sealed frame bytes remain until compaction. Erasure relies on key destruction.
 
-use brain_core::{EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId};
+use brain_core::{EdgeKindRef, MemoryId, NodeRef};
 use brain_storage::recovery::MetadataSinkError;
-use brain_storage::wal::payload::{ConsolidatePayload, ReclaimPayload};
+use brain_storage::wal::payload::ReclaimPayload;
 use redb::ReadableTable;
 
 use crate::cascade::DEFAULT_CASCADE_CONFIDENCE_THRESHOLD;
@@ -48,19 +16,14 @@ use crate::tables::edge::{EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::forget_undo::{
     forget_undo_key, forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE,
 };
-use crate::tables::memory::{
-    flags, memory_kind_to_u8, memory_scope_index_put, memory_scope_index_remove, MemoryMetadata,
-    MEMORIES_TABLE,
-};
+use crate::tables::memory::{memory_scope_index_remove, MEMORIES_TABLE};
 use crate::tables::memory_payload;
-use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
 use crate::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
 use crate::tables::text::TEXTS_TABLE;
 use crate::tables::vector_pointer::memory_vector_pointer_remove;
 
-use super::memory::copy_sealed_into;
 use super::transient;
 
 impl MetadataDb {
@@ -114,7 +77,6 @@ impl MetadataDb {
             }
             // By-id cleanup is safe even if a prior apply already removed the row.
             memory_payload::remove_artifacts(&wtxn, p.memory_id).map_err(transient)?;
-            memory_payload::remove_vector(&wtxn, p.memory_id).map_err(transient)?;
             memory_vector_pointer_remove(&wtxn, p.memory_id).map_err(transient)?;
             purge_adjacent_edges(&wtxn, p.memory_id)?;
             {
@@ -144,141 +106,6 @@ impl MetadataDb {
             crate::hype_vectors_delete_memory(&txn, p.memory_id).map_err(transient)?;
             txn.commit().map_err(transient)?;
         }
-        Ok(())
-    }
-
-    pub(super) fn apply_consolidate(
-        &self,
-        lsn: u64,
-        timestamp_ns: u64,
-        p: &ConsolidatePayload,
-    ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
-        {
-            let memory_id = p.new_memory_id;
-            let slot_id = memory_id.slot();
-            let slot_version = memory_id.version();
-
-            // The tenant is the record's, never SYSTEM. A summary's payloads
-            // are sealed under the space-level payload key of the space the
-            // consolidation ran in and bound to that space's id, so a row
-            // rebuilt under any other scope holds ciphertext that opens under
-            // nothing — and it would also be a row one tenant's purge could
-            // not reach and another's.
-            //
-            // The session is still the default: a summary is drawn from the
-            // memories of many utterances and belongs to no one of them.
-            // §12a: a consolidation is a derived row, so its tier is the
-            // `MIN` over the tier of every source it summarises. The record
-            // carries that minimum; replay reads it and does not recompute
-            // it, because a source may have been forgotten or its slot
-            // reclaimed since, and a minimum over the sources that remain is
-            // higher than the one the summary was drawn from.
-            let tier = crate::statement::resolve::tier_from_byte(p.tier).ok_or_else(|| {
-                MetadataSinkError::Corruption(format!(
-                    "WAL Consolidate record carries tier byte {} which is not a trust tier",
-                    p.tier
-                ))
-            })?;
-            let mem = MemoryMetadata {
-                memory_id_bytes: memory_id.to_be_bytes(),
-                namespace_id: p.namespace_id.raw(),
-                space_id_bytes: <[u8; 16]>::from(p.space_id),
-                session_id: SessionId::default().raw(),
-                slot_id,
-                slot_version,
-                // A summary over several subjects' memories has no single
-                // contributing subject, and §3c's shared-row mechanism — a
-                // stored-random row key wrapped once per listed subject — is
-                // not built. So it names none, and its typed-graph half is
-                // refused like any other subjectless row.
-                subject_bytes: None,
-                tier: crate::statement::resolve::tier_to_byte(tier),
-                kind: memory_kind_to_u8(MemoryKind::Consolidated),
-                // Carried in the record: the text beside it is sealed, so
-                // replay cannot measure the plaintext it describes.
-                text_size: p.text_len,
-                created_at_unix_nanos: timestamp_ns,
-                last_accessed_at_unix_nanos: timestamp_ns,
-                forgot_at_unix_nanos: None,
-                tombstoned_at_unix_nanos: None,
-                consolidated_at_unix_nanos: Some(timestamp_ns),
-                // Consolidated rows synthesise content from sources; they
-                // carry no client-supplied event time.
-                occurred_at_unix_nanos: None,
-                salience: 0.5,
-                salience_initial: 0.5,
-                access_count: 0,
-                embedding_model_fp: p.embedding_model_fp,
-                flags: flags::ACTIVE,
-                edges_out_count: 0,
-                edges_in_count: 0,
-                // WAL-recovered Consolidated rows have no dedup
-                // back-reference — consolidation never opts into
-                // fingerprint dedup (see consolidation.rs).
-                content_hash: None,
-                // Recovery threads the WAL LSN through so a future
-                // RECALL of a consolidated row can resume subscribe
-                // from the moment consolidation ran.
-                encoded_at_lsn: lsn,
-            };
-
-            {
-                let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
-                t.insert(&memory_id.to_be_bytes(), &mem)
-                    .map_err(transient)?;
-            }
-            // The space holds this summary from here until its row is deleted.
-            // A space purge is this class's only cover, and a purge enumerates
-            // through this index, so the entry is part of the guarantee rather
-            // than part of the bookkeeping.
-            memory_scope_index_put(
-                &wtxn,
-                mem.namespace_id,
-                mem.space_id_bytes,
-                mem.memory_id_bytes,
-            )
-            .map_err(transient)?;
-            // The record's own ciphertext, copied in — never re-sealed. A
-            // replay that sealed here would need a key, would pick whichever
-            // space's key the handle it found happened to hold, and would put
-            // a summary back in readable form after a purge destroyed the key
-            // it was written under. Both classes are under the space-level
-            // payload key, so the record names no subject and the variant must
-            // be the space-keyed one.
-            copy_sealed_into(&wtxn, TEXTS_TABLE, memory_id, false, &p.sealed_text)?;
-            // §14's physics: a stored embedding reconstructs an approximation
-            // of its source text, so the vector travels and lands under the
-            // same key as the text it was derived from. The dimension is
-            // checked against this build's, because the row store's vector
-            // class is a fixed-width little-endian run.
-            if p.vector_dims as usize != brain_core::VECTOR_DIM {
-                return Err(MetadataSinkError::Corruption(format!(
-                    "WAL Consolidate record declares a {}-dimension embedding; this build \
-                     stores {}",
-                    p.vector_dims,
-                    brain_core::VECTOR_DIM
-                )));
-            }
-            copy_sealed_into(
-                &wtxn,
-                MEMORY_VECTORS_TABLE,
-                memory_id,
-                false,
-                &p.sealed_vector,
-            )?;
-            // The slot now holds this consolidation, so its row carries this
-            // memory's own version, written beside the row in one transaction.
-            // The slot's next occupant takes a version above it, which is the
-            // reclaim path's business and not this one's.
-            {
-                let mut t = wtxn.open_table(SLOT_VERSIONS_TABLE).map_err(transient)?;
-                t.insert(&slot_id, &slot_version).map_err(transient)?;
-            }
-
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
         Ok(())
     }
 }
@@ -426,9 +253,7 @@ mod tests {
         confidence_bucket, evidence_overflow_key, statement_from_metadata, EvidenceEntryRow,
         StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
     };
-    use crate::tables::vector_pointer::{
-        memory_vector_pointer_get, memory_vector_pointer_put, SealedUnder, VectorPointer,
-    };
+    use crate::tables::vector_pointer::memory_vector_pointer_get;
     use crate::test_support;
     use crate::DeclScope;
     use brain_core::{
@@ -437,6 +262,7 @@ mod tests {
         StatementObject, StatementValue, SubjectRef, TombstoneReason, TrustTier, WriterChannel,
         INLINE_EVIDENCE_CAP,
     };
+    use brain_core::{MemoryKind, SessionId};
     use brain_storage::recovery::MetadataSink;
     use brain_storage::wal::payload::{
         EncodePayload, ForgetMode, ForgetPayload, ForgetReason, WalPayload,
@@ -516,7 +342,8 @@ mod tests {
         let keying = payload::keying_of_row_in_write(&wtxn, id).unwrap();
         let keys = db.subject_keys();
         payload::put_artifacts_keyed(&wtxn, keys, &keying, id, b"{}").unwrap();
-        payload::put_vector_keyed(&wtxn, keys, &keying, id, &[1u8, 2, 3, 4]).unwrap();
+        crate::memory_frames::append_memory_frame(db, &wtxn, id, &[0.25; brain_core::VECTOR_DIM])
+            .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -1167,28 +994,31 @@ mod tests {
             let enc = sample_encode(1, 1);
             let id = enc.memory_id;
             db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
-            let pointer =
-                has_pointer.then(|| VectorPointer::new(1, 0, 0, SealedUnder::Space).unwrap());
+            let pointer = memory_vector_pointer_get(&db.read_txn().unwrap(), id)
+                .unwrap()
+                .expect("ENCODE publishes its frame pointer");
             let wtxn = db.write_txn().unwrap();
-            if let Some(pointer) = pointer {
-                memory_vector_pointer_put(&wtxn, id, pointer).unwrap();
+            if !has_pointer {
+                memory_vector_pointer_remove(&wtxn, id).unwrap();
             }
             wtxn.commit().unwrap();
             assert_eq!(
                 memory_vector_pointer_get(&db.read_txn().unwrap(), id).unwrap(),
-                pointer,
+                has_pointer.then_some(pointer),
             );
 
-            reclaim(&db, 2, id);
+            for lsn in 2..=3 {
+                reclaim(&db, lsn, id);
 
-            let rtxn = db.read_txn().unwrap();
-            assert!(memory_vector_pointer_get(&rtxn, id).unwrap().is_none());
-            assert!(rtxn
-                .open_table(MEMORIES_TABLE)
-                .unwrap()
-                .get(&id.to_be_bytes())
-                .unwrap()
-                .is_none());
+                let rtxn = db.read_txn().unwrap();
+                assert!(memory_vector_pointer_get(&rtxn, id).unwrap().is_none());
+                assert!(rtxn
+                    .open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .get(&id.to_be_bytes())
+                    .unwrap()
+                    .is_none());
+            }
         }
     }
 
@@ -1216,7 +1046,7 @@ mod tests {
             .get(&key)
             .unwrap()
             .is_none());
-        for definition in [TEXTS_TABLE, MEMORY_ARTIFACTS_TABLE, MEMORY_VECTORS_TABLE] {
+        for definition in [TEXTS_TABLE, MEMORY_ARTIFACTS_TABLE] {
             assert!(rtxn
                 .open_table(definition)
                 .unwrap()

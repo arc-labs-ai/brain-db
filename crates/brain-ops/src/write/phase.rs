@@ -512,8 +512,9 @@ pub enum TombstoneMode {
     Soft,
     /// Hard tombstone — the privacy escape hatch, irreversible and
     /// without grace. Apply purges the plaintext, the artifact bundle
-    /// and the by-id vector row in the tombstone's own transaction;
-    /// the arena slot is zeroed at the shard/storage boundary.
+    /// and vector pointer in the tombstone's own transaction. Sealed frame
+    /// bytes remain until compaction; removing the pointer does not overwrite them.
+    /// The arena slot is zeroed at the shard/storage boundary.
     Hard,
 }
 

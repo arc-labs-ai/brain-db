@@ -539,7 +539,7 @@ pub struct ShardSpawnConfig {
     /// regardless of this initial size. In a live run the only write
     /// that reaches it is a hard FORGET zeroing a slot, and the only
     /// read is the one boot-time scan that rebuilds the memory HNSW;
-    /// every live vector is served from redb `memory_vectors`.
+    /// every live vector is served from its pointer-selected sealed frame.
     pub arena_initial_capacity_slots: u64,
     /// WAL configuration (group commit window, segment size limit, ...).
     pub wal_config: WalConfig,
@@ -8131,18 +8131,15 @@ mod tests {
             )
             .unwrap();
             let rows = brain_storage::frames::decode_body(&body).unwrap();
-            let by_id = brain_ops::memory_artifact::get_artifact_vector(
-                &rtxn,
-                store.subject_keys(),
-                p.memory_id.to_be_bytes(),
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(by_id, [0.25; VECTOR_DIM]);
+            let frame_vector =
+                brain_metadata::memory_frames::read_memory_frame(&store, &rtxn, p.memory_id)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(frame_vector, [0.25; VECTOR_DIM]);
             assert_eq!(rows.len(), 1);
             assert_eq!(
                 rows[usize::from(pointer.row_index())],
-                (p.memory_id.raw(), by_id),
+                (p.memory_id.raw(), frame_vector),
             );
             drop(rtxn);
 
@@ -8165,9 +8162,8 @@ mod tests {
     }
 
     #[test]
-    fn replay_skips_a_destroyed_keys_frame_and_keeps_the_row_and_sealed_vector() {
+    fn replay_keeps_the_row_without_a_vector_when_its_key_is_destroyed() {
         use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
-        use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
         use brain_planner::executor::context::{
             NamespaceKeyError, NamespaceKeySources, NamespaceKeys,
         };
@@ -8214,16 +8210,10 @@ mod tests {
             let store = fixture.stores.get(p.namespace_id).unwrap();
             assert!(holds_memory(&store, p.memory_id));
             let rtxn = store.read_txn().unwrap();
-            let stored = rtxn
-                .open_table(MEMORY_VECTORS_TABLE)
-                .unwrap()
-                .get(&p.memory_id.to_be_bytes())
-                .unwrap()
-                .unwrap()
-                .value();
-            assert_eq!(
-                stored,
-                brain_metadata::recovery::memory::decode_sealed_payload(&p.sealed_vector).unwrap(),
+            assert!(
+                brain_metadata::memory_frames::read_memory_frame(&store, &rtxn, p.memory_id,)
+                    .unwrap()
+                    .is_none()
             );
             assert!(
                 brain_metadata::memory_vector_pointer_get(&rtxn, p.memory_id)

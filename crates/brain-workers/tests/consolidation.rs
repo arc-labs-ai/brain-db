@@ -146,17 +146,16 @@ fn seed_memory(
         meta.tombstoned_at_unix_nanos = tombstoned_at_unix_nanos;
         table.insert(id.to_be_bytes(), meta).unwrap();
     }
-    // Consolidation resolves candidate vectors from the by-id vector table,
-    // which is where an encode writes them. Give every seeded memory the same
+    // Consolidation resolves candidate pointers and opens their frames.
+    // Give every seeded memory the same
     // unit vector so memories in one context are cosine-1.0 and cluster
     // together (session bucketing, not the vector, keeps different sessions
     // apart).
-    brain_ops::memory_artifact::put_memory_vector(
+    brain_metadata::memory_frames::append_memory_frame(
+        metadata,
         &wtxn,
-        metadata.subject_keys(),
-        &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id).unwrap(),
-        id.to_be_bytes(),
-        &unit_vec(0),
+        id,
+        unit_vec(0).as_slice().try_into().unwrap(),
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -741,8 +740,8 @@ fn unit_vec(dim: usize) -> [f32; VECTOR_DIM] {
 /// a live identifier.
 ///
 /// When `vector` is `Some`, its write-time embedding is written into the
-/// by-id vector store consolidation resolves from. `None` leaves it absent, so
-/// `get_artifact_vector` returns `None` and the worker drops the candidate
+/// vector frames consolidation resolves from. `None` leaves it absent, so
+/// The frame reader returns `None` and the worker drops the candidate
 /// fail-soft.
 async fn seed_packed(
     fix: &Fixture,
@@ -779,12 +778,11 @@ async fn seed_packed(
         table.insert(id.to_be_bytes(), meta).unwrap();
     }
     if let Some(v) = vector {
-        brain_ops::memory_artifact::put_memory_vector(
+        brain_metadata::memory_frames::append_memory_frame(
+            metadata,
             &wtxn,
-            metadata.subject_keys(),
-            &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id).unwrap(),
-            id.to_be_bytes(),
-            &v,
+            id,
+            v.as_slice().try_into().unwrap(),
         )
         .unwrap();
     }
@@ -833,12 +831,11 @@ async fn seed_scoped(
         );
         table.insert(id.to_be_bytes(), meta).unwrap();
     }
-    brain_ops::memory_artifact::put_memory_vector(
+    brain_metadata::memory_frames::append_memory_frame(
+        metadata,
         &wtxn,
-        metadata.subject_keys(),
-        &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id).unwrap(),
-        id.to_be_bytes(),
-        &vector,
+        id,
+        vector.as_slice().try_into().unwrap(),
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -922,7 +919,7 @@ fn missing_artifact_vector_candidates_are_dropped() {
         let fix = build_fixture();
         let now = now_unix_nanos();
         // Six aligned memories (dim 0) — but slot 6 has no artifact
-        // vector, so `get_artifact_vector` returns None and that
+        // vector, so the frame reader returns None and that
         // candidate is dropped. The remaining 5 still form one cluster.
         let mut ids = Vec::new();
         for slot in 1..=6 {

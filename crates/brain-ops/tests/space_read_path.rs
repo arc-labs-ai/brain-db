@@ -19,7 +19,7 @@ mod tests {
     use brain_ops::index::frame_reader::FrameReader;
     use brain_ops::index::read_trace::{coverage_name, strategy_name, ReadTrace, SpaceRead};
     use brain_ops::index::scan_plan::{cost, coverage, strategy, Coverage, PlanCost, Strategy};
-    use brain_ops::index::space_scan::{Liveness, ScanError, ScanReport};
+    use brain_ops::index::space_scan::{Liveness, ScanReport};
     use brain_storage::frames::pipeline::{open_frame, FrameAppender};
     use brain_storage::frames::segment::VectorSegment;
     use brain_storage::frames::writer::FrameKey;
@@ -253,6 +253,7 @@ mod tests {
             ScanReport {
                 frames_opened: 1,
                 frames_refused: 0,
+                rows_absent: 0,
                 rows_scored: 40,
                 rows_dropped_dead: 0,
             },
@@ -341,6 +342,7 @@ mod tests {
             ScanReport {
                 frames_opened: 1,
                 frames_refused: 0,
+                rows_absent: 0,
                 rows_scored: 4,
                 rows_dropped_dead: 0,
             },
@@ -377,6 +379,7 @@ mod tests {
             ScanReport {
                 frames_opened: 12,
                 frames_refused: 0,
+                rows_absent: 0,
                 rows_scored: 3_072,
                 rows_dropped_dead: 0,
             },
@@ -461,7 +464,10 @@ mod tests {
         let (_, first, key) = short_space.pointer(0, 0);
         let absent =
             VectorPointer::new(first.segment, first.frame_offset, 2, first.sealed_under).unwrap();
-        match short_space
+        // A pointer naming a row its frame does not hold is skipped and counted:
+        // one stale pointer must not fail the whole space's scan. The memory is
+        // simply absent from the answer.
+        let (hits, report) = short_space
             .reader()
             .rescore(
                 &LiveRows::default(),
@@ -470,21 +476,10 @@ mod tests {
                 -1.0,
                 1,
             )
-            .unwrap_err()
-        {
-            ScanError::RowOutOfBounds {
-                segment,
-                frame_offset,
-                row_index,
-                rows,
-            } => {
-                assert_eq!(
-                    (segment, frame_offset, row_index, rows),
-                    (first.segment, first.frame_offset, 2, 2),
-                );
-            }
-            refusal => panic!("expected an absent frame row, found {refusal:?}"),
-        }
+            .expect("an absent frame row is skipped, not an error");
+        assert!(hits.is_empty(), "the absent row cannot score: {hits:?}");
+        assert_eq!(report.rows_absent, 1);
+        assert_eq!(report.rows_scored, 0);
     }
 
     #[test]
@@ -592,6 +587,7 @@ mod tests {
             ScanReport {
                 frames_opened: 1,
                 frames_refused: 0,
+                rows_absent: 0,
                 rows_scored: 40,
                 rows_dropped_dead: 2,
             },
@@ -686,6 +682,7 @@ mod tests {
             ScanReport {
                 frames_opened: 3,
                 frames_refused: 1,
+                rows_absent: 0,
                 rows_scored: 12,
                 rows_dropped_dead: 0,
             },
@@ -740,6 +737,7 @@ mod tests {
             ScanReport {
                 frames_opened: 0,
                 frames_refused: 0,
+                rows_absent: 0,
                 rows_scored: 0,
                 rows_dropped_dead: 0,
             },

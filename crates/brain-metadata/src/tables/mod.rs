@@ -30,7 +30,6 @@ pub mod llm_spend;
 pub mod memory;
 pub mod memory_artifacts;
 pub mod memory_payload;
-pub mod memory_vector;
 pub mod merge;
 pub mod merge_review_queue;
 pub mod namespace;
@@ -121,11 +120,8 @@ macro_rules! impl_redb_rkyv_value {
 /// `open_at_current_format` — so a cold cache reads them empty rather than
 /// absent.
 ///
-/// `memory_vectors` IS listed, and for one reason: it holds sealed payloads,
-/// and the sealed-payload format gate asks every sealing table whether the
-/// store already holds a seal. A table that does not exist answers "no seal",
-/// which is a correct answer only if it is also true that nothing was ever
-/// written there — and the gate must not depend on that.
+/// Memory embeddings have no row table to materialize. Their frame pointers are
+/// materialized here, and vector bytes live in the owning space's segments.
 ///
 /// Tables that live in their own redb files — api_keys, llm_credentials,
 /// llm_cache, erasure_receipts and the aid cache above — self-init inside
@@ -160,7 +156,6 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     use kind::{KINDS_BY_BYTE_TABLE, KINDS_TABLE};
     use llm_spend::LLM_SPEND_TABLE;
     use memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE};
-    use memory_vector::MEMORY_VECTORS_TABLE;
     use merge::{ENTITY_MERGE_AUDIT_OVERFLOW, MERGE_LOG_TABLE};
     use merge_review_queue::{MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE};
     use namespace::{NAMESPACES_TABLE, NAMESPACE_BY_NAME_TABLE};
@@ -191,7 +186,6 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     use worker_checkpoints::WORKER_CHECKPOINTS_TABLE;
 
     let _ = wtxn.open_table(SPACES_TABLE)?;
-    let _ = wtxn.open_table(MEMORY_VECTORS_TABLE)?;
     let _ = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_BY_MEMORY_TABLE)?;

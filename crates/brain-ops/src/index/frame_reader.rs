@@ -3,7 +3,7 @@
 //! A frame's bytes do not name its key or payload class. The caller supplies a key
 //! identity with each pointer and the appender's class. Pointers, subjects, and
 //! liveness must describe one metadata snapshot. Key refusals reduce reported
-//! coverage; absent segments and failed reads remain errors.
+//! coverage; absent segments and failed reads skip their rows.
 
 use brain_core::VECTOR_DIM;
 use brain_metadata::frame_crypto::{FrameCrypto, FrameCryptoError};
@@ -45,8 +45,8 @@ impl<'a> FrameReader<'a> {
     ///
     /// Requests are grouped by `group_by_frame` through [`rescore`]. Each segment
     /// is opened read-only once per call, and each frame is authenticated once.
-    /// Typed crypto refusals are counted and skipped. Storage, framing, and body
-    /// errors fail the scan with the requested frame's address.
+    /// Unreachable frames, key refusals, and unreadable rows are skipped.
+    /// Inconsistent sealing identities in the request refuse the scan.
     pub fn rescore<L: Liveness>(
         &self,
         liveness: &L,
@@ -94,7 +94,6 @@ impl<'a> FrameReader<'a> {
 mod tests {
     use std::collections::BTreeSet;
     use std::fs;
-    use std::io;
 
     use brain_core::{SpaceId, SubjectId};
     use brain_metadata::tables::entity_mention::MintingFixtureKeys;
@@ -102,7 +101,6 @@ mod tests {
     use brain_metadata::tables::vector_pointer::SealedUnder;
     use brain_storage::frames::format::SEGMENT_HEADER_BYTES;
     use brain_storage::frames::pipeline::FrameAppender;
-    use brain_storage::frames::segment::SegmentError;
 
     use super::*;
 
@@ -204,6 +202,7 @@ mod tests {
             ScanReport {
                 frames_opened: 1,
                 frames_refused: 0,
+                rows_absent: 0,
                 rows_scored: 3,
                 rows_dropped_dead: 0,
             },
@@ -255,6 +254,7 @@ mod tests {
             ScanReport {
                 frames_opened: 2,
                 frames_refused: 1,
+                rows_absent: 0,
                 rows_scored: 2,
                 rows_dropped_dead: 0,
             },
@@ -286,14 +286,14 @@ mod tests {
     }
 
     #[test]
-    fn missing_segment_is_an_error_and_does_not_create_a_file_or_directory() {
+    fn missing_segment_is_skipped_without_creating_a_file_or_directory() {
         let directory = tempfile::tempdir().unwrap();
         let paths = SpacePaths::at(directory.path(), KEY.space);
         let keys = MintingFixtureKeys::new();
         let reader = FrameReader::new(&paths, FrameCrypto::new(scope(), &keys), CLASS);
         let pointer =
             VectorPointer::new(7, SEGMENT_HEADER_BYTES as u64, 0, SealedUnder::Subject).unwrap();
-        let error = reader
+        let (hits, report) = reader
             .rescore(
                 &LiveRows::default(),
                 &[(41, pointer, KEY)],
@@ -301,27 +301,14 @@ mod tests {
                 0.0,
                 10,
             )
-            .unwrap_err();
-        let ScanError::OpenFrame {
-            segment,
-            frame_offset,
-            source,
-        } = error
-        else {
-            panic!("a missing segment must fail the read");
-        };
-        assert_eq!(segment, 7);
-        assert_eq!(frame_offset, SEGMENT_HEADER_BYTES as u64);
-        assert!(matches!(
-            source.downcast_ref::<PipelineError>(),
-            Some(PipelineError::Segment(SegmentError::Io(error)))
-                if error.kind() == io::ErrorKind::NotFound,
-        ));
+            .unwrap();
+        assert!(hits.is_empty());
+        assert_eq!(report.frames_refused, 1);
         assert!(!paths.root().exists());
     }
 
     #[test]
-    fn incomplete_frame_is_a_read_error_even_when_the_subject_key_is_destroyed() {
+    fn incomplete_frame_is_skipped_even_when_the_subject_key_is_destroyed() {
         let directory = tempfile::tempdir().unwrap();
         let paths = SpacePaths::at(directory.path(), KEY.space);
         let keys = MintingFixtureKeys::new();
@@ -333,16 +320,11 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         assert!(keys.destroy_subject(KEY.subject.unwrap()));
         let reader = FrameReader::new(&paths, crypto, CLASS);
-        let error = reader
+        let (hits, report) = reader
             .rescore(&LiveRows::default(), &pointers, &vector(1.0, 0.0), 0.0, 10)
-            .unwrap_err();
-        let ScanError::OpenFrame { source, .. } = error else {
-            panic!("an incomplete frame must fail the read");
-        };
-        assert!(matches!(
-            source.downcast_ref::<PipelineError>(),
-            Some(PipelineError::Segment(SegmentError::Frame(_))),
-        ));
+            .unwrap();
+        assert!(hits.is_empty());
+        assert_eq!(report.frames_refused, 1);
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
 }

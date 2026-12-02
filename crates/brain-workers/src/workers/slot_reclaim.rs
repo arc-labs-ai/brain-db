@@ -290,13 +290,8 @@ mod tests {
         (dir, Arc::new(db))
     }
 
-    /// Seed a tombstoned (soft-forgotten) memory: the MEMORIES row (inactive,
-    /// tombstoned_at stamped), its space's membership entry, its plaintext
-    /// (TEXTS), and its write-artifact bundle (MEMORY_ARTIFACTS + raw
-    /// MEMORY_VECTORS). This mirrors the state a default soft FORGET leaves
-    /// behind — the membership entry survives a tombstone, and the
-    /// text/artifact are deferred to reclamation, not purged at tombstone
-    /// time.
+    /// Seed the metadata, text, artifact bundle, and vector frame retained
+    /// by a soft forget until grace expires.
     fn seed_soft_forgotten(db: &MetadataDb, id: MemoryId, tombstoned_at: u64) {
         let mut row = MemoryMetadata::new_active(
             id,
@@ -332,8 +327,7 @@ mod tests {
         memory_scope_index_put(&wtxn, row.namespace_id, row.space_id_bytes, key).unwrap();
         wtxn.commit().unwrap();
 
-        // Write the artifact bundle + raw by-id vector through the ops helper
-        // so get_artifact_vector resolves the seeded memory pre-reclaim.
+        // Publish the artifact bundle and a durable frame pointer.
         let wtxn = db.write_txn().unwrap();
         let dim = brain_embed::VECTOR_DIM;
         let record = brain_ops::memory_artifact::sync_record(key, 0, 0.5, 1_000, 0, dim as u32, 11);
@@ -342,19 +336,22 @@ mod tests {
             Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
             &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id).unwrap(),
             key,
-            vec![0.1_f32; dim],
             record,
             Vec::new(),
+        )
+        .unwrap();
+        brain_metadata::memory_frames::append_memory_frame(
+            db,
+            &wtxn,
+            id,
+            &[0.1; brain_embed::VECTOR_DIM],
         )
         .unwrap();
         wtxn.commit().unwrap();
     }
 
-    /// A soft FORGET defers plaintext + artifact purge to grace expiry, so
-    /// reclamation (the grace path) must remove the MEMORIES row, the TEXTS
-    /// row, and the whole artifact bundle (leaving get_artifact_vector at
-    /// None and the raw MEMORY_VECTORS row gone). Otherwise invariant #6 is
-    /// violated and a forgotten memory's vector stays id-resolvable forever.
+    /// Grace expiry removes the row, text, artifacts, and vector pointer.
+    /// Sealed frame bytes remain until compaction.
     #[test]
     fn reclaim_purges_text_and_artifact_after_grace() {
         let (_dir, db) = open_shared();
@@ -378,18 +375,20 @@ mod tests {
                 .get(&key)
                 .unwrap()
                 .is_some());
-            assert!(
-                brain_ops::memory_artifact::get_artifact_vector(&rtxn, db.subject_keys(), key)
-                    .expect("the vector opens")
-                    .is_some()
-            );
+            assert!(brain_metadata::memory_frames::read_memory_frame(
+                &db,
+                &rtxn,
+                brain_core::MemoryId::from_be_bytes(key),
+            )
+            .expect("the vector opens")
+            .is_some());
         }
 
         // Grace has expired: cutoff sits strictly after tombstoned_at.
         let reclaimed = reclaim_one(&db, id, tombstoned_at + 1).unwrap();
         assert!(reclaimed, "an eligible tombstone must be reclaimed");
 
-        // Post-reclaim: row, text, artifact, and raw vector are all gone.
+        // Reclamation removes the row, text, artifacts, and vector pointer.
         let rtxn = db.read_txn().unwrap();
         assert!(
             rtxn.open_table(MEMORIES_TABLE)
@@ -408,21 +407,18 @@ mod tests {
             "plaintext must be purged after grace"
         );
         assert!(
-            brain_ops::memory_artifact::get_artifact_vector(&rtxn, db.subject_keys(), key)
-                .expect("the read does not fault")
-                .is_none(),
+            brain_metadata::memory_frames::read_memory_frame(
+                &db,
+                &rtxn,
+                brain_core::MemoryId::from_be_bytes(key),
+            )
+            .expect("the read does not fault")
+            .is_none(),
             "artifact vector must be unresolvable after grace"
         );
-        // The raw by-id vector row underlying get_artifact_vector is gone.
-        use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
-        assert!(
-            rtxn.open_table(MEMORY_VECTORS_TABLE)
-                .unwrap()
-                .get(&key)
-                .unwrap()
-                .is_none(),
-            "raw memory-vector row must be purged after grace"
-        );
+        assert!(brain_metadata::memory_vector_pointer_get(&rtxn, id)
+            .unwrap()
+            .is_none());
     }
 
     /// Regression: reclamation must strip any residual
