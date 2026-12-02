@@ -30,7 +30,7 @@
 //!   (`removed=false`), not an error. Successful unlink decrements
 //!   both counts.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +42,7 @@ use brain_index::hype_hnsw::HypeHnswIndex;
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::Writer as HnswWriter;
 use brain_planner::{SharedMetadataDb, WriterError, WriterHandle};
+use brain_storage::frames::pipeline::FrameAppender;
 use parking_lot::{Mutex, RwLock};
 use uuid::Uuid;
 
@@ -56,6 +57,13 @@ pub struct RealWriterHandle {
     /// [`Write::namespace`] names, so a batch can never land in another
     /// tenant's database.
     stores: brain_planner::executor::context::NamespaceStores,
+    /// One exclusive memory-frame appender per namespace and space, opened through
+    /// `stores.namespace_paths(namespace)?.space(space)`. Successful writes retain
+    /// their appender until this writer and any in-flight blocking stage are dropped.
+    /// Failed frame stages evict their appender so staged rows cannot enter another
+    /// write. Appender mutation and I/O run only on blocking workers.
+    frame_appenders: Arc<Mutex<HashMap<(NamespaceId, SpaceId), FrameAppender>>>,
+    frame_io: submit::FrameIo,
     hnsw_writer: Mutex<HnswWriter>,
     erasure_indexes: Option<ErasureIndexes>,
     /// Per-memory lifecycle exclusion. The short mutex protects the set only;
@@ -656,6 +664,12 @@ impl RealWriterHandle {
         )
     }
 
+    /// A writer whose frame sealing, segment fsync and tip publication run on a
+    /// dedicated thread, so a submit needs no Glommio executor.
+    ///
+    /// A shard calls [`Self::with_glommio_frame_io`] to move that work onto the
+    /// reactor's blocking pool instead. Frame and pointer durability are the
+    /// same either way.
     #[must_use]
     pub fn new(
         stores: brain_planner::executor::context::NamespaceStores,
@@ -663,6 +677,8 @@ impl RealWriterHandle {
     ) -> Self {
         Self {
             stores,
+            frame_appenders: Arc::new(Mutex::new(HashMap::new())),
+            frame_io: submit::FrameIo::Thread,
             hnsw_writer: Mutex::new(hnsw_writer),
             erasure_indexes: None,
             memory_lifecycle: Mutex::new(HashSet::new()),
@@ -981,6 +997,18 @@ impl RealWriterHandle {
     #[must_use]
     pub fn with_space_id(mut self, space_id: SpaceId) -> Self {
         self.space_id = space_id;
+        self
+    }
+
+    /// Seal frames on the Glommio reactor's blocking pool rather than on a
+    /// dedicated thread.
+    ///
+    /// Only a writer running inside a Glommio executor may ask for this: the
+    /// pool is reached through the executor's own thread-local, and a submit
+    /// from anywhere else would find none.
+    #[must_use]
+    pub fn with_glommio_frame_io(mut self) -> Self {
+        self.frame_io = submit::FrameIo::Glommio;
         self
     }
 
