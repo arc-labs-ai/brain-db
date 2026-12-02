@@ -218,11 +218,7 @@ pub async fn execute_reason(
             let rtxn = store
                 .read_txn()
                 .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-            let rows = scoped_evidence::Rows {
-                rtxn: &rtxn,
-                ctx,
-                sessions: &plan.session_scope,
-            };
+            let rows = scoped_evidence::Rows::new(&rtxn, ctx, &plan.session_scope);
             let pass = scoped_evidence::stance_pass(
                 &rows,
                 &rtxn,
@@ -643,11 +639,7 @@ fn derive_inferences(
             })
             .collect()
     };
-    let rows = scoped_evidence::Rows {
-        rtxn: &rtxn,
-        ctx,
-        sessions,
-    };
+    let rows = scoped_evidence::Rows::new(&rtxn, ctx, sessions);
     let out: Vec<DerivedInference> =
         scoped_evidence::derive_claims(&rows, &rtxn, entity_keys, scope, &sources)
             .into_iter()
@@ -1350,13 +1342,25 @@ mod scoped_evidence {
     const OUTWARD_STATEMENTS_PER_SUBJECT: usize = 64;
     const OUTWARD_MAX_SUBJECTS: usize = 16;
 
-    pub(super) struct Rows<'a> {
-        pub rtxn: &'a redb::ReadTransaction,
-        pub ctx: &'a ExecutorContext,
-        pub sessions: &'a SessionScope,
+    pub struct Rows<'a> {
+        rtxn: &'a redb::ReadTransaction,
+        ctx: &'a ExecutorContext,
+        sessions: &'a SessionScope,
     }
 
-    impl Rows<'_> {
+    impl<'a> Rows<'a> {
+        pub fn new(
+            rtxn: &'a redb::ReadTransaction,
+            ctx: &'a ExecutorContext,
+            sessions: &'a SessionScope,
+        ) -> Self {
+            Self {
+                rtxn,
+                ctx,
+                sessions,
+            }
+        }
+
         fn memory(&self, id: MemoryId) -> bool {
             memory_allowed(self.rtxn, self.ctx, id, self.sessions).unwrap_or(false)
         }
@@ -1452,7 +1456,7 @@ mod scoped_evidence {
             .collect()
     }
 
-    pub(super) fn stance_pass(
+    pub fn stance_pass(
         rows: &Rows<'_>,
         rtxn: &redb::ReadTransaction,
         keys: Option<&dyn brain_metadata::SubjectDataKeys>,
@@ -1587,7 +1591,7 @@ mod scoped_evidence {
         Some(format!("{subject} {predicate} {object}"))
     }
 
-    pub(super) fn derive_claims(
+    pub fn derive_claims(
         rows: &Rows<'_>,
         rtxn: &redb::ReadTransaction,
         keys: &dyn brain_metadata::EntityKeys,
@@ -1783,7 +1787,7 @@ fn render_scoped_object(
 
 #[cfg(test)]
 mod session_scope_tests {
-    use super::super::path::scope_tests::{fixture, Fixture};
+    use super::super::path::{fixture, Fixture};
     use super::*;
     use brain_core::{
         EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, SessionId, StatementKind,
@@ -1836,11 +1840,7 @@ mod session_scope_tests {
             .unwrap();
             assert_eq!(unscoped.contradicting.len(), 1);
             let sessions = SessionScope(vec![7.into()]);
-            let rows = scoped_evidence::Rows {
-                rtxn: &rtxn,
-                ctx: &f.ctx,
-                sessions: &sessions,
-            };
+            let rows = scoped_evidence::Rows::new(&rtxn, &f.ctx, &sessions);
             let scoped = scoped_evidence::stance_pass(
                 &rows,
                 &rtxn,

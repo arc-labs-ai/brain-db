@@ -167,7 +167,7 @@ pub async fn execute_path(
 /// A committed or pending memory is evidence owned by the caller and by an
 /// admitted session. Missing rows and in-flight deletions are not evidence.
 /// Relation rows have no session and remain traversable between admitted memories.
-pub(super) fn memory_allowed(
+pub fn memory_allowed(
     rtxn: &redb::ReadTransaction,
     ctx: &ExecutorContext,
     id: MemoryId,
@@ -1109,7 +1109,10 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(super) mod scope_tests {
+pub use scope_tests::{fixture, Fixture};
+
+#[cfg(test)]
+mod scope_tests {
     use super::*;
     use crate::executor::context::{FixtureKeySources, PendingMemorySnapshot, TxnSnapshot};
     use crate::executor::writer::{WriterError, WriterHandle};
@@ -1156,15 +1159,12 @@ pub(super) mod scope_tests {
             Box::pin(async { panic!("read-only fixture") })
         }
     }
-    pub(in crate::executor) struct Fixture {
+    pub struct Fixture {
         pub ctx: ExecutorContext,
         pub ids: Vec<MemoryId>,
         _dir: tempfile::TempDir,
     }
-    pub(in crate::executor) fn fixture(
-        sessions: &[u64],
-        edges: &[(usize, EdgeKind, usize)],
-    ) -> Fixture {
+    pub fn fixture(sessions: &[u64], edges: &[(usize, EdgeKind, usize)]) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
         let (index, _writer) =
@@ -1237,7 +1237,7 @@ pub(super) mod scope_tests {
             _dir: dir,
         }
     }
-    pub(super) fn plan(f: &Fixture, filter: Option<Vec<u64>>, goal: usize) -> PathPlan {
+    fn plan(f: &Fixture, filter: Option<Vec<u64>>, goal: usize) -> PathPlan {
         crate::planner::path::plan_path_inner(
             &PlanRequest {
                 start: PlanState::ByMemoryId(f.ids[0].raw()),
