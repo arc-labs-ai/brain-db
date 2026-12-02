@@ -9,8 +9,8 @@
 //! are [`execute_path`] and [`execute_path_stream`], which run the
 //! bidirectional BFS.
 //!
-//! [`execute_path`]: crate::executor::path::execute_path
-//! [`execute_path_stream`]: crate::executor::path::execute_path_stream
+//! [`execute_path`]: crate::executor::execute_path
+//! [`execute_path_stream`]: crate::executor::execute_path_stream
 
 use brain_core::EdgeKind;
 use brain_protocol::envelope::request::{PlanBudget, PlanState, PlanStrategy};

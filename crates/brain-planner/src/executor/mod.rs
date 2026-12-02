@@ -8,7 +8,7 @@
 pub mod analogical;
 pub mod context;
 pub mod error;
-pub mod path;
+mod path;
 pub mod reason;
 pub mod result;
 pub mod stance;
