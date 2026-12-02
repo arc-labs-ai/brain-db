@@ -29,6 +29,9 @@
 //!   their own file before metadata rows are released. Namespace credentials
 //!   and sibling-space credentials remain. Re-running an erase removes
 //!   nothing more.
+//! - Removing vector pointers does not reclaim frame bytes. Each frame retains
+//!   its rows' sealed vectors until compaction rewrites it. Erasure relies on
+//!   destroying the sealing key, not overwriting the frame.
 //! - The space's resident charge is released with it. The namespace's budget
 //!   stops counting the erased space's bytes and stops holding its slot in the
 //!   same transaction that removes its rows, so a purge cannot leave a
@@ -107,6 +110,7 @@ use crate::tables::statement::{
     STATEMENT_EMBED_QUEUE_TABLE,
 };
 use crate::tables::text::TEXTS_TABLE;
+use crate::tables::vector_pointer::memory_vector_pointer_remove;
 
 /// What one space erase removed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -152,6 +156,8 @@ pub enum SpacePurgeError {
     Storage(#[from] redb::StorageError),
     #[error("redb table error: {0}")]
     Table(#[from] redb::TableError),
+    #[error("memory vector pointer: {0}")]
+    VectorPointer(#[from] crate::tables::vector_pointer::VectorPointerOpError),
     #[error("hype vectors: {0}")]
     Hype(#[from] crate::aids::hype::HypeOpError),
     #[error("statement question vectors: {0}")]
@@ -600,6 +606,11 @@ fn collect_relations(
 /// vector, its artifact bundle, its queue and audit rows, its HyPE vectors and
 /// every edge at it. A memory owned by another space is left alone — the tenant
 /// wall holds inside the erase.
+///
+/// Removes each memory's vector pointer; an absent pointer is a no-op. This does
+/// not reclaim frame bytes: the frame retains the row's sealed vector until
+/// compaction rewrites it. Erasure relies on destroying the sealing key, not
+/// overwriting the frame.
 fn purge_memories(
     wtxn: &WriteTransaction,
     space_id: [u8; 16],
@@ -622,6 +633,7 @@ fn purge_memories(
         wtxn.open_table(MEMORIES_TABLE)?.remove(id)?;
         wtxn.open_table(TEXTS_TABLE)?.remove(id)?;
         wtxn.open_table(MEMORY_VECTORS_TABLE)?.remove(id)?;
+        memory_vector_pointer_remove(wtxn, MemoryId::from_be_bytes(*id))?;
         wtxn.open_table(MEMORY_ARTIFACTS_TABLE)?.remove(id)?;
         wtxn.open_table(EXTRACTION_QUEUE_TABLE)?.remove(id)?;
         wtxn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)?
@@ -1351,6 +1363,10 @@ mod tests {
     };
     use crate::tables::schema_version::{SchemaVersionRow, VALIDATOR_VERSION};
     use crate::tables::scope::{DeclScope, RowScope, TypeScope};
+    use crate::tables::vector_pointer::{
+        memory_vector_pointer_get, memory_vector_pointer_put, SealedUnder, VectorPointer,
+        MEMORY_VECTOR_POINTERS_TABLE,
+    };
     use crate::MetadataDb;
     use brain_core::{
         AuditId, Cardinality, EdgeKind, EdgeKindRef, Entity, EntityType, EvidenceEntry,
@@ -1680,6 +1696,12 @@ mod tests {
                 payload::put_artifacts_keyed(&wtxn, keys, &keying, id, b"{}")
                     .expect("artifact row");
             }
+            memory_vector_pointer_put(
+                &wtxn,
+                id,
+                VectorPointer::new(1, 0, u16::from(index), SealedUnder::Space).unwrap(),
+            )
+            .expect("vector pointer");
             wtxn.open_table(EXTRACTION_QUEUE_TABLE)
                 .expect("queue")
                 .insert(&bytes, &T0)
@@ -2282,6 +2304,38 @@ mod tests {
             .expect("the membership index is created when the store opens");
     }
 
+    #[test]
+    fn space_erase_removes_vector_pointer_and_accepts_its_absence() {
+        for has_pointer in [true, false] {
+            let (_dir, mut db) = open_db();
+            let space = SpaceId::derive_from_string("acme", "u:1");
+            let id = replay_forgotten_memory(&mut db, 10, space, ForgetMode::Soft, 101, "secret");
+            let pointer =
+                has_pointer.then(|| VectorPointer::new(1, 0, 0, SealedUnder::Space).unwrap());
+            let wtxn = db.write_txn().unwrap();
+            if let Some(pointer) = pointer {
+                memory_vector_pointer_put(&wtxn, id, pointer).unwrap();
+            }
+            wtxn.commit().unwrap();
+            assert_eq!(
+                memory_vector_pointer_get(&db.read_txn().unwrap(), id).unwrap(),
+                pointer,
+            );
+
+            let report = purge(&db, 10, space.into());
+
+            assert_eq!(report.memories, 1);
+            let rtxn = db.read_txn().unwrap();
+            assert!(memory_vector_pointer_get(&rtxn, id).unwrap().is_none());
+            assert!(rtxn
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .get(&id.to_be_bytes())
+                .unwrap()
+                .is_none());
+        }
+    }
+
     /// A soft forget leaves the space holding the memory, so the erase takes
     /// both its metadata row and its plaintext.
     #[test]
@@ -2526,6 +2580,7 @@ mod tests {
             count!("memories_by_scope", MEMORIES_BY_SCOPE_TABLE),
             count!("texts", TEXTS_TABLE),
             count!("memory_vectors", MEMORY_VECTORS_TABLE),
+            count!("memory_vector_pointers", MEMORY_VECTOR_POINTERS_TABLE),
             count!("memory_artifacts", MEMORY_ARTIFACTS_TABLE),
             count!("extraction_queue", EXTRACTION_QUEUE_TABLE),
             count_aid!(

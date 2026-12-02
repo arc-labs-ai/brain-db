@@ -4,7 +4,7 @@
 //! - [`EncodePayload`] — insert memory + text + idempotency + fingerprint + edges
 //! - [`ForgetPayload`] — tombstone (clear ACTIVE + stamp tombstoned_at),
 //!   drop timeline + dedup fingerprint; hard mode also sets HARD_FORGOTTEN
-//!   and purges text + artifact + vector (converges with the live apply)
+//!   and purges text + artifact + vector rows and the vector pointer
 //! - [`UpdateKindPayload`] — change a memory's kind
 //! - [`UpdateSessionPayload`] — change a memory's session_id and refile its
 //!   timeline entry under the new session
@@ -87,6 +87,7 @@ use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
 use crate::tables::text::TEXTS_TABLE;
+use crate::tables::vector_pointer::memory_vector_pointer_remove;
 
 use super::{edge_payload_to_data, names_another_tenants_row, transient};
 
@@ -778,6 +779,12 @@ impl MetadataDb {
         Ok(())
     }
 
+    /// Tombstone a memory owned by the record's scope and purge its payloads in hard mode.
+    ///
+    /// Hard mode removes the vector pointer; an absent pointer is a no-op. This does
+    /// not reclaim frame bytes: the frame retains the row's sealed vector until
+    /// compaction rewrites it. Erasure relies on destroying the sealing key, not
+    /// overwriting the frame.
     pub(super) fn apply_forget(
         &self,
         lsn: u64,
@@ -911,10 +918,9 @@ impl MetadataDb {
                     let _ = t.remove(&fp_key).map_err(transient)?;
                 }
 
-                // Hard FORGET purges recoverable plaintext-derived data at
-                // rest: the text row + the write-artifact bundle (derived
-                // graph) + the by-id embedding row. Soft
-                // FORGET keeps them until slot reclamation runs after grace.
+                // Hard FORGET removes text, artifact and vector rows and the
+                // vector pointer. Soft FORGET keeps them until slot reclamation
+                // runs after grace.
                 if is_hard {
                     {
                         let mut t = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;
@@ -928,6 +934,7 @@ impl MetadataDb {
                         let mut t = wtxn.open_table(MEMORY_VECTORS_TABLE).map_err(transient)?;
                         let _ = t.remove(&key).map_err(transient)?;
                     }
+                    memory_vector_pointer_remove(&wtxn, p.memory_id).map_err(transient)?;
                 }
             }
 
@@ -1276,4 +1283,62 @@ fn forget_scope(p: &ForgetPayload) -> RowScope {
 /// scope carries on a FORGET.
 fn restore_scope(p: &RestorePayload) -> RowScope {
     RowScope::from_bytes(p.namespace_id.raw(), <[u8; 16]>::from(p.space_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables::vector_pointer::{
+        memory_vector_pointer_get, memory_vector_pointer_put, SealedUnder, VectorPointer,
+    };
+    use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId};
+    use brain_storage::wal::payload::ForgetReason;
+
+    #[test]
+    fn hard_forget_removes_vector_pointer_and_accepts_its_absence() {
+        for has_pointer in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = MetadataDb::open(dir.path().join("memory.redb")).unwrap();
+            let id = MemoryId::pack(1, 1, 1);
+            let namespace = NamespaceId::from(1u32);
+            let space = SpaceId::from([1; 16]);
+            let pointer =
+                has_pointer.then(|| VectorPointer::new(1, 0, 0, SealedUnder::Space).unwrap());
+            let wtxn = db.write_txn().unwrap();
+            crate::test_support::write_memory(&wtxn, RowScope::new(namespace, space), id).unwrap();
+            if let Some(pointer) = pointer {
+                memory_vector_pointer_put(&wtxn, id, pointer).unwrap();
+            }
+            wtxn.commit().unwrap();
+            assert_eq!(
+                memory_vector_pointer_get(&db.read_txn().unwrap(), id).unwrap(),
+                pointer,
+            );
+
+            db.apply_forget(
+                1,
+                1_700_000_000_000_000_001,
+                &ForgetPayload {
+                    memory_id: id,
+                    request_id: RequestId::from([1; 16]),
+                    space_id: space,
+                    namespace_id: namespace,
+                    mode: ForgetMode::Hard,
+                    reason: ForgetReason::ClientRequest,
+                },
+            )
+            .unwrap();
+
+            let rtxn = db.read_txn().unwrap();
+            assert!(memory_vector_pointer_get(&rtxn, id).unwrap().is_none());
+            let row = rtxn
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .get(&id.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            assert_ne!(row.flags & flags::HARD_FORGOTTEN, 0);
+        }
+    }
 }
