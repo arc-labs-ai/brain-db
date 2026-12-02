@@ -50,7 +50,6 @@ compile_error!(
 
 pub mod arena;
 pub mod frames;
-pub mod journal;
 pub mod layout;
 pub mod namespace_catalog;
 pub mod recovery;
