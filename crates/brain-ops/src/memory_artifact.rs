@@ -191,19 +191,21 @@ where
     Ok(())
 }
 
-/// Delete a memory's artifact bundle (FORGET cascade). A missing row is a
-/// no-op success — FORGET is lenient, and a memory that never produced a
-/// bundle is indistinguishable from one whose bundle is already gone.
+/// Delete a memory's artifact bundle, stored vector, and vector pointer in
+/// the caller's transaction (FORGET cascade). Missing entries are no-ops.
+///
+/// Removing the pointer leaves the row's sealed vector bytes in its frame
+/// until compaction rewrites it. Erasure guarantees key destruction, not
+/// overwriting those bytes.
 pub fn delete_memory_artifact(
     wtxn: &WriteTransaction,
     memory_id: [u8; 16],
 ) -> Result<(), ArtifactError> {
-    memory_payload::remove_artifacts(wtxn, MemoryId::from_be_bytes(memory_id))
+    let id = MemoryId::from_be_bytes(memory_id);
+    memory_payload::remove_artifacts(wtxn, id)
         .map_err(|e| ArtifactError::Payload(e.to_string()))?;
-    // The vector is embedding-at-rest too — drop it alongside the bundle so
-    // a reclaim / hard-forget leaves nothing behind. Needs no key: an absence
-    // is not a read.
-    memory_payload::remove_vector(wtxn, MemoryId::from_be_bytes(memory_id))
+    memory_payload::remove_vector(wtxn, id).map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    brain_metadata::memory_vector_pointer_remove(wtxn, id)
         .map_err(|e| ArtifactError::Payload(e.to_string()))?;
     Ok(())
 }
@@ -1248,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn get_artifact_vector_opens_the_sealed_row_and_delete_clears_it() {
+    fn get_artifact_vector_opens_the_sealed_row_and_delete_clears_vector_and_pointer() {
         use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
         let (_dir, db) = open_db();
         let id = [9u8; 16];
@@ -1269,6 +1271,11 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
+        let pointer =
+            brain_metadata::VectorPointer::new(2, 4096, 0, brain_metadata::SealedUnder::Subject)
+                .unwrap();
+        brain_metadata::memory_vector_pointer_put(&wtxn, MemoryId::from_be_bytes(id), pointer)
+            .unwrap();
         wtxn.commit().unwrap();
 
         // The stored row is a SEAL, not the little-endian run: the run is
@@ -1279,6 +1286,11 @@ mod tests {
             let vt = rtxn.open_table(MEMORY_VECTORS_TABLE).unwrap();
             let stored = vt.get(&id).unwrap().expect("vector row present").value();
             assert!(matches!(stored, brain_metadata::MemoryPayload::Subject(_)));
+            assert_eq!(
+                brain_metadata::memory_vector_pointer_get(&rtxn, MemoryId::from_be_bytes(id))
+                    .unwrap(),
+                Some(pointer),
+            );
         }
         // ...and it opens to the exact floats that went in.
         {
@@ -1289,7 +1301,7 @@ mod tests {
             assert!((v[0] - 0.5).abs() < f32::EPSILON);
             assert!((v[brain_embed::VECTOR_DIM - 1] + 0.25).abs() < f32::EPSILON);
         }
-        // delete_memory_artifact clears both the bundle and the vector row.
+        // Deletion clears the bundle, stored vector, and vector pointer.
         let wtxn = db.write_txn().unwrap();
         delete_memory_artifact(&wtxn, id).unwrap();
         wtxn.commit().unwrap();
@@ -1303,6 +1315,12 @@ mod tests {
             );
             let vt = rtxn.open_table(MEMORY_VECTORS_TABLE).unwrap();
             assert!(vt.get(&id).unwrap().is_none(), "row removed");
+            assert!(
+                brain_metadata::memory_vector_pointer_get(&rtxn, MemoryId::from_be_bytes(id))
+                    .unwrap()
+                    .is_none(),
+                "vector pointer removed",
+            );
         }
     }
 
@@ -1494,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_removes_the_bundle() {
+    fn delete_removes_the_bundle_without_a_vector_pointer() {
         let (_dir, db) = open_db();
         let id = [3u8; 16];
         let record = sync_record(id, 0, 0.5, 1, 0, 1, 1);
@@ -1513,11 +1531,27 @@ mod tests {
         .unwrap();
         wtxn.commit().unwrap();
         assert!(read_bundle(&db, id).is_some());
+        {
+            let rtxn = db.read_txn().unwrap();
+            assert!(
+                brain_metadata::memory_vector_pointer_get(&rtxn, MemoryId::from_be_bytes(id))
+                    .unwrap()
+                    .is_none(),
+            );
+        }
 
         let wtxn = db.write_txn().unwrap();
         delete_memory_artifact(&wtxn, id).unwrap();
         wtxn.commit().unwrap();
         assert!(read_bundle(&db, id).is_none(), "bundle purged");
+        {
+            let rtxn = db.read_txn().unwrap();
+            assert!(
+                brain_metadata::memory_vector_pointer_get(&rtxn, MemoryId::from_be_bytes(id))
+                    .unwrap()
+                    .is_none(),
+            );
+        }
 
         // Deleting an absent bundle is a no-op success (FORGET leniency).
         let wtxn = db.write_txn().unwrap();
