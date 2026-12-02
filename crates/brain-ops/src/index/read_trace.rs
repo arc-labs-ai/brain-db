@@ -245,6 +245,8 @@ mod tests {
 
     fn space_read(space: u8, frames: u64, rows: u64, micros: u64) -> SpaceRead {
         let report = ScanReport {
+            absent_segment_rows: Vec::new(),
+            rows_retried_after_reclamation: 0,
             frames_opened: frames,
             frames_refused: 0,
             rows_absent: 0,

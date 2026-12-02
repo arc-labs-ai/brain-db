@@ -169,6 +169,11 @@ pub enum MemoryPayloadError {
     #[error("payload is sealed under a subject the row no longer names")]
     SubjectUnnamed,
 
+    /// A freshly read vector pointer still names an absent segment.
+    /// Reclamation must preserve every live vector; this is storage corruption.
+    #[error("memory {memory_id:?} has a fresh vector pointer to absent segment {segment}")]
+    AbsentVectorSegment { memory_id: MemoryId, segment: u64 },
+
     /// redb failed.
     #[error("storage: {0}")]
     Storage(String),

@@ -6,7 +6,7 @@
 
 use brain_core::{MemoryId, VECTOR_DIM};
 use brain_storage::frames::pipeline::{open_frame, FrameAppender, PipelineError};
-use brain_storage::frames::segment::VectorSegment;
+use brain_storage::frames::segment::{SegmentError, VectorSegment};
 use brain_storage::frames::writer::FrameKey;
 use brain_storage::layout::SpacePaths;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
@@ -43,8 +43,10 @@ impl<'a> MemoryFrameReader<'a> {
         Self { db, rtxn, scope }
     }
 
-    /// A missing row or pointer has no vector. Unreachable frames return an error;
-    /// scans skip that row. A subject pointer never falls back to the space key.
+    /// A missing row or pointer has no vector. Reclamation cannot hide a live
+    /// vector: an absent segment triggers one fresh row and pointer read. A fresh
+    /// pointer to an absent segment reports `AbsentVectorSegment` corruption.
+    /// A subject pointer never falls back to the space key.
     pub fn get(&self, id: MemoryId) -> Result<Option<[f32; VECTOR_DIM]>, MemoryPayloadError> {
         let memories = self.rtxn.open_table(MEMORIES_TABLE).map_err(storage)?;
         let Some(row) = memories.get(id.to_be_bytes()).map_err(storage)? else {
@@ -60,6 +62,8 @@ impl<'a> MemoryFrameReader<'a> {
     }
 
     /// Read using the owning row's scope, for a sweep spanning several spaces.
+    /// An absent segment refreshes the owning row and pointer once; a fresh
+    /// pointer to an absent segment is a reported fault, never a missing vector.
     pub fn get_of_row(
         &self,
         row: &MemoryMetadata,
@@ -69,6 +73,38 @@ impl<'a> MemoryFrameReader<'a> {
         else {
             return Ok(None);
         };
+        match self.read_at(row, pointer) {
+            Err(MemoryPayloadError::AbsentVectorSegment { .. }) => {
+                let fresh = self.db.read_txn().map_err(storage)?;
+                let memories = fresh.open_table(MEMORIES_TABLE).map_err(storage)?;
+                let Some(current) = memories
+                    .get(row.memory_id().to_be_bytes())
+                    .map_err(storage)?
+                else {
+                    return Ok(None);
+                };
+                let current = current.value();
+                if current.namespace_id != row.namespace_id
+                    || current.space_id_bytes != row.space_id_bytes
+                {
+                    return Ok(None);
+                }
+                let Some(pointer) =
+                    crate::memory_vector_pointer_get(&fresh, row.memory_id()).map_err(storage)?
+                else {
+                    return Ok(None);
+                };
+                self.read_at(&current, pointer)
+            }
+            result => result,
+        }
+    }
+
+    fn read_at(
+        &self,
+        row: &MemoryMetadata,
+        pointer: VectorPointer,
+    ) -> Result<Option<[f32; VECTOR_DIM]>, MemoryPayloadError> {
         match (pointer.sealed_under, row.subject()) {
             (SealedUnder::Subject, None) => return Err(MemoryPayloadError::SubjectUnnamed),
             (SealedUnder::Space, Some(_)) => return Err(MemoryPayloadError::VariantMismatch),
@@ -81,7 +117,15 @@ impl<'a> MemoryFrameReader<'a> {
         let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
         let paths = paths(self.db, scope);
         let segment = VectorSegment::open_read_only(&paths, scope.space(), pointer.segment)
-            .map_err(storage)?;
+            .map_err(|error| match error {
+                SegmentError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
+                    MemoryPayloadError::AbsentVectorSegment {
+                        memory_id: row.memory_id(),
+                        segment: pointer.segment,
+                    }
+                }
+                error => storage(error),
+            })?;
         let body = open_frame(
             &segment,
             &FrameCrypto::new(scope, keys),
@@ -92,7 +136,17 @@ impl<'a> MemoryFrameReader<'a> {
             pointer.frame_offset,
             "memory_embedding",
         )
-        .map_err(|_| MemoryPayloadError::Unreadable)?;
+        .map_err(|error| match error {
+            PipelineError::Segment(SegmentError::Io(ref io))
+                if io.kind() == std::io::ErrorKind::NotFound =>
+            {
+                MemoryPayloadError::AbsentVectorSegment {
+                    memory_id: row.memory_id(),
+                    segment: pointer.segment,
+                }
+            }
+            _ => MemoryPayloadError::Unreadable,
+        })?;
         let rows = brain_storage::frames::decode_body(&body).map_err(storage)?;
         let Some(&(id, vector)) = rows.get(usize::from(pointer.row_index())) else {
             return Err(MemoryPayloadError::Unreadable);

@@ -3,13 +3,13 @@
 //! A frame's bytes do not name its key or payload class. The caller supplies a key
 //! identity with each pointer and the appender's class. Pointers, subjects, and
 //! liveness must describe one metadata snapshot. Key refusals reduce reported
-//! coverage; absent segments and failed reads skip their rows.
+//! coverage; absent segments report their unreachable rows for pointer refresh.
 
 use brain_core::VECTOR_DIM;
 use brain_metadata::frame_crypto::{FrameCrypto, FrameCryptoError};
 use brain_metadata::tables::vector_pointer::VectorPointer;
 use brain_storage::frames::pipeline::{open_frame, PipelineError};
-use brain_storage::frames::segment::VectorSegment;
+use brain_storage::frames::segment::{SegmentError, VectorSegment};
 use brain_storage::frames::writer::FrameKey;
 use brain_storage::layout::SpacePaths;
 
@@ -45,7 +45,8 @@ impl<'a> FrameReader<'a> {
     ///
     /// Requests are grouped by `group_by_frame` through [`rescore`]. Each segment
     /// is opened read-only once per call, and each frame is authenticated once.
-    /// Unreachable frames, key refusals, and unreadable rows are skipped.
+    /// Absent segments report their requested rows for a caller to refresh.
+    /// Key refusals and unreadable rows retain their refusal counts.
     /// Inconsistent sealing identities in the request refuse the scan.
     pub fn rescore<L: Liveness>(
         &self,
@@ -64,14 +65,26 @@ impl<'a> FrameReader<'a> {
                     source: Box::new(source),
                 };
                 if current.as_ref().map(|(sequence, _)| *sequence) != Some(sequence) {
-                    let segment = VectorSegment::open_read_only(self.paths, key.space, sequence)
-                        .map_err(PipelineError::from)
-                        .map_err(read_error)?;
+                    let segment =
+                        match VectorSegment::open_read_only(self.paths, key.space, sequence) {
+                            Ok(segment) => segment,
+                            Err(SegmentError::Io(error))
+                                if error.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                return Ok(FrameRead::AbsentSegment);
+                            }
+                            Err(error) => return Err(read_error(PipelineError::from(error))),
+                        };
                     current = Some((sequence, segment));
                 }
                 let segment = &current.as_ref().expect("requested segment is open").1;
                 match open_frame(segment, &self.crypto, key, frame_offset, self.class) {
                     Ok(body) => Ok(FrameRead::Opened(body)),
+                    Err(PipelineError::Segment(SegmentError::Io(error)))
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        Ok(FrameRead::AbsentSegment)
+                    }
                     Err(PipelineError::Open { key, source }) => {
                         match source.downcast::<FrameCryptoError>() {
                             Ok(refusal) => Ok(FrameRead::Refused(*refusal)),
@@ -200,6 +213,8 @@ mod tests {
         assert_eq!(
             report,
             ScanReport {
+                absent_segment_rows: Vec::new(),
+                rows_retried_after_reclamation: 0,
                 frames_opened: 1,
                 frames_refused: 0,
                 rows_absent: 0,
@@ -252,6 +267,8 @@ mod tests {
         assert_eq!(
             report,
             ScanReport {
+                absent_segment_rows: Vec::new(),
+                rows_retried_after_reclamation: 0,
                 frames_opened: 2,
                 frames_refused: 1,
                 rows_absent: 0,
@@ -286,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_segment_is_skipped_without_creating_a_file_or_directory() {
+    fn missing_segment_names_unreachable_rows_without_creating_a_file_or_directory() {
         let directory = tempfile::tempdir().unwrap();
         let paths = SpacePaths::at(directory.path(), KEY.space);
         let keys = MintingFixtureKeys::new();
@@ -303,7 +320,8 @@ mod tests {
             )
             .unwrap();
         assert!(hits.is_empty());
-        assert_eq!(report.frames_refused, 1);
+        assert_eq!(report.frames_refused, 0);
+        assert_eq!(report.absent_segment_rows, vec![(41, 7)]);
         assert!(!paths.root().exists());
     }
 

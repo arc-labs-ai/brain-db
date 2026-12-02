@@ -53,7 +53,7 @@ use futures_lite::future::block_on;
 use parking_lot::RwLock;
 
 use super::frame_reader::FrameReader;
-use super::space_scan::{Liveness, ScanReport};
+use super::space_scan::{Liveness, ScanError, ScanReport};
 
 /// Live ids admitted from the same metadata snapshot as the frame pointers.
 struct ExactScanLiveness(HashSet<u128>);
@@ -62,6 +62,61 @@ impl Liveness for ExactScanLiveness {
     fn is_live(&self, row_id: u128) -> bool {
         self.0.contains(&row_id)
     }
+}
+
+/// Recall retains live memories moved by reclamation. Only rows whose segments
+/// are absent need fresh pointers; a fresh pointer to an absent segment is a
+/// reported corruption fault, never a successful recall with that row omitted.
+fn rescore_with_pointer_refresh<L: Liveness>(
+    reader: &FrameReader<'_>,
+    liveness: &L,
+    pointers: &[(u128, VectorPointer, FrameKey)],
+    query: &[f32; VECTOR_DIM],
+    threshold: f32,
+    top_k: usize,
+    refresh: impl FnOnce(
+        &[(u128, u64)],
+    ) -> Result<Vec<(u128, VectorPointer, FrameKey)>, MemoryPayloadError>,
+) -> Result<(Vec<(u128, f32)>, ScanReport), ScanError> {
+    let (mut hits, mut report) = reader.rescore(liveness, pointers, query, threshold, top_k)?;
+    if report.absent_segment_rows.is_empty() {
+        return Ok((hits, report));
+    }
+    let fresh = refresh(&report.absent_segment_rows)?;
+    let fresh_live = ExactScanLiveness(fresh.iter().map(|(id, _, _)| *id).collect());
+    let (retry_hits, retry) = reader.rescore(&fresh_live, &fresh, query, threshold, top_k)?;
+    if let Some(&(id, segment)) = retry.absent_segment_rows.first() {
+        return Err(MemoryPayloadError::AbsentVectorSegment {
+            memory_id: MemoryId::from_raw(id),
+            segment,
+        }
+        .into());
+    }
+    report.absent_segment_rows.clear();
+    report.rows_retried_after_reclamation = retry.rows_scored;
+    report.frames_opened = report.frames_opened.saturating_add(retry.frames_opened);
+    report.frames_refused = report.frames_refused.saturating_add(retry.frames_refused);
+    report.rows_absent = report.rows_absent.saturating_add(retry.rows_absent);
+    report.rows_scored = report.rows_scored.saturating_add(retry.rows_scored);
+    report.rows_dropped_dead = report
+        .rows_dropped_dead
+        .saturating_add(retry.rows_dropped_dead);
+    hits.extend(retry_hits);
+    hits.sort_by(|a, b| {
+        let order = if a.1 == b.1 {
+            std::cmp::Ordering::Equal
+        } else {
+            b.1.total_cmp(&a.1)
+        };
+        order.then_with(|| a.0.cmp(&b.0))
+    });
+    hits.truncate(top_k);
+    Ok((hits, report))
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_EXACT_FRAME_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {
@@ -206,7 +261,9 @@ fn vector_will_not_open(error: &MemoryPayloadError) -> bool {
         | MemoryPayloadError::Unreadable
         | MemoryPayloadError::VariantMismatch
         | MemoryPayloadError::SubjectUnnamed => true,
-        MemoryPayloadError::NoRow | MemoryPayloadError::Storage(_) => false,
+        MemoryPayloadError::NoRow
+        | MemoryPayloadError::Storage(_)
+        | MemoryPayloadError::AbsentVectorSegment { .. } => false,
     }
 }
 
@@ -901,7 +958,9 @@ impl BrainSemanticRetriever {
     /// lane lives in the retriever, so single-space paraphrase recall is
     /// never dropped.
     ///
-    /// Unreachable vectors are skipped, even when no candidates remain.
+    /// Reclamation never omits a live memory whose vector moved: absent segments
+    /// trigger one fresh row and pointer read. A fresh pointer to an absent segment
+    /// reports corruption instead of returning a recall with that memory missing.
     fn brute_force_memory(
         &self,
         vector: &[f32; VECTOR_DIM],
@@ -1059,17 +1118,66 @@ impl BrainSemanticRetriever {
                 let reader =
                     FrameReader::new(&paths, FrameCrypto::new(scope, keys), "memory_embedding");
                 let timer = FrameScoreTimer::start();
-                let (frame_hits, report) = reader
-                    .rescore(
-                        &live,
-                        &pointers,
-                        vector,
-                        config.similarity_threshold,
-                        config.top_k,
-                    )
-                    .map_err(|e| {
-                        SemanticError::Internal(format!("single-space frame scan: {e}"))
-                    })?;
+                #[cfg(test)]
+                BEFORE_EXACT_FRAME_SCAN.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().take() {
+                        hook();
+                    }
+                });
+                let (frame_hits, report) = rescore_with_pointer_refresh(
+                    &reader,
+                    &live,
+                    &pointers,
+                    vector,
+                    config.similarity_threshold,
+                    config.top_k,
+                    |absent| {
+                        let fresh = store
+                            .read_txn()
+                            .map_err(|e| MemoryPayloadError::Storage(e.to_string()))?;
+                        let memories = fresh
+                            .open_table(MEMORIES_TABLE)
+                            .map_err(|e| MemoryPayloadError::Storage(e.to_string()))?;
+                        let mut refreshed = Vec::with_capacity(absent.len());
+                        for &(raw, _) in absent {
+                            let id = MemoryId::from_raw(raw);
+                            let Some(row) = memories
+                                .get(id.to_be_bytes())
+                                .map_err(|e| MemoryPayloadError::Storage(e.to_string()))?
+                            else {
+                                continue;
+                            };
+                            let row = row.value();
+                            if !row.is_active()
+                                || row.namespace_id != namespace_id
+                                || row.space_id_bytes != space_bytes
+                            {
+                                continue;
+                            }
+                            let Some(pointer) =
+                                brain_metadata::memory_vector_pointer_get(&fresh, id)
+                                    .map_err(|e| MemoryPayloadError::Storage(e.to_string()))?
+                            else {
+                                continue;
+                            };
+                            if (pointer.sealed_under == SealedUnder::Subject)
+                                != row.subject().is_some()
+                            {
+                                continue;
+                            }
+                            refreshed.push((
+                                raw,
+                                pointer,
+                                FrameKey {
+                                    space: scope.space(),
+                                    subject: row.subject(),
+                                },
+                            ));
+                        }
+                        Ok(refreshed)
+                    },
+                )
+                .map_err(|e| SemanticError::Internal(format!("single-space frame scan: {e}")))?;
                 let frame_score_nanos = timer.nanos();
                 drop(timer);
                 score_nanos = score_nanos.saturating_add(frame_score_nanos);
@@ -1129,6 +1237,7 @@ impl BrainSemanticRetriever {
             candidates,
             resolved,
             rows_refused,
+            rows_retried_after_reclamation = frame_report.rows_retried_after_reclamation,
             frames_opened = frame_report.frames_opened,
             frames_refused = frame_report.frames_refused,
             scan_micros,

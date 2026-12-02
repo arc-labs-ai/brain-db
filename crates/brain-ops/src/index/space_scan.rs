@@ -1,7 +1,8 @@
 //! Score caller-selected rows from frames opened under explicit sealing identities.
 //!
 //! Pointers determine coverage. Returned row identities come from the authenticated
-//! frame body; unreachable frames and key refusals are skipped.
+//! frame body. Absent segments name the rows requiring fresh pointers; key refusals
+//! and other unreadable frames are counted and skipped.
 
 use std::collections::BTreeMap;
 
@@ -16,6 +17,8 @@ use super::semantic_retriever::cosine_prenorm;
 /// A failed frame read, invalid body, or inconsistent row placement or key.
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
+    #[error(transparent)]
+    Payload(#[from] brain_metadata::tables::memory_payload::MemoryPayloadError),
     #[error("cannot open frame in segment {segment} at offset {frame_offset}: {source}")]
     OpenFrame {
         segment: u64,
@@ -46,6 +49,8 @@ pub enum ScanError {
 pub enum FrameRead {
     Opened(Vec<u8>),
     Refused(FrameCryptoError),
+    /// The segment pathname is absent; its requested rows require fresh pointers.
+    AbsentSegment,
 }
 
 /// Rows removed by FORGET or erasure can remain in frames until compaction.
@@ -56,10 +61,16 @@ pub trait Liveness {
     fn is_live(&self, row_id: u128) -> bool;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScanReport {
     pub frames_opened: u64,
-    /// Frames skipped because their bytes or keys were unreachable or unreadable.
+    /// Requested (memory id, segment) pairs whose segment pathname was absent.
+    /// These rows require a fresh pointer read before recall can complete.
+    pub absent_segment_rows: Vec<(u128, u64)>,
+    /// Rows scored normally after refreshing a pointer displaced by reclamation.
+    /// This is expected reclamation work, not a fault count.
+    pub rows_retried_after_reclamation: u64,
+    /// Frames skipped because their keys refused or their bytes were unreadable.
     pub frames_refused: u64,
     /// Rows a pointer named that its frame does not hold.
     ///
@@ -136,6 +147,12 @@ where
             FrameRead::Opened(body) => {
                 report.frames_opened = report.frames_opened.saturating_add(1);
                 body
+            }
+            FrameRead::AbsentSegment => {
+                report
+                    .absent_segment_rows
+                    .extend(fetch.rows.iter().map(|(id, _)| (*id, fetch.segment)));
+                continue;
             }
             FrameRead::Refused(_) => {
                 report.frames_refused = report.frames_refused.saturating_add(1);
@@ -360,6 +377,8 @@ mod tests {
         assert_eq!(
             report,
             ScanReport {
+                absent_segment_rows: Vec::new(),
+                rows_retried_after_reclamation: 0,
                 frames_opened: 1,
                 frames_refused: 0,
                 rows_absent: 0,

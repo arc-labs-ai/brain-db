@@ -252,6 +252,8 @@ mod tests {
         assert_eq!(
             report,
             ScanReport {
+                absent_segment_rows: Vec::new(),
+                rows_retried_after_reclamation: 0,
                 frames_opened: 1,
                 frames_refused: 0,
                 rows_absent: 0,
@@ -342,6 +344,8 @@ mod tests {
         assert_eq!(
             short_report,
             ScanReport {
+                absent_segment_rows: Vec::new(),
+                rows_retried_after_reclamation: 0,
                 frames_opened: 1,
                 frames_refused: 0,
                 rows_absent: 0,
@@ -379,6 +383,8 @@ mod tests {
         assert_eq!(
             exact_report,
             ScanReport {
+                absent_segment_rows: Vec::new(),
+                rows_retried_after_reclamation: 0,
                 frames_opened: 12,
                 frames_refused: 0,
                 rows_absent: 0,
@@ -594,6 +600,8 @@ mod tests {
         assert_eq!(
             report,
             ScanReport {
+                absent_segment_rows: Vec::new(),
+                rows_retried_after_reclamation: 0,
                 frames_opened: 1,
                 frames_refused: 0,
                 rows_absent: 0,
@@ -689,6 +697,8 @@ mod tests {
         assert_eq!(
             report,
             ScanReport {
+                absent_segment_rows: Vec::new(),
+                rows_retried_after_reclamation: 0,
                 frames_opened: 3,
                 frames_refused: 1,
                 rows_absent: 0,
@@ -745,6 +755,8 @@ mod tests {
         assert_eq!(
             report,
             ScanReport {
+                absent_segment_rows: Vec::new(),
+                rows_retried_after_reclamation: 0,
                 frames_opened: 0,
                 frames_refused: 0,
                 rows_absent: 0,

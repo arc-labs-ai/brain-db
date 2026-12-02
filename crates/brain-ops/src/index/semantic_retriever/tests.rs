@@ -1057,6 +1057,299 @@ fn similarity_threshold_drops_low_scores() {
 // Single-space exact-scan lane.
 // ---------------------------------------------------------------------------
 
+/// Publish a resealed placement before retiring its old segment.
+fn relocate_test_vector(
+    metadata: &MetadataDb,
+    paths: &brain_storage::layout::SpacePaths,
+    space: SpaceId,
+    id: MemoryId,
+    vector: [f32; VECTOR_DIM],
+) {
+    use brain_metadata::{FrameCrypto, RowScope, VectorPointer};
+    use brain_storage::frames::pipeline::{FrameBinding, FrameSealer};
+    use brain_storage::frames::segment::VectorSegment;
+    use brain_storage::frames::writer::FrameKey;
+
+    let rtxn = metadata.read_txn().unwrap();
+    let old = brain_metadata::memory_vector_pointer_get(&rtxn, id)
+        .unwrap()
+        .unwrap();
+    let row = rtxn
+        .open_table(MEMORIES_TABLE)
+        .unwrap()
+        .get(id.to_be_bytes())
+        .unwrap()
+        .unwrap()
+        .value();
+    let sequence = old.segment + 1000;
+    let mut segment = VectorSegment::create_exclusive(paths, space, sequence).unwrap();
+    let crypto = FrameCrypto::new(
+        RowScope::from_bytes(ns(), space.into()),
+        metadata.subject_keys().unwrap(),
+    );
+    let body = brain_storage::frames::encode_body(&[(id.raw(), vector)]).unwrap();
+    let (nonce, sealed) = crypto
+        .seal(
+            FrameKey {
+                space,
+                subject: row.subject(),
+            },
+            FrameBinding {
+                segment: sequence,
+                frame_index: 0,
+                class: "memory_embedding",
+            },
+            &body,
+        )
+        .unwrap();
+    let offset = segment.append_sealed(&nonce, &sealed).unwrap();
+    let pointer = VectorPointer::new(sequence, offset, 0, old.sealed_under).unwrap();
+    let wtxn = metadata.write_txn().unwrap();
+    brain_metadata::memory_vector_pointer_put(&wtxn, id, pointer).unwrap();
+    wtxn.commit().unwrap();
+    assert!(VectorSegment::retire(paths, space, old.segment).unwrap());
+}
+
+#[test]
+fn retired_segment_memory_is_scored_and_returned_by_recall_with_one_retry() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let id = plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
+    register_space(&metadata, space, 1);
+    let retriever = build_retriever(stores.clone());
+    let paths = stores.namespace_paths(ns().into()).unwrap().space(space);
+    super::BEFORE_EXACT_FRAME_SCAN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            relocate_test_vector(&metadata, &paths, space, id, one_hot(0));
+        }));
+    });
+    let config = filters_for(space, vec![]);
+    let (result, events) = collect_exact_scan(|| retrieve_space(&retriever, &config, one_hot(0)));
+    assert_eq!(ids(&result), vec![id]);
+    assert_eq!(result[0].score, 1.0);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["rows_retried_after_reclamation"], "1");
+    assert_eq!(events[0]["frames_refused"], "0");
+    assert_eq!(events[0]["frames_opened"], "1");
+}
+
+#[test]
+fn fresh_pointer_to_an_absent_segment_is_typed_corruption_and_recall_fails() {
+    use brain_metadata::tables::memory_payload::MemoryPayloadError;
+    use brain_metadata::{FrameCrypto, RowScope, VectorPointer};
+    use brain_storage::frames::segment::VectorSegment;
+    use brain_storage::frames::writer::FrameKey;
+
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let id = plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
+    register_space(&metadata, space, 1);
+    let rtxn = metadata.read_txn().unwrap();
+    let old = brain_metadata::memory_vector_pointer_get(&rtxn, id)
+        .unwrap()
+        .unwrap();
+    let row = rtxn
+        .open_table(MEMORIES_TABLE)
+        .unwrap()
+        .get(id.to_be_bytes())
+        .unwrap()
+        .unwrap()
+        .value();
+    let paths = stores.namespace_paths(ns().into()).unwrap().space(space);
+    assert!(VectorSegment::retire(&paths, space, old.segment).unwrap());
+    let fresh = VectorPointer::new(
+        old.segment + 1000,
+        old.frame_offset,
+        old.row_index(),
+        old.sealed_under,
+    )
+    .unwrap();
+    let key = FrameKey {
+        space,
+        subject: row.subject(),
+    };
+    let reader = super::FrameReader::new(
+        &paths,
+        FrameCrypto::new(
+            RowScope::from_bytes(ns(), space.into()),
+            metadata.subject_keys().unwrap(),
+        ),
+        "memory_embedding",
+    );
+    let mut refreshes = 0;
+    let result = super::rescore_with_pointer_refresh(
+        &reader,
+        &super::ExactScanLiveness(std::collections::HashSet::from([id.raw()])),
+        &[(id.raw(), old, key)],
+        &one_hot(0),
+        0.0,
+        10,
+        |absent| {
+            refreshes += 1;
+            assert_eq!(absent, &[(id.raw(), old.segment)]);
+            Ok(vec![(id.raw(), fresh, key)])
+        },
+    );
+    assert_eq!(refreshes, 1);
+    assert!(
+        matches!(result, Err(super::ScanError::Payload(MemoryPayloadError::AbsentVectorSegment { memory_id, segment })) if memory_id == id && segment == fresh.segment)
+    );
+
+    let wtxn = metadata.write_txn().unwrap();
+    brain_metadata::memory_vector_pointer_put(&wtxn, id, fresh).unwrap();
+    wtxn.commit().unwrap();
+    let retriever = build_retriever(stores);
+    let config = filters_for(space, vec![]);
+    assert!(retriever
+        .brute_force_memory(&one_hot(0), &config, &config.filters.0)
+        .is_err());
+}
+
+#[test]
+fn present_segments_need_no_pointer_refresh_or_retry() {
+    use brain_metadata::{FrameCrypto, RowScope};
+    use brain_storage::frames::writer::FrameKey;
+
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let id = plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
+    register_space(&metadata, space, 1);
+    let rtxn = metadata.read_txn().unwrap();
+    let pointer = brain_metadata::memory_vector_pointer_get(&rtxn, id)
+        .unwrap()
+        .unwrap();
+    let row = rtxn
+        .open_table(MEMORIES_TABLE)
+        .unwrap()
+        .get(id.to_be_bytes())
+        .unwrap()
+        .unwrap()
+        .value();
+    let paths = stores.namespace_paths(ns().into()).unwrap().space(space);
+    let reader = super::FrameReader::new(
+        &paths,
+        FrameCrypto::new(
+            RowScope::from_bytes(ns(), space.into()),
+            metadata.subject_keys().unwrap(),
+        ),
+        "memory_embedding",
+    );
+    let (hits, report) = super::rescore_with_pointer_refresh(
+        &reader,
+        &super::ExactScanLiveness(std::collections::HashSet::from([id.raw()])),
+        &[(
+            id.raw(),
+            pointer,
+            FrameKey {
+                space,
+                subject: row.subject(),
+            },
+        )],
+        &one_hot(0),
+        0.0,
+        10,
+        |_| panic!("present segments must not read fresh pointers"),
+    )
+    .unwrap();
+    assert_eq!(hits, vec![(id.raw(), 1.0)]);
+    assert_eq!(report.rows_retried_after_reclamation, 0);
+    assert!(report.absent_segment_rows.is_empty());
+    assert_eq!(report.frames_refused, 0);
+    let retriever = build_retriever(stores);
+    let config = filters_for(space, vec![]);
+    let (result, events) = collect_exact_scan(|| retrieve_space(&retriever, &config, one_hot(0)));
+    assert_eq!(ids(&result), vec![id]);
+    assert_eq!(events[0]["rows_retried_after_reclamation"], "0");
+}
+
+#[test]
+fn memory_frame_reader_and_scan_agree_on_relocation_and_fresh_absence() {
+    use brain_metadata::memory_frames::MemoryFrameReader;
+    use brain_metadata::tables::memory_payload::MemoryPayloadError;
+    use brain_metadata::{FrameCrypto, RowScope};
+    use brain_storage::frames::segment::VectorSegment;
+    use brain_storage::frames::writer::FrameKey;
+
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let id = plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
+    let snapshot = metadata.read_txn().unwrap();
+    let stale = brain_metadata::memory_vector_pointer_get(&snapshot, id)
+        .unwrap()
+        .unwrap();
+    let row = snapshot
+        .open_table(MEMORIES_TABLE)
+        .unwrap()
+        .get(id.to_be_bytes())
+        .unwrap()
+        .unwrap()
+        .value();
+    let paths = stores.namespace_paths(ns().into()).unwrap().space(space);
+    let scope = RowScope::from_bytes(ns(), space.into());
+    let vectors = MemoryFrameReader::new(&metadata, &snapshot, scope);
+    relocate_test_vector(&metadata, &paths, space, id, one_hot(0));
+    let key = FrameKey {
+        space,
+        subject: row.subject(),
+    };
+    let reader = super::FrameReader::new(
+        &paths,
+        FrameCrypto::new(scope, metadata.subject_keys().unwrap()),
+        "memory_embedding",
+    );
+    let live = super::ExactScanLiveness(std::collections::HashSet::from([id.raw()]));
+    let refresh = |_: &[(u128, u64)]| {
+        let fresh = metadata.read_txn().unwrap();
+        let pointer = brain_metadata::memory_vector_pointer_get(&fresh, id)
+            .unwrap()
+            .unwrap();
+        Ok(vec![(id.raw(), pointer, key)])
+    };
+    assert_eq!(vectors.get(id).unwrap(), Some(one_hot(0)));
+    let (hits, report) = super::rescore_with_pointer_refresh(
+        &reader,
+        &live,
+        &[(id.raw(), stale, key)],
+        &one_hot(0),
+        0.0,
+        10,
+        refresh,
+    )
+    .unwrap();
+    assert_eq!(hits, vec![(id.raw(), 1.0)]);
+    assert_eq!(report.rows_retried_after_reclamation, 1);
+    let current = brain_metadata::memory_vector_pointer_get(&metadata.read_txn().unwrap(), id)
+        .unwrap()
+        .unwrap();
+    assert!(VectorSegment::retire(&paths, space, current.segment).unwrap());
+    let expected = MemoryPayloadError::AbsentVectorSegment {
+        memory_id: id,
+        segment: current.segment,
+    };
+    assert_eq!(vectors.get(id), Err(expected));
+    let error = super::rescore_with_pointer_refresh(
+        &reader,
+        &live,
+        &[(id.raw(), stale, key)],
+        &one_hot(0),
+        0.0,
+        10,
+        refresh,
+    )
+    .unwrap_err();
+    let super::ScanError::Payload(error) = error else {
+        panic!("fresh absence must be typed payload corruption");
+    };
+    assert_eq!(
+        error,
+        MemoryPayloadError::AbsentVectorSegment {
+            memory_id: id,
+            segment: current.segment
+        }
+    );
+    assert!(!super::vector_will_not_open(&error));
+}
+
 #[test]
 fn frame_repacking_preserves_exact_scores_and_order() {
     let (_dir, stores, metadata) = fresh_metadata();
@@ -1206,6 +1499,7 @@ fn a_destroyed_frame_key_drops_only_its_rows_and_counts_the_refusal() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["frames_refused"], "1");
     assert_eq!(events[0]["frames_opened"], "2");
+    assert_eq!(events[0]["rows_retried_after_reclamation"], "0");
     assert_eq!(events[0]["resolved"], "4");
 
     // Even a scan consisting entirely of refused rows answers in this lane.
