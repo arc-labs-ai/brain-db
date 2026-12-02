@@ -46,6 +46,8 @@ pub enum WorkerKind {
     /// tombstone-grace-then-reclaim loop on the statement side, the way
     /// slot reclamation does for memories.
     StatementReclaim,
+    /// Reclaims dead memory-frame bytes. Disabled until explicitly enabled.
+    FrameReclaim,
     /// Reclaims coined (`ImplicitFromWrite`) predicates that no live
     /// statement references any more. **Off by default** — enabled via
     /// `[workers.predicate_gc] enabled`. Closes the vocabulary side of the
@@ -154,6 +156,7 @@ impl WorkerKind {
             Self::SchemaMigration => "schema_migration",
             Self::SupersessionSweeper => "supersession_sweeper",
             Self::StatementReclaim => "statement_reclaim",
+            Self::FrameReclaim => "frame_reclaim",
             Self::PredicateGc => "predicate_gc",
             Self::AuditLogSweeper => "audit_log_sweeper",
             Self::LlmCacheSweeper => "llm_cache_sweeper",
@@ -218,6 +221,7 @@ impl WorkerConfig {
             // Off by default — like EntityGc, the operator opts in. Daily
             // cadence, bounded batch keeps each reclamation wtxn small.
             WorkerKind::StatementReclaim => (false, Duration::from_secs(86400), 256, 30_000),
+            WorkerKind::FrameReclaim => (false, Duration::from_secs(86400), 16, 30_000),
             // Off by default like the other reclaimers. The pass scans the
             // predicate table and probes the statement index per candidate,
             // so the batch is small and the cadence daily — vocabulary

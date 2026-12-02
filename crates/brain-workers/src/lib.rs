@@ -92,6 +92,7 @@ pub use workers::extractor::{
     ExtractorKnobs, ExtractorWorker, DEFAULT_EXTRACTOR_DRAIN_PER_CYCLE,
     DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE, DEFAULT_EXTRACTOR_SKIP_AUDITED,
 };
+pub use workers::frame_reclaim::FrameReclaimWorker;
 pub use workers::hnsw_maint::{
     decide_action, Action, DisabledRebuildSource, HnswMaintenanceWorker, IndexStats, RebuildSource,
     RebuildSourceError, RebuildThresholds, SnapshotFuture,

@@ -48,6 +48,122 @@ use uuid::Uuid;
 
 use crate::subscribe::EventBus;
 
+/// The gate state one space's writes and reclamation passes share.
+type SpaceGate = Arc<Mutex<FrameGateState>>;
+
+/// Per-space exclusion between concurrent frame writes and exclusive reclamation.
+#[derive(Default)]
+struct FrameLifecycleGate {
+    spaces: Mutex<HashMap<(NamespaceId, SpaceId), SpaceGate>>,
+}
+
+#[derive(Default)]
+struct FrameGateState {
+    writes: usize,
+    waiting_passes: usize,
+    passing: bool,
+    waiters: Vec<std::task::Waker>,
+}
+
+impl FrameGateState {
+    fn wait(&mut self, waker: &std::task::Waker) {
+        if !self.waiters.iter().any(|old| old.will_wake(waker)) {
+            self.waiters.push(waker.clone());
+        }
+    }
+}
+
+fn wake_frame_waiters(waiters: Vec<std::task::Waker>) {
+    for waiter in waiters {
+        waiter.wake();
+    }
+}
+
+impl FrameLifecycleGate {
+    fn space(&self, namespace: NamespaceId, space: SpaceId) -> Arc<Mutex<FrameGateState>> {
+        self.spaces
+            .lock()
+            .entry((namespace, space))
+            .or_default()
+            .clone()
+    }
+
+    async fn write(&self, namespace: NamespaceId, space: SpaceId) -> Arc<FrameWriteGuard> {
+        let state = self.space(namespace, space);
+        std::future::poll_fn(|cx| {
+            let mut state = state.lock();
+            if !state.passing && state.waiting_passes == 0 {
+                state.writes += 1;
+                std::task::Poll::Ready(())
+            } else {
+                state.wait(cx.waker());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        Arc::new(FrameWriteGuard(state))
+    }
+
+    async fn pass(&self, namespace: NamespaceId, space: SpaceId) -> FramePassGuard {
+        let state = self.space(namespace, space);
+        state.lock().waiting_passes += 1;
+        let mut guard = FramePassGuard {
+            state,
+            acquired: false,
+        };
+        std::future::poll_fn(|cx| {
+            let mut state = guard.state.lock();
+            if state.writes == 0 && !state.passing {
+                state.waiting_passes -= 1;
+                state.passing = true;
+                std::task::Poll::Ready(())
+            } else {
+                state.wait(cx.waker());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        guard.acquired = true;
+        guard
+    }
+}
+
+/// The last owner releases the write, including an outstanding blocking append.
+struct FrameWriteGuard(Arc<Mutex<FrameGateState>>);
+
+impl Drop for FrameWriteGuard {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut state = self.0.lock();
+            state.writes -= 1;
+            std::mem::take(&mut state.waiters)
+        };
+        wake_frame_waiters(waiters);
+    }
+}
+
+/// Exclusive ownership of a space's frame lifecycle until dropped.
+/// Readers and subject-key destruction are outside this gate.
+pub struct FramePassGuard {
+    state: Arc<Mutex<FrameGateState>>,
+    acquired: bool,
+}
+
+impl Drop for FramePassGuard {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut state = self.state.lock();
+            if self.acquired {
+                state.passing = false;
+            } else {
+                state.waiting_passes -= 1;
+            }
+            std::mem::take(&mut state.waiters)
+        };
+        wake_frame_waiters(waiters);
+    }
+}
+
 /// Real per-shard writer backed by `MetadataDb` + `HnswWriter`. A
 /// production writer additionally carries the WAL sink, the event bus
 /// and the derivation-worker channels; each of those is optional so a
@@ -59,11 +175,19 @@ pub struct RealWriterHandle {
     stores: brain_planner::executor::context::NamespaceStores,
     /// One exclusive memory-frame appender per namespace and space, opened through
     /// `stores.namespace_paths(namespace)?.space(space)`. Successful writes retain
-    /// their appender until this writer and any in-flight blocking stage are dropped.
+    /// their appender until a reclamation pass closes it or this writer is dropped.
     /// Failed frame stages evict their appender so staged rows cannot enter another
     /// write. Appender mutation and I/O run only on blocking workers.
     frame_appenders: Arc<Mutex<HashMap<(NamespaceId, SpaceId), FrameAppender>>>,
     frame_io: submit::FrameIo,
+    frame_lifecycle: FrameLifecycleGate,
+    #[cfg(test)]
+    frame_commit_pause: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     hnsw_writer: Mutex<HnswWriter>,
     erasure_indexes: Option<ErasureIndexes>,
     /// Per-memory lifecycle exclusion. The short mutex protects the set only;
@@ -679,6 +803,9 @@ impl RealWriterHandle {
             stores,
             frame_appenders: Arc::new(Mutex::new(HashMap::new())),
             frame_io: submit::FrameIo::Thread,
+            frame_lifecycle: FrameLifecycleGate::default(),
+            #[cfg(test)]
+            frame_commit_pause: Mutex::new(None),
             hnsw_writer: Mutex::new(hnsw_writer),
             erasure_indexes: None,
             memory_lifecycle: Mutex::new(HashSet::new()),
@@ -1813,5 +1940,73 @@ mod cursor_tests {
             "minting onto a slot the namespace still holds would hand out an \
              identifier that already names a live memory",
         );
+    }
+}
+
+impl RealWriterHandle {
+    /// Waits for all writes in this space to resolve and closes its appender.
+    /// The caller retains the returned guard through reclamation and retirement.
+    pub async fn frame_reclaim_pass(
+        &self,
+        namespace: NamespaceId,
+        space: SpaceId,
+    ) -> FramePassGuard {
+        let guard = self.frame_lifecycle.pass(namespace, space).await;
+        self.frame_appenders.lock().remove(&(namespace, space));
+        guard
+    }
+}
+
+#[cfg(test)]
+mod frame_gate_tests {
+    use super::*;
+    use futures_lite::future::poll_once;
+
+    #[tokio::test]
+    async fn waiting_pass_precedes_new_writes_and_waits_for_all_existing_writes() {
+        let gate = FrameLifecycleGate::default();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::new();
+        let first = gate.write(namespace, space).await;
+        let second = gate.write(namespace, space).await;
+        let mut pass = Box::pin(gate.pass(namespace, space));
+        assert!(poll_once(pass.as_mut()).await.is_none());
+        let mut newcomer = Box::pin(gate.write(namespace, space));
+        assert!(poll_once(newcomer.as_mut()).await.is_none());
+        drop(first);
+        assert!(poll_once(pass.as_mut()).await.is_none());
+        drop(second);
+        assert!(poll_once(newcomer.as_mut()).await.is_none());
+        let exclusive = pass.await;
+        assert!(poll_once(newcomer.as_mut()).await.is_none());
+        drop(exclusive);
+        let _write = newcomer.await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_pass_releases_its_waiting_reservation() {
+        let gate = FrameLifecycleGate::default();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::new();
+        let _write = gate.write(namespace, space).await;
+        let mut pass = Box::pin(gate.pass(namespace, space));
+        assert!(poll_once(pass.as_mut()).await.is_none());
+        drop(pass);
+        let mut newcomer = Box::pin(gate.write(namespace, space));
+        assert!(poll_once(newcomer.as_mut()).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn blocking_append_owner_keeps_a_cancelled_write_inside_the_gate() {
+        let gate = FrameLifecycleGate::default();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::new();
+        let submit = gate.write(namespace, space).await;
+        let blocking_append = submit.clone();
+        drop(submit);
+        let mut pass = Box::pin(gate.pass(namespace, space));
+        assert!(poll_once(pass.as_mut()).await.is_none());
+        drop(blocking_append);
+        let _pass = pass.await;
     }
 }

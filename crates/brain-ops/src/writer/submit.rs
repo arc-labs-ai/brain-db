@@ -392,6 +392,7 @@ impl RealWriterHandle {
         &self,
         write: &Write,
         store: &brain_planner::SharedMetadataDb,
+        frame_write: &Arc<super::FrameWriteGuard>,
     ) -> Result<Vec<(MemoryId, VectorPointer)>, WriterError> {
         let rows: Vec<_> = write
             .phases
@@ -421,8 +422,10 @@ impl RealWriterHandle {
         let store = Arc::clone(store);
         let appenders = Arc::clone(&self.frame_appenders);
         let address = (write.namespace, write.space_id);
+        let frame_write = Arc::clone(frame_write);
         self.frame_io
             .run(move || {
+                let _frame_write = frame_write;
                 let mut appenders = appenders.lock();
                 let result = (|| {
                     let appender = match appenders.entry(address) {
@@ -583,13 +586,26 @@ impl RealWriterHandle {
         // redb opens. Ack waits for each segment fsync and the tip's temp-file
         // fsync, rename and directory fsync. Published frames can become orphans
         // if HNSW or metadata fails; their rows remain counted by the tip.
-        let mut memory_frames = match self.stage_memory_frames(&write, &store).await {
+        let frame_write = self
+            .frame_lifecycle
+            .write(write.namespace, write.space_id)
+            .await;
+        let mut memory_frames = match self.stage_memory_frames(&write, &store, &frame_write).await {
             Ok(pointers) => pointers.into_iter(),
             Err(e) => {
                 record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
                 return Err(e);
             }
         };
+
+        #[cfg(test)]
+        {
+            let pause = self.frame_commit_pause.lock().take();
+            if let Some((staged, resume)) = pause {
+                let _ = staged.send(());
+                let _ = resume.await;
+            }
+        }
 
         // 4. HNSW side effects. Run before the redb wtxn opens
         // so the wtxn lifetime stays minimal and a HNSW failure
@@ -714,6 +730,8 @@ impl RealWriterHandle {
             lsn_reservation.commit();
             durable_ack
         };
+
+        drop(frame_write);
 
         // 5. Publish events (one per phase that has a wire surface).
         publish_events_for(self, &write, committed_at);
@@ -2039,6 +2057,115 @@ mod tests {
                 rows: 1
             },
         );
+    }
+
+    #[tokio::test]
+    async fn staged_write_blocks_reclaim_until_pointer_commit_resolves() {
+        let (_dir, writer) = build_writer();
+        let space = SpaceId::new();
+        let namespace = brain_core::NamespaceId::SYSTEM;
+        let (staged_tx, staged_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *writer.frame_commit_pause.lock() = Some((staged_tx, resume_rx));
+        let write = Write::from_phases(WriteId::new(), space, vec![upsert_phase(1)]);
+        let controller = async {
+            staged_rx.await.unwrap();
+            let paths = frame_paths(&writer, space);
+            let tip = brain_storage::frames::segment::read_tip(&paths).unwrap();
+            assert!(paths.vector_segment(tip.sequence).exists());
+            let store = writer.store_for(namespace).unwrap();
+            assert!(brain_metadata::memory_vector_pointer_get(
+                &store.read_txn().unwrap(),
+                MemoryId::pack(0, 1, 0),
+            )
+            .unwrap()
+            .is_none());
+            let mut pass = Box::pin(writer.frame_reclaim_pass(namespace, space));
+            assert!(futures_lite::future::poll_once(pass.as_mut())
+                .await
+                .is_none());
+            resume_tx.send(()).unwrap();
+            let _pass = pass.await;
+            let pointer = brain_metadata::memory_vector_pointer_get(
+                &store.read_txn().unwrap(),
+                MemoryId::pack(0, 1, 0),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(pointer.segment, tip.sequence);
+            let report = brain_metadata::reclaim_memory_frames(
+                &store,
+                brain_metadata::RowScope::new(namespace, space),
+                &paths,
+                store.subject_keys().unwrap(),
+            )
+            .unwrap();
+            assert!(report.refused_frame.is_none());
+            assert!(paths.vector_segment(pointer.segment).exists());
+        };
+        let (result, ()) = tokio::join!(writer.submit(write), controller);
+        result.unwrap();
+        assert_frame_vector(
+            &writer,
+            space,
+            MemoryId::pack(0, 1, 0),
+            None,
+            [0.25; VECTOR_DIM],
+        );
+    }
+
+    #[tokio::test]
+    async fn pass_does_not_block_a_write_to_another_space() {
+        let (_dir, writer) = build_writer();
+        let namespace = brain_core::NamespaceId::SYSTEM;
+        let _pass = writer.frame_reclaim_pass(namespace, SpaceId::new()).await;
+        let space = SpaceId::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            writer.submit(Write::from_phases(
+                WriteId::new(),
+                space,
+                vec![upsert_phase(1)],
+            )),
+        )
+        .await
+        .expect("another space must proceed")
+        .unwrap();
+        assert_frame_vector(
+            &writer,
+            space,
+            MemoryId::pack(0, 1, 0),
+            None,
+            [0.25; VECTOR_DIM],
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_write_releases_its_frame_gate() {
+        let (_dir, writer) = build_writer();
+        let space = SpaceId::new();
+        let missing = Phase::Tombstone {
+            target: TombstoneTarget::Memory {
+                id: MemoryId::pack(0, 999, 0),
+                mode: crate::write::phase::TombstoneMode::Hard,
+            },
+            reason: 0,
+            at_unix_nanos: 1_700_000_000_000,
+        };
+        writer
+            .submit(Write::from_phases(
+                WriteId::new(),
+                space,
+                vec![upsert_phase(1), missing],
+            ))
+            .await
+            .unwrap_err();
+        let _pass = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            writer.frame_reclaim_pass(brain_core::NamespaceId::SYSTEM, space),
+        )
+        .await
+        .expect("a failed apply must release the write entry");
     }
 
     /// Writer wired to a live question-bridge pool, with the pool handle

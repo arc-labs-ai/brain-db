@@ -28,6 +28,7 @@ pub mod entity_collect;
 pub mod entity_gc;
 pub mod extractor;
 pub mod forget_cascade;
+pub mod frame_reclaim;
 pub mod hnsw_maint;
 pub mod hype;
 pub mod idempotency_cleanup;

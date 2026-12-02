@@ -576,6 +576,8 @@ pub struct ShardSpawnConfig {
     pub causal_edge: CausalEdgeSpawnConfig,
     /// Retracted-statement GC worker knobs. Off by default.
     pub statement_reclaim: StatementReclaimSpawnConfig,
+    /// Memory-frame reclamation is disabled unless explicitly provisioned.
+    pub frame_reclaim: WorkerConfig,
     pub predicate_gc: PredicateGcSpawnConfig,
     /// Superseded-statement GC worker knobs. Off by default.
     pub supersession_sweeper: SupersessionSweeperSpawnConfig,
@@ -988,6 +990,7 @@ impl ShardSpawnConfig {
             temporal_edge: TemporalEdgeSpawnConfig::default(),
             causal_edge: CausalEdgeSpawnConfig::default(),
             statement_reclaim: StatementReclaimSpawnConfig::default(),
+            frame_reclaim: WorkerConfig::defaults_for(WorkerKind::FrameReclaim),
             predicate_gc: PredicateGcSpawnConfig::default(),
             supersession_sweeper: SupersessionSweeperSpawnConfig::default(),
             ambiguity_resolver: AmbiguityResolverSpawnConfig::default(),
@@ -3852,6 +3855,7 @@ pub fn spawn_shard(
     let temporal_edge_spawn_cfg_for_closure = cfg.temporal_edge.clone();
     let causal_edge_spawn_cfg_for_closure = cfg.causal_edge.clone();
     let statement_reclaim_spawn_cfg = cfg.statement_reclaim;
+    let frame_reclaim_spawn_cfg = cfg.frame_reclaim;
     let predicate_gc_spawn_cfg = cfg.predicate_gc;
     let supersession_sweeper_spawn_cfg = cfg.supersession_sweeper;
     let ambiguity_resolver_spawn_cfg = cfg.ambiguity_resolver;
@@ -4500,7 +4504,7 @@ pub fn spawn_shard(
             );
             let real_writer = Arc::new(real_writer);
             let _ = erasure_writer_for_closure.set(Arc::downgrade(&real_writer));
-            let writer: Arc<dyn WriterHandle> = real_writer;
+            let writer: Arc<dyn WriterHandle> = real_writer.clone();
             // Wrap the arena in `Rc<RefCell<…>>` now (rather than after WAL
             // open below) so the by-slot vector source can be built and
             // handed to the ExecutorContext here. Single-threaded executor →
@@ -5094,6 +5098,16 @@ pub fn spawn_shard(
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register StatementReclaimWorker");
+            }
+
+            // Disabled frame reclamation has no scheduled task.
+            if frame_reclaim_spawn_cfg.enabled {
+                let worker = brain_workers::FrameReclaimWorker::new(real_writer.clone())
+                    .with_config(frame_reclaim_spawn_cfg)
+                    .set_enabled(true);
+                scheduler
+                    .register(Rc::new(worker), ops.clone())
+                    .expect("register FrameReclaimWorker");
             }
 
             // PredicateGcWorker — reclaims coined (ImplicitFromWrite)
