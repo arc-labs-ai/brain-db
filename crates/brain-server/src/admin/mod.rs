@@ -8,7 +8,8 @@
 //!
 //! - **Public** (constructed via [`AdminServer::public`], bound to
 //!   `cfg.server.metrics_addr`; `config/dev.toml` binds
-//!   `127.0.0.1:9091`): `GET /healthz`, `GET /readyz`, `GET /metrics`.
+//!   `127.0.0.1:9091`): liveness at `/healthz`, readiness at `/readyz`,
+//!   and `GET /metrics`. The probes support GET and HEAD and use health JSON.
 //!   Safe to expose to load balancers and Prometheus scrapers.
 //! - **Admin** (constructed via [`AdminServer::admin`], bound to
 //!   `cfg.server.admin_addr`; `config/dev.toml` binds `127.0.0.1:9092`,
@@ -196,7 +197,7 @@ impl AdminState {
 // `Unified` listeners); they ship for production wiring.
 #[derive(Clone, Copy, Debug)]
 enum RouterKind {
-    /// `/healthz` + `/metrics`.
+    /// `/healthz`, `/readyz`, and `/metrics`.
     Public,
     /// `/v1/*`.
     Admin,
@@ -235,7 +236,7 @@ pub struct BoundAdminServer {
 }
 
 impl AdminServer {
-    /// Public listener: `/healthz` + `/metrics` only.
+    /// Public listener: `/healthz`, `/readyz`, and `/metrics`.
     // Unused in test builds (see [`RouterKind`]).
     pub fn public(
         listen_addr: SocketAddr,

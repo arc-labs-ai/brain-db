@@ -234,7 +234,7 @@ and endpoint are trusted. Both ship strict in the image:
 | Port | Surface | Exposed? |
 |---|---|---|
 | **8080** | Data plane — binary wire protocol (CBOR). SDKs connect here. | yes (`-p 8080`) |
-| **9091** | Public HTTP — `/healthz` (liveness), `/readyz` (200 once every shard serves, 503 otherwise), `/metrics`. No auth, no data. | yes (`-p 9091`) |
+| **9091** | Public HTTP — `/healthz` (liveness), `/readyz` (200 when at least one shard exists and every shard serves, 503 otherwise), `/metrics`. No auth, no data. | yes (`-p 9091`) |
 | **9092** | Admin HTTP — `/v1/*` (API-key mint/revoke, worker control, audit, snapshots, per-shard status). Stats/metrics live on the public `:9091/metrics`, not here. | **no** — loopback inside the container |
 
 The admin plane has no built-in auth beyond the operator token — it stays on
@@ -249,6 +249,48 @@ docker compose exec brain \
 To front it externally, put it behind your own token/mTLS proxy — never map
 `-p 9092` to a public interface. Full admin-op catalog + semantics:
 [`spec/17_observability/04_admin_ops.md`](spec/17_observability/04_admin_ops.md).
+
+### Health probes
+
+Both probes are served on public HTTP port **9091**. GET returns
+`Content-Type: application/health+json` and `Cache-Control: no-store`.
+HEAD returns the same status and headers for the probe, with an empty body.
+
+`GET /healthz` returns **200 OK** while the HTTP listener is serving, independent
+of shard state.
+
+```json
+{"status":"pass","version":"0","releaseId":"0.4.3","serviceId":"brain-server","description":"brain-server liveness"}
+```
+
+`GET /readyz` returns **200 OK** when at least one shard exists and every shard
+is serving. Docker and Compose use this probe for container health.
+
+```json
+{
+  "status": "pass",
+  "version": "0",
+  "releaseId": "0.4.3",
+  "serviceId": "brain-server",
+  "description": "brain-server readiness",
+  "checks": {
+    "shards:alive": [
+      {
+        "componentType": "component",
+        "observedValue": 4,
+        "observedUnit": "shards",
+        "status": "pass",
+        "time": "2026-12-02T08:00:00Z"
+      }
+    ]
+  }
+}
+```
+
+When any shard is unavailable or the node has no shards, `/readyz` returns
+**503 Service Unavailable**. The top-level `status` and the `shards:alive`
+check `status` are `"fail"`, and `output` states the cause, such as
+`"3 of 4 shards are serving"` or `"no shards"`.
 
 ---
 

@@ -36,8 +36,7 @@ services:
     environment:
       RUST_BACKTRACE: "1"
       # Operator admin secret gating the /v1/* admin plane (key mint,
-      # stats). The admin listener refuses to start without it — override
-      # the image placeholder here.
+      # stats). Required: brain-server refuses to boot without it.
       BRAIN__ADMIN__TOKEN: ${BRAIN__ADMIN__TOKEN:?set BRAIN__ADMIN__TOKEN in .env}
       # The embedding provider key. `[embedder] key_env` names this variable
       # and the server reads it at boot: it embeds frozen probe inputs, binds
@@ -65,12 +64,13 @@ services:
       # network call to the endpoint `[embedder]` names and carries no weights
       # at all.
     restart: unless-stopped
+    # /readyz gates container health on shard readiness.
     healthcheck:
       retries: 3
       timeout: 3s
       interval: 10s
       start_period: 30s
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9091/healthz"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9091/readyz"]
     stop_grace_period: 30s
 
 volumes:
