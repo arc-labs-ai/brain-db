@@ -21,7 +21,7 @@ use brain_http::body::{read_to_bytes, ResponseBody, MAX_BODY_BYTES};
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 
-use crate::admin::util::text_response;
+use crate::admin::util::error_response;
 use crate::admin::AdminState;
 
 pub async fn handle(
@@ -52,7 +52,7 @@ pub async fn handle(
             return Ok(delete::handle(id_str, &query, &state).await);
         }
     }
-    Ok(text_response(
+    Ok(error_response(
         StatusCode::NOT_FOUND,
         "snapshot route not found\n",
     ))

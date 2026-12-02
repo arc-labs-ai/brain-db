@@ -21,7 +21,7 @@ use brain_http::body::ResponseBody;
 use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
 
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 
 pub async fn get(
@@ -32,7 +32,7 @@ pub async fn get(
         Ok(body) => Ok(json_response(StatusCode::OK, body + "\n")),
         Err(e) => {
             tracing::warn!(error = %e, "machine bounds serialize failed");
-            Ok(text_response(
+            Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "bounds serialize failed\n",
             ))

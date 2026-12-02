@@ -9,15 +9,15 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 
-use crate::body::{full, ResponseBody};
+use crate::body::ResponseBody;
 use crate::error::status_for_error;
+use crate::problem::{method_not_allowed, problem};
 
 mod matcher;
 
-use matcher::{match_route, ExactSpec, MatchOutcome, PrefixSpec};
+use matcher::{allowed_methods, match_route, ExactSpec, MatchOutcome, PrefixSpec};
 
 /// A boxed async handler stored inside the router's dispatch table.
 /// One per route — exact and prefix lists hold separate `Vec`s so
@@ -149,7 +149,7 @@ where
     }
 
     /// Dispatch one request. Returns the handler's response, or a
-    /// canned 404 / 405 when no route matches.
+    /// problem 404 / 405 when no route matches.
     ///
     /// Handler errors are mapped to canonical status-code responses
     /// via [`crate::error::status_for_error`]; this method itself
@@ -173,11 +173,15 @@ where
                 MatchOutcome::Exact(i) => (self.exact_handlers[i])(req).await,
                 MatchOutcome::Prefix(i) => (self.prefix_handlers[i])(req).await,
                 MatchOutcome::MethodMismatch => {
-                    return canned(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+                    return method_not_allowed(&allowed_methods(
+                        &self.exact_specs,
+                        &self.prefix_specs,
+                        &path,
+                    ));
                 }
                 MatchOutcome::None => match &self.fallback {
                     Some(h) => h(req).await,
-                    None => return canned(StatusCode::NOT_FOUND, "not found\n"),
+                    None => return problem(StatusCode::NOT_FOUND, "no such route"),
                 },
             };
 
@@ -209,10 +213,7 @@ fn error_response(e: &crate::Error) -> Response<ResponseBody> {
     } else {
         &e.to_string()
     };
-    // Escape the message so one containing `"`, `\`, or a control char
-    // can't produce malformed JSON.
-    let body = format!("{{\"error\":\"{}\"}}\n", json_escape(message));
-    canned_json(status, &body)
+    problem(status, message)
 }
 
 fn wrap<B, H, Fut>(handler: H) -> BoxedAsyncHandler<B>
@@ -223,47 +224,11 @@ where
     Box::new(move |req| Box::pin(handler(req)))
 }
 
-fn canned(status: StatusCode, body: &str) -> Response<ResponseBody> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "text/plain; charset=utf-8")
-        .body(full(Bytes::copy_from_slice(body.as_bytes())))
-        .expect("static response always builds")
-}
-
-fn canned_json(status: StatusCode, body: &str) -> Response<ResponseBody> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json; charset=utf-8")
-        .body(full(Bytes::copy_from_slice(body.as_bytes())))
-        .expect("static response always builds")
-}
-
-/// Escape a string for embedding inside a JSON string literal. Handles the
-/// two structural characters (`"`, `\`) plus the control characters JSON
-/// forbids unescaped, so an arbitrary error `Display` can never break the
-/// surrounding document.
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::body::full;
+    use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
 
     async fn ok_handler(_req: Request<Full<Bytes>>) -> crate::Result<Response<ResponseBody>> {
@@ -361,7 +326,7 @@ mod tests {
         let r = Router::<Full<Bytes>>::new().get("/v1/down", explode);
         let (status, body) = collect(r.dispatch(req(Method::GET, "/v1/down")).await).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(body.starts_with(b"{\"error\":"));
+        assert!(body.starts_with(b"{\"type\":\"about:blank\""));
     }
 
     #[tokio::test]
@@ -381,7 +346,7 @@ mod tests {
         let text = std::str::from_utf8(&body).expect("utf8");
         assert!(!text.contains("/srv/brain/data"), "leaked path: {text}");
         assert!(!text.contains("EACCES"), "leaked io detail: {text}");
-        assert_eq!(text, "{\"error\":\"internal error\"}\n");
+        assert!(text.contains("\"detail\":\"internal error\""), "{text}");
     }
 
     #[tokio::test]
@@ -399,22 +364,16 @@ mod tests {
             text.contains("bad websocket key"),
             "client message dropped: {text}"
         );
-        assert_ne!(text, "{\"error\":\"internal error\"}\n");
-    }
-
-    #[test]
-    fn json_escape_handles_structural_chars() {
-        assert_eq!(json_escape(r#"a"b\c"#), r#"a\"b\\c"#);
-        assert_eq!(json_escape("line1\nline2\t"), "line1\\nline2\\t");
-        assert_eq!(json_escape("\u{01}"), "\\u0001");
-        assert_eq!(json_escape("plain"), "plain");
+        assert!(
+            !text.contains("internal error"),
+            "client error masked: {text}"
+        );
     }
 
     #[tokio::test]
     async fn handler_error_with_quote_produces_valid_json() {
-        // An error Display containing `"` / `\` / newline must not break
-        // out of the JSON error document. (brain-http has no JSON parser
-        // dependency, so we assert well-formedness structurally.)
+        // An error Display containing `"` / `\` / newline must stay inside
+        // the escaped `detail` string of the problem document.
         async fn explode(_req: Request<Full<Bytes>>) -> crate::Result<Response<ResponseBody>> {
             Err(crate::Error::Upgrade("say \"hi\"\nboom".to_string()))
         }
@@ -422,25 +381,30 @@ mod tests {
         let (_status, body) = collect(r.dispatch(req(Method::GET, "/v1/boom")).await).await;
         let text = std::str::from_utf8(&body).expect("utf8");
 
-        // Exactly the escaped document the dispatcher promises to emit.
         let display = crate::Error::Upgrade("say \"hi\"\nboom".to_string()).to_string();
-        let expected = format!("{{\"error\":\"{}\"}}\n", json_escape(&display));
-        assert_eq!(text, expected);
+        let detail = crate::problem::json_escape(&display);
+        assert!(text.contains(&format!("\"detail\":\"{detail}\"")), "{text}");
+        assert_eq!(text.matches('\n').count(), 1, "raw newline leaked: {text}");
+    }
 
-        // The value portion carries no raw newline and no bare quote —
-        // both would corrupt the JSON.
-        let inner = text
-            .trim_end()
-            .strip_prefix("{\"error\":\"")
-            .and_then(|s| s.strip_suffix("\"}"))
-            .expect("well-formed error envelope");
-        assert!(!inner.contains('\n'), "raw newline leaked: {text}");
-        // Every quote inside the value is backslash-escaped.
-        let bytes = inner.as_bytes();
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'"' {
-                assert!(i > 0 && bytes[i - 1] == b'\\', "bare quote at {i}: {text}");
-            }
-        }
+    #[tokio::test]
+    async fn unmatched_route_is_a_problem_document() {
+        let r = Router::<Full<Bytes>>::new();
+        let resp = r.dispatch(req(Method::GET, "/missing")).await;
+        assert_eq!(resp.headers()["content-type"], "application/problem+json");
+        let (_, body) = collect(resp).await;
+        assert!(std::str::from_utf8(&body)
+            .unwrap()
+            .contains("\"status\":404"));
+    }
+
+    #[tokio::test]
+    async fn method_mismatch_lists_allowed_methods() {
+        let r = Router::<Full<Bytes>>::new()
+            .post("/v1/snap", ok_handler)
+            .delete("/v1/snap", ok_handler);
+        let resp = r.dispatch(req(Method::GET, "/v1/snap")).await;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(resp.headers()["allow"], "DELETE, POST");
     }
 }

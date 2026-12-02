@@ -36,7 +36,7 @@ use hyper::body::{Body, Incoming};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 
 /// What the erasure and legal-hold operations need from the shard that owns
@@ -295,16 +295,16 @@ pub async fn erase(
         Ok(b) => b,
         Err(e) => return Ok(map_body_error(e)),
     };
-    let parsed: EraseBody = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "invalid JSON body: expected namespace, subject_hex, phase2_deadline_hours and optional endpoints\n")) };
+    let parsed: EraseBody = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid JSON body: expected namespace, subject_hex, phase2_deadline_hours and optional endpoints\n")) };
     let subject_bytes = match parse_16(&parsed.subject_hex) {
         Ok(v) => v,
-        Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e)),
+        Err(e) => return Ok(error_response(StatusCode::BAD_REQUEST, &e)),
     };
     if subject_bytes == [0; 16] {
-        return Ok(text_response(StatusCode::BAD_REQUEST, "the all-zero subject names the knowledge base, which has no contributing end user and which no erasure reaches\n"));
+        return Ok(error_response(StatusCode::BAD_REQUEST, "the all-zero subject names the knowledge base, which has no contributing end user and which no erasure reaches\n"));
     }
     if parsed.phase2_deadline_hours == 0 {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "phase2_deadline_hours of zero is a deadline that cannot be met\n",
         ));
@@ -313,17 +313,17 @@ pub async fn erase(
     let spaces = match eraser.spaces_holding(&parsed.namespace, subject) {
         Ok(v) => v,
         Err(EraseError::UnknownNamespace) => {
-            return Ok(text_response(StatusCode::NOT_FOUND, "unknown namespace\n"))
+            return Ok(error_response(StatusCode::NOT_FOUND, "unknown namespace\n"))
         }
         Err(e) => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("{e}\n"),
             ))
         }
     };
     if spaces.is_empty() {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::NOT_FOUND,
             "no row for this subject in this namespace\n",
         ));
@@ -335,7 +335,7 @@ pub async fn erase(
         match eraser.holds_covering(&parsed.namespace, *space, subject) {
             Ok(mut holds) => all_holds.append(&mut holds),
             Err(e) => {
-                return Ok(text_response(
+                return Ok(error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &format!("{e}\n"),
                 ))
@@ -391,7 +391,7 @@ pub async fn erase(
         }
     }
     if !any_destroyed {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!(
                 "erasure destroyed no key in any space; errors: {}\n",
@@ -427,7 +427,7 @@ pub async fn erase(
     let signed = match eraser.emit_receipt(&parsed.namespace, draft) {
         Ok(v) => v,
         Err(e) => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("keys are destroyed and the receipt could not be recorded: {e}\n"),
             ))
@@ -479,7 +479,7 @@ pub async fn holds_list(
     let namespace = match query_param(query, "namespace") {
         Some(v) if !v.is_empty() => v,
         _ => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 "missing or malformed namespace\n",
             ))
@@ -488,7 +488,7 @@ pub async fn holds_list(
     let space = match query_param(query, "space").and_then(|v| parse_16(&v).ok()) {
         Some(v) if v != [0; 16] => v,
         _ => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 "missing or malformed space\n",
             ))
@@ -502,7 +502,7 @@ pub async fn holds_list(
             })
             .unwrap_or_else(|_| "{}".into()),
         )),
-        Err(e) => Ok(text_response(
+        Err(e) => Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("{e}\n"),
         )),
@@ -530,14 +530,14 @@ pub async fn hold_set(
         Ok(b) => b,
         Err(e) => return Ok(map_body_error(e)),
     };
-    let parsed: HoldBody = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "invalid JSON body: expected namespace, space_hex, optional subject_hex, set_by and reason\n")) };
+    let parsed: HoldBody = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid JSON body: expected namespace, space_hex, optional subject_hex, set_by and reason\n")) };
     if parsed.set_by.is_empty() || parsed.reason.is_empty() {
-        return Ok(text_response(StatusCode::BAD_REQUEST, "a hold with no setter or no obligation records neither of the two things §8 requires of it\n"));
+        return Ok(error_response(StatusCode::BAD_REQUEST, "a hold with no setter or no obligation records neither of the two things §8 requires of it\n"));
     }
     let space = match parse_16(&parsed.space_hex) {
         Ok(v) if v != [0; 16] => v,
         _ => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 "missing or malformed space_hex\n",
             ))
@@ -548,7 +548,7 @@ pub async fn hold_set(
         Some(value) => match parse_16(value) {
             Ok(v) if v != [0; 16] => HoldScope::Subject(SubjectId::from_bytes(v)),
             _ => {
-                return Ok(text_response(
+                return Ok(error_response(
                     StatusCode::BAD_REQUEST,
                     "the all-zero subject names the knowledge base, which no erasure reaches\n",
                 ))
@@ -579,7 +579,7 @@ pub async fn hold_set(
             })
             .unwrap(),
         )),
-        Err(e) => Ok(text_response(
+        Err(e) => Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("{e}\n"),
         )),
@@ -602,7 +602,7 @@ pub async fn hold_release(
     let namespace = match query_param(query, "namespace") {
         Some(v) if !v.is_empty() => v,
         _ => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 "missing or malformed namespace\n",
             ))
@@ -611,7 +611,7 @@ pub async fn hold_release(
     let space = match query_param(query, "space").and_then(|v| parse_16(&v).ok()) {
         Some(v) if v != [0; 16] => v,
         _ => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 "missing or malformed space\n",
             ))
@@ -622,7 +622,7 @@ pub async fn hold_release(
         Some(v) => match parse_16(&v) {
             Ok(v) if v != [0; 16] => HoldScope::Subject(SubjectId::from_bytes(v)),
             _ => {
-                return Ok(text_response(
+                return Ok(error_response(
                     StatusCode::BAD_REQUEST,
                     "malformed subject\n",
                 ))
@@ -634,7 +634,7 @@ pub async fn hold_release(
             StatusCode::OK,
             serde_json::to_string(&HoldReleaseReply { released }).unwrap(),
         )),
-        Err(e) => Ok(text_response(
+        Err(e) => Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("{e}\n"),
         )),
@@ -671,11 +671,11 @@ where
 }
 fn map_body_error(e: brain_http::Error) -> Response<ResponseBody> {
     match e {
-        brain_http::Error::BodyTooLarge { limit, .. } => text_response(
+        brain_http::Error::BodyTooLarge { limit, .. } => error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
             &format!("request body exceeds {limit} bytes\n"),
         ),
-        _ => text_response(StatusCode::BAD_REQUEST, "failed to read request body\n"),
+        _ => error_response(StatusCode::BAD_REQUEST, "failed to read request body\n"),
     }
 }
 fn query_param(query: &str, name: &str) -> Option<String> {
@@ -716,8 +716,11 @@ fn hex32(bytes: &[u8; 16]) -> String {
 /// deployment cannot record a destruction, so it does not offer the
 /// guarantee. Never a success and never a soft delete.
 fn unavailable() -> Response<ResponseBody> {
-    let body = r#"{"error":"unavailable","detail":"no erasure driver is wired: this deployment cannot record a destruction, and an erasure it cannot honour must not be offered"}"#;
-    json_response(StatusCode::SERVICE_UNAVAILABLE, format!("{body}\n"))
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no erasure driver is wired: this deployment cannot record a destruction, \
+         and an erasure it cannot honour must not be offered",
+    )
 }
 fn now_unix_ms() -> u64 {
     SystemTime::now()

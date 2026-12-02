@@ -16,7 +16,7 @@ use crate::admin::handlers::audit::{
     encode_cursor, page_to_json, parse_params, AuditParams, ShardPos, DEFAULT_QUERY_LIMIT,
     MAX_QUERY_LIMIT,
 };
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 use crate::shard::AuditPage;
 
@@ -27,7 +27,7 @@ pub async fn query(
     let query_str = req.uri().query().unwrap_or("").to_owned();
     let params = match parse_params(&query_str, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT) {
         Ok(p) => p,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
 
     match params.shard {
@@ -45,10 +45,13 @@ async fn single_shard(
 ) -> brain_http::Result<Response<ResponseBody>> {
     let cursor = match params.cursor.as_deref().map(decode_cursor).transpose() {
         Ok(c) => c,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
     let Some(shard) = state.shards.get(shard_id) else {
-        return Ok(text_response(StatusCode::NOT_FOUND, "shard out of range\n"));
+        return Ok(error_response(
+            StatusCode::NOT_FOUND,
+            "shard out of range\n",
+        ));
     };
 
     match shard
@@ -64,7 +67,7 @@ async fn single_shard(
         }
         Err(e) => {
             warn!(error = %e, "audit query failed");
-            Ok(text_response(
+            Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "audit query failed\n",
             ))
@@ -82,7 +85,7 @@ async fn deployment_wide(
     let positions = match params.cursor.as_deref() {
         Some(raw) => match decode_compound_cursor(raw, n) {
             Ok(p) => p,
-            Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+            Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
         },
         None => vec![ShardPos::Start; n],
     };
@@ -97,7 +100,7 @@ async fn deployment_wide(
         }
         Err(e) => {
             warn!(error = %e, "audit query failed");
-            Ok(text_response(
+            Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "audit query failed\n",
             ))

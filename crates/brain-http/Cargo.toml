@@ -30,7 +30,6 @@ sse = ["dep:tokio"]
 tls = ["dep:tokio-rustls", "server"]
 
 [dependencies]
-brain-core = { path = "../brain-core" }
 
 # Wire stack — see workspace Cargo.toml comments for rationale.
 hyper = { workspace = true }

@@ -29,7 +29,7 @@ use http::{Method, Request, Response, StatusCode};
 use hyper::body::{Body, Incoming};
 use serde::{Deserialize, Serialize};
 
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 use crate::auth::hex32;
 
@@ -151,10 +151,7 @@ pub async fn handle(
         Method::POST => mint(req, state).await,
         Method::GET => list(req, state).await,
         Method::DELETE => revoke(req, state).await,
-        _ => Ok(text_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed\n",
-        )),
+        _ => Ok(brain_http::problem::method_not_allowed("DELETE, GET, POST")),
     }
 }
 
@@ -171,7 +168,7 @@ async fn mint(
     let parsed: MintBody = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 &format!("invalid JSON body: {e}\n"),
             ))
@@ -181,7 +178,7 @@ async fn mint(
     // name those surfaces cannot carry is refused here, where the operator
     // can act, rather than at the tenant's first call.
     if let Err(refused) = brain_metadata::namespace::validate_namespace_name(&parsed.namespace) {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             &format!("{refused}\n"),
         ));
@@ -189,14 +186,14 @@ async fn mint(
     let org_id = match parsed.org_id_hex.as_deref() {
         Some(s) => match parse_16(s) {
             Ok(b) => b,
-            Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
+            Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
         },
         None => [0u8; 16],
     };
     let user_id = match parsed.user_id_hex.as_deref() {
         Some(s) => match parse_16(s) {
             Ok(b) => b,
-            Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
+            Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
         },
         None => [0u8; 16],
     };
@@ -206,11 +203,11 @@ async fn mint(
         parsed.space_id_hex.as_deref(),
     ) {
         Ok(b) => b,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
     };
     let permissions = match parsed.permissions.resolve() {
         Ok(b) => b,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
     // `may_act` is only meaningful under the ACT_AS grant. Reject the two
     // incoherent shapes: a `may_act` list without ACT_AS (the allowlist
@@ -219,13 +216,13 @@ async fn mint(
     // likely mistaken, grant).
     let has_act_as = permissions & bits::ACT_AS != 0;
     if !parsed.may_act.is_empty() && !has_act_as {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "may_act is only valid together with the ACT_AS permission\n",
         ));
     }
     if has_act_as && parsed.may_act.is_empty() {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "ACT_AS grant requires a non-empty may_act allowlist\n",
         ));
@@ -235,7 +232,7 @@ async fn mint(
     // hole (the key could act for every namespace), so reject it unless the
     // operator explicitly asked for the service principal.
     if parsed.may_act.iter().any(|ns| ns == "*") && !parsed.service_principal {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "wildcard may_act = [\"*\"] is reserved for the internal gateway service \
              principal; a customer-tier key must enumerate its namespaces \
@@ -258,7 +255,7 @@ async fn mint(
     ) {
         Ok(m) => m,
         Err(e) => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("mint failed: {e}\n"),
             ))
@@ -282,19 +279,19 @@ async fn list(
         .find_map(|kv| kv.strip_prefix("space="))
         .unwrap_or("");
     if space_hex.is_empty() {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "missing ?space=<32-hex-space-id>\n",
         ));
     }
     let space_id = match parse_16(space_hex) {
         Ok(b) => b,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
     };
     let rows = match state.auth_store.list_for_space(&space_id) {
         Ok(r) => r,
         Err(e) => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("list failed: {e}\n"),
             ))
@@ -325,19 +322,19 @@ async fn revoke(
     let path = req.uri().path();
     let key_hash_hex = path.trim_start_matches("/v1/api-keys/");
     if key_hash_hex.is_empty() {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "missing key hash in path\n",
         ));
     }
     let key_hash = match parse_32(key_hash_hex) {
         Ok(b) => b,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
     };
     match state.auth_store.revoke(&key_hash) {
-        Ok(true) => Ok(text_response(StatusCode::NO_CONTENT, "")),
-        Ok(false) => Ok(text_response(StatusCode::NOT_FOUND, "key not found\n")),
-        Err(e) => Ok(text_response(
+        Ok(true) => Ok(error_response(StatusCode::NO_CONTENT, "")),
+        Ok(false) => Ok(error_response(StatusCode::NOT_FOUND, "key not found\n")),
+        Err(e) => Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("revoke failed: {e}\n"),
         )),
@@ -362,11 +359,11 @@ where
 
 fn map_body_error(e: brain_http::Error) -> Response<ResponseBody> {
     match e {
-        brain_http::Error::BodyTooLarge { limit, .. } => text_response(
+        brain_http::Error::BodyTooLarge { limit, .. } => error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
             &format!("request body exceeds {limit} bytes\n"),
         ),
-        _ => text_response(StatusCode::BAD_REQUEST, "failed to read request body\n"),
+        _ => error_response(StatusCode::BAD_REQUEST, "failed to read request body\n"),
     }
 }
 

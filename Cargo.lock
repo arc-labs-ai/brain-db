@@ -409,7 +409,6 @@ version = "0.4.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "brain-core",
  "bytes",
  "criterion",
  "futures-core",

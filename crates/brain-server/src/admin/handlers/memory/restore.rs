@@ -36,7 +36,7 @@ use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use tracing::warn;
 
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 
 pub async fn handle(
@@ -44,26 +44,23 @@ pub async fn handle(
     state: Arc<AdminState>,
 ) -> brain_http::Result<Response<ResponseBody>> {
     if req.method() != Method::POST {
-        return Ok(text_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed\n",
-        ));
+        return Ok(brain_http::problem::method_not_allowed("POST"));
     }
 
     // Path shape: /v1/memories/{id}/restore. `uri().path()` excludes the
     // query string.
     let path = req.uri().path().to_owned();
     let Some(rest) = path.strip_prefix("/v1/memories/") else {
-        return Ok(text_response(StatusCode::BAD_REQUEST, "bad memory path\n"));
+        return Ok(error_response(StatusCode::BAD_REQUEST, "bad memory path\n"));
     };
     let Some(id_str) = rest.strip_suffix("/restore") else {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "expected /v1/memories/{id}/restore\n",
         ));
     };
     if id_str.is_empty() || id_str.contains('/') {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "missing or malformed memory id in path\n",
         ));
@@ -71,7 +68,7 @@ pub async fn handle(
     let memory_id: brain_core::MemoryId = match id_str.parse::<u128>() {
         Ok(raw) => brain_core::MemoryId::from_raw(raw),
         Err(e) => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 &format!("invalid memory id `{id_str}`: {e}\n"),
             ))
@@ -81,7 +78,7 @@ pub async fn handle(
     let namespace = match namespace_param(req.uri().query().unwrap_or("")) {
         Some(ns) if !ns.is_empty() => ns,
         _ => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 "missing namespace; pass ?namespace=<name>\n",
             ))
@@ -102,7 +99,7 @@ pub async fn handle(
 
     let Some(outcome) = resolved else {
         // Every shard errored — nothing observed the memory at all.
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "memory restore failed\n",
         ));

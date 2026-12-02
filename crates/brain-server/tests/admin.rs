@@ -266,6 +266,20 @@ async fn http_send(addr: SocketAddr, method: &str, path: &str) -> (u16, String) 
     (code, body)
 }
 
+/// Unauthenticated request; returns the whole raw response, lower-cased,
+/// so header names and values can be checked.
+async fn http_raw(addr: SocketAddr, method: &str, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("send");
+    stream.flush().await.expect("flush");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read");
+    String::from_utf8_lossy(&buf).to_lowercase()
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -600,6 +614,42 @@ async fn unknown_path_returns_404() {
     let server = start_admin_only().await;
     let (code, _body) = http_get(server.admin_addr, "/unknown").await;
     assert_eq!(code, 404);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn errors_are_rfc9457_problems_with_required_headers() {
+    let server = start_admin_with_shards(1).await;
+
+    let not_found = http_raw(server.admin_addr, "GET", "/unknown").await;
+    assert!(not_found.starts_with("http/1.1 404"), "{not_found}");
+    assert!(
+        not_found.contains("content-type: application/problem+json"),
+        "{not_found}"
+    );
+    assert!(
+        not_found.contains("\"type\":\"about:blank\""),
+        "{not_found}"
+    );
+    assert!(not_found.contains("\"status\":404"), "{not_found}");
+
+    // RFC 9110 §15.5.6: a 405 names the allowed methods.
+    let wrong_method = http_raw(server.admin_addr, "POST", "/healthz").await;
+    assert!(wrong_method.starts_with("http/1.1 405"), "{wrong_method}");
+    assert!(wrong_method.contains("allow: get"), "{wrong_method}");
+
+    // RFC 9110 §11.6.1: a 401 carries a challenge.
+    let unauthorized = http_raw(server.admin_addr, "GET", "/v1/audit?by=time").await;
+    assert!(unauthorized.starts_with("http/1.1 401"), "{unauthorized}");
+    assert!(
+        unauthorized.contains("www-authenticate: bearer"),
+        "{unauthorized}"
+    );
+    assert!(
+        unauthorized.contains("application/problem+json"),
+        "{unauthorized}"
+    );
+
     server.stop().await;
 }
 

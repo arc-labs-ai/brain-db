@@ -27,7 +27,7 @@ use tracing::warn;
 
 use crate::admin::handlers::diagnostics::DEFERRED_FIELDS;
 use crate::admin::query;
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 
 pub async fn debug_snapshot(
@@ -37,10 +37,13 @@ pub async fn debug_snapshot(
     let query_str = req.uri().query().unwrap_or("").to_owned();
     let shard_id = match query::shard_required(&query_str) {
         Ok(id) => id,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
     let Some(shard) = state.shards.get(shard_id) else {
-        return Ok(text_response(StatusCode::NOT_FOUND, "shard out of range\n"));
+        return Ok(error_response(
+            StatusCode::NOT_FOUND,
+            "shard out of range\n",
+        ));
     };
     let captured_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
