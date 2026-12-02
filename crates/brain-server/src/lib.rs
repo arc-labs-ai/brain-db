@@ -474,15 +474,14 @@ mod linux_main {
     }
     use std::collections::HashMap;
     use std::process::ExitCode;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
     use std::time::Instant;
 
     use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
 
     use super::config::Config;
-    use crate::connection::{
-        ConnectionLimits, ConnectionListener, ShutdownSignal, ShutdownTrigger, Topology,
-    };
+    use crate::bootstrap::signals::{self, BootPhase, BootProgress};
+    use crate::connection::{ConnectionLimits, ConnectionListener, Topology};
     use crate::routing::RoutingTable;
     use crate::shard::{
         spawn_shard, AmbiguityResolverSpawnConfig, AutoEdgeSpawnConfig, CausalEdgeSpawnConfig,
@@ -717,31 +716,43 @@ mod linux_main {
             .thread_name("brain-conn")
             .build()
         {
-            Ok(rt) => {
-                tracing::info!(
-                    worker_threads = conn_worker_threads,
-                    shards = cfg.storage.shards(),
-                    "connection runtime sized against the cores the shards left"
-                );
-                rt
-            }
+            Ok(rt) => rt,
             Err(e) => {
                 tracing::error!(error = %e, "failed to build Tokio runtime");
                 return ExitCode::FAILURE;
             }
         };
+        let progress = Arc::new(BootProgress::new());
+        let shutdown = signals::install(runtime.handle(), progress.clone());
+        tracing::info!(
+            worker_threads = conn_worker_threads,
+            shards = cfg.storage.shards(),
+            "connection runtime sized against the cores the shards left"
+        );
 
         let tuning = cfg.extractors.classifier.clone();
-        let (embedder, classifier) = runtime.block_on(async {
+        let embedder_config = cfg.embedder.clone();
+        let data_dir = cfg.storage.data_dir.clone();
+        let models = runtime.block_on(async {
             let classifier = tokio::task::spawn_blocking(move || load_classifier(&tuning));
-            tokio::join!(
-                build_dispatcher(&cfg.embedder, &cfg.storage.data_dir, embed_cache),
-                classifier,
-            )
+            let embedder = tokio::spawn(async move {
+                build_dispatcher(&embedder_config, &data_dir, embed_cache).await
+            });
+            tokio::select! {
+                biased;
+                () = shutdown.requested() => None,
+                models = async { tokio::join!(embedder, classifier) } => Some(models),
+            }
         });
+        let Some((embedder, classifier)) = models.filter(|_| !shutdown.is_requested()) else {
+            // A stop request ends the boot without waiting for either model load.
+            runtime.shutdown_background();
+            log_stopped(shutdown.started_at(), progress.current());
+            return ExitCode::SUCCESS;
+        };
         let embedder = match embedder {
-            Ok(embedder) => Some(embedder),
-            Err(e) => {
+            Ok(Ok(embedder)) => Some(embedder),
+            Ok(Err(e)) => {
                 eprintln!("error: failed to initialise embedder: {e}");
                 eprintln!(
                     "brain-server embeds through one OpenAI-compatible endpoint, declared \
@@ -752,6 +763,14 @@ mod linux_main {
                 eprintln!("  model    = \"text-embedding-3-small\"");
                 eprintln!("  key_env  = \"BRAIN_EMBED_OPENAI_KEY\"   # or key_file");
                 None
+            }
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    failure = "embedder load task failed",
+                    "refusing to start"
+                );
+                return ExitCode::FAILURE;
             }
         };
 
@@ -778,6 +797,7 @@ mod linux_main {
         // namespace's store audited against it, before any shard spawns, so a
         // deployment that cannot open what it holds stops here with a reason
         // rather than per write later.
+        progress.enter(BootPhase::Storage);
         let credentials = match open_credential_store(&cfg) {
             Ok(c) => c,
             Err(detail) => {
@@ -819,10 +839,15 @@ mod linux_main {
                 return ExitCode::FAILURE;
             }
         };
+        if shutdown.is_requested() {
+            log_stopped(shutdown.started_at(), progress.current());
+            return ExitCode::SUCCESS;
+        }
 
         // Spawn one Glommio shard per `cfg.storage.shard_count`,
         // then build a `Topology` (shards + `RoutingTable` + `ServerCapabilities`)
         // and feed it into the `ConnectionListener`.
+        progress.enter(BootPhase::Shards);
         let (shards, joiners) = match spawn_shards(
             &cfg,
             &summarizer,
@@ -835,6 +860,16 @@ mod linux_main {
             Err(rc) => return rc,
         };
         let shards = Arc::new(shards);
+        if shutdown.is_requested() {
+            let shard_rc = crate::shutdown::graceful_shutdown_shards(
+                shards,
+                joiners,
+                crate::shutdown::DEFAULT_SHARD_DRAIN_BUDGET,
+            );
+            log_stopped(shutdown.started_at(), progress.current());
+            return shard_rc;
+        }
+        progress.enter(BootPhase::Listeners);
 
         // Publish the routing table via `ArcSwap` so a
         // future admin RPC can hot-reload it without restarting
@@ -906,7 +941,8 @@ mod linux_main {
             auth_store,
         };
 
-        let (rc, shutdown_started) = runtime.block_on(async move {
+        let shutdown = &shutdown;
+        let (rc, stopped_phase) = runtime.block_on(async move {
             // Attach the OpenTelemetry exporter now that we're inside the
             // Tokio runtime — its OTLP batch processor spawns a background
             // task here. Held for the whole serving block so buffered spans
@@ -914,9 +950,7 @@ mod linux_main {
             let _otel_provider =
                 log_handle.attach_otel(&cfg.monitoring.logging, &cfg.monitoring.tracing);
 
-            let (trigger, signal) = ShutdownSignal::channel();
-            let shutdown_clock = Arc::new(OnceLock::new());
-            spawn_signal_listener(trigger, shutdown_clock.clone());
+            let signal = shutdown.signal();
 
             let tls = match build_tls(&cfg) {
                 Ok(t) => t,
@@ -952,6 +986,9 @@ mod linux_main {
                 admin_state.clone(),
                 signal.clone(),
             );
+            if shutdown.is_requested() {
+                return (ExitCode::SUCCESS, Some(progress.current()));
+            }
             let (metrics_addr, public_handle) = match public.bind().await {
                 Ok(bound) => {
                     let addr = bound.local_addr();
@@ -1008,19 +1045,23 @@ mod linux_main {
             // brings them both down.
             let listener_handle = tokio::spawn(async move { bound.serve().await });
 
-            tracing::info!(
-                version = super::VERSION,
-                commit = super::GIT_COMMIT,
-                shards = cfg.storage.shards(),
-                %data_addr,
-                %metrics_addr,
-                %admin_addr,
-                boot_ms = boot_started.elapsed().as_millis() as u64,
-                "brain-server ready"
-            );
+            if !shutdown.is_requested() {
+                progress.enter(BootPhase::Serving);
+                tracing::info!(
+                    version = super::VERSION,
+                    commit = super::GIT_COMMIT,
+                    shards = cfg.storage.shards(),
+                    %data_addr,
+                    %metrics_addr,
+                    %admin_addr,
+                    boot_ms = boot_started.elapsed().as_millis() as u64,
+                    "brain-server ready"
+                );
+            }
 
             let listener_result = listener_handle.await;
-            let shutdown_started = *shutdown_clock.get_or_init(Instant::now);
+            // Without a signal, shutdown timing starts when the data listener ends.
+            let _ = shutdown.started_at();
             let serve_rc = match listener_result {
                 Ok(Ok(addr)) => {
                     tracing::debug!(addr = %addr, "connection listener drained");
@@ -1056,7 +1097,7 @@ mod linux_main {
                 .into_iter()
                 .find(|rc| *rc != ExitCode::SUCCESS)
                 .unwrap_or(ExitCode::SUCCESS);
-            (rc, Some(shutdown_started))
+            (rc, Some(progress.current()))
         });
 
         // Outside the Tokio runtime: close every shard's
@@ -1068,11 +1109,8 @@ mod linux_main {
             crate::shutdown::DEFAULT_SHARD_DRAIN_BUDGET,
         );
 
-        if let Some(started) = shutdown_started {
-            tracing::info!(
-                shutdown_ms = started.elapsed().as_millis() as u64,
-                "brain-server stopped"
-            );
+        if let Some(phase) = stopped_phase {
+            log_stopped(shutdown.started_at(), phase);
         }
 
         if rc == ExitCode::SUCCESS {
@@ -1080,6 +1118,14 @@ mod linux_main {
         } else {
             rc
         }
+    }
+
+    fn log_stopped(started: Instant, phase: BootPhase) {
+        tracing::info!(
+            shutdown_ms = started.elapsed().as_millis() as u64,
+            phase = phase.as_str(),
+            "brain-server stopped"
+        );
     }
 
     /// Spawn one shard per `cfg.storage.shard_count`. Returns the
@@ -1439,48 +1485,6 @@ mod linux_main {
                 ExitCode::FAILURE
             }
         }
-    }
-
-    fn spawn_signal_listener(trigger: ShutdownTrigger, shutdown_started: Arc<OnceLock<Instant>>) {
-        tokio::spawn(async move {
-            // Handle both SIGINT (ctrl-c) and SIGTERM.
-            // SIGTERM is what process supervisors (systemd, k8s, docker
-            // stop) send first; SIGKILL follows if we don't exit fast.
-            // We install SIGTERM via tokio::signal::unix; if that
-            // fails (rare — restricted containers / non-Linux
-            // libc), fall back to SIGINT-only.
-            use tokio::signal::unix::{signal, SignalKind};
-            let sigterm_result = signal(SignalKind::terminate());
-            match sigterm_result {
-                Ok(mut sigterm) => {
-                    tokio::select! {
-                        r = tokio::signal::ctrl_c() => {
-                            if let Err(e) = r {
-                                tracing::error!(error = %e, "ctrl_c handler failed");
-                            } else {
-                                tracing::debug!("SIGINT received; signalling shutdown");
-                            }
-                        }
-                        _ = sigterm.recv() => {
-                            tracing::debug!("SIGTERM received; signalling shutdown");
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "SIGTERM handler install failed; SIGINT-only",
-                    );
-                    if let Err(e) = tokio::signal::ctrl_c().await {
-                        tracing::error!(error = %e, "ctrl_c handler failed");
-                    } else {
-                        tracing::debug!("SIGINT received; signalling shutdown");
-                    }
-                }
-            }
-            shutdown_started.get_or_init(Instant::now);
-            trigger.signal();
-        });
     }
 
     fn build_tls(
