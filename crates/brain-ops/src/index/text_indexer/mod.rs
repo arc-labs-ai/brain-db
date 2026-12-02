@@ -24,7 +24,6 @@
 
 pub mod memory;
 pub mod rebuild;
-pub mod space_scope;
 pub mod statement;
 pub mod writer_heap;
 
