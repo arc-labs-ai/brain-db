@@ -140,9 +140,9 @@ impl VectorSegment {
     ///
     /// The caller retires only segments that no committed pointer names, after
     /// committing any replacement pointers, and serializes retirement with users
-    /// of this pathname. An absent segment
-    /// returns false; its directory is still synced when present to make retries
-    /// durable after an earlier unlink whose directory sync failed.
+    /// of this pathname. An absent segment returns false after syncing its
+    /// directory when present. A directory sync error can leave the segment
+    /// absent. Calling this method again with the same sequence retries the sync.
     pub fn retire(
         paths: &SpacePaths,
         _space: SpaceId,

@@ -202,6 +202,9 @@ struct Group {
 /// A failed publication or commit can leave a replacement for the next pass.
 /// After any such error the caller must reopen its appender. A successful clean
 /// retry preserves the tip and active bytes and retires any obsolete segments.
+/// Each retirement phase syncs the vector directory when present, including
+/// when the scan finds no obsolete segments. This retries any failed directory
+/// sync after an earlier unlink. A sync error fails the pass.
 pub fn reclaim_memory_frames(
     db: &MetadataDb,
     scope: RowScope,
@@ -271,8 +274,40 @@ fn reclaim_bounded_with_hook(
     keys: &dyn SubjectDataKeys,
     frame_ceiling: usize,
     cursor: Option<ReclaimCursor>,
-    mut hook: impl FnMut(Stage),
+    hook: impl FnMut(Stage),
 ) -> Result<ReclaimReport, ReclaimError> {
+    reclaim_bounded_with_hooks(
+        db,
+        scope,
+        paths,
+        keys,
+        frame_ceiling,
+        cursor,
+        ReclaimHooks {
+            stage: hook,
+            sync_directory: fs::File::sync_all,
+        },
+    )
+}
+
+struct ReclaimHooks<H> {
+    stage: H,
+    sync_directory: fn(&fs::File) -> io::Result<()>,
+}
+
+fn reclaim_bounded_with_hooks(
+    db: &MetadataDb,
+    scope: RowScope,
+    paths: &SpacePaths,
+    keys: &dyn SubjectDataKeys,
+    frame_ceiling: usize,
+    cursor: Option<ReclaimCursor>,
+    hooks: ReclaimHooks<impl FnMut(Stage)>,
+) -> Result<ReclaimReport, ReclaimError> {
+    let ReclaimHooks {
+        stage: mut hook,
+        sync_directory,
+    } = hooks;
     if frame_ceiling == 0 {
         return Ok(ReclaimReport {
             restart_required: cursor.as_ref().is_some_and(|cursor| cursor.refused),
@@ -513,12 +548,12 @@ fn reclaim_bounded_with_hook(
         report.compaction = CompactionReport::default();
         retire_below(
             paths,
-            scope,
             &sequences,
             tip.sequence,
             &retained,
             &BTreeSet::new(),
             &mut report,
+            sync_directory,
         )?;
         drop(wtxn);
         report.space_complete = cursor.segments.is_empty() && !cursor.refused;
@@ -589,12 +624,12 @@ fn reclaim_bounded_with_hook(
     now_referenced.extend(cursor.segments.iter().copied());
     retire_below(
         paths,
-        scope,
         &sequences,
         sequence,
         &now_referenced,
         &referenced,
         &mut report,
+        sync_directory,
     )?;
     report.space_complete = cursor.segments.is_empty()
         && !cursor.refused
@@ -776,22 +811,35 @@ fn add_report(total: &mut CompactionReport, next: CompactionReport) {
 
 fn retire_below(
     paths: &SpacePaths,
-    scope: RowScope,
     sequences: &[u64],
     active: u64,
     referenced: &BTreeSet<u64>,
     superseded: &BTreeSet<u64>,
     report: &mut ReclaimReport,
+    sync_directory: fn(&fs::File) -> io::Result<()>,
 ) -> Result<(), ReclaimError> {
+    let retired_before = report.segments_retired.len();
     for &sequence in sequences {
         if sequence >= active || referenced.contains(&sequence) {
             continue;
         }
         if superseded.contains(&sequence) {
             report.segments_superseded_pending_retirement.push(sequence);
-        } else if VectorSegment::retire(paths, scope.space(), sequence)? {
-            report.segments_retired.push(sequence);
+            continue;
         }
+        match fs::remove_file(paths.vector_segment(sequence)) {
+            Ok(()) => report.segments_retired.push(sequence),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(SegmentError::from(error).into()),
+        }
+    }
+
+    match fs::File::open(paths.vectors()) {
+        Ok(directory) => sync_directory(&directory).map_err(SegmentError::from)?,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && report.segments_retired.len() == retired_before => {}
+        Err(error) => return Err(SegmentError::from(error).into()),
     }
     Ok(())
 }
@@ -1517,6 +1565,51 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_retries_failed_retirement_sync_after_unlinked_segment_disappears() {
+        let f = Fixture::new();
+        f.add_frame(None, &[1]);
+        f.add_frame(None, &[2]);
+        f.forget(2, true);
+        let first = f.reclaim();
+        assert_eq!(first.segments_superseded_pending_retirement, vec![0]);
+
+        let obsolete = f.paths.vector_segment(0);
+        let active = f.paths.vector_segment(first.active_sequence);
+        let active_bytes = fs::read(&active).unwrap();
+        let tip_bytes = fs::read(f.paths.tip()).unwrap();
+        assert!(obsolete.exists());
+
+        for _ in 0..2 {
+            let error = reclaim_bounded_with_hooks(
+                &f.db,
+                f.scope,
+                &f.paths,
+                &f.keys,
+                usize::MAX,
+                None,
+                ReclaimHooks {
+                    stage: |_| {},
+                    sync_directory: |_| Err(io::Error::other("injected retirement sync failure")),
+                },
+            )
+            .unwrap_err();
+            let ReclaimError::Segment(SegmentError::Io(cause)) = error else {
+                panic!("expected a retirement sync error, got {error:?}");
+            };
+            assert_eq!(cause.to_string(), "injected retirement sync failure");
+            assert!(!obsolete.exists());
+        }
+
+        let retry = f.reclaim();
+        assert!(retry.space_complete);
+        assert!(retry.segments_retired.is_empty());
+        assert!(retry.segments_superseded_pending_retirement.is_empty());
+        assert_eq!(fs::read(f.paths.tip()).unwrap(), tip_bytes);
+        assert_eq!(fs::read(active).unwrap(), active_bytes);
+        f.assert_vector(1);
+    }
+
+    #[test]
     fn retirement_preserves_live_pointer_target_and_unreferenced_tip_across_two_passes() {
         let f = Fixture::new();
         f.add_frame(None, &[1]);
@@ -1536,12 +1629,12 @@ mod tests {
             let mut report = ReclaimReport::default();
             retire_below(
                 &f.paths,
-                f.scope,
                 &sequences(&f.paths).unwrap(),
                 tip.sequence,
                 &referenced,
                 &BTreeSet::new(),
                 &mut report,
+                fs::File::sync_all,
             )
             .unwrap();
             assert_eq!(
