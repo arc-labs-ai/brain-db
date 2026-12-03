@@ -244,16 +244,25 @@ structurally rather than by a lock — a redb write transaction contains no
 ### The write path
 
 The shard writer reserves pending-index capacity for the whole memory write
-batch before appending to the WAL. If the pending tier cannot fit the
-reservation, the writer returns a retryable overload status (`0x0091`) before
-appending anything. The lexical hand-off enqueues work and can apply
-backpressure before the acknowledgement.
+batch before appending to the WAL. `hnsw.pending_capacity` defaults to 1,024
+slots per shard and has a minimum of 1,000 slots per shard.
+
+- If the batch needs more slots than the shard's total pending-index capacity,
+  the writer returns `InvalidRequest`. Split the batch into smaller batches.
+- If the batch fits within total capacity but the pending tier has too few
+  free slots, the writer returns `Overloaded` (`0x0091`). Retry later.
+
+Both refusals occur before WAL append and leave no changes from the rejected
+write batch. For an admitted batch, the lexical hand-off enqueues work and can
+apply backpressure before the acknowledgement.
 
 ```mermaid
 flowchart TB
     C["client — ENCODE text"] --> W["shard writer"]
     W --> R["reserve pending-index capacity"]
-    R -->|capacity unavailable| O["retryable overload"]
+    R -->|needs more than total capacity| I["InvalidRequest — split the batch"]
+    R -->|fits total capacity but too few free slots| O["Overloaded 0x0091 — retry later"]
+    I --> C
     O --> C
 
     subgraph ACK["inside the ack"]
