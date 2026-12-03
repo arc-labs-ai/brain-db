@@ -118,7 +118,7 @@ async fn cleanup_search_aids(ctx: &OpsContext, memory_id: MemoryId, mode: Forget
             .await;
     }
 
-    delete_hype_vectors(ctx, memory_id).await;
+    let _ = delete_hype_vectors(ctx, ctx.executor.caller_namespace, memory_id).await;
 }
 
 fn hex_short(bytes: &[u8; 16]) -> String {

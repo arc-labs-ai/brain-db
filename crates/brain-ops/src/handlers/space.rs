@@ -169,15 +169,21 @@ fn build_write(request_id: &[u8; 16], ctx: &OpsContext, phase: Phase, domain: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
     use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, SharedHnsw};
+    use brain_metadata::tables::memory::{
+        flags, space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+    };
     use brain_metadata::tables::session::{
         session_range_bounds, session_scope_range_bounds, SESSIONS_TABLE, SESSION_BY_SCOPE_TABLE,
     };
     use brain_metadata::tables::space::{space_key, SPACES_TABLE};
     use brain_metadata::MetadataDb;
     use brain_planner::SharedMetadataDb;
+    use futures_lite::future::poll_once;
     use std::sync::Arc;
+    use std::time::Duration;
 
     struct MockDispatcher;
 
@@ -227,14 +233,23 @@ mod tests {
             wtxn.commit().expect("registry commit");
         }
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
-        let executor = crate::test_support::keyed_executor_for_tests(
-            Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-            shared,
+        let stores = crate::test_support::keyed_stores_for_tests(metadata.clone(), dir.path());
+        let cleanup = Arc::new(crate::handlers::HypeCleanup::new());
+        let writer = Arc::new(crate::RealWriterHandle::new_with_hype_cleanup(
+            stores.clone(),
             hnsw_writer,
-            metadata.clone(),
-            dir.path(),
+            cleanup.clone(),
+        ));
+        let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
+        let executor = crate::test_support::executor_sharing_stores(
+            embedder.clone(),
+            shared.clone(),
+            stores.clone(),
+            writer,
         );
-        let ctx = crate::test_support::ops_context_for_tests(executor, dir.path());
+        let (lexical, semantic, graph) =
+            crate::test_support::retrievers_for_tests(dir.path(), embedder, shared, stores);
+        let ctx = OpsContext::new_with_hype_cleanup(executor, lexical, semantic, graph, cleanup);
         (dir, ctx, metadata)
     }
 
@@ -661,70 +676,208 @@ mod tests {
         );
     }
 
-    /// The echoed memory count is the number the erase actually removed.
+    fn seed_purge_memories(store: &MetadataDb, space: [u8; 16]) -> [MemoryId; 3] {
+        let ids = [500, 501, 502].map(|slot| MemoryId::pack(1, slot, 1));
+        let wtxn = store.write_txn().expect("write txn");
+        let aids = store.aids().expect("aid cache");
+        let aid_txn = aids.write_txn().expect("write aids");
+        for (index, &id) in ids.iter().enumerate() {
+            let row = MemoryMetadata::new_active(
+                id,
+                NamespaceId::from(1),
+                SpaceId::from(space),
+                SessionId::DEFAULT,
+                500 + index as u64,
+                1,
+                None,
+                brain_core::TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0xAB; 16],
+                0.5,
+                4,
+                1,
+            );
+            wtxn.open_table(MEMORIES_TABLE)
+                .expect("memories")
+                .insert(&id.to_be_bytes(), &row)
+                .expect("memory row");
+            wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
+                .expect("timeline")
+                .insert(
+                    space_timeline_key(1, space, 1, 0, id.to_be_bytes()).as_slice(),
+                    &(),
+                )
+                .expect("timeline row");
+            brain_metadata::hype_vector_put(&aid_txn, id, 0, &[0.5; VECTOR_DIM])
+                .expect("question vector");
+        }
+        aid_txn.commit().expect("commit aids");
+        wtxn.commit().expect("commit memories");
+        ids
+    }
+
+    fn purge_memory_present(store: &MetadataDb, id: MemoryId) -> bool {
+        store
+            .read_txn()
+            .expect("read txn")
+            .open_table(MEMORIES_TABLE)
+            .expect("memories")
+            .get(id.to_be_bytes())
+            .expect("memory row")
+            .is_some()
+    }
+
     #[tokio::test]
     async fn delete_reports_the_memory_count_the_erase_removed() {
-        use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-        use brain_metadata::tables::memory::{
-            space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
-        };
-        use redb::ReadableTableMetadata;
+        let (_dir, ctx, _metadata) = build_ctx();
+        let ctx = as_caller(&ctx, 1, "doomed");
+        handle_space_create(create_req(), &ctx)
+            .await
+            .expect("create");
+        let space = space_id(1, "doomed");
+        let ids = seed_purge_memories(&tenant_store_of(&ctx, 1), space);
+
+        let response = handle_space_delete(delete_req(), &ctx)
+            .await
+            .expect("delete");
+        assert!(response.existed);
+        assert_eq!(response.memories_forgotten, ids.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn delete_waits_for_held_hype_admission_before_any_apply() {
+        let (_dir, ctx, _metadata) = build_ctx();
+        let ctx = as_caller(&ctx, 1, "doomed");
+        handle_space_create(create_req(), &ctx)
+            .await
+            .expect("create");
+        let space = space_id(1, "doomed");
+        let store = tenant_store_of(&ctx, 1);
+        let ids = seed_purge_memories(&store, space);
+        let aids = store.aids().expect("aid cache");
+
+        let writer = real_writer_handle(&ctx).expect("writer");
+        let fence = writer.hype_cleanup().restore_fence().await;
+        let mut delete = std::pin::pin!(handle_space_delete(delete_req(), &ctx));
+        assert!(poll_once(delete.as_mut()).await.is_none());
+        assert!(space_row_present(&ctx, 1, space));
+        assert!(space_key_live(&ctx, 1, space));
+        for id in ids {
+            assert!(purge_memory_present(&store, id));
+            assert!(brain_metadata::hype_has_vectors(&aids.read_txn().unwrap(), id).unwrap());
+        }
+
+        drop(fence);
+        let response = tokio::time::timeout(Duration::from_secs(5), delete)
+            .await
+            .expect("purge finishes")
+            .expect("delete");
+        assert!(response.existed);
+        assert!(!space_row_present(&ctx, 1, space));
+        assert!(!space_key_live(&ctx, 1, space));
+        for id in ids {
+            assert!(!purge_memory_present(&store, id));
+            assert!(!brain_metadata::hype_has_vectors(&aids.read_txn().unwrap(), id).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_reports_aid_storage_failure_without_acknowledging_purge() {
+        use brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE;
+        use brain_planner::{ExecError, WriterError};
 
         let (_dir, ctx, _metadata) = build_ctx();
         let ctx = as_caller(&ctx, 1, "doomed");
         handle_space_create(create_req(), &ctx)
             .await
             .expect("create");
-
         let space = space_id(1, "doomed");
-        {
-            let store = tenant_store_of(&ctx, 1);
-            let wtxn = store.write_txn().expect("write txn");
-            for slot in 0..3u64 {
-                let id = MemoryId::pack(1, 500 + slot, 1);
-                let row = MemoryMetadata::new_active(
-                    id,
-                    NamespaceId::from(1),
-                    SpaceId::from(space),
-                    SessionId::DEFAULT,
-                    500 + slot,
-                    1,
-                    None,
-                    brain_core::TrustTier::Observed,
-                    MemoryKind::Episodic,
-                    [0xAB; 16],
-                    0.5,
-                    4,
-                    1,
-                );
-                wtxn.open_table(MEMORIES_TABLE)
-                    .expect("memories")
-                    .insert(&id.to_be_bytes(), &row)
-                    .expect("memory row");
-                wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-                    .expect("timeline")
-                    .insert(
-                        space_timeline_key(1, space, 1, 0, id.to_be_bytes()).as_slice(),
-                        &(),
-                    )
-                    .expect("timeline row");
-            }
-            wtxn.commit().expect("commit memories");
-        }
-
-        let response = handle_space_delete(delete_req(), &ctx)
-            .await
-            .expect("delete");
-        assert!(response.existed);
-        assert_eq!(response.memories_forgotten, 3);
         let store = tenant_store_of(&ctx, 1);
-        let rtxn = store.read_txn().expect("read txn");
-        let memories = rtxn.open_table(MEMORIES_TABLE).expect("memories");
-        assert_eq!(
-            memories.len().expect("len"),
-            0,
-            "the erased space's memories survived"
-        );
+        let ids = seed_purge_memories(&store, space);
+        let aids = store.aids().expect("aid cache");
+        let wtxn = aids.write_txn().expect("write aids");
+        let inner = wtxn.inner();
+        assert!(inner.delete_table(HYPE_QUESTION_VECTORS_TABLE).unwrap());
+        let incompatible = redb::TableDefinition::<[u8; 16], [u8; 1]>::new("hype_question_vectors");
+        inner
+            .open_table(incompatible)
+            .unwrap()
+            .insert(&[0; 16], &[0])
+            .unwrap();
+        wtxn.commit().expect("commit incompatible aid schema");
+
+        let error = handle_space_delete(delete_req(), &ctx)
+            .await
+            .expect_err("purge fails");
+        assert!(matches!(
+            error,
+            OpError::ExecError(ExecError::WriterFailed(WriterError::Internal(message)))
+                if message.contains("space_delete") && message.contains("hype vectors")
+        ));
+        assert!(space_row_present(&ctx, 1, space));
+        assert!(!space_key_live(&ctx, 1, space));
+        for id in ids {
+            assert!(purge_memory_present(&store, id));
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_allows_queued_frame_reclaim_to_pass_while_restore_holds_admission() {
+        use crate::handlers::restore::{handle_admin_restore, AdminRestoreOutcome};
+        use redb::ReadableTable;
+
+        let (_dir, ctx, _metadata) = build_ctx();
+        let ctx = as_caller(&ctx, 1, "doomed");
+        handle_space_create(create_req(), &ctx)
+            .await
+            .expect("create");
+        let space = space_id(1, "doomed");
+        let store = tenant_store_of(&ctx, 1);
+        let [id, ..] = seed_purge_memories(&store, space);
+        let wtxn = store.write_txn().expect("write txn");
+        {
+            let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            let mut row = table.get(id.to_be_bytes()).unwrap().unwrap().value();
+            row.flags &= !flags::ACTIVE;
+            row.tombstoned_at_unix_nanos = Some(10);
+            table.insert(id.to_be_bytes(), row).unwrap();
+        }
+        wtxn.commit().expect("commit tombstone");
+
+        let writer = real_writer_handle(&ctx).expect("writer");
+        let namespace = NamespaceId::from(1);
+        let space = SpaceId::from(space);
+        let initial_pass = writer.frame_reclaim_pass(namespace, space).await;
+        let mut restore = std::pin::pin!(handle_admin_restore(&ctx, id, "ns1", 100, 20));
+        assert!(poll_once(restore.as_mut()).await.is_none());
+        drop(initial_pass);
+
+        let mut delete = std::pin::pin!(handle_space_delete(delete_req(), &ctx));
+        assert!(poll_once(delete.as_mut()).await.is_none());
+        let mut reclaim = std::pin::pin!(writer.frame_reclaim_pass(namespace, space));
+        let pass = poll_once(reclaim.as_mut())
+            .await
+            .expect("purge must wait for admission before taking the frame gate");
+        let mut queued_reclaim = std::pin::pin!(writer.frame_reclaim_pass(namespace, space));
+        assert!(poll_once(queued_reclaim.as_mut()).await.is_none());
+        assert!(poll_once(restore.as_mut()).await.is_none());
+        assert!(poll_once(delete.as_mut()).await.is_none());
+        drop(pass);
+        let queued_pass = poll_once(queued_reclaim.as_mut())
+            .await
+            .expect("queued frame reclaim gets the gate before RESTORE");
+        assert!(poll_once(restore.as_mut()).await.is_none());
+        drop(queued_pass);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(
+                restore.await.expect("restore"),
+                AdminRestoreOutcome::Restored
+            );
+            assert!(delete.await.expect("delete").existed);
+        })
+        .await
+        .expect("restore and purge finish after frame reclaim");
     }
 
     /// Repeating a delete reports that the already-removed space is absent.

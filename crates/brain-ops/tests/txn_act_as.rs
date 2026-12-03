@@ -30,12 +30,13 @@ use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
+use brain_metadata::aids::hype::{hype_has_vectors, hype_vector_put};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
-use brain_ops::test_support::{run_in_glommio, single_body};
+use brain_ops::test_support::{run_in_glommio, single_body, tenant_store_for};
 use brain_ops::{dispatch, DispatchOutcome, OpsContext, RequestCaller};
 use brain_planner::SharedMetadataDb;
-use brain_protocol::envelope::request::{EncodeRequest, RequestBody};
+use brain_protocol::envelope::request::{EncodeRequest, ForgetMode, ForgetRequest, RequestBody};
 use brain_protocol::envelope::response::{
     EncodeResponse, ResponseBody, TxnBeginResponse, TxnCommitResponse,
 };
@@ -138,6 +139,126 @@ fn unwrap_commit(r: DispatchOutcome) -> TxnCommitResponse {
         ResponseBody::TxnCommit(c) => c,
         other => panic!("expected TxnCommit, got {other:?}"),
     }
+}
+
+#[test]
+fn delegated_commit_forget_removes_only_delegated_hype_aids() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let txn_id = [0x08; 16];
+        let (acme_ns, gateway_ns) = {
+            let wtxn = fix.metadata.write_txn().unwrap();
+            let acme =
+                brain_metadata::namespace::namespace_intern_or_get(&wtxn, "acme", 0).unwrap();
+            let gateway =
+                brain_metadata::namespace::namespace_intern_or_get(&wtxn, "gateway", 0).unwrap();
+            wtxn.commit().unwrap();
+            (acme, gateway)
+        };
+        assert_ne!(acme_ns, gateway_ns);
+
+        let encoded = dispatch(
+            RequestBody::Encode(EncodeRequest {
+                text: "Acme memory with HyPE question vectors".into(),
+                session_id: 1,
+                request_id: [0x21; 16],
+                txn_id: None,
+                occurred_at_unix_nanos: None,
+                act_as: None,
+                wait: brain_protocol::WaitMode::Ack,
+                allow_duplicates: false,
+            }),
+            caller("acme", ACME_SPACE),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        let ResponseBody::Encode(EncodeResponse { memory_id, .. }) = single_body(encoded) else {
+            panic!("expected Encode response");
+        };
+        let memory_id = brain_core::MemoryId::from(memory_id);
+        let acme_store = tenant_store_for(&fix.ctx, acme_ns);
+        let gateway_store = tenant_store_for(&fix.ctx, gateway_ns);
+        let acme_aids = acme_store.aids().unwrap();
+        let gateway_aids = gateway_store.aids().unwrap();
+        for aids in [acme_aids, gateway_aids] {
+            let wtxn = aids.write_txn().unwrap();
+            hype_vector_put(&wtxn, memory_id, 0, &[1.0; VECTOR_DIM]).unwrap();
+            wtxn.commit().unwrap();
+            assert!(hype_has_vectors(&aids.read_txn().unwrap(), memory_id).unwrap());
+        }
+
+        unwrap_begin(
+            dispatch(
+                RequestBody::TxnBegin(TxnBeginRequest {
+                    txn_id,
+                    timeout_seconds: 60,
+                    act_as: Some(ActAs {
+                        namespace: "acme".into(),
+                        space: "acme:main".into(),
+                        subject: String::new(),
+                        grant: brain_metadata::api_keys::bits::STANDARD_SPACE,
+                    }),
+                }),
+                caller("acme", ACME_SPACE),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        let forgotten = dispatch(
+            RequestBody::Forget(ForgetRequest {
+                memory_id: memory_id.raw(),
+                mode: ForgetMode::Soft,
+                request_id: [0x22; 16],
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            caller("acme", ACME_SPACE),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        let ResponseBody::Forget(forgotten) = single_body(forgotten) else {
+            panic!("expected Forget response");
+        };
+        assert_eq!(forgotten.memory_id, memory_id.raw());
+        assert!(!forgotten.was_already_forgotten);
+        assert!(hype_has_vectors(&acme_aids.read_txn().unwrap(), memory_id).unwrap());
+
+        let commit = || async {
+            unwrap_commit(
+                dispatch(
+                    RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+                    caller("gateway", GATEWAY_SPACE),
+                    &fix.ctx,
+                )
+                .await
+                .unwrap(),
+            )
+        };
+        let committed = commit().await;
+        assert_eq!(committed.txn_id, txn_id);
+        assert_eq!(committed.operations_applied, 1);
+        {
+            let rtxn = acme_store.read_txn().unwrap();
+            let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
+            let row = table.get(memory_id.to_be_bytes()).unwrap().unwrap().value();
+            assert!(!row.is_active());
+        }
+        assert!(!hype_has_vectors(&acme_aids.read_txn().unwrap(), memory_id).unwrap());
+        assert!(hype_has_vectors(&gateway_aids.read_txn().unwrap(), memory_id).unwrap());
+
+        let replayed = commit().await;
+        assert_eq!(replayed.txn_id, committed.txn_id);
+        assert_eq!(replayed.operations_applied, committed.operations_applied);
+        assert_eq!(
+            replayed.committed_at_unix_nanos,
+            committed.committed_at_unix_nanos
+        );
+        assert!(!hype_has_vectors(&acme_aids.read_txn().unwrap(), memory_id).unwrap());
+        assert!(hype_has_vectors(&gateway_aids.read_txn().unwrap(), memory_id).unwrap());
+    });
 }
 
 #[test]

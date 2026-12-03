@@ -361,6 +361,7 @@ impl WorkerScheduler {
     /// Names of every registered worker — HashMap ordering, not
     /// registration order. Callers needing stable order should sort.
     #[must_use]
+    /// Includes paused registrations and reads no worker queue or metric.
     pub fn names(&self) -> Vec<&'static str> {
         self.handles.keys().copied().collect()
     }

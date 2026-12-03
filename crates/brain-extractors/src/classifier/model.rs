@@ -213,10 +213,11 @@ fn map_gliner_load_err(e: GlinerError) -> ExtractorError {
 /// whenever the operator swaps in fresh weights so downstream audit
 /// rows can tell two extractor outputs apart.
 fn fingerprint_weights(path: &std::path::Path) -> Result<String, ExtractorError> {
-    let bytes = std::fs::read(path).map_err(|e| ExtractorError::ModelNotFound {
-        id: format!("read {} failed: {e}", path.display()),
-    })?;
-    let hash = blake3::hash(&bytes);
+    let hash = std::fs::File::open(path)
+        .and_then(fingerprint_reader)
+        .map_err(|e| ExtractorError::ModelNotFound {
+            id: format!("read {} failed: {e}", path.display()),
+        })?;
     let bytes16: [u8; 16] = hash.as_bytes()[..16]
         .try_into()
         .expect("invariant: blake3 digest is 32 bytes, slicing the first 16 always succeeds");
@@ -225,4 +226,101 @@ fn fingerprint_weights(path: &std::path::Path) -> Result<String, ExtractorError>
         hex.push_str(&format!("{b:02x}"));
     }
     Ok(hex)
+}
+
+const FINGERPRINT_READ_BUFFER_BYTES: usize = 64 * 1024;
+
+fn fingerprint_reader(mut reader: impl std::io::Read) -> std::io::Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0; FINGERPRINT_READ_BUFFER_BYTES];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(hasher.finalize()),
+            Ok(read) => {
+                hasher.update(&buffer[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Read, Write};
+
+    #[test]
+    fn fingerprint_empty_matches_golden() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert_eq!(
+            fingerprint_weights(file.path()).unwrap(),
+            "af1349b9f5f9a1a6a0404dea36dcc949"
+        );
+    }
+
+    #[test]
+    fn fingerprint_multibuffer_matches_whole_file() {
+        let bytes: Vec<u8> = (0..FINGERPRINT_READ_BUFFER_BYTES * 3 + 17)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+        let expected = blake3::hash(&bytes).to_hex()[..32].to_owned();
+        assert_eq!(fingerprint_weights(file.path()).unwrap(), expected);
+    }
+
+    struct InterruptedReader {
+        inner: Cursor<Vec<u8>>,
+        calls: usize,
+        largest_request: usize,
+    }
+
+    impl Read for InterruptedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            self.largest_request = self.largest_request.max(buffer.len());
+            if self.calls == 2 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let limit = buffer.len().min(17);
+            self.inner.read(&mut buffer[..limit])
+        }
+    }
+
+    #[test]
+    fn fingerprint_reader_retries_interrupted_short_reads() {
+        let bytes: Vec<u8> = (0..FINGERPRINT_READ_BUFFER_BYTES * 2 + 13)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let expected = blake3::hash(&bytes);
+        let mut reader = InterruptedReader {
+            inner: Cursor::new(bytes),
+            calls: 0,
+            largest_request: 0,
+        };
+        assert_eq!(fingerprint_reader(&mut reader).unwrap(), expected);
+        assert!(reader.calls > 2);
+        assert_eq!(reader.largest_request, FINGERPRINT_READ_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn fingerprint_missing_weights_reports_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing-weights");
+        let Err(ExtractorError::ModelNotFound { id }) = fingerprint_weights(&path) else {
+            panic!("missing weights must report ModelNotFound");
+        };
+        assert!(id.starts_with(&format!("read {} failed:", path.display())));
+    }
+
+    #[test]
+    fn fingerprint_read_failure_reports_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let Err(ExtractorError::ModelNotFound { id }) = fingerprint_weights(directory.path())
+        else {
+            panic!("a directory cannot be read as weights");
+        };
+        assert!(id.starts_with(&format!("read {} failed:", directory.path().display())));
+    }
 }

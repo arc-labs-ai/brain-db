@@ -44,7 +44,7 @@ pub mod txn;
 mod currency;
 mod events;
 mod hype_vectors;
-pub use hype_vectors::HypeCleanup;
+pub use hype_vectors::{HypeCleanup, HypeWorkerError};
 mod writer_handle;
 
 // `fetch_enrichment_for` is also the memory-artifact merge's projection,

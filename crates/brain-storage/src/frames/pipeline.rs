@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use brain_core::{SpaceId, VECTOR_DIM};
 
 use super::format::SEGMENT_HEADER_BYTES;
-use super::segment::{read_tip, write_tip, SegmentError, VectorSegment};
+use super::segment::{read_tip, write_tip, SegmentError, SegmentReadContext, VectorSegment};
 use super::writer::{FrameKey, FrameWriter, WriterError};
 use super::{Tip, FRAME_LEN_BYTES, FRAME_MAX_ROWS, FRAME_NONCE_BYTES};
 use crate::layout::SpacePaths;
@@ -89,7 +89,8 @@ pub fn open_frame<O: FrameOpener>(
         .map_err(SegmentError::from)?;
     let frame_index = segment.frame_index_at(frame_offset)?;
     let (nonce, sealed) = segment.read_at(frame_offset)?;
-    opener.open(
+    authenticate_frame(
+        opener,
         key,
         FrameBinding {
             segment: header.sequence,
@@ -99,6 +100,42 @@ pub fn open_frame<O: FrameOpener>(
         &nonce,
         &sealed,
     )
+}
+
+/// Open a current-path frame using one scan's bounded offset index.
+/// The context derives the authenticated frame index from validated headers;
+/// key, destination and class authentication are identical to [`open_frame`].
+pub fn open_frame_with_context<O: FrameOpener>(
+    context: &mut SegmentReadContext,
+    paths: &SpacePaths,
+    opener: &O,
+    key: FrameKey,
+    sequence: u64,
+    frame_offset: u64,
+    class: &str,
+) -> Result<Vec<u8>, PipelineError> {
+    let frame = context.read_frame(paths, key.space, sequence, frame_offset)?;
+    authenticate_frame(
+        opener,
+        key,
+        FrameBinding {
+            segment: sequence,
+            frame_index: frame.frame_index,
+            class,
+        },
+        &frame.nonce,
+        &frame.sealed,
+    )
+}
+
+fn authenticate_frame<O: FrameOpener>(
+    opener: &O,
+    key: FrameKey,
+    binding: FrameBinding<'_>,
+    nonce: &[u8; FRAME_NONCE_BYTES],
+    sealed: &[u8],
+) -> Result<Vec<u8>, PipelineError> {
+    opener.open(key, binding, nonce, sealed)
 }
 
 /// Where one row's vector landed, for the pointer table.
@@ -815,6 +852,79 @@ mod tests {
         assert_eq!(appender.segment.frame_count(), 2);
         assert_eq!(appender.staged(), 0);
         assert_eq!(sealer.frames.borrow().len(), 2);
+    }
+
+    #[test]
+    fn indexed_reader_pipeline_preserves_key_position_and_class_authentication() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let sealer = BindingSealer::default();
+        let mut appender = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+        appender.push(&sealer, KEY, 42, [4.2; VECTOR_DIM]).unwrap();
+        let original = appender.flush(&sealer).unwrap()[0];
+        let mut context = SegmentReadContext::new(64);
+        let body = open_frame_with_context(
+            &mut context,
+            &paths,
+            &sealer,
+            KEY,
+            original.segment,
+            original.frame_offset,
+            CLASS,
+        )
+        .unwrap();
+        assert_eq!(decode_body(&body).unwrap(), vec![(42, [4.2; VECTOR_DIM])]);
+        let wrong_subject = FrameKey {
+            subject: Some(SubjectId::from_bytes([8; 16])),
+            ..KEY
+        };
+        for (key, class) in [(wrong_subject, CLASS), (KEY, "memory_text")] {
+            assert!(matches!(
+                open_frame_with_context(
+                    &mut context,
+                    &paths,
+                    &sealer,
+                    key,
+                    original.segment,
+                    original.frame_offset,
+                    class
+                ),
+                Err(PipelineError::Open { .. })
+            ));
+        }
+        let (nonce, sealed) = appender.segment.read_at(original.frame_offset).unwrap();
+        let moved = appender.segment.append_sealed(&nonce, &sealed).unwrap();
+        assert!(matches!(
+            open_frame_with_context(
+                &mut context,
+                &paths,
+                &sealer,
+                KEY,
+                original.segment,
+                moved,
+                CLASS
+            ),
+            Err(PipelineError::Open { .. })
+        ));
+        let mut other_segment = VectorSegment::open(&paths, KEY.space, 7).unwrap();
+        let relocated = other_segment.append_sealed(&nonce, &sealed).unwrap();
+        assert!(matches!(
+            open_frame_with_context(&mut context, &paths, &sealer, KEY, 7, relocated, CLASS),
+            Err(PipelineError::Open { .. })
+        ));
+        assert_eq!(
+            open_frame_with_context(
+                &mut context,
+                &paths,
+                &sealer,
+                KEY,
+                original.segment,
+                original.frame_offset,
+                CLASS
+            )
+            .unwrap(),
+            body
+        );
     }
 
     #[test]

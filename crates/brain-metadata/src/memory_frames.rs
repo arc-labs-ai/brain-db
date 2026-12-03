@@ -5,8 +5,10 @@
 //! subject key makes that subject's vectors unreadable. Frame bytes remain until compaction.
 
 use brain_core::{MemoryId, VECTOR_DIM};
-use brain_storage::frames::pipeline::{open_frame, FrameAppender, PipelineError};
-use brain_storage::frames::segment::{SegmentError, VectorSegment};
+use brain_storage::frames::pipeline::{
+    open_frame, open_frame_with_context, FrameAppender, PipelineError,
+};
+use brain_storage::frames::segment::{SegmentError, SegmentReadContext, VectorSegment};
 use brain_storage::frames::writer::FrameKey;
 use brain_storage::layout::SpacePaths;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
@@ -35,6 +37,43 @@ pub struct MemoryFrameReader<'a> {
     db: &'a MetadataDb,
     rtxn: &'a ReadTransaction,
     scope: RowScope,
+}
+
+/// One metadata snapshot's bounded, authenticated rebuild reads.
+/// The segment index contains only offsets; every row resolves its own current
+/// key and crypto scope. All index state is dropped with this scan reader.
+pub struct RebuildFrameReader<'a> {
+    db: &'a MetadataDb,
+    rtxn: &'a ReadTransaction,
+    context: SegmentReadContext,
+}
+
+impl<'a> RebuildFrameReader<'a> {
+    #[must_use]
+    pub const fn new(
+        db: &'a MetadataDb,
+        rtxn: &'a ReadTransaction,
+        index_budget_bytes: usize,
+    ) -> Self {
+        Self {
+            db,
+            rtxn,
+            context: SegmentReadContext::new(index_budget_bytes),
+        }
+    }
+
+    /// Read under the owning row's namespace, space and optional subject.
+    pub fn read_for_rebuild(
+        &mut self,
+        row: &MemoryMetadata,
+    ) -> Result<Option<[f32; VECTOR_DIM]>, RebuildFrameError> {
+        MemoryFrameReader::new(
+            self.db,
+            self.rtxn,
+            RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+        )
+        .read_for_rebuild_core(row, Some(&mut self.context))
+    }
 }
 
 /// A rebuild may reuse a graph vector only after a verified binding fails to read.
@@ -114,13 +153,21 @@ impl<'a> MemoryFrameReader<'a> {
         &self,
         row: &MemoryMetadata,
     ) -> Result<Option<[f32; VECTOR_DIM]>, RebuildFrameError> {
+        self.read_for_rebuild_core(row, None)
+    }
+
+    fn read_for_rebuild_core(
+        &self,
+        row: &MemoryMetadata,
+        mut context: Option<&mut SegmentReadContext>,
+    ) -> Result<Option<[f32; VECTOR_DIM]>, RebuildFrameError> {
         let id = row.memory_id();
         let Some(mut pointer) = crate::memory_vector_pointer_get(self.rtxn, id).map_err(storage)?
         else {
             return Ok(None);
         };
         let mut checked_subject = row.subject();
-        let mut result = self.read_at(row, pointer);
+        let mut result = self.read_at(row, pointer, context.as_deref_mut());
         for attempt in 0..=VECTOR_RELOCATION_RETRIES {
             let Err(error) = &result else {
                 return result;
@@ -170,7 +217,7 @@ impl<'a> MemoryFrameReader<'a> {
             }
             pointer = replacement;
             checked_subject = current.subject();
-            result = self.read_at(&current, pointer);
+            result = self.read_at(&current, pointer, context.as_deref_mut());
         }
         unreachable!("the final relocation check returns");
     }
@@ -179,6 +226,7 @@ impl<'a> MemoryFrameReader<'a> {
         &self,
         row: &MemoryMetadata,
         pointer: VectorPointer,
+        context: Option<&mut SegmentReadContext>,
     ) -> Result<Option<[f32; VECTOR_DIM]>, RebuildFrameError> {
         let subject = row.subject();
         match (pointer.sealed_under, subject) {
@@ -190,13 +238,14 @@ impl<'a> MemoryFrameReader<'a> {
             .db
             .subject_keys()
             .ok_or(MemoryPayloadError::Unreadable)?;
-        self.read_frame(row, pointer, keys).map_err(|error| {
-            if key_held(keys, subject) {
-                RebuildFrameError::VerifiedBinding(error)
-            } else {
-                RebuildFrameError::UnverifiedBinding(error)
-            }
-        })
+        self.read_frame(row, pointer, keys, context)
+            .map_err(|error| {
+                if key_held(keys, subject) {
+                    RebuildFrameError::VerifiedBinding(error)
+                } else {
+                    RebuildFrameError::UnverifiedBinding(error)
+                }
+            })
     }
 
     fn read_frame(
@@ -204,40 +253,63 @@ impl<'a> MemoryFrameReader<'a> {
         row: &MemoryMetadata,
         pointer: VectorPointer,
         keys: &dyn crate::SubjectDataKeys,
+        context: Option<&mut SegmentReadContext>,
     ) -> Result<Option<[f32; VECTOR_DIM]>, MemoryPayloadError> {
         let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
         let paths = paths(self.db, scope);
-        let segment = VectorSegment::open_read_only(&paths, scope.space(), pointer.segment)
-            .map_err(|error| match error {
-                SegmentError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
-                    MemoryPayloadError::AbsentVectorSegment {
-                        memory_id: row.memory_id(),
-                        segment: pointer.segment,
-                    }
-                }
-                error => storage(error),
-            })?;
-        let body = open_frame(
-            &segment,
-            &FrameCrypto::new(scope, keys),
-            FrameKey {
-                space: scope.space(),
-                subject: row.subject(),
-            },
-            pointer.frame_offset,
-            "memory_embedding",
-        )
-        .map_err(|error| match error {
-            PipelineError::Segment(SegmentError::Io(ref io))
-                if io.kind() == std::io::ErrorKind::NotFound =>
-            {
+        let key = FrameKey {
+            space: scope.space(),
+            subject: row.subject(),
+        };
+        let crypto = FrameCrypto::new(scope, keys);
+        let segment_error = |error| match error {
+            SegmentError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
                 MemoryPayloadError::AbsentVectorSegment {
                     memory_id: row.memory_id(),
                     segment: pointer.segment,
                 }
             }
-            _ => MemoryPayloadError::Unreadable,
-        })?;
+            error => storage(error),
+        };
+        let body = if let Some(context) = context {
+            open_frame_with_context(
+                context,
+                &paths,
+                &crypto,
+                key,
+                pointer.segment,
+                pointer.frame_offset,
+                "memory_embedding",
+            )
+            .map_err(|error| match error {
+                PipelineError::Segment(
+                    SegmentError::OffsetBeforeFrames { .. } | SegmentError::NotFrameBoundary { .. },
+                ) => MemoryPayloadError::Unreadable,
+                PipelineError::Segment(error) => segment_error(error),
+                _ => MemoryPayloadError::Unreadable,
+            })
+        } else {
+            let segment = VectorSegment::open_read_only(&paths, scope.space(), pointer.segment)
+                .map_err(segment_error)?;
+            open_frame(
+                &segment,
+                &crypto,
+                key,
+                pointer.frame_offset,
+                "memory_embedding",
+            )
+            .map_err(|error| match error {
+                PipelineError::Segment(SegmentError::Io(ref io))
+                    if io.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    MemoryPayloadError::AbsentVectorSegment {
+                        memory_id: row.memory_id(),
+                        segment: pointer.segment,
+                    }
+                }
+                _ => MemoryPayloadError::Unreadable,
+            })
+        }?;
         let rows = brain_storage::frames::decode_body(&body).map_err(storage)?;
         let Some(&(id, vector)) = rows.get(usize::from(pointer.row_index())) else {
             return Err(MemoryPayloadError::Unreadable);
@@ -379,6 +451,385 @@ mod tests {
         }
         wtxn.commit().unwrap();
         id
+    }
+
+    fn scan_seed(
+        db: &MetadataDb,
+        slot: u64,
+        namespace: NamespaceId,
+        space: SpaceId,
+        subject: brain_core::SubjectId,
+    ) -> (MemoryMetadata, [f32; VECTOR_DIM]) {
+        let id = MemoryId::pack(0, slot, 0);
+        let row = MemoryMetadata::new_active(
+            id,
+            namespace,
+            space,
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            Some(MemorySubject::new(subject).unwrap()),
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            4,
+            1,
+        );
+        let vector = [slot as f32; VECTOR_DIM];
+        let txn = db.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(id.to_be_bytes(), &row)
+            .unwrap();
+        append_memory_frame(db, &txn, id, &vector).unwrap();
+        txn.commit().unwrap();
+        (row, vector)
+    }
+
+    fn scan_change_time(file: &std::fs::File) {
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(modified + std::time::Duration::from_secs(1)),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn scan_reader_alternates_row_scopes_and_subjects_under_tiny_and_full_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(crate::tables::entity_mention::MintingFixtureKeys::new());
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .unwrap()
+            .with_entity_keys(keys.clone());
+        let other_subject = brain_core::SubjectId::from_bytes([0x44; 16]);
+        let rows = [
+            scan_seed(
+                &db,
+                1,
+                NamespaceId::SYSTEM,
+                SpaceId::default(),
+                FIXTURE_SUBJECT,
+            ),
+            scan_seed(
+                &db,
+                2,
+                NamespaceId::from(1),
+                SpaceId::default(),
+                other_subject,
+            ),
+            scan_seed(
+                &db,
+                3,
+                NamespaceId::SYSTEM,
+                SpaceId(uuid::Uuid::from_bytes([7; 16])),
+                FIXTURE_SUBJECT,
+            ),
+        ];
+        let txn = db.read_txn().unwrap();
+        for budget in [0, 7, 64 * 1024] {
+            let mut reader = RebuildFrameReader::new(&db, &txn, budget);
+            for index in [0, 1, 0, 2, 1, 2] {
+                let (row, vector) = &rows[index];
+                assert_eq!(reader.read_for_rebuild(row).unwrap(), Some(*vector));
+                assert_eq!(
+                    MemoryFrameReader::new(
+                        &db,
+                        &txn,
+                        RowScope::from_bytes(row.namespace_id, row.space_id_bytes)
+                    )
+                    .read_for_rebuild(row)
+                    .unwrap(),
+                    Some(*vector)
+                );
+            }
+        }
+        let mut reader = RebuildFrameReader::new(&db, &txn, 64 * 1024);
+        assert_eq!(
+            reader.read_for_rebuild(&rows[0].0).unwrap(),
+            Some(rows[0].1)
+        );
+        assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+        assert!(matches!(
+            reader.read_for_rebuild(&rows[0].0),
+            Err(RebuildFrameError::UnverifiedBinding(_))
+        ));
+        assert_eq!(
+            reader.read_for_rebuild(&rows[1].0).unwrap(),
+            Some(rows[1].1)
+        );
+    }
+
+    #[test]
+    fn scan_reader_never_caches_plaintext_and_new_scan_sees_corruption() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .unwrap()
+            .with_entity_keys(Arc::new(fixture_entity_keys()));
+        let (row, vector) = scan_seed(
+            &db,
+            1,
+            NamespaceId::SYSTEM,
+            SpaceId::default(),
+            FIXTURE_SUBJECT,
+        );
+        let txn = db.read_txn().unwrap();
+        let pointer = crate::memory_vector_pointer_get(&txn, row.memory_id())
+            .unwrap()
+            .unwrap();
+        let mut reader = RebuildFrameReader::new(&db, &txn, 64 * 1024);
+        assert_eq!(reader.read_for_rebuild(&row).unwrap(), Some(vector));
+        let path = paths(&db, RowScope::new(NamespaceId::SYSTEM, SpaceId::default()))
+            .vector_segment(pointer.segment);
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(pointer.frame_offset)).unwrap();
+        file.write_all(&[0xA5; brain_storage::frames::FRAME_NONCE_BYTES])
+            .unwrap();
+        scan_change_time(&file);
+        assert!(matches!(
+            reader.read_for_rebuild(&row),
+            Err(RebuildFrameError::VerifiedBinding(_))
+        ));
+        drop(reader);
+        assert!(matches!(
+            RebuildFrameReader::new(&db, &txn, 64 * 1024).read_for_rebuild(&row),
+            Err(RebuildFrameError::VerifiedBinding(_))
+        ));
+    }
+
+    #[test]
+    fn scan_reader_revalidates_torn_and_same_length_corrupt_headers() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .unwrap()
+            .with_entity_keys(Arc::new(fixture_entity_keys()));
+        let (first, _) = scan_seed(
+            &db,
+            1,
+            NamespaceId::SYSTEM,
+            SpaceId::default(),
+            FIXTURE_SUBJECT,
+        );
+        let (second, vector) = scan_seed(
+            &db,
+            2,
+            NamespaceId::SYSTEM,
+            SpaceId::default(),
+            FIXTURE_SUBJECT,
+        );
+        let txn = db.read_txn().unwrap();
+        let initial = crate::memory_vector_pointer_get(&txn, first.memory_id())
+            .unwrap()
+            .unwrap();
+        let path = paths(&db, RowScope::new(NamespaceId::SYSTEM, SpaceId::default()))
+            .vector_segment(initial.segment);
+        let bytes = std::fs::read(&path).unwrap();
+        let mut reader = RebuildFrameReader::new(&db, &txn, 64 * 1024);
+        assert_eq!(reader.read_for_rebuild(&second).unwrap(), Some(vector));
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(
+            initial.frame_offset + brain_storage::frames::FRAME_NONCE_BYTES as u64,
+        ))
+        .unwrap();
+        file.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        scan_change_time(&file);
+        assert_eq!(file.metadata().unwrap().len(), bytes.len() as u64);
+        let damaged = reader.read_for_rebuild(&second);
+        assert!(matches!(
+            &damaged,
+            Err(RebuildFrameError::VerifiedBinding(_))
+        ));
+        assert_eq!(
+            damaged,
+            MemoryFrameReader::new(
+                &db,
+                &txn,
+                RowScope::new(NamespaceId::SYSTEM, SpaceId::default())
+            )
+            .read_for_rebuild(&second)
+        );
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&bytes).unwrap();
+        scan_change_time(&file);
+        assert_eq!(reader.read_for_rebuild(&second).unwrap(), Some(vector));
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(&[0]).unwrap();
+        scan_change_time(&file);
+        assert!(matches!(
+            reader.read_for_rebuild(&first),
+            Err(RebuildFrameError::VerifiedBinding(_))
+        ));
+    }
+
+    #[test]
+    fn scan_reader_replaced_same_length_segment_is_fresh_in_this_and_next_scan() {
+        use brain_storage::frames::pipeline::{FrameBinding, FrameSealer};
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .unwrap()
+            .with_entity_keys(Arc::new(fixture_entity_keys()));
+        let (row, vector) = scan_seed(
+            &db,
+            1,
+            NamespaceId::SYSTEM,
+            SpaceId::default(),
+            FIXTURE_SUBJECT,
+        );
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        let txn = db.read_txn().unwrap();
+        let pointer = crate::memory_vector_pointer_get(&txn, row.memory_id())
+            .unwrap()
+            .unwrap();
+        let current = paths(&db, scope).vector_segment(pointer.segment);
+        let mut reader = RebuildFrameReader::new(&db, &txn, 64 * 1024);
+        assert_eq!(reader.read_for_rebuild(&row).unwrap(), Some(vector));
+        let next_vector = [8.0; VECTOR_DIM];
+        let body =
+            brain_storage::frames::encode_body(&[(row.memory_id().raw(), next_vector)]).unwrap();
+        let crypto = FrameCrypto::new(scope, db.subject_keys().unwrap());
+        let (nonce, sealed) = crypto
+            .seal(
+                FrameKey {
+                    space: scope.space(),
+                    subject: row.subject(),
+                },
+                FrameBinding {
+                    segment: pointer.segment,
+                    frame_index: 0,
+                    class: "memory_embedding",
+                },
+                &body,
+            )
+            .unwrap();
+        let replacement_paths = SpacePaths::at(dir.path().join("replacement"), scope.space());
+        let mut replacement =
+            VectorSegment::open(&replacement_paths, scope.space(), pointer.segment).unwrap();
+        assert_eq!(
+            replacement.append_sealed(&nonce, &sealed).unwrap(),
+            pointer.frame_offset
+        );
+        drop(replacement);
+        let replacement_path = replacement_paths.vector_segment(pointer.segment);
+        assert_eq!(
+            std::fs::metadata(&replacement_path).unwrap().len(),
+            std::fs::metadata(&current).unwrap().len()
+        );
+        std::fs::rename(replacement_path, current).unwrap();
+        assert_eq!(reader.read_for_rebuild(&row).unwrap(), Some(next_vector));
+        drop(reader);
+        assert_eq!(
+            RebuildFrameReader::new(&db, &txn, 64 * 1024)
+                .read_for_rebuild(&row)
+                .unwrap(),
+            Some(next_vector)
+        );
+    }
+
+    #[test]
+    fn scan_reader_warm_index_never_upgrades_unverified_sealing_variant() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .unwrap()
+            .with_entity_keys(Arc::new(fixture_entity_keys()));
+        let (first, vector) = scan_seed(
+            &db,
+            1,
+            NamespaceId::SYSTEM,
+            SpaceId::default(),
+            FIXTURE_SUBJECT,
+        );
+        let (second, _) = scan_seed(
+            &db,
+            2,
+            NamespaceId::SYSTEM,
+            SpaceId::default(),
+            FIXTURE_SUBJECT,
+        );
+        let txn = db.read_txn().unwrap();
+        let pointer = crate::memory_vector_pointer_get(&txn, second.memory_id())
+            .unwrap()
+            .unwrap();
+        drop(txn);
+        let write = db.write_txn().unwrap();
+        let wrong = VectorPointer::new(
+            pointer.segment,
+            pointer.frame_offset,
+            pointer.row_index(),
+            SealedUnder::Space,
+        )
+        .unwrap();
+        crate::memory_vector_pointer_put(&write, second.memory_id(), wrong).unwrap();
+        write.commit().unwrap();
+        let txn = db.read_txn().unwrap();
+        let mut reader = RebuildFrameReader::new(&db, &txn, 64 * 1024);
+        assert_eq!(reader.read_for_rebuild(&first).unwrap(), Some(vector));
+        assert_eq!(
+            reader.read_for_rebuild(&second),
+            Err(RebuildFrameError::UnverifiedBinding(
+                MemoryPayloadError::VariantMismatch
+            ))
+        );
+    }
+
+    #[test]
+    fn scan_reader_missing_cached_segment_uses_fresh_relocated_pointer() {
+        use brain_storage::frames::pipeline::{FrameBinding, FrameSealer};
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .unwrap()
+            .with_entity_keys(Arc::new(fixture_entity_keys()));
+        let (row, vector) = scan_seed(
+            &db,
+            1,
+            NamespaceId::SYSTEM,
+            SpaceId::default(),
+            FIXTURE_SUBJECT,
+        );
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        let txn = db.read_txn().unwrap();
+        let old = crate::memory_vector_pointer_get(&txn, row.memory_id())
+            .unwrap()
+            .unwrap();
+        let mut reader = RebuildFrameReader::new(&db, &txn, 64 * 1024);
+        assert_eq!(reader.read_for_rebuild(&row).unwrap(), Some(vector));
+        let next_vector = [9.0; VECTOR_DIM];
+        let body =
+            brain_storage::frames::encode_body(&[(row.memory_id().raw(), next_vector)]).unwrap();
+        let next_sequence = old.segment + 1;
+        let crypto = FrameCrypto::new(scope, db.subject_keys().unwrap());
+        let (nonce, sealed) = crypto
+            .seal(
+                FrameKey {
+                    space: scope.space(),
+                    subject: row.subject(),
+                },
+                FrameBinding {
+                    segment: next_sequence,
+                    frame_index: 0,
+                    class: "memory_embedding",
+                },
+                &body,
+            )
+            .unwrap();
+        let mut segment =
+            VectorSegment::open(&paths(&db, scope), scope.space(), next_sequence).unwrap();
+        let offset = segment.append_sealed(&nonce, &sealed).unwrap();
+        drop(segment);
+        let replacement = VectorPointer::new(next_sequence, offset, 0, old.sealed_under).unwrap();
+        let write = db.write_txn().unwrap();
+        crate::memory_vector_pointer_put(&write, row.memory_id(), replacement).unwrap();
+        write.commit().unwrap();
+        assert!(VectorSegment::retire(&paths(&db, scope), scope.space(), old.segment).unwrap());
+        assert_eq!(reader.read_for_rebuild(&row).unwrap(), Some(next_vector));
+        drop(reader);
+        assert_eq!(
+            RebuildFrameReader::new(&db, &txn, 64 * 1024)
+                .read_for_rebuild(&row)
+                .unwrap(),
+            Some(next_vector)
+        );
     }
 
     #[test]

@@ -188,6 +188,7 @@ enum RebuildSummary {
     Published {
         report: FlushReport,
         unreadable_rows: usize,
+        build: brain_index::rebuild::RebuildReport,
     },
     Busy,
     Stale {
@@ -207,6 +208,7 @@ impl RebuildSummary {
             Self::Published {
                 report,
                 unreadable_rows,
+                build,
             } => {
                 macro_rules! emit_publication {
                     ($level:expr) => {
@@ -215,6 +217,8 @@ impl RebuildSummary {
                             new_epoch = report.new_epoch,
                             entries_flushed = report.entries_flushed,
                             graph_len = report.main_len_after,
+                            build_insertions = build.memories_inserted,
+                            build_ms = build.duration.as_millis() as u64,
                             elapsed_ms,
                             unreadable_rows,
                             outcome = "published",
@@ -277,6 +281,7 @@ impl RebuildSummary {
             Self::Published {
                 report,
                 unreadable_rows,
+                ..
             } => Ok(RebuildOutcome::Published {
                 report,
                 unreadable_rows,
@@ -315,33 +320,32 @@ async fn rebuild_with_lease(
         async move {
             let build_index = index.clone();
             let span = tracing::Span::current();
-            let built =
-                glommio::executor()
-                    .spawn_blocking(move || {
-                        let _entered = span.enter();
-                        if !build_index.reclaim_retired_epoch() {
-                            return Ok(None);
-                        }
-                        let scan = source.snapshot_vectors().map_err(|error| match error {
-                            RebuildSourceError::Disabled => RebuildSummary::Disabled,
-                            error => RebuildSummary::Failed {
-                                error: error.into(),
-                                unreadable_rows: None,
-                            },
+            let built = glommio::executor()
+                .spawn_blocking(move || {
+                    let _entered = span.enter();
+                    if !build_index.reclaim_retired_epoch() {
+                        return Ok(None);
+                    }
+                    let scan = source.snapshot_vectors().map_err(|error| match error {
+                        RebuildSourceError::Disabled => RebuildSummary::Disabled,
+                        error => RebuildSummary::Failed {
+                            error: error.into(),
+                            unreadable_rows: None,
+                        },
+                    })?;
+                    let unreadable_rows = scan.unreadable_rows();
+                    let (mut vectors, carry_forward) = scan.into_vectors_and_carry_forward();
+                    lease.fold_unreadable_and_pending_into(&carry_forward, &mut vectors);
+                    let (graph, build) = brain_index::rebuild::rebuild_impl(params, vectors)
+                        .map_err(|error| RebuildSummary::Failed {
+                            error: error.into(),
+                            unreadable_rows: Some(unreadable_rows),
                         })?;
-                        let unreadable_rows = scan.unreadable_rows();
-                        let (mut vectors, carry_forward) = scan.into_vectors_and_carry_forward();
-                        lease.fold_unreadable_and_pending_into(&carry_forward, &mut vectors);
-                        let (graph, _) = brain_index::rebuild::rebuild_impl(params, vectors)
-                            .map_err(|error| RebuildSummary::Failed {
-                                error: error.into(),
-                                unreadable_rows: Some(unreadable_rows),
-                            })?;
-                        Ok(Some((lease.prepare(graph), unreadable_rows)))
-                    })
-                    .await;
+                    Ok(Some((lease.prepare(graph), unreadable_rows, build)))
+                })
+                .await;
             let summary = match built {
-                Ok(Some((prepared, unreadable_rows))) => match prepared.publish() {
+                Ok(Some((prepared, unreadable_rows, build))) => match prepared.publish() {
                     Ok(report) => {
                         let span = tracing::Span::current();
                         glommio::executor()
@@ -350,6 +354,7 @@ async fn rebuild_with_lease(
                         RebuildSummary::Published {
                             report,
                             unreadable_rows,
+                            build,
                         }
                     }
                     Err(stale) => {

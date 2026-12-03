@@ -724,6 +724,7 @@ mod linux_main {
             "connection runtime sized against the cores the shards left"
         );
 
+        BootMemory::record("before_models");
         let tuning = cfg.extractors.classifier.clone();
         let embedder_config = cfg.embedder.clone();
         let data_dir = cfg.storage.data_dir.clone();
@@ -791,6 +792,7 @@ mod linux_main {
         // namespace's store audited against it, before any shard spawns, so a
         // deployment that cannot open what it holds stops here with a reason
         // rather than per write later.
+        BootMemory::record("models_ready");
         progress.enter(BootPhase::Storage);
         let credentials = match open_credential_store(&cfg) {
             Ok(c) => c,
@@ -841,6 +843,7 @@ mod linux_main {
         // Spawn one Glommio shard per `cfg.storage.shard_count`,
         // then build a `Topology` (shards + `RoutingTable` + `ServerCapabilities`)
         // and feed it into the `ConnectionListener`.
+        BootMemory::record("storage_ready");
         progress.enter(BootPhase::Shards);
         let (shards, joiners) = match spawn_shards(
             &cfg,
@@ -863,6 +866,7 @@ mod linux_main {
             log_stopped(shutdown.started_at(), progress.current());
             return shard_rc;
         }
+        BootMemory::record("shards_ready");
         progress.enter(BootPhase::Listeners);
 
         // Publish the routing table via `ArcSwap` so a
@@ -1166,6 +1170,39 @@ mod linux_main {
         }
     }
 
+    struct BootMemory {
+        rss_kib: u64,
+        hwm_kib: u64,
+    }
+
+    impl BootMemory {
+        fn read() -> Option<Self> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            let field = |name: &str| {
+                let value = status.lines().find_map(|line| line.strip_prefix(name))?;
+                value.split_whitespace().next()?.parse::<u64>().ok()
+            };
+            Some(Self {
+                rss_kib: field("VmRSS:")?,
+                hwm_kib: field("VmHWM:")?,
+            })
+        }
+
+        fn record(phase: &'static str) {
+            if !tracing::enabled!(tracing::Level::DEBUG) {
+                return;
+            }
+            if let Some(sample) = Self::read() {
+                tracing::debug!(
+                    phase,
+                    rss_kib = sample.rss_kib,
+                    hwm_kib = sample.hwm_kib,
+                    "boot process memory"
+                );
+            }
+        }
+    }
+
     fn load_classifier(
         tuning: &crate::config::ClassifierExtractorConfig,
     ) -> Result<crate::shard::ShardClassifier, String> {
@@ -1193,12 +1230,14 @@ mod linux_main {
             ));
         }
 
+        BootMemory::record("before_classifier_model");
         let model = brain_extractors::GlinerClassifier::load(&config).map_err(|e| {
             format!(
                 "classifier model load failed at {}: {e}",
                 config.model_path().display()
             )
         })?;
+        BootMemory::record("classifier_model_ready");
         Ok(crate::shard::ShardClassifier::new(config, Arc::new(model)))
     }
 

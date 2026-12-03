@@ -21,6 +21,8 @@
 //! `503 Service Unavailable` rather than reporting success.
 
 use std::fmt::Write as _;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -74,20 +76,20 @@ pub trait SubjectEraser: Send + Sync {
     /// The key half is namespace-scoped, so the first call that succeeds
     /// destroys the subject's key for every space in the namespace.
     /// The store driver attempts live memory, HyPE and orphaned-entity
-    /// tombstones synchronously before returning. Eviction failures are logged
+    /// tombstones before the future resolves. Eviction failures are logged
     /// and counted without failing phase 1; vectors remain until index rebuild.
     ///
     /// # Errors
     /// [`EraseError::Held`] when this space's own gate refused on a hold and
     /// nothing was recorded, destroyed or swept; [`EraseError::Failed`]
     /// otherwise.
-    fn phase1(
-        &self,
-        namespace: &str,
+    fn phase1<'a>(
+        &'a self,
+        namespace: &'a str,
         space: [u8; 16],
         subject: SubjectId,
         at_unix_ms: u64,
-    ) -> Result<Phase1Report, EraseError>;
+    ) -> Pin<Box<dyn Future<Output = Result<Phase1Report, EraseError>> + Send + 'a>>;
 
     /// The live-store half alone, against a destruction that has already
     /// happened. The resume path, and the path a space whose hold arrived
@@ -95,17 +97,18 @@ pub trait SubjectEraser: Send + Sync {
     ///
     /// It consults no hold: a recorded destruction is the licence, and a hold
     /// that arrives after it has nothing left to preserve.
-    /// The store driver attempts the same synchronous index eviction as phase 1.
+    /// The future waits for the live-store sweep and attempts index eviction
+    /// before returning.
     ///
     /// # Errors
     /// [`EraseError::Failed`] when no destruction licenses the sweep, or the
     /// store refused it.
-    fn phase1_live_store(
-        &self,
-        namespace: &str,
+    fn phase1_live_store<'a>(
+        &'a self,
+        namespace: &'a str,
         space: [u8; 16],
         subject: SubjectId,
-    ) -> Result<LiveStoreReport, EraseError>;
+    ) -> Pin<Box<dyn Future<Output = Result<LiveStoreReport, EraseError>> + Send + 'a>>;
 
     /// Append the receipt to this namespace's chain and return it signed.
     ///
@@ -355,7 +358,7 @@ pub async fn erase(
     let mut errors = Vec::new();
     let mut any_destroyed = false;
     for space in spaces {
-        match eraser.phase1(&parsed.namespace, space, subject, now) {
+        match eraser.phase1(&parsed.namespace, space, subject, now).await {
             Ok(report) => {
                 destroyed_key_ids.extend(
                     report
@@ -382,7 +385,10 @@ pub async fn erase(
                 // The key is already gone namespace-wide; refusing would leave residue with nothing left for the hold to preserve.
                 warn!(space = %hex32(&space), "legal hold arrived too late for erasure");
                 late.push(HoldView::of(&hold));
-                match eraser.phase1_live_store(&parsed.namespace, space, subject) {
+                match eraser
+                    .phase1_live_store(&parsed.namespace, space, subject)
+                    .await
+                {
                     Ok(report) => fold(&mut counts, &report),
                     Err(e) => errors.push(format!("space {} live-store sweep: {e}", hex32(&space))),
                 }

@@ -131,12 +131,20 @@ async fn start_admin_only() -> Bringup {
 /// connection metrics so a TCP connect on the connection listener
 /// shows up in `/metrics`.
 async fn start_admin_with_shards(n_shards: usize) -> Bringup {
+    start_admin_with_shard_config(n_shards, |cfg| cfg).await
+}
+
+async fn start_admin_with_shard_config(
+    n_shards: usize,
+    configure: impl Fn(ShardSpawnConfig) -> ShardSpawnConfig,
+) -> Bringup {
     let data_dir = TempDir::new().expect("tmp");
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for shard_id in 0..n_shards {
-        let cfg =
-            ShardSpawnConfig::new(data_dir.path(), stub_dispatcher()).with_fixture_key_sources();
+        let cfg = configure(
+            ShardSpawnConfig::new(data_dir.path(), stub_dispatcher()).with_fixture_key_sources(),
+        );
         let (h, j) = spawn_shard(shard_id as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(Some(j));
@@ -545,6 +553,42 @@ async fn metrics_emits_worker_health_series() {
     ] {
         assert!(body.contains(needle), "missing {needle}; body:\n{body}");
     }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_list_reports_live_pending_work() {
+    let server =
+        start_admin_with_shard_config(1, ShardSpawnConfig::with_fixture_extractor_drain_disabled)
+            .await;
+
+    async fn depths(addr: SocketAddr) -> [u64; 2] {
+        let (status, body) = http_get_authed(addr, "/v1/workers?shard=0").await;
+        assert_eq!(status, 200);
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let workers = response["workers"].as_array().unwrap();
+        ["extractor", "hnsw_maintenance"].map(|name| {
+            workers
+                .iter()
+                .find(|worker| worker["name"].as_str() == Some(name))
+                .unwrap()["pending_work"]
+                .as_u64()
+                .unwrap()
+        })
+    }
+
+    assert_eq!(depths(server.admin_addr).await, [0, 0]);
+    let shard = &server.handles[0];
+    let caller = full_caller(brain_core::SpaceId::new(), "worker-depth-ns");
+    encode_into(shard, caller.clone(), "Initial durable extraction work").await;
+    assert_eq!(depths(server.admin_addr).await, [1, 1]);
+
+    let ((), concurrent) = tokio::join!(
+        encode_into(shard, caller, "Second durable extraction work"),
+        depths(server.admin_addr),
+    );
+    assert!(concurrent.into_iter().all(|depth| (1..=2).contains(&depth)));
+    assert_eq!(depths(server.admin_addr).await, [2, 2]);
     server.stop().await;
 }
 

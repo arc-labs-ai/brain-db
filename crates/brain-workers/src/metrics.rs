@@ -71,3 +71,34 @@ pub struct MetricsSnapshot {
     /// skipping `run_cycle` after a `stop`/pause.
     pub paused: bool,
 }
+
+impl MetricsSnapshot {
+    /// Attach the owning queue's current pending-work estimate.
+    #[must_use]
+    pub fn with_pending_work(mut self, pending_work: u64) -> Self {
+        self.pending_work_estimate = pending_work;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_work_update_preserves_cycle_fields() {
+        let before = MetricsSnapshot {
+            cycles_total: 1,
+            processed_total: 2,
+            errors_total: 3,
+            panics_total: 4,
+            last_cycle_duration_ms: 5,
+            last_run_unix_secs: 6,
+            pending_work_estimate: 7,
+            paused: true,
+        };
+        let after = before.with_pending_work(19);
+        assert_eq!(after.pending_work_estimate, 19);
+        assert_eq!(after.with_pending_work(7), before);
+    }
+}

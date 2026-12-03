@@ -373,11 +373,28 @@ impl OpsContext {
         semantic_retriever: Arc<dyn SemanticRetriever>,
         graph_retriever: Arc<dyn GraphRetriever>,
     ) -> Self {
+        Self::new_with_hype_cleanup(
+            executor,
+            lexical_retriever,
+            semantic_retriever,
+            graph_retriever,
+            Arc::new(HypeCleanup::new()),
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_hype_cleanup(
+        executor: ExecutorContext,
+        lexical_retriever: Arc<dyn LexicalRetriever>,
+        semantic_retriever: Arc<dyn SemanticRetriever>,
+        graph_retriever: Arc<dyn GraphRetriever>,
+        hype_cleanup: Arc<HypeCleanup>,
+    ) -> Self {
         let events = Arc::new(EventBus::default());
         let subscriptions = Arc::new(SubscriptionRegistry::new(events.clone()));
         Self {
             executor,
-            hype_cleanup: Arc::new(HypeCleanup::new()),
+            hype_cleanup,
             caller_connection_id: [0u8; 16],
             caller_trust_tier: brain_core::TrustTier::Observed,
             caller_writer_channel: brain_core::WriterChannel::first_party(0),

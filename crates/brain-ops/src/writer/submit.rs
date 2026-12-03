@@ -155,12 +155,12 @@ fn append_memory_frame_rows(
 /// Closes the reservation the WAL drain opened for this write's LSNs, so a
 /// write that fails after its records are durable in the WAL cannot hold the
 /// contiguous frontier below them forever.
-struct LsnReservation<'a> {
-    watermark: &'a RedbCommittedWatermark,
+struct LsnReservation {
+    watermark: RedbCommittedWatermark,
     range: Option<(u64, u64)>,
 }
 
-impl LsnReservation<'_> {
+impl LsnReservation {
     fn commit(mut self) {
         if let Some((first, last)) = self.range.take() {
             self.watermark.commit(first, last);
@@ -168,7 +168,7 @@ impl LsnReservation<'_> {
     }
 }
 
-impl Drop for LsnReservation<'_> {
+impl Drop for LsnReservation {
     fn drop(&mut self) {
         if let Some((first, last)) = self.range {
             self.watermark.abandon(first, last);
@@ -506,6 +506,20 @@ impl RealWriterHandle {
                 return Err(WriterError::Internal(format!("namespace store: {e:?}")));
             }
         };
+        // Admit purges before checking for a replay and before taking the frame write gate.
+        let purge_admission = if write
+            .phases
+            .iter()
+            .any(|phase| matches!(phase, Phase::SpaceDelete { .. }))
+        {
+            Some(self.hype_cleanup().admit().await.map_err(|error| {
+                record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+                WriterError::Internal(format!("space purge: {error}"))
+            })?)
+        } else {
+            None
+        };
+
         match cache.lookup_with_hash(&store, write.write_id, write.request_hash) {
             CacheLookup::Hit(cached) => {
                 metrics.record_idempotency(IdempotencyOutcome::Hit);
@@ -526,7 +540,7 @@ impl RealWriterHandle {
 
         // Restore and Forget must not pass an accepted reclaim while its WAL
         // append is awaiting durability. Reject contention before appending.
-        let _lifecycle =
+        let lifecycle =
             self.reserve_memory_lifecycle(write.phases.iter().filter_map(|phase| match phase {
                 Phase::RestoreMemory { id, .. }
                 | Phase::Tombstone {
@@ -536,12 +550,12 @@ impl RealWriterHandle {
                 _ => None,
             }))?;
 
-        let pending_mutations: Vec<_> = write
+        let pending_mutation_count = write
             .phases
             .iter()
-            .filter_map(pending_index_mutation)
-            .collect();
-        let pending_reservation = match self.reserve_pending_index(pending_mutations.len()) {
+            .filter(|phase| pending_index_mutation(phase).is_some())
+            .count();
+        let pending_reservation = match self.reserve_pending_index(pending_mutation_count) {
             Ok(reservation) => reservation,
             Err(error) => {
                 record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
@@ -606,7 +620,7 @@ impl RealWriterHandle {
         let lsn_first = wal_lsns.map(|(f, _)| f);
         let lsn_last = wal_lsns.map(|(_, l)| l);
         let lsn_reservation = LsnReservation {
-            watermark: self.redb_committed_watermark(),
+            watermark: self.redb_committed_watermark().clone(),
             range: wal_lsns.map(|(first, last)| (first.raw(), last.raw())),
         };
 
@@ -648,7 +662,17 @@ impl RealWriterHandle {
         // (after the post-commit worker fan-out) and is patched onto the
         // same struct just before we Arc-wrap and return.
         let committed_at = (cache.now_unix_nanos)();
-        let mut durable_ack: WriteAck = {
+        let purge_phase_tags = purge_admission
+            .as_ref()
+            .map(|_| write.phases.iter().map(Phase::tag).collect::<Vec<_>>());
+        let apply_metrics = metrics.clone();
+        let apply = move || {
+            let metrics = apply_metrics;
+            let pending_mutations: Vec<_> = write
+                .phases
+                .iter()
+                .filter_map(pending_index_mutation)
+                .collect();
             // All-sync redb work (open → apply phases → stamp idempotency →
             // commit) with no `.await` inside, so an `.entered()` guard is
             // safe — nothing interleaves to steal the span.
@@ -745,16 +769,26 @@ impl RealWriterHandle {
                 let _timer = metrics.stages().start(WriteStage::HnswInsert);
                 pending_reservation.commit(&pending_mutations);
             }
+            drop(pending_mutations);
             // Redb is now durable for this write. Resolve its reserved
             // range so the shared watermark publishes only the highest
             // contiguous prefix of committed writer records. WAL-appended
             // records are not sufficient: an out-of-order commit or a
             // failed write must not let recovery skip an unapplied record.
             lsn_reservation.commit();
-            durable_ack
+            drop(frame_write);
+            Ok((write, durable_ack, lifecycle))
         };
-
-        drop(frame_write);
+        let (write, mut durable_ack, _lifecycle) = match purge_admission.zip(purge_phase_tags) {
+            Some((admission, phase_tags)) => admission.run(apply).await.map_err(|error| {
+                let duration = start.elapsed();
+                for tag in phase_tags {
+                    metrics.record_submit(tag, SubmitOutcome::Err, duration);
+                }
+                WriterError::Internal(format!("space purge: {error}"))
+            })??,
+            None => apply()?,
+        };
 
         // 5. Publish events (one per phase that has a wire surface).
         publish_events_for(self, &write, committed_at);

@@ -192,7 +192,9 @@ pub struct RealWriterHandle {
     erasure_indexes: Option<ErasureIndexes>,
     /// Per-memory lifecycle exclusion. The short mutex protects the set only;
     /// an owned reservation spans WAL awaits without holding a mutex guard.
-    memory_lifecycle: Mutex<HashSet<MemoryId>>,
+    memory_lifecycle: Arc<Mutex<HashSet<MemoryId>>>,
+    /// hype cleanup
+    hype_cleanup: Arc<crate::handlers::HypeCleanup>,
     /// The run of arena slots this writer may still hand out, as a half-open
     /// `[next, end)` of slot indices reserved from the store's persisted cursor.
     /// A slot is never handed out before the cursor has already moved past it, so
@@ -829,6 +831,19 @@ impl RealWriterHandle {
         stores: brain_planner::executor::context::NamespaceStores,
         hnsw_writer: HnswWriter,
     ) -> Self {
+        Self::new_with_hype_cleanup(
+            stores,
+            hnsw_writer,
+            Arc::new(crate::handlers::HypeCleanup::new()),
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_hype_cleanup(
+        stores: brain_planner::executor::context::NamespaceStores,
+        hnsw_writer: HnswWriter,
+        hype_cleanup: Arc<crate::handlers::HypeCleanup>,
+    ) -> Self {
         Self {
             stores,
             frame_appenders: Arc::new(Mutex::new(HashMap::new())),
@@ -838,7 +853,8 @@ impl RealWriterHandle {
             frame_commit_pause: Mutex::new(None),
             hnsw_writer: Mutex::new(hnsw_writer),
             erasure_indexes: None,
-            memory_lifecycle: Mutex::new(HashSet::new()),
+            memory_lifecycle: Arc::default(),
+            hype_cleanup,
             slots: Mutex::new(SlotRun { next: 1, end: 1 }),
             embedding_model_fp_active: None,
             space_id: SpaceId(Uuid::nil()),
@@ -879,6 +895,11 @@ impl RealWriterHandle {
     #[must_use]
     pub fn redb_committed_watermark(&self) -> &RedbCommittedWatermark {
         &self.redb_committed_watermark
+    }
+
+    #[must_use]
+    pub fn hype_cleanup(&self) -> &crate::handlers::HypeCleanup {
+        &self.hype_cleanup
     }
 
     /// Reserve the next run of arena slots from the store's persisted cursor.

@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
-    DelegatedIdentity, OpError, TxnBuffer, TxnFinalAbort, TxnFinalCommit, TxnFinalResponse,
-    TxnState,
+    DelegatedIdentity, OpError, PendingHypeCleanup, TxnBuffer, TxnFinalAbort, TxnFinalCommit,
+    TxnFinalResponse, TxnState,
 };
 
 const TERMINAL_RETENTION: Duration = Duration::from_secs(30);
@@ -13,6 +14,7 @@ pub struct TxnEntry {
     deadline: Instant,
     timeout_seconds: u32,
     final_response: Option<TxnFinalResponse>,
+    pending_hype_cleanup: Option<Arc<PendingHypeCleanup>>,
     buffer: Option<TxnBuffer>,
     delegated: Option<DelegatedIdentity>,
     /// Session that opened the transaction. All-zero denotes an in-process caller.
@@ -33,6 +35,7 @@ impl TxnEntry {
             deadline: now + Duration::from_secs(u64::from(timeout_seconds)),
             timeout_seconds,
             final_response: None,
+            pending_hype_cleanup: None,
             buffer: Some(TxnBuffer::default()),
             delegated,
             connection_id,
@@ -134,6 +137,25 @@ impl TxnEntry {
         self.buffer = Some(buffer);
         self.state = TxnState::Active;
         Ok(())
+    }
+
+    pub fn pending_hype_cleanup(&self) -> Option<Arc<PendingHypeCleanup>> {
+        self.pending_hype_cleanup.clone()
+    }
+
+    pub fn set_pending_hype_cleanup(&mut self, cleanup: Option<Arc<PendingHypeCleanup>>) {
+        debug_assert_eq!(self.state, TxnState::Committed);
+        self.pending_hype_cleanup = cleanup;
+    }
+
+    pub fn clear_pending_hype_cleanup(&mut self, cleanup: &Arc<PendingHypeCleanup>) {
+        if self
+            .pending_hype_cleanup
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, cleanup))
+        {
+            self.pending_hype_cleanup = None;
+        }
     }
 
     pub fn mark_committed(

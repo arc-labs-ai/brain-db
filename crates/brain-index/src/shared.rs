@@ -956,6 +956,12 @@ impl SharedHnsw {
         })
     }
 
+    /// Number of pending mutations awaiting publication, including tombstones.
+    #[must_use]
+    pub fn pending_mutation_count(&self) -> usize {
+        self.state.view.load().pending.entries.len()
+    }
+
     /// Count of live pending entries.
     #[must_use]
     pub fn pending_len(&self) -> usize {
@@ -1254,6 +1260,7 @@ mod tests {
         assert!(PendingCapacity::new(0).is_none());
         let (reader, mut writer) = with_test_capacity(1);
         writer.mark_tombstoned(mid(1)).unwrap();
+        assert_eq!(reader.pending_mutation_count(), 1);
         assert_eq!(reader.pending_len(), 0);
         assert!(reader.is_tombstoned(mid(1)));
         assert!(matches!(

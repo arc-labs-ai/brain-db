@@ -42,8 +42,8 @@ pub async fn control(
     // either drifting as the worker set evolves.
     let mut registered: Vec<&'static str> = Vec::new();
     for shard in state.shards.iter() {
-        if let Ok(snaps) = shard.scheduler_snapshot().await {
-            for (n, _, _) in snaps {
+        if let Ok(names) = shard.registered_worker_names().await {
+            for n in names {
                 if !registered.contains(&n) {
                     registered.push(n);
                 }

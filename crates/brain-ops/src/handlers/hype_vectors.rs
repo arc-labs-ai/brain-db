@@ -5,6 +5,7 @@
 //! worker deletes the same rows at grace expiry. Deletion is idempotent.
 //! A store without an aid cache has nothing to remove.
 
+#[cfg(panic = "unwind")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use brain_core::MemoryId;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::{AidsCache, AidsCacheError, HypeOpError, MetadataDb, MetadataDbError};
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::context::OpsContext;
 
@@ -21,28 +22,41 @@ use crate::context::OpsContext;
 /// one request slot, so each connection's in-flight request limit
 /// (`max_requests_in_flight`) bounds its waiting cleanups.
 pub struct HypeCleanup {
-    pool: Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>,
+    pool: Result<Arc<rayon::ThreadPool>, rayon::ThreadPoolBuildError>,
     admission: Arc<Semaphore>,
     failures: AtomicU64,
     #[cfg(test)]
     fail_next_aid_write: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Holds admission for one job. Dropping an unused token releases admission.
+pub struct HypeAdmission {
+    pool: Arc<rayon::ThreadPool>,
+    permit: OwnedSemaphorePermit,
+}
+
 /// Excludes HyPE cleanup while held across a RESTORE commit.
 pub struct RestoreFence {
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: OwnedSemaphorePermit,
 }
 
 #[derive(Debug, thiserror::Error)]
-enum DeleteError {
-    #[error("could not resolve tenant store: {0}")]
-    Store(#[source] MetadataDbError),
+pub enum HypeWorkerError {
     #[error("HyPE cleanup worker unavailable: {0}")]
     Unavailable(String),
+    #[cfg(panic = "unwind")]
     #[error("HyPE cleanup worker panicked")]
     Panicked,
     #[error("HyPE cleanup worker dropped its result: {0}")]
     Stopped(#[source] oneshot::error::RecvError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteError {
+    #[error("could not resolve tenant store: {0}")]
+    Store(#[source] MetadataDbError),
+    #[error(transparent)]
+    Worker(#[from] HypeWorkerError),
     #[error("could not open aid write transaction: {0}")]
     Begin(#[source] AidsCacheError),
     #[error("could not open metadata read transaction: {0}")]
@@ -69,7 +83,8 @@ impl HypeCleanup {
             pool: rayon::ThreadPoolBuilder::new()
                 .num_threads(1)
                 .thread_name(|_| "brain-hype-cleanup".into())
-                .build(),
+                .build()
+                .map(Arc::new),
             admission: Arc::new(Semaphore::new(1)),
             failures: AtomicU64::new(0),
             #[cfg(test)]
@@ -101,43 +116,42 @@ impl HypeCleanup {
         }
     }
 
-    async fn acquire_admission(&self) -> tokio::sync::OwnedSemaphorePermit {
+    async fn acquire_admission(&self) -> OwnedSemaphorePermit {
         Arc::clone(&self.admission)
             .acquire_owned()
             .await
             .expect("HyPE cleanup admission is never closed")
     }
 
-    async fn run(
-        &self,
-        job: impl FnOnce() -> Result<usize, DeleteError> + Send + 'static,
-    ) -> Result<usize, DeleteError> {
+    /// Reserves the worker's single admission permit.
+    pub async fn admit(&self) -> Result<HypeAdmission, HypeWorkerError> {
         let pool = self
             .pool
             .as_ref()
-            .map_err(|error| DeleteError::Unavailable(error.to_string()))?;
+            .map_err(|error| HypeWorkerError::Unavailable(error.to_string()))?;
         let permit = self.acquire_admission().await;
-        let (tx, rx) = oneshot::channel();
-        let span = tracing::Span::current();
-        pool.spawn(move || {
-            let _entered = span.enter();
-            let result = match catch_unwind(AssertUnwindSafe(job)) {
-                Ok(result) => result,
-                Err(_) => Err(DeleteError::Panicked),
-            };
-            drop(permit);
-            let _ = tx.send(result);
-        });
-        rx.await.map_err(DeleteError::Stopped)?
+        Ok(HypeAdmission {
+            pool: Arc::clone(pool),
+            permit,
+        })
     }
 
-    fn report(&self, memory_id: MemoryId, result: Result<usize, DeleteError>) {
+    /// Acquires admission and runs the job on the worker.
+    pub async fn run<T, F>(&self, job: F) -> Result<T, HypeWorkerError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.admit().await?.run(job).await
+    }
+
+    fn report(&self, memory_id: MemoryId, result: &Result<usize, DeleteError>) {
         match result {
             Ok(0) => {}
             Ok(removed) => tracing::debug!(
                 target: "brain_ops::forget",
                 memory_id = %format_args!("{:032x}", memory_id.raw()),
-                removed,
+                removed = *removed,
                 "removed HyPE question-vectors",
             ),
             Err(error) => {
@@ -153,35 +167,65 @@ impl HypeCleanup {
     }
 }
 
+impl HypeAdmission {
+    /// Runs the job in the caller's tracing span. A submitted job retains
+    /// admission until it finishes, even if the awaiter is dropped.
+    /// A job panic returns a worker error in unwind builds and terminates the
+    /// process in abort builds.
+    pub async fn run<T, F>(self, job: F) -> Result<T, HypeWorkerError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let Self { pool, permit } = self;
+        let (tx, rx) = oneshot::channel();
+        let span = tracing::Span::current();
+        pool.spawn(move || {
+            let _entered = span.enter();
+            #[cfg(panic = "unwind")]
+            let result = catch_unwind(AssertUnwindSafe(job)).map_err(|_| HypeWorkerError::Panicked);
+            #[cfg(panic = "abort")]
+            let result = Ok(job());
+            drop(permit);
+            let _ = tx.send(result);
+        });
+        rx.await.map_err(HypeWorkerError::Stopped)?
+    }
+}
+
 /// Deletes aids on the worker only while the memory's metadata row exists
 /// with ACTIVE clear. An active or missing memory is a successful skip.
 /// The FORGET response is independent of the cleanup result. Each reported
 /// failure increments the failure counter and emits one WARN.
-pub async fn delete_hype_vectors(ctx: &OpsContext, memory_id: MemoryId) {
+pub async fn delete_hype_vectors(
+    ctx: &OpsContext,
+    namespace: brain_core::NamespaceId,
+    memory_id: MemoryId,
+) -> Result<(), DeleteError> {
     let cleanup = ctx.hype_cleanup();
-    let result = match ctx.executor.tenant_store() {
-        Ok(store) if store.aids().is_none() => Ok(0),
-        Ok(store) => {
+    let stores = ctx.executor.stores.clone();
+    #[cfg(test)]
+    let fail_next_aid_write = Arc::clone(&cleanup.fail_next_aid_write);
+    let result = cleanup
+        .run(move || {
+            let store = stores.get(namespace).map_err(DeleteError::Store)?;
+            let Some(aids) = store.aids() else {
+                return Ok(0);
+            };
             #[cfg(test)]
-            let fail_next_aid_write = Arc::clone(&cleanup.fail_next_aid_write);
-            cleanup
-                .run(move || {
-                    store.aids().map_or(Ok(0), |aids| {
-                        #[cfg(test)]
-                        if fail_next_aid_write.swap(false, Ordering::Relaxed) {
-                            return Err(DeleteError::Begin(AidsCacheError::Io {
-                                path: aids.path().to_path_buf(),
-                                source: std::io::Error::other("injected aid write failure"),
-                            }));
-                        }
-                        delete_rows(&store, aids, memory_id)
-                    })
-                })
-                .await
-        }
-        Err(error) => Err(DeleteError::Store(error)),
-    };
-    cleanup.report(memory_id, result);
+            if fail_next_aid_write.swap(false, Ordering::Relaxed) {
+                return Err(DeleteError::Begin(AidsCacheError::Io {
+                    path: aids.path().to_path_buf(),
+                    source: std::io::Error::other("injected aid write failure"),
+                }));
+            }
+            delete_rows(&store, aids, memory_id)
+        })
+        .await
+        .map_err(DeleteError::from)
+        .and_then(|result| result);
+    cleanup.report(memory_id, &result);
+    result.map(|_| ())
 }
 
 fn delete_rows(
@@ -219,7 +263,7 @@ mod tests {
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE;
     use brain_metadata::hype_vector_put;
-    use brain_metadata::tables::memory::{flags, MemoryMetadata};
+    use brain_metadata::tables::memory::MemoryMetadata;
     use brain_planner::SharedMetadataDb;
     use redb::ReadableTable;
     use std::collections::BTreeMap;
@@ -227,6 +271,10 @@ mod tests {
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Level, Metadata, Subscriber};
+
+    use crate::apply::memory::{apply_restore_memory, apply_tombstone_memory};
+    use crate::write::phase::TombstoneMode;
+    use crate::write::{Phase, TombstoneTarget, Write, WriteId};
 
     struct MockDispatcher;
     impl Dispatcher for MockDispatcher {
@@ -242,6 +290,15 @@ mod tests {
         fn fingerprint(&self) -> [u8; 16] {
             [0xAB; 16]
         }
+    }
+
+    fn build_store() -> (tempfile::TempDir, SharedMetadataDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let aids = AidsCache::open(dir.path().join(brain_metadata::AIDS_CACHE_FILE)).unwrap();
+        let metadata = MetadataDb::open(dir.path().join("meta.redb"))
+            .unwrap()
+            .with_aids(Arc::new(aids));
+        (dir, Arc::new(metadata))
     }
 
     fn build_ctx() -> (tempfile::TempDir, OpsContext, SharedMetadataDb) {
@@ -280,8 +337,8 @@ mod tests {
         txn.commit().unwrap();
     }
 
-    fn seed_forgotten(metadata: &MetadataDb, id: MemoryId) -> MemoryMetadata {
-        let mut row = MemoryMetadata::new_active(
+    fn seed_forgotten(metadata: &MetadataDb, id: MemoryId) {
+        let row = MemoryMetadata::new_active(
             id,
             id.namespace(),
             SpaceId::NIL,
@@ -296,10 +353,20 @@ mod tests {
             0,
             1,
         );
-        row.flags = 0;
-        row.tombstoned_at_unix_nanos = Some(10);
         write_memory(metadata, &row);
-        row
+        let phase = Phase::Tombstone {
+            target: TombstoneTarget::Memory {
+                id,
+                mode: TombstoneMode::Soft,
+            },
+            reason: 1,
+            at_unix_nanos: 10,
+        };
+        let write = Write::single(WriteId::new(), SpaceId::NIL, phase.clone())
+            .with_namespace(id.namespace());
+        let txn = metadata.write_txn().unwrap();
+        apply_tombstone_memory(&txn, &phase, &write).unwrap();
+        txn.commit().unwrap();
     }
 
     /// Seed `count` question vectors at slots `0..count`, each filled with a
@@ -354,7 +421,7 @@ mod tests {
     /// most memories never generate questions, and every FORGET calls this.
     #[test]
     fn memory_with_no_vectors_changes_nothing() {
-        let (_dir, _ctx, metadata) = build_ctx();
+        let (_dir, metadata) = build_store();
         seed_forgotten(&metadata, mem(1));
         seed(&metadata, mem(2), 3);
         let before = total_rows(&metadata);
@@ -374,7 +441,7 @@ mod tests {
     /// hit would leave slots 1..n probing for a forgotten memory.
     #[test]
     fn every_slot_goes() {
-        let (_dir, _ctx, metadata) = build_ctx();
+        let (_dir, metadata) = build_store();
         seed_forgotten(&metadata, mem(1));
         seed(&metadata, mem(1), 5);
         assert_eq!(rows_for(&metadata, mem(1)), 5);
@@ -386,7 +453,7 @@ mod tests {
 
     #[test]
     fn unknown_memory_id_is_a_no_op() {
-        let (_dir, _ctx, metadata) = build_ctx();
+        let (_dir, metadata) = build_store();
         let id = mem(0xDEAD_BEEF);
         seed(&metadata, id, 2);
         assert_eq!(
@@ -401,33 +468,38 @@ mod tests {
         futures_lite::future::block_on(async {
             let (_dir, ctx, metadata) = build_ctx();
             let id = mem(1);
-            let mut row = seed_forgotten(&metadata, id);
+            seed_forgotten(&metadata, id);
             seed(&metadata, id, 2);
             let failures_before = ctx.hype_cleanup().failures();
 
             let fence = ctx.hype_cleanup().restore_fence().await;
-            let mut delete = std::pin::pin!(delete_hype_vectors(&ctx, id));
+            let mut delete =
+                std::pin::pin!(delete_hype_vectors(&ctx, ctx.executor.caller_namespace, id));
             assert!(futures_lite::future::poll_once(delete.as_mut())
                 .await
                 .is_none());
 
-            row.flags |= flags::ACTIVE;
-            row.tombstoned_at_unix_nanos = None;
-            write_memory(&metadata, &row);
+            let phase = Phase::RestoreMemory {
+                id,
+                at_unix_nanos: 11,
+            };
+            let write = Write::single(WriteId::new(), SpaceId::NIL, phase.clone())
+                .with_namespace(id.namespace());
+            let txn = metadata.write_txn().unwrap();
+            apply_restore_memory(&txn, &phase, &write).unwrap();
+            txn.commit().unwrap();
             drop(fence);
 
-            delete.await;
+            delete.await.unwrap();
             assert_eq!(rows_for(&metadata, id), 2);
             assert_eq!(ctx.hype_cleanup().failures(), failures_before);
         });
     }
 
-    /// Idempotent by contract: the non-txn FORGET, the TXN commit replay
-    /// and the slot-reclaim worker at grace can all run this for the same
-    /// memory, and the second and third runs must be harmless.
+    /// Deleting the same forgotten memory twice leaves its neighbours intact.
     #[test]
     fn deleting_twice_is_idempotent() {
-        let (_dir, _ctx, metadata) = build_ctx();
+        let (_dir, metadata) = build_store();
         seed_forgotten(&metadata, mem(1));
         seed(&metadata, mem(1), 3);
         seed(&metadata, mem(2), 2);
@@ -449,7 +521,7 @@ mod tests {
     /// neighbouring ids on both sides of the target to pin the bound.
     #[test]
     fn neighbouring_memories_keep_their_vectors() {
-        let (_dir, _ctx, metadata) = build_ctx();
+        let (_dir, metadata) = build_store();
         seed_forgotten(&metadata, mem(2));
         seed(&metadata, mem(1), 2);
         seed(&metadata, mem(2), 4);
@@ -468,7 +540,7 @@ mod tests {
     /// the handful of questions HyPE generates in practice.
     #[test]
     fn the_last_slot_is_inside_the_range() {
-        let (_dir, _ctx, metadata) = build_ctx();
+        let (_dir, metadata) = build_store();
         seed_forgotten(&metadata, mem(1));
         {
             let aids = metadata
@@ -487,14 +559,60 @@ mod tests {
     }
 
     #[test]
+    fn held_admission_blocks_second_admit_until_job_finishes() {
+        use futures_lite::future::{block_on, poll_once};
+
+        let cleanup = HypeCleanup::new();
+        block_on(async {
+            let admission = cleanup.admit().await.unwrap();
+            let mut second = Box::pin(cleanup.admit());
+            assert!(poll_once(&mut second).await.is_none());
+
+            admission.run(|| ()).await.unwrap();
+
+            assert!(poll_once(&mut second).await.unwrap().is_ok());
+        });
+    }
+
+    #[test]
+    fn dropped_admission_releases_permit() {
+        use futures_lite::future::{block_on, poll_once};
+
+        let cleanup = HypeCleanup::new();
+        block_on(async {
+            let admission = cleanup.admit().await.unwrap();
+            let mut second = Box::pin(cleanup.admit());
+            assert!(poll_once(&mut second).await.is_none());
+
+            drop(admission);
+
+            assert!(poll_once(&mut second).await.unwrap().is_ok());
+        });
+    }
+
+    #[test]
+    fn admission_run_returns_job_value() {
+        let cleanup = HypeCleanup::new();
+        let admission = futures_lite::future::block_on(cleanup.admit()).unwrap();
+        drop(cleanup);
+
+        assert_eq!(
+            futures_lite::future::block_on(admission.run(|| 7)).unwrap(),
+            7
+        );
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
     fn worker_panic_returns_typed_failure_and_releases_admission() {
         let cleanup = HypeCleanup::new();
-        let result = futures_lite::future::block_on(cleanup.run(|| panic!("test job")));
-        assert!(matches!(result, Err(DeleteError::Panicked)));
-        cleanup.report(mem(1), result);
+        let error = futures_lite::future::block_on(cleanup.run::<(), _>(|| panic!("test job")))
+            .unwrap_err();
+        assert!(matches!(error, HypeWorkerError::Panicked));
+        cleanup.report(mem(1), &Err(error.into()));
         assert_eq!(cleanup.failures(), 1);
         assert_eq!(
-            futures_lite::future::block_on(cleanup.run(|| Ok(7))).unwrap(),
+            futures_lite::future::block_on(cleanup.run(|| 7)).unwrap(),
             7
         );
     }
@@ -598,6 +716,148 @@ mod tests {
         });
     }
 
+    #[test]
+    fn buffered_forget_replay_repairs_failed_hype_cleanup() {
+        use crate::test_support::{run_in_glommio, single_body};
+        use crate::{dispatch, RequestCaller};
+        use brain_protocol::envelope::request::{
+            EncodeRequest, ForgetMode, ForgetRequest, RequestBody, TxnBeginRequest,
+            TxnCommitRequest,
+        };
+        use brain_protocol::envelope::response::ResponseBody;
+        use std::time::Duration;
+
+        run_in_glommio(|| async {
+            let (_dir, ctx, metadata) = build_ctx();
+            let caller = RequestCaller::for_tests();
+            let send = |request| async {
+                let pending = dispatch(request, caller.clone(), &ctx);
+                let outcome = futures_lite::future::race(async { Some(pending.await) }, async {
+                    glommio::timer::sleep(Duration::from_secs(5)).await;
+                    None
+                })
+                .await
+                .expect("dispatch timed out")
+                .expect("dispatch failed");
+                single_body(outcome)
+            };
+            let mut ids = Vec::new();
+            for (request_id, text) in [
+                ([1; 16], "Orchids bloom throughout spring."),
+                ([2; 16], "The train departs at midnight."),
+            ] {
+                let ResponseBody::Encode(encoded) = send(RequestBody::Encode(EncodeRequest {
+                    text: text.into(),
+                    session_id: 42,
+                    request_id,
+                    txn_id: None,
+                    occurred_at_unix_nanos: None,
+                    act_as: None,
+                    wait: brain_protocol::WaitMode::Ack,
+                    allow_duplicates: false,
+                }))
+                .await
+                else {
+                    panic!("expected ENCODE response");
+                };
+                let id = mem(encoded.memory_id);
+                seed(&metadata, id, 2);
+                assert_eq!(rows_for(&metadata, id), 2);
+                ids.push(id);
+            }
+            assert_ne!(ids[0], ids[1]);
+
+            let txn_id = [3; 16];
+            assert!(matches!(
+                send(RequestBody::TxnBegin(TxnBeginRequest {
+                    txn_id,
+                    timeout_seconds: 60,
+                    act_as: None,
+                }))
+                .await,
+                ResponseBody::TxnBegin(_)
+            ));
+            let memory_row = |id: MemoryId| {
+                let txn = metadata.read_txn().unwrap();
+                let table = txn.open_table(MEMORIES_TABLE).unwrap();
+                let row = table.get(id.to_be_bytes()).unwrap().unwrap();
+                row.value()
+            };
+            for (&id, request_id) in ids.iter().zip([[4; 16], [5; 16]]) {
+                let ResponseBody::Forget(response) = send(RequestBody::Forget(ForgetRequest {
+                    memory_id: id.raw(),
+                    mode: ForgetMode::Soft,
+                    request_id,
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }))
+                .await
+                else {
+                    panic!("expected FORGET response");
+                };
+                assert_eq!(response.memory_id, id.raw());
+                assert!(!response.was_already_forgotten);
+            }
+            assert!(ids.iter().all(|&id| memory_row(id).is_active()));
+
+            let commit = || async {
+                let ResponseBody::TxnCommit(response) =
+                    send(RequestBody::TxnCommit(TxnCommitRequest { txn_id })).await
+                else {
+                    panic!("expected TXN_COMMIT response");
+                };
+                response
+            };
+            let capture = ForgetWarnings::default();
+            let _subscriber = tracing::subscriber::set_default(capture.clone());
+            let cleanup = ctx.hype_cleanup();
+            let failures_before = cleanup.failures();
+            cleanup.fail_next_aid_write();
+
+            let committed = commit().await;
+            assert_eq!(committed.txn_id, txn_id);
+            assert_eq!(committed.operations_applied, 2);
+            let tombstone = |id| {
+                let row = memory_row(id);
+                assert!(!row.is_active());
+                row.tombstoned_at_unix_nanos.expect("FORGET tombstone")
+            };
+            let timestamps = [tombstone(ids[0]), tombstone(ids[1])];
+            let failed = match [rows_for(&metadata, ids[0]), rows_for(&metadata, ids[1])] {
+                [2, 0] => ids[0],
+                [0, 2] => ids[1],
+                counts => panic!("expected one failed cleanup, got {counts:?}"),
+            };
+            let assert_warnings = |attempts| {
+                assert_eq!(cleanup.failures(), failures_before + attempts);
+                let warnings = capture.0.lock().unwrap();
+                assert_eq!(warnings.len() as u64, attempts);
+                for warning in warnings.iter() {
+                    assert_eq!(warning["message"], "HyPE question-vector cleanup failed");
+                    assert_eq!(warning["memory_id"], format!("{:032x}", failed.raw()));
+                    assert!(warning["error"].starts_with("could not open aid write transaction:"));
+                    assert!(warning["error"].contains("injected aid write failure"));
+                }
+            };
+            assert_warnings(1);
+
+            cleanup.fail_next_aid_write();
+            assert_eq!(commit().await, committed);
+            assert_warnings(2);
+            assert_eq!(rows_for(&metadata, failed), 2);
+
+            assert_eq!(commit().await, committed);
+            for (&id, timestamp) in ids.iter().zip(timestamps) {
+                assert_eq!(rows_for(&metadata, id), 0);
+                assert_eq!(tombstone(id), timestamp);
+            }
+            assert_warnings(2);
+
+            assert_eq!(commit().await, committed);
+            assert_warnings(2);
+        });
+    }
+
     #[derive(Clone, Default)]
     struct ForgetWarnings(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
 
@@ -651,7 +911,6 @@ mod tests {
             started_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             finished_tx.send(()).unwrap();
-            Ok(0)
         }));
 
         assert!(
@@ -659,6 +918,7 @@ mod tests {
         );
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(job);
+        assert!(cleanup.admission.try_acquire().is_err());
         drop(cleanup);
         release_tx.send(()).unwrap();
         finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();

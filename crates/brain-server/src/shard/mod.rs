@@ -71,6 +71,7 @@ pub mod restore;
 pub mod snapshot_manifest;
 pub mod tantivy_recovery;
 pub mod tenant_embedder;
+pub mod worker_status;
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -204,8 +205,11 @@ pub(crate) enum ShardRequest {
     /// Snapshot every per-shard worker's metrics. Used by the admin
     /// `/metrics` endpoint.
     SchedulerSnapshot {
-        reply_tx: Sender<Vec<(&'static str, WorkerKind, MetricsSnapshot)>>,
+        pending_work: worker_status::PendingRead,
+        reply_tx: worker_status::Reply,
     },
+    /// Registered worker names, independent of pending-depth collection.
+    RegisteredWorkerNames { reply_tx: Sender<Vec<&'static str>> },
     /// Trigger a synchronous snapshot.
     /// The reply carries the snapshot id (mapped from
     /// `brain_workers::snapshot::SnapshotId.0`).
@@ -712,6 +716,13 @@ pub struct ExtractorSpawnConfig {
     /// lives under `[workers.extractor]` because it governs extractor
     /// spend, which is the only thing about it an operator has to weigh.
     pub reextract_on_schema_change: bool,
+}
+
+impl ExtractorSpawnConfig {
+    fn without_fixture_drain(mut self) -> Self {
+        self.drain_per_cycle = 0;
+        self
+    }
 }
 
 impl Default for ExtractorSpawnConfig {
@@ -1290,6 +1301,17 @@ impl ShardSpawnConfig {
             brain_planner::executor::context::FixtureKeySources,
         ))
     }
+
+    /// Leave the extractor's durable queue undrained.
+    ///
+    /// **Test-only.** Every memory a write enqueues stays queued, so a test can
+    /// observe extractor backlog.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_fixture_extractor_drain_disabled(mut self) -> Self {
+        self.extractor = self.extractor.without_fixture_drain();
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1302,6 +1324,9 @@ impl ShardSpawnConfig {
 pub enum ShardError {
     #[error("shard has shut down or is unreachable")]
     ShardDisconnected,
+
+    #[error("worker status collection is already in flight")]
+    WorkerStatusBusy,
 
     #[error("failed to launch Glommio executor: {0}")]
     Spawn(String),
@@ -1464,6 +1489,7 @@ pub struct ShardHandle {
             std::sync::Weak<brain_ops::index::semantic_retriever::BrainSemanticRetriever>,
         >,
     >,
+    hype_cleanup: Arc<brain_ops::handlers::HypeCleanup>,
     shard_id: ShardId,
     tx: Sender<ShardRequest>,
     /// Cross-shard event-feed. The shard's
@@ -1537,6 +1563,7 @@ impl ShardHandle {
             namespace_stores: None,
             erasure_writer: Arc::new(std::sync::OnceLock::new()),
             erasure_retriever: Arc::new(std::sync::OnceLock::new()),
+            hype_cleanup: Arc::default(),
             shard_id,
             tx,
             events: events_rx,
@@ -1558,6 +1585,11 @@ impl ShardHandle {
     #[must_use]
     pub fn shard_id(&self) -> ShardId {
         self.shard_id
+    }
+
+    #[must_use]
+    pub fn hype_cleanup(&self) -> &brain_ops::handlers::HypeCleanup {
+        &self.hype_cleanup
     }
 
     /// Hide phase 1's memories and orphaned entities before receipting, and
@@ -1814,15 +1846,42 @@ impl ShardHandle {
     pub async fn scheduler_snapshot(
         &self,
     ) -> Result<Vec<(&'static str, WorkerKind, MetricsSnapshot)>, ShardError> {
+        let stores = self.namespace_stores.clone();
+        self.scheduler_snapshot_with_read(Box::new(move || {
+            stores.as_ref().map(extraction_pending_work).unwrap_or(0)
+        }))
+        .await
+    }
+
+    /// Registered worker names without metric collection or status admission.
+    pub async fn registered_worker_names(&self) -> Result<Vec<&'static str>, ShardError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.tx
-            .send_async(ShardRequest::SchedulerSnapshot { reply_tx })
+            .send_async(ShardRequest::RegisteredWorkerNames { reply_tx })
             .await
             .map_err(|_| ShardError::ShardDisconnected)?;
         reply_rx
             .recv_async()
             .await
             .map_err(|_| ShardError::ShardDisconnected)
+    }
+
+    async fn scheduler_snapshot_with_read(
+        &self,
+        pending_work: worker_status::PendingRead,
+    ) -> Result<Vec<(&'static str, WorkerKind, MetricsSnapshot)>, ShardError> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.tx
+            .send_async(ShardRequest::SchedulerSnapshot {
+                pending_work,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)?;
+        reply_rx
+            .recv_async()
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)?
     }
 
     /// Trigger a synchronous snapshot of this shard. Returns the
@@ -2467,6 +2526,27 @@ fn merge_extraction_pages<K: Ord>(
     });
     rows.truncate(limit);
     AuditPage::Extraction { rows, next }
+}
+
+/// Durable extractor backlog summed over the namespace stores open on this
+/// shard. A cataloged namespace the boot opener has not reached yet is not
+/// counted until its store opens.
+fn extraction_pending_work(stores: &brain_planner::executor::context::NamespaceStores) -> u64 {
+    let mut depth = 0u64;
+    for store in stores.sweep_targets() {
+        let Ok(rtxn) = store.read_txn().inspect_err(|error| {
+            warn!(%error, "extractor queue depth transaction failed");
+        }) else {
+            continue;
+        };
+        let Ok(count) = brain_metadata::extraction_queue_len(&rtxn).inspect_err(|error| {
+            warn!(%error, "extractor queue depth read failed");
+        }) else {
+            continue;
+        };
+        depth = depth.saturating_add(count);
+    }
+    depth
 }
 
 impl Shard {
@@ -3854,6 +3934,11 @@ pub fn spawn_shard(
     let _entered = span.enter();
     let executor_span = span.clone();
     let mut summary = ShardBootSummary::default();
+    let hype_cleanup = Arc::new(brain_ops::handlers::HypeCleanup::new());
+    hype_cleanup
+        .ready()
+        .map_err(|error| ShardError::Spawn(format!("HyPE cleanup blocking pool: {error}")))?;
+    let hype_cleanup_for_shard = Arc::clone(&hype_cleanup);
 
     // ---- 1. Directory layout ------------------------------------------------
     //
@@ -4668,12 +4753,16 @@ pub fn spawn_shard(
             // would re-open files this one already holds, which redb refuses.
             let stores = stores_for_closure;
 
-            let mut real_writer = RealWriterHandle::new(stores.clone(), hnsw_writer)
-                .with_glommio_frame_io()
-                .with_event_bus(event_bus.clone())
-                .with_wal_sink(wal_sink)
-                .with_writer_metrics(writer_metrics_for_closure.clone())
-                .with_redb_committed_watermark(redb_committed_watermark.clone());
+            let mut real_writer = RealWriterHandle::new_with_hype_cleanup(
+                stores.clone(),
+                hnsw_writer,
+                Arc::clone(&hype_cleanup_for_shard),
+            )
+            .with_glommio_frame_io()
+            .with_event_bus(event_bus.clone())
+            .with_wal_sink(wal_sink)
+            .with_writer_metrics(writer_metrics_for_closure.clone())
+            .with_redb_committed_watermark(redb_committed_watermark.clone());
             // A shard that cannot reserve arena slots refuses to start: handing out slots
             // from the start of the space over live memories overwrites them.
             real_writer.open_slot_run().unwrap_or_else(|e| {
@@ -4792,11 +4881,12 @@ pub fn spawn_shard(
 
             let memory_text_dispatcher_for_hype = memory_text_dispatcher_for_ops.clone();
             let ops = Rc::new(
-                OpsContext::new(
+                OpsContext::new_with_hype_cleanup(
                     executor_ctx,
                     lexical_retriever_for_ops,
                     semantic_retriever_for_ops,
                     graph_retriever_for_ops,
+                    Arc::clone(&hype_cleanup_for_shard),
                 )
                 .with_event_bus(event_bus.clone())
                 .with_extractor_registry(extractor_registry)
@@ -4818,12 +4908,6 @@ pub fn spawn_shard(
                 )
                 .with_shard_count(total_shards_for_ops),
             );
-            if let Err(error) = ops.hype_cleanup().ready() {
-                let _ = shard_ready_tx.send(Err(ShardError::Spawn(format!(
-                    "HyPE cleanup blocking pool: {error}"
-                ))));
-                return;
-            }
 
             // Spawn the per-shard fanout task: drains the in-process
             // broadcast EventBus (`ops.events`) into the cross-shard
@@ -5504,7 +5588,7 @@ pub fn spawn_shard(
                 ) {
                     (Some(resolver), Some(cache), Some(text_dispatcher)) => {
                         let num_questions = extractor_tuning_spawn_cfg.hype_num_questions.max(1);
-                        let generator = brain_workers::HypeGenerator::new(
+                        let generator = brain_workers::HypeGenerator::new_with_hype_cleanup(
                             resolver,
                             dispatcher.clone(),
                             hype_hnsw_for_shard.clone(),
@@ -5512,6 +5596,7 @@ pub fn spawn_shard(
                             text_dispatcher,
                             cache,
                             num_questions,
+                            Arc::clone(&hype_cleanup_for_shard),
                         );
                         extractor_worker = extractor_worker.with_hype(generator);
                     }
@@ -5616,6 +5701,7 @@ pub fn spawn_shard(
         namespace_stores: Some(stores),
         erasure_writer,
         erasure_retriever,
+        hype_cleanup,
         shard_id,
         tx,
         events: events_rx,
@@ -5702,6 +5788,7 @@ async fn shard_main_loop(
             .send(())
             .expect("permit channel just created with this capacity");
     }
+    let worker_status = worker_status::WorkerStatus::new();
     debug!(max_in_flight, "shard executor entering main loop");
     while let Ok(req) = rx.recv_async().await {
         match req {
@@ -5736,15 +5823,25 @@ async fn shard_main_loop(
                     warn!("AllocSlot reply dropped (caller gone)");
                 }
             }
-            ShardRequest::SchedulerSnapshot { reply_tx } => {
+            ShardRequest::RegisteredWorkerNames { reply_tx } => {
+                let names = shard
+                    .scheduler
+                    .as_ref()
+                    .map(WorkerScheduler::names)
+                    .unwrap_or_default();
+                let _ = reply_tx.try_send(names);
+            }
+            ShardRequest::SchedulerSnapshot {
+                pending_work,
+                reply_tx,
+            } => {
                 let snap = shard
                     .scheduler
                     .as_ref()
                     .map(|s| s.metrics_snapshot())
                     .unwrap_or_default();
-                if reply_tx.send_async(snap).await.is_err() {
-                    warn!("SchedulerSnapshot reply dropped (caller gone)");
-                }
+                let hnsw_depth = shard.hnsw_shared.pending_mutation_count() as u64;
+                worker_status.dispatch(snap, hnsw_depth, pending_work, reply_tx);
             }
             ShardRequest::TakeSnapshot { reply_tx } => {
                 let result = match shard.snapshot_source.take_snapshot().await {
@@ -6733,6 +6830,325 @@ mod tests {
     use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
     use redb::ReadableTable;
     use tempfile::TempDir;
+
+    struct WorkerSnapshotFixture {
+        handle: Option<ShardHandle>,
+        joiner: Option<ShardJoiner>,
+        directory: Option<TempDir>,
+    }
+
+    impl WorkerSnapshotFixture {
+        fn new() -> Self {
+            let directory = TempDir::new().unwrap();
+            let (handle, joiner) = spawn_shard(0, stub_spawn_config(directory.path())).unwrap();
+            Self {
+                handle: Some(handle),
+                joiner: Some(joiner),
+                directory: Some(directory),
+            }
+        }
+
+        fn handle(&self) -> ShardHandle {
+            self.handle.as_ref().unwrap().clone()
+        }
+
+        async fn stop(mut self) {
+            drop(self.handle.take());
+            let joiner = self.joiner.take().unwrap();
+            tokio::task::spawn_blocking(move || joiner.join())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    impl Drop for WorkerSnapshotFixture {
+        fn drop(&mut self) {
+            drop(self.handle.take());
+            if let Some(joiner) = self.joiner.take() {
+                let directory = self.directory.take();
+                std::thread::spawn(move || {
+                    let _ = joiner.join();
+                    drop(directory);
+                });
+            }
+        }
+    }
+
+    struct WorkerSnapshotReadGate {
+        entered: Receiver<()>,
+        release: Sender<()>,
+    }
+
+    impl WorkerSnapshotReadGate {
+        fn new() -> (Self, worker_status::PendingRead) {
+            let (entered_tx, entered) = flume::bounded(1);
+            let (release, release_rx) = flume::bounded(1);
+            let read = Box::new(move || {
+                let _ = entered_tx.try_send(());
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .expect("test gate must release its blocking read");
+                89
+            });
+            (Self { entered, release }, read)
+        }
+
+        async fn wait_until_entered(&self) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.entered.recv_async())
+                .await
+                .expect("status collector must reach the blocking pool")
+                .unwrap();
+        }
+
+        fn release(self) {
+            drop(self);
+        }
+    }
+
+    impl Drop for WorkerSnapshotReadGate {
+        fn drop(&mut self) {
+            let _ = self.release.try_send(());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_snapshot_blocked_read_does_not_park_mailbox() {
+        let fixture = WorkerSnapshotFixture::new();
+        let (gate, read) = WorkerSnapshotReadGate::new();
+        let handle = fixture.handle();
+        let snapshot = tokio::spawn(async move { handle.scheduler_snapshot_with_read(read).await });
+        gate.wait_until_entered().await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), fixture.handle().ping())
+            .await
+            .expect("a held status read must not park Ping")
+            .unwrap();
+        let data = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fixture.handle().dispatch_op(
+                RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
+                    txn_id: [91; 16],
+                }),
+                brain_ops::RequestCaller::for_tests(),
+                tracing::Span::none(),
+            ),
+        )
+        .await
+        .expect("a held status read must not park data dispatch");
+        assert!(matches!(data, Err(DispatchError::Op(OpError::TxnNotFound))));
+        gate.release();
+        let metrics = snapshot.await.unwrap().unwrap();
+        assert_eq!(
+            metrics
+                .iter()
+                .find(|(_, kind, _)| *kind == WorkerKind::Extractor)
+                .unwrap()
+                .2
+                .pending_work_estimate,
+            89,
+        );
+        fixture.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_snapshot_budget_is_bounded() {
+        let fixture = WorkerSnapshotFixture::new();
+        let (gate, read) = WorkerSnapshotReadGate::new();
+        let handle = fixture.handle();
+        let snapshot = tokio::spawn(async move { handle.scheduler_snapshot_with_read(read).await });
+        gate.wait_until_entered().await;
+        for _ in 0..16 {
+            let busy = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                fixture.handle().scheduler_snapshot_with_read(Box::new(|| {
+                    panic!("an over-budget status read must not run")
+                })),
+            )
+            .await
+            .expect("status saturation must not park the mailbox");
+            assert!(matches!(busy, Err(ShardError::WorkerStatusBusy)));
+        }
+        fixture.handle().ping().await.unwrap();
+        gate.release();
+        snapshot.await.unwrap().unwrap();
+        fixture.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_snapshot_cancel_keeps_actual_job_bounded() {
+        let fixture = WorkerSnapshotFixture::new();
+        let (gate, read) = WorkerSnapshotReadGate::new();
+        let handle = fixture.handle();
+        let snapshot = tokio::spawn(async move { handle.scheduler_snapshot_with_read(read).await });
+        gate.wait_until_entered().await;
+        snapshot.abort();
+        assert!(snapshot.await.unwrap_err().is_cancelled());
+        let busy = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fixture.handle().scheduler_snapshot(),
+        )
+        .await
+        .expect("dropped scrape must not park later admission");
+        assert!(matches!(busy, Err(ShardError::WorkerStatusBusy)));
+        fixture.handle().ping().await.unwrap();
+        gate.release();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match fixture.handle().scheduler_snapshot().await {
+                    Ok(_) => break,
+                    Err(ShardError::WorkerStatusBusy) => tokio::task::yield_now().await,
+                    Err(error) => panic!("status capacity failed to recover: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("completed blocking work must return its permit");
+        fixture.stop().await;
+    }
+
+    struct WorkerSnapshotAdmin {
+        address: std::net::SocketAddr,
+        shutdown: crate::network::connection::ShutdownTrigger,
+        task: Option<tokio::task::JoinHandle<std::io::Result<std::net::SocketAddr>>>,
+        _directory: TempDir,
+    }
+
+    impl WorkerSnapshotAdmin {
+        async fn new(handle: ShardHandle) -> Self {
+            let directory = TempDir::new().unwrap();
+            let auth =
+                Arc::new(crate::auth::AuthStore::open(directory.path().join("auth.redb")).unwrap());
+            let state = Arc::new(crate::admin::AdminState::new(
+                Arc::new(vec![handle]),
+                Arc::new(crate::network::connection::ConnectionMetrics::default()),
+                Arc::new(crate::config::Config::for_tests()),
+                Arc::new(crate::metrics::request::RequestMetrics::new()),
+                auth,
+                None,
+            ));
+            let (shutdown, signal) = crate::network::connection::ShutdownSignal::channel();
+            let bound =
+                crate::admin::AdminServer::new("127.0.0.1:0".parse().unwrap(), state, signal)
+                    .bind()
+                    .await
+                    .unwrap();
+            let address = bound.local_addr();
+            let task = tokio::spawn(bound.serve());
+            Self {
+                address,
+                shutdown,
+                task: Some(task),
+                _directory: directory,
+            }
+        }
+
+        async fn post(&self, path: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(self.address).await.unwrap();
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer test-admin-token\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            String::from_utf8(response).unwrap()
+        }
+
+        async fn stop(mut self) {
+            self.shutdown.signal();
+            if let Some(mut task) = self.task.take() {
+                if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                    let _ = task.await;
+                    panic!("worker-control test admin must stop");
+                }
+            }
+        }
+    }
+
+    impl Drop for WorkerSnapshotAdmin {
+        fn drop(&mut self) {
+            self.shutdown.signal();
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_snapshot_registration_is_independent() {
+        let fixture = WorkerSnapshotFixture::new();
+        let admin = WorkerSnapshotAdmin::new(fixture.handle()).await;
+        let (gate, read) = WorkerSnapshotReadGate::new();
+        let handle = fixture.handle();
+        let snapshot = tokio::spawn(async move { handle.scheduler_snapshot_with_read(read).await });
+        gate.wait_until_entered().await;
+
+        let names = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fixture.handle().registered_worker_names(),
+        )
+        .await
+        .expect("registration lookup must not wait for depth collection")
+        .unwrap();
+        assert!(names.contains(&"decay"));
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            admin.post("/v1/workers/decay/stop"),
+        )
+        .await
+        .expect("HTTP control must not wait for depth collection");
+        let still_busy = fixture.handle().scheduler_snapshot().await;
+        gate.release();
+        snapshot.await.unwrap().unwrap();
+        admin.stop().await;
+        fixture.stop().await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(matches!(still_busy, Err(ShardError::WorkerStatusBusy)));
+    }
+
+    #[test]
+    fn worker_snapshot_fixture_configuration_preserves_other_knobs() {
+        let before = ExtractorSpawnConfig::default();
+        let after = before.clone().without_fixture_drain();
+        assert_eq!(after.drain_per_cycle, 0);
+        assert_eq!(after.interval_ms, before.interval_ms);
+        assert_eq!(after.channel_capacity, before.channel_capacity);
+        assert_eq!(after.skip_already_extracted, before.skip_already_extracted);
+        assert_eq!(after.batch_size, before.batch_size);
+        assert_eq!(
+            after.reextract_on_schema_change,
+            before.reextract_on_schema_change
+        );
+        assert_eq!(
+            format!("{:?}", after.retry_policy),
+            format!("{:?}", before.retry_policy)
+        );
+    }
+
+    #[test]
+    fn worker_snapshot_queue_fault_counts_other_store() {
+        let (directory, metadata) = catalog_fixture();
+        let good_id = intern_ns(&metadata, "worker-depth-good");
+        let bad_id = intern_ns(&metadata, "worker-depth-bad");
+        let stores = activate_namespace_stores(0, directory.path(), metadata).unwrap();
+        let good = stores.get(brain_core::NamespaceId::from(good_id)).unwrap();
+        let bad = stores.get(brain_core::NamespaceId::from(bad_id)).unwrap();
+        let write = good.write_txn().unwrap();
+        brain_metadata::extraction_queue_enqueue(&write, MemoryId::from(1u128), 1).unwrap();
+        write.commit().unwrap();
+        let write = bad.write_txn().unwrap();
+        write
+            .delete_table(brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE)
+            .unwrap();
+        write.commit().unwrap();
+        assert!(brain_metadata::extraction_queue_len(&bad.read_txn().unwrap()).is_err());
+        assert_eq!(extraction_pending_work(&stores), 1);
+    }
 
     fn write_snapshot_manifest(dir: &Path, id: u64, memory_graph_present: bool) {
         std::fs::create_dir(dir).unwrap();

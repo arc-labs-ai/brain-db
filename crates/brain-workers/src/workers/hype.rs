@@ -31,6 +31,7 @@ use brain_llm::types::SystemBlock;
 use brain_llm::{
     CredentialOutcome, LlmCredentialResolver, LlmError, LlmMessage, LlmRequest, LlmRole,
 };
+use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::{
     hype_generation_is_current, hype_generation_put, hype_vector_put, hype_vectors_delete_memory,
     llm_spend_add, tables::llm_spend::llm_spend_stage, HypeGeneration, LlmCacheDb,
@@ -115,6 +116,7 @@ pub struct HypeGenerator {
     /// How many questions to ask for per memory (clamped to
     /// [`MAX_QUESTIONS_PER_MEMORY`]).
     num_questions: usize,
+    hype_cleanup: Arc<brain_ops::handlers::HypeCleanup>,
 }
 
 /// Outcome of one memory's generation, folded into the worker's
@@ -181,6 +183,28 @@ impl HypeGenerator {
         cache: Arc<Mutex<LlmCacheDb>>,
         num_questions: usize,
     ) -> Self {
+        Self::new_with_hype_cleanup(
+            resolver,
+            embedder,
+            index,
+            stores,
+            text_dispatcher,
+            cache,
+            num_questions,
+            Arc::default(),
+        )
+    }
+
+    pub fn new_with_hype_cleanup(
+        resolver: Arc<dyn LlmCredentialResolver>,
+        embedder: Arc<dyn Dispatcher>,
+        index: Arc<RwLock<HypeHnswIndex>>,
+        stores: NamespaceStores,
+        text_dispatcher: Arc<brain_ops::index::text_indexer::MemoryTextDispatcher>,
+        cache: Arc<Mutex<LlmCacheDb>>,
+        num_questions: usize,
+        hype_cleanup: Arc<brain_ops::handlers::HypeCleanup>,
+    ) -> Self {
         Self {
             resolver,
             embedder,
@@ -189,6 +213,7 @@ impl HypeGenerator {
             text_dispatcher,
             cache,
             num_questions: num_questions.clamp(1, MAX_QUESTIONS_PER_MEMORY),
+            hype_cleanup,
         }
     }
 
@@ -308,7 +333,7 @@ impl HypeGenerator {
         // the index from the persisted rows. `replace=false`: this is the
         // first generation for the memory, so there are no prior rows to
         // clear and the points are appended to the live index.
-        match self.persist(&store, memory_id, &vectors, nbhd_hash, false) {
+        match Self::persist(&store, memory_id, &vectors, nbhd_hash, false) {
             Ok(()) => {}
             Err(e) => {
                 tracing::warn!(
@@ -518,14 +543,45 @@ impl HypeGenerator {
             });
         }
 
-        // Replace prior rows (delete-then-put) and advance the stored hash in
-        // one txn, then swap the live index points.
-        match self.persist(&store, memory_id, &vectors, nbhd_hash, true) {
-            Ok(()) => {}
+        let job_store = Arc::clone(&store);
+        let index = Arc::clone(&self.index);
+        if budget.deadline.expired() {
+            budget.metrics.inc_hype_deadline_deferral();
+            return None;
+        }
+        let replacement = self
+            .hype_cleanup
+            .run(move || {
+                {
+                    let rtxn = job_store.read_txn().map_err(|e| e.to_string())?;
+                    let memories = rtxn.open_table(MEMORIES_TABLE).map_err(|e| e.to_string())?;
+                    let row = memories
+                        .get(&memory_id.to_be_bytes())
+                        .map_err(|e| e.to_string())?;
+                    if !row.is_some_and(|row| row.value().is_active()) {
+                        return Ok(None);
+                    }
+                }
+                Self::persist(&job_store, memory_id, &vectors, nbhd_hash, true)?;
+                index.write().refresh_memory(memory_id, &vectors);
+                Ok::<_, String>(Some(vectors.len()))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|result| result);
+        let questions_written = match replacement {
+            Ok(Some(count)) => count,
+            Ok(None) => {
+                return Some(HypeGenOutcome {
+                    questions_written: 0,
+                    cost_micro_usd: cost_micro,
+                    failure: None,
+                });
+            }
             Err(e) => {
                 tracing::warn!(
                     target: "brain_workers::hype",
-                    memory_id = ?memory_id,
+                    memory_id = %format_args!("{:032x}", memory_id.raw()),
                     error = %e,
                     "HyPE refresh persist failed; not reindexing",
                 );
@@ -535,8 +591,7 @@ impl HypeGenerator {
                     failure: Some(format!("hype refresh vector persist failed: {e}")),
                 });
             }
-        }
-        self.index.write().refresh_memory(memory_id, &vectors);
+        };
 
         if let Err(error) =
             brain_ops::memory_artifact::merge_hype_questions(&store, memory_id, questions.clone())
@@ -591,7 +646,7 @@ impl HypeGenerator {
         }
 
         Some(HypeGenOutcome {
-            questions_written: vectors.len(),
+            questions_written,
             cost_micro_usd: cost_micro,
             failure,
         })
@@ -603,7 +658,6 @@ impl HypeGenerator {
     /// is set, every prior question row for the memory is deleted first, so a
     /// regeneration that yields fewer questions leaves no orphan rows.
     fn persist(
-        &self,
         store: &SharedMetadataDb,
         memory_id: MemoryId,
         vectors: &[[f32; VECTOR_DIM]],
@@ -1001,6 +1055,7 @@ mod tests {
     use super::{
         cache_request, input_hash, parse_questions, CycleDeadline, HypeCallBudget, HypeGenerator,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -1083,6 +1138,28 @@ mod tests {
     }
 
     struct QuestionClient;
+    #[derive(Default)]
+    struct DeadlineOverrunningQuestionClient {
+        replied: AtomicBool,
+    }
+
+    impl LlmClient for DeadlineOverrunningQuestionClient {
+        fn complete<'a>(&'a self, request: LlmRequest) -> LlmFuture<'a> {
+            Box::pin(async move {
+                tokio::time::sleep(request.timeout + Duration::from_millis(10)).await;
+                self.replied.store(true, Ordering::Relaxed);
+                QuestionClient.complete(request).await
+            })
+        }
+
+        fn model(&self) -> &str {
+            QuestionClient.model()
+        }
+
+        fn model_id_hash(&self) -> u64 {
+            QuestionClient.model_id_hash()
+        }
+    }
 
     impl LlmClient for QuestionClient {
         fn complete<'a>(&'a self, _request: LlmRequest) -> LlmFuture<'a> {
@@ -1205,6 +1282,12 @@ mod tests {
     /// the generator must have chosen for that memory, which is the whole
     /// property here: the shard-level store is not among them.
     fn generator_with_question_llm() -> (HypeGenerator, NamespaceStores, tempfile::TempDir) {
+        generator_with_client(Arc::new(QuestionClient))
+    }
+
+    fn generator_with_client(
+        client: Arc<dyn LlmClient>,
+    ) -> (HypeGenerator, NamespaceStores, tempfile::TempDir) {
         let dir = tempdir().unwrap();
         let shard: brain_planner::SharedMetadataDb =
             Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
@@ -1221,7 +1304,7 @@ mod tests {
             brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
         let _ = &text_receiver;
         let generator = HypeGenerator::new(
-            Arc::new(FixedResolver::new(Arc::new(QuestionClient))),
+            Arc::new(FixedResolver::new(client)),
             Arc::new(QuestionEmbedder),
             index,
             stores.clone(),
@@ -1309,6 +1392,10 @@ mod tests {
     }
 
     fn seed_invalid_memory_kind(metadata: &MetadataDb, memory_id: MemoryId) {
+        seed_active_memory(metadata, memory_id, Some(u8::MAX));
+    }
+
+    fn seed_active_memory(metadata: &MetadataDb, memory_id: MemoryId, raw_kind: Option<u8>) {
         let mut row = MemoryMetadata::new_active(
             memory_id,
             NamespaceId(1),
@@ -1324,7 +1411,9 @@ mod tests {
             1,
             0,
         );
-        row.kind = u8::MAX;
+        if let Some(kind) = raw_kind {
+            row.kind = kind;
+        }
         let wtxn = metadata.write_txn().unwrap();
         {
             let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -1679,6 +1768,7 @@ mod tests {
         let (generator, stores, _dir) = generator_with_question_llm();
         let memory_id = MemoryId::from_be_bytes([23; 16]);
         let metadata = stores.get(memory_id.namespace()).unwrap();
+        seed_invalid_memory_kind(&metadata, memory_id);
         replace_hype_vector_table_with_incompatible_schema(&metadata);
 
         let outcome = generator
@@ -1698,6 +1788,145 @@ mod tests {
             .as_deref()
             .is_some_and(|reason| reason.contains("refresh vector persist")));
         assert_eq!(outcome.questions_written, 0);
+    }
+
+    fn seed_stale_vector(metadata: &MetadataDb, memory_id: MemoryId) {
+        let wtxn = aids(metadata).write_txn().unwrap();
+        brain_metadata::hype_vector_put(&wtxn, memory_id, u8::MAX, &[1.0; VECTOR_DIM]).unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    fn has_stale_vector(metadata: &MetadataDb, memory_id: MemoryId) -> bool {
+        let mut key = [u8::MAX; 17];
+        key[..16].copy_from_slice(&memory_id.to_be_bytes());
+        let rtxn = aids(metadata).read_txn().unwrap();
+        let table = rtxn
+            .inner()
+            .open_table(HYPE_QUESTION_VECTORS_TABLE)
+            .unwrap();
+        table.get(&key).unwrap().is_some()
+    }
+
+    #[tokio::test]
+    async fn refresh_replaces_hype_rows_after_worker_admission() {
+        let (generator, stores, _dir) = generator_with_question_llm();
+        let memory_id = MemoryId::from_be_bytes([24; 16]);
+        let metadata = stores.get(memory_id.namespace()).unwrap();
+        seed_active_memory(&metadata, memory_id, None);
+        seed_stale_vector(&metadata, memory_id);
+        let text = "A memory with a question.";
+        let neighborhood = "new facts";
+        let fence = generator.hype_cleanup.restore_fence().await;
+        let metrics = ExtractorMetrics::new();
+        let mut refresh = std::pin::pin!(generator.refresh_for(
+            "ns-test",
+            memory_id,
+            text,
+            neighborhood,
+            test_budget(&metrics),
+        ));
+
+        assert!(futures_lite::future::poll_once(refresh.as_mut())
+            .await
+            .is_none());
+        assert!(has_stale_vector(&metadata, memory_id));
+        assert_eq!(generator.index.read().len(), 0);
+        drop(fence);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), refresh)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(outcome.questions_written, 1);
+        assert_eq!(generator.index.read().len(), 1);
+        assert!(!has_stale_vector(&metadata, memory_id));
+        let rtxn = aids(&metadata).read_txn().unwrap();
+        assert!(brain_metadata::hype_has_vectors(&rtxn, memory_id).unwrap());
+        assert_eq!(
+            hype_generation_get(&rtxn, memory_id).unwrap(),
+            Some(HypeGeneration::current(input_hash(text, neighborhood))),
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_queued_before_forget_does_not_repopulate_inactive_memory() {
+        use brain_ops::write::phase::TombstoneMode;
+        use brain_ops::write::{Phase, TombstoneTarget, Write, WriteId};
+
+        let (generator, stores, _dir) = generator_with_question_llm();
+        let memory_id = MemoryId::from_be_bytes([25; 16]);
+        let metadata = stores.get(memory_id.namespace()).unwrap();
+        seed_active_memory(&metadata, memory_id, None);
+        let fence = generator.hype_cleanup.restore_fence().await;
+        let metrics = ExtractorMetrics::new();
+        let mut refresh = std::pin::pin!(generator.refresh_for(
+            "ns-test",
+            memory_id,
+            "A memory with a question.",
+            "new facts",
+            test_budget(&metrics),
+        ));
+        assert!(futures_lite::future::poll_once(refresh.as_mut())
+            .await
+            .is_none());
+        let wtxn = metadata.write_txn().unwrap();
+        let phase = Phase::Tombstone {
+            target: TombstoneTarget::Memory {
+                id: memory_id,
+                mode: TombstoneMode::Soft,
+            },
+            reason: 1,
+            at_unix_nanos: 2,
+        };
+        let write =
+            Write::single(WriteId::new(), SpaceId::NIL, phase).with_namespace(NamespaceId(1));
+        brain_ops::apply::memory::apply_tombstone_memory(&wtxn, &write.phases[0], &write).unwrap();
+        wtxn.commit().unwrap();
+        drop(fence);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), refresh)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.questions_written, 0);
+        assert!(outcome.failure.is_none());
+        assert_eq!(generator.index.read().len(), 0);
+        let rtxn = aids(&metadata).read_txn().unwrap();
+        assert!(!brain_metadata::hype_has_vectors(&rtxn, memory_id).unwrap());
+        assert!(hype_generation_get(&rtxn, memory_id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_defers_replacement_when_cycle_deadline_passes_before_submission() {
+        let client = Arc::new(DeadlineOverrunningQuestionClient::default());
+        let (generator, stores, _dir) = generator_with_client(client.clone());
+        let memory_id = MemoryId::from_be_bytes([26; 16]);
+        let metadata = stores.get(memory_id.namespace()).unwrap();
+        seed_active_memory(&metadata, memory_id, None);
+        seed_stale_vector(&metadata, memory_id);
+        let _fence = generator.hype_cleanup.restore_fence().await;
+        let metrics = ExtractorMetrics::new();
+        let budget = HypeCallBudget::new(
+            CycleDeadline::new(
+                Instant::now(),
+                super::HYPE_MIN_CALL_BUDGET + Duration::from_millis(250),
+            ),
+            &metrics,
+            None,
+        );
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            generator.refresh_for("ns-test", memory_id, "A memory.", "facts", budget),
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.is_none());
+        assert!(client.replied.load(Ordering::Relaxed));
+        assert_eq!(metrics.snapshot().hype_deadline_deferrals_total, 1);
+        assert!(has_stale_vector(&metadata, memory_id));
+        let rtxn = aids(&metadata).read_txn().unwrap();
+        assert!(hype_generation_get(&rtxn, memory_id).unwrap().is_none());
     }
 
     /// The gate does not invalidate what it should not: a record naming this
@@ -1760,6 +1989,7 @@ mod tests {
             let (generator, stores, _dir) = generator_with_question_llm();
             let memory_id = MemoryId::from_be_bytes([slot; 16]);
             let metadata = stores.get(memory_id.namespace()).unwrap();
+            seed_active_memory(&metadata, memory_id, None);
             {
                 let wtxn = aids(&metadata).write_txn().unwrap();
                 hype_generation_put(

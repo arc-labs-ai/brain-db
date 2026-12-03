@@ -896,7 +896,14 @@ impl EntityCollectWorker {
             // phase 2 collects the rows phase 1 marks, so a cycle that
             // collected before resuming would publish a deadline miss
             // for work this cycle was about to make collectable.
-            let pass = erasure_phase1_resume_pass(metadata.as_ref(), cfg.batch_size)?;
+            let phase1_metadata = std::sync::Arc::clone(&metadata);
+            let phase1_limit = cfg.batch_size;
+            let pass = ctx
+                .ops
+                .hype_cleanup()
+                .run(move || erasure_phase1_resume_pass(phase1_metadata.as_ref(), phase1_limit))
+                .await
+                .map_err(|error| WorkerError::Ops(format!("phase1 resume worker: {error}")))??;
             phase1.subjects_resumed += pass.subjects_resumed;
             phase1.subjects_live += pass.subjects_live;
             phase1.subjects_unrecorded += pass.subjects_unrecorded;
@@ -1063,6 +1070,19 @@ impl Worker for EntityCollectWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::rc::Rc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    use brain_core::{EntityType, NamespaceId, SessionId};
+    use brain_embed::Dispatcher;
+    use brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE;
+    use brain_metadata::{
+        entity_identity_get, entity_put, hype_has_vectors, hype_vector_put, InMemoryEntityKeys,
+        MentionWrite,
+    };
+    use brain_planner::executor::context::{NamespaceKeyError, NamespaceKeySources, NamespaceKeys};
+    use futures_lite::FutureExt;
 
     #[test]
     fn the_grace_window_is_the_one_slot_reclamation_uses() {
@@ -1117,5 +1137,221 @@ mod tests {
             subject,
             checkpoint_subject(RowScope::from_bytes(7, [0xAC; 16]))
         );
+    }
+
+    struct ResumeDispatcher;
+
+    impl Dispatcher for ResumeDispatcher {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async { Ok([0.0; brain_embed::VECTOR_DIM]) })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0; brain_embed::VECTOR_DIM]; texts.len()]) })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    struct ResumeKeys(SubjectId);
+
+    impl NamespaceKeySources for ResumeKeys {
+        fn key_sources(
+            &self,
+            _: &brain_storage::NamespacePaths,
+        ) -> Result<NamespaceKeys, NamespaceKeyError> {
+            let mut keys = InMemoryEntityKeys::new([0x5a; 32]);
+            keys.destroy_subject(self.0);
+            Ok(NamespaceKeys {
+                entity: Arc::new(keys),
+                space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
+            })
+        }
+    }
+
+    struct ResumeFixture {
+        context: WorkerContext,
+        metadata: brain_planner::SharedMetadataDb,
+        entity: EntityId,
+        erased_memory: MemoryId,
+        sentinel_memory: MemoryId,
+        _directory: tempfile::TempDir,
+    }
+
+    fn phase1_resume_fixture() -> ResumeFixture {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let subject = SubjectId::from_bytes([77; 16]);
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xab; 16]);
+        let erased_memory = MemoryId::from_raw(77);
+        let sentinel_memory = MemoryId::from_raw(188);
+        let entity = EntityId::new();
+        let paths = brain_storage::NamespaceCatalog::reconcile(root, &[])
+            .unwrap()
+            .resolve(NamespaceId::SYSTEM)
+            .unwrap();
+        brain_storage::ensure_namespace_dirs_at(&paths).unwrap();
+        let path = paths.metadata_db();
+        {
+            let mut keys = InMemoryEntityKeys::new([0x5a; 32]);
+            keys.admit_subject(subject, [0x77; 32]);
+            let aids = Arc::new(brain_metadata::AidsCache::open_beside(&path).unwrap());
+            let metadata = MetadataDb::open(&path)
+                .unwrap()
+                .with_entity_keys(Arc::new(keys))
+                .with_aids(aids);
+            let write = metadata.write_txn().unwrap();
+            entity_put(
+                &write,
+                metadata.entity_keys().unwrap(),
+                scope,
+                entity,
+                EntityType::PERSON_ID,
+                &MentionWrite::named(
+                    subject,
+                    SessionId::DEFAULT,
+                    erased_memory,
+                    1,
+                    "erased subject",
+                ),
+            )
+            .unwrap();
+            write.commit().unwrap();
+            let write = metadata.aids().unwrap().write_txn().unwrap();
+            let mut vector = [0.0; brain_embed::VECTOR_DIM];
+            vector[0] = 1.0;
+            hype_vector_put(&write, erased_memory, 0, &vector).unwrap();
+            hype_vector_put(&write, sentinel_memory, 0, &vector).unwrap();
+            write.commit().unwrap();
+        }
+        let crate::test_support::ShardParts {
+            stores,
+            index,
+            hnsw_writer,
+            shard: _,
+        } = crate::test_support::shard_parts(root);
+        let stores = stores.with_key_sources(Arc::new(ResumeKeys(subject)));
+        let cleanup = Arc::new(brain_ops::handlers::HypeCleanup::new());
+        cleanup.ready().unwrap();
+        let writer = Arc::new(brain_ops::RealWriterHandle::new_with_hype_cleanup(
+            stores.clone(),
+            hnsw_writer,
+            Arc::clone(&cleanup),
+        ));
+        let embedder: Arc<dyn Dispatcher> = Arc::new(ResumeDispatcher);
+        let executor = crate::test_support::executor_over(
+            &stores,
+            index.clone(),
+            Arc::clone(&embedder),
+            writer,
+        );
+        let metadata = crate::test_support::tenant_store(&executor);
+        let (lexical, semantic, graph) =
+            brain_ops::test_support::retrievers_for_tests(root, embedder, index, stores);
+        let ops = brain_ops::OpsContext::new_with_hype_cleanup(
+            executor, lexical, semantic, graph, cleanup,
+        );
+        ResumeFixture {
+            context: WorkerContext {
+                ops: Rc::new(ops),
+                shutdown: Arc::new(AtomicBool::new(false)),
+            },
+            metadata,
+            entity,
+            erased_memory,
+            sentinel_memory,
+            _directory: directory,
+        }
+    }
+
+    fn resume_has_aid(fixture: &ResumeFixture, memory: MemoryId) -> bool {
+        hype_has_vectors(
+            &fixture.metadata.aids().unwrap().read_txn().unwrap(),
+            memory,
+        )
+        .unwrap()
+    }
+
+    fn resume_entity_is_orphaned(fixture: &ResumeFixture) -> bool {
+        let read = fixture.metadata.read_txn().unwrap();
+        entity_identity_get(&read, fixture.entity)
+            .unwrap()
+            .unwrap()
+            .flags
+            & brain_metadata::tables::entity::flags::ORPHANED
+            != 0
+    }
+
+    #[test]
+    fn phase1_resume_waits_for_shared_hype_admission() {
+        brain_ops::test_support::run_in_glommio(|| async {
+            let fixture = phase1_resume_fixture();
+            let fence = fixture.context.ops.hype_cleanup().restore_fence().await;
+            let worker = EntityCollectWorker::new();
+            let mut cycle = std::pin::pin!(worker.run_cycle(&fixture.context));
+            assert!(futures_lite::future::poll_once(cycle.as_mut())
+                .await
+                .is_none());
+            assert!(resume_has_aid(&fixture, fixture.erased_memory));
+            assert!(resume_has_aid(&fixture, fixture.sentinel_memory));
+            assert!(!resume_entity_is_orphaned(&fixture));
+
+            drop(fence);
+            let units = cycle
+                .or(async {
+                    glommio::timer::sleep(Duration::from_secs(5)).await;
+                    Err(WorkerError::Internal("phase1 resume test timed out".into()))
+                })
+                .await
+                .unwrap();
+            assert!(units > 0);
+            assert!(!resume_has_aid(&fixture, fixture.erased_memory));
+            assert!(resume_has_aid(&fixture, fixture.sentinel_memory));
+            let report = worker.last_passes();
+            assert_eq!(report.phase1.subjects_resumed, 1);
+            assert_eq!(report.phase1.mentions_removed, 1);
+            assert!(report.phase1.failed.is_empty());
+        });
+    }
+
+    #[test]
+    fn phase1_resume_reports_aid_storage_failure() {
+        brain_ops::test_support::run_in_glommio(|| async {
+            let fixture = phase1_resume_fixture();
+            let write = fixture.metadata.aids().unwrap().write_txn().unwrap();
+            let inner = write.inner();
+            let _ = inner.open_table(HYPE_QUESTION_VECTORS_TABLE).unwrap();
+            assert!(inner.delete_table(HYPE_QUESTION_VECTORS_TABLE).unwrap());
+            let wrong = redb::TableDefinition::<[u8; 16], [u8; 1]>::new("hype_question_vectors");
+            {
+                let mut table = inner.open_table(wrong).unwrap();
+                table.insert(&[0; 16], &[0]).unwrap();
+            }
+            write.commit().unwrap();
+
+            let worker = EntityCollectWorker::new();
+            let result = worker
+                .run_cycle(&fixture.context)
+                .or(async {
+                    glommio::timer::sleep(Duration::from_secs(5)).await;
+                    Err(WorkerError::Internal("phase1 resume test timed out".into()))
+                })
+                .await;
+            let Err(WorkerError::Ops(reason)) = result else {
+                panic!("storage failure must fail the worker cycle");
+            };
+            assert!(reason.contains("erasure phase 1 recorded but not swept"));
+            assert!(reason.contains("aid delete"));
+            let report = worker.last_passes();
+            assert_eq!(report.phase1.subjects_resumed, 0);
+            assert_eq!(report.phase1.failed.len(), 1);
+            assert!(!resume_entity_is_orphaned(&fixture));
+        });
     }
 }

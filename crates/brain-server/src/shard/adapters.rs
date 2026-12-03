@@ -38,7 +38,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::{MemoryId, SlotIndex, SlotVersion};
 use brain_index::{SharedHnsw, SpaceVectorSource, VECTOR_DIM};
-use brain_metadata::memory_frames::{MemoryFrameReader, RebuildFrameError};
+use brain_metadata::memory_frames::{RebuildFrameError, RebuildFrameReader};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_ops::RedbCommittedWatermark;
 use brain_planner::SharedMetadataDb;
@@ -138,10 +138,13 @@ impl brain_index::EntityVectorIndex for ShardEntityVectorIndex {
 /// would put a forgotten memory back in the searchable graph.
 ///
 /// Each store's scan runs under its own redb read txn (snapshot-isolated), so a
-/// concurrent writer on the shard can't tear an enumeration.
+/// concurrent writer on the shard can't tear an enumeration. One bounded
+/// segment-offset index is local to that scan. Cache churn or index overflow
+/// retains the exact point-read fallback and its O(rows * frames) worst case.
 pub(crate) struct RedbRebuildSource<const D: usize> {
     stores: brain_planner::executor::context::NamespaceStores,
     shard_root: PathBuf,
+    read_index_budget_bytes: usize,
 }
 
 impl<const D: usize> RedbRebuildSource<D> {
@@ -149,7 +152,15 @@ impl<const D: usize> RedbRebuildSource<D> {
         stores: brain_planner::executor::context::NamespaceStores,
         shard_root: PathBuf,
     ) -> Self {
-        Self { stores, shard_root }
+        let read_index_budget_bytes = usize::try_from(
+            (brain_core::bounds::active().metadata_page_cache_bytes / 64).min(64 * 1024),
+        )
+        .unwrap_or(0);
+        Self {
+            stores,
+            shard_root,
+            read_index_budget_bytes,
+        }
     }
 }
 
@@ -177,6 +188,8 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
             let table = rtxn
                 .open_table(MEMORIES_TABLE)
                 .map_err(|e| RebuildSourceError::Failed(format!("open memories: {e}")))?;
+            let mut vectors =
+                RebuildFrameReader::new(metadata, &rtxn, self.read_index_budget_bytes);
             for entry in table
                 .iter()
                 .map_err(|e| RebuildSourceError::Failed(format!("memories iter: {e}")))?
@@ -200,11 +213,6 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                     continue;
                 }
 
-                let vectors = MemoryFrameReader::new(
-                    metadata,
-                    &rtxn,
-                    brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
-                );
                 let id = MemoryId::from_be_bytes(key);
                 let vec = match vectors.read_for_rebuild(&row) {
                     Ok(Some(v)) => v,

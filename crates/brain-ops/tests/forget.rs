@@ -583,7 +583,7 @@ fn forget_txn_commit_waits_for_admission_and_replay_returns_cached_response() {
 }
 
 #[test]
-fn forget_then_restore_race_keeps_restored_aids() {
+fn restore_waits_for_forget_cleanup_and_reactivates_without_aids() {
     let holder = run_in_glommio(|| async {
         let mut fix = build_fixture();
         let memory_id = encode(&fix, [75; 16], "restore HyPE owner").await;
