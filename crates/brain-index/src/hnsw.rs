@@ -319,6 +319,30 @@ impl HnswIndex {
         self.params
     }
 
+    /// Append vectors for requested, searchable nodes in this graph.
+    pub fn append_searchable_vectors(
+        &self,
+        ids: &std::collections::HashSet<MemoryId>,
+        out: &mut Vec<(MemoryId, [f32; VECTOR_DIM])>,
+    ) {
+        if ids.is_empty() || self.is_empty() {
+            return;
+        }
+        for point in self.inner.get_point_indexation() {
+            let Ok(internal) = u32::try_from(point.get_origin_id()) else {
+                continue;
+            };
+            let Some(id) = self.id_map.lookup_reverse(internal) else {
+                continue;
+            };
+            if ids.contains(&id) && !self.tombstones.is_set(internal) {
+                if let Ok(vector) = <[f32; VECTOR_DIM]>::try_from(point.get_v()) {
+                    out.push((id, vector));
+                }
+            }
+        }
+    }
+
     /// Borrow the internal id-map. Snapshot writers need this to
     /// serialise the forward direction + `next_id`.
     #[must_use]

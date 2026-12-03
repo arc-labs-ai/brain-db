@@ -37,6 +37,35 @@ pub struct MemoryFrameReader<'a> {
     scope: RowScope,
 }
 
+/// A rebuild may reuse a graph vector only after a verified binding fails to read.
+#[derive(Debug, PartialEq)]
+pub enum RebuildFrameError {
+    /// The pointer decoded, its sealing variant matched the row's subject or space, and the matching payload key is held. The frame read failed, so the rebuild may keep the last graph vector.
+    VerifiedBinding(MemoryPayloadError),
+    /// The pointer, binding, or key could not be confirmed, including on refresh errors or at the relocation limit. The rebuild counts the row and never carries its vector.
+    UnverifiedBinding(MemoryPayloadError),
+}
+
+impl RebuildFrameError {
+    fn error(&self) -> &MemoryPayloadError {
+        match self {
+            Self::VerifiedBinding(error) | Self::UnverifiedBinding(error) => error,
+        }
+    }
+
+    fn into_error(self) -> MemoryPayloadError {
+        match self {
+            Self::VerifiedBinding(error) | Self::UnverifiedBinding(error) => error,
+        }
+    }
+}
+
+impl From<MemoryPayloadError> for RebuildFrameError {
+    fn from(error: MemoryPayloadError) -> Self {
+        Self::UnverifiedBinding(error)
+    }
+}
+
 /// Maximum replacement reads after the initial vector read misses its segment.
 pub const VECTOR_RELOCATION_RETRIES: usize = 2;
 
@@ -74,14 +103,27 @@ impl<'a> MemoryFrameReader<'a> {
         &self,
         row: &MemoryMetadata,
     ) -> Result<Option<[f32; VECTOR_DIM]>, MemoryPayloadError> {
+        self.read_for_rebuild(row)
+            .map_err(RebuildFrameError::into_error)
+    }
+
+    /// Read the row's vector and report whether a read failure permits reuse.
+    pub fn read_for_rebuild(
+        &self,
+        row: &MemoryMetadata,
+    ) -> Result<Option<[f32; VECTOR_DIM]>, RebuildFrameError> {
         let id = row.memory_id();
-        let Some(pointer) = crate::memory_vector_pointer_get(self.rtxn, id).map_err(storage)?
+        let Some(mut pointer) = crate::memory_vector_pointer_get(self.rtxn, id).map_err(storage)?
         else {
             return Ok(None);
         };
+        let mut checked_subject = row.subject();
         let mut result = self.read_at(row, pointer);
         for attempt in 0..=VECTOR_RELOCATION_RETRIES {
-            let Err(MemoryPayloadError::AbsentVectorSegment { segment, .. }) = result else {
+            let Err(error) = &result else {
+                return result;
+            };
+            let &MemoryPayloadError::AbsentVectorSegment { segment, .. } = error.error() else {
                 return result;
             };
             #[cfg(test)]
@@ -103,16 +145,29 @@ impl<'a> MemoryFrameReader<'a> {
             {
                 return Ok(None);
             }
-            let Some(pointer) = crate::memory_vector_pointer_get(&fresh, id).map_err(storage)?
+            let Some(replacement) =
+                crate::memory_vector_pointer_get(&fresh, id).map_err(storage)?
             else {
                 return Ok(None);
             };
-            if pointer.segment == segment {
+            if replacement.segment == segment {
+                // A same-segment refresh can only reuse the binding the failed read checked.
+                if replacement != pointer
+                    || current.subject() != checked_subject
+                    || !self
+                        .db
+                        .subject_keys()
+                        .is_some_and(|keys| key_held(keys, checked_subject))
+                {
+                    return result.map_err(|error| error.into_error().into());
+                }
                 return result;
             }
             if attempt == VECTOR_RELOCATION_RETRIES {
-                return Err(MemoryPayloadError::VectorRelocationLimit { memory_id: id });
+                return Err(MemoryPayloadError::VectorRelocationLimit { memory_id: id }.into());
             }
+            pointer = replacement;
+            checked_subject = current.subject();
             result = self.read_at(&current, pointer);
         }
         unreachable!("the final relocation check returns");
@@ -122,16 +177,32 @@ impl<'a> MemoryFrameReader<'a> {
         &self,
         row: &MemoryMetadata,
         pointer: VectorPointer,
-    ) -> Result<Option<[f32; VECTOR_DIM]>, MemoryPayloadError> {
-        match (pointer.sealed_under, row.subject()) {
-            (SealedUnder::Subject, None) => return Err(MemoryPayloadError::SubjectUnnamed),
-            (SealedUnder::Space, Some(_)) => return Err(MemoryPayloadError::VariantMismatch),
+    ) -> Result<Option<[f32; VECTOR_DIM]>, RebuildFrameError> {
+        let subject = row.subject();
+        match (pointer.sealed_under, subject) {
+            (SealedUnder::Subject, None) => return Err(MemoryPayloadError::SubjectUnnamed.into()),
+            (SealedUnder::Space, Some(_)) => return Err(MemoryPayloadError::VariantMismatch.into()),
             _ => {}
         }
         let keys = self
             .db
             .subject_keys()
             .ok_or(MemoryPayloadError::Unreadable)?;
+        self.read_frame(row, pointer, keys).map_err(|error| {
+            if key_held(keys, subject) {
+                RebuildFrameError::VerifiedBinding(error)
+            } else {
+                RebuildFrameError::UnverifiedBinding(error)
+            }
+        })
+    }
+
+    fn read_frame(
+        &self,
+        row: &MemoryMetadata,
+        pointer: VectorPointer,
+        keys: &dyn crate::SubjectDataKeys,
+    ) -> Result<Option<[f32; VECTOR_DIM]>, MemoryPayloadError> {
         let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
         let paths = paths(self.db, scope);
         let segment = VectorSegment::open_read_only(&paths, scope.space(), pointer.segment)
@@ -235,6 +306,13 @@ pub fn append_memory_frame(
     )
     .map_err(storage)?;
     crate::memory_vector_pointer_put(wtxn, id, pointer).map_err(storage)
+}
+
+fn key_held(keys: &dyn crate::SubjectDataKeys, subject: Option<brain_core::SubjectId>) -> bool {
+    match subject {
+        Some(subject) => keys.holds_subject(subject),
+        None => keys.holds_space_payload_key(),
+    }
 }
 
 fn paths(db: &MetadataDb, scope: RowScope) -> SpacePaths {
@@ -378,7 +456,12 @@ mod tests {
                 hook_misses.set(count + 1);
             }));
         });
-        let result = MemoryFrameReader::new(&db, &rtxn, scope).get(id);
+        let reader = MemoryFrameReader::new(&db, &rtxn, scope);
+        let result = reader.get(id);
+        assert_eq!(misses.replace(0), 3);
+        let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+        let rebuild = reader.read_for_rebuild(&row);
         BEFORE_POINT_POINTER_REFRESH.with(|hook| {
             *hook.borrow_mut() = None;
         });
@@ -387,7 +470,56 @@ mod tests {
             result,
             Err(MemoryPayloadError::VectorRelocationLimit { memory_id: id })
         );
+        assert_eq!(
+            rebuild,
+            Err(RebuildFrameError::UnverifiedBinding(
+                MemoryPayloadError::VectorRelocationLimit { memory_id: id }
+            ))
+        );
         assert_eq!(misses.get(), 3);
+    }
+
+    #[test]
+    fn point_read_rebuild_refuses_an_unreadable_relocation_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            MetadataDb::open(dir.path().join("metadata.redb"))
+                .unwrap()
+                .with_entity_keys(Arc::new(fixture_entity_keys())),
+        );
+        let id = seed(&db, true);
+        let rtxn = db.read_txn().unwrap();
+        let pointer = crate::memory_vector_pointer_get(&rtxn, id)
+            .unwrap()
+            .unwrap();
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        assert!(VectorSegment::retire(&paths(&db, scope), scope.space(), pointer.segment).unwrap());
+
+        let hook_db = Arc::clone(&db);
+        BEFORE_POINT_POINTER_REFRESH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                let mut invalid_pointer = pointer.to_bytes();
+                invalid_pointer[18] = u8::MAX;
+                let txn = hook_db.write_txn().unwrap();
+                txn.open_table(crate::MEMORY_VECTOR_POINTERS_TABLE)
+                    .unwrap()
+                    .insert(id.to_be_bytes(), invalid_pointer)
+                    .unwrap();
+                txn.commit().unwrap();
+            }));
+        });
+        let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+        let result = MemoryFrameReader::new(&db, &rtxn, scope).read_for_rebuild(&row);
+        BEFORE_POINT_POINTER_REFRESH.with(|hook| {
+            *hook.borrow_mut() = None;
+        });
+        assert!(matches!(
+            result,
+            Err(RebuildFrameError::UnverifiedBinding(
+                MemoryPayloadError::Storage(_)
+            ))
+        ));
     }
 
     #[test]

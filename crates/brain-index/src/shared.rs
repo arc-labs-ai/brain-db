@@ -504,6 +504,20 @@ pub struct PreparedPublication {
 }
 
 impl PendingPublication {
+    /// Supply searchable vectors from the captured epoch, then apply pending mutations.
+    /// Unreadable IDs must be disjoint from the supplied vector IDs.
+    pub fn fold_unreadable_and_pending_into(
+        &self,
+        unreadable: &std::collections::HashSet<MemoryId>,
+        vectors: &mut Vec<(MemoryId, [f32; VECTOR_DIM])>,
+    ) {
+        self.captured
+            .epoch
+            .index
+            .append_searchable_vectors(unreadable, vectors);
+        self.fold_pending_into(vectors);
+    }
+
     /// Apply the captured overlay to a durable list of unique memory IDs.
     pub fn fold_pending_into(&self, vectors: &mut Vec<(MemoryId, [f32; VECTOR_DIM])>) {
         let positions: HashMap<_, _> = vectors

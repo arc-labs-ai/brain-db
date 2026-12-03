@@ -38,6 +38,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::{MemoryId, SlotIndex, SlotVersion};
 use brain_index::{SharedHnsw, SpaceVectorSource, VECTOR_DIM};
+use brain_metadata::memory_frames::{MemoryFrameReader, RebuildFrameError};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_ops::RedbCommittedWatermark;
 use brain_planner::SharedMetadataDb;
@@ -47,7 +48,7 @@ use brain_storage::wal::reader::WalReader;
 use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::CheckpointFuture as WalCheckpointFuture;
 use brain_storage::wal::Wal;
-use brain_workers::hnsw_maint::{RebuildSource, RebuildSourceError};
+use brain_workers::hnsw_maint::{RebuildScan, RebuildSource, RebuildSourceError};
 use brain_workers::snapshot::{
     DeleteFuture as SnapshotDeleteFuture, ListFuture as SnapshotListFuture, SnapshotDesc,
     SnapshotId, SnapshotSource, SnapshotSourceError, TakeFuture,
@@ -116,17 +117,10 @@ impl brain_index::EntityVectorIndex for ShardEntityVectorIndex {
 // RedbRebuildSource — enumerate live vectors from the authoritative redb store.
 // ---------------------------------------------------------------------------
 
-/// Yields a `(MemoryId, vector)` for every live (active, non-hard-forgotten)
-/// memory by joining `MEMORIES_TABLE` (membership + tombstone state) with
-/// pointer-selected sealed frames, the embedding's durable home.
-///
-/// This is the rebuild substrate for **runtime** full rebuilds (the HNSW
-/// maintenance worker and the admin `rebuild-ann` route). Unlike
-/// the durable metadata source, it sees memories encoded in the current run: the
-/// arena is populated only by WAL recovery on restart, so a live encode never
-/// reaches it, whereas its vector is committed to redb on the ENCODE ack path.
-/// Rebuilding from the arena alone would silently drop every same-run memory;
-/// rebuilding from redb yields the complete live set.
+/// Scan live (active, non-hard-forgotten) memories and their sealed frames
+/// for periodic and admin rebuilds and boot recovery (`recover_memory_index`).
+/// Carry forward an existing graph vector only when the frame reader verifies
+/// the row's binding and matching payload key.
 ///
 /// A memory row has two durable homes, and a complete rebuild reads both. A
 /// live write lands in its own namespace's store under `ns/<id>/`; WAL replay
@@ -158,7 +152,7 @@ impl<const D: usize> RedbRebuildSource<D> {
 }
 
 impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
-    fn snapshot_vectors(&self) -> Result<Vec<(MemoryId, [f32; D])>, RebuildSourceError> {
+    fn snapshot_vectors(&self) -> Result<RebuildScan<D>, RebuildSourceError> {
         // A rebuild replaces the live graph, so a store set missing one
         // namespace would publish that tenant's memories as unsearchable.
         // Refuse instead and leave the graph as it is.
@@ -166,14 +160,14 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
             crate::shard::rebuild::NamespaceSweep::complete(&self.stores, &self.shard_root)
                 .map_err(RebuildSourceError::Failed)?;
         let shard_store = self.stores.shared().clone();
-        let mut out = Vec::new();
+        let mut out = RebuildScan::new(Vec::new());
         // Every memory id a namespace store holds a row for, whatever its
         // state. The shard store's replayed copy of such a row is skipped,
         // so a FORGET that landed after the restart stands.
         let mut claimed: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
         let scan = |metadata: &SharedMetadataDb,
                     claimed: &mut std::collections::HashSet<[u8; 16]>,
-                    out: &mut Vec<(MemoryId, [f32; D])>,
+                    out: &mut RebuildScan<D>,
                     claim: bool|
          -> Result<(), RebuildSourceError> {
             let rtxn = metadata
@@ -201,24 +195,22 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                 if !row.is_active() || row.is_hard_forgotten() {
                     continue;
                 }
-                // Missing pointers and unreadable frames skip this row. An
-                // erasure must not prevent rebuilding the other memories.
-                let vectors = brain_metadata::memory_frames::MemoryFrameReader::new(
+
+                let vectors = MemoryFrameReader::new(
                     metadata,
                     &rtxn,
                     brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
                 );
-                let vec = match vectors.get_of_row(&row) {
+                let id = MemoryId::from_be_bytes(key);
+                let vec = match vectors.read_for_rebuild(&row) {
                     Ok(Some(v)) => v,
                     Ok(None) => continue,
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "brain_server::rebuild",
-                            memory_id = ?key,
-                            error = %e,
-                            "stored vector did not open; this row stays out of the rebuilt \
-                             index",
-                        );
+                    Err(RebuildFrameError::VerifiedBinding(_)) => {
+                        out.record_unreadable(Some(id));
+                        continue;
+                    }
+                    Err(RebuildFrameError::UnverifiedBinding(_)) => {
+                        out.record_unreadable(None);
                         continue;
                     }
                 };
@@ -227,7 +219,7 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                 // guard keeps a mismatched const from panicking.
                 let n = v.len().min(vec.len());
                 v[..n].copy_from_slice(&vec[..n]);
-                out.push((MemoryId::from_be_bytes(key), v));
+                out.push_vector(id, v);
             }
             Ok(())
         };
@@ -1181,9 +1173,11 @@ mod tests {
             wtxn.commit().expect("commit");
         }
 
-        let pairs = RedbRebuildSource::<VECTOR_DIM>::new(resolver, shard_root)
-            .snapshot_vectors()
-            .expect("snapshot_vectors");
+        let source = Arc::new(RedbRebuildSource::<VECTOR_DIM>::new(resolver, shard_root));
+        let scan = source.snapshot_vectors().expect("snapshot_vectors");
+        assert_eq!(scan.unreadable_frames(), 0);
+        let (pairs, carry_forward) = scan.into_vectors_and_carry_forward();
+        assert!(carry_forward.is_empty());
 
         assert_eq!(
             pairs.len(),
@@ -1213,6 +1207,50 @@ mod tests {
             pairs.iter().any(|(m, _)| m.slot() == 9),
             "a replay-only row is the sole home of a live memory and is rebuild input"
         );
+
+        let id = MemoryId::pack(0, 1, 1);
+        let (query, mut pointer) = {
+            let read = metadata.read_txn().unwrap();
+            let query = brain_metadata::memory_frames::read_memory_frame(&metadata, &read, id)
+                .unwrap()
+                .unwrap();
+            let pointer = brain_metadata::memory_vector_pointer_get(&read, id)
+                .unwrap()
+                .unwrap();
+            (query, pointer)
+        };
+        pointer.segment = u64::MAX;
+        let write = metadata.write_txn().unwrap();
+        brain_metadata::memory_vector_pointer_put(&write, id, pointer).unwrap();
+        write.commit().unwrap();
+
+        let damaged = source.snapshot_vectors().unwrap();
+        assert_eq!(damaged.unreadable_frames(), 1);
+        let (_, carry_forward) = damaged.into_vectors_and_carry_forward();
+        assert_eq!(carry_forward, std::collections::HashSet::from([id]));
+
+        let (index, _) =
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        let mut previous = brain_index::HnswIndex::new(index.params()).unwrap();
+        previous.insert(id, &query).unwrap();
+        index.swap(previous);
+        let after = index.clone();
+        glommio_run(move || async move {
+            let outcome = brain_workers::rebuild_memory_index(&index, source)
+                .await
+                .unwrap();
+            let brain_workers::RebuildOutcome::Published {
+                unreadable_frames, ..
+            } = outcome
+            else {
+                panic!("periodic rebuild must publish");
+            };
+            assert_eq!(unreadable_frames, 1);
+        });
+        let hits = after.search_active(&query, after.len(), None);
+        for expected in [id, MemoryId::pack(0, 2, 1), MemoryId::pack(0, 9, 1)] {
+            assert!(hits.iter().any(|(found, _)| *found == expected));
+        }
     }
 
     // ---- WalDirRetentionSource --------------------------------------------
@@ -1764,9 +1802,12 @@ mod tests {
             snap_dir.join("metadata.redb").exists(),
             "the bundle carries the shard store"
         );
-        let pairs = RedbRebuildSource::<VECTOR_DIM>::new(resolver, shard_root)
+        let scan = RedbRebuildSource::<VECTOR_DIM>::new(resolver, shard_root)
             .snapshot_vectors()
             .expect("snapshot_vectors");
+        assert_eq!(scan.unreadable_frames(), 0);
+        let (pairs, carry_forward) = scan.into_vectors_and_carry_forward();
+        assert!(carry_forward.is_empty());
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].0.slot(), 3);
         assert!((pairs[0].1[0] - 0.75).abs() < f32::EPSILON);

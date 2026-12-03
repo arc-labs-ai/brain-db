@@ -2630,7 +2630,7 @@ impl Shard {
             .await
             .map_err(|error| error.to_string())?
         {
-            RebuildOutcome::Published(report) => Ok(RebuildReport {
+            RebuildOutcome::Published { report, .. } => Ok(RebuildReport {
                 entries: report.main_len_after,
                 elapsed_ms: start.elapsed().as_millis() as u64,
             }),
@@ -4767,8 +4767,8 @@ pub fn spawn_shard(
                             }
                         });
                     let started = std::time::Instant::now();
-                    let vectors = source.snapshot_vectors()?;
-                    let (index, summary) = recover_memory_index(params, snapshot, vectors)?;
+                    let scan = source.snapshot_vectors()?;
+                    let (index, summary) = recover_memory_index(params, snapshot, scan)?;
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     Ok::<_, brain_workers::RebuildError>((index, summary, elapsed_ms))
                 })
@@ -6288,6 +6288,7 @@ struct MemoryIndexRecovery {
     source: RecoverySource,
     inserted: u64,
     forgotten: usize,
+    unreadable_frames: usize,
 }
 
 impl MemoryIndexRecovery {
@@ -6297,15 +6298,26 @@ impl MemoryIndexRecovery {
             RecoverySource::Rebuilt => "rebuilt",
             RecoverySource::Empty => "empty",
         };
-        tracing::debug!(
-            source,
-            nodes,
-            inserted = self.inserted,
-            forgotten = self.forgotten,
-            epoch,
-            elapsed_ms,
-            "memory HNSW recovered"
-        );
+        macro_rules! emit_recovery {
+            ($level:expr) => {
+                tracing::event!(
+                    $level,
+                    source,
+                    nodes,
+                    inserted = self.inserted,
+                    forgotten = self.forgotten,
+                    unreadable_frames = self.unreadable_frames,
+                    epoch,
+                    elapsed_ms,
+                    "memory HNSW recovered"
+                )
+            };
+        }
+        if self.unreadable_frames > 0 {
+            emit_recovery!(tracing::Level::WARN);
+        } else {
+            emit_recovery!(tracing::Level::DEBUG);
+        }
     }
 }
 
@@ -6313,8 +6325,13 @@ impl MemoryIndexRecovery {
 fn recover_memory_index(
     params: IndexParams,
     snapshot: Option<HnswIndex>,
-    vectors: Vec<(MemoryId, [f32; VECTOR_DIM])>,
+    scan: brain_workers::hnsw_maint::RebuildScan<VECTOR_DIM>,
 ) -> Result<(HnswIndex, MemoryIndexRecovery), HnswError> {
+    let unreadable_frames = scan.unreadable_frames();
+    let (mut vectors, carry_forward) = scan.into_vectors_and_carry_forward();
+    if let Some(index) = &snapshot {
+        index.append_searchable_vectors(&carry_forward, &mut vectors);
+    }
     let source = if snapshot.is_none() && vectors.is_empty() {
         RecoverySource::Empty
     } else {
@@ -6350,6 +6367,7 @@ fn recover_memory_index(
                     source: RecoverySource::Snapshot,
                     inserted,
                     forgotten: forgotten_count,
+                    unreadable_frames,
                 },
             ));
         }
@@ -6362,6 +6380,7 @@ fn recover_memory_index(
             source,
             inserted: report.memories_inserted,
             forgotten: 0,
+            unreadable_frames,
         },
     ))
 }
@@ -7443,6 +7462,335 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn memory_index_recovery_keeps_unreadable_live_frame() {
+        use brain_core::{MemoryKind, NamespaceId, SessionId, SpaceId};
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+        use brain_planner::executor::context::{FixtureKeySources, NamespaceStores};
+
+        let dir = TempDir::new().unwrap();
+        let (handle, joiner) = spawn_shard(0, stub_spawn_config(dir.path())).unwrap();
+        let shard_uuid = handle.shard_uuid();
+        drop(handle);
+        joiner.join().unwrap();
+
+        let shard_root = dir.path().join("0");
+        let snapshot_dir = shard_root.join("snapshots/00000000000000000001");
+        let params = IndexParams::default_v1();
+        let damaged = MemoryId::pack(0, 1, 1);
+        let readable = MemoryId::pack(0, 2, 1);
+        let mut damaged_vector = [0.0; VECTOR_DIM];
+        damaged_vector[0] = 1.0;
+        let mut readable_vector = [0.0; VECTOR_DIM];
+        readable_vector[1] = 1.0;
+
+        {
+            let shared = Arc::new(
+                MetadataDb::open(brain_storage::ShardPaths::at(&shard_root).metadata_db()).unwrap(),
+            );
+            let resolver = NamespaceStores::new(shared, shard_root.clone())
+                .with_key_sources(Arc::new(FixtureKeySources));
+            let metadata = resolver.get(NamespaceId::SYSTEM).unwrap();
+            let write = metadata.write_txn().unwrap();
+            for (id, vector) in [(damaged, &damaged_vector), (readable, &readable_vector)] {
+                let row = MemoryMetadata::new_active(
+                    id,
+                    NamespaceId::SYSTEM,
+                    SpaceId::default(),
+                    SessionId(1),
+                    id.slot(),
+                    1,
+                    None,
+                    brain_core::TrustTier::Asserted,
+                    MemoryKind::Episodic,
+                    [0u8; 16],
+                    0.5,
+                    8,
+                    1_700_000_000_000_000_000,
+                );
+                write
+                    .open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .insert(&row.memory_id_bytes, &row)
+                    .unwrap();
+                brain_metadata::memory_frames::append_memory_frame(&metadata, &write, id, vector)
+                    .unwrap();
+            }
+            write.commit().unwrap();
+
+            let mut pointer =
+                brain_metadata::memory_vector_pointer_get(&metadata.read_txn().unwrap(), damaged)
+                    .unwrap()
+                    .unwrap();
+            pointer.segment = u64::MAX;
+            let write = metadata.write_txn().unwrap();
+            brain_metadata::memory_vector_pointer_put(&write, damaged, pointer).unwrap();
+            write.commit().unwrap();
+
+            let mut index = HnswIndex::new(params).unwrap();
+            index.insert(damaged, &damaged_vector).unwrap();
+            std::fs::create_dir_all(&snapshot_dir).unwrap();
+            SharedHnsw::from_index(index)
+                .0
+                .save_snapshot(&snapshot_dir, "hnsw", 0, shard_uuid)
+                .unwrap();
+
+            let source = RedbRebuildSource::<VECTOR_DIM>::new(resolver, shard_root.clone());
+            let (snapshot, _) =
+                SharedHnsw::load_snapshot(&snapshot_dir, "hnsw", shard_uuid).unwrap();
+            let (index, summary) =
+                recover_memory_index(params, Some(snapshot), source.snapshot_vectors().unwrap())
+                    .unwrap();
+            assert_eq!(summary.unreadable_frames, 1);
+            assert_eq!(summary.source, RecoverySource::Snapshot);
+            assert_eq!(summary.inserted, 1);
+            assert_eq!(summary.forgotten, 0);
+            assert_eq!(
+                index.search(&damaged_vector, 1, None, |_| true)[0].0,
+                damaged
+            );
+            assert_eq!(
+                index.search(&readable_vector, 1, None, |_| true)[0].0,
+                readable
+            );
+
+            let (index, summary) =
+                recover_memory_index(params, None, source.snapshot_vectors().unwrap()).unwrap();
+            assert_eq!(summary.unreadable_frames, 1);
+            assert_eq!(summary.source, RecoverySource::Rebuilt);
+            assert_eq!(index.len(), 1);
+            assert_eq!(
+                index.search(&readable_vector, 1, None, |_| true)[0].0,
+                readable
+            );
+        }
+
+        let (handle, joiner) = spawn_shard(0, stub_spawn_config(dir.path())).unwrap();
+        handle.ping().await.unwrap();
+        let counts = handle.hnsw_snapshot().await.unwrap();
+        assert_eq!(counts.node_count, 2);
+        assert_eq!(counts.tombstone_count, 0);
+        drop(handle);
+        joiner.join().unwrap();
+    }
+
+    #[test]
+    fn memory_index_recovery_skips_unreadable_graph_tombstone() {
+        use brain_core::{MemoryKind, SessionId, SpaceId, TrustTier};
+        use brain_metadata::memory_frames::append_memory_frame;
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+
+        let fixture = ReplayFixture::new();
+        let namespace = fixture.intern("acme");
+        let metadata = fixture.stores.get(namespace).unwrap();
+        let damaged = MemoryId::pack(0, 1, 1);
+        let readable = MemoryId::pack(0, 2, 1);
+        let mut damaged_vector = [0.0; VECTOR_DIM];
+        damaged_vector[0] = 1.0;
+        let mut readable_vector = [0.0; VECTOR_DIM];
+        readable_vector[1] = 1.0;
+
+        let write = metadata.write_txn().unwrap();
+        for (id, vector) in [(damaged, &damaged_vector), (readable, &readable_vector)] {
+            let row = MemoryMetadata::new_active(
+                id,
+                namespace,
+                SpaceId::default(),
+                SessionId(1),
+                id.slot(),
+                1,
+                None,
+                TrustTier::Asserted,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                8,
+                1,
+            );
+            write
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(id.to_be_bytes(), row)
+                .unwrap();
+            append_memory_frame(&metadata, &write, id, vector).unwrap();
+        }
+        write.commit().unwrap();
+
+        let mut pointer =
+            brain_metadata::memory_vector_pointer_get(&metadata.read_txn().unwrap(), damaged)
+                .unwrap()
+                .unwrap();
+        pointer.segment = u64::MAX;
+        let write = metadata.write_txn().unwrap();
+        brain_metadata::memory_vector_pointer_put(&write, damaged, pointer).unwrap();
+        write.commit().unwrap();
+
+        let source = RedbRebuildSource::<VECTOR_DIM>::new(
+            fixture.stores.clone(),
+            fixture._dir.path().to_path_buf(),
+        );
+        let (_, carry_forward) = source
+            .snapshot_vectors()
+            .unwrap()
+            .into_vectors_and_carry_forward();
+        assert_eq!(carry_forward, std::collections::HashSet::from([damaged]));
+
+        let params = IndexParams::default_v1();
+        for (snapshot_name, expected_source) in [
+            ("reconcile", RecoverySource::Snapshot),
+            ("fallback", RecoverySource::Rebuilt),
+        ] {
+            let snapshot_dir = fixture._dir.path().join(snapshot_name);
+            let mut snapshot = HnswIndex::new(params).unwrap();
+            snapshot.insert(damaged, &damaged_vector).unwrap();
+            snapshot.mark_tombstoned(damaged).unwrap();
+            if expected_source == RecoverySource::Rebuilt {
+                snapshot.insert(readable, &readable_vector).unwrap();
+                snapshot.mark_tombstoned(readable).unwrap();
+            }
+            std::fs::create_dir_all(&snapshot_dir).unwrap();
+            SharedHnsw::from_index(snapshot)
+                .0
+                .save_snapshot(&snapshot_dir, "hnsw", 0, fixture.shard_uuid)
+                .unwrap();
+
+            let (snapshot, _) =
+                SharedHnsw::load_snapshot(&snapshot_dir, "hnsw", fixture.shard_uuid).unwrap();
+            assert!(snapshot.is_tombstoned(damaged));
+            let (index, summary) =
+                recover_memory_index(params, Some(snapshot), source.snapshot_vectors().unwrap())
+                    .unwrap();
+            assert_eq!(summary.unreadable_frames, 1);
+            let hits = index.search(&damaged_vector, 2, None, |_| true);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, readable);
+            assert_eq!(summary.source, expected_source);
+        }
+    }
+
+    #[test]
+    fn memory_index_recovery_rejects_unverified_frame_binding() {
+        use brain_core::{MemoryKind, SessionId, SpaceId, TrustTier};
+        use brain_metadata::memory_frames::append_memory_frame;
+        use brain_metadata::tables::entity_mention::{MintingFixtureKeys, FIXTURE_SUBJECT};
+        use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
+        use brain_metadata::{memory_vector_pointer_get, MEMORY_VECTOR_POINTERS_TABLE};
+        use brain_planner::executor::context::{
+            NamespaceKeyError, NamespaceKeySources, NamespaceKeys,
+        };
+
+        struct RecoveryKeySources(Arc<MintingFixtureKeys>);
+
+        impl NamespaceKeySources for RecoveryKeySources {
+            fn key_sources(
+                &self,
+                _namespace: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                Ok(NamespaceKeys {
+                    entity: self.0.clone(),
+                    space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
+                })
+            }
+        }
+
+        let keys = Arc::new(MintingFixtureKeys::new());
+        let fixture = ReplayFixture::with_key_sources(Arc::new(RecoveryKeySources(keys.clone())));
+        let namespace = fixture.intern("acme");
+        let metadata = fixture.stores.get(namespace).unwrap();
+        let erased = MemoryId::pack(0, 1, 1);
+        let key_unavailable = MemoryId::pack(0, 2, 1);
+        let readable = MemoryId::pack(0, 3, 1);
+        let subject = MemorySubject::new(FIXTURE_SUBJECT).unwrap();
+
+        let params = IndexParams::default_v1();
+        let mut snapshot = HnswIndex::new(params).unwrap();
+        let write = metadata.write_txn().unwrap();
+        let mut readable_vector = [0.0; VECTOR_DIM];
+        readable_vector[2] = 1.0;
+        for (id, vector_lane, subject) in [
+            (erased, 0, Some(subject)),
+            (key_unavailable, 1, Some(subject)),
+            (readable, 2, None),
+        ] {
+            let row = MemoryMetadata::new_active(
+                id,
+                namespace,
+                SpaceId::default(),
+                SessionId(1),
+                id.slot(),
+                1,
+                subject,
+                TrustTier::Asserted,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                8,
+                1,
+            );
+            write
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(id.to_be_bytes(), row)
+                .unwrap();
+            let mut vector = [0.0; VECTOR_DIM];
+            vector[vector_lane] = 1.0;
+            append_memory_frame(&metadata, &write, id, &vector).unwrap();
+            if subject.is_some() {
+                snapshot.insert(id, &vector).unwrap();
+            }
+        }
+        write.commit().unwrap();
+
+        let snapshot_dir = fixture._dir.path().join("snapshot");
+        std::fs::create_dir_all(&snapshot_dir).unwrap();
+        SharedHnsw::from_index(snapshot)
+            .0
+            .save_snapshot(&snapshot_dir, "hnsw", 0, fixture.shard_uuid)
+            .unwrap();
+
+        let read = metadata.read_txn().unwrap();
+        let mut invalid_pointer = memory_vector_pointer_get(&read, erased)
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        invalid_pointer[18] = u8::MAX;
+        let write = metadata.write_txn().unwrap();
+        {
+            let mut memories = write.open_table(MEMORIES_TABLE).unwrap();
+            let mut row = memories.get(erased.to_be_bytes()).unwrap().unwrap().value();
+            row.subject_bytes = None;
+            row.content_hash = None;
+            assert!(row.is_active());
+            memories.insert(erased.to_be_bytes(), row).unwrap();
+            write
+                .open_table(MEMORY_VECTOR_POINTERS_TABLE)
+                .unwrap()
+                .insert(erased.to_be_bytes(), invalid_pointer)
+                .unwrap();
+        }
+        write.commit().unwrap();
+        assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+        assert!(metadata.subject_keys().unwrap().holds_space_payload_key());
+
+        let source = RedbRebuildSource::<VECTOR_DIM>::new(
+            fixture.stores.clone(),
+            fixture._dir.path().to_path_buf(),
+        );
+        let (snapshot, _) =
+            SharedHnsw::load_snapshot(&snapshot_dir, "hnsw", fixture.shard_uuid).unwrap();
+        let (index, summary) =
+            recover_memory_index(params, Some(snapshot), source.snapshot_vectors().unwrap())
+                .unwrap();
+        assert_eq!(summary.source, RecoverySource::Snapshot);
+        assert_eq!(summary.unreadable_frames, 2);
+        assert_eq!(summary.forgotten, 2);
+        assert!(index.is_tombstoned(erased));
+        assert!(index.is_tombstoned(key_unavailable));
+        let hits = index.search(&readable_vector, 3, None, |_| true);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, readable);
+    }
+
     #[test]
     fn memory_index_recovery_tail_exceeds_pending_capacity() {
         let params = IndexParams::default_v1();
@@ -7470,8 +7818,12 @@ mod tests {
             }
 
             let (index, _writer) = SharedHnsw::new_with_pending_capacity(params, capacity).unwrap();
-            let (recovered, summary) =
-                recover_memory_index(params, Some(snapshot), active.to_vec()).unwrap();
+            let (recovered, summary) = recover_memory_index(
+                params,
+                Some(snapshot),
+                brain_workers::hnsw_maint::RebuildScan::new(active.to_vec()),
+            )
+            .unwrap();
             index.swap(recovered);
 
             if restore_tombstoned {

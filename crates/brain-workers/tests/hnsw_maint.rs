@@ -18,12 +18,18 @@ use brain_index::{
     IndexParams, PendingAdmissionError, PendingCapacity, PendingMutation, SharedHnsw,
 };
 use brain_ops::{OpsContext, RealWriterHandle};
+use brain_workers::hnsw_maint::RebuildScan;
 use brain_workers::worker::NotifiedWork;
 use brain_workers::{
-    decide_action, Action, DisabledRebuildSource, HnswMaintenanceWorker, IndexStats, RebuildSource,
-    RebuildSourceError, RebuildThresholds, Worker, WorkerContext, WorkerScheduler,
+    decide_action, Action, DisabledRebuildSource, HnswMaintenanceWorker, IndexStats, RebuildError,
+    RebuildOutcome, RebuildSource, RebuildSourceError, RebuildThresholds, Worker, WorkerContext,
+    WorkerScheduler,
 };
 use glommio::timer::sleep;
+use serde_json::{Map, Value};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Level, Metadata, Subscriber};
 
 // ---------------------------------------------------------------------------
 // Fixture: real OpsContext + helpers to drive insert / forget on the
@@ -108,17 +114,100 @@ async fn run_one(
 /// Stub that returns a captured snapshot.
 struct StubRebuildSource {
     vectors: Vec<(MemoryId, [f32; VECTOR_DIM])>,
+    unreadable: Option<MemoryId>,
 }
 impl RebuildSource<{ VECTOR_DIM }> for StubRebuildSource {
-    fn snapshot_vectors(&self) -> Result<Vec<(MemoryId, [f32; VECTOR_DIM])>, RebuildSourceError> {
-        Ok(self.vectors.clone())
+    fn snapshot_vectors(&self) -> Result<RebuildScan<VECTOR_DIM>, RebuildSourceError> {
+        let mut scan = RebuildScan::new(self.vectors.clone());
+        if let Some(id) = self.unreadable {
+            scan.record_unreadable(Some(id));
+        }
+        Ok(scan)
+    }
+}
+
+type RebuildEvents = Vec<(Level, Map<String, Value>)>;
+
+impl Subscriber for RebuildEventsCollector {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.target() == "brain_workers::workers::hnsw_maint"
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut fields = EventFields(Map::new());
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .unwrap()
+            .push((*event.metadata().level(), fields.0));
+    }
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
+}
+
+struct RebuildEventsCollector(Arc<Mutex<RebuildEvents>>);
+
+struct EventFields(Map<String, Value>);
+
+impl Visit for EventFields {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.record_str(field, &format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.insert(field.name().into(), Value::from(value));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.0.insert(field.name().into(), Value::from(value));
+    }
+}
+
+async fn capture_rebuild(
+    index: &SharedHnsw,
+    source: Arc<dyn RebuildSource<VECTOR_DIM>>,
+) -> (
+    Result<RebuildOutcome, RebuildError>,
+    Level,
+    Map<String, Value>,
+) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = tracing::subscriber::set_default(RebuildEventsCollector(events.clone()));
+    let outcome = brain_workers::rebuild_memory_index(index, source).await;
+    let mut events = events.lock().unwrap();
+    assert_eq!(events.len(), 1, "{:?}", *events);
+    let (level, fields) = events.pop().unwrap();
+    (outcome, level, fields)
+}
+
+struct ErasingRebuildSource {
+    scan: StubRebuildSource,
+    writer: Mutex<brain_index::Writer>,
+    erased: MemoryId,
+}
+
+impl RebuildSource<VECTOR_DIM> for ErasingRebuildSource {
+    fn snapshot_vectors(&self) -> Result<RebuildScan<VECTOR_DIM>, RebuildSourceError> {
+        let scan = self.scan.snapshot_vectors()?;
+        assert!(self.writer.lock().unwrap().erase(self.erased));
+        Ok(scan)
     }
 }
 
 /// Stub that always fails.
 struct FailingRebuildSource;
 impl RebuildSource<{ VECTOR_DIM }> for FailingRebuildSource {
-    fn snapshot_vectors(&self) -> Result<Vec<(MemoryId, [f32; VECTOR_DIM])>, RebuildSourceError> {
+    fn snapshot_vectors(&self) -> Result<RebuildScan<VECTOR_DIM>, RebuildSourceError> {
         Err(RebuildSourceError::Failed("boom".into()))
     }
 }
@@ -310,6 +399,7 @@ fn full_rebuild_via_stub_source_swaps_index_and_returns_one() {
         // zero tombstones.
         let stub = StubRebuildSource {
             vectors: vec![(make_id(3), make_vector(3)), (make_id(4), make_vector(4))],
+            unreadable: None,
         };
         let worker = HnswMaintenanceWorker::new(Arc::new(stub));
         let processed = run_one(&worker, fix.ctx).await.unwrap();
@@ -319,6 +409,174 @@ fn full_rebuild_via_stub_source_swaps_index_and_returns_one() {
         assert_eq!(fix.index.tombstone_count(), 0);
         assert!(fix.index.contains(make_id(3)));
         assert!(fix.index.contains(make_id(4)));
+    });
+}
+
+#[test]
+fn rebuild_carries_unreadable_vector_unless_pending_tombstone_wins() {
+    glommio_run(|| async {
+        let damaged = make_id(1);
+        let readable = make_id(2);
+        let query = make_vector(1);
+        for forgotten in [false, true] {
+            let mut previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+            previous.insert(damaged, &query).unwrap();
+            let (index, mut writer) = SharedHnsw::from_index(previous);
+            if forgotten {
+                writer.mark_tombstoned(damaged).unwrap();
+            }
+
+            let source = Arc::new(StubRebuildSource {
+                vectors: vec![(readable, make_vector(2))],
+                unreadable: Some(damaged),
+            });
+            let (outcome, level, fields) = capture_rebuild(&index, source).await;
+            let RebuildOutcome::Published {
+                report,
+                unreadable_frames,
+            } = outcome.unwrap()
+            else {
+                panic!("rebuild must publish");
+            };
+            assert_eq!(unreadable_frames, 1);
+            assert_eq!(level, Level::WARN);
+            assert_eq!(fields["message"], "memory HNSW publication complete");
+            assert_eq!(fields["outcome"], "published");
+            assert_eq!(fields["unreadable_frames"].as_u64(), Some(1));
+            assert_eq!(fields["new_epoch"].as_u64(), Some(report.new_epoch));
+            assert_eq!(
+                fields["entries_flushed"].as_u64(),
+                Some(report.entries_flushed as u64)
+            );
+            assert_eq!(
+                fields["graph_len"].as_u64(),
+                Some(report.main_len_after as u64)
+            );
+            assert!(fields["elapsed_ms"].is_u64());
+            let hits = index.search_active(&query, 2, None);
+            assert!(hits.iter().any(|(id, _)| *id == readable));
+            assert_eq!(hits.iter().any(|(id, _)| *id == damaged), !forgotten);
+        }
+    });
+}
+
+#[test]
+fn rebuild_skips_unreadable_graph_tombstone() {
+    glommio_run(|| async {
+        let damaged = make_id(1);
+        let readable = make_id(2);
+        let query = make_vector(1);
+        let mut previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        previous.insert(damaged, &query).unwrap();
+        previous.mark_tombstoned(damaged).unwrap();
+        let (index, _writer) = SharedHnsw::from_index(previous);
+
+        let source = Arc::new(StubRebuildSource {
+            vectors: vec![(readable, make_vector(2))],
+            unreadable: Some(damaged),
+        });
+        let outcome = brain_workers::rebuild_memory_index(&index, source)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            RebuildOutcome::Published {
+                unreadable_frames: 1,
+                ..
+            }
+        ));
+        let hits = index.search_active(&query, 2, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, readable);
+    });
+}
+
+#[test]
+fn stale_rebuild_reports_unreadable_frames_after_scan() {
+    glommio_run(|| async {
+        let damaged = make_id(1);
+        let readable = make_id(2);
+        let mut previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        previous.insert(damaged, &make_vector(1)).unwrap();
+        previous.insert(readable, &make_vector(2)).unwrap();
+        let (index, writer) = SharedHnsw::from_index(previous);
+        let source = Arc::new(ErasingRebuildSource {
+            scan: StubRebuildSource {
+                vectors: vec![(readable, make_vector(2))],
+                unreadable: Some(damaged),
+            },
+            writer: Mutex::new(writer),
+            erased: damaged,
+        });
+
+        let epoch = index.epoch();
+        let (outcome, level, fields) = capture_rebuild(&index, source).await;
+        assert!(matches!(outcome, Ok(RebuildOutcome::Stale)));
+        assert_eq!(index.epoch(), epoch);
+        assert_eq!(level, Level::WARN);
+        assert_eq!(fields["message"], "memory HNSW rebuild complete");
+        assert_eq!(fields["outcome"], "stale");
+        assert_eq!(fields["unreadable_frames"].as_u64(), Some(1));
+    });
+}
+
+#[test]
+fn busy_rebuild_reports_no_scan_count() {
+    glommio_run(|| async {
+        let previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let (index, _writer) = SharedHnsw::from_index(previous);
+        let _lease = index.try_begin_publication().unwrap();
+
+        let (outcome, level, fields) =
+            capture_rebuild(&index, Arc::new(FailingRebuildSource)).await;
+        assert!(matches!(outcome, Ok(RebuildOutcome::Busy)));
+        assert_eq!(level, Level::DEBUG);
+        assert_eq!(fields["message"], "memory HNSW rebuild complete");
+        assert_eq!(fields["outcome"], "busy");
+        assert!(!fields.contains_key("unreadable_frames"));
+    });
+}
+
+#[test]
+fn disabled_rebuild_reports_debug_summary() {
+    glommio_run(|| async {
+        let previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let (index, _writer) = SharedHnsw::from_index(previous);
+
+        let (outcome, level, fields) =
+            capture_rebuild(&index, Arc::new(DisabledRebuildSource)).await;
+        assert!(matches!(
+            outcome,
+            Err(RebuildError::Source(RebuildSourceError::Disabled))
+        ));
+        assert_eq!(level, Level::DEBUG);
+        assert_eq!(fields["message"], "memory HNSW rebuild complete");
+        assert_eq!(fields["outcome"], "disabled");
+        assert!(fields["elapsed_ms"].is_u64());
+        assert!(!fields.contains_key("unreadable_frames"));
+    });
+}
+
+#[test]
+fn failing_source_rebuild_reports_error_summary() {
+    glommio_run(|| async {
+        let previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let (index, _writer) = SharedHnsw::from_index(previous);
+
+        let (outcome, level, fields) =
+            capture_rebuild(&index, Arc::new(FailingRebuildSource)).await;
+        assert!(matches!(
+            outcome,
+            Err(RebuildError::Source(RebuildSourceError::Failed(ref cause))) if cause == "boom"
+        ));
+        assert_eq!(level, Level::WARN);
+        assert_eq!(fields["message"], "memory HNSW rebuild complete");
+        assert_eq!(fields["outcome"], "failed");
+        assert_eq!(
+            fields["error"],
+            "rebuild source: rebuild source failed: boom"
+        );
+        assert!(!fields.contains_key("unreadable_frames"));
     });
 }
 
@@ -370,10 +628,10 @@ impl<F> RebuildSource<VECTOR_DIM> for CountingSource<F>
 where
     F: Fn(usize) -> Result<(), RebuildSourceError> + Send + Sync + 'static,
 {
-    fn snapshot_vectors(&self) -> Result<Vec<(MemoryId, [f32; VECTOR_DIM])>, RebuildSourceError> {
+    fn snapshot_vectors(&self) -> Result<RebuildScan<VECTOR_DIM>, RebuildSourceError> {
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
         (self.on_call)(call)?;
-        Ok(Vec::new())
+        Ok(RebuildScan::new(Vec::new()))
     }
 }
 

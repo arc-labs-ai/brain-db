@@ -15,6 +15,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use brain_core::MemoryId;
 use brain_embed::VECTOR_DIM;
@@ -101,24 +102,70 @@ pub enum RebuildSourceError {
     Failed(String),
 }
 
-/// Supplies active memory vectors to a blocking rebuild job.
+/// One scan of the durable active memory set.
+pub struct RebuildScan<const D: usize> {
+    vectors: Vec<(MemoryId, [f32; D])>,
+    carry_forward: std::collections::HashSet<MemoryId>,
+    unreadable_frames: usize,
+}
+
+impl<const D: usize> RebuildScan<D> {
+    /// Create a scan with readable vectors and no read failures.
+    pub fn new(vectors: Vec<(MemoryId, [f32; D])>) -> Self {
+        Self {
+            vectors,
+            carry_forward: std::collections::HashSet::new(),
+            unreadable_frames: 0,
+        }
+    }
+
+    /// Record a readable vector from a live row.
+    pub fn push_vector(&mut self, id: MemoryId, vector: [f32; D]) {
+        self.vectors.push((id, vector));
+    }
+
+    /// Count one failed read. Supply the ID when its existing graph vector may be reused.
+    pub fn record_unreadable(&mut self, carry_forward: Option<MemoryId>) {
+        self.unreadable_frames += 1;
+        self.carry_forward.extend(carry_forward);
+    }
+
+    pub fn unreadable_frames(&self) -> usize {
+        self.unreadable_frames
+    }
+
+    /// Split the readable vectors from the disjoint set eligible for carry-forward.
+    pub fn into_vectors_and_carry_forward(
+        self,
+    ) -> (
+        Vec<(MemoryId, [f32; D])>,
+        std::collections::HashSet<MemoryId>,
+    ) {
+        (self.vectors, self.carry_forward)
+    }
+}
+
+/// Supplies one result per authoritative live row to a blocking rebuild job.
 pub trait RebuildSource<const D: usize>: Send + Sync + 'static {
-    fn snapshot_vectors(&self) -> Result<Vec<(MemoryId, [f32; D])>, RebuildSourceError>;
+    fn snapshot_vectors(&self) -> Result<RebuildScan<D>, RebuildSourceError>;
 }
 
 /// A source that disables rebuilding.
 pub struct DisabledRebuildSource;
 
 impl<const D: usize> RebuildSource<D> for DisabledRebuildSource {
-    fn snapshot_vectors(&self) -> Result<Vec<(MemoryId, [f32; D])>, RebuildSourceError> {
+    fn snapshot_vectors(&self) -> Result<RebuildScan<D>, RebuildSourceError> {
         Err(RebuildSourceError::Disabled)
     }
 }
 
 /// The result of a rebuild attempt that encountered no error.
 pub enum RebuildOutcome {
-    /// The graph was installed, with its publication report.
-    Published(FlushReport),
+    /// The graph was installed after scanning the durable active set.
+    Published {
+        report: FlushReport,
+        unreadable_frames: usize,
+    },
     /// A publication is active or the retired epoch is still pinned.
     Busy,
     /// The index changed during the build and the graph was discarded.
@@ -136,72 +183,198 @@ pub enum RebuildError {
     JobEnded,
 }
 
+enum RebuildSummary {
+    Published {
+        report: FlushReport,
+        unreadable_frames: usize,
+    },
+    Busy,
+    Stale {
+        unreadable_frames: usize,
+    },
+    Disabled,
+    Failed {
+        error: RebuildError,
+        unreadable_frames: Option<usize>,
+    },
+}
+
+impl RebuildSummary {
+    fn log(&self, started: Instant) {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match self {
+            Self::Published {
+                report,
+                unreadable_frames,
+            } => {
+                macro_rules! emit_publication {
+                    ($level:expr) => {
+                        tracing::event!(
+                            $level,
+                            new_epoch = report.new_epoch,
+                            entries_flushed = report.entries_flushed,
+                            graph_len = report.main_len_after,
+                            elapsed_ms,
+                            unreadable_frames,
+                            outcome = "published",
+                            "memory HNSW publication complete"
+                        );
+                    };
+                }
+                if *unreadable_frames > 0 {
+                    emit_publication!(tracing::Level::WARN);
+                } else {
+                    emit_publication!(tracing::Level::DEBUG);
+                }
+            }
+            Self::Busy => {
+                tracing::debug!(outcome = "busy", elapsed_ms, "memory HNSW rebuild complete");
+            }
+            Self::Stale { unreadable_frames } => {
+                macro_rules! emit_stale {
+                    ($level:expr) => {
+                        tracing::event!(
+                            $level,
+                            outcome = "stale",
+                            elapsed_ms,
+                            unreadable_frames,
+                            "memory HNSW rebuild complete"
+                        );
+                    };
+                }
+                if *unreadable_frames > 0 {
+                    emit_stale!(tracing::Level::WARN);
+                } else {
+                    emit_stale!(tracing::Level::DEBUG);
+                }
+            }
+            Self::Disabled => {
+                tracing::debug!(
+                    outcome = "disabled",
+                    elapsed_ms,
+                    "memory HNSW rebuild complete"
+                );
+            }
+            Self::Failed {
+                error,
+                unreadable_frames,
+            } => {
+                tracing::warn!(
+                    outcome = "failed",
+                    elapsed_ms,
+                    unreadable_frames,
+                    error = %error,
+                    "memory HNSW rebuild complete"
+                );
+            }
+        }
+    }
+
+    fn finish(self, started: Instant) -> Result<RebuildOutcome, RebuildError> {
+        self.log(started);
+        match self {
+            Self::Published {
+                report,
+                unreadable_frames,
+            } => Ok(RebuildOutcome::Published {
+                report,
+                unreadable_frames,
+            }),
+            Self::Busy => Ok(RebuildOutcome::Busy),
+            Self::Stale { .. } => Ok(RebuildOutcome::Stale),
+            Self::Disabled => Err(RebuildSourceError::Disabled.into()),
+            Self::Failed { error, .. } => Err(error),
+        }
+    }
+}
+
 /// Capture one publication lease before enumerating the durable source.
 /// Once started, publication completes even if the caller stops waiting.
 pub async fn rebuild_memory_index(
     index: &SharedHnsw,
     source: Arc<dyn RebuildSource<VECTOR_DIM>>,
 ) -> Result<RebuildOutcome, RebuildError> {
+    let started = Instant::now();
     let Some(lease) = index.try_begin_publication() else {
-        return Ok(RebuildOutcome::Busy);
+        return RebuildSummary::Busy.finish(started);
     };
-    rebuild_with_lease(index, source, lease).await
+    rebuild_with_lease(index, source, lease, started).await
 }
 
 async fn rebuild_with_lease(
     index: &SharedHnsw,
     source: Arc<dyn RebuildSource<VECTOR_DIM>>,
     lease: PendingPublication,
+    started: Instant,
 ) -> Result<RebuildOutcome, RebuildError> {
     let params = index.params();
     let index = index.clone();
-    let started = std::time::Instant::now();
     let (tx, rx) = flume::bounded(1);
     glommio::spawn_local(
         async move {
             let build_index = index.clone();
-            let built = glommio::executor()
-                .spawn_blocking(move || {
-                    if !build_index.reclaim_retired_epoch() {
-                        return Ok(None);
-                    }
-                    let mut vectors = source.snapshot_vectors()?;
-                    lease.fold_pending_into(&mut vectors);
-                    let (graph, _) = brain_index::rebuild::rebuild_impl(params, vectors)?;
-                    Ok::<_, RebuildError>(Some(lease.prepare(graph)))
-                })
-                .await;
-            let result = match built {
-                Ok(Some(prepared)) => match prepared.publish() {
+            let span = tracing::Span::current();
+            let built =
+                glommio::executor()
+                    .spawn_blocking(move || {
+                        let _entered = span.enter();
+                        if !build_index.reclaim_retired_epoch() {
+                            return Ok(None);
+                        }
+                        let scan = source.snapshot_vectors().map_err(|error| match error {
+                            RebuildSourceError::Disabled => RebuildSummary::Disabled,
+                            error => RebuildSummary::Failed {
+                                error: error.into(),
+                                unreadable_frames: None,
+                            },
+                        })?;
+                        let unreadable_frames = scan.unreadable_frames();
+                        let (mut vectors, carry_forward) = scan.into_vectors_and_carry_forward();
+                        lease.fold_unreadable_and_pending_into(&carry_forward, &mut vectors);
+                        let (graph, _) = brain_index::rebuild::rebuild_impl(params, vectors)
+                            .map_err(|error| RebuildSummary::Failed {
+                                error: error.into(),
+                                unreadable_frames: Some(unreadable_frames),
+                            })?;
+                        Ok(Some((lease.prepare(graph), unreadable_frames)))
+                    })
+                    .await;
+            let summary = match built {
+                Ok(Some((prepared, unreadable_frames))) => match prepared.publish() {
                     Ok(report) => {
+                        let span = tracing::Span::current();
                         glommio::executor()
-                            .spawn_blocking(move || index.reclaim_retired_epoch())
+                            .spawn_blocking(move || span.in_scope(|| index.reclaim_retired_epoch()))
                             .await;
-                        tracing::debug!(
-                            new_epoch = report.new_epoch,
-                            entries_flushed = report.entries_flushed,
-                            graph_len = report.main_len_after,
-                            elapsed_ms = started.elapsed().as_millis() as u64,
-                            "memory HNSW publication complete"
-                        );
-                        Ok(RebuildOutcome::Published(report))
+                        RebuildSummary::Published {
+                            report,
+                            unreadable_frames,
+                        }
                     }
                     Err(stale) => {
+                        let span = tracing::Span::current();
                         glommio::executor()
-                            .spawn_blocking(move || drop(stale))
+                            .spawn_blocking(move || span.in_scope(|| drop(stale)))
                             .await;
-                        Ok(RebuildOutcome::Stale)
+                        RebuildSummary::Stale { unreadable_frames }
                     }
                 },
-                Ok(None) => Ok(RebuildOutcome::Busy),
-                Err(error) => Err(error),
+                Ok(None) => RebuildSummary::Busy,
+                Err(summary) => summary,
             };
-            let _ = tx.send_async(result).await;
+            let _ = tx.send_async(summary.finish(started)).await;
         }
         .in_current_span(),
     )
     .detach();
-    rx.recv_async().await.map_err(|_| RebuildError::JobEnded)?
+    match rx.recv_async().await {
+        Ok(result) => result,
+        Err(_) => RebuildSummary::Failed {
+            error: RebuildError::JobEnded,
+            unreadable_frames: None,
+        }
+        .finish(started),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -267,13 +440,17 @@ impl Worker for HnswMaintenanceWorker {
                 return Ok(NotifiedWork::Complete(0));
             }
             let index = &ctx.ops.executor.index;
+            let started = Instant::now();
             let lease = match index.try_begin_count_publication() {
                 Ok(Some(lease)) => lease,
                 Ok(None) => return Ok(NotifiedWork::Complete(0)),
-                Err(_) => return Ok(NotifiedWork::Retry),
+                Err(_) => {
+                    RebuildSummary::Busy.log(started);
+                    return Ok(NotifiedWork::Retry);
+                }
             };
-            match rebuild_with_lease(index, self.rebuild_source.clone(), lease).await {
-                Ok(RebuildOutcome::Published(_)) => Ok(NotifiedWork::Complete(1)),
+            match rebuild_with_lease(index, self.rebuild_source.clone(), lease, started).await {
+                Ok(RebuildOutcome::Published { .. }) => Ok(NotifiedWork::Complete(1)),
                 Ok(RebuildOutcome::Busy | RebuildOutcome::Stale) => Ok(NotifiedWork::Retry),
                 Err(error) => Err(WorkerError::Ops(error.to_string())),
             }
@@ -325,7 +502,7 @@ async fn do_rebuild_cycle(
                 return Ok(0);
             }
             match rebuild_memory_index(&index, worker.rebuild_source.clone()).await {
-                Ok(RebuildOutcome::Published(_)) => Ok(1),
+                Ok(RebuildOutcome::Published { .. }) => Ok(1),
                 Ok(RebuildOutcome::Busy | RebuildOutcome::Stale)
                 | Err(RebuildError::Source(RebuildSourceError::Disabled)) => Ok(0),
                 Err(error) => Err(WorkerError::Ops(error.to_string())),
