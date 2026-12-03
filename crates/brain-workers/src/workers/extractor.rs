@@ -55,7 +55,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::cycle_deadline::CycleDeadline;
 use super::hype_refresh::{RefreshBudget, RefreshSchedule, RefreshTurn, TurnEnd, TurnReport};
-use crate::workers::hype::{HypeCallBudget, HypeGenOutcome, HypeGenerator};
+use crate::workers::hype::{HypeCallBudget, HypeGenOutcome, HypeGenerator, HypeInterruption};
 use brain_core::{
     AuditId, EntityId, ExtractorId, Memory as CoreMemory, MemoryId, MemoryKind, Salience,
     SessionId, SpaceId,
@@ -709,13 +709,31 @@ async fn process_chunk(
     for (((memory_id, _), decision), hype_settlement) in
         micro.iter().zip(decisions).zip(hype_settlements)
     {
+        let hype_settled = match hype_settlement {
+            HypeSettlement::Settled => true,
+            HypeSettlement::Abandoned => {
+                let space_id = memory_scope_and_session(store, *memory_id).0.space();
+                publish_hype_completed(
+                    ctx,
+                    *memory_id,
+                    space_id,
+                    HypeGenOutcome {
+                        failure: Some(HYPE_TIMEOUT_REASON.into()),
+                        ..HypeGenOutcome::default()
+                    },
+                )
+                .await;
+                true
+            }
+            HypeSettlement::Deferred | HypeSettlement::TimedOut => false,
+        };
         if matches!(decision, StageDecision::Deferred) {
             continue;
         }
         settled += 1;
         // GateFailed, AppliedFailed, and Applied with a pending retry stay queued
         // within the bounded extraction retry budget, using the worker's backoff ladder.
-        // Interrupted HyPE keeps the row queued without spending an extraction attempt.
+        // HyPE keeps the row queued until it settles or exhausts the attempt budget.
         let extraction_retry_pending = matches!(
             decision,
             StageDecision::GateFailed { .. }
@@ -754,11 +772,11 @@ async fn process_chunk(
         if !extraction_retry_pending && produced_statements {
             writeback_memory_kind(store, *memory_id);
         }
-        // Once HyPE settles, Abandoned leaves the queue with its FAILURE audit row
-        // as the record. After a crash between a successful audit commit and queue
-        // removal, the next cycle handles the row as AlreadyExtracted and removes
-        // it once HyPE settles.
-        if !extraction_retry_pending && hype_settlement == HypeSettlement::Settled {
+        // A terminal HyPE timeout retires the queue row even if extraction is backing off.
+        // The graph audit still records the outcome of extraction.
+        if hype_settlement == HypeSettlement::Abandoned
+            || (!extraction_retry_pending && hype_settled)
+        {
             if let Err(e) = remove_queue_row(store, *memory_id) {
                 warn!(memory_id = ?memory_id, error = %e, "queue row remove failed");
             }
@@ -1081,7 +1099,7 @@ enum StageDecision {
 /// they are policy with documented defaults rather than constants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtractorRetryPolicy {
-    /// Total apply/gate infra-failure attempts a memory gets before extraction
+    /// Total apply/gate failures or HyPE cycle timeouts a memory gets before extraction
     /// is abandoned. The shard keeps making progress on the rest of the queue
     /// while one memory that cannot be applied stops consuming a cycle's worth
     /// of pipeline work — and, on the LLM-bearing path, a provider round-trip —
@@ -1451,8 +1469,8 @@ async fn drain_batch_in_store(
     // HyPE runs for every input, including memories the extraction audit
     // gate skips, and uses the graph facts available when it builds its prompt.
     if live.is_empty() {
-        let hype = run_hype_pass(worker, ctx, store, items, deadline).await;
-        classify_apply_failures(worker, ctx, items, &mut decisions);
+        let mut hype = run_hype_pass(worker, ctx, store, items, deadline).await;
+        classify_apply_failures(worker, ctx, items, &mut decisions, &mut hype);
         return (decisions, hype);
     }
 
@@ -1568,8 +1586,8 @@ async fn drain_batch_in_store(
     }
     let live = named_live;
     if live.is_empty() {
-        let hype = run_hype_pass(worker, ctx, store, items, deadline).await;
-        classify_apply_failures(worker, ctx, items, &mut decisions);
+        let mut hype = run_hype_pass(worker, ctx, store, items, deadline).await;
+        classify_apply_failures(worker, ctx, items, &mut decisions, &mut hype);
         return (decisions, hype);
     }
     let live_mems: Vec<CoreMemory> = build_extraction_core_memories(&live, &row_facts);
@@ -1824,9 +1842,6 @@ async fn drain_batch_in_store(
                         }
                     }
                 };
-            if matches!(&decision, StageDecision::Applied { .. }) {
-                clear_apply_failure(&mut worker.apply_failures.lock(), memory_id);
-            }
             decisions[idx] = decision;
         }
         crate::derivation_probe::record(
@@ -1835,7 +1850,7 @@ async fn drain_batch_in_store(
         );
     };
 
-    let ((), hype) = crate::derivation_probe::timed(
+    let ((), mut hype) = crate::derivation_probe::timed(
         crate::derivation_probe::Stage::ExtractAndHype,
         futures_lite::future::zip(
             extract_and_apply,
@@ -1850,7 +1865,7 @@ async fn drain_batch_in_store(
     // Everything the reservation priced is out of scope past this point.
     drop(prep_reservation);
 
-    classify_apply_failures(worker, ctx, items, &mut decisions);
+    classify_apply_failures(worker, ctx, items, &mut decisions, &mut hype);
     (decisions, hype)
 }
 
@@ -1858,7 +1873,11 @@ async fn drain_batch_in_store(
 enum HypeSettlement {
     Settled,
     Deferred,
+    TimedOut,
+    Abandoned,
 }
+
+const HYPE_TIMEOUT_REASON: &str = "HyPE cycle deadline expired";
 
 /// Write-time HyPE generation over a whole batch. HyPE is a core,
 /// always-on recall feature, INDEPENDENT of typed-graph extraction: it
@@ -1968,7 +1987,7 @@ async fn run_hype_pass(
                 // a single cheap ANN probe — no read LLM). Empty for the first memory
                 // about a subject; fills in as the graph grows (and on re-ingest).
                 let neighborhood = build_neighborhood(store, scope, text.as_ref());
-                let Some(outcome) = hype
+                let outcome = match hype
                     .generate_for(
                         namespace,
                         *memory_id,
@@ -1977,8 +1996,12 @@ async fn run_hype_pass(
                         HypeCallBudget::new(deadline, &worker.metrics, Some(ctx)),
                     )
                     .await
-                else {
-                    return HypeSettlement::Deferred;
+                {
+                    Ok(outcome) => outcome,
+                    Err(HypeInterruption::TimedOut) => return HypeSettlement::TimedOut,
+                    Err(HypeInterruption::Deferred | HypeInterruption::Shutdown) => {
+                        return HypeSettlement::Deferred;
+                    }
                 };
                 // Stage journal (S4 HyPE). Journalling the per-memory question
                 // count, rather than leaving success to a metric, is what lets
@@ -2153,7 +2176,7 @@ async fn run_refresh_turn(
             last_examined = Some(*memory_id);
             continue;
         }
-        let Some(outcome) = hype
+        let outcome = match hype
             .refresh_for(
                 namespace,
                 *memory_id,
@@ -2162,8 +2185,14 @@ async fn run_refresh_turn(
                 HypeCallBudget::new(deadline, &worker.metrics, Some(ctx)),
             )
             .await
-        else {
-            return TurnReport::new(scanned, TurnEnd::Stopped(last_examined));
+        {
+            Ok(outcome) => outcome,
+            Err(HypeInterruption::TimedOut) => {
+                return TurnReport::new(scanned, TurnEnd::Stopped(Some(*memory_id)));
+            }
+            Err(HypeInterruption::Deferred | HypeInterruption::Shutdown) => {
+                return TurnReport::new(scanned, TurnEnd::Stopped(last_examined));
+            }
         };
         if outcome.cost_micro_usd > 0 {
             worker.metrics.add_llm_micro_usd(outcome.cost_micro_usd);
@@ -7796,39 +7825,43 @@ fn record_abandoned_audit(
     }
 }
 
-/// Fold every infra-failure decision in one drained micro-batch through the
-/// attempt ladder, exactly once per memory per cycle.
-///
-/// This is the single place that sees every slot in `decisions`, which is what
-/// makes "one attempt counted per memory per cycle" true for all three sources
-/// of an infra failure: a rolled-back apply, a gate probe that errored before
-/// any tier ran, and the initialiser placeholder left behind when no path
-/// claimed a memory. A `Retry` verdict leaves the decision untouched, so the
-/// caller keeps the durable queue row and `load_pending_batch` skips the memory
-/// until its backoff elapses. An `Abandon` verdict rewrites the slot to
-/// [`StageDecision::Abandoned`], which drops the queue row and leaves the
-/// durable failure audit as the record of the missing grounding.
+/// Spend at most one retry attempt per memory in a drained batch.
 fn classify_apply_failures(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     items: &[ExtractorEnqueue],
     decisions: &mut [StageDecision],
+    hype: &mut [HypeSettlement],
 ) {
     let now = now_unix_nanos();
     let mut state = worker.apply_failures.lock();
-    for (idx, decision) in decisions.iter_mut().enumerate() {
-        // The reason is cloned rather than moved out so the slot keeps a valid
-        // decision throughout: only the abandoning branch overwrites it, and a
-        // retry needs no rewrite at all.
-        let (is_gate_failure, deterministic, reason) = match &*decision {
+    for (((memory_id, _), decision), hype) in items.iter().zip(decisions).zip(hype) {
+        let memory_id = *memory_id;
+        let (label, deterministic, reason) = match &*decision {
             StageDecision::AppliedFailed {
                 reason,
                 deterministic,
-            } => (false, *deterministic, reason.clone()),
-            StageDecision::GateFailed { reason } => (true, false, reason.clone()),
+            } => (
+                if *deterministic {
+                    "apply_abandoned_deterministic"
+                } else {
+                    "apply_abandoned_exhausted"
+                },
+                *deterministic,
+                reason.as_str(),
+            ),
+            StageDecision::GateFailed { reason } => ("gate_abandoned", false, reason.as_str()),
+            _ if *hype == HypeSettlement::TimedOut => {
+                ("apply_abandoned_exhausted", false, HYPE_TIMEOUT_REASON)
+            }
+            StageDecision::Applied { .. } | StageDecision::AlreadyExtracted
+                if *hype == HypeSettlement::Settled =>
+            {
+                clear_apply_failure(&mut state, memory_id);
+                continue;
+            }
             _ => continue,
         };
-        let memory_id = items[idx].0;
         match note_apply_failure(
             &mut state,
             memory_id,
@@ -7842,30 +7875,35 @@ fn classify_apply_failures(
             } => {
                 trace!(
                     target: "brain_workers::extractor",
-                    memory_id = ?memory_id,
+                    memory_id = %format_args!("{:032x}", memory_id.raw()),
                     attempts,
                     due_at_unix_nanos,
                     "extractor infra failure queued for bounded retry",
                 );
             }
             ApplyRetryVerdict::Abandon { attempts } => {
-                let label = if is_gate_failure {
-                    "gate_abandoned"
-                } else if deterministic {
-                    "apply_abandoned_deterministic"
-                } else {
-                    "apply_abandoned_exhausted"
-                };
                 worker.metrics.inc_apply_dropped(label);
                 tracing::error!(
                     target: "brain_workers::extractor",
-                    memory_id = ?memory_id,
+                    memory_id = %format_args!("{:032x}", memory_id.raw()),
                     attempts,
-                    reason = %reason,
-                    "extraction abandoned; no typed-graph grounding exists, backfill is the recovery path",
+                    reason,
+                    "extractor work abandoned; backfill is the recovery path",
                 );
-                record_abandoned_audit(ctx, memory_id, &reason, attempts, now);
-                *decision = StageDecision::Abandoned { reason };
+                if *hype == HypeSettlement::TimedOut {
+                    *hype = HypeSettlement::Abandoned;
+                }
+                if matches!(
+                    &*decision,
+                    StageDecision::AppliedFailed { .. }
+                        | StageDecision::GateFailed { .. }
+                        | StageDecision::Deferred
+                ) {
+                    record_abandoned_audit(ctx, memory_id, reason, attempts, now);
+                    *decision = StageDecision::Abandoned {
+                        reason: reason.to_owned(),
+                    };
+                }
             }
         }
     }
@@ -14271,11 +14309,13 @@ define kind audit_entry {
         block: std::sync::atomic::AtomicBool,
         pending: std::sync::atomic::AtomicBool,
         timeout_nanos: AtomicU64,
+        calls: AtomicU64,
     }
 
     impl brain_llm::LlmClient for InterruptibleHypeClient {
         fn complete(&self, request: brain_llm::LlmRequest) -> brain_llm::client::LlmFuture<'_> {
             Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::Relaxed);
                 self.timeout_nanos
                     .store(request.timeout.as_nanos() as u64, Ordering::Relaxed);
                 let target = request.messages[0].content.contains("Alice likes coffee");
@@ -14516,7 +14556,7 @@ define kind audit_entry {
     }
 
     #[test]
-    fn extractor_hype_deadline_preserves_queued_work_and_refresh_bookmark() {
+    fn extractor_hype_deadline_caps_retries_and_advances_refresh_on_timeout() {
         use std::time::Duration;
 
         let (mut worker, ctx, metadata) = __join_env();
@@ -14531,6 +14571,7 @@ define kind audit_entry {
             client.clone(),
             dispatcher,
         ));
+        worker.retry_policy.max_apply_attempts_per_memory = 2;
         worker.knobs.skip_already_extracted = true;
         worker.knobs.hype_refresh_per_cycle = 0;
         let (hint_tx, hint_rx) = flume::bounded(1);
@@ -14565,49 +14606,90 @@ define kind audit_entry {
             let metrics = worker.metrics.snapshot();
             assert_eq!(metrics.hype_deadline_deferrals_total, 1);
             assert_eq!(metrics.hype_deadline_timeouts_total, 0);
+            assert!(worker.apply_failures.lock().is_empty());
+            assert_eq!(client.calls.load(Ordering::Relaxed), 0);
             assert_eq!(load_pending_batch(&worker, &ctx, 2).unwrap(), vec![target]);
 
             let budget = Duration::from_secs(2);
-            worker.config.max_runtime = budget;
+            let limit = worker.retry_policy.max_apply_attempts_per_memory;
+            let queued = || {
+                let rtxn = metadata.read_txn().unwrap();
+                brain_metadata::extraction_queue_drain(&rtxn, 2)
+                    .unwrap()
+                    .iter()
+                    .any(|(id, _)| *id == target)
+            };
+            for attempt in 1..=limit {
+                worker.config.max_runtime = budget;
+                hint_tx.send((target, Arc::from(text))).unwrap();
+                let started = Instant::now();
+                assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 1);
+                assert!(started.elapsed() < budget + margin);
+                let timeout = Duration::from_nanos(client.timeout_nanos.load(Ordering::Relaxed));
+                assert!(!timeout.is_zero() && timeout <= budget);
+                let metrics = worker.metrics.snapshot();
+                assert_eq!(metrics.hype_deadline_timeouts_total, u64::from(attempt));
+                assert_eq!(client.calls.load(Ordering::Relaxed), u64::from(attempt));
+                assert_eq!(queued(), attempt < limit);
+                assert!(load_pending_batch(&worker, &ctx, 2).unwrap().is_empty());
+                if attempt < limit {
+                    let mut state = worker.apply_failures.lock();
+                    let failure = state.get_mut(&target).unwrap();
+                    assert_eq!(failure.attempts, attempt);
+                    failure.next_due_unix_nanos = 0;
+                    drop(state);
+
+                    worker.config.max_runtime = Duration::from_millis(200);
+                    hint_tx.send((target, Arc::from(text))).unwrap();
+                    assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 1);
+                    assert_eq!(worker.apply_failures.lock()[&target].attempts, attempt);
+                    assert_eq!(client.calls.load(Ordering::Relaxed), u64::from(attempt));
+                    assert!(queued());
+                } else {
+                    assert!(worker.apply_failures.lock().is_empty());
+                    assert_eq!(metrics.apply_dropped_total["apply_abandoned_exhausted"], 1);
+                }
+            }
+
             hint_tx.send((target, Arc::from(text))).unwrap();
-            let started = Instant::now();
-            assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 1);
-            assert!(started.elapsed() < budget + margin);
-            assert!(client.pending.load(Ordering::Relaxed));
-            let timeout = Duration::from_nanos(client.timeout_nanos.load(Ordering::Relaxed));
-            assert!(!timeout.is_zero() && timeout <= budget);
-            assert_eq!(worker.metrics.snapshot().hype_deadline_timeouts_total, 1);
-            assert_eq!(load_pending_batch(&worker, &ctx, 2).unwrap(), vec![target]);
+            assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 0);
+            assert_eq!(client.calls.load(Ordering::Relaxed), u64::from(limit));
 
             let namespace = target.namespace();
             let bookmark = worker.refresh.lock().resume_after(namespace);
-            let mut cycle =
-                worker
-                    .refresh
-                    .lock()
-                    .begin(&[namespace], RefreshBudget::new(1).unwrap(), |ns| *ns);
-            let turn = cycle.next_turn(&worker.refresh.lock(), || false).unwrap();
-            client.pending.store(false, Ordering::Relaxed);
-            let started = Instant::now();
-            let deadline = CycleDeadline::new(started, budget);
-            let remaining = deadline.remaining();
-            let report = run_refresh_turn(
-                &worker,
-                &ctx,
-                &metadata,
-                worker.hype.as_ref().unwrap(),
-                &turn,
-                deadline,
-                || deadline.expired(),
-            )
-            .await;
-            cycle.finish(&mut worker.refresh.lock(), turn, report);
-            assert!(started.elapsed() < budget + margin);
-            assert!(client.pending.load(Ordering::Relaxed));
-            let timeout = Duration::from_nanos(client.timeout_nanos.load(Ordering::Relaxed));
-            assert!(!timeout.is_zero() && timeout <= remaining);
-            assert_eq!(worker.metrics.snapshot().hype_deadline_timeouts_total, 2);
-            assert_eq!(worker.refresh.lock().resume_after(namespace), bookmark);
+            for (refresh_budget, expected_bookmark) in [
+                (Duration::from_millis(200), bookmark),
+                (budget, Some(target)),
+            ] {
+                let mut cycle = worker.refresh.lock().begin(
+                    &[namespace],
+                    RefreshBudget::new(1).unwrap(),
+                    |ns| *ns,
+                );
+                let turn = cycle.next_turn(&worker.refresh.lock(), || false).unwrap();
+                let started = Instant::now();
+                let deadline = CycleDeadline::new(started, refresh_budget);
+                let report = run_refresh_turn(
+                    &worker,
+                    &ctx,
+                    &metadata,
+                    worker.hype.as_ref().unwrap(),
+                    &turn,
+                    deadline,
+                    || deadline.expired(),
+                )
+                .await;
+                cycle.finish(&mut worker.refresh.lock(), turn, report);
+                assert!(started.elapsed() < refresh_budget + margin);
+                assert_eq!(
+                    worker.refresh.lock().resume_after(namespace),
+                    expected_bookmark,
+                );
+            }
+            let metrics = worker.metrics.snapshot();
+            assert_eq!(metrics.hype_deadline_deferrals_total, 3);
+            assert_eq!(metrics.hype_deadline_timeouts_total, u64::from(limit) + 1);
+            assert_eq!(client.calls.load(Ordering::Relaxed), u64::from(limit) + 1);
         });
     }
 

@@ -58,6 +58,13 @@ pub(super) struct HypeCallBudget<'a> {
     ctx: Option<&'a WorkerContext>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HypeInterruption {
+    Shutdown,
+    Deferred,
+    TimedOut,
+}
+
 impl<'a> HypeCallBudget<'a> {
     pub(super) fn new(
         deadline: CycleDeadline,
@@ -69,6 +76,64 @@ impl<'a> HypeCallBudget<'a> {
             metrics,
             ctx,
         }
+    }
+
+    fn deadline_interruption(
+        self,
+        memory_id: MemoryId,
+        remaining: Duration,
+        interruption: HypeInterruption,
+    ) -> HypeInterruption {
+        let outcome = match interruption {
+            HypeInterruption::Deferred => {
+                self.metrics.inc_hype_deadline_deferral();
+                "deferred"
+            }
+            HypeInterruption::TimedOut => {
+                self.metrics.inc_hype_deadline_timeout();
+                "timed_out"
+            }
+            HypeInterruption::Shutdown => return interruption,
+        };
+        tracing::debug!(
+            target: "brain_workers::hype",
+            memory_id = %format_args!("{:032x}", memory_id.raw()),
+            remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+            outcome,
+            "HyPE cycle deadline interrupted work",
+        );
+        interruption
+    }
+
+    async fn embed(
+        self,
+        embedder: &Arc<dyn Dispatcher>,
+        memory_id: MemoryId,
+        questions: &[String],
+        cost_micro_usd: u64,
+    ) -> Result<Vec<[f32; VECTOR_DIM]>, HypeInterruption> {
+        let remaining = self.deadline.remaining();
+        let vectors = if remaining.is_zero() {
+            None
+        } else {
+            let work = embed_questions(embedder, memory_id, questions);
+            match self.ctx {
+                Some(ctx) => ctx
+                    .until_shutdown(glommio::timer::timeout(remaining, async { Ok(work.await) }))
+                    .await
+                    .ok_or(HypeInterruption::Shutdown)?
+                    .ok(),
+                None => Some(work.await),
+            }
+        };
+        vectors.ok_or_else(|| {
+            self.metrics.add_llm_micro_usd(cost_micro_usd);
+            self.deadline_interruption(
+                memory_id,
+                self.deadline.remaining(),
+                HypeInterruption::TimedOut,
+            )
+        })
     }
 }
 
@@ -240,9 +305,9 @@ impl HypeGenerator {
         text: &str,
         neighborhood: &str,
         budget: HypeCallBudget<'_>,
-    ) -> Option<HypeGenOutcome> {
+    ) -> Result<HypeGenOutcome, HypeInterruption> {
         if text.trim().is_empty() {
-            return Some(HypeGenOutcome::default());
+            return Ok(HypeGenOutcome::default());
         }
         let store = match self.stores.get(memory_id.namespace()) {
             Ok(store) => store,
@@ -253,7 +318,7 @@ impl HypeGenerator {
                     %error,
                     "HyPE could not open the owning namespace's store; skipping",
                 );
-                return Some(HypeGenOutcome {
+                return Ok(HypeGenOutcome {
                     questions_written: 0,
                     cost_micro_usd: 0,
                     failure: Some(format!("hype namespace store unopenable: {error}")),
@@ -273,7 +338,8 @@ impl HypeGenerator {
                 budget,
             ),
         )
-        .await??
+        .await
+        .ok_or(HypeInterruption::Shutdown)??
         {
             Ok(qs) => qs,
             Err(e) => {
@@ -284,7 +350,7 @@ impl HypeGenerator {
                     cost_micro_usd = e.cost_micro_usd,
                     "HyPE question generation failed; skipping",
                 );
-                return Some(HypeGenOutcome {
+                return Ok(HypeGenOutcome {
                     failure: Some(e.reason),
                     cost_micro_usd: e.cost_micro_usd,
                     questions_written: 0,
@@ -305,7 +371,7 @@ impl HypeGenerator {
                     "HyPE could not record an answered-but-empty generation",
                 );
             }
-            return Some(HypeGenOutcome {
+            return Ok(HypeGenOutcome {
                 questions_written: 0,
                 cost_micro_usd: cost_micro,
                 failure: None,
@@ -315,13 +381,11 @@ impl HypeGenerator {
         // Embed every question with the query transform — at read time the
         // user query is embedded the same way, so question↔query cosine
         // is in-distribution.
-        let vectors = prepare_hype(
-            budget.ctx,
-            embed_questions(&self.embedder, memory_id, &questions),
-        )
-        .await?;
+        let vectors = budget
+            .embed(&self.embedder, memory_id, &questions, cost_micro)
+            .await?;
         if vectors.is_empty() {
-            return Some(HypeGenOutcome {
+            return Ok(HypeGenOutcome {
                 questions_written: 0,
                 cost_micro_usd: cost_micro,
                 failure: None,
@@ -342,7 +406,7 @@ impl HypeGenerator {
                     error = %e,
                     "HyPE vector persist failed; not indexing",
                 );
-                return Some(HypeGenOutcome {
+                return Ok(HypeGenOutcome {
                     questions_written: 0,
                     cost_micro_usd: cost_micro,
                     // Questions were generated and then lost. That is a
@@ -415,7 +479,7 @@ impl HypeGenerator {
             }
         }
 
-        Some(HypeGenOutcome {
+        Ok(HypeGenOutcome {
             questions_written: vectors.len(),
             cost_micro_usd: cost_micro,
             failure,
@@ -442,9 +506,9 @@ impl HypeGenerator {
         text: &str,
         neighborhood: &str,
         budget: HypeCallBudget<'_>,
-    ) -> Option<HypeGenOutcome> {
+    ) -> Result<HypeGenOutcome, HypeInterruption> {
         if text.trim().is_empty() || neighborhood.trim().is_empty() {
-            return Some(HypeGenOutcome::default());
+            return Ok(HypeGenOutcome::default());
         }
         let store = match self.stores.get(memory_id.namespace()) {
             Ok(store) => store,
@@ -455,7 +519,7 @@ impl HypeGenerator {
                     %error,
                     "HyPE refresh could not open the owning namespace's store; skipping",
                 );
-                return Some(HypeGenOutcome {
+                return Ok(HypeGenOutcome {
                     questions_written: 0,
                     cost_micro_usd: 0,
                     failure: Some(format!("hype namespace store unopenable: {error}")),
@@ -475,7 +539,7 @@ impl HypeGenerator {
         if let Some(aids) = store.aids() {
             if let Ok(rtxn) = aids.read_txn() {
                 if hype_generation_is_current(&rtxn, memory_id, nbhd_hash).unwrap_or(false) {
-                    return Some(HypeGenOutcome::default());
+                    return Ok(HypeGenOutcome::default());
                 }
             }
         }
@@ -492,7 +556,8 @@ impl HypeGenerator {
                 budget,
             ),
         )
-        .await??
+        .await
+        .ok_or(HypeInterruption::Shutdown)??
         {
             Ok(qs) => qs,
             Err(e) => {
@@ -503,7 +568,7 @@ impl HypeGenerator {
                     cost_micro_usd = e.cost_micro_usd,
                     "HyPE refresh generation failed; keeping prior questions",
                 );
-                return Some(HypeGenOutcome {
+                return Ok(HypeGenOutcome {
                     failure: Some(e.reason),
                     cost_micro_usd: e.cost_micro_usd,
                     questions_written: 0,
@@ -523,20 +588,18 @@ impl HypeGenerator {
                     "HyPE could not record an answered-but-empty refresh",
                 );
             }
-            return Some(HypeGenOutcome {
+            return Ok(HypeGenOutcome {
                 questions_written: 0,
                 cost_micro_usd: cost_micro,
                 failure: None,
             });
         }
 
-        let vectors = prepare_hype(
-            budget.ctx,
-            embed_questions(&self.embedder, memory_id, &questions),
-        )
-        .await?;
+        let vectors = budget
+            .embed(&self.embedder, memory_id, &questions, cost_micro)
+            .await?;
         if vectors.is_empty() {
-            return Some(HypeGenOutcome {
+            return Ok(HypeGenOutcome {
                 questions_written: 0,
                 cost_micro_usd: cost_micro,
                 failure: None,
@@ -546,8 +609,11 @@ impl HypeGenerator {
         let job_store = Arc::clone(&store);
         let index = Arc::clone(&self.index);
         if budget.deadline.expired() {
-            budget.metrics.inc_hype_deadline_deferral();
-            return None;
+            return Err(budget.deadline_interruption(
+                memory_id,
+                Duration::ZERO,
+                HypeInterruption::Deferred,
+            ));
         }
         let replacement = self
             .hype_cleanup
@@ -572,7 +638,7 @@ impl HypeGenerator {
         let questions_written = match replacement {
             Ok(Some(count)) => count,
             Ok(None) => {
-                return Some(HypeGenOutcome {
+                return Ok(HypeGenOutcome {
                     questions_written: 0,
                     cost_micro_usd: cost_micro,
                     failure: None,
@@ -585,7 +651,7 @@ impl HypeGenerator {
                     error = %e,
                     "HyPE refresh persist failed; not reindexing",
                 );
-                return Some(HypeGenOutcome {
+                return Ok(HypeGenOutcome {
                     questions_written: 0,
                     cost_micro_usd: cost_micro,
                     failure: Some(format!("hype refresh vector persist failed: {e}")),
@@ -645,7 +711,7 @@ impl HypeGenerator {
             }
         }
 
-        Some(HypeGenOutcome {
+        Ok(HypeGenOutcome {
             questions_written,
             cost_micro_usd: cost_micro,
             failure,
@@ -727,7 +793,7 @@ impl HypeGenerator {
         neighborhood: &str,
         stage: u8,
         budget: HypeCallBudget<'_>,
-    ) -> Option<Result<(Vec<String>, u64), HypeGenFailure>> {
+    ) -> Result<Result<(Vec<String>, u64), HypeGenFailure>, HypeInterruption> {
         // The cache key folds in the neighborhood: the same memory text with a
         // richer graph around it should regenerate (different bridge
         // questions), so a neighborhood change must miss the cache.
@@ -738,13 +804,13 @@ impl HypeGenerator {
         let credential = match self.resolver.client_for(namespace, None).await {
             CredentialOutcome::Ready(c) => c,
             CredentialOutcome::Missing => {
-                return Some(Err(HypeGenFailure {
+                return Ok(Err(HypeGenFailure {
                     reason: format!("hype: {}", self.resolver.missing_reason(namespace)),
                     cost_micro_usd: 0,
                 }));
             }
             CredentialOutcome::Unavailable => {
-                return Some(Err(HypeGenFailure {
+                return Ok(Err(HypeGenFailure {
                     reason: format!("hype: llm credential for namespace {namespace} unavailable"),
                     cost_micro_usd: 0,
                 }));
@@ -763,9 +829,17 @@ impl HypeGenerator {
             .and_then(|keying| self.cache_get(store, keying, &cache_request))
         {
             let raw = String::from_utf8_lossy(&blob);
-            return Some(Ok((parse_questions(&raw, self.num_questions), 0)));
+            return Ok(Ok((parse_questions(&raw, self.num_questions), 0)));
         }
 
+        let remaining = budget.deadline.remaining();
+        if remaining < HYPE_MIN_CALL_BUDGET {
+            return Err(budget.deadline_interruption(
+                memory_id,
+                remaining,
+                HypeInterruption::Deferred,
+            ));
+        }
         let model = client.model().to_string();
         let system_blocks = vec![SystemBlock::cached(Self::system_prompt())];
         let messages = vec![LlmMessage {
@@ -773,9 +847,12 @@ impl HypeGenerator {
             content: Self::user_prompt(text, neighborhood, self.num_questions),
         }];
         let remaining = budget.deadline.remaining();
-        if remaining < HYPE_MIN_CALL_BUDGET {
-            budget.metrics.inc_hype_deadline_deferral();
-            return None;
+        if remaining.is_zero() {
+            return Err(budget.deadline_interruption(
+                memory_id,
+                remaining,
+                HypeInterruption::Deferred,
+            ));
         }
         let cycle_limited = remaining <= HYPE_CALL_TIMEOUT;
         let req = LlmRequest {
@@ -796,8 +873,11 @@ impl HypeGenerator {
         };
         let resp = match client.complete(req).await {
             Err(LlmError::Timeout) if cycle_limited => {
-                budget.metrics.inc_hype_deadline_timeout();
-                return None;
+                return Err(budget.deadline_interruption(
+                    memory_id,
+                    budget.deadline.remaining(),
+                    HypeInterruption::TimedOut,
+                ));
             }
             Ok(resp) => {
                 self.record_spend(store, namespace, stage, resp.cost_micro_usd);
@@ -806,7 +886,7 @@ impl HypeGenerator {
             Err(e) => {
                 let cost_micro_usd = e.billed_usage().map_or(0, |b| b.cost_micro_usd);
                 self.record_spend(store, namespace, stage, cost_micro_usd);
-                return Some(Err(HypeGenFailure {
+                return Ok(Err(HypeGenFailure {
                     reason: format!("hype llm transport: {e}"),
                     cost_micro_usd,
                 }));
@@ -828,7 +908,7 @@ impl HypeGenerator {
                 );
             }
         }
-        Some(Ok((questions, resp.cost_micro_usd)))
+        Ok(Ok((questions, resp.cost_micro_usd)))
     }
 
     /// Append `micro_usd` to the durable ledger for this namespace and stage.
@@ -1219,6 +1299,76 @@ mod tests {
         fn missing_reason(&self, namespace: &str) -> String {
             format!("namespace `{namespace}` has no LLM provider credential")
         }
+    }
+
+    #[derive(Default)]
+    struct HangingEmbedder(std::sync::atomic::AtomicUsize);
+
+    impl Dispatcher for HangingEmbedder {
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(std::future::pending())
+        }
+
+        fn embed_batch<'a>(&'a self, _texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(std::future::pending())
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn occupies_calling_thread(&self) -> bool {
+            false
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    #[test]
+    fn hype_generate_times_out_while_embedding() {
+        let (mut generator, _stores, _dir) = generator_with_question_llm();
+        let embedder = Arc::new(HangingEmbedder::default());
+        generator.embedder = embedder.clone();
+        let fixture_dir = tempdir().unwrap();
+        let fixture =
+            crate::test_support::shard_fixture(fixture_dir.path(), Arc::new(QuestionEmbedder));
+        let ctx = crate::context::WorkerContext {
+            ops: std::rc::Rc::new(
+                brain_ops::test_support::ops_context_for_tests_owning_tempdir(fixture.executor),
+            ),
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        glommio::LocalExecutor::default().run(async {
+            let memory_id = MemoryId::from_be_bytes([31; 16]);
+            let metrics = ExtractorMetrics::new();
+            let started = Instant::now();
+            let duration = Duration::from_secs(2);
+            let limit = duration + Duration::from_millis(500);
+            let deadline = CycleDeadline::new(started, duration);
+            let result = glommio::timer::timeout(limit, async {
+                Ok(generator
+                    .generate_for(
+                        "ns-test",
+                        memory_id,
+                        "A memory with a question.",
+                        "facts",
+                        HypeCallBudget::new(deadline, &metrics, Some(&ctx)),
+                    )
+                    .await)
+            })
+            .await
+            .expect("generation must end at the cycle deadline");
+            assert!(matches!(result, Err(super::HypeInterruption::TimedOut)));
+            assert!(deadline.expired());
+            assert!(started.elapsed() < limit);
+            assert_eq!(embedder.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+            let metrics = metrics.snapshot();
+            assert_eq!(metrics.hype_deadline_timeouts_total, 1);
+            assert_eq!(metrics.hype_deadline_deferrals_total, 0);
+        });
     }
 
     struct QuestionEmbedder;
@@ -1897,7 +2047,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_defers_replacement_when_cycle_deadline_passes_before_submission() {
+    async fn refresh_keeps_prior_vectors_when_cycle_deadline_passes_after_the_call() {
         let client = Arc::new(DeadlineOverrunningQuestionClient::default());
         let (generator, stores, _dir) = generator_with_client(client.clone());
         let memory_id = MemoryId::from_be_bytes([26; 16]);
@@ -1921,9 +2071,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(outcome.is_none());
+        assert!(matches!(outcome, Err(super::HypeInterruption::TimedOut)));
         assert!(client.replied.load(Ordering::Relaxed));
-        assert_eq!(metrics.snapshot().hype_deadline_deferrals_total, 1);
+        assert_eq!(metrics.snapshot().hype_deadline_timeouts_total, 1);
+        assert_eq!(metrics.snapshot().hype_deadline_deferrals_total, 0);
         assert!(has_stale_vector(&metadata, memory_id));
         let rtxn = aids(&metadata).read_txn().unwrap();
         assert!(hype_generation_get(&rtxn, memory_id).unwrap().is_none());
