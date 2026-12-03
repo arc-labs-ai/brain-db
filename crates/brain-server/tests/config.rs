@@ -483,7 +483,7 @@ fn shipped_environment_keys_are_accepted() {
     let path = write_tmp(&dir, MINIMAL_CONFIG);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut keys = BTreeSet::new();
-    for file in [".env.example", "docker-compose.yml", "Justfile"] {
+    for file in [".env.example", "docker-compose.yml", "justfile"] {
         let contents = std::fs::read_to_string(root.join(file))
             .unwrap_or_else(|error| panic!("could not read {file}: {error}"));
         keys.extend(

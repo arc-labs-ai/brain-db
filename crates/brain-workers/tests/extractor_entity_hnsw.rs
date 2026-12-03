@@ -509,27 +509,29 @@ async fn encode(fixture: &Fixture, slot: u64, text: &str) {
 /// partial-match can only come FROM the index.
 #[tokio::test(flavor = "current_thread")]
 async fn extraction_populates_the_entity_hnsw() {
-    let fixture = build_fixture();
-    assert_eq!(fixture.hnsw_len(), 0, "index starts empty");
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
+        assert_eq!(fixture.hnsw_len(), 0, "index starts empty");
 
-    encode(&fixture, 1, "the billing team owns invoicing").await;
+        encode(&fixture, 1, "the billing team owns invoicing").await;
 
-    let entities = fixture.live_entities();
-    assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
-    assert_eq!(
-        fixture.hnsw_len(),
-        1,
-        "the committed pass must publish its entity vector into the HNSW",
-    );
-    let (id, _, has_vector) = &entities[0];
-    assert!(
-        fixture.entity_hnsw.read().contains(*id),
-        "the minted entity is the point that landed",
-    );
-    assert!(
-        has_vector,
-        "the durable vector row must land too, so the boot rebuild can restore the index",
-    );
+        let entities = fixture.live_entities();
+        assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
+        assert_eq!(
+            fixture.hnsw_len(),
+            1,
+            "the committed pass must publish its entity vector into the HNSW",
+        );
+        let (id, _, has_vector) = &entities[0];
+        assert!(
+            fixture.entity_hnsw.read().contains(*id),
+            "the minted entity is the point that landed",
+        );
+        assert!(
+            has_vector,
+            "the durable vector row must land too, so the boot rebuild can restore the index",
+        );
+    });
 }
 
 /// Two surfaces whose cosine clears the threshold (0.937 vs 0.78), each
@@ -537,24 +539,26 @@ async fn extraction_populates_the_entity_hnsw() {
 /// the first memory's entity reached the index.
 #[tokio::test(flavor = "current_thread")]
 async fn paraphrase_above_threshold_folds_onto_the_existing_entity() {
-    let fixture = build_fixture();
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
 
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    encode(
-        &fixture,
-        2,
-        "the billing platform team shipped the migration",
-    )
-    .await;
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        encode(
+            &fixture,
+            2,
+            "the billing platform team shipped the migration",
+        )
+        .await;
 
-    let entities = fixture.live_entities();
-    assert_eq!(
-        entities.len(),
-        1,
-        "the paraphrase must alias onto the first entity, not mint a second: {entities:?}",
-    );
-    assert_eq!(entities[0].1, BILLING_TEAM, "first surface stays canonical");
-    assert_eq!(fixture.hnsw_len(), 1, "an alias adds no point");
+        let entities = fixture.live_entities();
+        assert_eq!(
+            entities.len(),
+            1,
+            "the paraphrase must alias onto the first entity, not mint a second: {entities:?}",
+        );
+        assert_eq!(entities[0].1, BILLING_TEAM, "first surface stays canonical");
+        assert_eq!(fixture.hnsw_len(), 1, "an alias adds no point");
+    });
 }
 
 /// The over-merge guard: a surface below the partial-match floor (~0.60
@@ -562,19 +566,21 @@ async fn paraphrase_above_threshold_folds_onto_the_existing_entity() {
 /// may pull genuinely distinct teams together.
 #[tokio::test(flavor = "current_thread")]
 async fn below_floor_surface_stays_a_separate_entity() {
-    let fixture = build_fixture();
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
 
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    encode(&fixture, 2, "Diego's team reviewed the rollout").await;
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        encode(&fixture, 2, "Diego's team reviewed the rollout").await;
 
-    let mut names: Vec<String> = fixture.live_entities().into_iter().map(|e| e.1).collect();
-    names.sort();
-    assert_eq!(
-        names,
-        vec![DIEGOS_TEAM.to_string(), BILLING_TEAM.to_string()],
-        "a below-floor surface must stay distinct",
-    );
-    assert_eq!(fixture.hnsw_len(), 2, "both entities are indexed");
+        let mut names: Vec<String> = fixture.live_entities().into_iter().map(|e| e.1).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![DIEGOS_TEAM.to_string(), BILLING_TEAM.to_string()],
+            "a below-floor surface must stay distinct",
+        );
+        assert_eq!(fixture.hnsw_len(), 2, "both entities are indexed");
+    });
 }
 
 /// A memory that lands a candidate in the ambiguous band makes the
@@ -583,34 +589,36 @@ async fn below_floor_surface_stays_a_separate_entity() {
 /// point, must have kept none of them. One point per live entity, exactly.
 #[tokio::test(flavor = "current_thread")]
 async fn rolled_back_plan_pass_leaves_no_ghost_points() {
-    let fixture = build_fixture();
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
 
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    assert_eq!(fixture.hnsw_len(), 1);
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        assert_eq!(fixture.hnsw_len(), 1);
 
-    // "ops crew" sits at cosine 0.73 against "billing team" — inside the
-    // ambiguous band, so the plan pass defers to the LLM and is rolled
-    // back. "Diego's team" rides along and IS minted, twice: once in the
-    // discarded plan pass, once in the replay that commits.
-    encode(
-        &fixture,
-        2,
-        "the ops crew paged Diego's team about the incident",
-    )
-    .await;
+        // "ops crew" sits at cosine 0.73 against "billing team" — inside the
+        // ambiguous band, so the plan pass defers to the LLM and is rolled
+        // back. "Diego's team" rides along and IS minted, twice: once in the
+        // discarded plan pass, once in the replay that commits.
+        encode(
+            &fixture,
+            2,
+            "the ops crew paged Diego's team about the incident",
+        )
+        .await;
 
-    let entities = fixture.live_entities();
-    assert_eq!(
-        fixture.hnsw_len(),
-        entities.len(),
-        "one HNSW point per live entity — a rolled-back pass must contribute none: {entities:?}",
-    );
-    for (id, name, _) in &entities {
-        assert!(
-            fixture.entity_hnsw.read().contains(*id),
-            "live entity {name} missing from the index",
+        let entities = fixture.live_entities();
+        assert_eq!(
+            fixture.hnsw_len(),
+            entities.len(),
+            "one HNSW point per live entity — a rolled-back pass must contribute none: {entities:?}",
         );
-    }
+        for (id, name, _) in &entities {
+            assert!(
+                fixture.entity_hnsw.read().contains(*id),
+                "live entity {name} missing from the index",
+            );
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -623,24 +631,26 @@ async fn rolled_back_plan_pass_leaves_no_ghost_points() {
 /// carrying the surface, the new entity's id, and full (1.0) confidence.
 #[tokio::test(flavor = "current_thread")]
 async fn created_mention_writes_a_resolution_audit_row() {
-    let fixture = build_fixture();
-    encode(&fixture, 1, "the billing team owns invoicing").await;
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
+        encode(&fixture, 1, "the billing team owns invoicing").await;
 
-    let entities = fixture.live_entities();
-    assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
-    let minted = entities[0].0;
+        let entities = fixture.live_entities();
+        assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
+        let minted = entities[0].0;
 
-    let rows = fixture.resolution_audit_rows();
-    assert_eq!(rows.len(), 1, "exactly one resolution row: {rows:?}");
-    let row = &rows[0];
-    assert_eq!(row.candidate_name.as_deref(), Some(BILLING_TEAM));
-    assert_eq!(row.outcome, resolution_outcome::CREATED);
-    assert_eq!(row.resolved_entity(), Some(minted));
-    assert!(
-        (row.confidence - 1.0).abs() < f32::EPSILON,
-        "a created entity resolves at full confidence: {}",
-        row.confidence,
-    );
+        let rows = fixture.resolution_audit_rows();
+        assert_eq!(rows.len(), 1, "exactly one resolution row: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.candidate_name.as_deref(), Some(BILLING_TEAM));
+        assert_eq!(row.outcome, resolution_outcome::CREATED);
+        assert_eq!(row.resolved_entity(), Some(minted));
+        assert!(
+            (row.confidence - 1.0).abs() < f32::EPSILON,
+            "a created entity resolves at full confidence: {}",
+            row.confidence,
+        );
+    });
 }
 
 /// Re-resolving the same surface in a later memory hits the exact tier and
@@ -648,25 +658,27 @@ async fn created_mention_writes_a_resolution_audit_row() {
 /// first. Both rows point at the same entity.
 #[tokio::test(flavor = "current_thread")]
 async fn exact_reresolution_appends_a_row_preserving_history() {
-    let fixture = build_fixture();
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    encode(&fixture, 2, "the billing team fixed a bug").await;
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        encode(&fixture, 2, "the billing team fixed a bug").await;
 
-    let entities = fixture.live_entities();
-    assert_eq!(entities.len(), 1, "still one entity: {entities:?}");
-    let entity = entities[0].0;
+        let entities = fixture.live_entities();
+        assert_eq!(entities.len(), 1, "still one entity: {entities:?}");
+        let entity = entities[0].0;
 
-    let mut rows = fixture.resolution_audit_rows();
-    assert_eq!(rows.len(), 2, "two resolutions, two rows: {rows:?}");
-    for r in &rows {
-        assert_eq!(r.candidate_name.as_deref(), Some(BILLING_TEAM));
-        assert_eq!(r.resolved_entity(), Some(entity));
-    }
-    // Order is audit-id (time) ordered on insert; sort by outcome to assert
-    // the pair {CREATED, TIER_1_EXACT} regardless of iteration order.
-    rows.sort_by_key(|r| r.outcome);
-    assert_eq!(rows[0].outcome, resolution_outcome::TIER_1_EXACT);
-    assert_eq!(rows[1].outcome, resolution_outcome::CREATED);
+        let mut rows = fixture.resolution_audit_rows();
+        assert_eq!(rows.len(), 2, "two resolutions, two rows: {rows:?}");
+        for r in &rows {
+            assert_eq!(r.candidate_name.as_deref(), Some(BILLING_TEAM));
+            assert_eq!(r.resolved_entity(), Some(entity));
+        }
+        // Order is audit-id (time) ordered on insert; sort by outcome to assert
+        // the pair {CREATED, TIER_1_EXACT} regardless of iteration order.
+        rows.sort_by_key(|r| r.outcome);
+        assert_eq!(rows[0].outcome, resolution_outcome::TIER_1_EXACT);
+        assert_eq!(rows[1].outcome, resolution_outcome::CREATED);
+    });
 }
 
 /// A paraphrase that clears the cosine threshold is confirmed by the wired
@@ -675,43 +687,45 @@ async fn exact_reresolution_appends_a_row_preserving_history() {
 /// real match score is threaded through to the audit rather than defaulted.
 #[tokio::test(flavor = "current_thread")]
 async fn paraphrase_logs_disambiguated_outcome_with_real_confidence() {
-    let fixture = build_fixture();
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    encode(
-        &fixture,
-        2,
-        "the billing platform team shipped the migration",
-    )
-    .await;
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        encode(
+            &fixture,
+            2,
+            "the billing platform team shipped the migration",
+        )
+        .await;
 
-    let entities = fixture.live_entities();
-    assert_eq!(entities.len(), 1, "paraphrase folds in: {entities:?}");
-    let entity = entities[0].0;
+        let entities = fixture.live_entities();
+        assert_eq!(entities.len(), 1, "paraphrase folds in: {entities:?}");
+        let entity = entities[0].0;
 
-    let rows = fixture.resolution_audit_rows();
-    assert_eq!(rows.len(), 2, "two resolutions, two rows: {rows:?}");
+        let rows = fixture.resolution_audit_rows();
+        assert_eq!(rows.len(), 2, "two resolutions, two rows: {rows:?}");
 
-    let created = rows
-        .iter()
-        .find(|r| r.outcome == resolution_outcome::CREATED)
-        .expect("the first surface mints an entity");
-    assert_eq!(created.candidate_name.as_deref(), Some(BILLING_TEAM));
-    assert_eq!(created.resolved_entity(), Some(entity));
+        let created = rows
+            .iter()
+            .find(|r| r.outcome == resolution_outcome::CREATED)
+            .expect("the first surface mints an entity");
+        assert_eq!(created.candidate_name.as_deref(), Some(BILLING_TEAM));
+        assert_eq!(created.resolved_entity(), Some(entity));
 
-    let folded = rows
-        .iter()
-        .find(|r| r.outcome == resolution_outcome::TIER_4_LLM)
-        .expect("the paraphrase is confirmed by the disambiguator");
-    assert_eq!(
-        folded.candidate_name.as_deref(),
-        Some(BILLING_PLATFORM_TEAM)
-    );
-    assert_eq!(folded.resolved_entity(), Some(entity));
-    assert!(
-        (folded.confidence - 0.95).abs() < 1e-4,
-        "the disambiguator's confidence is threaded through: {}",
-        folded.confidence,
-    );
+        let folded = rows
+            .iter()
+            .find(|r| r.outcome == resolution_outcome::TIER_4_LLM)
+            .expect("the paraphrase is confirmed by the disambiguator");
+        assert_eq!(
+            folded.candidate_name.as_deref(),
+            Some(BILLING_PLATFORM_TEAM)
+        );
+        assert_eq!(folded.resolved_entity(), Some(entity));
+        assert!(
+            (folded.confidence - 0.95).abs() < 1e-4,
+            "the disambiguator's confidence is threaded through: {}",
+            folded.confidence,
+        );
+    });
 }
 
 /// A statement subject that binds to an existing entity of a DIFFERENT type by
@@ -723,59 +737,61 @@ async fn paraphrase_logs_disambiguated_outcome_with_real_confidence() {
 /// and the cache-hit path stays silent.
 #[tokio::test(flavor = "current_thread")]
 async fn cross_type_exact_reuse_writes_one_tier1_row() {
-    let fixture = build_fixture_full(
-        Arc::new(ScriptedEmbedder::new()),
-        Arc::new(CrossTypeReuseStub {
-            id: ExtractorId::from(4343),
-        }),
-    );
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture_full(
+            Arc::new(ScriptedEmbedder::new()),
+            Arc::new(CrossTypeReuseStub {
+                id: ExtractorId::from(4343),
+            }),
+        );
 
-    // Memory 1 mints "billing team" as an Organization entity (one CREATED row).
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    let entities = fixture.live_entities();
-    assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
-    let reused = entities[0].0;
+        // Memory 1 mints "billing team" as an Organization entity (one CREATED row).
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        let entities = fixture.live_entities();
+        assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
+        let reused = entities[0].0;
 
-    // Memory 2 asserts two statements whose subject is that same surface,
-    // without re-filing it as an entity mention — the cross-type reuse shape.
-    encode(&fixture, 2, "STMT about the roster").await;
+        // Memory 2 asserts two statements whose subject is that same surface,
+        // without re-filing it as an entity mention — the cross-type reuse shape.
+        encode(&fixture, 2, "STMT about the roster").await;
 
-    // The subject reused the existing entity rather than minting a second one.
-    assert_eq!(
-        fixture.live_entities().len(),
-        1,
-        "the statement subject reused the entity, minting none",
-    );
+        // The subject reused the existing entity rather than minting a second one.
+        assert_eq!(
+            fixture.live_entities().len(),
+            1,
+            "the statement subject reused the entity, minting none",
+        );
 
-    let rows = fixture.resolution_audit_rows();
-    // Exactly one TIER_1_EXACT row for the reused subject: the first statement
-    // logs the cross-type reuse; the second hits the entity_map cache and logs
-    // nothing (no double-log).
-    let reuse_rows: Vec<_> = rows
-        .iter()
-        .filter(|r| {
-            r.candidate_name.as_deref() == Some(BILLING_TEAM)
-                && r.outcome == resolution_outcome::TIER_1_EXACT
-        })
-        .collect();
-    assert_eq!(
-        reuse_rows.len(),
-        1,
-        "cross-type reuse logs exactly one TIER_1_EXACT row: {rows:?}",
-    );
-    let row = reuse_rows[0];
-    assert_eq!(
-        row.resolved_entity(),
-        Some(reused),
-        "the reuse row points at the pre-existing entity",
-    );
-    assert!(
-        (row.confidence - 1.0).abs() < f32::EPSILON,
-        "a deterministic exact match resolves at full confidence: {}",
-        row.confidence,
-    );
+        let rows = fixture.resolution_audit_rows();
+        // Exactly one TIER_1_EXACT row for the reused subject: the first statement
+        // logs the cross-type reuse; the second hits the entity_map cache and logs
+        // nothing (no double-log).
+        let reuse_rows: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                r.candidate_name.as_deref() == Some(BILLING_TEAM)
+                    && r.outcome == resolution_outcome::TIER_1_EXACT
+            })
+            .collect();
+        assert_eq!(
+            reuse_rows.len(),
+            1,
+            "cross-type reuse logs exactly one TIER_1_EXACT row: {rows:?}",
+        );
+        let row = reuse_rows[0];
+        assert_eq!(
+            row.resolved_entity(),
+            Some(reused),
+            "the reuse row points at the pre-existing entity",
+        );
+        assert!(
+            (row.confidence - 1.0).abs() < f32::EPSILON,
+            "a deterministic exact match resolves at full confidence: {}",
+            row.confidence,
+        );
 
-    // Only the mint (CREATED) and the single reuse (TIER_1_EXACT) — no cache-hit
-    // or self-routing path contributed a row.
-    assert_eq!(rows.len(), 2, "one mint + one reuse only: {rows:?}");
+        // Only the mint (CREATED) and the single reuse (TIER_1_EXACT) — no cache-hit
+        // or self-routing path contributed a row.
+        assert_eq!(rows.len(), 2, "one mint + one reuse only: {rows:?}");
+    });
 }
