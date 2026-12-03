@@ -22,6 +22,7 @@ pub mod causal_edge;
 pub mod confidence_sweep;
 pub mod consolidation;
 pub mod counter_reconcile;
+mod cycle_deadline;
 pub mod decay;
 pub mod edge_scrub;
 pub mod entity_collect;

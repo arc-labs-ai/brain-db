@@ -52,6 +52,8 @@
 //! }
 //! ```
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -59,6 +61,7 @@ use crate::client::{model_id_hash, LlmClient, LlmFuture};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
 use crate::providers::negotiation::{self, Feature, Features, Negotiable, Negotiator, SendFuture};
+use crate::providers::pool::TenantGate;
 use crate::providers::runtime::run_on_provider_runtime;
 use crate::types::{LlmRequest, LlmResponse, LlmRole, SystemBlock};
 
@@ -73,6 +76,7 @@ pub struct AnthropicClient {
     api_key: String,
     model: String,
     model_id_hash: u64,
+    tenant_gate: Option<Arc<TenantGate>>,
 }
 
 impl std::fmt::Debug for AnthropicClient {
@@ -107,6 +111,7 @@ impl AnthropicClient {
             api_key: key,
             model_id_hash: hash,
             model: model_s,
+            tenant_gate: None,
         })
     }
 
@@ -133,7 +138,13 @@ impl AnthropicClient {
             api_key: api_key.into(),
             model_id_hash: hash,
             model: model_s,
+            tenant_gate: None,
         }
+    }
+
+    pub(super) fn with_tenant_gate(mut self, gate: Arc<TenantGate>) -> Self {
+        self.tenant_gate = Some(gate);
+        self
     }
 
     /// The endpoint one completion is sent to.
@@ -151,7 +162,6 @@ struct MessagesCall {
     http: reqwest::Client,
     url: String,
     api_key: String,
-    timeout: std::time::Duration,
 }
 
 impl Negotiator for MessagesCall {
@@ -167,19 +177,15 @@ impl Negotiator for MessagesCall {
 
     fn send<'a>(&'a self, body: &'a AnthropicRequestBody) -> SendFuture<'a> {
         Box::pin(async move {
-            tokio::time::timeout(
-                self.timeout,
-                self.http
-                    .post(&self.url)
-                    .header("x-api-key", &self.api_key)
-                    .header("anthropic-version", API_VERSION)
-                    .header("content-type", "application/json")
-                    .json(body)
-                    .send(),
-            )
-            .await
-            .map_err(|_| LlmError::Timeout)?
-            .map_err(LlmError::from)
+            self.http
+                .post(&self.url)
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", API_VERSION)
+                .header("content-type", "application/json")
+                .json(body)
+                .send()
+                .await
+                .map_err(LlmError::from)
         })
     }
 
@@ -229,89 +235,81 @@ impl LlmClient for AnthropicClient {
         let api_key = self.api_key.clone();
         let model = self.model.clone();
         let url = self.messages_url();
-        // Weighed before the request is consumed below; the guard lives
-        // inside the async block so occupancy spans the whole round trip
-        // and is released even if the call is cancelled.
-        let weight = crate::inflight::request_bytes(&request);
-        let body = build_request_body(&request);
-        let timeout = request.timeout;
+        let tenant_gate = self.tenant_gate.clone();
 
-        Box::pin(async move {
-            // Admitted by BYTES against the machine's budget, not by a count.
-            // Parking here is what backpressure looks like: the durable queue
-            // keeps the work, so this defers a call rather than losing it.
-            let _admitted = crate::admission::global().admit_bytes(weight).await;
-            if api_key.is_empty() {
-                return Err(LlmError::Auth {
-                    provider: crate::router::PROVIDER_ANTHROPIC,
-                });
-            }
+        Box::pin(run_on_provider_runtime(
+            request.timeout,
+            async move {
+                if api_key.is_empty() {
+                    return Err(LlmError::Auth {
+                        provider: crate::router::PROVIDER_ANTHROPIC,
+                    });
+                }
+                // Literal addresses bypass the resolver, so the URL check is
+                // the only opportunity to refuse them.
+                if let Err(denied) = crate::egress::global().check_url(&url) {
+                    return Err(LlmError::EgressRefused {
+                        provider: crate::router::PROVIDER_ANTHROPIC,
+                        detail: denied.to_string(),
+                    });
+                }
 
-            // An endpoint written as a literal address never reaches a
-            // resolver, so the URL carries the only chance to refuse one.
-            if let Err(denied) = crate::egress::global().check_url(&url) {
-                return Err(LlmError::EgressRefused {
-                    provider: crate::router::PROVIDER_ANTHROPIC,
-                    detail: denied.to_string(),
-                });
-            }
+                let weight = crate::inflight::request_bytes(&request);
+                // Take the tenant ceiling first. A call waiting for its
+                // tenant's capacity holds none of the process-wide budget.
+                let _tenant_slot = match tenant_gate {
+                    Some(gate) => Some(gate.enter_call(weight).await),
+                    None => None,
+                };
+                // Admission charges bytes against the machine's budget
+                // independently of call count. Parking applies backpressure:
+                // the durable queue retains deferred work. The request
+                // deadline bounds both the tenant wait and the byte wait.
+                let _admitted = crate::admission::global().admit_bytes(weight).await;
+                let call = MessagesCall { http, url, api_key };
+                let mut body = build_request_body(&request);
+                // Ask for every feature the model has yet to refuse and drop
+                // only the features it refuses on this call. Pass any other
+                // 400 response through unchanged.
+                let negotiated =
+                    negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
+                let resp = negotiated.response;
 
-            // Every line below runs on the provider runtime, not on the
-            // caller's executor, which is a glommio shard thread with no Tokio
-            // reactor. See `providers::runtime`.
-            run_on_provider_runtime(
-                async move {
-                    // The request asks for every feature this model has not
-                    // already refused, and gives up exactly what it refuses
-                    // now. A 400 about anything else is returned unchanged.
-                    let call = MessagesCall {
-                        http,
-                        url,
-                        api_key,
-                        timeout,
-                    };
-                    let mut body = body;
-                    let negotiated =
-                        negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
-                    let resp = negotiated.response;
+                let status = resp.status();
+                if status == 401 || status == 403 {
+                    return Err(LlmError::Auth {
+                        provider: crate::router::PROVIDER_ANTHROPIC,
+                    });
+                }
+                if status == 429 {
+                    let retry_after_ms = parse_retry_after(resp.headers());
+                    return Err(LlmError::RateLimit { retry_after_ms });
+                }
+                if !status.is_success() {
+                    let message = resp.text().await.unwrap_or_default();
+                    return Err(LlmError::ProviderError {
+                        status: status.as_u16(),
+                        message,
+                    });
+                }
 
-                    let status = resp.status();
-                    if status == 401 || status == 403 {
-                        return Err(LlmError::Auth {
-                            provider: crate::router::PROVIDER_ANTHROPIC,
-                        });
-                    }
-                    if status == 429 {
-                        let retry_after_ms = parse_retry_after(resp.headers());
-                        return Err(LlmError::RateLimit { retry_after_ms });
-                    }
-                    if !status.is_success() {
-                        let message = resp.text().await.unwrap_or_default();
-                        return Err(LlmError::ProviderError {
-                            status: status.as_u16(),
-                            message,
-                        });
-                    }
+                let payload: AnthropicResponseBody =
+                    resp.json()
+                        .await
+                        .map_err(|e| LlmError::OutputDecodeFailed {
+                            reason: format!("anthropic response JSON decode: {e}"),
+                        })?;
 
-                    let payload: AnthropicResponseBody =
-                        resp.json()
-                            .await
-                            .map_err(|e| LlmError::OutputDecodeFailed {
-                                reason: format!("anthropic response JSON decode: {e}"),
-                            })?;
-
-                    let response =
-                        decode_anthropic_response(payload, &request, negotiated.relaxed)?;
-                    log_call(&model, &response);
-                    Ok(response)
-                },
-                || LlmError::ProviderRuntimeUnavailable,
-                |e| LlmError::RequestTaskFailed {
-                    reason: format!("anthropic completion task failed: {e}"),
-                },
-            )
-            .await
-        })
+                let response = decode_anthropic_response(payload, &request, negotiated.relaxed)?;
+                log_call(&model, &response);
+                Ok(response)
+            },
+            || LlmError::Timeout,
+            || LlmError::ProviderRuntimeUnavailable,
+            |e| LlmError::RequestTaskFailed {
+                reason: format!("anthropic completion task failed: {e}"),
+            },
+        ))
     }
 
     fn model(&self) -> &str {
@@ -1402,9 +1400,10 @@ mod negotiation_over_the_wire {
     use super::*;
     use std::convert::Infallible;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-    use http_body_util::{BodyExt, Full};
-    use hyper::body::{Bytes, Incoming};
+    use http_body_util::{BodyExt, Full, StreamBody};
+    use hyper::body::{Bytes, Frame, Incoming};
     use hyper::service::service_fn;
     use hyper::{Request, Response};
     use hyper_util::rt::TokioIo;
@@ -1418,7 +1417,10 @@ mod negotiation_over_the_wire {
 
     /// Refuses any request that forces the tool and answers everything else,
     /// recording each request body it was sent.
-    async fn a_model_that_refuses_forced_tool_calls() -> (String, Arc<Mutex<Vec<Value>>>) {
+    async fn a_model_that_refuses_forced_tool_calls(
+        attempt_delay: Duration,
+        body_delay: Duration,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a loopback port");
@@ -1442,14 +1444,32 @@ mod negotiation_over_the_wire {
                                 serde_json::from_slice(&bytes).expect("a JSON request body");
                             let forced = body["tool_choice"]["type"] == "tool";
                             request_seen.lock().expect("the request log").push(body);
+                            if !attempt_delay.is_zero() {
+                                tokio::time::sleep(attempt_delay).await;
+                            }
                             let response = if forced {
-                                Response::builder()
-                                    .status(400)
-                                    .body(Full::new(Bytes::from_static(REFUSAL.as_bytes())))
+                                let body = Full::new(Bytes::from_static(REFUSAL.as_bytes()));
+                                Response::builder().status(400).body(body.boxed_unsync())
+                            } else if body_delay.is_zero() {
+                                let body = Full::new(Bytes::from_static(ANSWER.as_bytes()));
+                                Response::builder().status(200).body(body.boxed_unsync())
                             } else {
+                                let chunks =
+                                    futures_lite::stream::unfold(0, move |chunk| async move {
+                                        let bytes = match chunk {
+                                            0 => &ANSWER.as_bytes()[..1],
+                                            1 => {
+                                                tokio::time::sleep(body_delay).await;
+                                                &ANSWER.as_bytes()[1..]
+                                            }
+                                            _ => return None,
+                                        };
+                                        let frame = Frame::data(Bytes::from_static(bytes));
+                                        Some((Ok::<_, Infallible>(frame), chunk + 1))
+                                    });
                                 Response::builder()
                                     .status(200)
-                                    .body(Full::new(Bytes::from_static(ANSWER.as_bytes())))
+                                    .body(StreamBody::new(chunks).boxed_unsync())
                             };
                             Ok::<_, Infallible>(response.expect("a response"))
                         }
@@ -1473,12 +1493,53 @@ mod negotiation_over_the_wire {
         request
     }
 
+    #[tokio::test]
+    async fn a_stalled_response_body_times_out() {
+        let (base, seen) =
+            a_model_that_refuses_forced_tool_calls(Duration::ZERO, Duration::from_secs(3)).await;
+        let model = "claude-stalls-body";
+        let client = AnthropicClient::with_endpoint(model, "sk-test", base);
+        let mut request = LlmRequest::new(model, "hello");
+        let budget = Duration::from_millis(500);
+        request.timeout = budget;
+
+        let started = Instant::now();
+        let result = client.complete(request).await;
+
+        assert!(matches!(result, Err(LlmError::Timeout)), "{result:?}");
+        assert!(started.elapsed() < budget + Duration::from_millis(500));
+        assert_eq!(seen.lock().expect("the request log").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_negotiation_resend_shares_the_original_deadline() {
+        let (base, seen) =
+            a_model_that_refuses_forced_tool_calls(Duration::from_millis(400), Duration::ZERO)
+                .await;
+        let model = "claude-slow-negotiation";
+        let client = AnthropicClient::with_endpoint(model, "sk-test", base);
+        let mut request = extraction_request(model);
+        let budget = Duration::from_millis(700);
+        request.timeout = budget;
+
+        let started = Instant::now();
+        let result = client.complete(request).await;
+
+        assert!(matches!(result, Err(LlmError::Timeout)), "{result:?}");
+        assert!(started.elapsed() < budget + Duration::from_millis(500));
+        let requests = seen.lock().expect("the request log");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["tool_choice"]["type"], "tool");
+        assert_eq!(requests[1]["tool_choice"]["type"], "auto");
+    }
+
     /// The failure this exists to end: a model that refuses a forced tool call
     /// used to fail every schema'd write outright, leaving a tenant with
     /// entities and no statements or relations at all.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_model_refusing_a_forced_tool_call_still_answers_the_schema() {
-        let (base, seen) = a_model_that_refuses_forced_tool_calls().await;
+        let (base, seen) =
+            a_model_that_refuses_forced_tool_calls(Duration::ZERO, Duration::ZERO).await;
         let model = "claude-refuses-forced-tools-a";
         let client = AnthropicClient::with_endpoint(model, "sk-test", base);
 
@@ -1503,7 +1564,8 @@ mod negotiation_over_the_wire {
     /// traffic. It is bought once for the life of the process.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_remembered_refusal_costs_the_next_write_nothing() {
-        let (base, seen) = a_model_that_refuses_forced_tool_calls().await;
+        let (base, seen) =
+            a_model_that_refuses_forced_tool_calls(Duration::ZERO, Duration::ZERO).await;
         let model = "claude-refuses-forced-tools-b";
         let client = AnthropicClient::with_endpoint(model, "sk-test", base);
 

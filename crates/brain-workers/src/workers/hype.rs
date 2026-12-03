@@ -28,7 +28,9 @@ use brain_core::{MemoryId, VECTOR_DIM};
 use brain_embed::Dispatcher;
 use brain_index::HypeHnswIndex;
 use brain_llm::types::SystemBlock;
-use brain_llm::{CredentialOutcome, LlmCredentialResolver, LlmMessage, LlmRequest, LlmRole};
+use brain_llm::{
+    CredentialOutcome, LlmCredentialResolver, LlmError, LlmMessage, LlmRequest, LlmRole,
+};
 use brain_metadata::{
     hype_generation_is_current, hype_generation_put, hype_vector_put, hype_vectors_delete_memory,
     llm_spend_add, tables::llm_spend::llm_spend_stage, HypeGeneration, LlmCacheDb,
@@ -37,9 +39,37 @@ use brain_metadata::{
 use brain_metadata::{
     llm_cache_get, llm_cache_put, LlmCacheKeying, LlmCacheRequest, SubjectDataKeys,
 };
+use brain_ops::metrics::ExtractorMetrics;
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::SharedMetadataDb;
 use parking_lot::{Mutex, RwLock};
+
+use super::cycle_deadline::CycleDeadline;
+use crate::context::WorkerContext;
+
+const HYPE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const HYPE_MIN_CALL_BUDGET: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+pub(super) struct HypeCallBudget<'a> {
+    deadline: CycleDeadline,
+    metrics: &'a ExtractorMetrics,
+    ctx: Option<&'a WorkerContext>,
+}
+
+impl<'a> HypeCallBudget<'a> {
+    pub(super) fn new(
+        deadline: CycleDeadline,
+        metrics: &'a ExtractorMetrics,
+        ctx: Option<&'a WorkerContext>,
+    ) -> Self {
+        Self {
+            deadline,
+            metrics,
+            ctx,
+        }
+    }
+}
 
 /// Cache namespace for HyPE generations — ASCII "HYPE". Distinct from
 /// any extraction tier's id so the two never collide in the shared
@@ -178,13 +208,13 @@ impl HypeGenerator {
     /// are embedded into the same HyPE pool the read path probes, so a
     /// multi-hop query resolves to a single cheap ANN lookup with no read-side
     /// LLM call.
-    pub async fn generate_for(
+    pub(super) async fn generate_for(
         &self,
         namespace: &str,
         memory_id: MemoryId,
         text: &str,
         neighborhood: &str,
-        ctx: Option<&crate::context::WorkerContext>,
+        budget: HypeCallBudget<'_>,
     ) -> Option<HypeGenOutcome> {
         if text.trim().is_empty() {
             return Some(HypeGenOutcome::default());
@@ -207,7 +237,7 @@ impl HypeGenerator {
         };
 
         let (questions, cost_micro) = match prepare_hype(
-            ctx,
+            budget.ctx,
             self.questions_for(
                 &store,
                 memory_id,
@@ -215,9 +245,10 @@ impl HypeGenerator {
                 text,
                 neighborhood,
                 llm_spend_stage::HYPE_GENERATE,
+                budget,
             ),
         )
-        .await?
+        .await??
         {
             Ok(qs) => qs,
             Err(e) => {
@@ -259,8 +290,11 @@ impl HypeGenerator {
         // Embed every question with the query transform — at read time the
         // user query is embedded the same way, so question↔query cosine
         // is in-distribution.
-        let vectors =
-            prepare_hype(ctx, embed_questions(&self.embedder, memory_id, &questions)).await?;
+        let vectors = prepare_hype(
+            budget.ctx,
+            embed_questions(&self.embedder, memory_id, &questions),
+        )
+        .await?;
         if vectors.is_empty() {
             return Some(HypeGenOutcome {
                 questions_written: 0,
@@ -376,13 +410,13 @@ impl HypeGenerator {
     /// old rows (delete-then-put) and the live index points are swapped via
     /// [`HypeHnswIndex::refresh_memory`]. A matching hash is a cheap no-op (one
     /// redb point read, no LLM). Best-effort, like [`Self::generate_for`].
-    pub async fn refresh_for(
+    pub(super) async fn refresh_for(
         &self,
         namespace: &str,
         memory_id: MemoryId,
         text: &str,
         neighborhood: &str,
-        ctx: Option<&crate::context::WorkerContext>,
+        budget: HypeCallBudget<'_>,
     ) -> Option<HypeGenOutcome> {
         if text.trim().is_empty() || neighborhood.trim().is_empty() {
             return Some(HypeGenOutcome::default());
@@ -422,7 +456,7 @@ impl HypeGenerator {
         }
 
         let (questions, cost_micro) = match prepare_hype(
-            ctx,
+            budget.ctx,
             self.questions_for(
                 &store,
                 memory_id,
@@ -430,9 +464,10 @@ impl HypeGenerator {
                 text,
                 neighborhood,
                 llm_spend_stage::HYPE_REFRESH,
+                budget,
             ),
         )
-        .await?
+        .await??
         {
             Ok(qs) => qs,
             Err(e) => {
@@ -470,8 +505,11 @@ impl HypeGenerator {
             });
         }
 
-        let vectors =
-            prepare_hype(ctx, embed_questions(&self.embedder, memory_id, &questions)).await?;
+        let vectors = prepare_hype(
+            budget.ctx,
+            embed_questions(&self.embedder, memory_id, &questions),
+        )
+        .await?;
         if vectors.is_empty() {
             return Some(HypeGenOutcome {
                 questions_written: 0,
@@ -625,6 +663,7 @@ impl HypeGenerator {
     /// Return the generated questions and the LLM cost (0 on a cache
     /// hit). Reads the shared LLM cache first; on a miss it calls the
     /// model and writes the reply back.
+    #[allow(clippy::too_many_arguments)]
     async fn questions_for(
         &self,
         store: &SharedMetadataDb,
@@ -633,7 +672,8 @@ impl HypeGenerator {
         text: &str,
         neighborhood: &str,
         stage: u8,
-    ) -> Result<(Vec<String>, u64), HypeGenFailure> {
+        budget: HypeCallBudget<'_>,
+    ) -> Option<Result<(Vec<String>, u64), HypeGenFailure>> {
         // The cache key folds in the neighborhood: the same memory text with a
         // richer graph around it should regenerate (different bridge
         // questions), so a neighborhood change must miss the cache.
@@ -644,16 +684,16 @@ impl HypeGenerator {
         let credential = match self.resolver.client_for(namespace, None).await {
             CredentialOutcome::Ready(c) => c,
             CredentialOutcome::Missing => {
-                return Err(HypeGenFailure {
+                return Some(Err(HypeGenFailure {
                     reason: format!("hype: {}", self.resolver.missing_reason(namespace)),
                     cost_micro_usd: 0,
-                });
+                }));
             }
             CredentialOutcome::Unavailable => {
-                return Err(HypeGenFailure {
+                return Some(Err(HypeGenFailure {
                     reason: format!("hype: llm credential for namespace {namespace} unavailable"),
                     cost_micro_usd: 0,
-                });
+                }));
             }
         };
         let client = credential.client.clone();
@@ -669,16 +709,25 @@ impl HypeGenerator {
             .and_then(|keying| self.cache_get(store, keying, &cache_request))
         {
             let raw = String::from_utf8_lossy(&blob);
-            return Ok((parse_questions(&raw, self.num_questions), 0));
+            return Some(Ok((parse_questions(&raw, self.num_questions), 0)));
         }
 
+        let model = client.model().to_string();
+        let system_blocks = vec![SystemBlock::cached(Self::system_prompt())];
+        let messages = vec![LlmMessage {
+            role: LlmRole::User,
+            content: Self::user_prompt(text, neighborhood, self.num_questions),
+        }];
+        let remaining = budget.deadline.remaining();
+        if remaining < HYPE_MIN_CALL_BUDGET {
+            budget.metrics.inc_hype_deadline_deferral();
+            return None;
+        }
+        let cycle_limited = remaining <= HYPE_CALL_TIMEOUT;
         let req = LlmRequest {
-            model: client.model().to_string(),
-            system_blocks: vec![SystemBlock::cached(Self::system_prompt())],
-            messages: vec![LlmMessage {
-                role: LlmRole::User,
-                content: Self::user_prompt(text, neighborhood, self.num_questions),
-            }],
+            model,
+            system_blocks,
+            messages,
             response_schema: None,
             temperature: 0.3,
             // Must cover REASONING tokens, not just the questions. 256 was
@@ -689,9 +738,13 @@ impl HypeGenerator {
             // each time, for nothing. Unused budget is not charged, so
             // sizing this for the slower case costs nothing in the fast one.
             max_tokens: 2048,
-            timeout: Duration::from_secs(30),
+            timeout: HYPE_CALL_TIMEOUT.min(remaining),
         };
         let resp = match client.complete(req).await {
+            Err(LlmError::Timeout) if cycle_limited => {
+                budget.metrics.inc_hype_deadline_timeout();
+                return None;
+            }
             Ok(resp) => {
                 self.record_spend(store, namespace, stage, resp.cost_micro_usd);
                 resp
@@ -699,10 +752,10 @@ impl HypeGenerator {
             Err(e) => {
                 let cost_micro_usd = e.billed_usage().map_or(0, |b| b.cost_micro_usd);
                 self.record_spend(store, namespace, stage, cost_micro_usd);
-                return Err(HypeGenFailure {
+                return Some(Err(HypeGenFailure {
                     reason: format!("hype llm transport: {e}"),
                     cost_micro_usd,
-                });
+                }));
             }
         };
 
@@ -721,7 +774,7 @@ impl HypeGenerator {
                 );
             }
         }
-        Ok((questions, resp.cost_micro_usd))
+        Some(Ok((questions, resp.cost_micro_usd)))
     }
 
     /// Append `micro_usd` to the durable ledger for this namespace and stage.
@@ -945,8 +998,11 @@ async fn embed_questions(
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_request, input_hash, parse_questions, HypeGenerator};
+    use super::{
+        cache_request, input_hash, parse_questions, CycleDeadline, HypeCallBudget, HypeGenerator,
+    };
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, VECTOR_DIM};
     use brain_embed::Dispatcher;
@@ -961,9 +1017,18 @@ mod tests {
         hype_generation_get, hype_generation_put, HypeGeneration, MetadataDb,
         HYPE_EXTRACTOR_VERSION,
     };
+    use brain_ops::metrics::ExtractorMetrics;
     use brain_planner::executor::context::NamespaceStores;
     use parking_lot::{Mutex, RwLock};
     use tempfile::tempdir;
+
+    fn test_budget(metrics: &ExtractorMetrics) -> HypeCallBudget<'_> {
+        HypeCallBudget::new(
+            CycleDeadline::new(Instant::now(), Duration::from_secs(60)),
+            metrics,
+            None,
+        )
+    }
 
     struct UnparseableClient;
 
@@ -1208,7 +1273,13 @@ mod tests {
         let text = "Caroline moved to Lisbon in 2019.";
 
         let served = generator
-            .generate_for("support_copilot", memory_id, text, "facts", None)
+            .generate_for(
+                "support_copilot",
+                memory_id,
+                text,
+                "facts",
+                test_budget(&ExtractorMetrics::new()),
+            )
             .await
             .unwrap();
         assert!(
@@ -1224,7 +1295,7 @@ mod tests {
                 MemoryId::from_be_bytes([32; 16]),
                 text,
                 "facts",
-                None,
+                test_budget(&ExtractorMetrics::new()),
             )
             .await
             .unwrap();
@@ -1324,7 +1395,7 @@ mod tests {
                 memory_id,
                 "A memory with a question.",
                 "facts",
-                None,
+                test_budget(&ExtractorMetrics::new()),
             )
             .await
             .unwrap();
@@ -1367,7 +1438,7 @@ mod tests {
                 memory_id,
                 "A memory with a question.",
                 "facts",
-                None,
+                test_budget(&ExtractorMetrics::new()),
             )
             .await
             .unwrap();
@@ -1488,7 +1559,13 @@ mod tests {
         drop(rtxn);
 
         let outcome = generator
-            .generate_for("ns-test", memory_id, text, neighborhood, None)
+            .generate_for(
+                "ns-test",
+                memory_id,
+                text,
+                neighborhood,
+                test_budget(&ExtractorMetrics::new()),
+            )
             .await
             .unwrap();
         assert_eq!(outcome.questions_written, 0);
@@ -1521,7 +1598,13 @@ mod tests {
         drop(rtxn);
 
         let outcome = generator
-            .refresh_for("ns-test", memory_id, text, neighborhood, None)
+            .refresh_for(
+                "ns-test",
+                memory_id,
+                text,
+                neighborhood,
+                test_budget(&ExtractorMetrics::new()),
+            )
             .await
             .unwrap();
         assert_eq!(outcome.questions_written, 0);
@@ -1552,7 +1635,7 @@ mod tests {
                 memory_id,
                 "A memory with a question.",
                 "facts",
-                None,
+                test_budget(&ExtractorMetrics::new()),
             )
             .await
             .unwrap();
@@ -1578,7 +1661,7 @@ mod tests {
                 memory_id,
                 "A memory with a question.",
                 "new facts",
-                None,
+                test_budget(&ExtractorMetrics::new()),
             )
             .await
             .unwrap();
@@ -1599,7 +1682,13 @@ mod tests {
         replace_hype_vector_table_with_incompatible_schema(&metadata);
 
         let outcome = generator
-            .refresh_for("ns-test", memory_id, "A memory.", "facts", None)
+            .refresh_for(
+                "ns-test",
+                memory_id,
+                "A memory.",
+                "facts",
+                test_budget(&ExtractorMetrics::new()),
+            )
             .await
             .unwrap();
 
@@ -1634,7 +1723,13 @@ mod tests {
         }
 
         let outcome = generator
-            .refresh_for("ns-test", memory_id, text, neighborhood, None)
+            .refresh_for(
+                "ns-test",
+                memory_id,
+                text,
+                neighborhood,
+                test_budget(&ExtractorMetrics::new()),
+            )
             .await
             .unwrap();
 
@@ -1680,7 +1775,13 @@ mod tests {
             }
 
             let outcome = generator
-                .refresh_for("ns-test", memory_id, text, neighborhood, None)
+                .refresh_for(
+                    "ns-test",
+                    memory_id,
+                    text,
+                    neighborhood,
+                    test_budget(&ExtractorMetrics::new()),
+                )
                 .await
                 .unwrap();
 

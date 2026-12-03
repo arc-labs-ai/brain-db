@@ -52,7 +52,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::workers::hype::{HypeGenOutcome, HypeGenerator};
+use super::cycle_deadline::CycleDeadline;
+use crate::workers::hype::{HypeCallBudget, HypeGenOutcome, HypeGenerator};
 use brain_core::{
     AuditId, EntityId, ExtractorId, Memory as CoreMemory, MemoryId, MemoryKind, Salience,
     SessionId, SpaceId,
@@ -549,6 +550,7 @@ async fn do_extractor_cycle_inner(
     }
 
     let started = Instant::now();
+    let deadline = CycleDeadline::new(started, cfg.max_runtime);
 
     // ONE read of the durable queue for the whole cycle, chunked below into
     // micro-batches.
@@ -574,7 +576,7 @@ async fn do_extractor_cycle_inner(
     let max_in_flight = overlapped_batches(brain_core::bounds::active(), micro_batch);
     let mut processed = 0usize;
     let mut hype_refresh_remaining = worker.knobs.hype_refresh_per_cycle;
-    let stop_launching = || ctx.is_shutdown() || started.elapsed() >= cfg.max_runtime;
+    let stop_launching = || ctx.is_shutdown() || deadline.expired();
     for store in ctx.ops.executor.stores.sweep_targets() {
         if stop_launching() {
             break;
@@ -599,7 +601,7 @@ async fn do_extractor_cycle_inner(
             run_bounded_concurrently(
                 cycle_ids
                     .chunks(micro_batch)
-                    .map(|chunk| process_chunk(worker, ctx, &store, chunk)),
+                    .map(|chunk| process_chunk(worker, ctx, &store, chunk, deadline)),
                 max_in_flight,
                 stop_launching,
             ),
@@ -612,7 +614,7 @@ async fn do_extractor_cycle_inner(
 
         let inspected = crate::derivation_probe::timed(
             crate::derivation_probe::Stage::HypeRefresh,
-            run_hype_refresh_sweep(worker, ctx, &store, hype_refresh_remaining, stop_launching),
+            run_hype_refresh_sweep(worker, ctx, &store, hype_refresh_remaining, deadline),
         )
         .await;
         hype_refresh_remaining = hype_refresh_remaining.saturating_sub(inspected);
@@ -640,6 +642,7 @@ async fn process_chunk(
     ctx: &WorkerContext,
     store: &MetadataStore,
     pending: &[MemoryId],
+    deadline: CycleDeadline,
 ) -> usize {
     let mut processed = 0usize;
 
@@ -681,7 +684,7 @@ async fn process_chunk(
     // Each stage reports one outcome per memory in input order.
     let (decisions, hype_settlements) = crate::derivation_probe::timed(
         crate::derivation_probe::Stage::DrainBatch,
-        drain_batch_in_store(worker, ctx, store, &micro),
+        drain_batch_in_store(worker, ctx, store, &micro, deadline),
     )
     .await;
     let mut settled = 0;
@@ -1361,6 +1364,7 @@ async fn drain_batch_in_store(
     ctx: &WorkerContext,
     store: &MetadataStore,
     items: &[ExtractorEnqueue],
+    deadline: CycleDeadline,
 ) -> (Vec<StageDecision>, Vec<HypeSettlement>) {
     let defer_batch = || {
         (
@@ -1429,7 +1433,7 @@ async fn drain_batch_in_store(
     // HyPE runs for every input, including memories the extraction audit
     // gate skips, and uses the graph facts available when it builds its prompt.
     if live.is_empty() {
-        let hype = run_hype_pass(worker, ctx, store, items).await;
+        let hype = run_hype_pass(worker, ctx, store, items, deadline).await;
         classify_apply_failures(worker, ctx, items, &mut decisions);
         return (decisions, hype);
     }
@@ -1546,7 +1550,7 @@ async fn drain_batch_in_store(
     }
     let live = named_live;
     if live.is_empty() {
-        let hype = run_hype_pass(worker, ctx, store, items).await;
+        let hype = run_hype_pass(worker, ctx, store, items, deadline).await;
         classify_apply_failures(worker, ctx, items, &mut decisions);
         return (decisions, hype);
     }
@@ -1819,7 +1823,7 @@ async fn drain_batch_in_store(
             extract_and_apply,
             crate::derivation_probe::timed(
                 crate::derivation_probe::Stage::HypePass,
-                run_hype_pass(worker, ctx, store, items),
+                run_hype_pass(worker, ctx, store, items, deadline),
             ),
         ),
     )
@@ -1854,6 +1858,7 @@ async fn run_hype_pass(
     ctx: &WorkerContext,
     store: &MetadataStore,
     items: &[ExtractorEnqueue],
+    deadline: CycleDeadline,
 ) -> Vec<HypeSettlement> {
     let Some(hype) = worker.hype.as_ref() else {
         return vec![HypeSettlement::Settled; items.len()];
@@ -1951,7 +1956,7 @@ async fn run_hype_pass(
                         *memory_id,
                         text.as_ref(),
                         &neighborhood,
-                        Some(ctx),
+                        HypeCallBudget::new(deadline, &worker.metrics, Some(ctx)),
                     )
                     .await
                 else {
@@ -2031,9 +2036,11 @@ async fn run_hype_refresh_sweep(
     ctx: &WorkerContext,
     store: &MetadataStore,
     limit: usize,
-    stop_launching: impl Fn() -> bool,
+    deadline: CycleDeadline,
 ) -> usize {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
+
+    let stop_launching = || ctx.is_shutdown() || deadline.expired();
 
     let Some(hype) = worker.hype.as_ref() else {
         return 0;
@@ -2200,7 +2207,7 @@ async fn run_hype_refresh_sweep(
                 *memory_id,
                 text.as_str(),
                 &neighborhood,
-                Some(ctx),
+                HypeCallBudget::new(deadline, &worker.metrics, Some(ctx)),
             )
             .await
         else {
@@ -8491,9 +8498,15 @@ mod tests {
         ctx: &WorkerContext,
         items: &[ExtractorEnqueue],
     ) -> Vec<StageDecision> {
-        drain_batch_in_store(worker, ctx, &wrapper_store(ctx), items)
-            .await
-            .0
+        drain_batch_in_store(
+            worker,
+            ctx,
+            &wrapper_store(ctx),
+            items,
+            CycleDeadline::new(Instant::now(), worker.config.max_runtime),
+        )
+        .await
+        .0
     }
 
     /// Resolves the memory's owning namespace exactly as the derivation pass
@@ -14314,15 +14327,25 @@ define kind audit_entry {
     struct InterruptibleHypeClient {
         block: std::sync::atomic::AtomicBool,
         pending: std::sync::atomic::AtomicBool,
+        timeout_nanos: AtomicU64,
     }
 
     impl brain_llm::LlmClient for InterruptibleHypeClient {
         fn complete(&self, request: brain_llm::LlmRequest) -> brain_llm::client::LlmFuture<'_> {
             Box::pin(async move {
+                self.timeout_nanos
+                    .store(request.timeout.as_nanos() as u64, Ordering::Relaxed);
                 let target = request.messages[0].content.contains("Alice likes coffee");
                 if target && self.block.load(Ordering::Relaxed) {
                     self.pending.store(true, Ordering::Relaxed);
-                    std::future::pending::<()>().await;
+                    let (sender, receiver) = tokio::sync::oneshot::channel();
+                    let timeout = request.timeout;
+                    std::thread::spawn(move || {
+                        std::thread::sleep(timeout);
+                        let _ = sender.send(());
+                    });
+                    let _ = receiver.await;
+                    return Err(brain_llm::LlmError::Timeout);
                 }
                 Ok(brain_llm::LlmResponse {
                     content: if target {
@@ -14487,7 +14510,13 @@ define kind audit_entry {
                 ctx.shutdown.store(true, Ordering::Relaxed);
             };
             let (processed, ()) = futures_lite::future::zip(
-                process_chunk(&worker, &ctx, &metadata, &[target, sibling]),
+                process_chunk(
+                    &worker,
+                    &ctx,
+                    &metadata,
+                    &[target, sibling],
+                    CycleDeadline::new(Instant::now(), Duration::from_secs(10)),
+                ),
                 trigger_shutdown,
             )
             .await;
@@ -14540,6 +14569,88 @@ define kind audit_entry {
                     .len(),
                 audit_count,
             );
+        });
+    }
+
+    #[test]
+    fn extractor_hype_deadline_preserves_queued_work_and_refresh_cursor() {
+        use std::time::Duration;
+
+        let (mut worker, ctx, metadata) = __join_env();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(InterruptibleHypeClient::default());
+        client.block.store(true, Ordering::Relaxed);
+        let (dispatcher, _text_receiver) =
+            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+        worker = worker.with_hype(test_hype(
+            &ctx,
+            cache_dir.path(),
+            client.clone(),
+            dispatcher,
+        ));
+        worker.knobs.skip_already_extracted = true;
+        worker.knobs.hype_refresh_per_cycle = 0;
+        let (hint_tx, hint_rx) = flume::bounded(1);
+        worker.queue = hint_rx;
+        ctx.ops
+            .extractor_registry
+            .write()
+            .register(Arc::new(CoffeeFactExtractor));
+
+        let target = MemoryId::pack(__ts().namespace().raw(), 1, 1);
+        let text = "Alice likes coffee";
+        __seed_memory_row(&metadata, target, __ts());
+        let wtxn = metadata.write_txn().unwrap();
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            metadata.subject_keys(),
+            target,
+            text.as_bytes(),
+        )
+        .unwrap();
+        brain_metadata::extraction_queue_enqueue(&wtxn, target, now_unix_nanos()).unwrap();
+        wtxn.commit().unwrap();
+
+        glommio::LocalExecutor::default().run(async {
+            let margin = Duration::from_millis(500);
+            worker.config.max_runtime = Duration::from_millis(200);
+            hint_tx.send((target, Arc::from(text))).unwrap();
+            let started = Instant::now();
+            assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 1);
+            assert!(started.elapsed() < worker.config.max_runtime + margin);
+            assert_eq!(client.timeout_nanos.load(Ordering::Relaxed), 0);
+            let metrics = worker.metrics.snapshot();
+            assert_eq!(metrics.hype_deadline_deferrals_total, 1);
+            assert_eq!(metrics.hype_deadline_timeouts_total, 0);
+            assert_eq!(load_pending_batch(&worker, &ctx, 2).unwrap(), vec![target]);
+
+            let budget = Duration::from_secs(2);
+            worker.config.max_runtime = budget;
+            hint_tx.send((target, Arc::from(text))).unwrap();
+            let started = Instant::now();
+            assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 1);
+            assert!(started.elapsed() < budget + margin);
+            assert!(client.pending.load(Ordering::Relaxed));
+            let timeout = Duration::from_nanos(client.timeout_nanos.load(Ordering::Relaxed));
+            assert!(!timeout.is_zero() && timeout <= budget);
+            assert_eq!(worker.metrics.snapshot().hype_deadline_timeouts_total, 1);
+            assert_eq!(load_pending_batch(&worker, &ctx, 2).unwrap(), vec![target]);
+
+            let cursor = *worker.refresh_cursor.lock();
+            client.pending.store(false, Ordering::Relaxed);
+            let started = Instant::now();
+            let deadline = CycleDeadline::new(started, budget);
+            let remaining = deadline.remaining();
+            assert_eq!(
+                run_hype_refresh_sweep(&worker, &ctx, &metadata, 1, deadline).await,
+                1,
+            );
+            assert!(started.elapsed() < budget + margin);
+            assert!(client.pending.load(Ordering::Relaxed));
+            let timeout = Duration::from_nanos(client.timeout_nanos.load(Ordering::Relaxed));
+            assert!(!timeout.is_zero() && timeout <= remaining);
+            assert_eq!(worker.metrics.snapshot().hype_deadline_timeouts_total, 2);
+            assert_eq!(*worker.refresh_cursor.lock(), cursor);
         });
     }
 

@@ -28,6 +28,10 @@
 //! tier is above its floor.
 
 use std::sync::OnceLock;
+use std::time::Duration;
+
+use tokio::task::JoinHandle;
+use tokio::time::{self, Instant};
 
 /// The process-wide runtime for provider HTTP, or `None` when it could not be
 /// built. The outcome is cached for the process lifetime, failure included:
@@ -69,17 +73,29 @@ fn provider_runtime() -> Option<&'static tokio::runtime::Runtime> {
         .as_ref()
 }
 
+struct ProviderTask<T>(JoinHandle<T>);
+
+impl<T> Drop for ProviderTask<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Run `fut` on [`provider_runtime`] and await it from the caller's executor.
 ///
-/// The whole request — send, status checks, body decode — must happen inside
-/// the spawned task. A `reqwest::Response` holds a connection owned by the
-/// runtime that created it, so only the finished, owned value may cross back.
+/// One deadline covers runtime scheduling, admission, retries, and body reads.
+/// Expiry drops the request future on the provider runtime. Dropping the
+/// caller's future cancels the task and releases its resources on that runtime.
+/// Only the finished, owned response may cross back to the caller.
 ///
-/// `on_unavailable` supplies the error when there is no runtime to spawn onto,
-/// and `on_join_failure` when the task panicked or was cancelled; a provider
-/// fault must surface as an error rather than take the shard down.
+/// The caller's executor may be a glommio shard thread with no Tokio reactor.
+/// `on_timeout` runs when the deadline passes, `on_unavailable` runs when
+/// there is no provider runtime, and `on_join_failure` runs when the task
+/// panics. A provider fault surfaces as an error and leaves the shard running.
 pub(crate) async fn run_on_provider_runtime<T, E, F>(
+    timeout: Duration,
     fut: F,
+    on_timeout: impl FnOnce() -> E + Send + 'static,
     on_unavailable: impl FnOnce() -> E,
     on_join_failure: impl FnOnce(tokio::task::JoinError) -> E,
 ) -> Result<T, E>
@@ -88,10 +104,24 @@ where
     T: Send + 'static,
     E: Send + 'static,
 {
+    let deadline = Instant::now().checked_add(timeout);
     let Some(runtime) = provider_runtime() else {
         return Err(on_unavailable());
     };
-    match runtime.spawn(fut).await {
+    let mut task = ProviderTask(runtime.spawn(async move {
+        let Some(deadline) = deadline else {
+            return fut.await;
+        };
+        if deadline <= Instant::now() {
+            return Err(on_timeout());
+        }
+        tokio::select! {
+            biased;
+            _ = time::sleep_until(deadline) => Err(on_timeout()),
+            result = fut => result,
+        }
+    }));
+    match (&mut task.0).await {
         Ok(result) => result,
         Err(e) => Err(on_join_failure(e)),
     }
@@ -100,6 +130,33 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_the_caller_cancels_the_provider_task() {
+        let (started, wait_for_start) = tokio::sync::oneshot::channel();
+        let (held, wait_for_drop) = tokio::sync::oneshot::channel::<()>();
+        let caller = tokio::spawn(run_on_provider_runtime(
+            Duration::from_secs(30),
+            async move {
+                let _held = held;
+                started.send(()).expect("caller waiting for start");
+                std::future::pending::<Result<(), ()>>().await
+            },
+            || (),
+            || (),
+            |_| (),
+        ));
+
+        time::timeout(Duration::from_secs(2), wait_for_start)
+            .await
+            .expect("provider task starts")
+            .expect("provider signaled start");
+        caller.abort();
+        let dropped = time::timeout(Duration::from_secs(2), wait_for_drop)
+            .await
+            .expect("provider resources released on cancellation");
+        assert!(dropped.is_err());
+    }
 
     #[test]
     fn the_runtime_is_built_at_the_size_the_machine_was_given() {

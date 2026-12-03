@@ -49,11 +49,10 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::client::{LlmClient, LlmFuture};
+use crate::client::LlmClient;
 use crate::embedding::transport::{EmbedHttpFuture, EmbedHttpRequest, EmbedTransport};
 use crate::resolver::CredentialScope;
 use crate::router::Provider;
-use crate::types::LlmRequest;
 
 /// Connections one pooled transport keeps warm per host between calls.
 pub const IDLE_SOCKETS_PER_TRANSPORT: usize = 4;
@@ -190,19 +189,18 @@ impl ClientPool {
         scope: CredentialScope,
     ) -> Option<Arc<dyn LlmClient>> {
         let http = self.transport(dialect, base_url);
-        let inner: Arc<dyn LlmClient> = match dialect {
-            Provider::OpenAi => Arc::new(crate::providers::OpenAIClient::over(
-                http, model, api_key, base_url,
-            )?),
-            Provider::Anthropic => Arc::new(crate::providers::AnthropicClient::over(
-                http, model, api_key, base_url,
-            )?),
+        let client: Arc<dyn LlmClient> = match dialect {
+            Provider::OpenAi => Arc::new(
+                crate::providers::OpenAIClient::over(http, model, api_key, base_url)?
+                    .with_tenant_gate(self.gate(scope)),
+            ),
+            Provider::Anthropic => Arc::new(
+                crate::providers::AnthropicClient::over(http, model, api_key, base_url)?
+                    .with_tenant_gate(self.gate(scope)),
+            ),
             Provider::Unknown => return None,
         };
-        Some(Arc::new(TenantLimited {
-            inner,
-            gate: self.gate(scope),
-        }))
+        Some(client)
     }
 
     /// Hold an embed transport to one tenant's ceiling.
@@ -489,35 +487,6 @@ pub struct TenantSlot {
     _bytes: OwnedSemaphorePermit,
 }
 
-/// A provider client held to one tenant's ceiling.
-struct TenantLimited {
-    inner: Arc<dyn LlmClient>,
-    gate: Arc<TenantGate>,
-}
-
-impl LlmClient for TenantLimited {
-    fn complete<'a>(&'a self, request: LlmRequest) -> LlmFuture<'a> {
-        let gate = Arc::clone(&self.gate);
-        let inner = Arc::clone(&self.inner);
-        let bytes = crate::inflight::request_bytes(&request);
-        Box::pin(async move {
-            // The tenant's own ceiling is taken first, so a tenant waiting on
-            // itself holds none of the process-wide derivation budget.
-            let _slot = gate.enter_call(bytes).await;
-            inner.complete(request).await
-        })
-    }
-
-    // Routing and cache-key metadata is pure data; no permit involved.
-    fn model(&self) -> &str {
-        self.inner.model()
-    }
-
-    fn model_id_hash(&self) -> u64 {
-        self.inner.model_id_hash()
-    }
-}
-
 /// An embed transport held to one tenant's ceiling.
 struct TenantLimitedEmbed {
     inner: Arc<dyn EmbedTransport>,
@@ -553,6 +522,7 @@ impl EmbedTransport for TenantLimitedEmbed {
 mod tests {
     use super::*;
     use crate::embedding::transport::EmbedHttpResponse;
+    use crate::types::LlmRequest;
     use std::sync::atomic::AtomicUsize;
 
     use http_body_util::Full;
@@ -1058,12 +1028,12 @@ mod tests {
         // call back.
         let held = p.gate(tenant(1)).enter_call(1024).await;
         assert_eq!(p.gate(tenant(1)).available_calls(), 0);
-        let parked =
-            tokio::time::timeout(PARK, client.complete(LlmRequest::new(MODEL, "hi"))).await;
-        assert!(
-            parked.is_err(),
-            "a tenant at its call cap must wait before sending"
-        );
+        let mut request = LlmRequest::new(MODEL, "hi");
+        request.timeout = PARK;
+        let parked = tokio::time::timeout(Duration::from_secs(2), client.complete(request))
+            .await
+            .expect("the request deadline bounds tenant admission");
+        assert!(matches!(parked, Err(crate::error::LlmError::Timeout)));
 
         drop(held);
         let answered = client.complete(LlmRequest::new(MODEL, "hi")).await;

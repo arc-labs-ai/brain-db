@@ -258,7 +258,8 @@ pub struct Outcome {
 /// What the model refused before is dropped before the first send, so a
 /// refusal is paid for once per process rather than once per call. A `400`
 /// naming no feature the body asked for is returned as a provider error
-/// carrying the provider's own body.
+/// carrying the provider's own body. The caller's deadline covers every
+/// attempt, including refusal bodies and the returned response body.
 pub async fn negotiate<N: Negotiator>(
     memo: &RefusalMemo,
     negotiator: &N,

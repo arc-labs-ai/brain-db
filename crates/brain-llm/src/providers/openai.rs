@@ -48,12 +48,15 @@
 //! }
 //! ```
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::client::{model_id_hash, LlmClient, LlmFuture};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
 use crate::providers::negotiation::{self, Feature, Features, Negotiable, Negotiator, SendFuture};
+use crate::providers::pool::TenantGate;
 use crate::providers::runtime::run_on_provider_runtime;
 use crate::types::{LlmRequest, LlmResponse, LlmRole};
 
@@ -68,6 +71,7 @@ pub struct OpenAIClient {
     api_key: String,
     model: String,
     model_id_hash: u64,
+    tenant_gate: Option<Arc<TenantGate>>,
 }
 
 impl std::fmt::Debug for OpenAIClient {
@@ -102,6 +106,7 @@ impl OpenAIClient {
             api_key: key,
             model_id_hash: hash,
             model: model_s,
+            tenant_gate: None,
         })
     }
 
@@ -127,7 +132,13 @@ impl OpenAIClient {
             api_key: api_key.into(),
             model_id_hash: hash,
             model: model_s,
+            tenant_gate: None,
         }
+    }
+
+    pub(super) fn with_tenant_gate(mut self, gate: Arc<TenantGate>) -> Self {
+        self.tenant_gate = Some(gate);
+        self
     }
 
     /// The endpoint one completion is sent to.
@@ -147,86 +158,79 @@ impl LlmClient for OpenAIClient {
         let http = self.http.clone();
         let api_key = self.api_key.clone();
         let url = self.chat_url();
-        // Weighed before the request is consumed below; the guard lives
-        // inside the async block so occupancy spans the whole round trip
-        // and is released even if the call is cancelled.
-        let weight = crate::inflight::request_bytes(&request);
-        let body = OpenAIRequestBody::from(&request);
-        let timeout = request.timeout;
+        let tenant_gate = self.tenant_gate.clone();
 
-        Box::pin(async move {
-            // Admitted by BYTES against the machine's budget, not by a count.
-            // Parking here is what backpressure looks like: the durable queue
-            // keeps the work, so this defers a call rather than losing it.
-            let _admitted = crate::admission::global().admit_bytes(weight).await;
-            if api_key.is_empty() {
-                return Err(LlmError::Auth {
-                    provider: crate::router::PROVIDER_OPENAI,
-                });
-            }
+        Box::pin(run_on_provider_runtime(
+            request.timeout,
+            async move {
+                if api_key.is_empty() {
+                    return Err(LlmError::Auth {
+                        provider: crate::router::PROVIDER_OPENAI,
+                    });
+                }
+                // Literal addresses bypass the resolver, so the URL check is
+                // the only opportunity to refuse them.
+                if let Err(denied) = crate::egress::global().check_url(&url) {
+                    return Err(LlmError::EgressRefused {
+                        provider: crate::router::PROVIDER_OPENAI,
+                        detail: denied.to_string(),
+                    });
+                }
 
-            // An endpoint written as a literal address never reaches a
-            // resolver, so the URL carries the only chance to refuse one.
-            if let Err(denied) = crate::egress::global().check_url(&url) {
-                return Err(LlmError::EgressRefused {
-                    provider: crate::router::PROVIDER_OPENAI,
-                    detail: denied.to_string(),
-                });
-            }
+                let weight = crate::inflight::request_bytes(&request);
+                // Take the tenant ceiling first. A call waiting for its
+                // tenant's capacity holds none of the process-wide budget.
+                let _tenant_slot = match tenant_gate {
+                    Some(gate) => Some(gate.enter_call(weight).await),
+                    None => None,
+                };
+                // Admission charges bytes against the machine's budget
+                // independently of call count. Parking applies backpressure:
+                // the durable queue retains deferred work. The request
+                // deadline bounds both the tenant wait and the byte wait.
+                let _admitted = crate::admission::global().admit_bytes(weight).await;
+                let call = ChatCall { http, url, api_key };
+                let mut body = OpenAIRequestBody::from(&request);
+                // Ask for every feature the model has yet to refuse and drop
+                // only the features it refuses on this call. Pass any other
+                // 400 response through unchanged.
+                let negotiated =
+                    negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
+                let resp = negotiated.response;
 
-            // Every line below runs on the provider runtime, not on the
-            // caller's executor, which is a glommio shard thread with no Tokio
-            // reactor. See `providers::runtime`.
-            run_on_provider_runtime(
-                async move {
-                    // The request asks for every feature this model has not
-                    // already refused, and gives up exactly what it refuses
-                    // now. A 400 about anything else is returned unchanged.
-                    let call = ChatCall {
-                        http,
-                        url,
-                        api_key,
-                        timeout,
-                    };
-                    let mut body = body;
-                    let negotiated =
-                        negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
-                    let resp = negotiated.response;
+                let status = resp.status();
+                if status == 401 || status == 403 {
+                    return Err(LlmError::Auth {
+                        provider: crate::router::PROVIDER_OPENAI,
+                    });
+                }
+                if status == 429 {
+                    let retry_after_ms = parse_retry_after(resp.headers());
+                    return Err(LlmError::RateLimit { retry_after_ms });
+                }
+                if !status.is_success() {
+                    let message = resp.text().await.unwrap_or_default();
+                    return Err(LlmError::ProviderError {
+                        status: status.as_u16(),
+                        message,
+                    });
+                }
 
-                    let status = resp.status();
-                    if status == 401 || status == 403 {
-                        return Err(LlmError::Auth {
-                            provider: crate::router::PROVIDER_OPENAI,
-                        });
-                    }
-                    if status == 429 {
-                        let retry_after_ms = parse_retry_after(resp.headers());
-                        return Err(LlmError::RateLimit { retry_after_ms });
-                    }
-                    if !status.is_success() {
-                        let message = resp.text().await.unwrap_or_default();
-                        return Err(LlmError::ProviderError {
-                            status: status.as_u16(),
-                            message,
-                        });
-                    }
+                let payload: OpenAIResponseBody =
+                    resp.json()
+                        .await
+                        .map_err(|e| LlmError::OutputDecodeFailed {
+                            reason: format!("openai response JSON decode: {e}"),
+                        })?;
 
-                    let payload: OpenAIResponseBody =
-                        resp.json()
-                            .await
-                            .map_err(|e| LlmError::OutputDecodeFailed {
-                                reason: format!("openai response JSON decode: {e}"),
-                            })?;
-
-                    decode_openai_response(payload, &request, negotiated.relaxed)
-                },
-                || LlmError::ProviderRuntimeUnavailable,
-                |e| LlmError::RequestTaskFailed {
-                    reason: format!("openai completion task failed: {e}"),
-                },
-            )
-            .await
-        })
+                decode_openai_response(payload, &request, negotiated.relaxed)
+            },
+            || LlmError::Timeout,
+            || LlmError::ProviderRuntimeUnavailable,
+            |e| LlmError::RequestTaskFailed {
+                reason: format!("openai completion task failed: {e}"),
+            },
+        ))
     }
 
     fn model(&self) -> &str {
@@ -244,7 +248,6 @@ struct ChatCall {
     http: reqwest::Client,
     url: String,
     api_key: String,
-    timeout: std::time::Duration,
 }
 
 impl Negotiator for ChatCall {
@@ -260,18 +263,14 @@ impl Negotiator for ChatCall {
 
     fn send<'a>(&'a self, body: &'a OpenAIRequestBody) -> SendFuture<'a> {
         Box::pin(async move {
-            tokio::time::timeout(
-                self.timeout,
-                self.http
-                    .post(&self.url)
-                    .bearer_auth(&self.api_key)
-                    .header("content-type", "application/json")
-                    .json(body)
-                    .send(),
-            )
-            .await
-            .map_err(|_| LlmError::Timeout)?
-            .map_err(LlmError::from)
+            self.http
+                .post(&self.url)
+                .bearer_auth(&self.api_key)
+                .header("content-type", "application/json")
+                .json(body)
+                .send()
+                .await
+                .map_err(LlmError::from)
         })
     }
 

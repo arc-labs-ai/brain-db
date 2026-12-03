@@ -244,8 +244,8 @@ impl WorkerConfig {
             // Extraction is heavier than HNSW knn (pattern + classifier
             // inference + LLM round-trip). 1s tick + 32-memory batch
             // gives the pipeline room to amortise LLM latency without
-            // blocking the scheduler. max_runtime=5s caps a stuck LLM
-            // call from monopolising the lane.
+            // blocking the scheduler. The 5s cycle budget bounds HyPE
+            // provider calls and stops new batches from launching.
             WorkerKind::Extractor => (true, Duration::from_secs(1), 32, 5_000),
             // Temporal-edge derivation is one redb point-lookup per
             // enqueue. Cheap; tick at 100ms to keep encode→edge

@@ -1579,6 +1579,40 @@ fn emit_extractor_metrics(out: &mut String, shards: &[ShardHandle]) {
 
     emit_header(
         out,
+        "brain_extractor_hype_deadline_deferrals_total",
+        "HyPE calls deferred because the remaining extractor cycle budget was below the minimum.",
+        "counter",
+    );
+    for shard in shards {
+        if let Some(m) = shard.extractor_metrics() {
+            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+            let _ = writeln!(
+                out,
+                "brain_extractor_hype_deadline_deferrals_total{labels} {}",
+                m.snapshot().hype_deadline_deferrals_total
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_extractor_hype_deadline_timeouts_total",
+        "HyPE calls timed out by the extractor cycle deadline.",
+        "counter",
+    );
+    for shard in shards {
+        if let Some(m) = shard.extractor_metrics() {
+            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+            let _ = writeln!(
+                out,
+                "brain_extractor_hype_deadline_timeouts_total{labels} {}",
+                m.snapshot().hype_deadline_timeouts_total
+            );
+        }
+    }
+
+    emit_header(
+        out,
         "brain_extractor_apply_dropped_total",
         "Real extracted items the apply pass could not persist, by reason. Any nonzero value is signal loss.",
         "counter",

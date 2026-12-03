@@ -139,59 +139,53 @@ impl EmbedTransport for ReqwestTransport {
         let provider = self.provider;
         let auth_header = self.auth.header;
         let auth_value = self.auth.render(&request.api_key);
-        Box::pin(async move {
-            // An endpoint written as a literal address never reaches a
-            // resolver, so the URL carries the only chance to refuse one.
-            if let Err(denied) = crate::egress::global().check_url(&request.url) {
-                return Err(EmbedError::ProviderTransport {
-                    provider,
-                    detail: denied.to_string(),
-                });
-            }
-            run_on_provider_runtime(
-                async move {
-                    // The whole exchange happens inside the spawned task: a
-                    // `reqwest::Response` holds a connection owned by the
-                    // runtime that created it, so only the finished, owned
-                    // bytes may cross back.
-                    let response = tokio::time::timeout(
-                        request.timeout,
-                        http.post(&request.url)
-                            .header(auth_header, auth_value)
-                            .header("content-type", "application/json")
-                            .body(request.body)
-                            .send(),
-                    )
+        // The whole exchange runs on the provider runtime. A reqwest::Response
+        // holds a connection owned by the runtime that created it.
+        Box::pin(run_on_provider_runtime(
+            request.timeout,
+            async move {
+                // Literal addresses bypass the resolver, so the URL check is
+                // the only opportunity to refuse them.
+                if let Err(denied) = crate::egress::global().check_url(&request.url) {
+                    return Err(EmbedError::ProviderTransport {
+                        provider,
+                        detail: denied.to_string(),
+                    });
+                }
+                let response = http
+                    .post(&request.url)
+                    .header(auth_header, auth_value)
+                    .header("content-type", "application/json")
+                    .body(request.body)
+                    .send()
                     .await
-                    .map_err(|_| EmbedError::ProviderTimeout { provider })?
                     .map_err(|e| EmbedError::ProviderTransport {
                         provider,
                         detail: e.to_string(),
                     })?;
-                    let status = response.status().as_u16();
-                    let retry_after_ms = parse_retry_after(response.headers());
-                    let body = response
-                        .bytes()
-                        .await
-                        .map_err(|e| EmbedError::ProviderTransport {
-                            provider,
-                            detail: e.to_string(),
-                        })?
-                        .to_vec();
-                    Ok(EmbedHttpResponse {
-                        status,
-                        retry_after_ms,
-                        body,
-                    })
-                },
-                || EmbedError::ProviderRuntimeUnavailable { provider },
-                |e| EmbedError::ProviderTransport {
-                    provider,
-                    detail: format!("embedding request task failed: {e}"),
-                },
-            )
-            .await
-        })
+                let status = response.status().as_u16();
+                let retry_after_ms = parse_retry_after(response.headers());
+                let body = response
+                    .bytes()
+                    .await
+                    .map_err(|e| EmbedError::ProviderTransport {
+                        provider,
+                        detail: e.to_string(),
+                    })?
+                    .to_vec();
+                Ok(EmbedHttpResponse {
+                    status,
+                    retry_after_ms,
+                    body,
+                })
+            },
+            move || EmbedError::ProviderTimeout { provider },
+            || EmbedError::ProviderRuntimeUnavailable { provider },
+            |e| EmbedError::ProviderTransport {
+                provider,
+                detail: format!("embedding request task failed: {e}"),
+            },
+        ))
     }
 }
 
