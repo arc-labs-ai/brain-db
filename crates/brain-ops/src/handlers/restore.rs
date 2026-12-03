@@ -137,10 +137,14 @@ pub async fn handle_admin_restore(
         at_unix_nanos: now_unix_nanos,
     };
     let write = Write::single(WriteId::new(), space_id, phase).with_namespace(namespace_id);
+    // Hold the fence from submit through the ack to exclude cleanup during the RESTORE commit.
+    let fence = ctx.hype_cleanup().restore_fence().await;
     let ack = real_writer
         .submit(write)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
+
+    drop(fence);
 
     match ack.single_phase() {
         PhaseAck::MemoryRestored {

@@ -560,7 +560,7 @@ pub async fn handle_txn_commit(
 ) -> Result<TxnCommitResponse, OpError> {
     let store = &*ctx.txn_store;
 
-    let (buffer, started_at, delegated) =
+    let (mut buffer, started_at, delegated) =
         match store.claim_for_commit(req.txn_id, ctx.caller_connection_id)? {
             CommitClaim::Replay(resp) => return Ok(resp),
             CommitClaim::Claimed {
@@ -657,7 +657,6 @@ pub async fn handle_txn_commit(
                 })
                 .await;
         }
-        crate::handlers::hype_vectors::delete_hype_vectors(ctx, *memory_id);
     }
 
     let committed_at = now_unix_nanos();
@@ -670,11 +669,18 @@ pub async fn handle_txn_commit(
     )?;
     let _ = started_at; // reserved for future logging
 
-    Ok(TxnCommitResponse {
+    let response = TxnCommitResponse {
         txn_id: req.txn_id,
         committed_at_unix_nanos: committed_at,
         operations_applied: ops_applied,
-    })
+    };
+    let tombstoned = std::mem::take(&mut buffer.tombstoned);
+    drop(buffer);
+    drop(hard_forgotten);
+    for memory_id in tombstoned {
+        crate::handlers::hype_vectors::delete_hype_vectors(ctx, memory_id).await;
+    }
+    Ok(response)
 }
 
 pub async fn handle_txn_abort(

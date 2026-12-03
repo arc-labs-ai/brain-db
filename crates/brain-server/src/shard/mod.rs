@@ -4592,6 +4592,12 @@ pub fn spawn_shard(
                 )
                 .with_shard_count(total_shards_for_ops),
             );
+            if let Err(error) = ops.hype_cleanup().ready() {
+                let _ = shard_ready_tx.send(Err(ShardError::Spawn(format!(
+                    "HyPE cleanup blocking pool: {error}"
+                ))));
+                return;
+            }
 
             // Spawn the per-shard fanout task: drains the in-process
             // broadcast EventBus (`ops.events`) into the cross-shard

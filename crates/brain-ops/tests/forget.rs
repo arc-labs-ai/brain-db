@@ -9,6 +9,8 @@
 
 use std::sync::Arc;
 
+use tracing::Instrument;
+
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, PendingCapacity, SharedHnsw, Writer};
 use brain_metadata::MetadataDb;
@@ -16,8 +18,12 @@ use brain_ops::index::text_indexer::{MemoryTextDispatcher, MemoryTextOp};
 use brain_ops::test_support::{run_in_glommio, single_body};
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
-use brain_protocol::envelope::request::{EncodeRequest, ForgetMode, ForgetRequest, RequestBody};
-use brain_protocol::envelope::response::{EncodeResponse, ForgetResponse, ResponseBody};
+use brain_protocol::envelope::request::{
+    EncodeRequest, ForgetMode, ForgetRequest, RequestBody, TxnBeginRequest, TxnCommitRequest,
+};
+use brain_protocol::envelope::response::{
+    EncodeResponse, ForgetResponse, ResponseBody, TxnCommitResponse,
+};
 
 // ---------------------------------------------------------------------------
 // Mock dispatcher.
@@ -362,6 +368,268 @@ fn forget_pending_capacity_refusal_keeps_search_aids() {
         ));
         assert!(!has_hype_vectors(&fix, memory_id));
     })
+}
+
+async fn hold_aid_writer(
+    fix: &Fixture,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    tokio::sync::oneshot::Receiver<bool>,
+    std::thread::JoinHandle<()>,
+) {
+    let store = fix.ctx.executor.tenant_store().unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let span = tracing::Span::current();
+    let holder = std::thread::spawn(move || {
+        let _entered = span.enter();
+        let txn = store.aids().unwrap().write_txn().unwrap();
+        ready_tx.send(()).unwrap();
+        let released = release_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        drop(txn);
+        let _ = done_tx.send(released);
+    });
+    ready_rx.await.unwrap();
+    (release_tx, done_rx, holder)
+}
+
+async fn dispatch_forget(ctx: OpsContext, memory_id: u128, request_id: [u8; 16]) {
+    let response = unwrap_forget_resp(
+        dispatch(
+            RequestBody::Forget(forget_req(memory_id, request_id)),
+            brain_ops::RequestCaller::for_tests(),
+            &ctx,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(response.memory_id, memory_id);
+    assert!(!response.was_already_forgotten);
+}
+
+fn memory_row(fix: &Fixture, memory_id: u128) -> brain_metadata::tables::memory::MemoryMetadata {
+    let id = brain_core::MemoryId::from(memory_id);
+    let store = brain_ops::test_support::store_of_memory(&fix.ctx, id);
+    let rtxn = store.read_txn().unwrap();
+    let table = rtxn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .unwrap();
+    let row = table.get(id.to_be_bytes()).unwrap().unwrap();
+    row.value()
+}
+
+#[test]
+fn forget_hype_saturation_waits_for_admission() {
+    let holders = run_in_glommio(|| async {
+        let mut holders = Vec::new();
+        for other_slots in [1, 64] {
+            let mut fix = build_fixture();
+            let first = encode(&fix, [70; 16], "first HyPE owner").await;
+            let second = encode(&fix, [71; 16], "second HyPE owner").await;
+            let other = encode(&fix, [72; 16], "unrelated HyPE owner").await;
+            seed_hype_vectors(&fix, first, 2);
+            seed_hype_vectors(&fix, second, 2);
+            seed_hype_vectors(&fix, other, other_slots);
+
+            let (lexical, lexical_rx) = MemoryTextDispatcher::channel(2);
+            fix.ctx = fix.ctx.with_memory_text_dispatcher(Some(Arc::new(lexical)));
+            let failures_before = fix.ctx.hype_cleanup().failures();
+            let (release, done, holder) = hold_aid_writer(&fix).await;
+
+            let first_task = glommio::spawn_local(
+                dispatch_forget(fix.ctx.clone(), first, [73; 16]).in_current_span(),
+            );
+            assert!(matches!(
+                lexical_rx.recv_async().await.unwrap(),
+                MemoryTextOp::Forget { id, .. } if id.raw() == first
+            ));
+            let second_task = glommio::spawn_local(
+                dispatch_forget(fix.ctx.clone(), second, [74; 16]).in_current_span(),
+            );
+            let mut second_task = std::pin::pin!(second_task);
+            assert!(matches!(
+                lexical_rx.recv_async().await.unwrap(),
+                MemoryTextOp::Forget { id, .. } if id.raw() == second
+            ));
+            assert!(futures_lite::future::poll_once(second_task.as_mut())
+                .await
+                .is_none());
+            assert!(!memory_row(&fix, second).is_active());
+            assert_eq!(fix.ctx.hype_cleanup().failures(), failures_before);
+            assert!(has_hype_vectors(&fix, first));
+            assert!(has_hype_vectors(&fix, second));
+
+            release.send(()).unwrap();
+            assert!(done.await.unwrap());
+            holders.push(holder);
+            first_task.await;
+            second_task.await;
+            assert!(!has_hype_vectors(&fix, first));
+            assert!(!has_hype_vectors(&fix, second));
+            assert!(has_hype_vectors(&fix, other));
+            assert_eq!(fix.ctx.hype_cleanup().failures(), failures_before);
+            assert!(lexical_rx.is_empty());
+        }
+        holders
+    });
+    for holder in holders {
+        holder.join().unwrap();
+    }
+}
+
+#[test]
+fn forget_txn_commit_waits_for_admission_and_replay_returns_cached_response() {
+    async fn commit(
+        ctx: &OpsContext,
+        txn_id: [u8; 16],
+        caller: brain_ops::RequestCaller,
+    ) -> TxnCommitResponse {
+        let outcome = dispatch(
+            RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+            caller,
+            ctx,
+        )
+        .await
+        .unwrap();
+        match single_body(outcome) {
+            ResponseBody::TxnCommit(response) => response,
+            other => panic!("expected TxnCommit response, got {other:?}"),
+        }
+    }
+
+    let holder = run_in_glommio(|| async {
+        let mut fix = build_fixture();
+        let first = encode(&fix, [77; 16], "HyPE worker owner").await;
+        let buffered = encode(&fix, [78; 16], "buffered HyPE owner").await;
+        seed_hype_vectors(&fix, first, 2);
+        seed_hype_vectors(&fix, buffered, 2);
+        let (lexical, lexical_rx) = MemoryTextDispatcher::channel(2);
+        fix.ctx = fix.ctx.with_memory_text_dispatcher(Some(Arc::new(lexical)));
+        let failures_before = fix.ctx.hype_cleanup().failures();
+        let (release, done, holder) = hold_aid_writer(&fix).await;
+        let first_task = glommio::spawn_local(
+            dispatch_forget(fix.ctx.clone(), first, [79; 16]).in_current_span(),
+        );
+        assert!(matches!(
+            lexical_rx.recv_async().await.unwrap(),
+            MemoryTextOp::Forget { id, .. } if id.raw() == first
+        ));
+
+        let txn_id = [80; 16];
+        let caller = brain_ops::RequestCaller::for_tests().with_session_id([82; 16]);
+        let begin = dispatch(
+            RequestBody::TxnBegin(TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 60,
+                act_as: None,
+            }),
+            caller.clone(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(single_body(begin), ResponseBody::TxnBegin(_)));
+
+        let mut request = forget_req(buffered, [81; 16]);
+        request.txn_id = Some(txn_id);
+        let forget = unwrap_forget_resp(
+            dispatch(RequestBody::Forget(request), caller.clone(), &fix.ctx)
+                .await
+                .unwrap(),
+        );
+        assert!(!forget.was_already_forgotten);
+        assert!(memory_row(&fix, buffered).is_active());
+
+        let ctx = fix.ctx.clone();
+        let primary_caller = caller.clone();
+        let primary = glommio::spawn_local(
+            async move { commit(&ctx, txn_id, primary_caller).await }.in_current_span(),
+        );
+        let mut primary = std::pin::pin!(primary);
+        assert!(matches!(
+            lexical_rx.recv_async().await.unwrap(),
+            MemoryTextOp::Forget { id, .. } if id.raw() == buffered
+        ));
+        let replay = commit(&fix.ctx, txn_id, caller).await;
+        assert_eq!(replay.txn_id, txn_id);
+        assert_eq!(replay.operations_applied, 1);
+        assert!(lexical_rx.is_empty());
+        assert!(futures_lite::future::poll_once(primary.as_mut())
+            .await
+            .is_none());
+        assert!(has_hype_vectors(&fix, buffered));
+
+        release.send(()).unwrap();
+        assert!(done.await.unwrap());
+        first_task.await;
+        let response = primary.await;
+        assert_eq!(response.txn_id, replay.txn_id);
+        assert_eq!(
+            response.committed_at_unix_nanos,
+            replay.committed_at_unix_nanos
+        );
+        assert_eq!(response.operations_applied, replay.operations_applied);
+        assert!(!memory_row(&fix, buffered).is_active());
+        assert!(!has_hype_vectors(&fix, first));
+        assert!(!has_hype_vectors(&fix, buffered));
+        assert_eq!(fix.ctx.hype_cleanup().failures(), failures_before);
+        assert!(lexical_rx.is_empty());
+        holder
+    });
+    holder.join().unwrap();
+}
+
+#[test]
+fn forget_then_restore_race_keeps_restored_aids() {
+    let holder = run_in_glommio(|| async {
+        let mut fix = build_fixture();
+        let memory_id = encode(&fix, [75; 16], "restore HyPE owner").await;
+        seed_hype_vectors(&fix, memory_id, 2);
+        let (lexical, lexical_rx) = MemoryTextDispatcher::channel(1);
+        fix.ctx = fix.ctx.with_memory_text_dispatcher(Some(Arc::new(lexical)));
+        let failures_before = fix.ctx.hype_cleanup().failures();
+        let (release, done, holder) = hold_aid_writer(&fix).await;
+
+        let forget = glommio::spawn_local(
+            dispatch_forget(fix.ctx.clone(), memory_id, [76; 16]).in_current_span(),
+        );
+        assert!(matches!(
+            lexical_rx.recv_async().await.unwrap(),
+            MemoryTextOp::Forget { id, .. } if id.raw() == memory_id
+        ));
+        let row = memory_row(&fix, memory_id);
+        assert!(!row.is_active());
+        let mut restore = std::pin::pin!(brain_ops::handle_admin_restore(
+            &fix.ctx,
+            brain_core::MemoryId::from(memory_id),
+            brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE,
+            1,
+            row.tombstoned_at_unix_nanos.unwrap(),
+        ));
+        let early_ack = futures_lite::future::race(async { Some(restore.as_mut().await) }, async {
+            glommio::timer::sleep(std::time::Duration::from_millis(50)).await;
+            None
+        })
+        .await;
+        assert!(early_ack.is_none());
+        assert!(!memory_row(&fix, memory_id).is_active());
+
+        release.send(()).unwrap();
+        assert!(done.await.unwrap());
+        forget.await;
+        assert_eq!(
+            restore.await.unwrap(),
+            brain_ops::AdminRestoreOutcome::Restored
+        );
+        assert!(memory_row(&fix, memory_id).is_active());
+        assert!(!has_hype_vectors(&fix, memory_id));
+        assert_eq!(fix.ctx.hype_cleanup().failures(), failures_before);
+        holder
+    });
+    holder.join().unwrap();
 }
 
 // ---------------------------------------------------------------------------

@@ -27,6 +27,7 @@ use parking_lot::{Mutex, RwLock};
 use crate::embed_credential::{
     EmbedKeyProbe, EmbedProviderRegistry, NoEmbedCredentialPolicy, TenantEmbedderResolver,
 };
+use crate::handlers::HypeCleanup;
 use crate::index::text_indexer::{MemoryTextDispatcher, StatementTextDispatcher};
 use crate::metrics::{QueryMetrics, RetrieverMetrics};
 use crate::state::access_buffer::AccessBuffer;
@@ -98,6 +99,7 @@ impl CrossEncoderSlot {
 
 #[derive(Clone)]
 pub struct OpsContext {
+    hype_cleanup: Arc<HypeCleanup>,
     /// Inner executor context — embedder, index, metadata, writer.
     /// Handlers borrow this to call brain-planner's `execute_*`.
     pub executor: ExecutorContext,
@@ -306,6 +308,11 @@ pub struct OpsContext {
 }
 
 impl OpsContext {
+    /// Returns the shard's cleanup worker, shared by all clones of this context.
+    pub fn hype_cleanup(&self) -> &HypeCleanup {
+        &self.hype_cleanup
+    }
+
     /// Whether this request's writes land in the namespace's reserved
     /// knowledge space ([`brain_metadata::knowledge_space`]).
     ///
@@ -370,6 +377,7 @@ impl OpsContext {
         let subscriptions = Arc::new(SubscriptionRegistry::new(events.clone()));
         Self {
             executor,
+            hype_cleanup: Arc::new(HypeCleanup::new()),
             caller_connection_id: [0u8; 16],
             caller_trust_tier: brain_core::TrustTier::Observed,
             caller_writer_channel: brain_core::WriterChannel::first_party(0),

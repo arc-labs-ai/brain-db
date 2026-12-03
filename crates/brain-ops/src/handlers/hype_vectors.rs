@@ -1,97 +1,232 @@
-//! Teardown of the HyPE question-vectors a memory owns.
-//!
-//! A memory's hypothetical-question vectors outlive the memory unless
-//! something removes them: the rows in §2's `aids.cache` are what the in-RAM
-//! HyPE HNSW is rebuilt from at boot, so a memory whose rows survive keeps
-//! coming back as a probe target after it is gone. Two paths retire a
-//! memory and both run this teardown: the non-transactional FORGET and
-//! the TXN_COMMIT replay of a buffered forget. The slot-reclaim worker
-//! runs the same delete itself at grace expiry, as a backstop. The delete
-//! is idempotent, so a memory whose rows are already gone is a no-op.
-//!
-//! The teardown runs in the AID CACHE's own transaction, not the row store's,
-//! because the aids are a different file now. A store with no cache attached
-//! has nothing to tear down.
+//! Aid-cache HyPE rows supply the boot rebuild of the in-memory HyPE HNSW.
+//! Surviving rows can keep a forgotten memory eligible as a probe target
+//! while its metadata row remains.
+//! FORGET and TXN_COMMIT's buffered forgets run this cleanup. The slot-reclaim
+//! worker deletes the same rows at grace expiry. Deletion is idempotent.
+//! A store without an aid cache has nothing to remove.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use brain_core::MemoryId;
+use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::{AidsCache, AidsCacheError, HypeOpError, MetadataDb, MetadataDbError};
+use tokio::sync::{oneshot, Semaphore};
 
 use crate::context::OpsContext;
 
-/// Remove every HyPE question-vector row owned by `memory_id` in a
-/// dedicated write transaction. Idempotent: `hype_vectors_delete_memory`
-/// returns 0 when the memory owns none, so a double-forget (or the
-/// slot-reclaim backstop) is a harmless no-op. Best-effort: a redb error
-/// is logged, not propagated — FORGET is lenient and the reclaim worker
-/// re-runs this at grace.
-pub(super) fn delete_hype_vectors(ctx: &OpsContext, memory_id: MemoryId) {
-    let store = match ctx.executor.tenant_store() {
-        Ok(store) => store,
-        Err(e) => {
-            tracing::warn!(
-                target: "brain_ops::forget",
-                memory_id = ?memory_id,
-                error = %e,
-                "forget: HyPE vector delete could not resolve the store; leaving rows for reclaim",
-            );
-            return;
+/// One worker thread and one admission permit per shard. Cleanup waits
+/// asynchronously for admission. Each waiting FORGET or TXN_COMMIT occupies
+/// one request slot, so each connection's in-flight request limit
+/// (`max_requests_in_flight`) bounds its waiting cleanups.
+pub struct HypeCleanup {
+    pool: Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>,
+    admission: Arc<Semaphore>,
+    failures: AtomicU64,
+    #[cfg(test)]
+    fail_next_aid_write: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Excludes HyPE cleanup while held across a RESTORE commit.
+pub struct RestoreFence {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum DeleteError {
+    #[error("could not resolve tenant store: {0}")]
+    Store(#[source] MetadataDbError),
+    #[error("HyPE cleanup worker unavailable: {0}")]
+    Unavailable(String),
+    #[error("HyPE cleanup worker panicked")]
+    Panicked,
+    #[error("HyPE cleanup worker dropped its result: {0}")]
+    Stopped(#[source] oneshot::error::RecvError),
+    #[error("could not open aid write transaction: {0}")]
+    Begin(#[source] AidsCacheError),
+    #[error("could not open metadata read transaction: {0}")]
+    ReadMetadata(#[source] redb::TransactionError),
+    #[error("could not open memories table: {0}")]
+    OpenMemories(#[source] redb::TableError),
+    #[error("could not read memory row: {0}")]
+    ReadMemory(#[source] redb::StorageError),
+    #[error("could not delete HyPE rows: {0}")]
+    Delete(#[source] HypeOpError),
+    #[error("could not commit HyPE deletion: {0}")]
+    Commit(#[source] AidsCacheError),
+}
+
+impl Default for HypeCleanup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HypeCleanup {
+    pub fn new() -> Self {
+        Self {
+            pool: rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .thread_name(|_| "brain-hype-cleanup".into())
+                .build(),
+            admission: Arc::new(Semaphore::new(1)),
+            failures: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_next_aid_write: Arc::default(),
         }
-    };
-    // A cold cache holds no aid for this memory, so there is nothing to
-    // retire and nothing to report.
-    let Some(aids) = store.aids() else {
-        return;
-    };
-    let wtxn = match aids.write_txn() {
-        Ok(w) => w,
-        Err(e) => {
-            tracing::warn!(
-                target: "brain_ops::forget",
-                memory_id = ?memory_id,
-                error = %e,
-                "forget: HyPE vector delete write_txn failed; leaving rows for reclaim",
-            );
-            return;
+    }
+
+    #[cfg(test)]
+    fn fail_next_aid_write(&self) {
+        self.fail_next_aid_write.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns an error if the worker thread could not start. The shard must
+    /// refuse to boot on this error.
+    pub fn ready(&self) -> Result<(), &rayon::ThreadPoolBuildError> {
+        self.pool.as_ref().map(|_| ())
+    }
+
+    /// Counts reported worker and storage failures during cleanup.
+    pub fn failures(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+
+    /// Waits for any admitted delete to finish before RESTORE can commit.
+    /// A delete admitted after RESTORE commits skips the memory while it is ACTIVE.
+    pub async fn restore_fence(&self) -> RestoreFence {
+        RestoreFence {
+            _permit: self.acquire_admission().await,
         }
-    };
-    match brain_metadata::hype_vectors_delete_memory(&wtxn, memory_id) {
-        Ok(removed) => {
-            if let Err(e) = wtxn.commit() {
+    }
+
+    async fn acquire_admission(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.admission)
+            .acquire_owned()
+            .await
+            .expect("HyPE cleanup admission is never closed")
+    }
+
+    async fn run(
+        &self,
+        job: impl FnOnce() -> Result<usize, DeleteError> + Send + 'static,
+    ) -> Result<usize, DeleteError> {
+        let pool = self
+            .pool
+            .as_ref()
+            .map_err(|error| DeleteError::Unavailable(error.to_string()))?;
+        let permit = self.acquire_admission().await;
+        let (tx, rx) = oneshot::channel();
+        let span = tracing::Span::current();
+        pool.spawn(move || {
+            let _entered = span.enter();
+            let result = match catch_unwind(AssertUnwindSafe(job)) {
+                Ok(result) => result,
+                Err(_) => Err(DeleteError::Panicked),
+            };
+            drop(permit);
+            let _ = tx.send(result);
+        });
+        rx.await.map_err(DeleteError::Stopped)?
+    }
+
+    fn report(&self, memory_id: MemoryId, result: Result<usize, DeleteError>) {
+        match result {
+            Ok(0) => {}
+            Ok(removed) => tracing::debug!(
+                target: "brain_ops::forget",
+                memory_id = %format_args!("{:032x}", memory_id.raw()),
+                removed,
+                "removed HyPE question-vectors",
+            ),
+            Err(error) => {
+                self.failures.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     target: "brain_ops::forget",
-                    memory_id = ?memory_id,
-                    error = %e,
-                    "forget: HyPE vector delete commit failed; leaving rows for reclaim",
-                );
-            } else if removed > 0 {
-                tracing::debug!(
-                    target: "brain_ops::forget",
-                    memory_id = ?memory_id,
-                    removed,
-                    "forget: removed HyPE question-vectors",
+                    memory_id = %format_args!("{:032x}", memory_id.raw()),
+                    %error,
+                    "HyPE question-vector cleanup failed",
                 );
             }
         }
-        Err(e) => {
-            tracing::warn!(
-                target: "brain_ops::forget",
-                memory_id = ?memory_id,
-                error = %e,
-                "forget: HyPE vector delete failed; leaving rows for reclaim",
-            );
+    }
+}
+
+/// Deletes aids on the worker only while the memory's metadata row exists
+/// with ACTIVE clear. An active or missing memory is a successful skip.
+/// The FORGET response is independent of the cleanup result. Each reported
+/// failure increments the failure counter and emits one WARN.
+pub async fn delete_hype_vectors(ctx: &OpsContext, memory_id: MemoryId) {
+    let cleanup = ctx.hype_cleanup();
+    let result = match ctx.executor.tenant_store() {
+        Ok(store) if store.aids().is_none() => Ok(0),
+        Ok(store) => {
+            #[cfg(test)]
+            let fail_next_aid_write = Arc::clone(&cleanup.fail_next_aid_write);
+            cleanup
+                .run(move || {
+                    store.aids().map_or(Ok(0), |aids| {
+                        #[cfg(test)]
+                        if fail_next_aid_write.swap(false, Ordering::Relaxed) {
+                            return Err(DeleteError::Begin(AidsCacheError::Io {
+                                path: aids.path().to_path_buf(),
+                                source: std::io::Error::other("injected aid write failure"),
+                            }));
+                        }
+                        delete_rows(&store, aids, memory_id)
+                    })
+                })
+                .await
+        }
+        Err(error) => Err(DeleteError::Store(error)),
+    };
+    cleanup.report(memory_id, result);
+}
+
+fn delete_rows(
+    store: &MetadataDb,
+    aids: &AidsCache,
+    memory_id: MemoryId,
+) -> Result<usize, DeleteError> {
+    let wtxn = aids.write_txn().map_err(DeleteError::Begin)?;
+    {
+        let rtxn = store.read_txn().map_err(DeleteError::ReadMetadata)?;
+        let table = rtxn
+            .open_table(MEMORIES_TABLE)
+            .map_err(DeleteError::OpenMemories)?;
+        let Some(row) = table
+            .get(memory_id.to_be_bytes())
+            .map_err(DeleteError::ReadMemory)?
+        else {
+            return Ok(0);
+        };
+        if row.value().is_active() {
+            return Ok(0);
         }
     }
+    let removed = brain_metadata::hype_vectors_delete_memory(&wtxn, memory_id)
+        .map_err(DeleteError::Delete)?;
+    wtxn.commit().map_err(DeleteError::Commit)?;
+    Ok(removed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::{MemoryKind, SessionId, SpaceId, TrustTier};
     use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE;
-    use brain_metadata::{hype_vector_put, MetadataDb};
+    use brain_metadata::hype_vector_put;
+    use brain_metadata::tables::memory::{flags, MemoryMetadata};
     use brain_planner::SharedMetadataDb;
     use redb::ReadableTable;
-    use std::sync::Arc;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
 
     struct MockDispatcher;
     impl Dispatcher for MockDispatcher {
@@ -134,6 +269,37 @@ mod tests {
 
     fn mem(n: u128) -> MemoryId {
         MemoryId::from(n)
+    }
+
+    fn write_memory(metadata: &MetadataDb, row: &MemoryMetadata) {
+        let txn = metadata.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(row.memory_id().to_be_bytes(), row)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    fn seed_forgotten(metadata: &MetadataDb, id: MemoryId) -> MemoryMetadata {
+        let mut row = MemoryMetadata::new_active(
+            id,
+            id.namespace(),
+            SpaceId::NIL,
+            SessionId(0),
+            id.slot(),
+            id.version(),
+            None,
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0xAB; 16],
+            0.5,
+            0,
+            1,
+        );
+        row.flags = 0;
+        row.tombstoned_at_unix_nanos = Some(10);
+        write_memory(metadata, &row);
+        row
     }
 
     /// Seed `count` question vectors at slots `0..count`, each filled with a
@@ -188,11 +354,12 @@ mod tests {
     /// most memories never generate questions, and every FORGET calls this.
     #[test]
     fn memory_with_no_vectors_changes_nothing() {
-        let (_dir, ctx, metadata) = build_ctx();
+        let (_dir, _ctx, metadata) = build_ctx();
+        seed_forgotten(&metadata, mem(1));
         seed(&metadata, mem(2), 3);
         let before = total_rows(&metadata);
 
-        delete_hype_vectors(&ctx, mem(1));
+        delete_rows(&metadata, metadata.aids().unwrap(), mem(1)).unwrap();
 
         assert_eq!(rows_for(&metadata, mem(1)), 0);
         assert_eq!(
@@ -207,24 +374,52 @@ mod tests {
     /// hit would leave slots 1..n probing for a forgotten memory.
     #[test]
     fn every_slot_goes() {
-        let (_dir, ctx, metadata) = build_ctx();
+        let (_dir, _ctx, metadata) = build_ctx();
+        seed_forgotten(&metadata, mem(1));
         seed(&metadata, mem(1), 5);
         assert_eq!(rows_for(&metadata, mem(1)), 5);
 
-        delete_hype_vectors(&ctx, mem(1));
+        delete_rows(&metadata, metadata.aids().unwrap(), mem(1)).unwrap();
 
         assert_eq!(rows_for(&metadata, mem(1)), 0);
     }
 
-    /// The helper never reads MEMORIES_TABLE — it deletes by key prefix. An
-    /// id that was never encoded at all is the same no-op as an encoded
-    /// memory with no questions, which is what makes the TXN replay path
-    /// safe to call unconditionally.
     #[test]
     fn unknown_memory_id_is_a_no_op() {
-        let (_dir, ctx, metadata) = build_ctx();
-        delete_hype_vectors(&ctx, mem(0xDEAD_BEEF));
-        assert_eq!(total_rows(&metadata), 0);
+        let (_dir, _ctx, metadata) = build_ctx();
+        let id = mem(0xDEAD_BEEF);
+        seed(&metadata, id, 2);
+        assert_eq!(
+            delete_rows(&metadata, metadata.aids().unwrap(), id).unwrap(),
+            0
+        );
+        assert_eq!(rows_for(&metadata, id), 2);
+    }
+
+    #[test]
+    fn restore_fence_held_then_active_row_skips_delete() {
+        futures_lite::future::block_on(async {
+            let (_dir, ctx, metadata) = build_ctx();
+            let id = mem(1);
+            let mut row = seed_forgotten(&metadata, id);
+            seed(&metadata, id, 2);
+            let failures_before = ctx.hype_cleanup().failures();
+
+            let fence = ctx.hype_cleanup().restore_fence().await;
+            let mut delete = std::pin::pin!(delete_hype_vectors(&ctx, id));
+            assert!(futures_lite::future::poll_once(delete.as_mut())
+                .await
+                .is_none());
+
+            row.flags |= flags::ACTIVE;
+            row.tombstoned_at_unix_nanos = None;
+            write_memory(&metadata, &row);
+            drop(fence);
+
+            delete.await;
+            assert_eq!(rows_for(&metadata, id), 2);
+            assert_eq!(ctx.hype_cleanup().failures(), failures_before);
+        });
     }
 
     /// Idempotent by contract: the non-txn FORGET, the TXN commit replay
@@ -232,12 +427,13 @@ mod tests {
     /// memory, and the second and third runs must be harmless.
     #[test]
     fn deleting_twice_is_idempotent() {
-        let (_dir, ctx, metadata) = build_ctx();
+        let (_dir, _ctx, metadata) = build_ctx();
+        seed_forgotten(&metadata, mem(1));
         seed(&metadata, mem(1), 3);
         seed(&metadata, mem(2), 2);
 
-        delete_hype_vectors(&ctx, mem(1));
-        delete_hype_vectors(&ctx, mem(1));
+        delete_rows(&metadata, metadata.aids().unwrap(), mem(1)).unwrap();
+        delete_rows(&metadata, metadata.aids().unwrap(), mem(1)).unwrap();
 
         assert_eq!(rows_for(&metadata, mem(1)), 0);
         assert_eq!(
@@ -253,12 +449,13 @@ mod tests {
     /// neighbouring ids on both sides of the target to pin the bound.
     #[test]
     fn neighbouring_memories_keep_their_vectors() {
-        let (_dir, ctx, metadata) = build_ctx();
+        let (_dir, _ctx, metadata) = build_ctx();
+        seed_forgotten(&metadata, mem(2));
         seed(&metadata, mem(1), 2);
         seed(&metadata, mem(2), 4);
         seed(&metadata, mem(3), 2);
 
-        delete_hype_vectors(&ctx, mem(2));
+        delete_rows(&metadata, metadata.aids().unwrap(), mem(2)).unwrap();
 
         assert_eq!(rows_for(&metadata, mem(2)), 0);
         assert_eq!(rows_for(&metadata, mem(1)), 2, "lower neighbour intact");
@@ -271,7 +468,8 @@ mod tests {
     /// the handful of questions HyPE generates in practice.
     #[test]
     fn the_last_slot_is_inside_the_range() {
-        let (_dir, ctx, metadata) = build_ctx();
+        let (_dir, _ctx, metadata) = build_ctx();
+        seed_forgotten(&metadata, mem(1));
         {
             let aids = metadata
                 .aids()
@@ -283,8 +481,186 @@ mod tests {
         }
         assert_eq!(rows_for(&metadata, mem(1)), 2);
 
-        delete_hype_vectors(&ctx, mem(1));
+        delete_rows(&metadata, metadata.aids().unwrap(), mem(1)).unwrap();
 
         assert_eq!(rows_for(&metadata, mem(1)), 0);
+    }
+
+    #[test]
+    fn worker_panic_returns_typed_failure_and_releases_admission() {
+        let cleanup = HypeCleanup::new();
+        let result = futures_lite::future::block_on(cleanup.run(|| panic!("test job")));
+        assert!(matches!(result, Err(DeleteError::Panicked)));
+        cleanup.report(mem(1), result);
+        assert_eq!(cleanup.failures(), 1);
+        assert_eq!(
+            futures_lite::future::block_on(cleanup.run(|| Ok(7))).unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn committed_forget_survives_hype_failure_and_repairs_on_replay() {
+        use crate::test_support::{run_in_glommio, single_body};
+        use crate::{dispatch, RequestCaller};
+        use brain_protocol::envelope::request::{
+            EncodeRequest, ForgetMode, ForgetRequest, RequestBody,
+        };
+        use brain_protocol::envelope::response::ResponseBody;
+        use std::time::Duration;
+
+        run_in_glommio(|| async {
+            let (_dir, ctx, metadata) = build_ctx();
+            let caller = RequestCaller::for_tests();
+            let encode = RequestBody::Encode(EncodeRequest {
+                text: "memory with HyPE cleanup to retry".into(),
+                session_id: 42,
+                request_id: [1; 16],
+                txn_id: None,
+                occurred_at_unix_nanos: None,
+                act_as: None,
+                wait: brain_protocol::WaitMode::Ack,
+                allow_duplicates: false,
+            });
+            let ResponseBody::Encode(encoded) =
+                single_body(dispatch(encode, caller.clone(), &ctx).await.unwrap())
+            else {
+                panic!("expected ENCODE response");
+            };
+            let id = mem(encoded.memory_id);
+            let memory_row = || {
+                let txn = metadata.read_txn().unwrap();
+                let table = txn.open_table(MEMORIES_TABLE).unwrap();
+                let row = table.get(id.to_be_bytes()).unwrap().unwrap();
+                row.value()
+            };
+            assert!(memory_row().is_active());
+            seed(&metadata, id, 2);
+            assert_eq!(rows_for(&metadata, id), 2);
+
+            let request = ForgetRequest {
+                memory_id: id.raw(),
+                mode: ForgetMode::Soft,
+                request_id: [2; 16],
+                txn_id: None,
+                act_as: None,
+            };
+            let forget = || async {
+                let pending = dispatch(RequestBody::Forget(request.clone()), caller.clone(), &ctx);
+                let outcome = futures_lite::future::race(async { Some(pending.await) }, async {
+                    glommio::timer::sleep(Duration::from_secs(5)).await;
+                    None
+                })
+                .await
+                .expect("FORGET dispatch timed out")
+                .expect("FORGET dispatch failed");
+                let ResponseBody::Forget(response) = single_body(outcome) else {
+                    panic!("expected FORGET response");
+                };
+                response
+            };
+
+            let capture = ForgetWarnings::default();
+            let _subscriber = tracing::subscriber::set_default(capture.clone());
+            let cleanup = ctx.hype_cleanup();
+            let failures_before = cleanup.failures();
+            cleanup.fail_next_aid_write();
+
+            let committed = forget().await;
+            assert_eq!(committed.memory_id, id.raw());
+            assert!(!committed.was_already_forgotten);
+            assert_eq!(committed.edges_removed, 0);
+            let row = memory_row();
+            assert!(!row.is_active());
+            let tombstone = row.tombstoned_at_unix_nanos.expect("FORGET tombstone");
+            assert_eq!(rows_for(&metadata, id), 2);
+            assert_eq!(cleanup.failures(), failures_before + 1);
+            {
+                let warnings = capture.0.lock().unwrap();
+                assert_eq!(warnings.len(), 1);
+                assert_eq!(
+                    warnings[0]["message"],
+                    "HyPE question-vector cleanup failed"
+                );
+                assert_eq!(warnings[0]["memory_id"], format!("{:032x}", id.raw()));
+                let error = &warnings[0]["error"];
+                assert!(error.starts_with("could not open aid write transaction:"));
+                assert!(error.contains("injected aid write failure"));
+            }
+
+            assert_eq!(forget().await, committed);
+            let row = memory_row();
+            assert!(!row.is_active());
+            assert_eq!(row.tombstoned_at_unix_nanos, Some(tombstone));
+            assert_eq!(rows_for(&metadata, id), 0);
+            assert_eq!(cleanup.failures(), failures_before + 1);
+            assert_eq!(capture.0.lock().unwrap().len(), 1);
+        });
+    }
+
+    #[derive(Clone, Default)]
+    struct ForgetWarnings(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+    impl Subscriber for ForgetWarnings {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.is_event()
+                && metadata.target() == "brain_ops::forget"
+                && *metadata.level() == Level::WARN
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            struct Fields(BTreeMap<String, String>);
+
+            impl Visit for Fields {
+                fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                    self.0.insert(field.name().to_owned(), format!("{value:?}"));
+                }
+
+                fn record_str(&mut self, field: &Field, value: &str) {
+                    self.0.insert(field.name().to_owned(), value.to_owned());
+                }
+            }
+
+            let mut fields = Fields(BTreeMap::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[test]
+    fn dropping_awaiter_and_pool_drains_in_flight_job() {
+        use std::time::Duration;
+
+        let cleanup = HypeCleanup::new();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let mut job = Box::pin(cleanup.run(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            finished_tx.send(()).unwrap();
+            Ok(0)
+        }));
+
+        assert!(
+            futures_lite::future::block_on(futures_lite::future::poll_once(&mut job)).is_none()
+        );
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(job);
+        drop(cleanup);
+        release_tx.send(()).unwrap();
+        finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 }
