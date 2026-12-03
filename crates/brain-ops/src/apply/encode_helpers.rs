@@ -332,12 +332,15 @@ mod tests {
         let executor = ExecutorContext::new(
             Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
             shared,
-            metadata,
+            brain_planner::executor::context::NamespaceStores::new(
+                metadata,
+                dir.path().to_path_buf(),
+            )
+            .with_key_sources(Arc::new(
+                brain_planner::executor::context::FixtureKeySources,
+            )),
             Arc::new(NopWriter) as Arc<dyn WriterHandle>,
-        )
-        .with_key_sources(Arc::new(
-            brain_planner::executor::context::FixtureKeySources,
-        ));
+        );
         let ops = crate::test_support::ops_context_for_tests_owning_tempdir(executor);
         (dir, ops)
     }

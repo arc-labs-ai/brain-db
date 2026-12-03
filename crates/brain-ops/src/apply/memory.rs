@@ -340,6 +340,17 @@ pub fn apply_tombstone_memory(
                 RegistryError::SpaceKey(e) => ApplyError::Metadata(e.to_string()),
             },
         )?;
+        brain_metadata::registry::tombstone_session_memory(
+            wtxn,
+            namespace_id,
+            space_bytes,
+            ctx_raw,
+        )
+        .map_err(|e| match e {
+            RegistryError::Storage(e) => ApplyError::storage("registry tombstone", &e),
+            RegistryError::Table(e) => ApplyError::storage("registry tombstone", &e),
+            RegistryError::SpaceKey(e) => ApplyError::Metadata(e.to_string()),
+        })?;
     }
 
     // Remove the timeline-index entry — a tombstoned memory must not
@@ -489,6 +500,18 @@ pub fn apply_restore_memory(
             RegistryError::SpaceKey(e) => ApplyError::Metadata(e.to_string()),
         },
     )?;
+    brain_metadata::registry::restore_session_memory(
+        wtxn,
+        namespace_id,
+        space_bytes,
+        ctx_raw,
+        created_at,
+    )
+    .map_err(|e| match e {
+        RegistryError::Storage(e) => ApplyError::storage("registry restore", &e),
+        RegistryError::Table(e) => ApplyError::storage("registry restore", &e),
+        RegistryError::SpaceKey(e) => ApplyError::Metadata(e.to_string()),
+    })?;
 
     // Re-insert the timeline-index entry the tombstone removed so the
     // restored memory is once again a temporal predecessor.
@@ -1592,13 +1615,21 @@ mod tests {
         let id = MemoryId::pack(0, 1, 0);
         let space = SpaceId::new();
         let write = fresh_write_for(space);
-        let counts = || {
+        let assert_counts = |live, tombstoned, scanned| {
             let rtxn = db.read_txn().unwrap();
             let meta =
                 brain_metadata::space_get(&rtxn, write.namespace.raw(), space_id_bytes(space))
                     .unwrap()
                     .unwrap();
-            (meta.memory_count, meta.tombstone_count, meta.rows_scanned())
+            let session =
+                brain_metadata::session_get(&rtxn, write.namespace.raw(), space_id_bytes(space), 7)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                (meta.memory_count, meta.tombstone_count, meta.rows_scanned()),
+                (live, tombstoned, scanned)
+            );
+            assert_eq!(u64::from(session.memory_count), live);
         };
         {
             let wtxn = db.write_txn().unwrap();
@@ -1612,19 +1643,19 @@ mod tests {
             .unwrap();
             wtxn.commit().unwrap();
         }
-        assert_eq!(counts(), (1, 0, 1));
+        assert_counts(1, 0, 1);
 
         for _ in 0..2 {
             let wtxn = db.write_txn().unwrap();
             apply_tombstone_memory(&wtxn, &soft_tombstone(id), &write).unwrap();
             wtxn.commit().unwrap();
-            assert_eq!(counts(), (0, 1, 1));
+            assert_counts(0, 1, 1);
         }
         for _ in 0..2 {
             let wtxn = db.write_txn().unwrap();
             apply_restore_memory(&wtxn, &restore(id), &write).unwrap();
             wtxn.commit().unwrap();
-            assert_eq!(counts(), (1, 0, 1));
+            assert_counts(1, 0, 1);
         }
     }
 

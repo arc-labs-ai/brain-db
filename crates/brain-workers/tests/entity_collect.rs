@@ -979,7 +979,7 @@ fn the_worker_fails_the_cycle_and_names_the_scope_when_a_keyless_store_misses_th
         let executor = ExecutorContext::new(
             Arc::new(NoopDispatcher) as Arc<dyn Dispatcher>,
             hnsw,
-            shard,
+            brain_planner::executor::context::NamespaceStores::new(shard, dir.path().to_path_buf()),
             writer,
         );
         assert!(

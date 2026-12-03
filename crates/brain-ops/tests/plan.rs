@@ -10,22 +10,23 @@
 //! then created through `dispatch(RequestBody::Link(...))` so we
 //! exercise the real LINK code path end-to-end.
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_index::{IndexParams, SharedHnsw, SpaceVectorSource};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
-    EdgeKindWire, LinkRequest, PlanBudget, PlanRequest, PlanState, RequestBody,
+    EdgeKindWire, LinkRequest, ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
+    RequestBody,
 };
 use brain_protocol::envelope::response::{
-    PlanResponseFrame, PlanStatus as WirePlanStatus, PlanTraceDirection, ResponseBody,
-    TransitionKind,
+    PlanResponseFrame, PlanStatus as WirePlanStatus, PlanTraceDirection, ReasonStatus,
+    ResponseBody, TransitionKind,
 };
 use uuid::Uuid;
 
@@ -68,6 +69,14 @@ fn make_id(i: u64) -> MemoryId {
     MemoryId::from_be_bytes(b)
 }
 
+struct FrameReadPath;
+
+impl SpaceVectorSource for FrameReadPath {
+    fn vector_at(&self, _: u64, _: u32) -> Option<[f32; VECTOR_DIM]> {
+        None
+    }
+}
+
 async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let db_path = tempdir.path().join("metadata.redb");
@@ -84,7 +93,8 @@ async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) ->
         hnsw_writer,
         metadata.clone(),
         tempdir.path(),
-    );
+    )
+    .with_space_vectors(Rc::new(FrameReadPath));
     let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
     // Seed the memory rows the caller actually owns, into the store its
     // writes land in. A row stamped with another namespace is walled out of
@@ -279,6 +289,55 @@ fn plan_no_path_returns_no_path_status() {
         assert!(frame.steps.is_empty());
         assert_eq!(frame.plan_status, Some(WirePlanStatus::NoPathFound));
     })
+}
+
+#[test]
+fn unknown_session_returns_no_plan_path_and_an_empty_reason_base() {
+    run_in_glommio(|| async {
+        let fixture = build_fixture(0, &[]).await;
+        let mut plan = plan_request(MemoryId::from_raw(1), MemoryId::from_raw(2), 4);
+        plan.start = PlanState::ByText("release".into());
+        plan.goal = PlanState::ByText("customer handoff".into());
+        plan.session_filter = Some(vec![99]);
+        let caller = brain_ops::RequestCaller::for_tests();
+        let plan_frame = collect_plan_outcome(
+            dispatch(RequestBody::Plan(plan), caller, &fixture.ctx)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(plan_frame.plan_status, Some(WirePlanStatus::NoPathFound));
+        assert!(plan_frame.steps.is_empty());
+
+        let reason = ReasonRequest {
+            observation: ObservationInput::ByText("release".into()),
+            depth: 2,
+            confidence_threshold: 0.0,
+            session_filter: Some(vec![99]),
+            max_inferences: 5,
+            budget_wall_time_ms: 1_000,
+            request_id: None,
+            txn_id: None,
+            trace: true,
+            act_as: None,
+        };
+        let outcome = dispatch(
+            RequestBody::Reason(reason),
+            brain_ops::RequestCaller::for_tests(),
+            &fixture.ctx,
+        )
+        .await
+        .unwrap();
+        let DispatchOutcome::Stream(frames) = outcome else {
+            panic!("expected a REASON stream");
+        };
+        let Some(ResponseBody::Reason(terminal)) = frames.last() else {
+            panic!("expected the REASON terminal frame");
+        };
+        assert!(terminal.is_final);
+        assert_eq!(terminal.reason_status, Some(ReasonStatus::Complete));
+        assert!(terminal.inferences.is_empty());
+        assert!(terminal.trace.as_ref().unwrap().base.candidates.is_empty());
+    });
 }
 
 // ---------------------------------------------------------------------------

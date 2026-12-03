@@ -11,26 +11,18 @@
 //!
 //! **Single-writer:** `insert` takes `&mut self`.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use brain_core::MemoryId;
-use hnsw_rs::prelude::{DistCosine, Hnsw, Neighbour};
+use hnsw_rs::prelude::{DistCosine, Hnsw};
 use thiserror::Error;
 
 use crate::idmap::{IdMap, IdMapError};
 use crate::params::{IndexParams, IndexParamsError, DEFAULT_CAPACITY_HINT, MAX_LAYER, VECTOR_DIM};
 use crate::tombstones::TombstoneBitmap;
 
-/// Over-fetch multiplier for the per-search bailout loop. The graph
-/// returns at most `fetch_k` raw neighbours; tombstone + caller filters
-/// can drop some, so we over-fetch and escalate `ef` until we have `k`.
+/// First-pass candidate multiplier for filtered searches.
 const OVER_FACTOR: usize = 2;
-
-#[derive(Clone, Copy)]
-enum SearchPolicy {
-    GraphWide,
-    Bounded,
-}
 
 /// Per-shard HNSW over memory embeddings (full-precision, cosine).
 ///
@@ -40,6 +32,12 @@ pub struct HnswIndex {
     params: IndexParams,
     id_map: IdMap,
     tombstones: TombstoneBitmap,
+}
+
+#[derive(Default)]
+struct SearchWork {
+    admission_checks: usize,
+    traversals: usize,
 }
 
 #[derive(Debug, Error)]
@@ -124,8 +122,8 @@ impl HnswIndex {
     /// `[-1, 1]` with `1.0` being identical. The score is **exact** (no
     /// re-rank needed). Tombstoned and filtered-out ids are excluded.
     ///
-    /// `ef`: `None` uses `params.ef_search`; `Some` is clamped to
-    /// `[k, params.ef_search_max]`.
+    /// A search evaluates at most `ef_search_max` distinct candidates in
+    /// at most two traversals. `ef` sets the first pass's search width.
     #[must_use]
     pub fn search<F>(
         &self,
@@ -137,63 +135,35 @@ impl HnswIndex {
     where
         F: Fn(MemoryId) -> bool,
     {
-        self.search_with_policy(query, k, ef, filter, SearchPolicy::GraphWide)
+        self.search_with_work(query, k, ef, filter).0
     }
 
-    /// Search with a bounded published candidate window and beam.
-    /// Sparse scopes may return fewer than `k` hits.
-    #[must_use]
-    pub fn search_scoped<F>(
+    fn search_with_work<F>(
         &self,
         query: &[f32; VECTOR_DIM],
         k: usize,
         ef: Option<usize>,
         filter: F,
-    ) -> Vec<(MemoryId, f32)>
+    ) -> (Vec<(MemoryId, f32)>, SearchWork)
     where
         F: Fn(MemoryId) -> bool,
     {
-        self.search_with_policy(query, k, ef, filter, SearchPolicy::Bounded)
-    }
-
-    fn search_with_policy<F>(
-        &self,
-        query: &[f32; VECTOR_DIM],
-        k: usize,
-        ef: Option<usize>,
-        filter: F,
-        policy: SearchPolicy,
-    ) -> Vec<(MemoryId, f32)>
-    where
-        F: Fn(MemoryId) -> bool,
-    {
+        let mut work = SearchWork::default();
         if k == 0 || self.is_empty() {
-            return Vec::new();
+            return (Vec::new(), work);
         }
 
-        let total_nodes = self.len();
-        let (window_limit, beam_limit, result_capacity) = match policy {
-            SearchPolicy::GraphWide => (total_nodes, self.params.ef_search_max, k),
-            SearchPolicy::Bounded => {
-                let ceiling = total_nodes.min(self.params.ef_search_max);
-                (ceiling, ceiling, k.min(ceiling))
-            }
-        };
-        let mut ef = self.resolve_ef(k, ef);
-        let mut fetch_k = k.saturating_mul(OVER_FACTOR).min(window_limit);
-        let mut results = Vec::with_capacity(result_capacity);
-        let mut admission_checks = 0_usize;
-
-        loop {
+        let ceiling = self.len().min(self.params.ef_search_max);
+        let first = self
+            .resolve_ef(k, ef)
+            .max(k.saturating_mul(OVER_FACTOR))
+            .min(ceiling);
+        let mut verdicts = HashMap::with_capacity(first);
+        let mut results = Vec::with_capacity(k.min(ceiling));
+        for window in [first, ceiling] {
             results.clear();
-            // hnsw_rs uses the larger of the requested window and beam.
-            let ef_eff = ef.max(fetch_k).min(beam_limit);
-            let neighbours: Vec<Neighbour> = self.inner.search(query.as_slice(), fetch_k, ef_eff);
-
-            for n in neighbours {
-                if results.len() >= k {
-                    break;
-                }
+            work.traversals += 1;
+            for n in self.inner.search(query.as_slice(), window, window) {
                 let Ok(internal_id) = u32::try_from(n.d_id) else {
                     continue;
                 };
@@ -207,52 +177,33 @@ impl HnswIndex {
                     );
                     continue;
                 };
-                if matches!(policy, SearchPolicy::Bounded) {
-                    admission_checks += 1;
-                }
-                if !filter(memory_id) {
-                    continue;
-                }
-                results.push((memory_id, 1.0 - n.distance));
-            }
-
-            if results.len() >= k {
-                break;
-            }
-            let fetch_saturated = fetch_k == window_limit;
-            if fetch_saturated && matches!(policy, SearchPolicy::Bounded) {
-                tracing::debug!(
-                    requested_k = k,
-                    returned = results.len(),
-                    window = fetch_k,
-                    admission_checks,
-                    "hnsw scoped search exhausted its candidate window"
-                );
-                break;
-            }
-            let ef_saturated = ef_eff >= beam_limit;
-            if fetch_saturated && ef_saturated {
-                tracing::debug!(
-                    requested_k = k,
-                    returned = results.len(),
-                    "hnsw search bailout exhausted; returning partial results",
-                );
-                break;
-            }
-            if !fetch_saturated {
-                let doubled = fetch_k.saturating_mul(2);
-                // All passes before the ceiling sum to at most one ceiling.
-                fetch_k = match policy {
-                    SearchPolicy::Bounded if doubled > window_limit / 2 => window_limit,
-                    _ => doubled.min(window_limit),
+                let admitted = match verdicts.get(&internal_id) {
+                    Some(&verdict) => verdict,
+                    None if verdicts.len() < ceiling => {
+                        let verdict = filter(memory_id);
+                        verdicts.insert(internal_id, verdict);
+                        verdict
+                    }
+                    None => false,
                 };
+                if admitted {
+                    results.push((memory_id, 1.0 - n.distance));
+                    if results.len() == k {
+                        break;
+                    }
+                }
             }
-            if !ef_saturated {
-                ef = ef.saturating_mul(2).min(beam_limit);
+            if results.len() == k || window == ceiling {
+                break;
             }
         }
-
-        results
+        work.admission_checks = verdicts.len();
+        tracing::debug!(
+            admission_checks = work.admission_checks as u64,
+            traversals = work.traversals as u64,
+            "hnsw search work"
+        );
+        (results, work)
     }
 
     /// Convenience: search with no extra filter.
@@ -585,74 +536,79 @@ mod tests {
         assert!(matches!(err, Err(HnswError::InvalidParams(..))));
     }
 
-    /// THE CORRECTNESS FIX. The search over-fetches (`OVER_FACTOR * k`) so
-    /// tombstones and the caller's filter can be applied without
-    /// under-returning — but the beam was only sized to `k`, so the index was
-    /// asked for more neighbours than it was given room to find. Searching
-    /// must still return every live match once the beam covers the fetch.
+    /// A beam that covers the corpus returns the requested number of live hits.
     #[test]
     fn search_returns_all_live_matches_when_over_fetching() {
         let mut idx = HnswIndex::new(IndexParams::default()).unwrap();
         for n in 1..=40u64 {
             idx.insert(mid(n), &graded(n as usize)).unwrap();
         }
-        // k = 20 -> fetch_k = 40 = every node, with a beam that now covers it.
+        // The first pass covers all 40 nodes for this request.
         let hits = idx.search_all(&graded(1), 20, None);
         assert_eq!(hits.len(), 20, "a full beam returns a full result set");
         // The exact match must rank first.
         assert_eq!(hits[0].0, mid(1));
         assert_distinct_and_ordered(&hits);
-        // NOT the exact nearest 20. `fetch_k` reaching every node does not mean
-        // the walk visits every node — HNSW is approximate, and ef is 64 against
-        // a 40-node corpus. Measured: it returns slots
-        // [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23],
-        // skipping 2, 12 and 16. Asserting identities here passed once by luck
-        // and then failed on the next run, so it would only have traded one
-        // flake for another.
     }
 
-    /// The properties a correct result set has whatever the graph topology
-    /// turned out to be: no id twice, and similarity non-increasing. Both are
-    /// independent of which nodes the approximate walk happened to reach, so
-    /// they hold on every seed rather than on a lucky one.
     fn assert_distinct_and_ordered(hits: &[(MemoryId, f32)]) {
-        let ids: Vec<u64> = hits.iter().map(|(m, _)| m.slot()).collect();
-        let mut distinct = ids.clone();
-        distinct.sort_unstable();
-        distinct.dedup();
-        assert_eq!(
-            distinct.len(),
-            ids.len(),
-            "no id may be returned twice: {ids:?}"
-        );
+        let mut distinct = std::collections::HashSet::new();
+        for &(id, _) in hits {
+            assert!(distinct.insert(id), "duplicate hit: {id:?}");
+        }
         assert!(
             hits.windows(2).all(|w| w[0].1 >= w[1].1),
             "similarity must be non-increasing: {hits:?}",
         );
     }
 
-    /// A filter that rejects most of the corpus is the case the over-fetch
-    /// exists for; it must still fill `k` rather than silently under-returning.
+    /// A selective filter can fill the result set within two passes at most,
+    /// with the search width capped at the candidate ceiling.
     #[test]
     fn search_fills_k_through_a_selective_filter() {
         let mut idx = HnswIndex::new(IndexParams::default()).unwrap();
         for n in 1..=60u64 {
             idx.insert(mid(n), &graded(n as usize)).unwrap();
         }
-        // Keep only even ids: half the corpus is filtered out, so filling k =
-        // 10 needs the walk to reach 20 nodes deep. The first fetch asks for
-        // OVER_FACTOR * k = 20 and can only yield 10 evens if nothing is lost
-        // on the way, which is exactly the bailout loop's job.
-        let hits = idx.search(&graded(0), 10, None, |m| m.slot().is_multiple_of(2));
-        assert_eq!(hits.len(), 10, "escalation must fill k past the filter");
-        assert!(
-            hits.iter().all(|(m, _)| m.slot().is_multiple_of(2)),
-            "the filter must hold"
-        );
-        // NOT the exact ten nearest: the loop breaks the moment k is filled,
-        // so this returns the evens among the first `fetch_k = 20` raw
-        // neighbours. Measured: [4, 6, 8, 10, 14, 16, 18, 20, 22, 24], skipping
-        // 2 and 12.
+        let hits = idx.search(&graded(0), 10, Some(10), |m| m.slot().is_multiple_of(2));
+        assert_eq!(hits.len(), 10, "search must fill k past the filter");
+        assert!(hits.iter().all(|(m, _)| m.slot().is_multiple_of(2)));
         assert_distinct_and_ordered(&hits);
+    }
+
+    fn walk_fixture() -> HnswIndex {
+        let mut idx = HnswIndex::new(IndexParams::default()).unwrap();
+        for n in 1..=2_000u64 {
+            idx.insert(mid(n), &graded((n % 120) as usize)).unwrap();
+        }
+        idx
+    }
+
+    #[test]
+    fn scoped_search_admits_each_candidate_once() {
+        let idx = walk_fixture();
+        let seen = std::cell::RefCell::new(std::collections::HashSet::new());
+        let (hits, work) = idx.search_with_work(&graded(0), 10, Some(20), |id| {
+            assert!(seen.borrow_mut().insert(id), "duplicate admission: {id:?}");
+            false
+        });
+        assert!(hits.is_empty());
+        assert_eq!(work.traversals, 2);
+        assert_eq!(work.admission_checks, seen.into_inner().len());
+        assert!((1..=idx.params.ef_search_max).contains(&work.admission_checks));
+    }
+
+    #[test]
+    fn scoped_search_runs_at_most_two_traversals() {
+        let idx = walk_fixture();
+        let (_, widened) = idx.search_with_work(&graded(0), 10, Some(20), |_| false);
+        assert_eq!(widened.traversals, 2);
+
+        let (_, filled) = idx.search_with_work(&graded(0), 1, Some(20), |_| true);
+        assert_eq!(filled.traversals, 1);
+
+        let ceiling = idx.params.ef_search_max;
+        let (_, saturated) = idx.search_with_work(&graded(0), ceiling, Some(20), |_| false);
+        assert_eq!(saturated.traversals, 1);
     }
 }

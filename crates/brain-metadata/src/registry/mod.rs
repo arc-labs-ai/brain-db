@@ -33,6 +33,8 @@
 
 pub mod keys;
 
+use std::num::NonZeroU64;
+
 use brain_core::NamespaceId;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
@@ -58,6 +60,51 @@ pub enum RegistryError {
     /// provisioned. A refusal, not a default: see the module docs.
     #[error("space key: {0}")]
     SpaceKey(#[from] SpaceKeyError),
+}
+
+/// An upper bound on the live memory count in one scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeBound {
+    Empty,
+    AtMost(NonZeroU64),
+}
+
+/// Bound the live memory count at this snapshot. An empty session filter
+/// covers the whole space. Each named session contributes at most once.
+pub fn scope_bound(
+    rtxn: &ReadTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    sessions: &[u64],
+) -> Result<ScopeBound, RegistryError> {
+    let Some(space_count) = space_get(rtxn, namespace_id, space_id)?
+        .and_then(|space| NonZeroU64::new(space.memory_count))
+    else {
+        return Ok(ScopeBound::Empty);
+    };
+    if sessions.is_empty() {
+        return Ok(ScopeBound::AtMost(space_count));
+    }
+
+    let mut sum = 0u64;
+    let table = rtxn.open_table(SESSIONS_TABLE)?;
+    for (i, &session_id) in sessions.iter().enumerate() {
+        if sessions[..i].contains(&session_id) {
+            continue;
+        }
+        if let Some(row) = table.get(&session_key(namespace_id, space_id, session_id))? {
+            let count = row.value().memory_count;
+            // A saturated session counter is bounded by the whole space.
+            if count == u32::MAX {
+                return Ok(ScopeBound::AtMost(space_count));
+            }
+            sum = sum.saturating_add(u64::from(count));
+            if sum >= space_count.get() {
+                return Ok(ScopeBound::AtMost(space_count));
+            }
+        }
+    }
+    Ok(NonZeroU64::new(sum).map_or(ScopeBound::Empty, ScopeBound::AtMost))
 }
 
 /// One space in a [`space_list`] page.
@@ -267,6 +314,60 @@ fn bump_space_counts(
     Ok(())
 }
 
+/// Decrement the session's live count when a memory loses its ACTIVE bit.
+pub fn tombstone_session_memory(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    session_id: u64,
+) -> Result<(), RegistryError> {
+    let key = session_key(namespace_id, space_id, session_id);
+    let mut sessions = wtxn.open_table(SESSIONS_TABLE)?;
+    let existing = sessions.get(&key)?.map(|row| row.value());
+    if let Some(mut row) = existing {
+        // A saturated count stays saturated until a complete recount.
+        if row.memory_count != u32::MAX {
+            row.memory_count = row.memory_count.saturating_sub(1);
+            sessions.insert(&key, &row)?;
+        }
+    }
+    Ok(())
+}
+
+/// A session that holds a live memory has a row. A restore into a deleted
+/// session recreates it, stamped with the memory's `created_at`.
+pub fn restore_session_memory(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    session_id: u64,
+    memory_created_at_unix_nanos: u64,
+) -> Result<(), RegistryError> {
+    let created = touch_session_row(
+        wtxn,
+        namespace_id,
+        space_id,
+        session_id,
+        memory_created_at_unix_nanos,
+        true,
+    )?;
+    bump_space_counts(wtxn, namespace_id, space_id, created, false)
+}
+
+/// Remove a dropped row's contribution to the session's live count.
+pub(crate) fn drop_session_memory(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    session_id: u64,
+    was_active: bool,
+) -> Result<(), RegistryError> {
+    if was_active {
+        tombstone_session_memory(wtxn, namespace_id, space_id, session_id)?;
+    }
+    Ok(())
+}
+
 /// A memory this space holds became a tombstone.
 /// Call only when the memory's ACTIVE bit changes from set to clear.
 /// An absent space stays absent, and the live count cannot underflow.
@@ -313,12 +414,13 @@ pub fn restore_space_memory(
     Ok(())
 }
 
-/// Decrement the owning space's tombstone count after reclamation removes a row.
+/// Decrement the owning space's live or tombstone count after reclamation removes a row.
 /// An absent space stays absent, and a count already at zero stays at zero.
-pub(crate) fn drop_space_tombstone(
+pub(crate) fn drop_space_memory(
     wtxn: &WriteTransaction,
     namespace_id: u32,
     space_id: [u8; 16],
+    was_active: bool,
 ) -> Result<(), RegistryError> {
     let key = space_key(namespace_id, space_id);
     let mut spaces = wtxn.open_table(SPACES_TABLE)?;
@@ -329,7 +431,11 @@ pub(crate) fn drop_space_tombstone(
     let Some(mut m) = existing else {
         return Ok(());
     };
-    m.tombstone_count = m.tombstone_count.saturating_sub(1);
+    if was_active {
+        m.memory_count = m.memory_count.saturating_sub(1);
+    } else {
+        m.tombstone_count = m.tombstone_count.saturating_sub(1);
+    }
     spaces.insert(&key, &m)?;
     Ok(())
 }
@@ -567,9 +673,9 @@ pub fn session_list(
     Ok(out)
 }
 
-/// Remove one session's registry row + scope-index row and decrement the
-/// owning space's session_count. Returns whether the session existed. The
-/// memory/graph cascade is the handler's job.
+/// Removes the session row and its scope-index entry and decrements the space's
+/// `session_count`. A session that still holds live memories keeps its row.
+/// `true` means a row was found.
 pub fn session_delete_registry(
     wtxn: &WriteTransaction,
     namespace_id: u32,
@@ -585,6 +691,9 @@ pub fn session_delete_registry(
     let Some(m) = existing else {
         return Ok(false);
     };
+    if m.memory_count > 0 {
+        return Ok(true);
+    }
     {
         let mut sessions = wtxn.open_table(SESSIONS_TABLE)?;
         sessions.remove(&key)?;
@@ -676,6 +785,303 @@ mod tests {
     }
 
     #[test]
+    fn scope_bound_absent_space_is_empty() {
+        let (_d, db) = db();
+        let r = db.read_txn().unwrap();
+        assert_eq!(
+            scope_bound(&r, 3, [0x11; 16], &[]).unwrap(),
+            ScopeBound::Empty
+        );
+        assert_eq!(
+            scope_bound(&r, 3, [0x11; 16], &[7]).unwrap(),
+            ScopeBound::Empty
+        );
+    }
+
+    #[test]
+    fn scope_bound_unknown_session_is_empty() {
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0x11; 16];
+        let w = db.write_txn().unwrap();
+        for session in [0, 7] {
+            touch_on_write(&w, &keys, 3, space, "u:1", session, 100, true).unwrap();
+        }
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        assert_eq!(scope_bound(&r, 3, space, &[99]).unwrap(), ScopeBound::Empty);
+    }
+
+    #[test]
+    fn scope_bound_all_forgotten_space_is_empty() {
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0x11; 16];
+        let w = db.write_txn().unwrap();
+        for session in [0, 7, 7] {
+            touch_on_write(&w, &keys, 3, space, "u:1", session, 100, true).unwrap();
+        }
+        w.commit().unwrap();
+
+        let w = db.write_txn().unwrap();
+        for session in [0, 7, 7] {
+            tombstone_space_memory(&w, 3, space).unwrap();
+            tombstone_session_memory(&w, 3, space, session).unwrap();
+        }
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        assert_eq!(scope_bound(&r, 3, space, &[]).unwrap(), ScopeBound::Empty);
+    }
+
+    #[test]
+    fn scope_bound_all_forgotten_session_is_empty() {
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0x11; 16];
+        let w = db.write_txn().unwrap();
+        for session in [7, 7, 8] {
+            touch_on_write(&w, &keys, 3, space, "u:1", session, 100, true).unwrap();
+        }
+        w.commit().unwrap();
+
+        let w = db.write_txn().unwrap();
+        for _ in 0..2 {
+            tombstone_space_memory(&w, 3, space).unwrap();
+            tombstone_session_memory(&w, 3, space, 7).unwrap();
+        }
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        assert_eq!(scope_bound(&r, 3, space, &[7]).unwrap(), ScopeBound::Empty);
+        assert_eq!(
+            scope_bound(&r, 3, space, &[]).unwrap(),
+            ScopeBound::AtMost(NonZeroU64::new(1).unwrap())
+        );
+    }
+
+    #[test]
+    fn scope_bound_combines_distinct_sessions_and_caps_at_space_count() {
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0x11; 16];
+        let w = db.write_txn().unwrap();
+        for session in [0, 7, 7, 8] {
+            touch_on_write(&w, &keys, 3, space, "u:1", session, 100, true).unwrap();
+        }
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        for (filter, expected) in [(&[][..], 4), (&[7, 7, 99][..], 2), (&[7, 8][..], 3)] {
+            assert_eq!(
+                scope_bound(&r, 3, space, filter).unwrap(),
+                ScopeBound::AtMost(NonZeroU64::new(expected).unwrap()),
+            );
+        }
+        drop(r);
+
+        let w = db.write_txn().unwrap();
+        {
+            let mut sessions = w.open_table(SESSIONS_TABLE).unwrap();
+            let key = session_key(3, space, 7);
+            let mut row = sessions.get(&key).unwrap().unwrap().value();
+            row.memory_count = 99;
+            sessions.insert(&key, &row).unwrap();
+        }
+        w.commit().unwrap();
+        let r = db.read_txn().unwrap();
+        assert_eq!(
+            scope_bound(&r, 3, space, &[7]).unwrap(),
+            scope_bound(&r, 3, space, &[]).unwrap()
+        );
+    }
+
+    #[test]
+    fn session_count_tracks_forget_restore_reclaim() {
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0x11; 16];
+        let w = db.write_txn().unwrap();
+        for session in [7, 7, 7, 8] {
+            touch_on_write(&w, &keys, 3, space, "u:1", session, 100, true).unwrap();
+        }
+        w.commit().unwrap();
+
+        let check = |session_live| {
+            let r = db.read_txn().unwrap();
+            assert_eq!(
+                session_get(&r, 3, space, 7).unwrap().unwrap().memory_count,
+                session_live
+            );
+            assert_eq!(
+                scope_bound(&r, 3, space, &[7]).unwrap(),
+                NonZeroU64::new(u64::from(session_live))
+                    .map_or(ScopeBound::Empty, ScopeBound::AtMost),
+            );
+        };
+        check(3);
+
+        let w = db.write_txn().unwrap();
+        for _ in 0..3 {
+            tombstone_space_memory(&w, 3, space).unwrap();
+            tombstone_session_memory(&w, 3, space, 7).unwrap();
+        }
+        w.commit().unwrap();
+        check(0);
+
+        let w = db.write_txn().unwrap();
+        tombstone_space_memory(&w, 3, space).unwrap();
+        tombstone_session_memory(&w, 3, space, 8).unwrap();
+        w.commit().unwrap();
+        let r = db.read_txn().unwrap();
+        assert_eq!(scope_bound(&r, 3, space, &[]).unwrap(), ScopeBound::Empty);
+        drop(r);
+
+        let w = db.write_txn().unwrap();
+        restore_space_memory(&w, 3, space).unwrap();
+        restore_session_memory(&w, 3, space, 7, 1).unwrap();
+        w.commit().unwrap();
+        check(1);
+
+        let w = db.write_txn().unwrap();
+        drop_space_memory(&w, 3, space, false).unwrap();
+        drop_session_memory(&w, 3, space, 7, false).unwrap();
+        w.commit().unwrap();
+        check(1);
+    }
+
+    #[test]
+    fn restore_after_session_delete_recreates_the_row() {
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0x11; 16];
+        let w = db.write_txn().unwrap();
+        for at in [100, 200] {
+            touch_on_write(&w, &keys, 3, space, "u:1", 7, at, true).unwrap();
+        }
+        for _ in 0..2 {
+            tombstone_space_memory(&w, 3, space).unwrap();
+            tombstone_session_memory(&w, 3, space, 7).unwrap();
+        }
+        assert!(session_delete_registry(&w, 3, space, 7).unwrap());
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        assert!(session_get(&r, 3, space, 7).unwrap().is_none());
+        assert_eq!(space_get(&r, 3, space).unwrap().unwrap().session_count, 0);
+
+        let w = db.write_txn().unwrap();
+        restore_space_memory(&w, 3, space).unwrap();
+        restore_session_memory(&w, 3, space, 7, 100).unwrap();
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        let session = session_get(&r, 3, space, 7).unwrap().unwrap();
+        assert_eq!(session.memory_count, 1);
+        assert_eq!(session.created_at_unix_nanos, 100);
+        let listed = session_list(&r, 3, space, 0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session_id, 7);
+        assert_eq!(listed[0].meta, session);
+        assert_eq!(
+            scope_bound(&r, 3, space, &[7]).unwrap(),
+            ScopeBound::AtMost(NonZeroU64::new(1).unwrap()),
+        );
+        assert_eq!(space_get(&r, 3, space).unwrap().unwrap().session_count, 1);
+    }
+
+    #[test]
+    fn session_delete_keeps_a_row_with_live_memories() {
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0x11; 16];
+        let w = db.write_txn().unwrap();
+        touch_on_write(&w, &keys, 3, space, "u:1", 7, 100, true).unwrap();
+        assert!(session_delete_registry(&w, 3, space, 7).unwrap());
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        assert_eq!(
+            session_get(&r, 3, space, 7).unwrap().unwrap().memory_count,
+            1
+        );
+        assert_eq!(
+            scope_bound(&r, 3, space, &[7]).unwrap(),
+            ScopeBound::AtMost(NonZeroU64::new(1).unwrap()),
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn scope_bound_never_below_live(
+            steps in proptest::collection::vec((0usize..9, 0u8..5), 1..50),
+            filter in proptest::collection::vec(0u64..4, 0..6),
+        ) {
+            #[derive(Clone, Copy)]
+            enum RowState { Absent, Live, Tombstoned }
+
+            let (_d, db) = db();
+            let keys = InMemorySpaceKeys::new();
+            let space = [0x11; 16];
+            let mut rows = [RowState::Absent; 9];
+            let mut created_at = [0; 9];
+            for (step, (slot, operation)) in steps.into_iter().enumerate() {
+                let session = (slot % 3) as u64;
+                let w = db.write_txn().unwrap();
+                rows[slot] = match (rows[slot], operation) {
+                    (RowState::Absent, 0) => {
+                        touch_on_write(&w, &keys, 3, space, "u:1", session, step as u64, true)
+                            .unwrap();
+                        created_at[slot] = step as u64;
+                        RowState::Live
+                    }
+                    (RowState::Live, 1) => {
+                        tombstone_space_memory(&w, 3, space).unwrap();
+                        tombstone_session_memory(&w, 3, space, session).unwrap();
+                        RowState::Tombstoned
+                    }
+                    (RowState::Tombstoned, 2) => {
+                        restore_space_memory(&w, 3, space).unwrap();
+                        restore_session_memory(&w, 3, space, session, created_at[slot]).unwrap();
+                        RowState::Live
+                    }
+                    (RowState::Tombstoned, 3) => {
+                        drop_space_memory(&w, 3, space, false).unwrap();
+                        drop_session_memory(&w, 3, space, session, false).unwrap();
+                        RowState::Absent
+                    }
+                    (state, _) => state,
+                };
+                if operation == 4 {
+                    for state in rows.iter_mut().skip(session as usize).step_by(3) {
+                        if matches!(state, RowState::Live) {
+                            tombstone_space_memory(&w, 3, space).unwrap();
+                            tombstone_session_memory(&w, 3, space, session).unwrap();
+                            *state = RowState::Tombstoned;
+                        }
+                    }
+                    session_delete_registry(&w, 3, space, session).unwrap();
+                }
+                w.commit().unwrap();
+
+                let r = db.read_txn().unwrap();
+                for filter in [&[][..], &[0], &[1], &[2], filter.as_slice()] {
+                    let live = rows.iter().enumerate().filter(|(slot, state)| {
+                        matches!(state, RowState::Live)
+                            && (filter.is_empty() || filter.contains(&((*slot % 3) as u64)))
+                    }).count() as u64;
+                    let bound = scope_bound(&r, 3, space, filter).unwrap();
+                    proptest::prop_assert_eq!(
+                        bound,
+                        NonZeroU64::new(live).map_or(ScopeBound::Empty, ScopeBound::AtMost),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reclaimed_tombstone_decrements_only_its_space_count_and_saturates() {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
@@ -686,7 +1092,7 @@ mod tests {
         touch_on_write(&w, &keys, 4, space, "u:1", 0, 300, true).unwrap();
         touch_on_write(&w, &keys, 3, [0x22; 16], "u:2", 0, 300, true).unwrap();
         tombstone_space_memory(&w, 3, space).unwrap();
-        drop_space_tombstone(&w, 3, space).unwrap();
+        drop_space_memory(&w, 3, space, false).unwrap();
         w.commit().unwrap();
 
         let r = db.read_txn().unwrap();
@@ -706,7 +1112,7 @@ mod tests {
 
         let w = db.write_txn().unwrap();
         for _ in 0..3 {
-            drop_space_tombstone(&w, 3, space).unwrap();
+            drop_space_memory(&w, 3, space, false).unwrap();
         }
         w.commit().unwrap();
 
@@ -723,7 +1129,7 @@ mod tests {
         let w = db.write_txn().unwrap();
         tombstone_space_memory(&w, 3, space).unwrap();
         restore_space_memory(&w, 3, space).unwrap();
-        drop_space_tombstone(&w, 3, space).unwrap();
+        drop_space_memory(&w, 3, space, false).unwrap();
         w.commit().unwrap();
 
         let r = db.read_txn().unwrap();

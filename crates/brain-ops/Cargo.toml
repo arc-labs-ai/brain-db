@@ -78,3 +78,7 @@ futures-lite.workspace = true
 [[bench]]
 name = "space_scan"
 harness = false
+
+[[bench]]
+name = "scoped_search"
+harness = false

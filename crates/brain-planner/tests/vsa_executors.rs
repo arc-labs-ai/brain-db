@@ -266,10 +266,13 @@ fn build_fixture(
     let ctx = ExecutorContext::new(
         Arc::new(dispatcher) as Arc<dyn Dispatcher>,
         shared,
-        shard_store,
+        brain_planner::executor::context::NamespaceStores::new(
+            shard_store,
+            tempdir.path().to_path_buf(),
+        )
+        .with_key_sources(Arc::new(FixtureKeySources)),
         Arc::new(NopWriter) as Arc<dyn WriterHandle>,
-    )
-    .with_key_sources(Arc::new(FixtureKeySources));
+    );
 
     // The executors read the CALLER'S store, which is a different database from
     // the shard store the registry lives in. Seeding the shard store would

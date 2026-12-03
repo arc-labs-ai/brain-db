@@ -320,7 +320,10 @@ mod tests {
         let executor = ExecutorContext::new(
             Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
             shared,
-            metadata,
+            brain_planner::executor::context::NamespaceStores::new(
+                metadata,
+                tempdir.path().to_path_buf(),
+            ),
             Arc::new(NopWriter) as Arc<dyn WriterHandle>,
         );
         // Leak the tempdir so the DB file stays alive for the test

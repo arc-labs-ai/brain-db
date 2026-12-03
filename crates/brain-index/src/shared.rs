@@ -4,9 +4,8 @@
 //! score with exact cosine similarity, and pending mutations shadow
 //! published vectors for the same memory ID.
 
-use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -18,9 +17,6 @@ use parking_lot::Mutex;
 use crate::hnsw::{HnswError, HnswIndex};
 use crate::params::{IndexParams, VECTOR_DIM};
 use crate::tombstones::TombstoneBitmap;
-
-#[cfg(test)]
-mod pending_measurement;
 
 impl SharedHnsw {
     /// Build an empty [`SharedHnsw`] / [`Writer`] pair.
@@ -725,84 +721,6 @@ impl SharedHnsw {
         merge_dedupe_descending(main_hits, pending_hits, k)
     }
 
-    /// Search with bounded candidate storage and admission calls.
-    /// Exact pending scoring scans the pinned overlay. Admission may return
-    /// fewer than `k` hits on exhaustion.
-    #[must_use]
-    pub fn search_scoped<F>(
-        &self,
-        query: &[f32; VECTOR_DIM],
-        k: usize,
-        ef: Option<usize>,
-        filter: F,
-    ) -> Vec<(MemoryId, f32)>
-    where
-        F: Fn(MemoryId) -> bool,
-    {
-        if k == 0 {
-            return Vec::new();
-        }
-
-        let view = self.state.view.load_full();
-        let ceiling = view.epoch.index.params().ef_search_max;
-        let mut candidates = BinaryHeap::with_capacity(ceiling.min(view.pending.entries.len()));
-        let mut pending_live = 0;
-        for (id, vector) in view.pending.live_vectors() {
-            pending_live += 1;
-            #[cfg(test)]
-            pending_measurement::record_pending_score();
-            let candidate = RankedHit((id, dot(query, vector)));
-            if candidates.len() < ceiling {
-                candidates.push(candidate);
-            } else if let Some(mut worst) = candidates.peek_mut() {
-                if candidate < *worst {
-                    *worst = candidate;
-                }
-            }
-        }
-
-        let published_admission_checks = Cell::new(0_usize);
-        let main_hits = view.epoch.index.search_scoped(query, k, ef, |id| {
-            if view.shadows_published(id) {
-                return false;
-            }
-            published_admission_checks.set(published_admission_checks.get() + 1);
-            filter(id)
-        });
-        let published_admission_checks = published_admission_checks.get();
-        let pending_budget = ceiling.min(
-            ceiling
-                .saturating_mul(2)
-                .saturating_sub(published_admission_checks),
-        );
-        let pending_window = candidates.len();
-        let mut pending_hits = Vec::with_capacity(k.min(pending_window).min(pending_budget));
-        let mut pending_admission_checks = 0;
-        let ranked = candidates.into_sorted_vec();
-        for RankedHit((id, score)) in ranked.into_iter().take(pending_budget) {
-            pending_admission_checks += 1;
-            if !view.epoch.is_revoked(id) && filter(id) {
-                pending_hits.push((id, score));
-                if pending_hits.len() == k {
-                    break;
-                }
-            }
-        }
-        if pending_hits.len() < k
-            && pending_live > pending_admission_checks
-            && pending_admission_checks == pending_budget
-        {
-            tracing::debug!(
-                pending_live,
-                pending_window,
-                pending_admission_checks,
-                published_admission_checks,
-                "hnsw scoped search exhausted its pending admission budget"
-            );
-        }
-        merge_dedupe_descending(main_hits, pending_hits, k)
-    }
-
     /// Top-`k` nearest neighbours, excluding tombstoned memories.
     /// Convenience for the common case.
     #[must_use]
@@ -1154,28 +1072,6 @@ fn compare_hits(a: &(MemoryId, f32), b: &(MemoryId, f32)) -> Ordering {
         .then_with(|| a.0.raw().cmp(&b.0.raw()))
 }
 
-struct RankedHit((MemoryId, f32));
-
-impl Ord for RankedHit {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare_hits(&self.0, &other.0)
-    }
-}
-
-impl PartialOrd for RankedHit {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for RankedHit {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for RankedHit {}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -1274,153 +1170,6 @@ mod tests {
         assert!(writer.mark_tombstoned(mid(2)).is_err());
         assert!(!reader.contains(mid(2)));
         assert!(!reader.is_tombstoned(mid(2)));
-    }
-
-    #[test]
-    fn bounded_published_search_limits_sparse_admission() {
-        use std::cell::Cell;
-
-        const CEILING: usize = 18;
-        const K: usize = 2;
-        let query = unit_at_angle(0.0);
-        let allowed = mid(5);
-        let mut absent_checks = Vec::new();
-        for size in [32_u8, 64] {
-            let params = IndexParams {
-                m: 64,
-                ef_search: 10,
-                ef_search_max: CEILING,
-                ..IndexParams::default_v1()
-            };
-            let mut index = HnswIndex::with_capacity_hint(params, usize::from(size)).unwrap();
-            for slot in 1..=size {
-                let angle = match slot {
-                    1..=4 => 0.05 * f32::from(slot),
-                    5 => 0.3,
-                    _ => 0.5 + 0.01 * f32::from(slot),
-                };
-                index.insert(mid(slot), &unit_at_angle(angle)).unwrap();
-            }
-            let (reader, _writer) = SharedHnsw::from_index(index);
-            let unscoped = reader.search_active(&query, K, None);
-            assert_eq!(unscoped.len(), K);
-            let stronger = [mid(1), mid(2), mid(3), mid(4)];
-            assert!(unscoped.iter().all(|(id, _)| stronger.contains(id)));
-
-            for (k, eligible) in [(K, Some(allowed)), (K, None), (usize::MAX, None)] {
-                let checks = Cell::new(0);
-                let hits = reader.search_scoped(&query, k, Some(usize::MAX), |id| {
-                    checks.set(checks.get() + 1);
-                    Some(id) == eligible
-                });
-                assert!(checks.get() <= 2 * CEILING);
-                if let Some(id) = eligible {
-                    assert_eq!(hits.len(), 1);
-                    assert_eq!(hits[0].0, id);
-                } else {
-                    assert!(hits.is_empty());
-                    if k == K {
-                        absent_checks.push(checks.get());
-                    } else {
-                        assert!(checks.get() <= CEILING);
-                    }
-                }
-            }
-        }
-        assert_eq!(absent_checks, [4 + 8 + CEILING; 2]);
-    }
-
-    #[test]
-    fn bounded_pending_search_admits_outside_read_guard() {
-        const CEILING: usize = 18;
-        const K: usize = 2;
-        let query = unit_at_angle(0.0);
-        let allowed = mid(4);
-        let tombstoned = mid(3);
-        let params = IndexParams {
-            m: 64,
-            ef_search: 10,
-            ef_search_max: CEILING,
-            ..IndexParams::default_v1()
-        };
-        for size in [32_u8, 64] {
-            let (reader, mut writer) = SharedHnsw::new(params).unwrap();
-            for slot in (1..=size).rev() {
-                let angle = match slot {
-                    1..=4 => 0.1 * f32::from(slot),
-                    _ => 0.5,
-                };
-                writer.insert(mid(slot), &unit_at_angle(angle)).unwrap();
-            }
-            writer.mark_tombstoned(tombstoned).unwrap();
-
-            let unscoped = reader.search_active(&query, K, None);
-            assert_eq!(unscoped[0].0, mid(1));
-            assert_eq!(unscoped[1].0, mid(2));
-
-            let writer = RefCell::new(writer);
-            let checks = Cell::new(0);
-            let hits = reader.search_scoped(&query, 1, None, |id| {
-                drop(writer.borrow().try_reserve(1).unwrap());
-                writer.borrow_mut().mark_tombstoned(tombstoned).unwrap();
-                checks.set(checks.get() + 1);
-                id == allowed || id == tombstoned
-            });
-            assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].0, allowed);
-            assert_eq!(checks.get(), 3);
-
-            for (k, expected_checks) in [(0, 0), (K, CEILING), (usize::MAX, CEILING)] {
-                checks.set(0);
-                let hits = reader.search_scoped(&query, k, None, |_| {
-                    checks.set(checks.get() + 1);
-                    false
-                });
-                assert!(hits.is_empty());
-                assert_eq!(checks.get(), expected_checks);
-            }
-
-            let hits = reader.search_scoped(&query, usize::MAX, None, |_| true);
-            let expected: Vec<_> = (1..=19).filter(|&slot| slot != 3).map(mid).collect();
-            assert_eq!(hits.iter().map(|&(id, _)| id).collect::<Vec<_>>(), expected);
-        }
-
-        let mut index = HnswIndex::with_capacity_hint(params, 32).unwrap();
-        for slot in 1..=32 {
-            index
-                .insert(mid(slot), &unit_at_angle(0.01 * f32::from(slot)))
-                .unwrap();
-        }
-        let (reader, mut writer) = SharedHnsw::from_index(index);
-        for slot in 33..=64 {
-            writer.insert(mid(slot), &unit_at_angle(0.5)).unwrap();
-        }
-        let published_checks = Cell::new(0);
-        let pending_checks = Cell::new(0);
-        let hits = reader.search_scoped(&query, K, Some(usize::MAX), |id| {
-            if id.raw() <= mid(32).raw() {
-                assert_eq!(pending_checks.get(), 0);
-                published_checks.set(published_checks.get() + 1);
-            } else {
-                pending_checks.set(pending_checks.get() + 1);
-            }
-            false
-        });
-        assert!(hits.is_empty());
-        assert_eq!(published_checks.get(), 4 + 8 + CEILING);
-        assert_eq!(pending_checks.get(), 6);
-        assert_eq!(published_checks.get() + pending_checks.get(), 2 * CEILING);
-
-        let replacement_id = mid(1);
-        writer.insert(replacement_id, &unit_at_angle(1.0)).unwrap();
-        let only_replacement = |id| id == replacement_id;
-        assert!(reader
-            .search_scoped(&query, 1, None, only_replacement)
-            .is_empty());
-        let hits = reader.search(&query, 1, None, only_replacement);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].0, replacement_id);
-        assert!((hits[0].1 - 1.0_f32.cos()).abs() < 1e-5);
     }
 
     #[test]
@@ -1638,7 +1387,6 @@ mod tests {
         assert!(!reader.contains(published));
         assert!(!reader.contains(pending));
         assert!(reader.search_active(&vector, 2, None).is_empty());
-        assert!(reader.search_scoped(&vector, 2, None, |_| true).is_empty());
 
         let dir = tempfile::tempdir().unwrap();
         reader

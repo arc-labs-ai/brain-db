@@ -75,9 +75,6 @@ pub fn shard_parts(shard_root: &Path) -> ShardParts {
 
 /// An executor resolving through `stores` — the same resolver the writer was
 /// built over.
-///
-/// `ExecutorContext::new` derives a resolver of its own from the shard store's
-/// path, which is the second open this replaces.
 #[must_use]
 pub fn executor_over(
     stores: &NamespaceStores,
@@ -85,9 +82,7 @@ pub fn executor_over(
     embedder: Arc<dyn Dispatcher>,
     writer: Arc<dyn WriterHandle>,
 ) -> ExecutorContext {
-    let mut executor = ExecutorContext::new(embedder, index, Arc::clone(stores.shared()), writer);
-    executor.stores = stores.clone();
-    executor
+    ExecutorContext::new(embedder, index, stores.clone(), writer)
 }
 
 /// The store the authenticated caller's writes land in, and the one

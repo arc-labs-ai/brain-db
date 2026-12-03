@@ -14,10 +14,11 @@ use std::sync::Arc;
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{
-    IndexParams, RankedItem, RankedItemId, SemanticError, SemanticFilters,
+    HnswIndex, IndexParams, RankedItem, RankedItemId, SemanticError, SemanticFilters,
     SemanticFiltersConfigSlot, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig,
     SemanticScope, SharedHnsw, SpaceVectorSource, SEMANTIC_EF_SEARCH_MAX,
 };
+use brain_metadata::registry::ScopeBound;
 use brain_metadata::tables::memory::{
     space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
 };
@@ -1728,8 +1729,9 @@ fn collect_exact_scan<T>(
 
     impl Subscriber for Collector {
         fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            metadata.target() == "brain_ops::semantic_retriever"
-                && *metadata.level() == Level::DEBUG
+            *metadata.level() == Level::DEBUG
+                && (metadata.target() == "brain_ops::semantic_retriever"
+                    || metadata.target() == "brain_index::hnsw")
         }
 
         fn new_span(&self, _: &Attributes<'_>) -> Id {
@@ -1743,8 +1745,10 @@ fn collect_exact_scan<T>(
         fn event(&self, event: &Event<'_>) {
             let mut fields = Fields::default();
             event.record(&mut fields);
-            if fields.0.get("message").map(String::as_str) == Some("single-space scan stage costs")
-            {
+            if matches!(
+                fields.0.get("message").map(String::as_str),
+                Some("single-space scan stage costs" | "hnsw search work")
+            ) {
                 self.0.lock().expect("collector lock").push(fields);
             }
         }
@@ -1946,8 +1950,7 @@ fn several_named_spaces_are_each_served_by_their_own_exact_lane() {
     );
 }
 
-/// A space the query names that has no registry row is served by the shared
-/// walk, as it always was — and the space beside it keeps its exact lane.
+/// An absent space contributes no hits alongside a space served exactly.
 #[test]
 fn an_unregistered_named_space_does_not_cost_its_neighbour_the_exact_lane() {
     let (_dir, stores, metadata) = fresh_metadata();
@@ -1966,8 +1969,6 @@ fn an_unregistered_named_space_does_not_cost_its_neighbour_the_exact_lane() {
         space_ids: vec![own, unregistered],
         ..Default::default()
     });
-    // The shared HNSW is empty, so the unregistered space contributes nothing
-    // through it — and the registered space's own row still comes back.
     let result = retrieve_space(&retriever, &cfg, one_hot(0));
     assert_eq!(
         result.iter().map(|r| r.id).collect::<Vec<_>>(),
@@ -1991,19 +1992,75 @@ fn bruteforce_respects_threshold_on_nonsense_query() {
     assert!(result.is_empty(), "no vector clears the 0.5 threshold");
 }
 
+fn register_session_memory(metadata: &MetadataDb, space: SpaceId, session: u64) {
+    let txn = metadata.write_txn().unwrap();
+    brain_metadata::touch_on_write(
+        &txn,
+        metadata.space_keys(),
+        ns(),
+        space.into(),
+        "scope-test",
+        session,
+        100_000_000,
+        true,
+    )
+    .unwrap();
+    txn.commit().unwrap();
+}
+
 #[test]
-fn bruteforce_session_filter_applies_inline() {
+fn empty_scope_touches_no_index() {
     let (_dir, stores, metadata) = fresh_metadata();
-    let space_a = SpaceId::new();
-    // Two memories, same vector, different sessions.
-    let id_s1 = plant_memory(&metadata, 10, 1, space_a, 1, 100, one_hot(0), false);
-    plant_memory(&metadata, 11, 1, space_a, 2, 101, one_hot(0), false);
-    register_space(&metadata, space_a, 2);
+    let space = SpaceId::new();
+    let id = plant_memory(&metadata, 10, 1, space, 7, 100, one_hot(0), false);
+    register_session_memory(&metadata, space, 7);
+    let retriever = build_retriever(stores);
+    let mut graph = HnswIndex::with_capacity_hint(IndexParams::default_v1(), 1).unwrap();
+    graph.insert(id, &one_hot(0)).unwrap();
+    retriever.memory_index.swap(graph);
+
+    let (hits, work) = collect_exact_scan(|| {
+        retrieve_space(&retriever, &filters_for(space, vec![99]), one_hot(0))
+    });
+    assert!(hits.is_empty());
+    assert!(work.is_empty());
+}
+
+#[test]
+fn session_scope_with_few_live_rows_uses_exact_lane() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let mine = plant_memory(&metadata, 10, 1, space, 1, 100, one_hot(0), false);
+    plant_memory(&metadata, 11, 1, space, 2, 101, one_hot(0), false);
+    register_session_memory(&metadata, space, 1);
+    register_session_memory(&metadata, space, 2);
 
     let retriever = build_retriever(stores);
-    let result = retrieve_space(&retriever, &filters_for(space_a, vec![1]), one_hot(0));
-    assert_eq!(result.len(), 1, "only session 1 survives the inline filter");
-    assert_eq!(result[0].id, RankedItemId::Memory(id_s1));
+    let (hits, work) =
+        collect_exact_scan(|| retrieve_space(&retriever, &filters_for(space, vec![1]), one_hot(0)));
+    assert_eq!(ids(&hits), vec![mine]);
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0]["message"], "single-space scan stage costs");
+}
+
+#[test]
+fn forgotten_session_returns_nothing() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    plant_memory(&metadata, 10, 1, space, 7, 100, one_hot(0), true);
+    plant_memory(&metadata, 11, 1, space, 8, 101, one_hot(0), false);
+    register_session_memory(&metadata, space, 7);
+    register_session_memory(&metadata, space, 8);
+    let txn = metadata.write_txn().unwrap();
+    brain_metadata::registry::tombstone_session_memory(&txn, ns(), space.into(), 7).unwrap();
+    brain_metadata::registry::tombstone_space_memory(&txn, ns(), space.into()).unwrap();
+    txn.commit().unwrap();
+
+    let retriever = build_retriever(stores);
+    let (hits, work) =
+        collect_exact_scan(|| retrieve_space(&retriever, &filters_for(space, vec![7]), one_hot(0)));
+    assert!(hits.is_empty());
+    assert!(work.is_empty());
 }
 
 #[test]
@@ -2044,8 +2101,11 @@ fn unreclaimed_tombstones_count_toward_the_scan_cost_gate() {
 
     let retriever = build_retriever(stores);
     assert_eq!(
-        retriever.space_row_count(ns(), space.into()).unwrap(),
-        Some(super::SPACE_BRUTEFORCE_MAX + 1),
+        retriever
+            .space_scope(&filters_for(space, vec![]).filters.0, space)
+            .unwrap()
+            .1,
+        super::SPACE_BRUTEFORCE_MAX + 1,
     );
     let result = retrieve_space(&retriever, &filters_for(space, vec![]), one_hot(0));
     assert_eq!(result.len(), 1);
@@ -3509,9 +3569,10 @@ fn the_space_registry_row_is_read_from_the_namespaces_own_store() {
     let retriever = build_retriever(stores);
     assert_eq!(
         retriever
-            .space_row_count(ns(), space.into())
-            .expect("space_row_count"),
-        Some(9),
+            .space_scope(&filters_for(space, vec![]).filters.0, space)
+            .expect("space scope")
+            .1,
+        9,
         "the count must come from the namespace's own registry row, not the shard store's",
     );
 }
@@ -3525,29 +3586,27 @@ fn the_brute_force_fallthrough_does_not_fire_when_the_registry_row_is_where_it_b
     let retriever = build_retriever(stores);
     assert_eq!(
         retriever
-            .space_row_count(ns(), space.into())
-            .expect("space_row_count"),
-        Some(3),
+            .space_scope(&filters_for(space, vec![]).filters.0, space)
+            .expect("space scope")
+            .1,
+        3,
         "a registry row in the namespace's own store is found, so the routing gate reads a \
          count instead of falling through to a scan of a store with nothing in it",
     );
 }
 
 #[test]
-fn the_brute_force_fallthrough_fires_when_the_namespace_has_no_registry_row() {
+fn the_scope_is_empty_when_the_namespace_has_no_registry_row() {
     let (_dir, stores, _tenant) = fresh_metadata();
     let space = SpaceId::new();
-    // Registered ONLY in the shard store: from the namespace's point of view
-    // the space has no row at all, which is the one case the fallthrough is
-    // for.
     register_space_in(stores.shared(), ns(), space, 7);
 
     let retriever = build_retriever(stores);
     assert_eq!(
         retriever
-            .space_row_count(ns(), space.into())
-            .expect("space_row_count"),
-        None,
+            .space_scope(&filters_for(space, vec![]).filters.0, space)
+            .expect("space scope"),
+        (ScopeBound::Empty, 0),
         "a row only in the shard store is not this namespace's row",
     );
 }

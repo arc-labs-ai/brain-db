@@ -17,7 +17,7 @@ use brain_core::{
     BackfillId, BackfillProgress, BackfillRequest, EdgeKind, MemoryId, MemoryKind, SessionId,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{SharedHnsw, SpaceVectorSource};
+use brain_index::{SemanticRetriever, SharedHnsw, SpaceVectorSource};
 use brain_metadata::{EntityKeys, MetadataDb, SpaceKeys};
 
 use super::writer::WriterHandle;
@@ -643,6 +643,7 @@ pub struct ExecutorContext {
     /// `!Send` — already true of the whole dispatch path (`OpsContext`),
     /// so no new constraint. `Clone` still holds (`Rc: Clone`).
     pub space_vectors: Option<Rc<dyn SpaceVectorSource>>,
+    semantic: Option<Arc<dyn SemanticRetriever>>,
     /// Per-shard backfill worker handle, wired at shard construction
     /// from the registered `BackfillWorker` `Arc`. `None` on contexts
     /// that didn't provision the worker (unit tests, non-shard callers);
@@ -676,24 +677,18 @@ impl ExecutorContext {
         brain_metadata::RowScope::new(self.caller_namespace, self.caller_space)
     }
 
+    /// Reads through the supplied activated namespace stores without opening any stores.
     #[must_use]
     pub fn new(
         embedder: Arc<dyn Dispatcher>,
         index: SharedHnsw,
-        metadata: SharedMetadataDb,
+        stores: NamespaceStores,
         writer: Arc<dyn WriterHandle>,
     ) -> Self {
         Self {
             embedder,
             index,
-            stores: {
-                let shard_root = metadata
-                    .path()
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."))
-                    .to_path_buf();
-                NamespaceStores::new(metadata, shard_root)
-            },
+            stores,
             writer,
             txn: None,
             caller_space: brain_core::SpaceId::default(),
@@ -701,18 +696,25 @@ impl ExecutorContext {
             caller_space_string: String::new(),
             space_vectors: None,
             backfill_handle: None,
+            semantic: None,
         }
     }
 
-    /// Attach what supplies each namespace store's key sources.
-    ///
-    /// Call it on the chain from [`Self::new`], before anything resolves a
-    /// store: [`NamespaceStores`] caches each database it opens, so a store
-    /// already opened keyless stays keyless.
+    /// Sets the retriever used by PLAN and REASON text searches.
     #[must_use]
-    pub fn with_key_sources(mut self, keys: Arc<dyn NamespaceKeySources>) -> Self {
-        self.stores = self.stores.with_key_sources(keys);
+    pub fn with_semantic_retriever(mut self, semantic: Arc<dyn SemanticRetriever>) -> Self {
+        self.semantic = Some(semantic);
         self
+    }
+
+    /// Returns the retriever used by PLAN and REASON text searches, or
+    /// `ExecError::Unsupported` when no retriever is configured.
+    pub fn semantic_retriever(&self) -> Result<&dyn SemanticRetriever, super::error::ExecError> {
+        self.semantic
+            .as_deref()
+            .ok_or(super::error::ExecError::Unsupported(
+                "semantic retriever not provisioned",
+            ))
     }
 
     /// Wire the per-shard backfill worker handle. Called once at shard

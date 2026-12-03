@@ -8,7 +8,7 @@ use redb::ReadableTable;
 
 use crate::cascade::DEFAULT_CASCADE_CONFIDENCE_THRESHOLD;
 use crate::db::MetadataDb;
-use crate::registry::drop_space_tombstone;
+use crate::registry::{drop_session_memory, drop_space_memory};
 use crate::statement::evidence::{
     read_statement_evidence_entries_w, remove_evidence_memory, rescore_after_evidence_removal,
 };
@@ -52,15 +52,23 @@ impl MetadataDb {
                 let mut mems = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
                 let scope = mems.get(&key).map_err(transient)?.map(|row| {
                     let row = row.value();
-                    (row.namespace_id, row.space_id_bytes)
+                    (
+                        row.namespace_id,
+                        row.space_id_bytes,
+                        row.session_id,
+                        row.is_active(),
+                    )
                 });
                 mems.remove(&key).map_err(transient)?;
                 scope
             };
-            if let Some((namespace_id, space_id_bytes)) = scope {
+            if let Some((namespace_id, space_id_bytes, session_id, was_active)) = scope {
                 memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, key)
                     .map_err(transient)?;
-                drop_space_tombstone(&wtxn, namespace_id, space_id_bytes).map_err(transient)?;
+                drop_space_memory(&wtxn, namespace_id, space_id_bytes, was_active)
+                    .map_err(transient)?;
+                drop_session_memory(&wtxn, namespace_id, space_id_bytes, session_id, was_active)
+                    .map_err(transient)?;
 
                 strip_evidence_rows(
                     &wtxn,
@@ -814,38 +822,43 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_decrements_space_tombstone_count_once_and_preserves_live_count() {
+    fn reclaim_decrements_space_and_session_counts_once() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
         let enc = sample_encode(1, 1);
         let victim = enc.memory_id;
         let mut other = sample_encode(2, 1);
         other.request_id = rid(2);
+        let mut keeper = sample_encode(3, 1);
+        keeper.request_id = rid(3);
         db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
         db.apply(2, TS + 1, &WalPayload::Encode(other)).unwrap();
-        soft_forget(&db, 3, TS + 2, victim, 1);
+        db.apply(3, TS + 2, &WalPayload::Encode(keeper)).unwrap();
+        soft_forget(&db, 4, TS + 3, victim, 1);
         let counts = || {
-            let space = crate::registry::space_get(&db.read_txn().unwrap(), 1, aid(1).into())
+            let rtxn = db.read_txn().unwrap();
+            let space = crate::registry::space_get(&rtxn, 1, aid(1).into())
+                .unwrap()
+                .unwrap();
+            let session = crate::session_get(&rtxn, 1, aid(1).into(), 42)
                 .unwrap()
                 .unwrap();
             (
                 space.memory_count,
                 space.tombstone_count,
-                space.rows_scanned(),
+                session.memory_count,
             )
         };
-        assert_eq!(counts(), (1, 1, 2));
+        assert_eq!(counts(), (2, 1, 2));
 
-        reclaim(&db, 4, victim);
+        reclaim(&db, 5, mid(2, 1));
+        assert_eq!(counts(), (1, 1, 1));
+        reclaim(&db, 5, mid(2, 1));
+        assert_eq!(counts(), (1, 1, 1));
+        reclaim(&db, 6, victim);
         assert_eq!(counts(), (1, 0, 1));
-        reclaim(&db, 4, victim);
+        reclaim(&db, 6, victim);
         assert_eq!(counts(), (1, 0, 1));
-        soft_forget(&db, 5, TS + 4, mid(2, 1), 1);
-        assert_eq!(counts(), (0, 1, 1));
-        reclaim(&db, 6, mid(2, 1));
-        assert_eq!(counts(), (0, 0, 0));
-        reclaim(&db, 6, mid(2, 1));
-        assert_eq!(counts(), (0, 0, 0));
     }
 
     #[test]

@@ -4849,10 +4849,10 @@ pub fn spawn_shard(
             // resumable worker.
             let backfill_worker = Rc::new(brain_workers::workers::backfill::BackfillWorker::new());
 
-            let mut executor_ctx = ExecutorContext::new(
+            let executor_ctx = ExecutorContext::new(
                 dispatcher.clone(),
                 hnsw_shared.clone(),
-                metadata.clone(),
+                stores.clone(),
                 writer,
             )
             // Per-space brute-force retrieval lane: exact cosine scan of a
@@ -4860,13 +4860,8 @@ pub fn spawn_shard(
             .with_space_vectors(Rc::new(ArenaSpaceVectorSource::new(arena_cell.clone())))
             // Backfill control handle — same Arc registered in the
             // scheduler below.
-            .with_backfill_handle(backfill_worker.clone());
-            // The executor reads a tenant's rows through the same resolver
-            // the writer writes through, so a store is opened once and both
-            // sides see its key sources. `ExecutorContext::new` builds its
-            // own keyless resolver; replacing it before anything resolves a
-            // store is what makes the two halves one.
-            executor_ctx.stores = stores.clone();
+            .with_backfill_handle(backfill_worker.clone())
+            .with_semantic_retriever(semantic_retriever_for_ops.clone());
 
             // The lexical retriever was constructed alongside the
             // tantivy open above and propagated in here pre-built.
@@ -7588,13 +7583,12 @@ mod tests {
                     brain_planner::executor::context::FixtureKeySources,
                 ));
                 let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
-                let mut executor = ExecutorContext::new(
+                let executor = ExecutorContext::new(
                     stub_dispatcher(),
                     shared,
-                    metadata,
+                    stores,
                     writer as Arc<dyn WriterHandle>,
                 );
-                executor.stores = stores;
                 let ops = Rc::new(brain_ops::test_support::ops_context_for_tests(
                     executor,
                     tempdir.path(),

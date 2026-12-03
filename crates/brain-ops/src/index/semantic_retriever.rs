@@ -37,6 +37,7 @@ use brain_index::{
     SemanticQuery, SemanticRetriever, SemanticRetrieverConfig, SemanticScope, SharedHnsw,
     SpaceVectorSource, SEMANTIC_EF_SEARCH_MAX, VECTOR_DIM,
 };
+use brain_metadata::registry::{scope_bound, ScopeBound};
 use brain_metadata::tables::memory::{
     space_timeline_prefix_space, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
     SPACE_TIMELINE_KEY_LEN,
@@ -185,6 +186,24 @@ impl Drop for FrameScoreTimer {
 /// because the `[index]` TOML surface does not yet carry an index-tuning
 /// block, and the value is calibrated by the recall probe.
 pub const SPACE_BRUTEFORCE_MAX: u64 = 20_000;
+
+enum SpaceLane {
+    Empty,
+    Exact,
+    SpaceGraph,
+    Shared,
+}
+
+impl SpaceLane {
+    fn choose(bound: ScopeBound, space_rows: u64, graph_ready: bool) -> Self {
+        match bound {
+            ScopeBound::Empty => Self::Empty,
+            ScopeBound::AtMost(_) if space_rows <= SPACE_BRUTEFORCE_MAX => Self::Exact,
+            ScopeBound::AtMost(_) if graph_ready => Self::SpaceGraph,
+            ScopeBound::AtMost(_) => Self::Shared,
+        }
+    }
+}
 
 /// Whether a read scoped to exactly one space admits soft-forgotten
 /// memories.
@@ -539,49 +558,35 @@ impl BrainSemanticRetriever {
         filters: &SemanticFilters,
         arena: Option<&dyn SpaceVectorSource>,
     ) -> Result<Vec<RankedItem>, SemanticError> {
-        // Per-space lanes. A query that names its spaces serves each one from
-        // that space's own vectors — an exact cosine scan when its scan cost
-        // fits the row cap, the space's own HNSW graph when it exceeds it.
-        // The shared graph misses a sparse tenant at high
-        // selectivity. The lanes run when the shard read path is active
-        // (`arena.is_some()` — the arena handle is the read-path marker, not
-        // the vector source; see below).
-        //
-        // Each named space is decided on its own: a space whose lane declines
-        // — missing registry row, too large to hold a resident graph, or no
-        // registry entry — is handed to the shared HNSW walk below,
-        // which then runs over exactly the spaces that need it. A fused read
-        // (the caller's own space together with the namespace's reserved
-        // knowledge space) therefore keeps the exact lane for whichever of the
-        // two can serve it rather than dropping both to the shared walk.
-        //
-        // The arena is the routing signal. The exact lane reads durable frames
-        // selected by metadata pointers.
+        // The arena marks the shard read path. Each named space has its own
+        // lane; the shared graph covers only spaces whose local lane declines.
         let mut lanes: Vec<Vec<RankedItem>> = Vec::new();
-        let mut shared_spaces: Vec<brain_core::SpaceId> = filters.space_ids.clone();
+        let mut shared_spaces = Vec::new();
         if arena.is_some() && !filters.space_ids.is_empty() {
-            shared_spaces.clear();
-            for space in &filters.space_ids {
-                let one = narrow_to_space(filters, *space);
-                let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(*space);
-                let trace_started = super::read_trace::enabled().then(std::time::Instant::now);
-                let mut graph_read = None;
-                let hits = match self.space_row_count(filters.namespace_id, space_bytes)? {
-                    None => None,
-                    Some(rows) if rows <= SPACE_BRUTEFORCE_MAX => {
-                        self.brute_force_memory(vector, config, &one)?
+            for &space in &filters.space_ids {
+                let (bound, rows) = self.space_scope(filters, space)?;
+                let fits_graph_budget = rows <= space_hnsw_max_nodes() as u64;
+                let hits = match SpaceLane::choose(bound, rows, fits_graph_budget) {
+                    SpaceLane::Empty => continue,
+                    SpaceLane::Exact => {
+                        self.brute_force_memory(vector, config, &narrow_to_space(filters, space))?
                     }
-                    Some(rows) => {
-                        graph_read =
-                            trace_started.map(|_| self.trace_tip(filters.namespace_id, *space));
-                        self.per_space_memory(vector, config, &one, rows)?
-                    }
-                };
-                match hits {
-                    Some(hits) => {
-                        if let (Some(tip), Some(started)) = (graph_read, trace_started) {
+                    SpaceLane::SpaceGraph => {
+                        let trace = super::read_trace::enabled().then(|| {
+                            (
+                                std::time::Instant::now(),
+                                self.trace_tip(filters.namespace_id, space),
+                            )
+                        });
+                        let hits = self.per_space_memory(
+                            vector,
+                            config,
+                            &narrow_to_space(filters, space),
+                            rows,
+                        )?;
+                        if let (Some(hits), Some((started, tip))) = (&hits, trace) {
                             self.record_graph_read(
-                                *space,
+                                space,
                                 tip,
                                 "resident_hnsw",
                                 "covered",
@@ -589,14 +594,20 @@ impl BrainSemanticRetriever {
                                 started,
                             );
                         }
-                        lanes.push(hits);
+                        hits
                     }
-                    None => shared_spaces.push(*space),
+                    SpaceLane::Shared => None,
+                };
+                match hits {
+                    Some(hits) => lanes.push(hits),
+                    None => shared_spaces.push(space),
                 }
             }
             if shared_spaces.is_empty() {
                 return Ok(merge_space_lanes(lanes, config.top_k));
             }
+        } else {
+            shared_spaces.clone_from(&filters.space_ids);
         }
 
         // The shared walk covers the spaces no per-space lane served. An empty
@@ -725,34 +736,27 @@ impl BrainSemanticRetriever {
         });
     }
 
-    /// The space's scan cost from the SPACES registry: live rows plus
-    /// unreclaimed tombstones. This gates exact scans against the space's
-    /// own graph or the shared graph. `None` when the space has no registry row.
-    ///
-    /// The registry row is the namespace's own, so it is read from the
-    /// namespace's own store. Read from the shard store it is always absent,
-    /// which routes every single-space query into an exact scan of a store
-    /// that holds no rows at all.
-    fn space_row_count(
+    /// Read the live bound and total scan cost from one namespace snapshot.
+    fn space_scope(
         &self,
-        namespace_id: u32,
-        space_bytes: [u8; 16],
-    ) -> Result<Option<u64>, SemanticError> {
+        filters: &SemanticFilters,
+        space: brain_core::SpaceId,
+    ) -> Result<(ScopeBound, u64), SemanticError> {
+        let namespace_id = filters.namespace_id;
+        let space_bytes = space.into();
         let store = self.store(namespace_id)?;
         let rtxn = store
             .read_txn()
             .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
-        let count = brain_metadata::space_get(&rtxn, namespace_id, space_bytes)
-            .map_err(|e| SemanticError::Internal(format!("space_get: {e}")))?
-            .map(|meta| meta.rows_scanned());
-        if count.is_none() {
-            tracing::debug!(
-                target: "brain_ops::semantic_retriever",
-                namespace_id,
-                "brute-force fallthrough: space registry row absent",
-            );
+        let bound = scope_bound(&rtxn, namespace_id, space_bytes, &filters.session_ids)
+            .map_err(|e| SemanticError::Internal(format!("scope_bound: {e}")))?;
+        if bound == ScopeBound::Empty {
+            return Ok((bound, 0));
         }
-        Ok(count)
+        let rows = brain_metadata::space_get(&rtxn, namespace_id, space_bytes)
+            .map_err(|e| SemanticError::Internal(format!("space_get: {e}")))?
+            .map_or(0, |meta| meta.rows_scanned());
+        Ok((bound, rows))
     }
 
     /// Serve a single-space memory query from that space's own HNSW graph.

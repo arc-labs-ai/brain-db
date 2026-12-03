@@ -164,13 +164,12 @@ fn build_fixture() -> Fixture {
     ));
     let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
 
-    let mut executor = ExecutorContext::new(
+    let executor = ExecutorContext::new(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         shared,
-        metadata,
+        stores,
         writer as Arc<dyn WriterHandle>,
     );
-    executor.stores = stores;
 
     Fixture {
         ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor),

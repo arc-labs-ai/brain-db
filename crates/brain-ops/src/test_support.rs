@@ -151,6 +151,7 @@ pub fn ops_context_for_tests(
     // resolve their store per call from this resolver.
     let (lexical, semantic, graph) =
         retrievers_for_tests(dir, embedder, memory_index, executor.stores.clone());
+    let executor = executor.with_semantic_retriever(semantic.clone());
     crate::OpsContext::new(executor, lexical, semantic, graph)
 }
 
@@ -217,9 +218,6 @@ pub fn keyed_stores_for_tests(
 
 /// Build an `ExecutorContext` that resolves through `stores` — the same
 /// resolver the writer was built over.
-///
-/// `ExecutorContext::new` derives a resolver of its own from the store's path,
-/// which is the second open this replaces.
 #[must_use]
 pub fn executor_sharing_stores(
     embedder: Arc<dyn Dispatcher>,
@@ -227,10 +225,7 @@ pub fn executor_sharing_stores(
     stores: brain_planner::executor::context::NamespaceStores,
     writer: Arc<dyn brain_planner::WriterHandle>,
 ) -> brain_planner::ExecutorContext {
-    let shard = stores.shared().clone();
-    let mut executor = brain_planner::ExecutorContext::new(embedder, index, shard, writer);
-    executor.stores = stores;
-    executor
+    brain_planner::ExecutorContext::new(embedder, index, stores, writer)
 }
 
 /// The store a write made on behalf of `namespace` lands in.
@@ -305,13 +300,7 @@ pub fn store_of_memory(ctx: &crate::OpsContext, id: brain_core::MemoryId) -> Sha
     tenant_store_for(ctx, id.namespace())
 }
 
-/// The writer and the executor over one keyed resolver, for a fixture that
-/// already holds its own shard store and HNSW pair.
-///
-/// This is the whole of the fixture change most files need: it replaces a
-/// `RealWriterHandle::for_tests` + `ExecutorContext::new` pair, each of which
-/// built a resolver of its own — `for_tests` under a temp root of its own
-/// making, so the write landed in a file the executor never opened.
+/// Builds a test executor whose writer shares its keyed namespace stores.
 #[must_use]
 pub fn keyed_executor_for_tests(
     embedder: Arc<dyn Dispatcher>,

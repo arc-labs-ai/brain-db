@@ -1563,6 +1563,10 @@ mod tests {
             ),
             (0, 1, 1),
         );
+        let session = crate::session_get(&rtxn, 1, aid(1).into(), 42)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.memory_count, 0);
         assert_eq!(
             rtxn.open_table(MEMORIES_BY_SCOPE_TABLE)
                 .unwrap()
@@ -1599,23 +1603,31 @@ mod tests {
         other.request_id = rid(2);
         db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
         db.apply(2, TS + 1, &WalPayload::Encode(other)).unwrap();
-        let counts = || {
-            let meta = crate::registry::space_get(&db.read_txn().unwrap(), 1, aid(1).into())
+        let assert_counts = |live, tombstoned, scanned| {
+            let rtxn = db.read_txn().unwrap();
+            let meta = crate::registry::space_get(&rtxn, 1, aid(1).into())
                 .unwrap()
                 .unwrap();
-            (meta.memory_count, meta.tombstone_count, meta.rows_scanned())
+            let session = crate::session_get(&rtxn, 1, aid(1).into(), 42)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (meta.memory_count, meta.tombstone_count, meta.rows_scanned()),
+                (live, tombstoned, scanned)
+            );
+            assert_eq!(u64::from(session.memory_count), live);
         };
-        assert_eq!(counts(), (2, 0, 2));
+        assert_counts(2, 0, 2);
 
         let forget = WalPayload::Forget(forget_payload(id, 3, ForgetMode::Soft, 1));
         for _ in 0..2 {
             db.apply(3, TS + 2, &forget).unwrap();
-            assert_eq!(counts(), (1, 1, 2));
+            assert_counts(1, 1, 2);
         }
         let restore = WalPayload::RestoreMemory(restore_payload(id, 4, 1));
         for _ in 0..2 {
             db.apply(4, TS + 3, &restore).unwrap();
-            assert_eq!(counts(), (2, 0, 2));
+            assert_counts(2, 0, 2);
         }
         db.apply(
             5,
@@ -1629,7 +1641,7 @@ mod tests {
             &WalPayload::Forget(forget_payload(other_id, 6, ForgetMode::Soft, 1)),
         )
         .unwrap();
-        assert_eq!(counts(), (0, 2, 2));
+        assert_counts(0, 2, 2);
     }
 
     /// FORGET replay is idempotent: applying the same record twice leaves

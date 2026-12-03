@@ -56,6 +56,31 @@ fn test_scope() -> RowScope {
 /// any query is exactly the value the test picks.
 struct AxisZeroDispatcher;
 
+struct FixtureSemantic(SharedHnsw);
+
+impl brain_index::SemanticRetriever for FixtureSemantic {
+    fn retrieve(
+        &self,
+        query: &brain_index::SemanticQuery,
+        scope: brain_index::SemanticScope,
+        config: &brain_index::SemanticRetrieverConfig,
+        _: Option<&dyn brain_index::SpaceVectorSource>,
+    ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
+        assert_eq!(scope, brain_index::SemanticScope::Memory);
+        assert!(config.filters.0.session_ids.is_empty());
+        let brain_index::SemanticQuery::Vector(vector) = query else {
+            panic!("expected a vector query");
+        };
+        let hits = self
+            .0
+            .search_active(vector, config.top_k, Some(config.ef_search));
+        Ok(brain_index::project_memory_hits(
+            hits,
+            config.similarity_threshold,
+        ))
+    }
+}
+
 impl Dispatcher for AxisZeroDispatcher {
     fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
         Box::pin(async move {
@@ -136,11 +161,15 @@ fn build_fixture(
     };
     let ctx = ExecutorContext::new(
         Arc::new(AxisZeroDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        shard_store,
+        shared.clone(),
+        brain_planner::executor::context::NamespaceStores::new(
+            shard_store,
+            tempdir.path().to_path_buf(),
+        )
+        .with_key_sources(Arc::new(FixtureKeySources)),
         Arc::new(NopWriter) as Arc<dyn WriterHandle>,
     )
-    .with_key_sources(Arc::new(FixtureKeySources));
+    .with_semantic_retriever(Arc::new(FixtureSemantic(shared)));
 
     // The executors read the CALLER'S store, which is a different database from
     // the shard store the registry lives in. Seeding the shard store would

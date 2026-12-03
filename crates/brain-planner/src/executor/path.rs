@@ -20,6 +20,10 @@ use std::time::Instant;
 
 use brain_core::{EdgeKind, MemoryId};
 use brain_embed::VECTOR_DIM;
+use brain_index::{
+    RankedItemId, SemanticFilters, SemanticFiltersConfigSlot, SemanticQuery,
+    SemanticRetrieverConfig, SemanticScope,
+};
 use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::TextReader;
@@ -199,41 +203,46 @@ pub fn memory_allowed(
 
 /// Return up to `k` active memories admitted by the caller's evidence scope.
 pub fn search_scoped_memories(
-    rtxn: &redb::ReadTransaction,
     ctx: &ExecutorContext,
-    vector: &[f32; VECTOR_DIM],
+    text: &str,
     sessions: &SessionScope,
     k: usize,
     ef: usize,
 ) -> Result<Vec<(MemoryId, f32)>, ExecError> {
-    search_with_admission(
-        |admit| ctx.index.search_scoped(vector, k, Some(ef), admit),
-        |id| memory_allowed(rtxn, ctx, id, sessions),
-    )
-}
-
-fn search_with_admission(
-    search: impl FnOnce(&dyn Fn(MemoryId) -> bool) -> Vec<(MemoryId, f32)>,
-    admit: impl Fn(MemoryId) -> Result<bool, ExecError>,
-) -> Result<Vec<(MemoryId, f32)>, ExecError> {
-    let error = std::cell::RefCell::new(None);
-    let hits = search(&|id| {
-        let mut error = error.borrow_mut();
-        if error.is_some() {
-            return false;
-        }
-        match admit(id) {
-            Ok(allowed) => allowed,
-            Err(cause) => {
-                *error = Some(cause);
-                false
+    let semantic = ctx.semantic_retriever()?;
+    let vector = block_on(ctx.embedder.embed_query(text))?;
+    let tombstoned = ctx.txn.as_ref().map(|snap| &snap.tombstoned);
+    let config = SemanticRetrieverConfig {
+        top_k: k.saturating_add(tombstoned.map_or(0, |ids| ids.len())),
+        ef_search: ef,
+        similarity_threshold: -1.0,
+        filters: SemanticFiltersConfigSlot(SemanticFilters {
+            namespace_id: ctx.caller_namespace.raw(),
+            space_ids: vec![ctx.caller_space],
+            session_ids: sessions.0.iter().map(|session| session.0).collect(),
+            include_tombstoned: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let hits = semantic
+        .retrieve(
+            &SemanticQuery::Vector(Box::new(vector)),
+            SemanticScope::Memory,
+            &config,
+            ctx.space_vectors.as_deref(),
+        )
+        .map_err(|cause| ExecError::IndexSearchFailed(cause.to_string()))?;
+    Ok(hits
+        .into_iter()
+        .filter_map(|hit| match hit.id {
+            RankedItemId::Memory(id) if !tombstoned.is_some_and(|ids| ids.contains(&id)) => {
+                Some((id, hit.score))
             }
-        }
-    });
-    match error.into_inner() {
-        Some(cause) => Err(cause),
-        None => Ok(hits),
-    }
+            _ => None,
+        })
+        .take(k)
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -314,12 +323,12 @@ fn resolve_endpoint(
     sessions: &SessionScope,
     ctx: &ExecutorContext,
 ) -> Result<Vec<(MemoryId, f32)>, ExecError> {
-    let store = ctx.tenant_store()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     match state {
         PlanState::ByMemoryId(raw) => {
+            let store = ctx.tenant_store()?;
+            let rtxn = store
+                .read_txn()
+                .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
             let id = MemoryId::from(*raw);
             // Tombstoned starts and goals yield an empty endpoint set.
             if ctx.index.is_tombstoned(id) {
@@ -337,17 +346,7 @@ fn resolve_endpoint(
             Ok(vec![(id, 1.0)])
         }
         PlanState::ByText(text) => {
-            // Caller-supplied query text (PLAN endpoint resolution) —
-            // BGE asymmetric retrieval prefix applies.
-            let vector = block_on(ctx.embedder.embed_query(text))?;
-            search_scoped_memories(
-                &rtxn,
-                ctx,
-                &vector,
-                sessions,
-                ENDPOINT_RECALL_K,
-                ENDPOINT_RECALL_EF,
-            )
+            search_scoped_memories(ctx, text, sessions, ENDPOINT_RECALL_K, ENDPOINT_RECALL_EF)
         }
         PlanState::ByVector { .. } => Err(ExecError::Unsupported(
             "PLAN endpoint ByVector — wire vector window not yet exposed to the executor",
@@ -1144,7 +1143,9 @@ pub use scope_tests::{fixture, Fixture};
 #[cfg(test)]
 mod scope_tests {
     use super::*;
-    use crate::executor::context::{FixtureKeySources, PendingMemorySnapshot, TxnSnapshot};
+    use crate::executor::context::{
+        FixtureKeySources, NamespaceStores, PendingMemorySnapshot, TxnSnapshot,
+    };
     use crate::executor::writer::{WriterError, WriterHandle};
     use brain_core::{MemoryKind, SessionId, SpaceId};
     use brain_embed::Dispatcher;
@@ -1152,7 +1153,6 @@ mod scope_tests {
     use brain_metadata::tables::edge::{link, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
     use brain_metadata::{tables::memory::MemoryMetadata, MetadataDb};
     use brain_protocol::envelope::request::{PlanBudget, PlanRequest};
-    use redb::ReadableDatabase;
     use std::sync::Arc;
 
     struct Embedder;
@@ -1190,6 +1190,48 @@ mod scope_tests {
             Box::pin(async { panic!("read-only fixture") })
         }
     }
+    struct FixtureSemantic {
+        index: SharedHnsw,
+        store: Arc<MetadataDb>,
+    }
+
+    impl brain_index::SemanticRetriever for FixtureSemantic {
+        fn retrieve(
+            &self,
+            query: &SemanticQuery,
+            scope: SemanticScope,
+            config: &SemanticRetrieverConfig,
+            _: Option<&dyn brain_index::SpaceVectorSource>,
+        ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
+            assert_eq!(scope, SemanticScope::Memory);
+            let SemanticQuery::Vector(vector) = query else {
+                panic!("expected a vector query");
+            };
+            let rtxn = self.store.read_txn().unwrap();
+            let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
+            let filters = &config.filters.0;
+            assert!(!filters.include_tombstoned);
+            let hits = self
+                .index
+                .search(vector, config.top_k, Some(config.ef_search), |id| {
+                    table.get(id.to_be_bytes()).unwrap().is_some_and(|row| {
+                        let row = row.value();
+                        row.is_active()
+                            && row.namespace_id == filters.namespace_id
+                            && filters
+                                .space_ids
+                                .contains(&SpaceId::from(row.space_id_bytes))
+                            && (filters.session_ids.is_empty()
+                                || filters.session_ids.contains(&row.session_id))
+                    })
+                });
+            Ok(brain_index::project_memory_hits(
+                hits,
+                config.similarity_threshold,
+            ))
+        }
+    }
+
     pub struct Fixture {
         pub ctx: ExecutorContext,
         pub ids: Vec<MemoryId>,
@@ -1206,9 +1248,15 @@ mod scope_tests {
         let db = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
         let (index, index_writer) =
             SharedHnsw::from_index(brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap());
-        let ctx = ExecutorContext::new(Arc::new(Embedder), index, db, Arc::new(NoWriter))
+        let stores = NamespaceStores::new(db, dir.path().to_path_buf())
             .with_key_sources(Arc::new(FixtureKeySources));
+        let ctx = ExecutorContext::new(Arc::new(Embedder), index, stores, Arc::new(NoWriter));
         let store = ctx.tenant_store().unwrap();
+        let semantic = Arc::new(FixtureSemantic {
+            index: ctx.index.clone(),
+            store: store.clone(),
+        });
+        let ctx = ctx.with_semantic_retriever(semantic);
         let ids: Vec<_> = (1..=sessions.len())
             .map(|i| MemoryId::from(i as u128))
             .collect();
@@ -1300,41 +1348,37 @@ mod scope_tests {
     }
 
     #[test]
-    fn scoped_search_propagates_first_metadata_error() {
-        let f = fixture(&[7, 7, 7], &[]);
-        let db = redb::Database::create(f._dir.path().join("without-memories.redb")).unwrap();
-        let rtxn = db.begin_read().unwrap();
-        let sessions = SessionScope(vec![SessionId(7)]);
-        let mut query = [0.0; VECTOR_DIM];
-        query[0] = 1.0;
-        let error = search_scoped_memories(&rtxn, &f.ctx, &query, &sessions, 3, ENDPOINT_RECALL_EF)
-            .unwrap_err();
-        let ExecError::MetadataReadFailed(expected) = error else {
-            panic!("expected metadata read error, got {error:?}");
-        };
-
-        let [first, failing, later] = f.ids.as_slice() else {
-            panic!("expected three candidates");
-        };
-        let checked = std::cell::RefCell::new(Vec::new());
-        let result = search_with_admission(
-            |admit| {
-                assert!(admit(*first));
-                assert!(!admit(*failing));
-                assert!(!admit(*later));
-                vec![(*first, 1.0)]
-            },
-            |id| {
-                checked.borrow_mut().push(id);
-                if id == *first {
-                    Ok(true)
-                } else {
-                    memory_allowed(&rtxn, &f.ctx, id, &sessions)
-                }
-            },
+    fn missing_semantic_retriever_is_unsupported() {
+        let f = fixture(&[], &[]);
+        let ctx = ExecutorContext::new(
+            f.ctx.embedder.clone(),
+            f.ctx.index.clone(),
+            f.ctx.stores.clone(),
+            f.ctx.writer.clone(),
         );
-        assert!(matches!(result, Err(ExecError::MetadataReadFailed(cause)) if cause == expected));
-        assert_eq!(checked.into_inner(), vec![*first, *failing]);
+        assert!(matches!(
+            resolve_endpoint(
+                &PlanState::ByText("OAuth".into()),
+                &SessionScope::default(),
+                &ctx
+            ),
+            Err(ExecError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn in_flight_forget_is_excluded_from_scoped_text_endpoint() {
+        let f = fixture(&[7, 7], &[]);
+        let sessions = SessionScope(vec![SessionId(7)]);
+        let first =
+            search_scoped_memories(&f.ctx, "OAuth", &sessions, 1, ENDPOINT_RECALL_EF).unwrap()[0].0;
+        let ctx = f.ctx.with_txn(Arc::new(TxnSnapshot {
+            tombstoned: HashSet::from([first]),
+            ..Default::default()
+        }));
+        let hits = search_scoped_memories(&ctx, "OAuth", &sessions, 1, ENDPOINT_RECALL_EF).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_ne!(hits[0].0, first);
     }
 
     #[test]

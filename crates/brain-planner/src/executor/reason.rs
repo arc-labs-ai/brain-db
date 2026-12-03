@@ -668,12 +668,12 @@ type ResolveBaseResult =
     Result<(HashMap<MemoryId, f32>, Vec<MemoryId>, ReasonTraceBase), ExecError>;
 
 fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> ResolveBaseResult {
-    let store = ctx.tenant_store()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     match &plan.observation {
         ObservationInput::ByMemoryId(raw) => {
+            let store = ctx.tenant_store()?;
+            let rtxn = store
+                .read_txn()
+                .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
             let id = MemoryId::from(*raw);
             // A tombstoned seed yields an empty base.
             if ctx.index.is_tombstoned(id) {
@@ -704,22 +704,12 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
             Ok((map, vec![id], base_trace))
         }
         ObservationInput::ByText(text) => {
-            // Caller-supplied observation text — query side of BGE
-            // asymmetric retrieval.
-            let vector = block_on(ctx.embedder.embed_query(text))?;
             let k = plan
                 .aggregation
                 .max_supporting
                 .saturating_add(plan.aggregation.max_contradicting)
                 .max(1);
-            let hits = search_scoped_memories(
-                &rtxn,
-                ctx,
-                &vector,
-                &plan.session_scope,
-                k,
-                BASE_RECALL_EF,
-            )?;
+            let hits = search_scoped_memories(ctx, text, &plan.session_scope, k, BASE_RECALL_EF)?;
             let base_trace = if trace {
                 let ids: Vec<MemoryId> = hits.iter().map(|(id, _)| *id).collect();
                 let texts = fetch_trace_texts(&ids, ctx)?;

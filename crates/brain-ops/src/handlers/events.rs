@@ -165,7 +165,10 @@ mod tests {
         let executor = ExecutorContext::new(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
             shared,
-            metadata,
+            brain_planner::executor::context::NamespaceStores::new(
+                metadata,
+                dir.path().to_path_buf(),
+            ),
             writer as Arc<dyn WriterHandle>,
         );
         let ctx = crate::test_support::ops_context_for_tests(executor, dir.path());

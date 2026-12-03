@@ -894,6 +894,13 @@ impl MetadataDb {
                             mem.space_id_bytes,
                         )
                         .map_err(transient)?;
+                        crate::registry::tombstone_session_memory(
+                            &wtxn,
+                            mem.namespace_id,
+                            mem.space_id_bytes,
+                            mem.session_id,
+                        )
+                        .map_err(transient)?;
                     }
                     Some(captured)
                 } else {
@@ -1053,6 +1060,14 @@ impl MetadataDb {
                                 &wtxn,
                                 mem.namespace_id,
                                 mem.space_id_bytes,
+                            )
+                            .map_err(transient)?;
+                            crate::registry::restore_session_memory(
+                                &wtxn,
+                                mem.namespace_id,
+                                mem.space_id_bytes,
+                                mem.session_id,
+                                mem.created_at_unix_nanos,
                             )
                             .map_err(transient)?;
                         }

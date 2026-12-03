@@ -113,13 +113,12 @@ fn fixture() -> Fixture {
     )
     .with_key_sources(Arc::new(FixtureKeySources));
     let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
-    let mut executor = ExecutorContext::new(
+    let executor = ExecutorContext::new(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
         shared,
-        metadata.clone(),
+        stores,
         writer as Arc<dyn WriterHandle>,
     );
-    executor.stores = stores;
     let tenant = executor.tenant_store().unwrap();
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path());
     Fixture {

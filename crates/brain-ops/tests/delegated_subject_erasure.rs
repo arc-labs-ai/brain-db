@@ -127,13 +127,12 @@ fn fixture_with_pending_capacity(capacity: PendingCapacity) -> Fixture {
     let mut writer = RealWriterHandle::new(stores.clone(), hnsw_writer);
     writer.set_erasure_indexes(hype.clone(), entities.clone());
     let writer = Arc::new(writer);
-    let mut executor = ExecutorContext::new(
+    let executor = ExecutorContext::new(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
         shared,
-        metadata.clone(),
+        stores,
         writer.clone() as Arc<dyn WriterHandle>,
     );
-    executor.stores = stores;
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path());
     Fixture {
         _dir: dir,
