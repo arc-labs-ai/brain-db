@@ -54,25 +54,25 @@ pub enum TxnState {
     /// The commit has claimed the buffer and its write is in flight. The
     /// outcome belongs to that commit: the buffered work is on its way to
     /// durability, so nothing else may abort, expire or re-commit the txn
-    /// until the submit resolves into `Committed` or `Aborted`.
+    /// until the submit resolves. A pending-capacity refusal restores `Active`.
     Committing,
     Committed,
     Aborted,
     Expired,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TxnFinalCommit {
     pub committed_at_unix_nanos: u64,
     pub operations_applied: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TxnFinalAbort {
     pub operations_discarded: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxnFinalResponse {
     Commit(TxnFinalCommit),
     Abort(TxnFinalAbort),
@@ -94,24 +94,9 @@ pub struct DelegatedIdentity {
     pub space_string: String,
 }
 
-pub struct TxnEntry {
-    pub state: TxnState,
-    pub started_at_unix_nanos: u64,
-    pub expires_at_unix_nanos: u64,
-    pub timeout_seconds: u32,
-    pub final_response: Option<TxnFinalResponse>,
-    pub buffer: Option<TxnBuffer>,
-    /// Frozen delegated identity for a txn begun with `act_as`. `None` for a
-    /// non-delegated txn, which commits as the connection's own identity.
-    pub delegated: Option<DelegatedIdentity>,
-    /// Wire-level session that opened this txn. The connection layer
-    /// fans out [`TxnStore::abort_orphaned_for_connection`] when this
-    /// session's TCP/TLS connection drops, so buffered work doesn't
-    /// linger occupying RAM until the per-txn expiry sweep. All-zero
-    /// means "no session" (in-process tests) — the sweep treats it as
-    /// "never owned by any disconnect" and leaves the entry alone.
-    pub connection_id: [u8; 16],
-}
+mod entry;
+
+use entry::TxnEntry;
 
 // ---------------------------------------------------------------------------
 // Buffer.
@@ -269,7 +254,7 @@ pub struct TxnStore {
 }
 
 /// What a `TXN_COMMIT` found when it tried to claim the transaction.
-pub(crate) enum CommitClaim {
+enum CommitClaim {
     /// The txn already committed; the cached response answers the retry.
     Replay(TxnCommitResponse),
     /// This call owns the commit. The buffer is out of the entry and the
@@ -293,11 +278,8 @@ impl TxnStore {
     /// Called inline on every TXN_BEGIN; cheap (one pass over the map).
     fn sweep_expired_locked(entries: &mut HashMap<TxnId, TxnEntry>, now_unix_nanos: u64) {
         for entry in entries.values_mut() {
-            if matches!(entry.state, TxnState::Active)
-                && entry.expires_at_unix_nanos <= now_unix_nanos
-            {
-                entry.state = TxnState::Expired;
-                entry.buffer = None;
+            if entry.expires_at_unix_nanos <= now_unix_nanos {
+                let _ = entry.expire();
             }
         }
     }
@@ -330,7 +312,7 @@ impl TxnStore {
                 if !txn_owned_by(e.connection_id, caller_connection_id) {
                     return Err(OpError::TxnNotFound);
                 }
-                match e.state {
+                match e.state() {
                     TxnState::Active => {
                         e.expires_at_unix_nanos =
                             now.saturating_add(u64::from(e.timeout_seconds) * 1_000_000_000);
@@ -372,16 +354,9 @@ impl TxnStore {
             if entry.connection_id != connection_id {
                 continue;
             }
-            if !matches!(entry.state, TxnState::Active) {
-                continue;
+            if entry.abort().is_ok() {
+                aborted.push(*txn_id);
             }
-            let ops = entry.buffer.as_ref().map(TxnBuffer::ops_count).unwrap_or(0);
-            entry.state = TxnState::Aborted;
-            entry.buffer = None;
-            entry.final_response = Some(TxnFinalResponse::Abort(TxnFinalAbort {
-                operations_discarded: ops,
-            }));
-            aborted.push(*txn_id);
         }
         aborted
     }
@@ -406,7 +381,7 @@ impl TxnStore {
                 if !txn_owned_by(entry.connection_id, caller_connection_id) {
                     return Err(OpError::TxnNotFound);
                 }
-                match (&entry.state, &mut entry.buffer) {
+                match (entry.state(), &mut entry.buffer) {
                     (TxnState::Active, Some(buf)) => {
                         let r = f(buf)?;
                         entry.expires_at_unix_nanos =
@@ -426,7 +401,7 @@ impl TxnStore {
     /// Claim `txn_id` for commit: take its buffer and move it to
     /// `Committing`, both under the one lock, so a concurrent abort can
     /// never observe an `Active` entry whose writes are already in flight.
-    pub(crate) fn claim_for_commit(
+    fn claim_for_commit(
         &self,
         txn_id: TxnId,
         caller_connection_id: [u8; 16],
@@ -450,11 +425,7 @@ impl TxnStore {
                 operations_applied: c.operations_applied,
             }));
         }
-        if !matches!(entry.state, TxnState::Active) {
-            return Err(OpError::TxnExpired);
-        }
-        let buffer = entry.buffer.take().ok_or(OpError::TxnExpired)?;
-        entry.state = TxnState::Committing;
+        let buffer = entry.mark_committing()?;
         let started_at_unix_nanos = entry.started_at_unix_nanos;
         // The identity frozen at begin. `None` for a non-delegated txn.
         let delegated = entry.delegated.clone();
@@ -466,7 +437,7 @@ impl TxnStore {
     }
 
     /// Abort `txn_id` on behalf of `caller_connection_id`.
-    pub(crate) fn abort(
+    fn abort(
         &self,
         txn_id: TxnId,
         caller_connection_id: [u8; 16],
@@ -489,28 +460,61 @@ impl TxnStore {
                 operations_discarded: a.operations_discarded,
             });
         }
-        match entry.state {
-            TxnState::Active => {}
-            // A commit already claimed this txn's buffer and its write is in
-            // flight. The buffered work will be durable, so the abort is refused:
-            // answering Ok here would tell the client its writes were discarded
-            // while every one of them lands.
-            TxnState::Committing | TxnState::Committed | TxnState::Aborted | TxnState::Expired => {
-                return Err(OpError::TxnExpired);
-            }
-        }
-
-        let ops = entry.buffer.as_ref().map(TxnBuffer::ops_count).unwrap_or(0);
-        entry.state = TxnState::Aborted;
-        entry.buffer = None;
-        entry.final_response = Some(TxnFinalResponse::Abort(TxnFinalAbort {
-            operations_discarded: ops,
-        }));
+        let ops = entry.abort()?;
 
         Ok(TxnAbortResponse {
             txn_id,
             operations_discarded: ops,
         })
+    }
+
+    fn begin(
+        &self,
+        txn_id: TxnId,
+        timeout_seconds: u32,
+        connection_id: [u8; 16],
+        delegated: impl FnOnce() -> Option<DelegatedIdentity>,
+    ) -> TxnBeginResponse {
+        let mut entries = self.entries.lock();
+        let now = now_unix_nanos();
+        Self::sweep_expired_locked(&mut entries, now);
+
+        let entry = entries
+            .entry(txn_id)
+            .or_insert_with(|| TxnEntry::begin(now, timeout_seconds, delegated(), connection_id));
+        TxnBeginResponse {
+            txn_id,
+            timeout_seconds: entry.timeout_seconds,
+            started_at_unix_nanos: entry.started_at_unix_nanos,
+        }
+    }
+
+    fn abort_commit(&self, txn_id: TxnId, operations_discarded: u32) -> Result<(), OpError> {
+        self.entries
+            .lock()
+            .get_mut(&txn_id)
+            .ok_or(OpError::TxnNotFound)?
+            .abort_commit(operations_discarded)
+    }
+
+    fn restore_active_after_refusal(
+        &self,
+        txn_id: TxnId,
+        buffer: TxnBuffer,
+    ) -> Result<(), OpError> {
+        self.entries
+            .lock()
+            .get_mut(&txn_id)
+            .ok_or(OpError::TxnNotFound)?
+            .restore_active_after_refusal(buffer)
+    }
+
+    fn mark_committed(&self, txn_id: TxnId, response: TxnFinalCommit) -> Result<(), OpError> {
+        self.entries
+            .lock()
+            .get_mut(&txn_id)
+            .ok_or(OpError::TxnNotFound)?
+            .mark_committed(response)
     }
 }
 
@@ -538,55 +542,16 @@ pub async fn handle_txn_begin(
     ctx: &OpsContext,
 ) -> Result<TxnBeginResponse, OpError> {
     let timeout_seconds = clamp_timeout(req.timeout_seconds);
-    let store = &*ctx.txn_store;
-    let mut entries = store.entries.lock();
-    let now = now_unix_nanos();
-    TxnStore::sweep_expired_locked(&mut entries, now);
-
-    // Replay support: same txn_id → return the cached begin response.
-    if let Some(entry) = entries.get(&req.txn_id) {
-        return Ok(TxnBeginResponse {
-            txn_id: req.txn_id,
-            timeout_seconds: entry.timeout_seconds,
-            started_at_unix_nanos: entry.started_at_unix_nanos,
-        });
-    }
-
-    // Freeze the delegated identity when the begin carried an `act_as`.
-    // Authorization (R1: the ACT_AS grant, R2: the `may_act` allowlist) has
-    // already run in the dispatch layer before this handler is reached, and by
-    // this point `ctx.executor` carries the resolved effective identity — the
-    // same triple the direct delegated-write path (ENCODE with `act_as`) runs
-    // under. TXN_COMMIT arrives with no `act_as`, so we capture the identity
-    // here and the commit reads it back rather than re-deriving one.
-    let delegated = if req.act_as.is_some() {
-        Some(DelegatedIdentity {
-            space_id: ctx.executor.caller_space,
-            namespace: ctx.executor.caller_namespace,
-            space_string: ctx.executor.caller_space_string.clone(),
-        })
-    } else {
-        None
-    };
-
-    let expires_at = now.saturating_add(u64::from(timeout_seconds) * 1_000_000_000);
-    let entry = TxnEntry {
-        state: TxnState::Active,
-        started_at_unix_nanos: now,
-        expires_at_unix_nanos: expires_at,
-        timeout_seconds,
-        final_response: None,
-        buffer: Some(TxnBuffer::default()),
-        delegated,
-        connection_id,
-    };
-    entries.insert(req.txn_id, entry);
-
-    Ok(TxnBeginResponse {
-        txn_id: req.txn_id,
-        timeout_seconds,
-        started_at_unix_nanos: now,
-    })
+    Ok(ctx
+        .txn_store
+        .begin(req.txn_id, timeout_seconds, connection_id, || {
+            // Commit uses the authorized identity captured at begin.
+            req.act_as.as_ref().map(|_| DelegatedIdentity {
+                space_id: ctx.executor.caller_space,
+                namespace: ctx.executor.caller_namespace,
+                space_string: ctx.executor.caller_space_string.clone(),
+            })
+        }))
 }
 
 pub async fn handle_txn_commit(
@@ -612,13 +577,7 @@ pub async fn handle_txn_commit(
     // the buffer through a different route would slip past it. Reject
     // an oversized buffer here too, before we touch the writer.
     if ops_applied > MAX_TXN_OPS {
-        let mut entries = store.entries.lock();
-        if let Some(entry) = entries.get_mut(&req.txn_id) {
-            entry.state = TxnState::Aborted;
-            entry.final_response = Some(TxnFinalResponse::Abort(TxnFinalAbort {
-                operations_discarded: ops_applied,
-            }));
-        }
+        store.abort_commit(req.txn_id, ops_applied)?;
         return Err(OpError::TransactionTooLarge {
             ops: ops_applied,
             cap: MAX_TXN_OPS,
@@ -658,17 +617,10 @@ pub async fn handle_txn_commit(
     match real_writer.submit(write).await {
         Ok(_ack) => {}
         Err(err) => {
-            let mut entries = store.entries.lock();
-            if let Some(entry) = entries.get_mut(&req.txn_id) {
-                if matches!(err, brain_planner::WriterError::PendingIndexFull { .. }) {
-                    entry.buffer = Some(buffer);
-                    entry.state = TxnState::Active;
-                } else {
-                    entry.state = TxnState::Aborted;
-                    entry.final_response = Some(TxnFinalResponse::Abort(TxnFinalAbort {
-                        operations_discarded: ops_applied,
-                    }));
-                }
+            if matches!(err, brain_planner::WriterError::PendingIndexFull { .. }) {
+                store.restore_active_after_refusal(req.txn_id, buffer)?;
+            } else {
+                store.abort_commit(req.txn_id, ops_applied)?;
             }
             return Err(OpError::ExecError(brain_planner::ExecError::WriterFailed(
                 err,
@@ -709,16 +661,13 @@ pub async fn handle_txn_commit(
     }
 
     let committed_at = now_unix_nanos();
-    {
-        let mut entries = store.entries.lock();
-        if let Some(entry) = entries.get_mut(&req.txn_id) {
-            entry.state = TxnState::Committed;
-            entry.final_response = Some(TxnFinalResponse::Commit(TxnFinalCommit {
-                committed_at_unix_nanos: committed_at,
-                operations_applied: ops_applied,
-            }));
-        }
-    }
+    store.mark_committed(
+        req.txn_id,
+        TxnFinalCommit {
+            committed_at_unix_nanos: committed_at,
+            operations_applied: ops_applied,
+        },
+    )?;
     let _ = started_at; // reserved for future logging
 
     Ok(TxnCommitResponse {
@@ -979,21 +928,13 @@ mod tests {
     fn abort_during_commit_refuses_and_leaves_the_txn_committing() {
         let store = TxnStore::new();
         let id = [1u8; 16];
-        let mut buffer = TxnBuffer::default();
-        fill_buffer(&mut buffer, 2);
-        store.entries.lock().insert(
-            id,
-            TxnEntry {
-                state: TxnState::Active,
-                started_at_unix_nanos: 1,
-                expires_at_unix_nanos: u64::MAX,
-                timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
-                final_response: None,
-                buffer: Some(buffer),
-                delegated: None,
-                connection_id: [0u8; 16],
-            },
-        );
+        store.begin(id, DEFAULT_TIMEOUT_SECONDS, [0u8; 16], || None);
+        store
+            .with_buffer(id, [0u8; 16], |buffer| {
+                fill_buffer(buffer, 2);
+                Ok(())
+            })
+            .unwrap();
 
         match store
             .claim_for_commit(id, [0u8; 16])
@@ -1010,7 +951,7 @@ mod tests {
 
         let entries = store.entries.lock();
         let entry = entries.get(&id).expect("claimed txn must remain present");
-        assert_eq!(entry.state, TxnState::Committing);
+        assert_eq!(entry.state(), TxnState::Committing);
         assert!(entry.final_response.is_none());
     }
 
@@ -1018,21 +959,13 @@ mod tests {
     fn abort_active_txn_succeeds_and_reports_buffered_ops() {
         let store = TxnStore::new();
         let id = [2u8; 16];
-        let mut buffer = TxnBuffer::default();
-        fill_buffer(&mut buffer, 2);
-        store.entries.lock().insert(
-            id,
-            TxnEntry {
-                state: TxnState::Active,
-                started_at_unix_nanos: 1,
-                expires_at_unix_nanos: u64::MAX,
-                timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
-                final_response: None,
-                buffer: Some(buffer),
-                delegated: None,
-                connection_id: [0u8; 16],
-            },
-        );
+        store.begin(id, DEFAULT_TIMEOUT_SECONDS, [0u8; 16], || None);
+        store
+            .with_buffer(id, [0u8; 16], |buffer| {
+                fill_buffer(buffer, 2);
+                Ok(())
+            })
+            .unwrap();
 
         let response = store
             .abort(id, [0u8; 16])
