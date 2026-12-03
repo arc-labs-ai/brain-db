@@ -216,9 +216,9 @@ pub use tables::scope::{knowledge_space, DeclScope, RowScope, ScopeMode, TypeSco
 pub use tables::space::SpaceActivity;
 pub use tables::vector_pointer::{
     group_by_frame, memory_vector_pointer_get, memory_vector_pointer_get_batch,
-    memory_vector_pointer_put, memory_vector_pointer_remove, memory_vector_pointer_scan_space,
-    FrameFetch, SealedUnder, VectorPointer, VectorPointerError, VectorPointerOpError,
-    MEMORY_VECTOR_POINTERS_TABLE, VECTOR_POINTER_BYTES,
+    memory_vector_pointer_put, memory_vector_pointer_remove, FrameFetch, SealedUnder,
+    VectorPointer, VectorPointerError, VectorPointerOpError, MEMORY_VECTOR_POINTERS_TABLE,
+    VECTOR_POINTER_BYTES,
 };
 
 #[cfg(all(test, not(miri)))]

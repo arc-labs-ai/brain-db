@@ -47,6 +47,7 @@ impl MetadataDb {
             // same transaction: the space no longer holds a memory whose row
             // is gone.
             let key = p.memory_id.to_be_bytes();
+            memory_vector_pointer_remove(&wtxn, p.memory_id).map_err(transient)?;
             let scope = {
                 let mut mems = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
                 let scope = mems.get(&key).map_err(transient)?.map(|row| {
@@ -77,7 +78,6 @@ impl MetadataDb {
             }
             // By-id cleanup is safe even if a prior apply already removed the row.
             memory_payload::remove_artifacts(&wtxn, p.memory_id).map_err(transient)?;
-            memory_vector_pointer_remove(&wtxn, p.memory_id).map_err(transient)?;
             purge_adjacent_edges(&wtxn, p.memory_id)?;
             {
                 let mut texts = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;

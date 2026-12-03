@@ -9,76 +9,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{NamespaceId, SpaceId};
-use brain_metadata::frames::reclaim::{reclaim_memory_frames_bounded, ReclaimCursor};
+use brain_metadata::frames::reclaim::{
+    reclaim_memory_frames_tracked, ReclaimCursor, SweepContinuation, SweepSnapshot,
+    TrackedProgress, TrackedReclaim,
+};
 use brain_metadata::tables::space::{space_key, space_range_bounds, SPACES_TABLE};
-use brain_metadata::tables::vector_pointer::memory_vector_pointer_scan_space;
 use brain_ops::RealWriterHandle;
 use brain_planner::{executor::context::NamespaceStores, SharedMetadataDb};
-use brain_storage::frames::{segment::read_tip, Tip};
 use brain_storage::layout::SpacePaths;
 
 use crate::{Worker, WorkerConfig, WorkerContext, WorkerError, WorkerKind};
-
-type PointerState = Vec<(
-    [u8; 16],
-    Option<brain_core::SubjectId>,
-    brain_metadata::VectorPointer,
-)>;
-
-struct SweepSnapshot {
-    tip: Tip,
-    active_len: u64,
-    pointers: PointerState,
-}
-
-impl SweepSnapshot {
-    fn read(
-        store: &brain_metadata::MetadataDb,
-        scope: brain_metadata::RowScope,
-        paths: &brain_storage::layout::SpacePaths,
-    ) -> Result<Self, WorkerError> {
-        let tip = read_tip(paths).map_err(internal)?;
-        let active_len = match std::fs::metadata(paths.vector_segment(tip.sequence)) {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && tip == Tip::empty() => 0,
-            Err(error) => return Err(internal(error)),
-        };
-        Ok(Self {
-            tip,
-            active_len,
-            pointers: pointer_state(store, scope)?,
-        })
-    }
-
-    fn matches(&self, current: &Self) -> bool {
-        self.tip == current.tip
-            && self.active_len == current.active_len
-            && self.pointers == current.pointers
-    }
-
-    fn extended_by_append(&self, current: &Self) -> bool {
-        if self.tip.sequence != current.tip.sequence
-            || self.tip.frames >= current.tip.frames
-            || self.tip.rows >= current.tip.rows
-            || self.active_len >= current.active_len
-        {
-            return false;
-        }
-
-        let mut previous = self.pointers.iter().peekable();
-        for entry in &current.pointers {
-            if previous.peek().is_some_and(|old| *old == entry) {
-                previous.next();
-                continue;
-            }
-            let pointer = &entry.2;
-            if pointer.segment != self.tip.sequence || pointer.frame_offset < self.active_len {
-                return false;
-            }
-        }
-        previous.next().is_none()
-    }
-}
 
 struct SpaceSweep {
     snapshot: SweepSnapshot,
@@ -101,19 +41,6 @@ impl SpaceSweep {
             SweepProgress::Complete => None,
         }
     }
-}
-
-fn pointer_state(
-    store: &brain_metadata::MetadataDb,
-    scope: brain_metadata::RowScope,
-) -> Result<PointerState, WorkerError> {
-    Ok(
-        memory_vector_pointer_scan_space(&store.read_txn().map_err(internal)?, scope)
-            .map_err(internal)?
-            .into_iter()
-            .map(|(row, pointer)| (row.memory_id_bytes, row.subject(), pointer))
-            .collect(),
-    )
 }
 
 /// Limits source-frame work under each space's write exclusion.
@@ -487,46 +414,52 @@ impl FrameReclaimWorker {
         let pass = self.writer.frame_reclaim_pass(namespace, space).await;
         let scope = brain_metadata::RowScope::new(namespace, space);
         let previous = self.sweeps.borrow_mut().remove(&(namespace, space));
-        let current = SweepSnapshot::read(&store, scope, &paths)?;
-        let (cursor, appended) = match previous {
+        let (progress, was_appended) = match previous.as_ref() {
             Some(SpaceSweep {
                 snapshot,
                 progress: SweepProgress::Complete,
-            }) if snapshot.matches(&current) => {
-                self.sweeps.borrow_mut().insert(
-                    (namespace, space),
-                    SpaceSweep {
-                        snapshot: current,
-                        progress: SweepProgress::Complete,
-                    },
-                );
-                drop(pass);
-                return Ok(false);
-            }
+            }) => (Some(TrackedProgress::Complete { snapshot }), false),
             Some(SpaceSweep {
                 snapshot,
                 progress: SweepProgress::InFlight { cursor, appended },
-            }) => {
-                if snapshot.matches(&current) {
-                    (Some(cursor), appended)
-                } else if snapshot.extended_by_append(&current) {
-                    (Some(cursor), true)
-                } else {
-                    (None, false)
-                }
-            }
-            _ => (None, false),
+            }) => (
+                Some(TrackedProgress::InFlight { snapshot, cursor }),
+                *appended,
+            ),
+            None => (None, false),
         };
-        drop(current);
-        let report = reclaim_memory_frames_bounded(
+        let outcome = reclaim_memory_frames_tracked(
             &store,
             scope,
             &paths,
             keys,
             self.knobs.frame_ceiling,
-            cursor,
+            progress,
         )
         .map_err(WorkerError::FrameReclaim)?;
+        let (report, snapshot, appended) = match outcome {
+            TrackedReclaim::Unchanged => {
+                if let Some(previous) = previous {
+                    self.sweeps
+                        .borrow_mut()
+                        .insert((namespace, space), previous);
+                }
+                drop(pass);
+                return Ok(false);
+            }
+            TrackedReclaim::Ran {
+                report,
+                snapshot,
+                continuation,
+            } => {
+                let appended = match continuation {
+                    SweepContinuation::Unchanged => was_appended,
+                    SweepContinuation::Appended => true,
+                    SweepContinuation::Restarted => false,
+                };
+                (report, snapshot, appended)
+            }
+        };
         if let Some(refusal) = report.refused_frame {
             return Err(WorkerError::FrameReclaimRefused {
                 namespace,
@@ -535,13 +468,12 @@ impl FrameReclaimWorker {
             });
         }
         if !report.restart_required {
-            let progress = match report.next_batch.clone() {
+            let progress = match report.next_batch {
                 Some(cursor) => Some(SweepProgress::InFlight { cursor, appended }),
                 None if report.space_complete && !appended => Some(SweepProgress::Complete),
                 None => None,
             };
-            if let Some(progress) = progress {
-                let snapshot = SweepSnapshot::read(&store, scope, &paths)?;
+            if let (Some(progress), Some(snapshot)) = (progress, snapshot) {
                 self.sweeps
                     .borrow_mut()
                     .insert((namespace, space), SpaceSweep { snapshot, progress });
@@ -603,6 +535,7 @@ mod tests {
     use brain_metadata::tables::space::SpaceMetadata;
     use brain_ops::write::phase::TombstoneMode;
     use brain_ops::write::{Phase, TombstoneTarget, Write, WriteId};
+    use brain_storage::frames::segment::read_tip;
     use std::rc::Rc;
     use std::sync::atomic::AtomicBool;
 
@@ -748,18 +681,35 @@ mod tests {
 
     #[test]
     fn discovery_sweep_cache_releases_retired_entries_within_budget() {
+        let (_dir, fx) = fixture();
         let mut cache = SweepCache::default();
-        let namespace = NamespaceId::from(1);
+        let namespace = fx.executor.caller_namespace;
+        let namespace_paths = fx.executor.stores.namespace_paths(namespace).unwrap();
         let key = |id| (namespace, SpaceId::from([id; 16]));
         for id in 1..=3 {
+            let (_, space) = key(id);
+            let scope = brain_metadata::RowScope::new(namespace, space);
+            let TrackedReclaim::Ran {
+                report,
+                snapshot: Some(snapshot),
+                ..
+            } = reclaim_memory_frames_tracked(
+                &fx.tenant,
+                scope,
+                &namespace_paths.space(space),
+                fx.tenant.subject_keys().unwrap(),
+                1,
+                None,
+            )
+            .unwrap()
+            else {
+                panic!("an empty space must produce a tracked observation");
+            };
+            assert!(report.space_complete);
             cache.insert(
                 key(id),
                 SpaceSweep {
-                    snapshot: SweepSnapshot {
-                        tip: Tip::empty(),
-                        active_len: 0,
-                        pointers: Vec::new(),
-                    },
+                    snapshot,
                     progress: SweepProgress::Complete,
                 },
             );
@@ -1179,8 +1129,7 @@ mod tests {
         let worker = bounded_worker(writer.clone(), 1);
         worker.run_cycle(&ctx).await.unwrap();
         let tip = read_tip(&paths).unwrap();
-        let pointers =
-            pointer_state(&store, brain_metadata::RowScope::new(namespace, space)).unwrap();
+        let pointers = [pointer(&store, 1), pointer(&store, 2), pointer(&store, 3)];
         let second = pointer(&store, 2);
         write_memory(&writer, namespace, space, 4).await;
         let p = pointer(&store, 4);
@@ -1190,7 +1139,7 @@ mod tests {
         forget_memory(&writer, namespace, space, 4).await;
         assert_ne!(read_tip(&paths).unwrap(), tip);
         assert_eq!(
-            pointer_state(&store, brain_metadata::RowScope::new(namespace, space)).unwrap(),
+            [pointer(&store, 1), pointer(&store, 2), pointer(&store, 3)],
             pointers
         );
         worker.run_cycle(&ctx).await.unwrap();
@@ -1342,6 +1291,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hard_forget_below_watched_length_restarts_in_flight_sweep() {
+        let (_dir, fx) = fixture();
+        let space = SpaceId::new();
+        let (writer, ctx, store, paths) = context(fx, space);
+        let namespace = ctx.ops.executor.caller_namespace;
+        for n in 1..=3 {
+            write_memory(&writer, namespace, space, n).await;
+        }
+        let worker = bounded_worker(writer.clone(), 1);
+        let key = (namespace, space);
+        worker.run_cycle(&ctx).await.unwrap();
+        assert!(worker.sweeps.borrow().get(&key).unwrap().cursor().is_some());
+
+        let tip = read_tip(&paths).unwrap();
+        let forgotten = pointer(&store, 1);
+        assert_eq!(forgotten.segment, tip.sequence);
+        let forgotten_path = paths.vector_segment(forgotten.segment);
+        assert!(forgotten.frame_offset < std::fs::metadata(&forgotten_path).unwrap().len());
+        let second = pointer(&store, 2);
+        forget_memory(&writer, namespace, space, 1).await;
+        assert_eq!(read_tip(&paths).unwrap(), tip);
+
+        worker.run_cycle(&ctx).await.unwrap();
+        assert_eq!(pointer(&store, 2), second);
+        finish_space(&worker, &ctx, key).await;
+        assert!(!forgotten_path.exists());
+        for n in 2..=3 {
+            assert_vector(&store, namespace, space, &paths, n);
+        }
+    }
+
+    #[tokio::test]
     async fn hard_forget_invalidates_completed_space_without_tip_change() {
         let (_dir, fx) = fixture();
         let space = SpaceId::new();
@@ -1358,10 +1339,11 @@ mod tests {
         assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 1);
         finish_space(&worker, &ctx, (namespace, space)).await;
         assert!(!old_path.exists());
-        assert!(
-            pointer_state(&store, brain_metadata::RowScope::new(namespace, space))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(brain_metadata::memory_vector_pointer_get(
+            &store.read_txn().unwrap(),
+            MemoryId::pack(0, 1, 0),
+        )
+        .unwrap()
+        .is_none());
     }
 }

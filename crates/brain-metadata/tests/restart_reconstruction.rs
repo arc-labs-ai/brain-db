@@ -57,9 +57,11 @@ use brain_metadata::tables::memory::{
     MEMORIES_TABLE,
 };
 use brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE;
-use brain_metadata::{AidsCache, MetadataDb, RowScope, AIDS_CACHE_FILE};
+use brain_metadata::tables::vector_pointer::{PlacementReader, SealedUnder};
+use brain_metadata::{memory_vector_pointer_get, AidsCache, MetadataDb, RowScope, AIDS_CACHE_FILE};
 use brain_protocol::envelope::response::EncodeStageArtifact;
 use brain_storage::arena::file::ArenaFile;
+use brain_storage::layout::SpacePaths;
 use brain_storage::recovery::{
     recover, MetadataSink, MetadataSinkError, RecoveryError, RecoverySinks, SinkRouteError,
 };
@@ -468,10 +470,38 @@ fn a_subjectless_memorys_text_is_readable_after_restart_under_the_space_key() {
 
 #[test]
 fn a_replayed_memorys_embedding_is_readable_after_restart() {
-    let (env, id) = replayed(Some(fixture_subject()));
+    let env = Restart::new();
+    let id = memory_id(1);
+    let payload = WalPayload::Encode(encode_payload(1, Some(fixture_subject())));
+    env.write_wal(vec![record(payload.clone(), T0)]);
     let expected = fixture_vector();
+    let paths = SpacePaths::at(
+        env.meta_path.parent().expect("metadata directory"),
+        scope().space(),
+    );
+    let indexed_pointer = |db: &MetadataDb| {
+        let txn = db.read_txn().expect("placement snapshot");
+        let pointer = memory_vector_pointer_get(&txn, id)
+            .expect("read point pointer")
+            .expect("point pointer exists");
+        assert_eq!(pointer.sealed_under, SealedUnder::Subject);
+        let segment = std::fs::read(paths.vector_segment(pointer.segment)).expect("read segment");
+        let frame = brain_storage::frames::read_frame(&segment, pointer.frame_offset as usize)
+            .expect("read frame interval");
+        let (rows, overflow) = PlacementReader::open(&txn, scope())
+            .expect("open placement index")
+            .frame_rows(pointer.segment, pointer.frame_offset, frame.next as u64)
+            .expect("read indexed frame");
+        assert!(overflow.is_none());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.memory_id(), id);
+        assert_eq!(rows[0].1, pointer);
+        pointer
+    };
 
     let db = env.open();
+    env.replay_into(&db);
+    let placement = indexed_pointer(&db);
     let after_replay = open_vector(&db, id).expect("replay seals the frame embedding");
     assert_eq!(after_replay.len(), brain_core::VECTOR_DIM);
     assert!(
@@ -484,11 +514,18 @@ fn a_replayed_memorys_embedding_is_readable_after_restart() {
     drop(db);
 
     let reopened = env.open();
+    assert_eq!(indexed_pointer(&reopened), placement);
     let after_restart = open_vector(&reopened, id).expect("the embedding survives a clean restart");
     assert!(after_restart
         .iter()
         .zip(&expected)
         .all(|(a, b)| (a - b).abs() < 1e-6),);
+
+    let lsn = row(&reopened, id)
+        .expect("replayed memory row")
+        .encoded_at_lsn;
+    reopened.apply(lsn, T0, &payload).expect("reapply ENCODE");
+    assert_eq!(indexed_pointer(&reopened), placement);
 }
 
 /// The embedding is the class whose loss took the startup index reseed to zero

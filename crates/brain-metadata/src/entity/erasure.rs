@@ -652,6 +652,14 @@ fn unname_subject_memory_rows(
     };
 
     let mut unnamed = Vec::with_capacity(doomed.len());
+    if !doomed.is_empty() {
+        match crate::tables::vector_pointer::mark_reclaim_identity_changed(wtxn, scope) {
+            Ok(()) => {}
+            Err(crate::VectorPointerOpError::Table(error)) => return Err(error.into()),
+            Err(crate::VectorPointerOpError::Storage(error)) => return Err(error.into()),
+            Err(error) => return Err(redb::StorageError::Corrupted(error.to_string()).into()),
+        }
+    }
     let mut t = wtxn.open_table(MEMORIES_TABLE)?;
     for (id, mut row) in doomed {
         row.subject_bytes = None;

@@ -629,9 +629,9 @@ fn purge_memories(
         if !owned {
             continue;
         }
+        memory_vector_pointer_remove(wtxn, MemoryId::from_be_bytes(*id))?;
         wtxn.open_table(MEMORIES_TABLE)?.remove(id)?;
         wtxn.open_table(TEXTS_TABLE)?.remove(id)?;
-        memory_vector_pointer_remove(wtxn, MemoryId::from_be_bytes(*id))?;
         wtxn.open_table(MEMORY_ARTIFACTS_TABLE)?.remove(id)?;
         wtxn.open_table(EXTRACTION_QUEUE_TABLE)?.remove(id)?;
         wtxn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)?
@@ -820,6 +820,7 @@ fn purge_scoped_indexes(
     let ns = namespace_id;
     let sp = space_id;
     let scope = crate::tables::scope::RowScope::from_bytes(ns, sp);
+    crate::tables::vector_pointer::remove_reclaim_watch(wtxn, scope)?;
     let (lo, hi) = crate::tables::forget_undo::forget_undo_scope_bounds(scope);
     purge_range!(wtxn, FORGET_UNDO_LOG_TABLE, lo, hi);
     let (lo, hi) = crate::tables::statement::evidence_overflow_scope_bounds(scope);
@@ -1361,8 +1362,8 @@ mod tests {
     use crate::tables::schema_version::{SchemaVersionRow, VALIDATOR_VERSION};
     use crate::tables::scope::{DeclScope, RowScope, TypeScope};
     use crate::tables::vector_pointer::{
-        memory_vector_pointer_get, memory_vector_pointer_put, SealedUnder, VectorPointer,
-        MEMORY_VECTOR_POINTERS_TABLE,
+        arm_watch, memory_vector_pointer_get, memory_vector_pointer_put, read_watch,
+        PlacementReader, SealedUnder, VectorPointer, MEMORY_VECTOR_POINTERS_TABLE,
     };
     use crate::MetadataDb;
     use brain_core::{
@@ -2300,6 +2301,7 @@ mod tests {
         for has_pointer in [true, false] {
             let (_dir, mut db) = open_db();
             let space = SpaceId::derive_from_string("acme", "u:1");
+            let scope = RowScope::new(NamespaceId::from(10), space);
             let id = replay_forgotten_memory(&mut db, 10, space, ForgetMode::Soft, 101, "secret");
             let pointer =
                 has_pointer.then(|| VectorPointer::new(1, 0, 0, SealedUnder::Space).unwrap());
@@ -2307,17 +2309,32 @@ mod tests {
             if let Some(pointer) = pointer {
                 memory_vector_pointer_put(&wtxn, id, pointer).unwrap();
             }
+            arm_watch(&wtxn, scope, [1; 16], 1, 0).unwrap();
             wtxn.commit().unwrap();
-            assert_eq!(
-                memory_vector_pointer_get(&db.read_txn().unwrap(), id).unwrap(),
-                pointer,
-            );
+            {
+                let rtxn = db.read_txn().unwrap();
+                assert_eq!(memory_vector_pointer_get(&rtxn, id).unwrap(), pointer);
+                assert_eq!(
+                    PlacementReader::open(&rtxn, scope)
+                        .unwrap()
+                        .last_segment()
+                        .unwrap(),
+                    has_pointer.then_some(1),
+                );
+                assert!(read_watch(&rtxn, scope).unwrap().is_some());
+            }
 
             let report = purge(&db, 10, space.into());
 
             assert_eq!(report.memories, 1);
             let rtxn = db.read_txn().unwrap();
             assert!(memory_vector_pointer_get(&rtxn, id).unwrap().is_none());
+            assert!(PlacementReader::open(&rtxn, scope)
+                .unwrap()
+                .last_segment()
+                .unwrap()
+                .is_none());
+            assert!(read_watch(&rtxn, scope).unwrap().is_none());
             assert!(rtxn
                 .open_table(MEMORIES_TABLE)
                 .unwrap()

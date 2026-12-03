@@ -187,12 +187,15 @@ pub fn append_memory_frame(
     id: MemoryId,
     vector: &[f32; VECTOR_DIM],
 ) -> Result<(), MemoryPayloadError> {
-    let memories = wtxn.open_table(MEMORIES_TABLE).map_err(storage)?;
-    let row = memories
-        .get(id.to_be_bytes())
-        .map_err(storage)?
-        .ok_or(MemoryPayloadError::NoRow)?
-        .value();
+    let row = {
+        let memories = wtxn.open_table(MEMORIES_TABLE).map_err(storage)?;
+        let row = memories
+            .get(id.to_be_bytes())
+            .map_err(storage)?
+            .ok_or(MemoryPayloadError::NoRow)?
+            .value();
+        row
+    };
     let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
     // An erased row cannot be re-sealed under the space key.
     if let Some(pointer) = wtxn

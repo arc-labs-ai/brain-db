@@ -13,10 +13,14 @@
 //! order, with rows ascending by their stored row index.
 
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
 use brain_core::MemoryId;
 use brain_storage::frames::FRAME_MAX_ROWS;
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, WriteTransaction};
+
+use super::memory::{MemoryMetadata, MEMORIES_TABLE};
+use super::scope::RowScope;
 
 /// Which key opens the frame row this pointer names.
 ///
@@ -147,6 +151,72 @@ pub const MEMORY_VECTOR_POINTERS_TABLE: redb::TableDefinition<
     [u8; VECTOR_POINTER_BYTES],
 > = redb::TableDefinition::new("memory_vector_pointers");
 
+type PlacementKey = (u32, [u8; 16], u64, u64, [u8; 16]);
+type WatchKey = (u32, [u8; 16]);
+type WatchValue = ([u8; 16], u64, u64, u8);
+
+const MEMORY_VECTOR_PLACEMENTS_TABLE: redb::TableDefinition<'static, PlacementKey, ()> =
+    redb::TableDefinition::new("memory_vector_placements");
+const FRAME_RECLAIM_WATCHES_TABLE: redb::TableDefinition<'static, WatchKey, WatchValue> =
+    redb::TableDefinition::new("frame_reclaim_watches");
+
+pub fn materialize_vector_placement_tables(
+    wtxn: &WriteTransaction,
+) -> Result<(), redb::TableError> {
+    let _ = wtxn.open_table(MEMORY_VECTOR_PLACEMENTS_TABLE)?;
+    let _ = wtxn.open_table(FRAME_RECLAIM_WATCHES_TABLE)?;
+    Ok(())
+}
+
+fn placement_key(scope: RowScope, segment: u64, offset: u64, id: [u8; 16]) -> PlacementKey {
+    (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        segment,
+        offset,
+        id,
+    )
+}
+
+fn pointer_key(scope: RowScope, id: [u8; 16], pointer: VectorPointer) -> PlacementKey {
+    placement_key(scope, pointer.segment, pointer.frame_offset, id)
+}
+
+fn owning_row(
+    table: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    id: [u8; 16],
+) -> Result<MemoryMetadata, VectorPointerOpError> {
+    let row = table
+        .get(id)?
+        .ok_or_else(|| redb::StorageError::Corrupted("vector pointer has no memory row".into()))?
+        .value();
+    if row.memory_id_bytes != id {
+        return Err(redb::StorageError::Corrupted(
+            "vector pointer memory row has a mismatched ID".into(),
+        )
+        .into());
+    }
+    Ok(row)
+}
+
+fn owner_scope(wtxn: &WriteTransaction, id: [u8; 16]) -> Result<RowScope, VectorPointerOpError> {
+    let row = owning_row(&wtxn.open_table(MEMORIES_TABLE)?, id)?;
+    Ok(RowScope::from_bytes(row.namespace_id, row.space_id_bytes))
+}
+
+fn remove_placement(
+    table: &mut redb::Table<'_, PlacementKey, ()>,
+    key: PlacementKey,
+) -> Result<(), VectorPointerOpError> {
+    if table.remove(key)?.is_none() {
+        return Err(redb::StorageError::Corrupted(
+            "vector placement index entry is missing".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Why a vector placement could not be stored, read, or removed.
 #[derive(thiserror::Error, Debug)]
 pub enum VectorPointerOpError {
@@ -166,21 +236,42 @@ pub enum VectorPointerOpError {
 ///
 /// Requires a complete [`VectorPointer`]; an unplaced vector cannot be stored.
 /// Replaces any prior placement for this id. The caller must fsync the frame before
-/// committing this transaction and commit the memory row in the same transaction.
+/// committing this transaction. The owning memory row must be visible in this
+/// transaction before the pointer is written, and the caller must release any
+/// `MEMORIES_TABLE` handle in this write transaction before calling.
 /// A crash between the frame fsync and the pointer commit can leave an unreferenced
 /// frame. A pointer present with no frame on disk is a recovery concern the caller
 /// must handle; this table neither checks nor repairs frame files.
 ///
 /// # Errors
-/// Returns the redb failure that stopped the write.
+/// The caller must abort the transaction on error.
 pub fn memory_vector_pointer_put(
     wtxn: &WriteTransaction,
     memory_id: MemoryId,
     pointer: VectorPointer,
 ) -> Result<(), VectorPointerOpError> {
-    let mut table = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
-    table.insert(&memory_id.to_be_bytes(), &pointer.to_bytes())?;
-    Ok(())
+    let id = memory_id.to_be_bytes();
+    let scope = owner_scope(wtxn, id)?;
+    let old = {
+        let mut pointers = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
+        let old = pointer_from_table(&pointers, memory_id)?;
+        let mut placements = wtxn.open_table(MEMORY_VECTOR_PLACEMENTS_TABLE)?;
+        if let Some(old) = old {
+            remove_placement(&mut placements, pointer_key(scope, id, old))?;
+        }
+        if placements
+            .insert(pointer_key(scope, id, pointer), ())?
+            .is_some()
+        {
+            return Err(redb::StorageError::Corrupted(
+                "vector placement index entry already exists".into(),
+            )
+            .into());
+        }
+        pointers.insert(id, pointer.to_bytes())?;
+        old
+    };
+    mark_reclaim_endpoints(wtxn, scope, old.into_iter().chain(std::iter::once(pointer)))
 }
 
 /// Read `memory_id`'s exact frame placement from this transaction's snapshot.
@@ -203,16 +294,29 @@ pub fn memory_vector_pointer_get(
 /// An absent id is a no-op. Removing a pointer does not remove its frame or any
 /// other row in that frame. The caller coordinates the memory's deletion in this
 /// transaction and frame reclamation after readers no longer need the frame.
+/// For an existing pointer, the owning memory row must still be visible and the
+/// caller must release any `MEMORIES_TABLE` handle in this write transaction
+/// before calling.
 ///
 /// # Errors
-/// Returns the redb failure that stopped the removal.
+/// The caller must abort the transaction on error.
 pub fn memory_vector_pointer_remove(
     wtxn: &WriteTransaction,
     memory_id: MemoryId,
 ) -> Result<(), VectorPointerOpError> {
-    let mut table = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
-    table.remove(&memory_id.to_be_bytes())?;
-    Ok(())
+    let id = memory_id.to_be_bytes();
+    let (scope, old) = {
+        let mut pointers = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
+        let Some(old) = pointer_from_table(&pointers, memory_id)? else {
+            return Ok(());
+        };
+        let scope = owner_scope(wtxn, id)?;
+        let mut placements = wtxn.open_table(MEMORY_VECTOR_PLACEMENTS_TABLE)?;
+        remove_placement(&mut placements, pointer_key(scope, id, old))?;
+        pointers.remove(id)?;
+        (scope, old)
+    };
+    mark_reclaim_endpoints(wtxn, scope, std::iter::once(old))
 }
 
 /// Resolve a shortlist of memory ids to exact frame placements in one snapshot.
@@ -252,47 +356,352 @@ fn pointer_from_table(
         .transpose()
 }
 
-/// One space's pointers and owning rows from the same snapshot, including tombstones.
-///
-/// Only the space's membership range is visited. A pointer without its owning
-/// scoped row refuses the scan; a subject identity is never inferred from a key.
-pub fn memory_vector_pointer_scan_space(
-    rtxn: &ReadTransaction,
-    scope: super::scope::RowScope,
-) -> Result<Vec<(super::memory::MemoryMetadata, VectorPointer)>, VectorPointerOpError> {
-    use super::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
+/// Bounded placement lookups for one space in a single metadata snapshot.
+pub struct PlacementReader<'txn> {
+    placements: ReadOnlyTable<PlacementKey, ()>,
+    pointers: ReadOnlyTable<[u8; 16], [u8; VECTOR_POINTER_BYTES]>,
+    memories: ReadOnlyTable<[u8; 16], MemoryMetadata>,
+    scope: RowScope,
+    snapshot: PhantomData<&'txn ReadTransaction>,
+}
 
-    let membership = rtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
-    let memories = rtxn.open_table(MEMORIES_TABLE)?;
-    let pointers = rtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
-    let start = (scope.namespace_id, scope.space_id_bytes, [0; 16]);
-    let end = (scope.namespace_id, scope.space_id_bytes, [u8::MAX; 16]);
-    let mut result = Vec::new();
-    for entry in membership.range(start..=end)? {
-        let (key, _) = entry?;
-        let (_, _, id) = key.value();
-        let memory_id = MemoryId::from_be_bytes(id);
-        let Some(pointer) = pointer_from_table(&pointers, memory_id)? else {
-            continue;
-        };
-        let row = memories
-            .get(id)?
-            .ok_or(redb::StorageError::Corrupted(
-                "scoped vector pointer has no memory row".into(),
-            ))?
-            .value();
-        if row.namespace_id != scope.namespace_id
-            || row.space_id_bytes != scope.space_id_bytes
-            || row.memory_id_bytes != id
-        {
-            return Err(redb::StorageError::Corrupted(
-                "scoped vector pointer has a foreign memory row".into(),
-            )
-            .into());
-        }
-        result.push((row, pointer));
+type FrameRows = (Vec<(MemoryMetadata, VectorPointer)>, Option<VectorPointer>);
+
+#[cfg(test)]
+mod placement_observation {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     }
-    Ok(result)
+
+    struct Observation;
+
+    impl Drop for Observation {
+        fn drop(&mut self) {
+            VISITS.set(None);
+        }
+    }
+
+    pub fn observe<T>(run: impl FnOnce() -> T) -> (T, (usize, usize)) {
+        assert!(VISITS.get().is_none());
+        VISITS.set(Some((0, 0)));
+        let _observation = Observation;
+        let result = run();
+        (result, VISITS.get().unwrap())
+    }
+
+    pub fn seek_key() {
+        if let Some((seeks, interval)) = VISITS.get() {
+            VISITS.set(Some((seeks + 1, interval)));
+        }
+    }
+
+    pub fn interval_key() {
+        if let Some((seeks, interval)) = VISITS.get() {
+            VISITS.set(Some((seeks, interval + 1)));
+        }
+    }
+}
+
+#[cfg(test)]
+pub use placement_observation::observe as observe_placement_keys;
+
+impl<'txn> PlacementReader<'txn> {
+    pub fn open(
+        rtxn: &'txn ReadTransaction,
+        scope: RowScope,
+    ) -> Result<Self, VectorPointerOpError> {
+        Ok(Self {
+            placements: rtxn.open_table(MEMORY_VECTOR_PLACEMENTS_TABLE)?,
+            pointers: rtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?,
+            memories: rtxn.open_table(MEMORIES_TABLE)?,
+            scope,
+            snapshot: PhantomData,
+        })
+    }
+
+    pub fn first_segment(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Option<u64>, VectorPointerOpError> {
+        if from > through {
+            return Ok(None);
+        }
+        Ok(self.first_key(from, 0, through)?.map(|key| key.2))
+    }
+
+    pub fn last_segment(&self) -> Result<Option<u64>, VectorPointerOpError> {
+        let start = placement_key(self.scope, 0, 0, [0; 16]);
+        let end = placement_key(self.scope, u64::MAX, u64::MAX, [u8::MAX; 16]);
+        Ok(self
+            .placements
+            .range(start..=end)?
+            .next_back()
+            .transpose()?
+            .map(|(key, _)| {
+                #[cfg(test)]
+                placement_observation::seek_key();
+                key.value().2
+            }))
+    }
+
+    fn first_key(
+        &self,
+        segment: u64,
+        offset: u64,
+        through: u64,
+    ) -> Result<Option<PlacementKey>, VectorPointerOpError> {
+        let start = placement_key(self.scope, segment, offset, [0; 16]);
+        let end = placement_key(self.scope, through, u64::MAX, [u8::MAX; 16]);
+        Ok(self
+            .placements
+            .range(start..=end)?
+            .next()
+            .transpose()?
+            .map(|(key, _)| {
+                #[cfg(test)]
+                placement_observation::seek_key();
+                key.value()
+            }))
+    }
+
+    #[cfg(test)]
+    pub fn placement_keys(&self) -> Vec<PlacementKey> {
+        let start = placement_key(self.scope, 0, 0, [0; 16]);
+        let end = placement_key(self.scope, u64::MAX, u64::MAX, [u8::MAX; 16]);
+        self.placements
+            .range(start..=end)
+            .unwrap()
+            .map(|entry| entry.unwrap().0.value())
+            .collect()
+    }
+
+    fn indexed_pointer(
+        &self,
+        key: PlacementKey,
+    ) -> Result<Option<VectorPointer>, VectorPointerOpError> {
+        let pointer = pointer_from_table(&self.pointers, MemoryId::from_be_bytes(key.4))?;
+        if let Some(pointer) = pointer {
+            if pointer_key(self.scope, key.4, pointer) != key {
+                return Err(redb::StorageError::Corrupted(
+                    "vector placement index disagrees with the primary pointer".into(),
+                )
+                .into());
+            }
+        }
+        Ok(pointer)
+    }
+
+    fn require_pointer(&self, key: PlacementKey) -> Result<VectorPointer, VectorPointerOpError> {
+        self.indexed_pointer(key)?.ok_or_else(|| {
+            redb::StorageError::Corrupted("vector placement index has no primary pointer".into())
+                .into()
+        })
+    }
+
+    pub fn representative(
+        &self,
+        segment: u64,
+    ) -> Result<Option<VectorPointer>, VectorPointerOpError> {
+        match self.first_key(segment, 0, segment)? {
+            Some(key) => self.indexed_pointer(key),
+            None => Ok(None),
+        }
+    }
+
+    /// The rows within the frame interval and the first placement beyond its row capacity.
+    pub fn frame_rows(
+        &self,
+        segment: u64,
+        start: u64,
+        end: u64,
+    ) -> Result<FrameRows, VectorPointerOpError> {
+        let mut rows = Vec::new();
+        if start >= end {
+            return Ok((rows, None));
+        }
+        let start = placement_key(self.scope, segment, start, [0; 16]);
+        let end = placement_key(self.scope, segment, end, [0; 16]);
+        for entry in self.placements.range(start..end)?.take(FRAME_MAX_ROWS + 1) {
+            let (key, _) = entry?;
+            #[cfg(test)]
+            placement_observation::interval_key();
+            let key = key.value();
+            let pointer = self.require_pointer(key)?;
+            let row = owning_row(&self.memories, key.4)?;
+            if !self.scope.owns(row.namespace_id, row.space_id_bytes) {
+                return Err(redb::StorageError::Corrupted(
+                    "vector placement index has a foreign memory row".into(),
+                )
+                .into());
+            }
+            if rows.len() == FRAME_MAX_ROWS {
+                return Ok((rows, Some(pointer)));
+            }
+            rows.push((row, pointer));
+        }
+        Ok((rows, None))
+    }
+
+    pub fn first_at_or_after(
+        &self,
+        segment: u64,
+        offset: u64,
+    ) -> Result<Option<VectorPointer>, VectorPointerOpError> {
+        self.first_key(segment, offset, segment)?
+            .map(|key| self.require_pointer(key))
+            .transpose()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ReclaimWatchState {
+    Unchanged = 0,
+    AppendSuffixTouched = 1,
+    Invalidated = 2,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReclaimWatch {
+    token: [u8; 16],
+    active_segment: u64,
+    active_len: u64,
+    state: ReclaimWatchState,
+}
+
+impl ReclaimWatch {
+    fn decode(
+        (token, active_segment, active_len, state): WatchValue,
+    ) -> Result<Self, VectorPointerOpError> {
+        let state = match state {
+            0 => ReclaimWatchState::Unchanged,
+            1 => ReclaimWatchState::AppendSuffixTouched,
+            2 => ReclaimWatchState::Invalidated,
+            _ => {
+                return Err(redb::StorageError::Corrupted(
+                    "invalid frame reclaim watch state".into(),
+                )
+                .into());
+            }
+        };
+        Ok(Self {
+            token,
+            active_segment,
+            active_len,
+            state,
+        })
+    }
+
+    fn encode(&self) -> WatchValue {
+        (
+            self.token,
+            self.active_segment,
+            self.active_len,
+            self.state as u8,
+        )
+    }
+
+    pub fn matches_token(&self, token: [u8; 16]) -> bool {
+        self.token == token
+    }
+
+    pub fn state(&self) -> ReclaimWatchState {
+        self.state
+    }
+}
+
+fn watch_key(scope: RowScope) -> WatchKey {
+    (scope.namespace_id, scope.space_id_bytes)
+}
+
+fn watch_from_table(
+    table: &impl ReadableTable<WatchKey, WatchValue>,
+    key: WatchKey,
+) -> Result<Option<ReclaimWatch>, VectorPointerOpError> {
+    table
+        .get(key)?
+        .map(|value| ReclaimWatch::decode(value.value()))
+        .transpose()
+}
+
+pub fn read_watch(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+) -> Result<Option<ReclaimWatch>, VectorPointerOpError> {
+    watch_from_table(
+        &rtxn.open_table(FRAME_RECLAIM_WATCHES_TABLE)?,
+        watch_key(scope),
+    )
+}
+
+pub fn arm_watch(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    token: [u8; 16],
+    segment: u64,
+    len: u64,
+) -> Result<(), VectorPointerOpError> {
+    let mut table = wtxn.open_table(FRAME_RECLAIM_WATCHES_TABLE)?;
+    table.insert(
+        watch_key(scope),
+        (token, segment, len, ReclaimWatchState::Unchanged as u8),
+    )?;
+    Ok(())
+}
+
+fn update_watch(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    classify: impl FnOnce(&ReclaimWatch) -> ReclaimWatchState,
+) -> Result<(), VectorPointerOpError> {
+    let mut table = wtxn.open_table(FRAME_RECLAIM_WATCHES_TABLE)?;
+    let key = watch_key(scope);
+    let Some(mut watch) = watch_from_table(&table, key)? else {
+        return Ok(());
+    };
+    if watch.state != ReclaimWatchState::Invalidated {
+        let state = classify(&watch);
+        if state != watch.state {
+            watch.state = state;
+            table.insert(key, watch.encode())?;
+        }
+    }
+    Ok(())
+}
+
+fn mark_reclaim_endpoints(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    mut endpoints: impl Iterator<Item = VectorPointer>,
+) -> Result<(), VectorPointerOpError> {
+    update_watch(wtxn, scope, |watch| {
+        if endpoints.all(|pointer| {
+            pointer.segment == watch.active_segment && pointer.frame_offset >= watch.active_len
+        }) {
+            ReclaimWatchState::AppendSuffixTouched
+        } else {
+            ReclaimWatchState::Invalidated
+        }
+    })
+}
+
+pub fn mark_reclaim_identity_changed(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+) -> Result<(), VectorPointerOpError> {
+    update_watch(wtxn, scope, |_| ReclaimWatchState::Invalidated)
+}
+
+pub fn remove_reclaim_watch(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+) -> Result<(), VectorPointerOpError> {
+    wtxn.open_table(FRAME_RECLAIM_WATCHES_TABLE)?
+        .remove(watch_key(scope))?;
+    Ok(())
 }
 
 /// All requested rows served by opening one frame in a space's segments.
@@ -337,25 +746,59 @@ pub fn group_by_frame(pointers: &[(u128, VectorPointer)]) -> Vec<FrameFetch> {
 #[cfg(all(test, not(miri)))]
 mod table_tests {
     use super::*;
+    use brain_core::{NamespaceId, SpaceId};
     use redb::ReadableDatabase;
+
+    use crate::test_support::write_memory;
 
     #[test]
     fn pointer_table_round_trips_and_replaces_a_placement() {
         let dir = tempfile::tempdir().unwrap();
         let db = super::super::fresh_db(&dir);
         let memory_id = MemoryId::pack(7, 12, 1);
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
         let subject = VectorPointer::new(2, 4096, 3, SealedUnder::Subject).unwrap();
         let space = VectorPointer::new(3, 8192, 0, SealedUnder::Space).unwrap();
 
-        for pointer in [subject, space] {
+        for (pointer, expected_state) in [
+            (subject, ReclaimWatchState::Unchanged),
+            (space, ReclaimWatchState::Invalidated),
+        ] {
             let wtxn = db.begin_write().unwrap();
+            if pointer == subject {
+                write_memory(&wtxn, scope, memory_id).unwrap();
+            }
             memory_vector_pointer_put(&wtxn, memory_id, pointer).unwrap();
+            if pointer == subject {
+                arm_watch(&wtxn, scope, [1; 16], space.segment, space.frame_offset).unwrap();
+            }
             wtxn.commit().unwrap();
 
             let rtxn = db.begin_read().unwrap();
             assert_eq!(
                 memory_vector_pointer_get(&rtxn, memory_id).unwrap(),
                 Some(pointer),
+            );
+            let placements = PlacementReader::open(&rtxn, scope).unwrap();
+            assert_eq!(
+                placements.first_segment(0, u64::MAX).unwrap(),
+                Some(pointer.segment),
+            );
+            assert_eq!(placements.last_segment().unwrap(), Some(pointer.segment));
+            let (rows, overflow) = placements
+                .frame_rows(
+                    pointer.segment,
+                    pointer.frame_offset,
+                    pointer.frame_offset + 1,
+                )
+                .unwrap();
+            assert!(overflow.is_none());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0.memory_id_bytes, memory_id.to_be_bytes());
+            assert_eq!(rows[0].1, pointer);
+            assert_eq!(
+                read_watch(&rtxn, scope).unwrap().unwrap().state(),
+                expected_state,
             );
         }
     }
@@ -377,19 +820,37 @@ mod table_tests {
         let db = super::super::fresh_db(&dir);
         let removed = MemoryId::pack(7, 12, 1);
         let retained = MemoryId::pack(7, 13, 1);
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
         let pointer = VectorPointer::new(2, 4096, 3, SealedUnder::Subject).unwrap();
         let wtxn = db.begin_write().unwrap();
         for memory_id in [removed, retained] {
+            write_memory(&wtxn, scope, memory_id).unwrap();
             memory_vector_pointer_put(&wtxn, memory_id, pointer).unwrap();
         }
+        arm_watch(&wtxn, scope, [1; 16], 2, 4096).unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.begin_write().unwrap();
         memory_vector_pointer_remove(&wtxn, removed).unwrap();
+        wtxn.commit().unwrap();
+        let rtxn = db.begin_read().unwrap();
+        let watch = read_watch(&rtxn, scope).unwrap().unwrap();
+        assert_eq!(watch.state(), ReclaimWatchState::AppendSuffixTouched);
+        let placements = PlacementReader::open(&rtxn, scope).unwrap();
+        let (rows, overflow) = placements.frame_rows(2, 4096, 4097).unwrap();
+        assert!(overflow.is_none());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.memory_id_bytes, retained.to_be_bytes());
+
+        let wtxn = db.begin_write().unwrap();
+        arm_watch(&wtxn, scope, [2; 16], 2, 4097).unwrap();
         memory_vector_pointer_remove(&wtxn, removed).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.begin_read().unwrap();
+        let watch = read_watch(&rtxn, scope).unwrap().unwrap();
+        assert!(watch.matches_token([2; 16]));
+        assert_eq!(watch.state(), ReclaimWatchState::Unchanged);
         assert_eq!(memory_vector_pointer_get(&rtxn, removed).unwrap(), None);
         assert_eq!(
             memory_vector_pointer_get(&rtxn, retained).unwrap(),
@@ -404,9 +865,12 @@ mod table_tests {
         let first = MemoryId::pack(7, 12, 1);
         let second = MemoryId::pack(7, 13, 1);
         let absent = MemoryId::pack(7, 14, 1);
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
         let first_pointer = VectorPointer::new(2, 4096, 3, SealedUnder::Subject).unwrap();
         let second_pointer = VectorPointer::new(2, 4096, 1, SealedUnder::Subject).unwrap();
         let wtxn = db.begin_write().unwrap();
+        write_memory(&wtxn, scope, first).unwrap();
+        write_memory(&wtxn, scope, second).unwrap();
         memory_vector_pointer_put(&wtxn, first, first_pointer).unwrap();
         memory_vector_pointer_put(&wtxn, second, second_pointer).unwrap();
         wtxn.commit().unwrap();
@@ -443,13 +907,24 @@ mod table_tests {
         let dir = tempfile::tempdir().unwrap();
         let db = super::super::fresh_db(&dir);
         let memory_id = MemoryId::pack(7, 12, 1);
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
         let pointer = VectorPointer::new(2, 4096, 3, SealedUnder::Subject).unwrap();
         let wtxn = db.begin_write().unwrap();
+        arm_watch(&wtxn, scope, [1; 16], 2, 4096).unwrap();
+        wtxn.commit().unwrap();
+
+        let wtxn = db.begin_write().unwrap();
+        write_memory(&wtxn, scope, memory_id).unwrap();
         memory_vector_pointer_put(&wtxn, memory_id, pointer).unwrap();
         wtxn.abort().unwrap();
 
         let rtxn = db.begin_read().unwrap();
         assert_eq!(memory_vector_pointer_get(&rtxn, memory_id).unwrap(), None);
+        let placements = PlacementReader::open(&rtxn, scope).unwrap();
+        assert_eq!(placements.first_segment(0, u64::MAX).unwrap(), None);
+        let watch = read_watch(&rtxn, scope).unwrap().unwrap();
+        assert!(watch.matches_token([1; 16]));
+        assert_eq!(watch.state(), ReclaimWatchState::Unchanged);
     }
 
     #[test]

@@ -6,15 +6,18 @@ use std::{fs, io};
 
 use brain_core::MemoryId;
 use brain_storage::frames::compact::{plan_rewrite, CompactionIntent, CompactionReport};
-use brain_storage::frames::format::FormatError;
+use brain_storage::frames::format::{FormatError, SegmentHeader, SEGMENT_HEADER_BYTES};
 use brain_storage::frames::pipeline::{FrameBinding, FrameOpener, FrameSealer, PipelineError};
-use brain_storage::frames::segment::{read_tip, write_tip, SegmentError, VectorSegment};
+use brain_storage::frames::segment::{
+    read_tip, write_tip, SegmentError, SegmentFrame, VectorSegment,
+};
 use brain_storage::frames::writer::FrameKey;
-use brain_storage::frames::{row_ids, FrameError, Tip};
+use brain_storage::frames::{row_ids, FrameError, Tip, FRAME_LEN_BYTES, FRAME_NONCE_BYTES};
 use brain_storage::layout::SpacePaths;
 
 use crate::tables::entity_mention::SubjectDataKeys;
-use crate::tables::vector_pointer::memory_vector_pointer_scan_space;
+use crate::tables::memory::MemoryMetadata;
+use crate::tables::vector_pointer::{arm_watch, read_watch, PlacementReader, ReclaimWatchState};
 use crate::{
     memory_vector_pointer_put, FrameCrypto, MetadataDb, RowScope, SealedUnder, VectorPointer,
     VectorPointerOpError,
@@ -236,10 +239,38 @@ fn reclaim_with_hook(
 /// [`reclaim_memory_frames`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReclaimCursor {
-    segments: Vec<u64>,
+    through_segment: u64,
+    segment: Option<u64>,
     offset: u64,
     frame_index: u64,
     refused: bool,
+}
+
+impl ReclaimCursor {
+    fn start(placements: &PlacementReader<'_>) -> Result<Self, VectorPointerOpError> {
+        let through_segment = placements.last_segment()?.unwrap_or(0);
+        Ok(Self {
+            through_segment,
+            segment: placements.first_segment(0, through_segment)?,
+            offset: SEGMENT_HEADER_BYTES as u64,
+            frame_index: 0,
+            refused: false,
+        })
+    }
+
+    fn advance_segment(
+        &mut self,
+        sequence: u64,
+        placements: &PlacementReader<'_>,
+    ) -> Result<(), VectorPointerOpError> {
+        self.segment = match sequence.checked_add(1) {
+            Some(from) => placements.first_segment(from, self.through_segment)?,
+            None => None,
+        };
+        self.offset = SEGMENT_HEADER_BYTES as u64;
+        self.frame_index = 0;
+        Ok(())
+    }
 }
 
 /// Reclaim at most `frame_ceiling` source frames, counting dead frames as work.
@@ -290,9 +321,198 @@ fn reclaim_bounded_with_hook(
     )
 }
 
+/// A committed observation of the active segment and its reclaim watch.
+pub struct SweepSnapshot {
+    token: [u8; 16],
+    tip: Tip,
+    active_len: u64,
+}
+
+impl SweepSnapshot {
+    fn active_len(paths: &SpacePaths, tip: Tip) -> io::Result<u64> {
+        match fs::metadata(paths.vector_segment(tip.sequence)) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && tip == Tip::empty() => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn arm(
+        wtxn: &redb::WriteTransaction,
+        scope: RowScope,
+        paths: &SpacePaths,
+        tip: Tip,
+    ) -> Result<Self, ReclaimError> {
+        let token = *brain_core::SpaceId::new().0.as_bytes();
+        let active_len = Self::active_len(paths, tip)?;
+        arm_watch(wtxn, scope, token, tip.sequence, active_len)?;
+        Ok(Self {
+            token,
+            tip,
+            active_len,
+        })
+    }
+
+    fn continuation(
+        &self,
+        rtxn: &redb::ReadTransaction,
+        scope: RowScope,
+        paths: &SpacePaths,
+        tip: Tip,
+    ) -> Result<SweepContinuation, ReclaimError> {
+        let active_len = Self::active_len(paths, tip)?;
+        let Some(watch) = read_watch(rtxn, scope)?.filter(|watch| watch.matches_token(self.token))
+        else {
+            return Ok(SweepContinuation::Restarted);
+        };
+        if watch.state() == ReclaimWatchState::Unchanged
+            && self.tip == tip
+            && self.active_len == active_len
+        {
+            return Ok(SweepContinuation::Unchanged);
+        }
+        if watch.state() != ReclaimWatchState::Invalidated
+            && self.tip.sequence == tip.sequence
+            && self.tip.frames < tip.frames
+            && self.tip.rows < tip.rows
+            && self.active_len < active_len
+        {
+            return Ok(SweepContinuation::Appended);
+        }
+        Ok(SweepContinuation::Restarted)
+    }
+}
+
+pub enum TrackedProgress<'a> {
+    Complete {
+        snapshot: &'a SweepSnapshot,
+    },
+    InFlight {
+        snapshot: &'a SweepSnapshot,
+        cursor: &'a ReclaimCursor,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub enum SweepContinuation {
+    Unchanged,
+    Appended,
+    Restarted,
+}
+
+pub enum TrackedReclaim {
+    Unchanged,
+    Ran {
+        report: ReclaimReport,
+        snapshot: Option<SweepSnapshot>,
+        continuation: SweepContinuation,
+    },
+}
+
+/// Reclaim one bounded batch using a transactional watch to validate prior coverage.
+/// The lifecycle ownership requirements of [`reclaim_memory_frames`] apply.
+pub fn reclaim_memory_frames_tracked(
+    db: &MetadataDb,
+    scope: RowScope,
+    paths: &SpacePaths,
+    keys: &dyn SubjectDataKeys,
+    frame_ceiling: usize,
+    progress: Option<TrackedProgress<'_>>,
+) -> Result<TrackedReclaim, ReclaimError> {
+    if frame_ceiling == 0 {
+        let cursor = match progress {
+            Some(TrackedProgress::InFlight { cursor, .. }) => Some(cursor.clone()),
+            _ => None,
+        };
+        return Ok(TrackedReclaim::Ran {
+            report: zero_ceiling_report(cursor),
+            snapshot: None,
+            continuation: SweepContinuation::Unchanged,
+        });
+    }
+    let transaction = ReclaimTransaction::begin(db, paths)?;
+    let (cursor, continuation) = match progress {
+        None => (None, SweepContinuation::Restarted),
+        Some(TrackedProgress::Complete { snapshot }) => {
+            if matches!(
+                snapshot.continuation(&transaction.snapshot, scope, paths, transaction.tip)?,
+                SweepContinuation::Unchanged
+            ) {
+                return Ok(TrackedReclaim::Unchanged);
+            }
+            (None, SweepContinuation::Restarted)
+        }
+        Some(TrackedProgress::InFlight { snapshot, cursor }) => {
+            let continuation =
+                snapshot.continuation(&transaction.snapshot, scope, paths, transaction.tip)?;
+            let cursor = match continuation {
+                SweepContinuation::Restarted => None,
+                _ => Some(cursor.clone()),
+            };
+            (cursor, continuation)
+        }
+    };
+    let BatchOutcome { report, snapshot } = reclaim_pass(
+        db,
+        scope,
+        paths,
+        keys,
+        frame_ceiling,
+        cursor,
+        WatchMode::Track,
+        transaction,
+        ReclaimHooks {
+            stage: |_| {},
+            sync_directory: fs::File::sync_all,
+        },
+    )?;
+    Ok(TrackedReclaim::Ran {
+        report,
+        snapshot,
+        continuation,
+    })
+}
+
+struct ReclaimTransaction {
+    wtxn: redb::WriteTransaction,
+    snapshot: redb::ReadTransaction,
+    tip: Tip,
+}
+
+impl ReclaimTransaction {
+    fn begin(db: &MetadataDb, paths: &SpacePaths) -> Result<Self, ReclaimError> {
+        let wtxn = db.write_txn()?;
+        let snapshot = db.read_txn()?;
+        let tip = read_tip(paths)?;
+        Ok(Self {
+            wtxn,
+            snapshot,
+            tip,
+        })
+    }
+}
+
+enum WatchMode {
+    Track,
+    Skip,
+}
+
+struct BatchOutcome {
+    report: ReclaimReport,
+    snapshot: Option<SweepSnapshot>,
+}
+
 struct ReclaimHooks<H> {
     stage: H,
     sync_directory: fn(&fs::File) -> io::Result<()>,
+}
+
+fn zero_ceiling_report(cursor: Option<ReclaimCursor>) -> ReclaimReport {
+    ReclaimReport {
+        restart_required: cursor.as_ref().is_some_and(|cursor| cursor.refused),
+        next_batch: cursor,
+        ..Default::default()
+    }
 }
 
 fn reclaim_bounded_with_hooks(
@@ -304,21 +524,51 @@ fn reclaim_bounded_with_hooks(
     cursor: Option<ReclaimCursor>,
     hooks: ReclaimHooks<impl FnMut(Stage)>,
 ) -> Result<ReclaimReport, ReclaimError> {
+    if frame_ceiling == 0 {
+        return Ok(zero_ceiling_report(cursor));
+    }
+    let transaction = ReclaimTransaction::begin(db, paths)?;
+    let outcome = reclaim_pass(
+        db,
+        scope,
+        paths,
+        keys,
+        frame_ceiling,
+        cursor,
+        WatchMode::Skip,
+        transaction,
+        hooks,
+    )?;
+    Ok(outcome.report)
+}
+
+fn reclaim_pass(
+    db: &MetadataDb,
+    scope: RowScope,
+    paths: &SpacePaths,
+    keys: &dyn SubjectDataKeys,
+    frame_ceiling: usize,
+    cursor: Option<ReclaimCursor>,
+    watch: WatchMode,
+    transaction: ReclaimTransaction,
+    hooks: ReclaimHooks<impl FnMut(Stage)>,
+) -> Result<BatchOutcome, ReclaimError> {
+    let ReclaimTransaction {
+        wtxn,
+        snapshot,
+        tip,
+    } = transaction;
     let ReclaimHooks {
         stage: mut hook,
         sync_directory,
     } = hooks;
-    if frame_ceiling == 0 {
-        return Ok(ReclaimReport {
-            restart_required: cursor.as_ref().is_some_and(|cursor| cursor.refused),
-            next_batch: cursor,
-            ..Default::default()
-        });
-    }
-    let wtxn = db.write_txn()?;
-    let snapshot = db.read_txn()?;
-    let rows = memory_vector_pointer_scan_space(&snapshot, scope)?;
-    let tip = read_tip(paths)?;
+    let uncertified = |report| {
+        Ok(BatchOutcome {
+            report,
+            snapshot: None,
+        })
+    };
+    let placements = PlacementReader::open(&snapshot, scope)?;
     let sequences = sequences(paths)?;
     if !(sequences.is_empty() && tip == Tip::empty()) && !sequences.contains(&tip.sequence) {
         return Err(PipelineError::MissingActiveSegment {
@@ -327,34 +577,13 @@ fn reclaim_bounded_with_hooks(
         }
         .into());
     }
-    let referenced: BTreeSet<_> = rows.iter().map(|(_, p)| p.segment).collect();
-    let mut cursor = cursor.unwrap_or_else(|| ReclaimCursor {
-        segments: referenced.iter().copied().collect(),
-        offset: brain_storage::frames::format::SEGMENT_HEADER_BYTES as u64,
-        frame_index: 0,
-        refused: false,
-    });
-    let batch = match read_batch(
-        paths,
-        scope,
-        tip,
-        &rows.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
-        &mut cursor,
-        frame_ceiling,
-    ) {
+    let mut cursor = match cursor {
+        Some(cursor) => cursor,
+        None => ReclaimCursor::start(&placements)?,
+    };
+    let batch = match read_batch(paths, scope, tip, &placements, &mut cursor, frame_ceiling)? {
         Ok(batch) => batch,
-        Err((pointer, reason)) => {
-            cursor.refused = true;
-            if cursor.segments.first() == Some(&pointer.segment) {
-                cursor.segments.remove(0);
-                cursor.offset = brain_storage::frames::format::SEGMENT_HEADER_BYTES as u64;
-                cursor.frame_index = 0;
-            }
-            let mut report = refused(tip, pointer, None, reason);
-            report.restart_required = true;
-            report.next_batch = Some(cursor);
-            return Ok(report);
-        }
+        Err(report) => return uncertified(report),
     };
     let mut report = ReclaimReport {
         active_sequence: tip.sequence,
@@ -365,28 +594,14 @@ fn reclaim_bounded_with_hooks(
         next_batch: Some(cursor.clone()),
         ..Default::default()
     };
-    let mut batch_pointers = BTreeSet::new();
-    for (&sequence, &(start, end)) in &batch.ranges {
-        for (_, pointer) in &rows {
-            if pointer.segment == sequence
-                && pointer.frame_offset >= start
-                && pointer.frame_offset < end
-            {
-                batch_pointers.insert((sequence, pointer.frame_offset));
-            }
-        }
-    }
     let mut pointers = BTreeMap::new();
     let mut frames: BTreeMap<(u64, u64), Vec<LiveRow>> = BTreeMap::new();
-    for (row, pointer) in rows {
-        if !batch_pointers.contains(&(pointer.segment, pointer.frame_offset)) {
-            continue;
-        }
+    for (row, pointer) in batch.rows {
         let subject = match (pointer.sealed_under, row.subject()) {
             (SealedUnder::Space, None) => None,
             (SealedUnder::Subject, Some(subject)) => Some(subject),
             _ => {
-                return Ok(refused_batch(
+                return uncertified(refused_batch(
                     &cursor,
                     tip,
                     pointer,
@@ -419,7 +634,7 @@ fn reclaim_bounded_with_hooks(
             let (_, pointer, key) = wanted[0];
             let index = Some(frame.frame_index);
             if wanted.iter().any(|(_, _, other)| *other != key) {
-                return Ok(refused_batch(
+                return uncertified(refused_batch(
                     &cursor,
                     tip,
                     pointer,
@@ -439,7 +654,7 @@ fn reclaim_bounded_with_hooks(
             ) {
                 Ok(body) => body,
                 Err(error) => {
-                    return Ok(refused_batch(
+                    return uncertified(refused_batch(
                         &cursor,
                         tip,
                         pointer,
@@ -451,7 +666,7 @@ fn reclaim_bounded_with_hooks(
             let ids = match row_ids(&body) {
                 Ok(ids) => ids,
                 Err(error) => {
-                    return Ok(refused_batch(
+                    return uncertified(refused_batch(
                         &cursor,
                         tip,
                         pointer,
@@ -462,7 +677,7 @@ fn reclaim_bounded_with_hooks(
             };
             for &(id, p, _) in &wanted {
                 if ids.get(usize::from(p.row_index())) != Some(&id) {
-                    return Ok(refused_batch(
+                    return uncertified(refused_batch(
                         &cursor,
                         tip,
                         p,
@@ -507,7 +722,7 @@ fn reclaim_bounded_with_hooks(
         }
     }
     if let Some(wanted) = frames.values().next() {
-        return Ok(refused_batch(
+        return uncertified(refused_batch(
             &cursor,
             tip,
             wanted[0].1,
@@ -522,29 +737,27 @@ fn reclaim_bounded_with_hooks(
         group.rewritten = rewritten;
         add_report(&mut report.compaction, accounting);
     }
-    let located_on_active = referenced.iter().all(|&s| s == tip.sequence);
+    let last_referenced = placements.last_segment()?;
+    let first_referenced = placements.first_segment(0, last_referenced.unwrap_or(0))?;
+    let any_referenced = last_referenced.is_some();
+    let located_on_active =
+        first_referenced == Some(tip.sequence) && last_referenced == Some(tip.sequence);
     let empty_active = tip.frames == 0
         && match fs::metadata(paths.vector_segment(tip.sequence)) {
-            Ok(metadata) => {
-                metadata.len() == brain_storage::frames::format::SEGMENT_HEADER_BYTES as u64
-            }
+            Ok(metadata) => metadata.len() == SEGMENT_HEADER_BYTES as u64,
             Err(error) if error.kind() == io::ErrorKind::NotFound && sequences.is_empty() => true,
             Err(error) => return Err(error.into()),
         };
-    let clean = (batch.examined == 0
-        && (!referenced.is_empty() || empty_active)
-        && sequences.iter().all(|&s| s <= tip.sequence))
-        || (cursor.segments.is_empty()
-            && selected_segments == referenced
-            && located_on_active
-            && report.frames_dropped_unopened == 0
-            && groups.iter().all(|group| group.bodies == group.rewritten)
-            && (!referenced.is_empty() || empty_active)
-            && sequences.iter().all(|&s| s <= tip.sequence));
-    let mut retained = referenced.clone();
-    retained.extend(cursor.segments.iter().copied());
-    drop(snapshot);
+    let clean = cursor.segment.is_none()
+        && (any_referenced || empty_active)
+        && sequences.iter().all(|&s| s <= tip.sequence)
+        && (batch.examined == 0
+            || (located_on_active
+                && (!any_referenced || selected_segments.contains(&tip.sequence))
+                && report.frames_dropped_unopened == 0
+                && groups.iter().all(|group| group.bodies == group.rewritten)));
     if clean {
+        let retained = retained_segments(&placements, &sequences, tip.sequence, cursor.segment)?;
         report.compaction = CompactionReport::default();
         retire_below(
             paths,
@@ -555,13 +768,24 @@ fn reclaim_bounded_with_hooks(
             &mut report,
             sync_directory,
         )?;
-        drop(wtxn);
-        report.space_complete = cursor.segments.is_empty() && !cursor.refused;
+        let observed = if matches!(watch, WatchMode::Track) && !cursor.refused {
+            let observed = SweepSnapshot::arm(&wtxn, scope, paths, tip)?;
+            wtxn.commit()?;
+            Some(observed)
+        } else {
+            None
+        };
+        report.space_complete = cursor.segment.is_none() && !cursor.refused;
         if report.space_complete {
             report.next_batch = None;
         }
-        return Ok(report);
+        return Ok(BatchOutcome {
+            report,
+            snapshot: observed,
+        });
     }
+    drop(placements);
+    drop(snapshot);
     let highest = sequences
         .last()
         .copied()
@@ -613,36 +837,42 @@ fn reclaim_bounded_with_hooks(
     for (id, pointer) in updated {
         memory_vector_pointer_put(&wtxn, id, pointer)?;
     }
+    let observed = if matches!(watch, WatchMode::Track) && !cursor.refused {
+        Some(SweepSnapshot::arm(&wtxn, scope, paths, replacement_tip)?)
+    } else {
+        None
+    };
     wtxn.commit()?;
     hook(Stage::PointersCommitted);
     report.active_sequence = sequence;
     report.frames_rewritten = report.compaction.frames_read;
-    let mut now_referenced: BTreeSet<_> = memory_vector_pointer_scan_space(&db.read_txn()?, scope)?
-        .into_iter()
-        .map(|(_, p)| p.segment)
-        .collect();
-    now_referenced.extend(cursor.segments.iter().copied());
+    let snapshot = db.read_txn()?;
+    let placements = PlacementReader::open(&snapshot, scope)?;
+    let retained = retained_segments(&placements, &sequences, sequence, cursor.segment)?;
     retire_below(
         paths,
         &sequences,
         sequence,
-        &now_referenced,
-        &referenced,
+        &retained,
+        &selected_segments,
         &mut report,
         sync_directory,
     )?;
-    report.space_complete = cursor.segments.is_empty()
+    report.space_complete = cursor.segment.is_none()
         && !cursor.refused
         && report.segments_superseded_pending_retirement.is_empty();
     if report.space_complete {
         report.next_batch = None;
     }
-    Ok(report)
+    Ok(BatchOutcome {
+        report,
+        snapshot: observed,
+    })
 }
 
 struct BatchFrames {
-    frames: BTreeMap<u64, Vec<brain_storage::frames::segment::SegmentFrame>>,
-    ranges: BTreeMap<u64, (u64, u64)>,
+    frames: BTreeMap<u64, Vec<SegmentFrame>>,
+    rows: Vec<(MemoryMetadata, VectorPointer)>,
     examined: u64,
     dropped: u64,
     dead_bytes: u64,
@@ -664,121 +894,195 @@ fn refused_batch(
     }
 }
 
+enum SegmentReadError {
+    Pointer(VectorPointerOpError),
+    Framing(FrameRefusalReason),
+}
+
+impl From<VectorPointerOpError> for SegmentReadError {
+    fn from(error: VectorPointerOpError) -> Self {
+        Self::Pointer(error)
+    }
+}
+
+impl From<io::Error> for SegmentReadError {
+    fn from(error: io::Error) -> Self {
+        Self::Framing(error.into())
+    }
+}
+
+impl From<FrameRefusalReason> for SegmentReadError {
+    fn from(reason: FrameRefusalReason) -> Self {
+        Self::Framing(reason)
+    }
+}
+
 fn read_batch(
     paths: &SpacePaths,
     scope: RowScope,
     tip: Tip,
-    pointers: &[VectorPointer],
+    placements: &PlacementReader<'_>,
     cursor: &mut ReclaimCursor,
     ceiling: usize,
-) -> Result<BatchFrames, (VectorPointer, FrameRefusalReason)> {
-    use brain_storage::frames::format::{SegmentHeader, SEGMENT_HEADER_BYTES};
-    use brain_storage::frames::segment::SegmentFrame;
-    use brain_storage::frames::{FRAME_LEN_BYTES, FRAME_NONCE_BYTES};
-
+) -> Result<Result<BatchFrames, ReclaimReport>, VectorPointerOpError> {
     let mut batch = BatchFrames {
         frames: BTreeMap::new(),
-        ranges: BTreeMap::new(),
+        rows: Vec::new(),
         examined: 0,
         dropped: 0,
         dead_bytes: 0,
     };
-    while batch.examined < u64::try_from(ceiling).unwrap_or(u64::MAX) {
-        let Some(&sequence) = cursor.segments.first() else {
+    let frame_limit = u64::try_from(ceiling).unwrap_or(u64::MAX);
+    for _ in 0..ceiling {
+        let Some(sequence) = cursor.segment.filter(|_| batch.examined < frame_limit) else {
             break;
         };
-        let representative = pointers
-            .iter()
-            .find(|p| p.segment == sequence)
-            .copied()
-            .unwrap_or_else(|| {
-                VectorPointer::new(sequence, cursor.offset, 0, SealedUnder::Space)
-                    .expect("zero row index is valid")
-            });
-        let mut read = || -> Result<(), FrameRefusalReason> {
+        let representative = placements.representative(sequence)?.unwrap_or_else(|| {
+            VectorPointer::new(sequence, cursor.offset, 0, SealedUnder::Space)
+                .expect("zero row index is valid")
+        });
+        let mut read = || -> Result<Option<ReclaimReport>, SegmentReadError> {
             if sequence > tip.sequence {
-                return Err(FrameRefusalReason::UnpublishedSegment);
+                return Err(FrameRefusalReason::UnpublishedSegment.into());
             }
             let mut file = fs::File::open(paths.vector_segment(sequence))?;
             let length = file.metadata()?.len();
             let mut raw = [0; SEGMENT_HEADER_BYTES];
             file.read_exact(&mut raw)?;
-            let header = SegmentHeader::from_bytes(&raw)?;
-            header.accept(*scope.space().0.as_bytes())?;
+            let header = SegmentHeader::from_bytes(&raw).map_err(FrameRefusalReason::from)?;
+            header
+                .accept(*scope.space().0.as_bytes())
+                .map_err(FrameRefusalReason::from)?;
             if header.sequence != sequence {
-                return Err(FrameRefusalReason::SegmentSequence);
+                return Err(FrameRefusalReason::SegmentSequence.into());
             }
-            let start = cursor.offset;
-            while cursor.offset < length
-                && batch.examined < u64::try_from(ceiling).unwrap_or(u64::MAX)
-            {
-                file.seek(SeekFrom::Start(cursor.offset))?;
+            if cursor.offset == SEGMENT_HEADER_BYTES as u64 {
+                if let Some(pointer) = placements.first_at_or_after(sequence, 0)? {
+                    if pointer.frame_offset < cursor.offset {
+                        cursor.advance_segment(sequence, placements)?;
+                        return Ok(Some(refused_batch(
+                            cursor,
+                            tip,
+                            pointer,
+                            None,
+                            FrameRefusalReason::InvalidFrameBoundary,
+                        )));
+                    }
+                }
+            }
+            if cursor.offset > length {
+                return Err(FrameRefusalReason::InvalidFrameBoundary.into());
+            }
+            while cursor.offset < length && batch.examined < frame_limit {
+                let offset = cursor.offset;
+                let frame_index = cursor.frame_index;
+                file.seek(SeekFrom::Start(offset))?;
                 let mut nonce = [0; FRAME_NONCE_BYTES];
                 let mut size = [0; FRAME_LEN_BYTES];
                 file.read_exact(&mut nonce)?;
                 file.read_exact(&mut size)?;
                 let size = u32::from_le_bytes(size) as usize;
-                let next = cursor
-                    .offset
+                let next = offset
                     .checked_add((FRAME_NONCE_BYTES + FRAME_LEN_BYTES) as u64)
                     .and_then(|offset| offset.checked_add(size as u64))
                     .filter(|&end| end <= length)
                     .ok_or(FrameRefusalReason::TruncatedPayload)?;
-                batch.examined += 1;
-                if pointers
-                    .iter()
-                    .any(|p| p.segment == sequence && p.frame_offset == cursor.offset)
-                {
-                    let mut sealed = vec![0; size];
-                    file.read_exact(&mut sealed)?;
-                    batch
-                        .frames
-                        .entry(sequence)
-                        .or_default()
-                        .push(SegmentFrame {
-                            frame_index: cursor.frame_index,
-                            offset: cursor.offset,
-                            nonce,
-                            sealed,
-                        });
-                } else {
-                    batch.dropped += 1;
-                    batch.dead_bytes += size as u64;
-                }
+                let (rows, overflow) = placements.frame_rows(sequence, offset, next)?;
                 cursor.offset = next;
                 cursor.frame_index += 1;
-            }
-            let end = if cursor.offset == length {
-                u64::MAX
-            } else {
-                cursor.offset
-            };
-            batch.ranges.insert(
-                sequence,
-                (
-                    if start == SEGMENT_HEADER_BYTES as u64 {
-                        0
-                    } else {
-                        start
-                    },
-                    end,
-                ),
-            );
-            if cursor.offset == length {
-                if sequence == tip.sequence && cursor.frame_index != tip.frames {
-                    return Err(FrameRefusalReason::AppenderRecoveryRequired);
+                batch.examined += 1;
+                if let Some(pointer) = rows
+                    .iter()
+                    .map(|(_, pointer)| *pointer)
+                    .chain(overflow)
+                    .find(|pointer| pointer.frame_offset != offset)
+                {
+                    return Ok(Some(refused_batch(
+                        cursor,
+                        tip,
+                        pointer,
+                        None,
+                        FrameRefusalReason::InvalidFrameBoundary,
+                    )));
                 }
-                cursor.segments.remove(0);
-                cursor.offset = SEGMENT_HEADER_BYTES as u64;
-                cursor.frame_index = 0;
+                if let Some(pointer) = overflow {
+                    return Ok(Some(refused_batch(
+                        cursor,
+                        tip,
+                        pointer,
+                        Some(frame_index),
+                        FrameRefusalReason::PointerRowIdentity,
+                    )));
+                }
+                if rows.is_empty() {
+                    batch.dropped += 1;
+                    batch.dead_bytes += size as u64;
+                    continue;
+                }
+                let mut sealed = vec![0; size];
+                file.read_exact(&mut sealed)?;
+                batch.rows.extend(rows);
+                batch
+                    .frames
+                    .entry(sequence)
+                    .or_default()
+                    .push(SegmentFrame {
+                        frame_index,
+                        offset,
+                        nonce,
+                        sealed,
+                    });
             }
-            Ok(())
+            if cursor.offset == length {
+                if let Some(pointer) = placements.first_at_or_after(sequence, length)? {
+                    cursor.advance_segment(sequence, placements)?;
+                    return Ok(Some(refused_batch(
+                        cursor,
+                        tip,
+                        pointer,
+                        None,
+                        FrameRefusalReason::InvalidFrameBoundary,
+                    )));
+                }
+                if sequence == tip.sequence && cursor.frame_index != tip.frames {
+                    return Err(FrameRefusalReason::AppenderRecoveryRequired.into());
+                }
+                cursor.advance_segment(sequence, placements)?;
+            }
+            Ok(None)
         };
-        if let Err(reason) = read() {
-            return Err((representative, reason));
+        match read() {
+            Ok(None) => {}
+            Ok(Some(report)) => return Ok(Err(report)),
+            Err(SegmentReadError::Pointer(error)) => return Err(error),
+            Err(SegmentReadError::Framing(reason)) => {
+                cursor.advance_segment(sequence, placements)?;
+                return Ok(Err(refused_batch(
+                    cursor,
+                    tip,
+                    representative,
+                    None,
+                    reason,
+                )));
+            }
         }
     }
-    Ok(batch)
+    Ok(Ok(batch))
+}
+
+fn retained_segments(
+    placements: &PlacementReader<'_>,
+    sequences: &[u64],
+    active: u64,
+    current: Option<u64>,
+) -> Result<BTreeSet<u64>, VectorPointerOpError> {
+    let mut retained = BTreeSet::new();
+    for &sequence in sequences.iter().take_while(|&&sequence| sequence < active) {
+        if current == Some(sequence) || placements.first_segment(sequence, sequence)?.is_some() {
+            retained.insert(sequence);
+        }
+    }
+    Ok(retained)
 }
 
 fn refused(
@@ -880,13 +1184,14 @@ mod tests {
         MemoryKind, NamespaceId, SessionId, SpaceId, SubjectId, TrustTier, VECTOR_DIM,
     };
     use brain_storage::frames::pipeline::{open_frame, FrameAppender};
-    use brain_storage::frames::{decode_body, encode_body};
+    use brain_storage::frames::{decode_body, encode_body, FRAME_MAX_ROWS};
     use redb::ReadableTable;
 
     use crate::tables::entity_mention::MintingFixtureKeys;
     use crate::tables::memory::{
         flags, memory_scope_index_put, MemoryMetadata, MemorySubject, MEMORIES_TABLE,
     };
+    use crate::tables::vector_pointer::observe_placement_keys;
     use crate::{memory_vector_pointer_get, memory_vector_pointer_remove};
 
     use super::*;
@@ -964,52 +1269,58 @@ mod tests {
             drop(segment);
             let wtxn = self.db.write_txn().unwrap();
             for (row_index, &n) in ids.iter().enumerate() {
-                let id = Self::id(n);
-                let row = MemoryMetadata::new_active(
-                    id,
-                    NamespaceId::SYSTEM,
-                    self.scope.space(),
-                    SessionId::DEFAULT,
-                    id.slot(),
-                    id.version(),
-                    subject.map(|subject| MemorySubject::new(subject).unwrap()),
-                    TrustTier::Observed,
-                    MemoryKind::Episodic,
-                    [0; 16],
-                    0.5,
-                    4,
-                    1,
-                );
-                wtxn.open_table(MEMORIES_TABLE)
-                    .unwrap()
-                    .insert(id.to_be_bytes(), row)
-                    .unwrap();
-                memory_scope_index_put(
-                    &wtxn,
-                    self.scope.namespace_id,
-                    self.scope.space_id_bytes,
-                    id.to_be_bytes(),
+                let pointer = VectorPointer::new(
+                    tip.sequence,
+                    offset,
+                    row_index as u16,
+                    if subject.is_some() {
+                        SealedUnder::Subject
+                    } else {
+                        SealedUnder::Space
+                    },
                 )
                 .unwrap();
-                memory_vector_pointer_put(
-                    &wtxn,
-                    id,
-                    VectorPointer::new(
-                        tip.sequence,
-                        offset,
-                        row_index as u16,
-                        if subject.is_some() {
-                            SealedUnder::Subject
-                        } else {
-                            SealedUnder::Space
-                        },
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
+                self.insert_placement(&wtxn, n, subject, pointer);
             }
             wtxn.commit().unwrap();
             sealed
+        }
+
+        fn insert_placement(
+            &self,
+            wtxn: &redb::WriteTransaction,
+            n: u64,
+            subject: Option<SubjectId>,
+            pointer: VectorPointer,
+        ) {
+            let id = Self::id(n);
+            let row = MemoryMetadata::new_active(
+                id,
+                NamespaceId::SYSTEM,
+                self.scope.space(),
+                SessionId::DEFAULT,
+                id.slot(),
+                id.version(),
+                subject.map(|subject| MemorySubject::new(subject).unwrap()),
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                4,
+                1,
+            );
+            wtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(id.to_be_bytes(), row)
+                .unwrap();
+            memory_scope_index_put(
+                wtxn,
+                self.scope.namespace_id,
+                self.scope.space_id_bytes,
+                id.to_be_bytes(),
+            )
+            .unwrap();
+            memory_vector_pointer_put(wtxn, id, pointer).unwrap();
         }
 
         fn forget(&self, n: u64, hard: bool) {
@@ -1478,6 +1789,228 @@ mod tests {
                 f.assert_vector(id);
             }
             f.finish_batches(1, None);
+            for id in [1, 3] {
+                f.assert_vector(id);
+            }
+        }
+    }
+
+    #[test]
+    fn one_frame_pass_visits_constant_keys_with_more_later_placements() {
+        let first_pass = |later_rows: usize| {
+            let f = Fixture::new();
+            f.add_frame(None, &[1]);
+            let later_ids: Vec<_> = (2..2 + later_rows as u64).collect();
+            f.add_frame(None, &later_ids);
+            let first = f.pointer(1).unwrap();
+            let later = f.pointer(2).unwrap();
+            assert_eq!(sequences(&f.paths).unwrap(), vec![first.segment]);
+            assert_eq!(later.segment, first.segment);
+            assert!(later.frame_offset > first.frame_offset);
+
+            let (report, visits) = observe_placement_keys(|| f.batch(1, None));
+            assert_eq!(report.frames_examined, 1);
+            assert!(report.refused_frame.is_none());
+            assert!(!report.restart_required);
+            assert!(report.next_batch.is_some());
+            assert_eq!(f.pointer(2), Some(later));
+            visits
+        };
+
+        let baseline = first_pass(1);
+        assert!((1..=8).contains(&baseline.0));
+        assert_eq!(baseline.1, 1);
+        assert_eq!(first_pass(FRAME_MAX_ROWS), baseline);
+    }
+
+    #[test]
+    fn frame_interval_refuses_the_first_entry_over_capacity() {
+        let f = Fixture::new();
+        let capacity = FRAME_MAX_ROWS as u64;
+        let frame_ids: Vec<_> = (1..=capacity).collect();
+        f.add_frame(None, &frame_ids);
+        let first = f.pointer(1).unwrap();
+        let wtxn = f.db.write_txn().unwrap();
+        for id in capacity + 1..=capacity + 2 {
+            f.insert_placement(&wtxn, id, None, first);
+        }
+        wtxn.commit().unwrap();
+
+        let disk = f.disk_state();
+        let pointers = || {
+            (1..=capacity + 2)
+                .map(|id| f.pointer(id).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let placement_keys = || {
+            let snapshot = f.db.read_txn().unwrap();
+            PlacementReader::open(&snapshot, f.scope)
+                .unwrap()
+                .placement_keys()
+        };
+        let before_pointers = pointers();
+        let before_keys = placement_keys();
+        assert_eq!(before_keys.len(), FRAME_MAX_ROWS + 2);
+
+        let (report, (_, interval_keys)) = observe_placement_keys(|| f.batch(1, None));
+        assert_eq!(interval_keys, FRAME_MAX_ROWS + 1);
+        let frame = report.refused_frame.unwrap();
+        assert_eq!(frame.segment, first.segment);
+        assert_eq!(frame.frame_offset, first.frame_offset);
+        assert_eq!(frame.frame_index, Some(0));
+        assert!(matches!(
+            frame.reason(),
+            FrameRefusalReason::PointerRowIdentity
+        ));
+        assert!(report.restart_required);
+        assert_eq!(f.disk_state(), disk);
+        assert_eq!(pointers(), before_pointers);
+        assert_eq!(placement_keys(), before_keys);
+    }
+
+    #[test]
+    fn placement_before_the_segment_header_refuses_without_publication() {
+        let f = Fixture::new();
+        f.add_frame(None, &[1]);
+        let first = f.pointer(1).unwrap();
+        let offset = SEGMENT_HEADER_BYTES as u64 - 1;
+        let invalid = VectorPointer::new(first.segment, offset, 0, SealedUnder::Space).unwrap();
+        let wtxn = f.db.write_txn().unwrap();
+        memory_vector_pointer_put(&wtxn, Fixture::id(1), invalid).unwrap();
+        wtxn.commit().unwrap();
+
+        let disk = f.disk_state();
+        let placement_keys = || {
+            let snapshot = f.db.read_txn().unwrap();
+            PlacementReader::open(&snapshot, f.scope)
+                .unwrap()
+                .placement_keys()
+        };
+        let before_keys = placement_keys();
+        assert_eq!(before_keys.len(), 1);
+
+        let (report, (_, interval_keys)) = observe_placement_keys(|| f.batch(1, None));
+        assert_eq!(interval_keys, 0);
+        let frame = report.refused_frame.unwrap();
+        assert_eq!(frame.segment, first.segment);
+        assert_eq!(frame.frame_offset, offset);
+        assert!(matches!(
+            frame.reason(),
+            FrameRefusalReason::InvalidFrameBoundary
+        ));
+        assert!(report.restart_required);
+        assert_eq!(f.disk_state(), disk);
+        assert_eq!(f.pointer(1), Some(invalid));
+        assert_eq!(placement_keys(), before_keys);
+    }
+
+    #[test]
+    fn placement_index_bounds_frame_reads_and_refuses_interior_pointer() {
+        for terminal in [false, true] {
+            let f = Fixture::new();
+            f.add_frame(None, &[1]);
+            f.add_frame(None, &[2]);
+            let second = f.pointer(2).unwrap();
+            let offset = if terminal {
+                fs::metadata(f.paths.vector_segment(second.segment))
+                    .unwrap()
+                    .len()
+            } else {
+                second.frame_offset + 1
+            };
+            let invalid =
+                VectorPointer::new(second.segment, offset, 0, SealedUnder::Space).unwrap();
+            let wtxn = f.db.write_txn().unwrap();
+            memory_vector_pointer_put(&wtxn, Fixture::id(2), invalid).unwrap();
+            wtxn.commit().unwrap();
+
+            let first = f.batch(1, None);
+            assert_eq!(first.frames_examined, 1);
+            assert!(first.refused_frame.is_none());
+            assert_eq!(f.pointer(2), Some(invalid));
+
+            let before = f.disk_state();
+            let pointers = [f.pointer(1), f.pointer(2)];
+            let refused = f.batch(1, Some(first.next_batch.unwrap()));
+            let frame = refused.refused_frame.unwrap();
+            assert_eq!(frame.segment, second.segment);
+            assert_eq!(frame.frame_offset, offset);
+            assert!(matches!(
+                frame.reason(),
+                FrameRefusalReason::InvalidFrameBoundary
+            ));
+            assert!(refused.restart_required);
+            assert_eq!(f.disk_state(), before);
+            assert_eq!([f.pointer(1), f.pointer(2)], pointers);
+        }
+    }
+
+    #[test]
+    fn placement_index_survives_reopen_at_reclaim_commit_boundaries() {
+        for stage in [
+            Stage::ReplacementSynced,
+            Stage::TipPublished,
+            Stage::PointersCommitted,
+        ] {
+            let mut f = Fixture::new();
+            f.add_frame(None, &[1, 2]);
+            f.add_frame(None, &[3]);
+            f.forget(2, true);
+            let selected = f.pointer(1).unwrap();
+            let unselected = f.pointer(3).unwrap();
+            let interrupted = catch_unwind(AssertUnwindSafe(|| {
+                reclaim_bounded_with_hook(&f.db, f.scope, &f.paths, &f.keys, 1, None, |at| {
+                    if at == stage {
+                        panic!("simulated bounded crash");
+                    }
+                })
+                .unwrap();
+            }));
+            assert!(interrupted.is_err());
+
+            drop(f.db);
+            f.db = MetadataDb::open(f._dir.path().join("metadata.redb")).unwrap();
+            {
+                let snapshot = f.db.read_txn().unwrap();
+                let placements = PlacementReader::open(&snapshot, f.scope).unwrap();
+                let committed = memory_vector_pointer_get(&snapshot, Fixture::id(1))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(committed != selected, stage == Stage::PointersCommitted);
+                assert_eq!(
+                    memory_vector_pointer_get(&snapshot, Fixture::id(3)).unwrap(),
+                    Some(unselected)
+                );
+                for (id, pointer) in [(1, committed), (3, unselected)] {
+                    let (rows, overflow) = placements
+                        .frame_rows(
+                            pointer.segment,
+                            pointer.frame_offset,
+                            pointer.frame_offset + 1,
+                        )
+                        .unwrap();
+                    assert!(overflow.is_none());
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].0.memory_id(), Fixture::id(id));
+                    assert_eq!(rows[0].1, pointer);
+                }
+                if committed != selected {
+                    let (rows, overflow) = placements
+                        .frame_rows(
+                            selected.segment,
+                            selected.frame_offset,
+                            selected.frame_offset + 1,
+                        )
+                        .unwrap();
+                    assert!(rows.is_empty());
+                    assert!(overflow.is_none());
+                }
+            }
+
+            f.reopen_appender();
+            f.finish_batches(1, None);
+            assert!(!f.paths.vector_segment(selected.segment).exists());
+            assert!(f.pointer(2).is_none());
             for id in [1, 3] {
                 f.assert_vector(id);
             }

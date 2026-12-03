@@ -141,7 +141,7 @@ pub mod space_stamp;
 /// open, like every other version break here; a fresh data directory, and the
 /// aids re-derive from the question text the sealed write-artifact bundle
 /// already holds.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Singleton key inside [`SCHEMA_META_TABLE`].
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";

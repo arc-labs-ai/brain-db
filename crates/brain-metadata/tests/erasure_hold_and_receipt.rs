@@ -12,9 +12,11 @@
 //! - the unname is idempotent, so a resumed run is safe;
 //! - a receipt drafted from a real phase 1 carries its counts and the limit, with the limit asserted as explicitly as the guarantee.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::sync::Arc;
 
-use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier, VECTOR_DIM};
 use brain_crypto::{
     generate_kek, KeyRing, Keystore, KeystoreError, LogSigner, LogVerifier, MemoryReplica,
 };
@@ -22,6 +24,10 @@ use brain_metadata::entity::keys::KeystoreEntityKeys;
 use brain_metadata::erasure_receipt::{
     ErasureCounts, ReceiptDraft, ReceiptKind, ReceiptLog, ReceiptSigner, ERASURE_RECEIPTS_FILE,
     NOT_REACHED,
+};
+use brain_metadata::frames::reclaim::{
+    reclaim_memory_frames_tracked, FrameRefusalReason, SweepContinuation, TrackedProgress,
+    TrackedReclaim,
 };
 use brain_metadata::legal_hold::{legal_hold_release, legal_hold_set, HoldScope};
 use brain_metadata::tables::entity_mention::SubjectDataKeys;
@@ -31,11 +37,18 @@ use brain_metadata::tables::memory::{
 };
 use brain_metadata::tables::memory_payload::{self, keying_of_row_in_write, TextReader};
 use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::tables::vector_pointer::{read_watch, PlacementReader, ReclaimWatchState};
 use brain_metadata::{
-    entity_resolve_or_create, subject_erase_phase1, subject_erase_phase1_live_store,
-    InMemorySpaceKeys, MemoryPayload, MemoryPayloadError, MentionWrite, MetadataDb, Phase1Error,
-    RowScope, SubjectKeyState,
+    entity_resolve_or_create, memory_vector_pointer_get, memory_vector_pointer_put,
+    subject_erase_phase1, subject_erase_phase1_live_store, FrameCrypto, InMemorySpaceKeys,
+    MemoryPayload, MemoryPayloadError, MentionWrite, MetadataDb, Phase1Error, RowScope,
+    SealedUnder, SubjectKeyState, VectorPointer,
 };
+use brain_storage::frames::pipeline::{FrameBinding, FrameSealer};
+use brain_storage::frames::segment::{read_tip, write_tip, VectorSegment};
+use brain_storage::frames::writer::FrameKey;
+use brain_storage::frames::{encode_body, Tip};
+use brain_storage::layout::SpacePaths;
 use redb::ReadableTable;
 
 const NS: &str = "acme";
@@ -426,6 +439,158 @@ fn phase_1_unnames_a_subjects_memory_rows_and_leaves_another_subjects_alone() {
         report.live_store.memories_unnamed, 2,
         "the membership-index sweep reports the two memories it unnamed"
     );
+}
+
+#[test]
+fn subject_unname_invalidates_an_in_flight_frame_reclaim_sweep() {
+    let d = Deployment::new();
+    let keys = d.keyed(SPACE, &[alice(), bob()]);
+    let (dir, db) = store(&keys);
+    let paths = SpacePaths::at(dir.path(), space());
+    let survivor = MemoryId::from_raw(1);
+    let affected = MemoryId::from_raw(2);
+    let mut tip = read_tip(&paths).unwrap();
+    let mut segment = VectorSegment::open(&paths, space(), tip.sequence).unwrap();
+    let crypto = FrameCrypto::new(scope(), keys.as_ref());
+    for (id, subject) in [(survivor, bob()), (affected, alice())] {
+        write_memory(&db, id, Some(subject));
+        let body = encode_body(&[(id.raw(), [1.0; VECTOR_DIM])]).unwrap();
+        let (nonce, sealed) = crypto
+            .seal(
+                FrameKey {
+                    space: space(),
+                    subject: Some(subject),
+                },
+                FrameBinding {
+                    segment: tip.sequence,
+                    frame_index: tip.frames,
+                    class: "memory_embedding",
+                },
+                &body,
+            )
+            .unwrap();
+        let offset = segment.append_sealed(&nonce, &sealed).unwrap();
+        let pointer = VectorPointer::new(tip.sequence, offset, 0, SealedUnder::Subject).unwrap();
+        let wtxn = db.write_txn().unwrap();
+        memory_vector_pointer_put(&wtxn, id, pointer).unwrap();
+        wtxn.commit().unwrap();
+        tip = Tip {
+            frames: tip.frames + 1,
+            rows: tip.rows + 1,
+            ..tip
+        };
+    }
+    drop(segment);
+    write_tip(&paths, tip).unwrap();
+
+    let TrackedReclaim::Ran {
+        report,
+        snapshot: Some(snapshot),
+        ..
+    } = reclaim_memory_frames_tracked(&db, scope(), &paths, keys.as_ref(), 1, None).unwrap()
+    else {
+        panic!("the first batch must arm a watch");
+    };
+    assert_eq!(report.frames_examined, 1);
+    assert!(report.refused_frame.is_none());
+    assert!(!report.space_complete);
+    let cursor = report.next_batch.expect("the second frame awaits coverage");
+    let watch = || {
+        read_watch(&db.read_txn().unwrap(), scope())
+            .unwrap()
+            .unwrap()
+    };
+    let original_watch = watch();
+    assert_eq!(original_watch.state(), ReclaimWatchState::Unchanged);
+    let original_row = stored_row(&db, affected);
+    assert_eq!(original_row.subject_bytes, Some(alice().to_bytes()));
+    let pointer_of = |id| memory_vector_pointer_get(&db.read_txn().unwrap(), id).unwrap();
+    let affected_pointer = pointer_of(affected).unwrap();
+    let survivor_pointer = pointer_of(survivor).unwrap();
+    assert!(survivor_pointer.segment > affected_pointer.segment);
+    let active_tip = read_tip(&paths).unwrap();
+    let assert_placement_and_tip = || {
+        let rtxn = db.read_txn().unwrap();
+        let placements = PlacementReader::open(&rtxn, scope()).unwrap();
+        for (id, pointer) in [(survivor, survivor_pointer), (affected, affected_pointer)] {
+            assert_eq!(memory_vector_pointer_get(&rtxn, id).unwrap(), Some(pointer));
+            let (indexed, overflow) = placements
+                .frame_rows(
+                    pointer.segment,
+                    pointer.frame_offset,
+                    pointer.frame_offset + 1,
+                )
+                .unwrap();
+            assert!(overflow.is_none());
+            assert_eq!(indexed.len(), 1);
+            assert_eq!(indexed[0].0.memory_id(), id);
+            assert_eq!(indexed[0].1, pointer);
+        }
+        assert_eq!(read_tip(&paths).unwrap(), active_tip);
+    };
+    assert_placement_and_tip();
+
+    keys.destroy_subject(&d.signer, alice(), AT_MS).unwrap();
+    let wtxn = db.write_txn().unwrap();
+    let aborted =
+        subject_erase_phase1_live_store(&wtxn, db.aids(), keys.as_ref(), scope(), alice()).unwrap();
+    assert_eq!(aborted.memories_unnamed, 1);
+    wtxn.abort().unwrap();
+    assert_eq!(stored_row(&db, affected), original_row);
+    assert_eq!(watch(), original_watch);
+    assert_placement_and_tip();
+
+    let wtxn = db.write_txn().unwrap();
+    let committed =
+        subject_erase_phase1_live_store(&wtxn, db.aids(), keys.as_ref(), scope(), alice()).unwrap();
+    assert_eq!(committed.memories_unnamed, 1);
+    wtxn.commit().unwrap();
+    assert_eq!(stored_row(&db, affected).subject_bytes, None);
+    assert_eq!(watch().state(), ReclaimWatchState::Invalidated);
+    assert_placement_and_tip();
+
+    let vector_files = || {
+        fs::read_dir(paths.vectors())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before_resume = vector_files();
+    let TrackedReclaim::Ran {
+        report,
+        snapshot: None,
+        continuation: SweepContinuation::Restarted,
+    } = reclaim_memory_frames_tracked(
+        &db,
+        scope(),
+        &paths,
+        keys.as_ref(),
+        8,
+        Some(TrackedProgress::InFlight {
+            snapshot: &snapshot,
+            cursor: &cursor,
+        }),
+    )
+    .unwrap()
+    else {
+        panic!("the invalidated sweep must restart and refuse certification");
+    };
+    assert!(report.restart_required);
+    assert!(!report.space_complete);
+    assert_eq!(report.frames_examined, 0);
+    assert_eq!(report.frames_rewritten, 0);
+    let refusal = report.refused_frame.expect("the unnamed frame must refuse");
+    assert!(matches!(
+        refusal.reason(),
+        FrameRefusalReason::PointerSealingIdentity
+    ));
+    assert_eq!(refusal.segment, affected_pointer.segment);
+    assert_eq!(refusal.frame_offset, affected_pointer.frame_offset);
+    assert_eq!(vector_files(), before_resume);
+    assert_placement_and_tip();
 }
 
 #[test]
