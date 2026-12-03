@@ -257,16 +257,18 @@ impl MainEpoch {
         })
     }
 
-    fn revoke(&self, id: MemoryId) -> bool {
-        let Some(id) = self.index.id_map().lookup_forward(id) else {
-            return false;
-        };
+    /// Returns `None` when the ID is absent from the published index,
+    /// `Some(true)` when this call set its revocation bit, and
+    /// `Some(false)` when the bit was already set.
+    fn revoke(&self, id: MemoryId) -> Option<bool> {
+        let id = self.index.id_map().lookup_forward(id)?;
         let (word, mask) = Self::revocation_bit(id);
         let previous = self.revoked[word].fetch_or(mask, AtomicOrdering::AcqRel);
-        if previous & mask == 0 && !self.index.tombstones().is_set(id) {
+        let newly_revoked = previous & mask == 0;
+        if newly_revoked && !self.index.tombstones().is_set(id) {
             self.revoked_count.fetch_add(1, AtomicOrdering::Relaxed);
         }
-        true
+        Some(newly_revoked)
     }
 
     fn revocation_bit(id: u32) -> (usize, u64) {
@@ -624,6 +626,41 @@ pub struct SharedHnsw {
 /// Single-writer handle. Not `Clone`.
 pub struct Writer {
     state: Arc<SharedState>,
+}
+
+/// Counts pending removals, new published revocations, and index residency.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EraseReport {
+    in_pending: usize,
+    in_published: usize,
+    absent: usize,
+    hidden: usize,
+}
+
+impl EraseReport {
+    /// Counts IDs removed from the pending tier.
+    #[must_use]
+    pub fn in_pending(&self) -> usize {
+        self.in_pending
+    }
+
+    /// Counts IDs whose published revocation bit this call set.
+    #[must_use]
+    pub fn in_published(&self) -> usize {
+        self.in_published
+    }
+
+    /// Counts IDs absent from both tiers.
+    #[must_use]
+    pub fn absent(&self) -> usize {
+        self.absent
+    }
+
+    /// Requests found in either tier, including previously revoked published IDs.
+    #[must_use]
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
 }
 
 impl SharedHnsw {
@@ -1013,6 +1050,19 @@ impl Writer {
     /// Hide a subject-erased memory without reserving pending capacity.
     /// Returns whether either tier held the ID and fences any captured build.
     pub fn erase(&mut self, memory_id: MemoryId) -> bool {
+        self.erase_batch(&[memory_id]).hidden() == 1
+    }
+
+    /// Revokes every resident published ID in the batch and removes all
+    /// matching pending entries in one view swap if any are present.
+    /// A non-empty batch advances the erasure generation once to fence
+    /// captured builds. An empty batch changes nothing.
+    pub fn erase_batch(&mut self, ids: &[MemoryId]) -> EraseReport {
+        let mut report = EraseReport::default();
+        if ids.is_empty() {
+            return report;
+        }
+
         let retired = {
             let mut mutations = self.state.mutations.lock();
             mutations.erasure_generation = mutations
@@ -1020,16 +1070,31 @@ impl Writer {
                 .checked_add(1)
                 .expect("erasure generation exhausted");
             let current = self.state.view.load_full();
-            let published = current.epoch.revoke(memory_id);
-            if !current.pending.entries.contains_key(&memory_id) {
-                return published;
+            let mut next: Option<ReadView> = None;
+            for &id in ids {
+                let published = current.epoch.revoke(id);
+                let pending = match &mut next {
+                    Some(view) => view.pending.entries.remove(&id).is_some(),
+                    None if current.pending.entries.contains_key(&id) => {
+                        let mut view = current.as_ref().clone();
+                        view.pending.entries.remove(&id);
+                        next = Some(view);
+                        true
+                    }
+                    None => false,
+                };
+                report.in_pending += pending as usize;
+                report.in_published += (published == Some(true)) as usize;
+                if pending || published.is_some() {
+                    report.hidden += 1;
+                } else {
+                    report.absent += 1;
+                }
             }
-            let mut next = current.as_ref().clone();
-            next.pending.entries.remove(&memory_id);
-            self.state.view.swap(Arc::new(next))
+            next.map(|view| self.state.view.swap(Arc::new(view)))
         };
         drop(retired);
-        true
+        report
     }
 }
 
@@ -1587,6 +1652,104 @@ mod tests {
         assert!(publication.prepare(stale).publish().is_err());
         assert!(!reader.is_tombstoned(missing));
         assert_eq!(reader.pending_len(), 0);
+    }
+
+    #[test]
+    fn erase_batch_hides_both_tiers_and_fences_captured_publication() {
+        let (published, pending, both, absent) = (mid(1), mid(2), mid(3), mid(4));
+        let vector = unit_at_angle(0.0);
+        let mut index = HnswIndex::new(IndexParams::default_v1()).unwrap();
+        index.insert(published, &vector).unwrap();
+        index.insert(both, &vector).unwrap();
+        let (reader, mut writer) = SharedHnsw::from_index(index);
+        writer.insert(pending, &vector).unwrap();
+        writer.insert(both, &vector).unwrap();
+        let hidden = [published, pending, both];
+        assert!(hidden.iter().all(|&id| reader.contains(id)));
+        assert_eq!(
+            reader.search_active(&vector, hidden.len(), None).len(),
+            hidden.len()
+        );
+
+        let publication = reader.try_begin_publication().unwrap();
+        let generation = publication.erasure_generation;
+        let mut vectors = vec![(published, vector), (both, vector)];
+        publication.fold_pending_into(&mut vectors);
+        let (stale, _) = crate::rebuild::rebuild_impl(reader.params(), vectors).unwrap();
+
+        let report = writer.erase_batch(&[published, pending, both, absent]);
+        assert_eq!(report.in_pending(), 2);
+        assert_eq!(report.in_published(), 2);
+        assert_eq!(report.absent(), 1);
+        assert_eq!(report.hidden(), 3);
+        assert!(hidden.iter().all(|&id| !reader.contains(id)));
+        assert!(reader.search_active(&vector, hidden.len(), None).is_empty());
+        assert_eq!(
+            reader.state.mutations.lock().erasure_generation,
+            generation + 1
+        );
+        assert!(publication.prepare(stale).publish().is_err());
+
+        let before = reader.state.view.load_full();
+        let repeated = writer.erase_batch(&[published, both]);
+        assert_eq!(repeated.in_pending(), 0);
+        assert_eq!(repeated.in_published(), 0);
+        assert_eq!(repeated.absent(), 0);
+        assert_eq!(repeated.hidden(), 2);
+        assert!(Arc::ptr_eq(&before, &reader.state.view.load_full()));
+    }
+
+    #[test]
+    fn empty_erase_batch_preserves_captured_publication() {
+        let (reader, mut writer) = build_shared();
+        let id = mid(1);
+        let vector = unit_at_angle(0.0);
+        writer.insert(id, &vector).unwrap();
+        let before = reader.state.view.load_full();
+        let publication = reader.try_begin_publication().unwrap();
+        let generation = publication.erasure_generation;
+        let mut index = HnswIndex::new(reader.params()).unwrap();
+        index.insert(id, &vector).unwrap();
+
+        assert_eq!(writer.erase_batch(&[]), EraseReport::default());
+        assert_eq!(reader.state.mutations.lock().erasure_generation, generation);
+        assert!(Arc::ptr_eq(&before, &reader.state.view.load_full()));
+        assert!(publication.prepare(index).publish().is_ok());
+        assert!(reader.contains(id));
+        assert_eq!(reader.pending_len(), 0);
+    }
+
+    #[test]
+    fn erase_batch_replaces_full_pending_view() {
+        const CAPACITY: usize = 1024;
+        let (reader, mut writer) = SharedHnsw::new_with_pending_capacity(
+            IndexParams::default_v1(),
+            PendingCapacity::new(CAPACITY).unwrap(),
+        )
+        .unwrap();
+        let ids: Vec<_> = (1..=CAPACITY)
+            .map(|slot| MemoryId::pack(1, slot as u64, 1))
+            .collect();
+        let vector = unit_at_angle(0.0);
+        let batch: Vec<_> = ids
+            .iter()
+            .map(|&id| PendingMutation::Upsert(id, &vector))
+            .collect();
+        writer.try_reserve(CAPACITY).unwrap().commit(&batch);
+        let before = reader.state.view.load_full();
+        assert_eq!(before.pending.entries.len(), CAPACITY);
+        assert!(writer.try_reserve(1).is_err());
+
+        let report = writer.erase_batch(&ids);
+        let after = reader.state.view.load_full();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(before.pending.entries.len(), CAPACITY);
+        assert!(after.pending.entries.is_empty());
+        assert_eq!(report.in_pending(), CAPACITY);
+        assert_eq!(report.hidden(), CAPACITY);
+        assert!(writer.try_reserve(CAPACITY).is_ok());
+        assert!(ids.iter().all(|&id| !reader.contains(id)));
+        assert!(reader.search_active(&vector, 1, None).is_empty());
     }
 
     #[test]

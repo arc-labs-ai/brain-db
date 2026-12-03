@@ -76,8 +76,8 @@ pub use semantic_retriever::{
     EF_SEARCH_MAX as SEMANTIC_EF_SEARCH_MAX,
 };
 pub use shared::{
-    FlushReport, PendingAdmissionError, PendingCapacity, PendingMutation, PendingPublication,
-    PendingReservation, SharedHnsw, Writer,
+    EraseReport, FlushReport, PendingAdmissionError, PendingCapacity, PendingMutation,
+    PendingPublication, PendingReservation, SharedHnsw, Writer,
 };
 pub use space_vector_source::SpaceVectorSource;
 pub use statement_hnsw::{

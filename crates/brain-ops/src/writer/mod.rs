@@ -752,6 +752,37 @@ pub struct ErasureIndexEviction {
     pub failed_nodes: usize,
 }
 
+impl ErasureIndexEviction {
+    /// Logs the memory, HyPE, entity, absent, unavailable, and failed node
+    /// counters at WARN if any node was unavailable or failed to tombstone,
+    /// and at INFO otherwise. The caller fills and reports the space-graph counters.
+    fn log(&self) {
+        macro_rules! log_summary {
+            ($level:expr, $message:literal) => {
+                tracing::event!(
+                    $level,
+                    memories_tombstoned = self.memories_tombstoned,
+                    hype_memories_tombstoned = self.hype_memories_tombstoned,
+                    entities_tombstoned = self.entities_tombstoned,
+                    absent_nodes = self.absent_nodes,
+                    unavailable_nodes = self.unavailable_nodes,
+                    failed_nodes = self.failed_nodes,
+                    $message
+                )
+            };
+        }
+
+        if self.unavailable_nodes + self.failed_nodes > 0 {
+            log_summary!(
+                tracing::Level::WARN,
+                "erasure index eviction left nodes visible"
+            );
+        } else {
+            log_summary!(tracing::Level::INFO, "erasure index eviction completed");
+        }
+    }
+}
+
 impl RealWriterHandle {
     /// A writer over `metadata` as the shard store, rooted **beside that
     /// store** and keyed with the in-process fixture key sources.
@@ -1054,14 +1085,9 @@ impl RealWriterHandle {
         let mut report = ErasureIndexEviction::default();
         // These parking_lot locks do not poison after a panic.
         {
-            let mut writer = self.hnsw_writer.lock();
-            for &memory in memories {
-                if writer.erase(memory) {
-                    report.memories_tombstoned += 1;
-                } else {
-                    report.absent_nodes += 1;
-                }
-            }
+            let erased = self.hnsw_writer.lock().erase_batch(memories);
+            report.memories_tombstoned += erased.hidden();
+            report.absent_nodes += erased.absent();
         }
         if let Some(indexes) = &self.erasure_indexes {
             {
@@ -1085,21 +1111,14 @@ impl RealWriterHandle {
                     Ok(()) => report.entities_tombstoned += 1,
                     Err(error) => {
                         report.failed_nodes += 1;
-                        tracing::warn!(?id, %error, "erasure entity tombstone failed");
+                        tracing::warn!(id = %id.0.simple(), %error, "erasure entity tombstone failed");
                     }
                 }
             }
         } else {
             report.unavailable_nodes = memories.len() + orphaned.len();
         }
-        if report.absent_nodes + report.unavailable_nodes + report.failed_nodes > 0 {
-            tracing::warn!(
-                ?report,
-                "erasure index eviction encountered unavailable nodes"
-            );
-        } else {
-            tracing::info!(?report, "erasure index eviction completed");
-        }
+        report.log();
         report
     }
 

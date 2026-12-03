@@ -45,3 +45,7 @@ harness = false
 [[bench]]
 name = "graph_walk"
 harness = false
+
+[[bench]]
+name = "erase_batch"
+harness = false
