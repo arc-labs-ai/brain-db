@@ -2062,6 +2062,15 @@ async fn run_refresh_turn(
             scanned += 1;
             let (key, value) = entry?;
             let id = MemoryId::from_be_bytes(key.value());
+            if id.namespace() != namespace {
+                warn!(
+                    target: "brain_workers::extractor",
+                    namespace = %format_args!("{:08x}", namespace.raw()),
+                    memory_id = %format_args!("{:032x}", id.raw()),
+                    "hype refresh turn stopped: memory row belongs to another namespace",
+                );
+                return Ok(false);
+            }
             match open_sweep_text(&rtxn, keys, &value.value()) {
                 Ok(None) => {}
                 Ok(Some(text)) => batch.push((id, text)),
@@ -14694,23 +14703,49 @@ define kind audit_entry {
     #[test]
     fn hype_refresh_storage_fault_warns_once_and_keeps_bookmark() {
         use brain_metadata::tables::memory::MEMORIES_TABLE;
+
+        assert_hype_refresh_fault_keeps_bookmark(&["namespace", "error"], |metadata| {
+            let wtxn = metadata.write_txn().unwrap();
+            assert!(wtxn.delete_table(MEMORIES_TABLE).unwrap());
+            wtxn.commit().unwrap();
+        });
+    }
+
+    #[test]
+    fn hype_refresh_foreign_namespace_warns_once_and_keeps_bookmark() {
+        assert_hype_refresh_fault_keeps_bookmark(&["namespace", "memory_id"], |metadata| {
+            let foreign_scope = brain_metadata::RowScope::from_bytes(1, [0xA1; 16]);
+            let foreign_id = MemoryId::pack(foreign_scope.namespace().raw(), 1, 1);
+            __seed_memory_row(metadata, foreign_id, foreign_scope);
+        });
+    }
+
+    fn assert_hype_refresh_fault_keeps_bookmark(
+        expected_fields: &'static [&'static str],
+        inject_fault: impl FnOnce(&brain_metadata::MetadataDb),
+    ) {
         use std::sync::atomic::AtomicUsize;
         use tracing::span::{Attributes, Id, Record};
         use tracing::{Event, Level, Metadata, Subscriber};
 
-        struct RefreshWarnings(Arc<AtomicUsize>);
+        struct RefreshWarnings(Arc<AtomicUsize>, &'static [&'static str]);
 
         impl Subscriber for RefreshWarnings {
             fn enabled(&self, metadata: &Metadata<'_>) -> bool {
                 metadata.is_event()
                     && metadata.target() == "brain_workers::extractor"
                     && *metadata.level() == Level::WARN
-                    && metadata.fields().field("namespace").is_some()
-                    && metadata.fields().field("error").is_some()
             }
 
             fn event(&self, event: &Event<'_>) {
                 if self.enabled(event.metadata()) {
+                    let fields = event
+                        .metadata()
+                        .fields()
+                        .iter()
+                        .map(|field| field.name())
+                        .filter(|name| *name != "message");
+                    assert!(fields.eq(self.1.iter().copied()));
                     self.0.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -14754,14 +14789,13 @@ define kind audit_entry {
         cycle.finish(&mut schedule, turn, report);
         assert_eq!(schedule.resume_after(namespace), Some(bookmark));
 
-        let wtxn = metadata.write_txn().unwrap();
-        assert!(wtxn.delete_table(MEMORIES_TABLE).unwrap());
-        wtxn.commit().unwrap();
+        inject_fault(&metadata);
 
         let mut cycle = schedule.begin(&[namespace], RefreshBudget::new(1).unwrap(), |ns| *ns);
         let turn = cycle.next_turn(&schedule, || false).unwrap();
         let warnings = Arc::new(AtomicUsize::new(0));
-        let report = tracing::subscriber::with_default(RefreshWarnings(warnings.clone()), || {
+        let subscriber = RefreshWarnings(warnings.clone(), expected_fields);
+        let report = tracing::subscriber::with_default(subscriber, || {
             futures_lite::future::block_on(run_refresh_turn(
                 &worker,
                 &ctx,
