@@ -15,6 +15,14 @@ use crate::error::WorkerError;
 /// in the thousands.
 const YIELD_EVERY: usize = 50;
 
+/// Result of servicing mandatory work signalled by a worker notification.
+pub enum NotifiedWork {
+    /// Demand was serviced. The completed unit count is added to `processed_total`.
+    Complete(usize),
+    /// Demand remains and is retried after the scheduler's delay.
+    Retry,
+}
+
 /// each worker has a `run_cycle` the scheduler calls
 /// on its interval, plus stable name + config accessors so the
 /// registry can index it.
@@ -43,6 +51,20 @@ pub trait Worker: 'static {
     /// surprise recovery tooling and tests.
     fn skip_first_tick(&self) -> bool {
         false
+    }
+
+    /// Return the coalescing receiver for mandatory work, if this worker has one.
+    fn work_notification(&self) -> Option<flume::Receiver<()>> {
+        None
+    }
+
+    /// Service mandatory work independently of optional cycle controls.
+    /// Return `Retry` when demand remains, including on a stale or busy build.
+    fn run_notified_work<'a>(
+        &'a self,
+        _ctx: &'a WorkerContext,
+    ) -> Pin<Box<dyn Future<Output = Result<NotifiedWork, WorkerError>> + 'a>> {
+        Box::pin(async { Ok(NotifiedWork::Complete(0)) })
     }
 
     /// Execute one bounded cycle. Returns the number of units

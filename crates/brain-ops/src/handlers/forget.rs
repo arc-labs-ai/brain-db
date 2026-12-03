@@ -46,11 +46,13 @@ pub async fn handle_forget(
     // outcome; a mismatched hash on the same WriteId is a conflict.
     match real_writer.idempotency_lookup(write_id, Some(request_hash)) {
         crate::writer::submit::CacheLookup::Hit(_cached) => {
-            // The cached ack tells us "tombstone happened"; the wire
-            // semantic says was_already_forgotten=false in that case
-            // (the first call did the work). For the
-            // MemoryNotFound / AlreadyTombstoned paths we never
-            // submit, so there's nothing in the cache to hit.
+            // A replay can finish cleanup while the memory is still tombstoned.
+            if matches!(
+                peek_forget_outcome(ctx, memory_id),
+                Ok(ForgetOutcome::AlreadyTombstoned)
+            ) {
+                cleanup_search_aids(ctx, memory_id, req.mode).await;
+            }
             return Ok(ForgetResponse {
                 memory_id: memory_id_wire,
                 was_already_forgotten: false,
@@ -79,37 +81,7 @@ pub async fn handle_forget(
         ForgetOutcome::AlreadyTombstoned | ForgetOutcome::MemoryNotFound
     );
 
-    // Drop the lexical-index row only when we'll actually tombstone.
     if matches!(outcome, ForgetOutcome::Tombstoned) {
-        if let Some(dispatcher) = ctx.memory_text_dispatcher.as_ref() {
-            dispatcher
-                .dispatch(MemoryTextOp::Forget {
-                    id: memory_id,
-                    hard: matches!(req.mode, ForgetMode::Hard),
-                })
-                .await;
-        }
-
-        // Drop the memory's HyPE question-vectors on the same policy as
-        // the lexical index above: at forget time, for both Soft and Hard
-        // modes. Leaving them behind would let the semantic lane keep
-        // probing hypothetical-question hits that resolve to a
-        // tombstoned/gone memory — wasted probe budget and worse
-        // tombstone-suppression during the grace window. The durable redb
-        // rows are the source of truth the in-RAM HyPE HNSW is rebuilt
-        // from at boot, so removing them here retires the memory from HyPE
-        // on the next rebuild; the slot-reclaim worker re-runs the same
-        // (idempotent) delete at grace as a backstop. Best-effort — a
-        // redb hiccup here never fails the lenient FORGET, and the reclaim
-        // backstop guarantees eventual removal.
-        //
-        // The memory's HNSW node is tombstoned by the writer's
-        // Tombstone(Memory) side-effect when the Write below commits, so
-        // the semantic lane already excludes it — nothing to do here.
-        delete_hype_vectors(ctx, memory_id);
-
-        // Only submit a Write when the memory actually exists active.
-        // AlreadyTombstoned + MemoryNotFound are wire-level no-ops.
         let phase = Phase::Tombstone {
             target: TombstoneTarget::Memory {
                 id: memory_id,
@@ -126,6 +98,7 @@ pub async fn handle_forget(
             .await
             .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
         debug_assert!(matches!(ack.single_phase(), PhaseAck::Tombstoned { .. }));
+        cleanup_search_aids(ctx, memory_id, req.mode).await;
     }
 
     Ok(ForgetResponse {
@@ -133,6 +106,19 @@ pub async fn handle_forget(
         was_already_forgotten,
         edges_removed: 0,
     })
+}
+
+async fn cleanup_search_aids(ctx: &OpsContext, memory_id: MemoryId, mode: ForgetMode) {
+    if let Some(dispatcher) = ctx.memory_text_dispatcher.as_ref() {
+        dispatcher
+            .dispatch(MemoryTextOp::Forget {
+                id: memory_id,
+                hard: matches!(mode, ForgetMode::Hard),
+            })
+            .await;
+    }
+
+    delete_hype_vectors(ctx, memory_id);
 }
 
 fn hex_short(bytes: &[u8; 16]) -> String {

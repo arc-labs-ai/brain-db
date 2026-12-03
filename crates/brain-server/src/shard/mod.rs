@@ -84,7 +84,7 @@ use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
 use brain_index::hype_hnsw::HypeHnswIndex;
 use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
-use brain_index::{IndexParams, PendingEntry, SharedHnsw};
+use brain_index::{HnswError, HnswIndex, IndexParams, PendingCapacity, SharedHnsw};
 use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
 use brain_metadata::tables::shard_model::{
     decide_bind, persist_binding, read_binding, BoundModel, NO_MODEL, SHARD_MODEL_TABLE,
@@ -104,10 +104,10 @@ use brain_storage::recovery::{
 use brain_storage::wal::{Wal, WalConfig, WalError, WalRecord};
 use brain_storage::ShardPaths;
 use brain_workers::cache_evict::CacheEvictionSource;
-use brain_workers::hnsw_maint::RebuildSource;
 use brain_workers::snapshot::SnapshotSource;
 use brain_workers::wal_retention::WalRetentionSource;
 use brain_workers::workers::frame_reclaim::FrameReclaimKnobs;
+use brain_workers::{rebuild_memory_index, RebuildOutcome, RebuildSource};
 use brain_workers::{
     AccessBoostWorker, AutoEdgeKnobs, AutoEdgeWorker, CacheEvictionWorker, ConsolidationWorker,
     CounterReconcileWorker, DecayWorker, DisabledCacheEvictionSource, DisabledSummarizer,
@@ -548,6 +548,8 @@ pub struct ShardSpawnConfig {
     /// ferried from `[hnsw]`. The section's defaults equal
     /// `IndexParams::default_v1()`.
     pub index_params: IndexParams,
+    /// Maximum number of occupied or reserved slots in the memory index's pending tier.
+    pub pending_capacity: PendingCapacity,
     /// Maintenance-worker cadences from `[workers]`, resolved against the
     /// built-in table and paired with the kind each one governs.
     ///
@@ -985,6 +987,7 @@ impl ShardSpawnConfig {
             arena_initial_capacity_slots: DEFAULT_INITIAL_CAPACITY_SLOTS,
             wal_config: WalConfig::default(),
             index_params: IndexParams::default_v1(),
+            pending_capacity: PendingCapacity::default(),
             maintenance_worker_configs: crate::config::WorkersConfig::default()
                 .maintenance_worker_configs(),
             summarizer: Arc::new(DisabledSummarizer),
@@ -1078,6 +1081,9 @@ pub enum ShardError {
 
     #[error("audit query failed: {0}")]
     AuditQuery(String),
+
+    #[error("memory HNSW startup recovery failed: {0}")]
+    MemoryIndexRecovery(#[source] brain_workers::RebuildError),
 
     #[error("failed to open arena: {0}")]
     ArenaOpen(#[from] ArenaOpenError),
@@ -2617,34 +2623,19 @@ impl Shard {
         })
     }
 
-    /// Rebuild the memory HNSW from the authoritative redb vector
-    /// snapshot, folding in the pending buffer, and publish atomically
-    /// via `SharedHnsw::flush_with_rebuild` so a failed rebuild leaves
-    /// the prior index intact. Shared by the `RebuildHnsw` and
-    /// `RebuildIndex { MemoryHnsw }` handlers.
+    /// Publish a memory graph built from durable vectors and captured pending mutations.
     async fn do_rebuild_memory(&self) -> Result<RebuildReport, String> {
         let start = std::time::Instant::now();
-        let vectors = self
-            .rebuild_source
-            .snapshot_vectors()
+        match rebuild_memory_index(&self.hnsw_shared, self.rebuild_source.clone())
             .await
-            .map_err(|e| format!("rebuild source: {e}"))?;
-        let params = self.hnsw_shared.params();
-        // Fold the redb snapshot together with the pending buffer and
-        // publish atomically. A raw `swap` would clear pending, discarding
-        // a live vector not yet folded into main — the sole home of a
-        // same-run encode between its ENCODE and the next flush.
-        let flush = self.hnsw_shared.flush_with_rebuild(move |pending| {
-            let combined = fold_pending_into(vectors, pending);
-            let (idx, _) = brain_index::rebuild::rebuild_impl(params, combined)?;
-            Ok(idx)
-        });
-        match flush {
-            Ok(report) => Ok(RebuildReport {
+            .map_err(|error| error.to_string())?
+        {
+            RebuildOutcome::Published(report) => Ok(RebuildReport {
                 entries: report.main_len_after,
                 elapsed_ms: start.elapsed().as_millis() as u64,
             }),
-            Err(e) => Err(format!("rebuild: {e:?}")),
+            RebuildOutcome::Busy => Err("memory index rebuild already in progress; retry".into()),
+            RebuildOutcome::Stale => Err("memory index changed during rebuild; retry".into()),
         }
     }
 
@@ -3056,7 +3047,9 @@ fn register_phase8_workers(
     register_tuned!(AccessBoostWorker::new());
     register_tuned!(DecayWorker::new());
     register_tuned!(ConsolidationWorker::new(summarizer));
-    register_tuned!(HnswMaintenanceWorker::new(rebuild_source));
+    let hnsw_worker =
+        HnswMaintenanceWorker::new(rebuild_source).with_pending_count(&ops.executor.index);
+    register_tuned!(hnsw_worker);
     register_tuned!(SpaceGraphWarmWorker::new());
     register_tuned!(IdempotencyCleanupWorker::new());
     register_tuned!(EdgeScrubWorker::new());
@@ -3099,13 +3092,13 @@ fn fanout_lagged_events() -> u64 {
     FANOUT_LAGGED_EVENTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Require the executor to complete initialization and report any WAL IO failure.
+/// Require the executor to complete initialization and report startup failures.
 fn interpret_shard_ready(
-    signal: Result<Result<(), WalError>, flume::RecvError>,
+    signal: Result<Result<(), ShardError>, flume::RecvError>,
 ) -> Result<(), ShardError> {
     match signal {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(ShardError::WalInit(err)),
+        Ok(Err(err)) => Err(err),
         Err(_) => Err(ShardError::Spawn(
             "shard executor exited before becoming ready".to_string(),
         )),
@@ -4016,6 +4009,7 @@ pub fn spawn_shard(
     let embedding_identity_for_closure = cfg.embedding_identity.clone();
     // `IndexParams` is `Copy`, so the move-closure gets its own copy.
     let index_params_for_closure = cfg.index_params;
+    let pending_capacity_for_closure = cfg.pending_capacity;
     let wal_dir_for_executor = wal_dir.clone();
     let arena_path_for_executor = arena_path.clone();
     let metadata_path_for_executor = metadata_path.clone();
@@ -4034,12 +4028,15 @@ pub fn spawn_shard(
     let shard_root_for_closure = dir.clone();
     let stores_for_closure = stores.clone();
     // The executor reports WAL open errors and signals success when the shard is ready.
-    let (shard_ready_tx, shard_ready_rx) = flume::bounded::<Result<(), WalError>>(1);
+    let (shard_ready_tx, shard_ready_rx) = flume::bounded::<Result<(), ShardError>>(1);
     let run_shard = move || {
         let run = async move {
             // Build per-shard HNSW; tombstones rebuilt by HnswMaintenanceWorker.
-            let (hnsw_shared, hnsw_writer) =
-                SharedHnsw::new(index_params_for_closure).expect("SharedHnsw::new");
+            let (hnsw_shared, hnsw_writer) = SharedHnsw::new_with_pending_capacity(
+                index_params_for_closure,
+                pending_capacity_for_closure,
+            )
+            .expect("SharedHnsw::new_with_pending_capacity");
             let dispatcher: Arc<dyn Dispatcher> = dispatcher_for_closure;
             // Per-shard StatementHnswIndex. Populated by the
             // StatementEmbedWorker draining `STATEMENT_EMBED_QUEUE_TABLE`
@@ -4502,11 +4499,8 @@ pub fn spawn_shard(
             // not an optional feature.
             real_writer.set_schema_flag_sweep_sender(schema_flag_sweep_sender);
             real_writer.set_schema_flag_sweep_metrics(schema_migration_metrics.clone());
-            real_writer.set_erasure_indexes(
-                hnsw_shared.clone(),
-                hype_hnsw_for_shard.clone(),
-                entity_hnsw_for_shard.clone(),
-            );
+            real_writer
+                .set_erasure_indexes(hype_hnsw_for_shard.clone(), entity_hnsw_for_shard.clone());
             let real_writer = Arc::new(real_writer);
             let _ = erasure_writer_for_closure.set(Arc::downgrade(&real_writer));
             let writer: Arc<dyn WriterHandle> = real_writer.clone();
@@ -4655,7 +4649,7 @@ pub fn spawn_shard(
             let wal = match wal_open_result {
                 Ok(wal) => wal,
                 Err(err) => {
-                    let _ = shard_ready_tx.send(Err(err));
+                    let _ = shard_ready_tx.send(Err(ShardError::WalInit(err)));
                     return;
                 }
             };
@@ -4750,146 +4744,44 @@ pub fn spawn_shard(
                 ));
             // Keep a clone for the admin `rebuild-ann` route.
             let rebuild_source_for_shard = redb_rebuild_source.clone();
+            let source = redb_rebuild_source.clone();
 
-            // Recovery step 6: restore the memory HNSW.
-            // Try snapshot-load first; on any failure (missing, CRC /
-            // version / shard_uuid mismatch, hnsw_rs deserialization),
-            // fall through to a full rebuild from the arena. The
-            // fallback is the same code that landed in c500012 — it's
-            // the original v1 path and is correct on its own.
-            let snapshot_loaded = match find_latest_snapshot_dir(&snapshots_root_for_executor) {
-                Some(snap_dir) => {
-                    match brain_index::SharedHnsw::load_snapshot(&snap_dir, "hnsw", shard_uuid) {
-                        Ok((loaded_idx, taken_at_lsn)) => {
-                            let loaded_len = loaded_idx.len();
-                            // Capture the snapshot's memory ids BEFORE the swap
-                            // moves the index into the published main. Any of
-                            // these that redb marks inactive as of the recovered
-                            // tail is a memory FORGOTTEN after `taken_at_lsn`:
-                            // the snapshot still holds it active, so it must be
-                            // re-tombstoned below or it becomes a ghost node (a
-                            // live top-k slot diverging from redb indefinitely).
-                            let snapshot_ids: Vec<brain_core::MemoryId> = loaded_idx
-                                .id_map()
-                                .iter_forward()
-                                .map(|(bytes, _)| brain_core::MemoryId::from_be_bytes(bytes))
-                                .collect();
-                            hnsw_shared.swap(loaded_idx);
-                            // Tail-replay: any arena entry whose memory_id
-                            // isn't in the loaded main is a write that
-                            // landed between `taken_at_lsn` and the crash.
-                            // Push them into pending via the recovery insert
-                            // path — boot is single-threaded so this is safe.
-                            let mut tail = 0usize;
-                            match redb_rebuild_source.snapshot_vectors().await {
-                                Ok(arena_vectors) => {
-                                    for (mid, v) in arena_vectors {
-                                        if !hnsw_shared.contains(mid) {
-                                            hnsw_shared.insert_recovery(mid, &v);
-                                            tail += 1;
-                                        }
-                                    }
-                                    debug!(
-                                        taken_at_lsn,
-                                        loaded = loaded_len,
-                                        snap_dir = %snap_dir.display(),
-                                        "memory HNSW snapshot loaded"
-                                    );
-                                    if tail > 0 {
-                                        debug!(tail_replayed = tail, taken_at_lsn, "memory HNSW restored vectors written after the snapshot");
-                                    }
+            // Recovery step 6: install the memory graph for the complete durable active set.
+            let params = hnsw_shared.params();
+            let memory_snapshots_root = snapshots_root_for_executor.clone();
+            let recovery_span = tracing::Span::current();
+            let outcome = glommio::executor()
+                .spawn_blocking(move || {
+                    let _entered = recovery_span.enter();
+                    let snapshot =
+                        find_latest_snapshot_dir(&memory_snapshots_root).and_then(|dir| {
+                            match SharedHnsw::load_snapshot(&dir, "hnsw", shard_uuid) {
+                                Ok((index, taken_at_lsn)) => {
+                                    debug!(taken_at_lsn, "memory HNSW snapshot loaded");
+                                    Some(index)
                                 }
-                                Err(e) => warn!(
-                                    error = ?e,
-                                    "memory HNSW: tail-replay arena scan failed; loaded snapshot \
-                                     alone may miss writes past taken_at_lsn"
-                                ),
-                            }
-                            // Post-snapshot FORGET reconciliation: re-apply every
-                            // delete that landed after `taken_at_lsn`. The arena
-                            // tail above only carries ACTIVE memories, so an
-                            // inactive redb row for a snapshot id is invisible to
-                            // it; tombstone those ids so the HNSW active set
-                            // converges to the redb active set.
-                            match reconcile_forgotten_memories(
-                                &hnsw_shared,
-                                &metadata,
-                                &snapshot_ids,
-                            ) {
-                                Ok(retombstoned) if retombstoned > 0 => debug!(
-                                    retombstoned,
-                                    "memory HNSW: re-applied post-snapshot FORGETs"
-                                ),
-                                Ok(_) => {}
-                                Err(e) => warn!(
-                                    error = %e,
-                                    "memory HNSW: FORGET reconciliation failed; snapshot may \
-                                     retain ghost nodes"
-                                ),
-                            }
-                            true
-                        }
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                snap_dir = %snap_dir.display(),
-                                "memory HNSW: snapshot load failed; falling back to arena rebuild"
-                            );
-                            false
-                        }
-                    }
-                }
-                None => false, // no snapshot exists yet — fresh shard or
-                               // checkpoint hasn't run; full rebuild
-                               // below is the v1 path.
-            };
-
-            if !snapshot_loaded {
-                // Fallback: full rebuild from the arena. This is the v1
-                // recovery path — correct on its own; it just costs
-                // O(N·log N) graph-build time vs O(load) for the
-                // snapshot path.
-                match redb_rebuild_source.snapshot_vectors().await {
-                    Ok(vectors) if !vectors.is_empty() => {
-                        let params = hnsw_shared.params();
-                        let reseeded = vectors.len();
-                        let outcome = hnsw_shared.flush_with_rebuild(move |pending_snapshot| {
-                            let mut combined = vectors;
-                            // Pending is empty pre-serving, but fold
-                            // defensively so a stray insert can't be
-                            // lost: arena vectors are authoritative.
-                            let arena_ids: std::collections::HashSet<brain_core::MemoryId> =
-                                combined.iter().map(|(id, _)| *id).collect();
-                            for entry in pending_snapshot {
-                                if !entry.tombstoned && !arena_ids.contains(&entry.memory_id) {
-                                    combined.push((entry.memory_id, entry.vector));
+                                Err(error) => {
+                                    warn!(error = %error, "memory HNSW snapshot load failed");
+                                    None
                                 }
                             }
-                            let (idx, _) = brain_index::rebuild::rebuild_impl(params, combined)?;
-                            Ok(idx)
                         });
-                        match outcome {
-                            Ok(report) => warn!(
-                                reseeded,
-                                new_epoch = report.new_epoch,
-                                reason = "no usable snapshot",
-                                "memory HNSW rebuilt from arena"
-                            ),
-                            Err(e) => error!(
-                                error = ?e,
-                                "memory HNSW startup rebuild failed; semantic recall \
-                                 degraded until the next maintenance rebuild"
-                            ),
-                        }
-                    }
-                    Ok(_) => {
-                        debug!("memory HNSW starts empty");
-                    }
-                    Err(e) => error!(
-                        error = ?e,
-                        "memory HNSW startup rebuild: arena snapshot failed; semantic \
-                         recall degraded"
-                    ),
+                    let started = std::time::Instant::now();
+                    let vectors = source.snapshot_vectors()?;
+                    let (index, summary) = recover_memory_index(params, snapshot, vectors)?;
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    Ok::<_, brain_workers::RebuildError>((index, summary, elapsed_ms))
+                })
+                .await;
+            match outcome {
+                Ok((index, summary, elapsed_ms)) => {
+                    let nodes = index.len();
+                    hnsw_shared.swap(index);
+                    summary.log(nodes, hnsw_shared.epoch(), elapsed_ms);
+                }
+                Err(error) => {
+                    let _ = shard_ready_tx.send(Err(ShardError::MemoryIndexRecovery(error)));
+                    return;
                 }
             }
 
@@ -6125,34 +6017,6 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
 // Extract-backfill helper
 // ---------------------------------------------------------------------------
 
-/// Merge a rebuild snapshot with the HNSW pending buffer, producing the
-/// complete `(MemoryId, vector)` set to feed a fresh index build. Pending
-/// entries shadow snapshot entries for the same id (latest vector wins) and
-/// new pending ids are appended; tombstoned pending entries are dropped. Used
-/// by the admin `rebuild-ann` path so a rebuild never loses a live vector that
-/// landed in pending after the snapshot read.
-fn fold_pending_into(
-    snapshot: Vec<(brain_core::MemoryId, [f32; VECTOR_DIM])>,
-    pending: &[PendingEntry],
-) -> Vec<(brain_core::MemoryId, [f32; VECTOR_DIM])> {
-    let mut combined = snapshot;
-    let ids: std::collections::HashSet<brain_core::MemoryId> =
-        combined.iter().map(|(id, _)| *id).collect();
-    for entry in pending {
-        if entry.tombstoned {
-            continue;
-        }
-        if ids.contains(&entry.memory_id) {
-            if let Some(slot) = combined.iter_mut().find(|(id, _)| *id == entry.memory_id) {
-                slot.1 = entry.vector;
-            }
-        } else {
-            combined.push((entry.memory_id, entry.vector));
-        }
-    }
-    combined
-}
-
 /// Rows examined between cooperative yields during a backfill table
 /// scan. A full `MEMORIES_TABLE` walk with per-row redb `get` + enqueue
 /// would otherwise hold the shard core for the whole scan, starving
@@ -6413,44 +6277,93 @@ fn find_latest_snapshot_dir(root: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// Re-apply post-snapshot FORGETs to a freshly-loaded memory HNSW.
-///
-/// A snapshot captures the graph as of `taken_at_lsn`; a FORGET that landed
-/// afterward marks the memory inactive in redb but leaves the loaded main
-/// holding the node active — a ghost that occupies a top-k slot and diverges
-/// from redb until some later full rebuild fires. For every `snapshot_id`
-/// whose redb row is inactive (or entirely absent) this tombstones the node
-/// in `hnsw`, so after reconciliation the HNSW active set equals the redb
-/// active set for the memory index.
-///
-/// Returns the number of nodes re-tombstoned, or an error string when the
-/// redb read could not be set up (so the caller can warn rather than
-/// silently skip reconciliation). A per-row read error is treated as "leave
-/// as loaded" — fail-safe toward keeping a genuinely-live node.
-fn reconcile_forgotten_memories(
-    hnsw: &brain_index::SharedHnsw,
-    metadata: &brain_metadata::MetadataDb,
-    snapshot_ids: &[brain_core::MemoryId],
-) -> Result<usize, String> {
-    let rtxn = metadata.read_txn().map_err(|e| format!("read_txn: {e}"))?;
-    let table = rtxn
-        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-        .map_err(|e| format!("open MEMORIES_TABLE: {e}"))?;
-    let mut retombstoned = 0usize;
-    for mid in snapshot_ids {
-        let inactive = match table.get(mid.to_be_bytes()) {
-            Ok(Some(row)) => !row.value().is_active(),
-            // Row gone entirely → not active.
-            Ok(None) => true,
-            // Per-row read error → leave the node as loaded.
-            Err(_) => false,
+#[derive(Debug, PartialEq, Eq)]
+enum RecoverySource {
+    Snapshot,
+    Rebuilt,
+    Empty,
+}
+
+struct MemoryIndexRecovery {
+    source: RecoverySource,
+    inserted: u64,
+    forgotten: usize,
+}
+
+impl MemoryIndexRecovery {
+    fn log(&self, nodes: usize, epoch: u64, elapsed_ms: u64) {
+        let source = match self.source {
+            RecoverySource::Snapshot => "snapshot",
+            RecoverySource::Rebuilt => "rebuilt",
+            RecoverySource::Empty => "empty",
         };
-        if inactive && !hnsw.is_tombstoned(*mid) {
-            hnsw.tombstone_recovery(*mid);
-            retombstoned += 1;
+        tracing::debug!(
+            source,
+            nodes,
+            inserted = self.inserted,
+            forgotten = self.forgotten,
+            epoch,
+            elapsed_ms,
+            "memory HNSW recovered"
+        );
+    }
+}
+
+/// Reconcile an owned graph against the complete durable active set.
+fn recover_memory_index(
+    params: IndexParams,
+    snapshot: Option<HnswIndex>,
+    vectors: Vec<(MemoryId, [f32; VECTOR_DIM])>,
+) -> Result<(HnswIndex, MemoryIndexRecovery), HnswError> {
+    let source = if snapshot.is_none() && vectors.is_empty() {
+        RecoverySource::Empty
+    } else {
+        RecoverySource::Rebuilt
+    };
+    if let Some(mut index) = snapshot {
+        let mut inserted = 0;
+        let reconciled = vectors.iter().all(|(id, vector)| {
+            if index.contains(*id) {
+                !index.is_tombstoned(*id)
+            } else if index.insert(*id, vector).is_ok() {
+                inserted += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if reconciled {
+            let active: std::collections::HashSet<_> = vectors.iter().map(|(id, _)| *id).collect();
+            let forgotten: Vec<_> = index
+                .id_map()
+                .iter_forward()
+                .map(|(bytes, _)| MemoryId::from_be_bytes(bytes))
+                .filter(|id| !active.contains(id) && !index.is_tombstoned(*id))
+                .collect();
+            let forgotten_count = forgotten.len();
+            for id in forgotten {
+                index.mark_tombstoned(id)?;
+            }
+            return Ok((
+                index,
+                MemoryIndexRecovery {
+                    source: RecoverySource::Snapshot,
+                    inserted,
+                    forgotten: forgotten_count,
+                },
+            ));
         }
     }
-    Ok(retombstoned)
+
+    let (index, report) = brain_index::rebuild::rebuild_impl(params, vectors)?;
+    Ok((
+        index,
+        MemoryIndexRecovery {
+            source,
+            inserted: report.memories_inserted,
+            forgotten: 0,
+        },
+    ))
 }
 
 fn read_or_generate_uuid(path: &Path) -> Result<[u8; 16], ShardError> {
@@ -6903,7 +6816,7 @@ mod tests {
         let err = WalError::NoSegmentsFound {
             dir: std::path::PathBuf::from("/nonexistent/wal"),
         };
-        let out = interpret_shard_ready(Ok(Err(err)));
+        let out = interpret_shard_ready(Ok(Err(ShardError::WalInit(err))));
         assert!(matches!(out, Err(ShardError::WalInit(_))));
     }
 
@@ -6912,7 +6825,7 @@ mod tests {
         // If the executor thread exits before signalling (e.g. an earlier
         // in-closure panic drops the sender), the spawn must still fail
         // rather than proceed to build a handle over a dead shard.
-        let (tx, rx) = flume::bounded::<Result<(), WalError>>(1);
+        let (tx, rx) = flume::bounded::<Result<(), ShardError>>(1);
         drop(tx);
         let out = interpret_shard_ready(rx.recv());
         assert!(matches!(out, Err(ShardError::Spawn(_))));
@@ -7531,87 +7444,53 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_forgotten_tombstones_inactive_snapshot_nodes() {
-        // HNSW/redb active-set convergence: a memory HNSW loaded from a
-        // snapshot holds M1..M3 active; a post-snapshot FORGET marked M2
-        // inactive in redb. Reconciliation must tombstone exactly M2 so the
-        // HNSW active set converges to the redb active set — M1/M3 stay live,
-        // no ghost.
-        use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-        use brain_index::SharedHnsw;
-        use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
+    fn memory_index_recovery_tail_exceeds_pending_capacity() {
+        let params = IndexParams::default_v1();
+        let capacity = PendingCapacity::new(2).unwrap();
+        let forgotten = MemoryId::pack(1, 1, 1);
+        let restored = MemoryId::pack(1, 2, 1);
+        let vector = |axis: usize| {
+            let mut vector = [0.0; VECTOR_DIM];
+            vector[axis] = 1.0;
+            vector
+        };
+        let active = [
+            (restored, vector(1)),
+            (MemoryId::pack(1, 3, 1), vector(2)),
+            (MemoryId::pack(1, 4, 1), vector(3)),
+            (MemoryId::pack(1, 5, 1), vector(4)),
+        ];
 
-        fn space(b: u8) -> SpaceId {
-            let mut x = [0u8; 16];
-            x[15] = b;
-            x.into()
+        for restore_tombstoned in [false, true] {
+            let mut snapshot = HnswIndex::new(params).unwrap();
+            snapshot.insert(forgotten, &vector(0)).unwrap();
+            snapshot.insert(restored, &active[0].1).unwrap();
+            if restore_tombstoned {
+                snapshot.mark_tombstoned(restored).unwrap();
+            }
+
+            let (index, _writer) = SharedHnsw::new_with_pending_capacity(params, capacity).unwrap();
+            let (recovered, summary) =
+                recover_memory_index(params, Some(snapshot), active.to_vec()).unwrap();
+            index.swap(recovered);
+
+            if restore_tombstoned {
+                assert_eq!(summary.source, RecoverySource::Rebuilt);
+            } else {
+                assert_eq!(summary.source, RecoverySource::Snapshot);
+                assert_eq!(summary.forgotten, 1);
+            }
+
+            assert_eq!(index.pending_len(), 0);
+            assert!(!index.contains(forgotten));
+            assert!(index
+                .search_active(&vector(0), active.len(), None)
+                .iter()
+                .all(|(id, _)| *id != forgotten));
+            for (id, vector) in &active {
+                assert_eq!(index.search_active(vector, 1, None)[0].0, *id);
+            }
         }
-        fn row(slot: u64) -> MemoryMetadata {
-            MemoryMetadata::new_active(
-                MemoryId::pack(1, slot, 1),
-                NamespaceId::SYSTEM,
-                space(slot as u8),
-                SessionId(1),
-                slot,
-                1,
-                None,
-                brain_core::TrustTier::Asserted,
-                MemoryKind::Episodic,
-                [0xAB; 16],
-                0.5,
-                10,
-                1_700_000_000_000_000_000,
-            )
-        }
-
-        let dir = TempDir::new().unwrap();
-        let md = brain_metadata::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
-
-        let m1 = MemoryId::pack(1, 1, 1);
-        let m2 = MemoryId::pack(1, 2, 1);
-        let m3 = MemoryId::pack(1, 3, 1);
-
-        let wtxn = md.write_txn().unwrap();
-        {
-            let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
-            t.insert(&m1.to_be_bytes(), &row(1)).unwrap();
-            // M2: FORGOTTEN after the snapshot — ACTIVE flag cleared.
-            let mut r2 = row(2);
-            r2.set_flag(flags::ACTIVE, false);
-            assert!(r2.is_tombstoned());
-            t.insert(&m2.to_be_bytes(), &r2).unwrap();
-            t.insert(&m3.to_be_bytes(), &row(3)).unwrap();
-        }
-        wtxn.commit().unwrap();
-
-        // Simulate the loaded snapshot: all three active in the graph.
-        let idx = brain_index::HnswIndex::new(brain_index::params::IndexParams::default_v1())
-            .expect("HnswIndex::new");
-        let (hnsw, _writer) = SharedHnsw::from_index(idx);
-        for (i, mid) in [m1, m2, m3].iter().enumerate() {
-            let mut v = [0.0f32; VECTOR_DIM];
-            v[i] = 1.0;
-            hnsw.insert_recovery(*mid, &v);
-        }
-        assert!(hnsw.contains(m2), "M2 active before reconciliation");
-
-        let snapshot_ids = vec![m1, m2, m3];
-        let n = reconcile_forgotten_memories(&hnsw, &md, &snapshot_ids).unwrap();
-        assert_eq!(n, 1, "exactly M2 should be re-tombstoned");
-
-        assert!(
-            hnsw.is_tombstoned(m2),
-            "M2 must be tombstoned after reconcile"
-        );
-        assert!(!hnsw.contains(m2), "M2 must no longer be a live node");
-        assert!(hnsw.contains(m1), "M1 stays live");
-        assert!(hnsw.contains(m3), "M3 stays live");
-        assert!(!hnsw.is_tombstoned(m1));
-        assert!(!hnsw.is_tombstoned(m3));
-
-        // Idempotent: a second pass tombstones nothing more.
-        let n2 = reconcile_forgotten_memories(&hnsw, &md, &snapshot_ids).unwrap();
-        assert_eq!(n2, 0, "reconciliation is idempotent");
     }
 
     // ── namespace catalog reconciliation (B1) ───────────────────────────

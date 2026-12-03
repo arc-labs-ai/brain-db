@@ -243,39 +243,46 @@ structurally rather than by a lock — a redb write transaction contains no
 
 ### The write path
 
-Five stages run in sequence before the client is acked. The lexical hand-off is
-an enqueue, not a write — it is on the ack path only because it backpressures
-rather than dropping.
+The shard writer reserves pending-index capacity for the whole memory write
+batch before appending to the WAL. If the pending tier cannot fit the
+reservation, the writer returns a retryable overload status (`0x0091`) before
+appending anything. The lexical hand-off enqueues work and can apply
+backpressure before the acknowledgement.
 
 ```mermaid
 flowchart TB
     C["client — ENCODE text"] --> W["shard writer"]
+    W --> R["reserve pending-index capacity"]
+    R -->|capacity unavailable| O["retryable overload"]
+    O --> C
 
     subgraph ACK["inside the ack"]
         direction TB
         S1["WAL append — group-commit fdatasync"]
         S2["redb apply — every phase + idempotency stamp"]
         S3["redb commit"]
-        S4["HNSW insert — in-memory graph work"]
+        S4["install searchable pending overlay entries"]
         S5["lexical hand-off — enqueue, backpressures"]
         S1 --> S2 --> S3 --> S4 --> S5
     end
 
-    W --> ACK
+    R -->|capacity reserved| S1
     ACK -->|durable ack| C
 
     ACK -.->|queued| BG["per-shard background workers"]
     BG --> B1["auto-edge · temporal-edge · causal-edge"]
     BG --> B2["extractors · HyPE questions · statement-embed"]
     BG --> B3["lexical index commit"]
+    S4 -.-> P["background HNSW publication"]
+    P --> G["published HNSW graph"]
     B1 & B2 & B3 -.->|StageCompleted events| C
 ```
 
-The vector is in the HNSW graph before the ack returns. Everything derived
-from the write is not: edges, extraction, HyPE questions and the lexical
-commit all land afterwards, so a cue that depends on a derived lane can lag a
-write that has already been acknowledged. Each stage announces itself, so a
-caller can wait for the one it actually depends on rather than guessing.
+After the durable commit, the vector becomes searchable through the pending
+overlay before the acknowledgement. Background publication folds pending
+vectors into the HNSW graph. Edges, extraction, HyPE questions, and the lexical
+commit can lag an acknowledged write. Callers can wait for the
+`StageCompleted` event for the derived stage they depend on.
 
 Every mutation in Brain — encode, forget, link, entity create, statement
 supersede, extractor outcome, slot reclaim — is one `Write` composed of phases,

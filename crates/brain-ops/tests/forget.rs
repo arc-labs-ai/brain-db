@@ -10,8 +10,9 @@
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_index::{IndexParams, PendingCapacity, SharedHnsw, Writer};
 use brain_metadata::MetadataDb;
+use brain_ops::index::text_indexer::{MemoryTextDispatcher, MemoryTextOp};
 use brain_ops::test_support::{run_in_glommio, single_body};
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
@@ -61,11 +62,15 @@ struct Fixture {
 }
 
 fn build_fixture() -> Fixture {
+    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    build_fixture_with_index(shared, hnsw_writer)
+}
+
+fn build_fixture_with_index(shared: SharedHnsw, hnsw_writer: Writer) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         shared,
@@ -296,6 +301,66 @@ fn forget_removes_hype_vectors() {
             !has_hype_vectors(&fix, memory_id),
             "FORGET must drop the memory's HyPE question-vectors"
         );
+    })
+}
+
+#[test]
+fn forget_pending_capacity_refusal_keeps_search_aids() {
+    run_in_glommio(|| async {
+        let capacity = PendingCapacity::new(2).unwrap();
+        let (index, writer) =
+            SharedHnsw::new_with_pending_capacity(IndexParams::default_v1(), capacity).unwrap();
+        let reservation = writer.try_reserve(1).unwrap();
+        let mut fix = build_fixture_with_index(index, writer);
+        let memory_id = encode(&fix, [52; 16], "forget after capacity returns").await;
+        seed_hype_vectors(&fix, memory_id, 3);
+
+        let (dispatcher, receiver) = MemoryTextDispatcher::channel(2);
+        fix.ctx = fix
+            .ctx
+            .with_memory_text_dispatcher(Some(Arc::new(dispatcher)));
+        let mid = brain_core::MemoryId::from(memory_id);
+        let store = brain_ops::test_support::store_of_memory(&fix.ctx, mid);
+        let memory_is_active = || {
+            let rtxn = store.read_txn().unwrap();
+            let table = rtxn
+                .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                .unwrap();
+            let row = table.get(mid.to_be_bytes()).unwrap().unwrap().value();
+            row.flags & brain_metadata::tables::memory::flags::ACTIVE != 0
+        };
+        let req = forget_req(memory_id, [53; 16]);
+
+        let err = dispatch(
+            RequestBody::Forget(req.clone()),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::Overloaded);
+        assert!(memory_is_active());
+        assert!(receiver.is_empty());
+        assert!(has_hype_vectors(&fix, memory_id));
+
+        drop(reservation);
+        let resp = unwrap_forget_resp(
+            dispatch(
+                RequestBody::Forget(req),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(resp.memory_id, memory_id);
+        assert!(!resp.was_already_forgotten);
+        assert!(!memory_is_active());
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            MemoryTextOp::Forget { id, hard: false } if id == mid
+        ));
+        assert!(!has_hype_vectors(&fix, memory_id));
     })
 }
 

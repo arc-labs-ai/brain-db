@@ -13,16 +13,16 @@
 //!    in-memory hot cache fronting the durable `IDEMPOTENCY_TABLE`. A
 //!    matching replay returns the cached ack; the same `WriteId` with a
 //!    different `request_hash` is a `Conflict`.
-//! 2. WAL append: a single-phase write gets one typed payload, a
-//!    multi-phase write gets TxnBegin + N payloads + TxnCommit.
+//! 2. Reserve pending index capacity for the whole memory mutation batch,
+//!    then append to WAL. A multi-phase write gets TxnBegin + N payloads + TxnCommit.
 //! 3. Push every memory upsert into its space's frame appender, then flush once.
 //!    Frames and their tip are synced before any pointer enters redb.
-//! 4. HNSW side effects (insert / mark_tombstoned), before redb is
-//!    touched, so a failure aborts the write and recovery replays it.
+//! 4. Retire statement question points and aids for affected statements.
 //! 5. Open ONE `WriteTransaction`.
 //! 6. For each phase: call [`crate::apply::dispatch`] against the wtxn and
 //!    put each upserted memory's frame pointer in that same transaction.
-//! 7. Stamp the idempotency row in that same wtxn, then commit.
+//! 7. Stamp the idempotency row in that same wtxn, then commit. Apply the
+//!    reserved memory index mutations before resolving the LSN watermark.
 //! 8. Publish one event per phase that has a wire-side counterpart.
 //! 9. Fan out to the lexical indexer and the derivation workers.
 //! 10. Return the [`WriteAck`].
@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use brain_core::{MemoryId, MemoryKind, NodeRef, SessionId, SubjectId, VECTOR_DIM};
+use brain_index::{PendingAdmissionError, PendingMutation};
 use brain_metadata::frame_crypto::FrameCrypto;
 use brain_metadata::{memory_vector_pointer_put, SealedUnder, VectorPointer};
 use brain_planner::WriterError;
@@ -469,6 +470,8 @@ impl RealWriterHandle {
     ///
     /// # Errors
     /// - [`WriterError::NotFound`] for missing rows.
+    /// - [`WriterError::PendingIndexFull`] when publication must free pending slots.
+    /// - [`WriterError::InvalidRequest`] when the memory batch exceeds total capacity.
     /// - [`WriterError::Internal`] for storage / apply failures (the
     ///   wtxn auto-rolls-back on drop).
     /// - [`WriterError::StorageFaulted`] when the shard WAL is terminally
@@ -533,6 +536,30 @@ impl RealWriterHandle {
                 _ => None,
             }))?;
 
+        let pending_mutations: Vec<_> = write
+            .phases
+            .iter()
+            .filter_map(pending_index_mutation)
+            .collect();
+        let pending_reservation = match self.reserve_pending_index(pending_mutations.len()) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+                return Err(match error {
+                    PendingAdmissionError::Full {
+                        requested,
+                        available,
+                    } => WriterError::PendingIndexFull {
+                        requested,
+                        available,
+                    },
+                    PendingAdmissionError::BatchTooLarge { .. } => {
+                        WriterError::InvalidRequest(error.to_string())
+                    }
+                });
+            }
+        };
+
         // 2. WAL append. Single-phase writes get one typed payload;
         // multi-phase writes get TxnBegin + N × payloads + TxnCommit.
         let started_at = self.now_unix_nanos_or_zero(write.started_at_unix_nanos);
@@ -586,7 +613,7 @@ impl RealWriterHandle {
         // Frames for the whole Write are sealed and synced off the reactor before
         // redb opens. Ack waits for each segment fsync and the tip's temp-file
         // fsync, rename and directory fsync. Published frames can become orphans
-        // if HNSW or metadata fails; their rows remain counted by the tip.
+        // if metadata fails; their rows remain counted by the tip.
         let frame_write = self
             .frame_lifecycle
             .write(write.namespace, write.space_id)
@@ -608,17 +635,7 @@ impl RealWriterHandle {
             }
         }
 
-        // 4. HNSW side effects. Run before the redb wtxn opens
-        // so the wtxn lifetime stays minimal and a HNSW failure
-        // abandons the encode before any metadata commits.
-        let hnsw_res = {
-            let _hnsw_span = tracing::info_span!("brain.hnsw.insert").entered();
-            execute_hnsw_side_effects(self, &write)
-        };
-        if let Err(e) = hnsw_res {
-            record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
-            return Err(e);
-        }
+        execute_hnsw_side_effects(self, &write);
 
         // 5-7. Open wtxn, apply each phase and its frame pointer, stamp the durable
         // idempotency row inside the same wtxn, commit. The
@@ -722,6 +739,11 @@ impl RealWriterHandle {
             if let Err(e) = commit_result {
                 record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
                 return Err(WriterError::Internal(format!("commit: {e:?}")));
+            }
+            if !pending_mutations.is_empty() {
+                let _hnsw_span = tracing::info_span!("brain.hnsw.insert").entered();
+                let _timer = metrics.stages().start(WriteStage::HnswInsert);
+                pending_reservation.commit(&pending_mutations);
             }
             // Redb is now durable for this write. Resolve its reserved
             // range so the shared watermark publishes only the highest
@@ -1144,47 +1166,23 @@ fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), Write
     Ok(())
 }
 
-/// HNSW writes per phase. Runs after WAL append and before the
-/// redb wtxn opens. A HNSW failure here aborts the write before any
-/// metadata commits; the WAL record stays and recovery's replay will
-/// retry on next start.
-///
-/// Phases this handles:
-/// - `UpsertMemory`     → HNSW insert
-/// - `Tombstone(Memory)`→ HNSW mark_tombstoned
-/// - `Tombstone(Statement)`→ question-bridge mark_statement_tombstoned
-/// - `Supersede(Statement)`→ question-bridge mark_statement_tombstoned on the
-///   superseded id
-///
-/// Other phases (Link, UpdateKind, etc.) have no HNSW effect.
-///
-/// Vectors are durable in sealed frames before metadata commits their pointers.
-/// HNSW holds a derived in-memory copy; the arena carries slot metadata.
-fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result<(), WriterError> {
+fn pending_index_mutation(phase: &Phase) -> Option<PendingMutation<'_>> {
+    match phase {
+        Phase::UpsertMemory { id, vector, .. } => {
+            Some(PendingMutation::Upsert(*id, vector.as_ref()))
+        }
+        Phase::Tombstone {
+            target: TombstoneTarget::Memory { id, .. },
+            ..
+        } => Some(PendingMutation::Tombstone(*id)),
+        _ => None,
+    }
+}
+
+/// Retire question points and aids for tombstoned and superseded statements.
+fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) {
     for phase in write.phases.iter() {
         match phase {
-            Phase::UpsertMemory { id, vector, .. } => {
-                // Stage timer: wraps the lock acquisition as well as
-                // the graph insert, because contention on the single
-                // HNSW writer is latency the ack pays either way.
-                let insert_started = Instant::now();
-                let inserted = writer.hnsw_writer_lock().insert(*id, vector.as_ref());
-                writer
-                    .writer_metrics()
-                    .stages()
-                    .record(WriteStage::HnswInsert, insert_started.elapsed());
-                inserted.map_err(|e| WriterError::Internal(format!("hnsw insert: {e:?}")))?;
-            }
-            Phase::Tombstone {
-                target: TombstoneTarget::Memory { id, .. },
-                ..
-            } => {
-                // mark_tombstoned returns NotFound if HNSW doesn't have
-                // the entry yet (e.g. recovery is mid-replay and HNSW
-                // maintenance hasn't run). That's a "tombstone something
-                // not surfacing" — treat as no-op.
-                let _ = writer.hnsw_writer_lock().mark_tombstoned(*id);
-            }
             Phase::Tombstone {
                 target: TombstoneTarget::Statement(id),
                 ..
@@ -1213,7 +1211,6 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
             _ => {}
         }
     }
-    Ok(())
 }
 
 /// Drop a retired statement's question-bridge aid rows from `aids.cache`.
@@ -1627,7 +1624,7 @@ mod tests {
     use brain_index::statement_question_hnsw::{
         statement_question_default_params, StatementQuestionHnswIndex,
     };
-    use brain_index::{IndexParams, SharedHnsw};
+    use brain_index::{HnswIndex, IndexParams, PendingCapacity, SharedHnsw};
     use brain_metadata::tables::edge::zero_disambiguator;
     use brain_metadata::MetadataDb;
     use brain_planner::SharedMetadataDb;
@@ -1646,10 +1643,17 @@ mod tests {
     /// can assert on HNSW post-submit (the RealWriterHandle holds
     /// only the Writer half of the pair).
     fn build_writer_with_shared() -> (TempDir, RealWriterHandle, SharedHnsw) {
+        build_writer_with_pending_capacity(PendingCapacity::default())
+    }
+
+    fn build_writer_with_pending_capacity(
+        capacity: PendingCapacity,
+    ) -> (TempDir, RealWriterHandle, SharedHnsw) {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (shared, hnsw_writer) =
+            SharedHnsw::new_with_pending_capacity(IndexParams::default_v1(), capacity).unwrap();
         let writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
         (dir, writer, shared)
     }
@@ -3730,6 +3734,122 @@ mod tests {
         }
     }
 
+    fn capacity_test_tombstone(id: MemoryId) -> Phase {
+        Phase::Tombstone {
+            target: TombstoneTarget::Memory {
+                id,
+                mode: crate::write::phase::TombstoneMode::Hard,
+            },
+            reason: 0,
+            at_unix_nanos: 1_700_000_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_capacity_refusal_is_pre_wal() {
+        use crate::writer::wal_sink::RecordingWalSink;
+
+        let (_dir, writer, shared) =
+            build_writer_with_pending_capacity(PendingCapacity::new(1).unwrap());
+        let sink = Arc::new(RecordingWalSink::new());
+        let writer = writer.with_wal_sink(sink.clone());
+        let space = SpaceId::default();
+        let resident = MemoryId::pack(0, 1, 0);
+        writer
+            .submit(Write::single(WriteId::new(), space, upsert_phase(1)))
+            .await
+            .unwrap();
+        assert_eq!(shared.pending_len(), 1);
+
+        let oversized = Write::from_phases(
+            WriteId::new(),
+            space,
+            vec![upsert_phase(2), upsert_phase(3)],
+        );
+        let upsert = Write::single(WriteId::new(), space, upsert_phase(2));
+        let tombstone = Write::single(WriteId::new(), space, capacity_test_tombstone(resident));
+        let wal_count = sink.len();
+        let watermark = writer.redb_committed_watermark().load();
+        let cache = writer.write_idempotency_cache();
+        let hot_entries = cache.hot_len();
+        let store = writer.store_for(upsert.namespace).unwrap();
+        assert!(matches!(
+            writer.submit(oversized).await,
+            Err(WriterError::InvalidRequest(detail))
+                if detail == "pending batch needs 2 slots but capacity is 1"
+        ));
+        for write in [&upsert, &tombstone] {
+            assert!(matches!(
+                writer.submit(write.clone()).await,
+                Err(WriterError::PendingIndexFull {
+                    requested: 1,
+                    available: 0,
+                })
+            ));
+            assert!(matches!(
+                cache.lookup_with_hash(&store, write.write_id, write.request_hash),
+                CacheLookup::Miss
+            ));
+        }
+        assert_eq!(sink.len(), wal_count);
+        assert_eq!(writer.redb_committed_watermark().load(), watermark);
+        assert_eq!(cache.hot_len(), hot_entries);
+        assert!(shared.contains(resident));
+        assert!(!shared.is_tombstoned(resident));
+        assert!(!shared.contains(MemoryId::pack(0, 2, 0)));
+
+        let publication = shared.try_begin_publication().unwrap();
+        let mut vectors = Vec::new();
+        publication.fold_pending_into(&mut vectors);
+        let mut index = HnswIndex::new(shared.params()).unwrap();
+        for (id, vector) in vectors {
+            index.insert(id, &vector).unwrap();
+        }
+        let report = publication.prepare(index).publish().ok().unwrap();
+        assert_eq!(report.entries_flushed, 1);
+        let ack = writer.submit(tombstone).await.unwrap();
+        assert!(ack.lsn_first.raw() > 0);
+        assert_eq!(sink.len(), wal_count + 1);
+        assert!(shared.is_tombstoned(resident));
+    }
+
+    #[tokio::test]
+    async fn pending_capacity_released_on_apply_refusal() {
+        use crate::writer::wal_sink::RecordingWalSink;
+
+        let (_dir, writer, shared) =
+            build_writer_with_pending_capacity(PendingCapacity::new(2).unwrap());
+        let sink = Arc::new(RecordingWalSink::new());
+        let writer = writer.with_wal_sink(sink.clone());
+        let space = SpaceId::default();
+        let missing = MemoryId::pack(0, 999, 0);
+        let failed = Write::from_phases(
+            WriteId::new(),
+            space,
+            vec![upsert_phase(1), capacity_test_tombstone(missing)],
+        );
+        assert!(matches!(
+            writer.submit(failed).await,
+            Err(WriterError::NotFound { .. })
+        ));
+        assert_eq!(sink.len(), 4);
+        assert_eq!(shared.pending_len(), 0);
+        assert!(!shared.contains(MemoryId::pack(0, 1, 0)));
+        assert!(!shared.is_tombstoned(missing));
+
+        writer
+            .submit(Write::from_phases(
+                WriteId::new(),
+                space,
+                vec![upsert_phase(2), upsert_phase(3)],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(shared.pending_len(), 2);
+        assert!(shared.contains(MemoryId::pack(0, 2, 0)));
+        assert!(shared.contains(MemoryId::pack(0, 3, 0)));
+    }
+
     /// A WAL failure must still leave its own stage observed, and must
     /// leave every later stage untouched.
     ///
@@ -3856,11 +3976,9 @@ mod tests {
         assert_eq!(after.idempotency_hit, 1, "the replay must be a cache hit");
     }
 
-    /// Apply is per-transaction; HNSW is per-vector. A multi-phase
-    /// write must observe apply once and HNSW once per memory, or the
-    /// two axes cannot be compared against each other.
+    /// A multi-phase write observes one apply and one pending index update.
     #[tokio::test]
-    async fn a_multi_phase_write_observes_apply_once_and_hnsw_per_vector() {
+    async fn a_multi_phase_write_observes_apply_and_hnsw_once_per_batch() {
         use crate::metrics::WriteStage;
         use crate::writer::wal_sink::RecordingWalSink;
 
@@ -3885,8 +4003,8 @@ mod tests {
         assert_eq!(snap.stages.count(WriteStage::RedbCommit), 1);
         assert_eq!(
             snap.stages.count(WriteStage::HnswInsert),
-            3,
-            "one HNSW insert per vector-bearing phase",
+            1,
+            "one HNSW update per mutation batch",
         );
     }
 

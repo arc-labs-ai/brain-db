@@ -360,6 +360,9 @@ impl OpError {
                 ExecError::WriterFailed(WriterError::InvalidRequest(_)) => {
                     ErrorCode::InvalidRequest
                 }
+                ExecError::WriterFailed(WriterError::PendingIndexFull { .. }) => {
+                    ErrorCode::Overloaded
+                }
                 ExecError::WriterFailed(WriterError::Internal(_)) => ErrorCode::InternalError,
                 ExecError::WriterFailed(WriterError::StorageFaulted { .. }) => {
                     ErrorCode::ShardStorageFaulted
@@ -403,6 +406,19 @@ mod tests {
         assert_eq!(invalid.error_code(), ErrorCode::InvalidRequest);
         assert_eq!(conflict.error_code(), ErrorCode::Conflict);
         assert_eq!(internal.error_code(), ErrorCode::InternalError);
+    }
+
+    #[test]
+    fn pending_index_full_reaches_wire_as_overloaded() {
+        let saturation = || WriterError::PendingIndexFull {
+            requested: 2,
+            available: 1,
+        };
+        let executor_error = OpError::ExecError(ExecError::WriterFailed(saturation()));
+        let handler_error = crate::handlers::schema_scope::map_writer_err(saturation());
+
+        assert_eq!(executor_error.error_code(), ErrorCode::Overloaded);
+        assert_eq!(handler_error.error_code(), ErrorCode::Overloaded);
     }
 
     #[test]

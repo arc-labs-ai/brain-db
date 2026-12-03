@@ -660,10 +660,15 @@ pub async fn handle_txn_commit(
         Err(err) => {
             let mut entries = store.entries.lock();
             if let Some(entry) = entries.get_mut(&req.txn_id) {
-                entry.state = TxnState::Aborted;
-                entry.final_response = Some(TxnFinalResponse::Abort(TxnFinalAbort {
-                    operations_discarded: ops_applied,
-                }));
+                if matches!(err, brain_planner::WriterError::PendingIndexFull { .. }) {
+                    entry.buffer = Some(buffer);
+                    entry.state = TxnState::Active;
+                } else {
+                    entry.state = TxnState::Aborted;
+                    entry.final_response = Some(TxnFinalResponse::Abort(TxnFinalAbort {
+                        operations_discarded: ops_applied,
+                    }));
+                }
             }
             return Err(OpError::ExecError(brain_planner::ExecError::WriterFailed(
                 err,

@@ -727,7 +727,6 @@ struct SlotRun {
 }
 
 struct ErasureIndexes {
-    memory: brain_index::SharedHnsw,
     hype: Arc<RwLock<HypeHnswIndex>>,
     entity: Arc<RwLock<EntityHnswIndex>>,
 }
@@ -735,7 +734,7 @@ struct ErasureIndexes {
 /// Search visibility changes attempted after subject key destruction.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ErasureIndexEviction {
-    /// Memory ids hidden by the memory HNSW tombstone overlay.
+    /// Resident memory ids hidden by the memory HNSW erasure fence.
     pub memories_tombstoned: usize,
     /// Memories whose HyPE question points were tombstoned.
     pub hype_memories_tombstoned: usize,
@@ -1020,25 +1019,20 @@ impl RealWriterHandle {
         self.wal_sink.as_ref()
     }
 
-    /// Lock the HNSW writer for the unified path's side-effect step.
-    /// Returns a `MutexGuard` so the caller holds the lock for the
-    /// minimum window (single insert / mark_tombstoned).
-    pub(crate) fn hnsw_writer_lock(&self) -> parking_lot::MutexGuard<'_, brain_index::Writer> {
-        self.hnsw_writer.lock()
+    fn reserve_pending_index(
+        &self,
+        count: usize,
+    ) -> Result<brain_index::PendingReservation, brain_index::PendingAdmissionError> {
+        self.hnsw_writer.lock().try_reserve(count)
     }
 
-    /// Attach the live search indexes reached by subject erasure.
+    /// Attach the auxiliary search indexes reached by subject erasure.
     pub fn set_erasure_indexes(
         &mut self,
-        memory: brain_index::SharedHnsw,
         hype: Arc<RwLock<HypeHnswIndex>>,
         entity: Arc<RwLock<EntityHnswIndex>>,
     ) {
-        self.erasure_indexes = Some(ErasureIndexes {
-            memory,
-            hype,
-            entity,
-        });
+        self.erasure_indexes = Some(ErasureIndexes { hype, entity });
     }
 
     /// Hide erased memories and only orphaned entities from live vector search.
@@ -1062,22 +1056,10 @@ impl RealWriterHandle {
         {
             let mut writer = self.hnsw_writer.lock();
             for &memory in memories {
-                // An id absent from the live graph is still tombstoned: the
-                // overlay must hide it if a rebuild or a snapshot restore puts
-                // the node back. The absent count records that it was not
-                // resident; the tombstoned count records that the overlay now
-                // hides it. They are two facts, not one counted twice.
-                if let Some(indexes) = &self.erasure_indexes {
-                    if !indexes.memory.contains(memory) {
-                        report.absent_nodes += 1;
-                    }
-                }
-                match writer.mark_tombstoned(memory) {
-                    Ok(()) => report.memories_tombstoned += 1,
-                    Err(error) => {
-                        report.failed_nodes += 1;
-                        tracing::warn!(?memory, %error, "erasure memory tombstone failed");
-                    }
+                if writer.erase(memory) {
+                    report.memories_tombstoned += 1;
+                } else {
+                    report.absent_nodes += 1;
                 }
             }
         }

@@ -624,7 +624,7 @@ pub(crate) fn statement_currency(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RebuildTarget {
     /// The memory HNSW (semantic recall). Rebuilt from the redb-backed
-    /// vector snapshot via `SharedHnsw::flush_with_rebuild`.
+    /// vector snapshot and the shard's pending memory index.
     MemoryHnsw,
     /// The entity HNSW (resolver tier-3 embedding tie-break). Rebuilt
     /// from `ENTITIES_TABLE`, preferring the durable per-entity vector

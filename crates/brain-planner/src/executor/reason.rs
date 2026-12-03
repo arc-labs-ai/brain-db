@@ -1573,13 +1573,13 @@ mod session_scope_tests {
     #[test]
     fn text_base_searches_past_out_of_scope_top_k() {
         block_on(async {
-            let f = fixture(&[8, 8, 7], &[]);
+            let mut f = fixture(&[8, 8, 7], &[]);
             let mut query = [0.0; VECTOR_DIM];
             query[0] = 1.0;
             let mut allowed = [0.0; VECTOR_DIM];
             allowed[0] = 0.6;
             allowed[1] = 0.8;
-            f.ctx.index.insert_recovery(f.ids[2], &allowed);
+            f.insert_vector(f.ids[2], &allowed);
 
             let mut p = plan(&f, Some(vec![7]));
             p.observation = ObservationInput::ByText("OAuth login flow is blocked".into());

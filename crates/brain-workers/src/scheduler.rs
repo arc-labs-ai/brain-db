@@ -3,13 +3,9 @@
 //! The scheduler runs **inside a Glommio executor** — one per shard.
 //! `register(...)` spawns one
 //! `glommio::Task` per worker via `spawn_local`. Each task runs the
-//! standard `worker_loop`:
-//!
-//! 1. If disabled → sleep on interval, never call `run_cycle`.
-//! 2. Else: call `run_cycle`; update metrics; sleep on interval.
-//! 3. Between sleeps, check the per-shard `Rc<Cell<bool>>` shutdown
-//!    flag (no more `tokio::select!` — the executor is single-threaded
-//!    so a cooperative check is enough).
+//! standard `worker_loop`. Optional cycles run on the interval or on
+//! request while enabled and unpaused. Mandatory work runs on notification
+//! independently of those controls. The loop checks shutdown before dispatch.
 //!
 //! Shutdown: set the flag, await every spawned `Task<()>` with a 5 s
 //! soft budget. Tasks still alive after the budget
@@ -33,8 +29,9 @@ use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::metrics::WorkerMetrics;
-use crate::worker::Worker;
+use crate::worker::{NotifiedWork, Worker};
 
+const NOTIFIED_RETRY_DELAY: Duration = Duration::from_secs(1);
 const SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_secs(5);
 
 /// Per-worker control surface.
@@ -369,24 +366,25 @@ impl Default for WorkerScheduler {
     }
 }
 
-/// The per-worker loop task lifecycle:
-/// `wake → run_cycle → update metrics → sleep`.
+#[derive(Clone, Copy)]
+enum CycleWake {
+    Optional,
+    Notified,
+}
+
+/// Runs optional cycles at `cfg.interval` or on a `run_now` wake while the
+/// worker is enabled and unpaused. Workers with `skip_first_tick` wait one
+/// interval for their first scheduled tick. Other workers tick immediately.
 ///
-/// The loop has two control points:
+/// A notification triggers mandatory work regardless of whether the worker is
+/// enabled or paused. Both kinds of work share panic and error accounting.
+/// Mandatory attempts that error, panic, or return `NotifiedWork::Retry`
+/// retry after `NOTIFIED_RETRY_DELAY`. A queued signal and a pending retry
+/// count as one attempt. The loop checks shutdown before and after every wait.
 ///
-/// - `controls.paused`: when true, skip `run_cycle` for this tick
-///   (the loop still sleeps so it observes shutdown promptly).
-/// - `controls.wake_rx`: races against `sleep(interval)`. A
-///   `WorkerScheduler::run_now` send wakes the loop early; the
-///   next cycle runs immediately.
-///
-/// Queue-bearing workers (extractor, auto_edge, temporal_edge,
-/// causal_edge) additionally block inside their `run_cycle` on a
-/// `recv_async().or(sleep(interval))` race so a fresh enqueue
-/// during the cycle's wait window drains immediately. The combined
-/// effect is: idle workers sleep at most `cfg.interval` between
-/// cycles; once the next cycle starts, the queue's own wake fires
-/// instantly — no per-interval latency floor inside the active cycle.
+/// Queue-bearing workers (extractor, auto_edge, temporal_edge, causal_edge)
+/// also wait inside `run_cycle` on `recv_async().or(sleep(interval))`, so
+/// work enqueued during that wait can be drained immediately.
 async fn worker_loop(
     worker: Rc<dyn Worker>,
     ctx: WorkerContext,
@@ -395,19 +393,55 @@ async fn worker_loop(
 ) {
     let name = worker.name();
     let cfg = worker.config();
-    let skip_first_tick = worker.skip_first_tick();
-    let mut first_iter = true;
+    let notifications = worker.work_notification();
+    let mut retry_at: Option<Instant> = None;
+    let mut first_tick = !worker.skip_first_tick();
+    let mut optional_at = Instant::now() + cfg.interval;
     loop {
         if ctx.is_shutdown() {
             break;
         }
+        let wake = if std::mem::take(&mut first_tick) {
+            CycleWake::Optional
+        } else {
+            let optional_deadline = optional_at;
+            let retry_deadline = retry_at;
+            let notifications = notifications.as_ref();
+            let wake_rx = &controls.wake_rx;
+            let optional = async move {
+                sleep(optional_deadline.saturating_duration_since(Instant::now())).await;
+                CycleWake::Optional
+            };
+            let run_now = async move {
+                let _ = wake_rx.recv_async().await;
+                CycleWake::Optional
+            };
+            let notified = async move {
+                if let Some(at) = retry_deadline {
+                    sleep(at.saturating_duration_since(Instant::now())).await;
+                    return CycleWake::Notified;
+                }
+                if let Some(rx) = notifications {
+                    if rx.recv_async().await.is_ok() {
+                        return CycleWake::Notified;
+                    }
+                }
+                std::future::pending().await
+            };
+            optional.or(notified).or(run_now).await
+        };
+        if ctx.is_shutdown() {
+            break;
+        }
+        let mandatory = matches!(wake, CycleWake::Notified);
+        // A retry and a queued signal represent one attempt.
+        if mandatory && retry_at.take().is_some() {
+            if let Some(rx) = &notifications {
+                let _ = rx.try_recv();
+            }
+        }
         let paused = controls.paused.load(Ordering::Relaxed);
-        // `skip_first_tick` workers (Snapshot) sleep the first interval
-        // *before* ticking — see `Worker::skip_first_tick` for the
-        // rationale. All other workers tick immediately so any pending
-        // state from a previous run drains promptly.
-        let skip_this_cycle = first_iter && skip_first_tick;
-        if cfg.enabled && !paused && !skip_this_cycle {
+        if mandatory || (cfg.enabled && !paused) {
             let start = Instant::now();
             // Isolate the cycle behind `catch_unwind`. A panic in
             // `run_cycle` (an `expect`, a slice OOB, arithmetic overflow on a
@@ -429,7 +463,12 @@ async fn worker_loop(
             // commit), and any in-memory index left inconsistent is rebuilt by
             // its maintenance worker. A panicked-then-retried cycle is the
             // intended failure mode, not a poisoning one.
-            let cycle = AssertUnwindSafe(async { worker.run_cycle(&ctx).await });
+            let cycle = AssertUnwindSafe(async {
+                match wake {
+                    CycleWake::Optional => worker.run_cycle(&ctx).await.map(NotifiedWork::Complete),
+                    CycleWake::Notified => worker.run_notified_work(&ctx).await,
+                }
+            });
             let outcome = futures_util::future::FutureExt::catch_unwind(cycle).await;
             // `last_run` tracks the last *attempted* cycle, updated on
             // every arm (Ok / Err / caught-panic). A worker that errors or
@@ -440,8 +479,12 @@ async fn worker_loop(
             metrics
                 .last_run_unix_secs
                 .store(now_unix_secs(), Ordering::Relaxed);
+            if mandatory && !matches!(&outcome, Ok(Ok(NotifiedWork::Complete(_)))) {
+                retry_at = Some(Instant::now() + NOTIFIED_RETRY_DELAY);
+            }
             match outcome {
-                Ok(Ok(processed)) => {
+                Ok(Ok(NotifiedWork::Retry)) => {}
+                Ok(Ok(NotifiedWork::Complete(processed))) => {
                     metrics.cycles_total.fetch_add(1, Ordering::Relaxed);
                     metrics
                         .processed_total
@@ -497,20 +540,9 @@ async fn worker_loop(
                 }
             }
         }
-        // Race the per-worker sleep against a run-now wake signal.
-        // `flume::Receiver::recv_async` resolves when a sender
-        // succeeds; `sleep` resolves on the timer. Whichever fires
-        // first ends the wait — the loop checks shutdown + paused
-        // on the next iteration.
-        let sleeper = async { sleep(cfg.interval).await };
-        let waker = async {
-            let _ = controls.wake_rx.recv_async().await;
-        };
-        sleeper.or(waker).await;
-        if ctx.is_shutdown() {
-            break;
+        if !mandatory {
+            optional_at = Instant::now() + cfg.interval;
         }
-        first_iter = false;
     }
     debug!(worker = name, "loop exiting");
 }
@@ -533,4 +565,159 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::future::Future;
+
+    use brain_core::MemoryId;
+    use brain_embed::{Dispatcher, EmbedBatchFuture, EmbedFuture};
+    use brain_index::{HnswIndex, IndexParams, PendingCapacity, SharedHnsw};
+
+    use super::*;
+
+    struct UnusedDispatcher;
+
+    impl Dispatcher for UnusedDispatcher {
+        fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+            unreachable!()
+        }
+
+        fn embed_batch<'a>(&'a self, _texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            unreachable!()
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    struct PendingCountWorker {
+        index: SharedHnsw,
+        enabled: bool,
+        attempts: Cell<usize>,
+        completed: flume::Sender<()>,
+    }
+
+    impl Worker for PendingCountWorker {
+        fn name(&self) -> &'static str {
+            self.kind().name()
+        }
+
+        fn kind(&self) -> WorkerKind {
+            WorkerKind::HnswMaintenance
+        }
+
+        fn config(&self) -> WorkerConfig {
+            let mut config = WorkerConfig::defaults_for(self.kind());
+            config.enabled = self.enabled;
+            config.interval = Duration::from_secs(60);
+            config
+        }
+
+        fn run_cycle<'a>(
+            &'a self,
+            _ctx: &'a WorkerContext,
+        ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + 'a>> {
+            panic!("optional maintenance must not run");
+        }
+
+        fn work_notification(&self) -> Option<flume::Receiver<()>> {
+            Some(self.index.pending_count_receiver())
+        }
+
+        fn run_notified_work<'a>(
+            &'a self,
+            _ctx: &'a WorkerContext,
+        ) -> Pin<Box<dyn Future<Output = Result<NotifiedWork, WorkerError>> + 'a>> {
+            Box::pin(async {
+                let attempt = self.attempts.get() + 1;
+                self.attempts.set(attempt);
+                if self.enabled && attempt == 1 {
+                    return Err(WorkerError::Internal("injected publication failure".into()));
+                }
+                let publication = self.index.try_begin_publication().unwrap();
+                let graph = HnswIndex::new(IndexParams::default_v1()).unwrap();
+                let report = publication.prepare(graph).publish().ok().unwrap();
+                self.completed.try_send(()).unwrap();
+                Ok(NotifiedWork::Complete(report.entries_flushed))
+            })
+        }
+    }
+
+    #[test]
+    fn pending_count_wake_runs_with_optional_maintenance_paused() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let root = tempfile::tempdir().unwrap();
+                let fixture =
+                    crate::test_support::shard_fixture(root.path(), Arc::new(UnusedDispatcher));
+                let ops = Rc::new(brain_ops::test_support::ops_context_for_tests(
+                    fixture.executor,
+                    root.path(),
+                ));
+                for enabled in [true, false] {
+                    let (index, mut writer) = SharedHnsw::new_with_pending_capacity(
+                        IndexParams::default_v1(),
+                        PendingCapacity::new(3).unwrap(),
+                    )
+                    .unwrap();
+                    let (completed, done) = flume::bounded(1);
+                    let worker = Rc::new(PendingCountWorker {
+                        index: index.clone(),
+                        enabled,
+                        attempts: Cell::new(0),
+                        completed,
+                    });
+                    let mut scheduler = WorkerScheduler::new();
+                    scheduler.register(worker.clone(), ops.clone()).unwrap();
+                    if enabled {
+                        assert!(scheduler.pause(worker.name()));
+                    }
+
+                    writer.mark_tombstoned(MemoryId::pack(0, 1, 1)).unwrap();
+                    let notification = index.pending_count_receiver();
+                    assert!(notification.is_empty());
+                    assert!(writer.try_reserve(4).is_err());
+                    assert!(notification.is_empty());
+                    assert!(writer.try_reserve(3).is_err());
+                    assert_eq!(notification.len(), 1);
+                    notification.try_recv().unwrap();
+                    writer.mark_tombstoned(MemoryId::pack(0, 2, 1)).unwrap();
+                    assert_eq!(notification.len(), 1);
+                    writer.mark_tombstoned(MemoryId::pack(0, 3, 1)).unwrap();
+                    assert!(writer.try_reserve(1).is_err());
+                    assert_eq!(notification.len(), 1);
+
+                    let started = Instant::now();
+                    let finished = async { done.recv_async().await.is_ok() }
+                        .or(async {
+                            sleep(Duration::from_secs(5)).await;
+                            false
+                        })
+                        .await;
+                    assert!(finished, "pending count did not publish");
+                    assert_eq!(index.tombstone_count(), 0);
+                    assert!(writer.try_reserve(3).is_ok());
+                    assert!(notification.is_empty());
+                    assert_eq!(worker.attempts.get(), if enabled { 2 } else { 1 });
+                    if enabled {
+                        assert!(started.elapsed() >= NOTIFIED_RETRY_DELAY);
+                    }
+                    let snapshot = scheduler.metrics(worker.name()).unwrap().snapshot();
+                    assert_eq!(snapshot.errors_total, u64::from(enabled));
+                    assert_eq!(snapshot.processed_total, 3);
+                    assert!(scheduler.shutdown().await.unwrap());
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

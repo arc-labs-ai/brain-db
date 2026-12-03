@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_index::{IndexParams, PendingCapacity, SharedHnsw, Writer};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
@@ -82,10 +82,14 @@ impl Fixture {
 }
 
 fn build_fixture() -> Fixture {
+    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    build_fixture_with_index(shared, hnsw_writer)
+}
+
+fn build_fixture_with_index(shared: SharedHnsw, hnsw_writer: Writer) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         shared,
@@ -487,6 +491,55 @@ fn commit_makes_buffered_writes_visible() {
             .unwrap(),
         );
         assert!(frame.memories.iter().any(|r| r.memory_id == mid));
+    })
+}
+
+#[test]
+fn txn_pending_capacity_refusal_can_retry_same_id() {
+    run_in_glommio(|| async {
+        let capacity = PendingCapacity::new(1).unwrap();
+        let (index, writer) =
+            SharedHnsw::new_with_pending_capacity(IndexParams::default_v1(), capacity).unwrap();
+        let reservation = writer.try_reserve(1).unwrap();
+        let fix = build_fixture_with_index(index.clone(), writer);
+        let txn_id = [22; 16];
+        begin(&fix, txn_id, 60).await;
+        let mid =
+            brain_core::MemoryId::from(encode(&fix, [23; 16], "retry commit", Some(txn_id)).await);
+        let store = brain_ops::test_support::store_of_memory(&fix.ctx, mid);
+        let row_exists = || {
+            let rtxn = store.read_txn().unwrap();
+            let table = rtxn
+                .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                .unwrap();
+            table.get(mid.to_be_bytes()).unwrap().is_some()
+        };
+
+        let err = dispatch(
+            RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::Overloaded);
+        assert!(!row_exists());
+        assert!(!index.contains(mid));
+
+        drop(reservation);
+        let committed = commit(&fix, txn_id).await;
+        assert_eq!(committed.txn_id, txn_id);
+        assert_eq!(committed.operations_applied, 1);
+        assert!(row_exists());
+        assert!(index.contains(mid));
+
+        let replay = commit(&fix, txn_id).await;
+        assert_eq!(replay.txn_id, committed.txn_id);
+        assert_eq!(replay.operations_applied, committed.operations_applied);
+        assert_eq!(
+            replay.committed_at_unix_nanos,
+            committed.committed_at_unix_nanos
+        );
     })
 }
 

@@ -31,7 +31,7 @@ use brain_core::{EntityId, MemoryId, SessionId, SpaceId, SubjectId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
 use brain_index::hype_hnsw::HypeHnswIndex;
-use brain_index::{IndexParams, SharedHnsw};
+use brain_index::{IndexParams, PendingCapacity, SharedHnsw};
 use brain_metadata::api_keys::bits;
 use brain_metadata::registry::keys::InMemorySpaceKeys;
 use brain_metadata::tables::entity_mention::{
@@ -106,10 +106,15 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with_pending_capacity(PendingCapacity::default())
+}
+
+fn fixture_with_pending_capacity(capacity: PendingCapacity) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let (shared, hnsw_writer) =
+        SharedHnsw::new_with_pending_capacity(IndexParams::default_v1(), capacity).unwrap();
     let keys = Arc::new(MintingFixtureKeys::new());
     let stores = NamespaceStores::new(metadata.clone(), dir.path().to_path_buf())
         .with_key_sources(Arc::new(SharedEntityKeys(Arc::clone(&keys))));
@@ -120,7 +125,7 @@ fn fixture() -> Fixture {
         EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
     ));
     let mut writer = RealWriterHandle::new(stores.clone(), hnsw_writer);
-    writer.set_erasure_indexes(shared.clone(), hype.clone(), entities.clone());
+    writer.set_erasure_indexes(hype.clone(), entities.clone());
     let writer = Arc::new(writer);
     let mut executor = ExecutorContext::new(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
@@ -449,7 +454,7 @@ async fn recall(fix: &Fixture, subject: SubjectId, cue: &str) -> RecallResponseF
 #[test]
 fn erasure_hides_vectors_but_preserves_another_subjects_memory_and_shared_entity() {
     run_in_glommio(|| async {
-        let mut fix = fixture();
+        let mut fix = fixture_with_pending_capacity(PendingCapacity::new(2).unwrap());
         let priya = end_user("priya");
         let sam = end_user("sam");
         let cue = "the deployment runs in frankfurt";
@@ -508,6 +513,7 @@ fn erasure_hides_vectors_but_preserves_another_subjects_memory_and_shared_entity
         assert!(before.memories.iter().any(|m| m.memory_id == erased));
         assert!(before.memories.iter().any(|m| m.memory_id == surviving));
         assert!(fix.ctx.executor.index.contains(MemoryId::from_raw(erased)));
+        assert_eq!(fix.ctx.executor.index.pending_len(), 2);
 
         // The ops fixture has no server admin driver. Exercise its sequence:
         // key destruction, committed live-store sweep, synchronous eviction.
@@ -541,6 +547,7 @@ fn erasure_hides_vectors_but_preserves_another_subjects_memory_and_shared_entity
             .evict_erased_subject_indexes(&report.affected_memory_ids, &report.entity.orphaned);
         assert_eq!(eviction.failed_nodes, 0);
         assert_eq!(eviction.unavailable_nodes, 0);
+        assert_eq!(eviction.memories_tombstoned, 1);
         assert_eq!(eviction.entities_tombstoned, 1);
         assert!(!fix.ctx.executor.index.contains(MemoryId::from_raw(erased)));
         assert!(fix
@@ -578,13 +585,20 @@ fn erasure_index_absences_are_counted_without_failing() {
             .evict_erased_subject_indexes(&[memory], &[entity]);
         assert_eq!(report.absent_nodes, 3);
         assert_eq!(report.failed_nodes, 0);
-        assert!(fix.ctx.executor.index.is_tombstoned(memory));
+        assert_eq!(report.memories_tombstoned, 0);
+        assert!(!fix.ctx.executor.index.contains(memory));
+        assert!(!fix.ctx.executor.index.is_tombstoned(memory));
+        assert_eq!(fix.ctx.executor.index.pending_len(), 0);
 
         let (index, writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let writer = RealWriterHandle::new(fix.ctx.executor.stores.clone(), writer);
         let report = writer.evict_erased_subject_indexes(&[memory], &[entity]);
         assert_eq!(report.unavailable_nodes, 2);
+        assert_eq!(report.absent_nodes, 1);
         assert_eq!(report.failed_nodes, 0);
-        assert!(index.is_tombstoned(memory));
+        assert_eq!(report.memories_tombstoned, 0);
+        assert!(!index.contains(memory));
+        assert!(!index.is_tombstoned(memory));
+        assert_eq!(index.pending_len(), 0);
     });
 }

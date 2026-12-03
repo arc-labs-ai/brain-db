@@ -273,6 +273,7 @@ pub fn map_writer_err(err: WriterError) -> OpError {
         WriterError::Conflict(msg) => OpError::Conflict(msg),
         WriterError::NotFound { what, detail } => OpError::NotFound { what, detail },
         WriterError::InvalidRequest(msg) => OpError::InvalidRequest(msg),
+        err @ WriterError::PendingIndexFull { .. } => OpError::Overloaded(err.to_string()),
         WriterError::Internal(msg) => OpError::Internal(msg),
         WriterError::StorageFaulted { detail } => OpError::ShardStorageFaulted { detail },
     }

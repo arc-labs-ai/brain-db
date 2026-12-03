@@ -511,6 +511,9 @@ pub struct HnswConfig {
     /// costs read work in proportion to `k`.
     #[serde(default = "default_ef_factor")]
     pub ef_factor: usize,
+    /// Maximum number of occupied or reserved pending slots per shard.
+    #[serde(default)]
+    pub pending_capacity: brain_index::PendingCapacity,
 }
 
 /// `1`. See [`HnswConfig::ef_factor`].
@@ -2369,6 +2372,7 @@ impl Config {
                 ef_construction: 64,
                 ef_search: 64,
                 ef_factor: 1,
+                pending_capacity: brain_index::PendingCapacity::default(),
             },
             embedder: EmbedderConfig::Openai(OpenaiEmbedderConfig {
                 base_url: "https://api.openai.com/v1".into(),
@@ -2415,6 +2419,12 @@ impl Config {
         }
         if self.hnsw.ef_search == 0 {
             return Err(ConfigError::Invariant("hnsw.ef_search must be >= 1".into()));
+        }
+        let max_txn_ops = brain_ops::handlers::txn::MAX_TXN_OPS;
+        if self.hnsw.pending_capacity.get() < max_txn_ops as usize {
+            return Err(ConfigError::Invariant(format!(
+                "hnsw.pending_capacity must be >= {max_txn_ops}"
+            )));
         }
         if self.shard.arena_capacity_bytes == 0 {
             return Err(ConfigError::Invariant(
@@ -2760,28 +2770,50 @@ mod tests {
         }
     }
 
-    /// Every `[hnsw]` field must arrive at the index. This is the regression
-    /// guard for the original defect: the section was parsed, validated and
-    /// then read only by a metrics label, so `ef_search = 500` in config ran
-    /// an index with `ef_search = 64` and nothing said otherwise.
-    ///
-    /// Asserted with NON-default values on purpose — equal-to-default values
-    /// are exactly what hid the bug.
+    /// The index uses the configured graph parameters and pending slot limit.
     #[test]
     fn every_hnsw_config_field_reaches_the_index() {
-        let cfg = HnswConfig {
-            m: 32,
-            ef_construction: 300,
-            ef_search: 128,
-            ef_factor: 4,
+        let graph = "m = 32\nef_construction = 300\nef_search = 128\nef_factor = 4\n";
+        let parse = |capacity| {
+            toml::from_str::<HnswConfig>(&format!("{graph}pending_capacity = {capacity}\n"))
         };
-        let p = cfg.index_params();
+        assert!(parse(0).is_err());
+        let default: HnswConfig = toml::from_str(graph).expect("default pending capacity");
+        assert_eq!(default.pending_capacity.get(), 1_024);
+
+        let mut cfg = Config::for_tests();
+        assert_eq!(cfg.hnsw.pending_capacity, default.pending_capacity);
+        cfg.hnsw = default;
+        cfg.validate_post().expect("default capacity validates");
+        cfg.hnsw = parse(999).expect("nonzero capacity parses");
+        let err = cfg
+            .validate_post()
+            .expect_err("capacity below transaction limit");
+        assert!(matches!(
+            err,
+            ConfigError::Invariant(message) if message == "hnsw.pending_capacity must be >= 1000"
+        ));
+        cfg.hnsw = parse(1_000).expect("transaction-sized capacity parses");
+        cfg.validate_post()
+            .expect("transaction-sized capacity validates");
+        let (index, writer) = brain_index::SharedHnsw::new_with_pending_capacity(
+            cfg.hnsw.index_params(),
+            cfg.hnsw.pending_capacity,
+        )
+        .expect("config-derived index settings must validate");
+        let p = index.params();
         assert_eq!(p.m, 32, "m must be carried");
         assert_eq!(p.ef_construction, 300, "ef_construction must be carried");
         assert_eq!(p.ef_search, 128, "ef_search must be carried");
         assert_eq!(p.ef_factor, 4, "ef_factor must be carried");
-        // And the result must be a legal set, or the shard panics at spawn.
-        assert!(p.validate().is_ok(), "config-derived params must validate");
+        assert!(writer.try_reserve(1_000).is_ok());
+        assert!(matches!(
+            writer.try_reserve(1_001),
+            Err(brain_index::PendingAdmissionError::BatchTooLarge {
+                requested: 1_001,
+                capacity: 1_000,
+            })
+        ));
     }
 
     /// `ef_factor` is absent from every config written before it existed, so

@@ -152,6 +152,8 @@ pub enum WriterError {
     /// ours.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("memory index pending capacity: requested {requested}, available {available}")]
+    PendingIndexFull { requested: usize, available: usize },
     #[error("writer internal error: {0}")]
     Internal(String),
     /// The shard's write-ahead log is in its terminal broken state: a

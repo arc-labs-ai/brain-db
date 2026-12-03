@@ -1148,7 +1148,7 @@ mod scope_tests {
     use crate::executor::writer::{WriterError, WriterHandle};
     use brain_core::{MemoryKind, SessionId, SpaceId};
     use brain_embed::Dispatcher;
-    use brain_index::{IndexParams, SharedHnsw};
+    use brain_index::{IndexParams, SharedHnsw, Writer};
     use brain_metadata::tables::edge::{link, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
     use brain_metadata::{tables::memory::MemoryMetadata, MetadataDb};
     use brain_protocol::envelope::request::{PlanBudget, PlanRequest};
@@ -1193,12 +1193,18 @@ mod scope_tests {
     pub struct Fixture {
         pub ctx: ExecutorContext,
         pub ids: Vec<MemoryId>,
+        index_writer: Writer,
         _dir: tempfile::TempDir,
+    }
+    impl Fixture {
+        pub fn insert_vector(&mut self, id: MemoryId, vector: &[f32; VECTOR_DIM]) {
+            self.index_writer.insert(id, vector).unwrap();
+        }
     }
     pub fn fixture(sessions: &[u64], edges: &[(usize, EdgeKind, usize)]) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
-        let (index, _writer) =
+        let (index, index_writer) =
             SharedHnsw::from_index(brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap());
         let ctx = ExecutorContext::new(Arc::new(Embedder), index, db, Arc::new(NoWriter))
             .with_key_sources(Arc::new(FixtureKeySources));
@@ -1259,12 +1265,15 @@ mod scope_tests {
         wtxn.commit().unwrap();
         let mut vector = [0.0; VECTOR_DIM];
         vector[0] = 1.0;
+        let mut main = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
         for &id in &ids {
-            ctx.index.insert_recovery(id, &vector);
+            main.insert(id, &vector).unwrap();
         }
+        ctx.index.swap(main);
         Fixture {
             ctx,
             ids,
+            index_writer,
             _dir: dir,
         }
     }

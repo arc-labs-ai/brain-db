@@ -1230,10 +1230,8 @@ mod linux_main {
             // tenant's dispatcher reports this deployment's own fingerprint
             // so the stamp and the vector it stamps agree by construction.
             spawn_cfg.embedding_identity = Some(embedder.identity.clone());
-            // Ferry `[hnsw]` into the shard's index. Until this existed the
-            // section reached only a metrics label, so an operator who tuned
-            // `ef_search` got no change in behaviour.
             spawn_cfg.index_params = cfg.hnsw.index_params();
+            spawn_cfg.pending_capacity = cfg.hnsw.pending_capacity;
             // Ferry the `[workers]` maintenance cadences. A worker takes its
             // cadence at registration and keeps it for the life of the
             // process, so this is the only point at which a value from the

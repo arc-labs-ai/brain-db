@@ -18,9 +18,9 @@
 //! three. The fourth — cache eviction — stays disabled and is
 //! constructed at the call-site (no adapter struct here).
 //!
-//! All adapters are `!Send + !Sync` by construction (they hold
-//! `Rc<RefCell<…>>` references into per-shard state). Their trait
-//! contracts dropped `Send + Sync` to match.
+//! The WAL retention and snapshot adapters hold `Rc<RefCell<…>>` references
+//! into per-shard state and are `!Send + !Sync`. `RedbRebuildSource` is
+//! `Send + Sync` as required by `RebuildSource` and runs on the blocking pool.
 
 #![cfg(target_os = "linux")]
 // `ShardSnapshotSource::take_snapshot` holds immutable `borrow()` on
@@ -47,7 +47,7 @@ use brain_storage::wal::reader::WalReader;
 use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::CheckpointFuture as WalCheckpointFuture;
 use brain_storage::wal::Wal;
-use brain_workers::hnsw_maint::{RebuildSource, RebuildSourceError, SnapshotFuture};
+use brain_workers::hnsw_maint::{RebuildSource, RebuildSourceError};
 use brain_workers::snapshot::{
     DeleteFuture as SnapshotDeleteFuture, ListFuture as SnapshotListFuture, SnapshotDesc,
     SnapshotId, SnapshotSource, SnapshotSourceError, TakeFuture,
@@ -158,87 +158,84 @@ impl<const D: usize> RedbRebuildSource<D> {
 }
 
 impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
-    fn snapshot_vectors(&self) -> SnapshotFuture<'_, D> {
+    fn snapshot_vectors(&self) -> Result<Vec<(MemoryId, [f32; D])>, RebuildSourceError> {
         // A rebuild replaces the live graph, so a store set missing one
         // namespace would publish that tenant's memories as unsearchable.
         // Refuse instead and leave the graph as it is.
         let stores =
             crate::shard::rebuild::NamespaceSweep::complete(&self.stores, &self.shard_root)
-                .map_err(RebuildSourceError::Failed);
+                .map_err(RebuildSourceError::Failed)?;
         let shard_store = self.stores.shared().clone();
-        Box::pin(async move {
-            let stores = stores?;
-            let mut out = Vec::new();
-            // Every memory id a namespace store holds a row for, whatever its
-            // state. The shard store's replayed copy of such a row is skipped,
-            // so a FORGET that landed after the restart stands.
-            let mut claimed: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
-            let scan = |metadata: &SharedMetadataDb,
-                        claimed: &mut std::collections::HashSet<[u8; 16]>,
-                        out: &mut Vec<(MemoryId, [f32; D])>,
-                        claim: bool|
-             -> Result<(), RebuildSourceError> {
-                let rtxn = metadata
-                    .read_txn()
-                    .map_err(|e| RebuildSourceError::Failed(format!("read_txn: {e}")))?;
-                let table = rtxn
-                    .open_table(MEMORIES_TABLE)
-                    .map_err(|e| RebuildSourceError::Failed(format!("open memories: {e}")))?;
-                for entry in table
-                    .iter()
-                    .map_err(|e| RebuildSourceError::Failed(format!("memories iter: {e}")))?
-                {
-                    let (key_guard, row_guard) = entry
-                        .map_err(|e| RebuildSourceError::Failed(format!("memories row: {e}")))?;
-                    let key = key_guard.value();
-                    if claim {
-                        claimed.insert(key);
-                    } else if claimed.contains(&key) {
-                        continue;
-                    }
-                    let row = row_guard.value();
-                    // A tombstoned (inactive) or hard-forgotten memory must not
-                    // re-enter the searchable graph. This is the durable live-row
-                    // filter used by the metadata source.
-                    if !row.is_active() || row.is_hard_forgotten() {
-                        continue;
-                    }
-                    // Missing pointers and unreadable frames skip this row. An
-                    // erasure must not prevent rebuilding the other memories.
-                    let vectors = brain_metadata::memory_frames::MemoryFrameReader::new(
-                        metadata,
-                        &rtxn,
-                        brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
-                    );
-                    let vec = match vectors.get_of_row(&row) {
-                        Ok(Some(v)) => v,
-                        Ok(None) => continue,
-                        Err(e) => {
-                            tracing::warn!(
-                                target: "brain_server::rebuild",
-                                memory_id = ?key,
-                                error = %e,
-                                "stored vector did not open; this row stays out of the rebuilt \
-                                 index",
-                            );
-                            continue;
-                        }
-                    };
-                    let mut v = [0.0_f32; D];
-                    // D == VECTOR_DIM in every shard monomorphisation; the min
-                    // guard keeps a mismatched const from panicking.
-                    let n = v.len().min(vec.len());
-                    v[..n].copy_from_slice(&vec[..n]);
-                    out.push((MemoryId::from_be_bytes(key), v));
+        let mut out = Vec::new();
+        // Every memory id a namespace store holds a row for, whatever its
+        // state. The shard store's replayed copy of such a row is skipped,
+        // so a FORGET that landed after the restart stands.
+        let mut claimed: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
+        let scan = |metadata: &SharedMetadataDb,
+                    claimed: &mut std::collections::HashSet<[u8; 16]>,
+                    out: &mut Vec<(MemoryId, [f32; D])>,
+                    claim: bool|
+         -> Result<(), RebuildSourceError> {
+            let rtxn = metadata
+                .read_txn()
+                .map_err(|e| RebuildSourceError::Failed(format!("read_txn: {e}")))?;
+            let table = rtxn
+                .open_table(MEMORIES_TABLE)
+                .map_err(|e| RebuildSourceError::Failed(format!("open memories: {e}")))?;
+            for entry in table
+                .iter()
+                .map_err(|e| RebuildSourceError::Failed(format!("memories iter: {e}")))?
+            {
+                let (key_guard, row_guard) =
+                    entry.map_err(|e| RebuildSourceError::Failed(format!("memories row: {e}")))?;
+                let key = key_guard.value();
+                if claim {
+                    claimed.insert(key);
+                } else if claimed.contains(&key) {
+                    continue;
                 }
-                Ok(())
-            };
-            for metadata in crate::shard::rebuild::TenantStores::tenant_stores(&stores) {
-                scan(metadata, &mut claimed, &mut out, true)?;
+                let row = row_guard.value();
+                // A tombstoned (inactive) or hard-forgotten memory must not
+                // re-enter the searchable graph. This is the durable live-row
+                // filter used by the metadata source.
+                if !row.is_active() || row.is_hard_forgotten() {
+                    continue;
+                }
+                // Missing pointers and unreadable frames skip this row. An
+                // erasure must not prevent rebuilding the other memories.
+                let vectors = brain_metadata::memory_frames::MemoryFrameReader::new(
+                    metadata,
+                    &rtxn,
+                    brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+                );
+                let vec = match vectors.get_of_row(&row) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "brain_server::rebuild",
+                            memory_id = ?key,
+                            error = %e,
+                            "stored vector did not open; this row stays out of the rebuilt \
+                             index",
+                        );
+                        continue;
+                    }
+                };
+                let mut v = [0.0_f32; D];
+                // D == VECTOR_DIM in every shard monomorphisation; the min
+                // guard keeps a mismatched const from panicking.
+                let n = v.len().min(vec.len());
+                v[..n].copy_from_slice(&vec[..n]);
+                out.push((MemoryId::from_be_bytes(key), v));
             }
-            scan(&shard_store, &mut claimed, &mut out, false)?;
-            Ok(out)
-        })
+            Ok(())
+        };
+        for metadata in crate::shard::rebuild::TenantStores::tenant_stores(&stores) {
+            scan(metadata, &mut claimed, &mut out, true)?;
+        }
+        scan(&shard_store, &mut claimed, &mut out, false)?;
+        Ok(out)
     }
 }
 
@@ -1184,16 +1181,9 @@ mod tests {
             wtxn.commit().expect("commit");
         }
 
-        let pairs = glommio_run({
-            let resolver = resolver.clone();
-            let shard_root = shard_root.clone();
-            move || async move {
-                let src: RedbRebuildSource<{ VECTOR_DIM }> =
-                    RedbRebuildSource::new(resolver, shard_root);
-                src.snapshot_vectors().await
-            }
-        })
-        .expect("snapshot_vectors");
+        let pairs = RedbRebuildSource::<VECTOR_DIM>::new(resolver, shard_root)
+            .snapshot_vectors()
+            .expect("snapshot_vectors");
 
         assert_eq!(
             pairs.len(),
@@ -1483,18 +1473,10 @@ mod tests {
                 let mut v = [0.0_f32; VECTOR_DIM];
                 v[0] = 1.0;
                 let mid = MemoryId::pack(0, 0, 1);
-                hnsw_shared.insert_recovery(mid, &v);
-                // Publish pending into the main epoch so save_snapshot
-                // (which snapshots `main`) isn't an empty-graph no-op.
-                let params = hnsw_shared.params();
-                hnsw_shared
-                    .flush_with_rebuild(move |pending| {
-                        let pairs: Vec<_> =
-                            pending.iter().map(|e| (e.memory_id, e.vector)).collect();
-                        let (idx, _) = brain_index::rebuild::rebuild_impl(params, pairs)?;
-                        Ok(idx)
-                    })
-                    .expect("flush_with_rebuild publishes the vector");
+                let mut index = brain_index::HnswIndex::new(hnsw_shared.params())
+                    .expect("create snapshot graph");
+                index.insert(mid, &v).expect("insert snapshot vector");
+                hnsw_shared.swap(index);
                 assert!(!hnsw_shared.is_empty(), "HNSW main must be non-empty");
 
                 let src = ShardSnapshotSource::new(
@@ -1782,16 +1764,9 @@ mod tests {
             snap_dir.join("metadata.redb").exists(),
             "the bundle carries the shard store"
         );
-        let pairs = glommio_run({
-            let resolver = resolver.clone();
-            let shard_root = shard_root.clone();
-            move || async move {
-                let src: RedbRebuildSource<{ VECTOR_DIM }> =
-                    RedbRebuildSource::new(resolver, shard_root);
-                src.snapshot_vectors().await
-            }
-        })
-        .expect("snapshot_vectors");
+        let pairs = RedbRebuildSource::<VECTOR_DIM>::new(resolver, shard_root)
+            .snapshot_vectors()
+            .expect("snapshot_vectors");
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].0.slot(), 3);
         assert!((pairs[0].1[0] - 0.75).abs() < f32::EPSILON);

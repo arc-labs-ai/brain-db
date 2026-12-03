@@ -438,6 +438,7 @@ dependencies = [
  "brain-core",
  "crc32c",
  "criterion",
+ "flume 0.11.1",
  "hnsw_rs",
  "parking_lot",
  "regex",

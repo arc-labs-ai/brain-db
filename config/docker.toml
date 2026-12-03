@@ -118,6 +118,9 @@ ef_search = 64
 # one hand-authored set (+2/12 supporting contexts) and did nothing for a
 # larger generated one, which is not enough to justify a new default.
 # ef_factor = 1
+# Pending-index capacity per shard (minimum 1000). Vectors, tombstones, and
+# outstanding reservations all count toward this limit.
+# pending_capacity = 1024
 
 [embedder]
 kind = "openai"

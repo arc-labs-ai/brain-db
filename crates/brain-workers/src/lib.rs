@@ -94,8 +94,8 @@ pub use workers::extractor::{
 };
 pub use workers::frame_reclaim::FrameReclaimWorker;
 pub use workers::hnsw_maint::{
-    decide_action, Action, DisabledRebuildSource, HnswMaintenanceWorker, IndexStats, RebuildSource,
-    RebuildSourceError, RebuildThresholds, SnapshotFuture,
+    decide_action, rebuild_memory_index, Action, DisabledRebuildSource, HnswMaintenanceWorker,
+    IndexStats, RebuildError, RebuildOutcome, RebuildSource, RebuildSourceError, RebuildThresholds,
 };
 pub use workers::hype::{HypeGenOutcome, HypeGenerator};
 pub use workers::idempotency_cleanup::{IdempotencyCleanupWorker, DEFAULT_IDEMPOTENCY_TTL};
