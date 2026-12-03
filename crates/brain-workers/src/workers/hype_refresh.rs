@@ -57,21 +57,28 @@ pub enum TurnEnd {
 impl RefreshSchedule {
     /// Starts a cycle after the last namespace served and drops bookmarks outside the targets.
     /// Targets are unique and in ascending namespace order.
-    pub fn begin(&mut self, targets: &[NamespaceId], budget: RefreshBudget) -> RefreshCycle {
-        debug_assert!(targets.windows(2).all(|pair| pair[0] < pair[1]));
+    pub fn begin<T>(
+        &mut self,
+        targets: &[T],
+        budget: RefreshBudget,
+        namespace: impl Fn(&T) -> NamespaceId,
+    ) -> RefreshCycle {
+        debug_assert!(targets
+            .windows(2)
+            .all(|pair| namespace(&pair[0]) < namespace(&pair[1])));
         self.resume
-            .retain(|ns, _| targets.binary_search(ns).is_ok());
+            .retain(|ns, _| targets.binary_search_by_key(ns, &namespace).is_ok());
         if self.resume.len() <= self.resume.capacity() / 4 {
             self.resume.shrink_to_fit();
         }
 
-        let start = self
-            .last_served
-            .map_or(0, |last| targets.partition_point(|&ns| ns <= last));
+        let start = self.last_served.map_or(0, |last| {
+            targets.partition_point(|target| namespace(target) <= last)
+        });
         let (before, after) = targets.split_at(start);
         let remaining = budget.0.get();
         RefreshCycle {
-            line: after.iter().chain(before).copied().collect(),
+            line: after.iter().chain(before).map(namespace).collect(),
             quantum: NonZeroUsize::new(remaining.div_ceil(targets.len().max(1))).unwrap(),
             remaining,
         }
@@ -234,7 +241,7 @@ mod tests {
     fn sweep(schedule: &mut RefreshSchedule, tables: &Tables, rows: usize) -> Visits {
         let targets: Vec<_> = tables.keys().copied().collect();
         let mut visits = Visits::default();
-        let mut cycle = schedule.begin(&targets, RefreshBudget::new(rows).unwrap());
+        let mut cycle = schedule.begin(&targets, RefreshBudget::new(rows).unwrap(), |ns| *ns);
         run(
             &mut cycle,
             schedule,
@@ -337,7 +344,7 @@ mod tests {
         let [a, b] = [NamespaceId(1), NamespaceId(2)];
         let targets = [a, b];
         let started = Cell::new(false);
-        let mut cycle = schedule.begin(&targets, RefreshBudget::new(6).unwrap());
+        let mut cycle = schedule.begin(&targets, RefreshBudget::new(6).unwrap(), |ns| *ns);
         run(
             &mut cycle,
             &mut schedule,
@@ -349,7 +356,7 @@ mod tests {
             },
         );
         assert_eq!(schedule.last_served, Some(a));
-        let mut cycle = schedule.begin(&targets, RefreshBudget::new(6).unwrap());
+        let mut cycle = schedule.begin(&targets, RefreshBudget::new(6).unwrap(), |ns| *ns);
         let turn = cycle.next_turn(&schedule, || false).unwrap();
         assert_eq!(turn.namespace(), b);
         cycle.finish(&mut schedule, turn, TurnReport::new(0, TurnEnd::ReachedEnd));
@@ -366,7 +373,7 @@ mod tests {
         sweep(&mut schedule, &tables, 4);
         let bookmark = schedule.resume_after(a);
         let mut visits = Visits::default();
-        let mut cycle = schedule.begin(&[a, b], RefreshBudget::new(4).unwrap());
+        let mut cycle = schedule.begin(&[a, b], RefreshBudget::new(4).unwrap(), |ns| *ns);
         run(
             &mut cycle,
             &mut schedule,
@@ -422,7 +429,8 @@ mod tests {
                 let turns_left = Cell::new(limit.unwrap_or(usize::MAX));
                 let stopped = Cell::new(false);
                 let mut visits = Visits::default();
-                let mut cycle = schedule.begin(&targets, RefreshBudget::new(budget).unwrap());
+                let mut cycle =
+                    schedule.begin(&targets, RefreshBudget::new(budget).unwrap(), |ns| *ns);
                 run(
                     &mut cycle,
                     &mut schedule,

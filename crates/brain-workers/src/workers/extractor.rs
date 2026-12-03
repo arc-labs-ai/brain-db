@@ -611,18 +611,22 @@ async fn do_extractor_cycle_inner(
         worker.hype.as_ref(),
         RefreshBudget::new(worker.knobs.hype_refresh_per_cycle),
     ) {
-        let ids: Vec<_> = targets.iter().map(|(namespace, _)| *namespace).collect();
-        let stores: HashMap<_, _> = targets.iter().map(|(ns, store)| (*ns, store)).collect();
-        let mut cycle = worker.refresh.lock().begin(&ids, budget);
+        let mut cycle = worker
+            .refresh
+            .lock()
+            .begin(&targets, budget, |(namespace, _)| *namespace);
         loop {
             let turn = cycle.next_turn(&worker.refresh.lock(), stop_launching);
             let Some(turn) = turn else { break };
+            let index = targets
+                .binary_search_by_key(&turn.namespace(), |(namespace, _)| *namespace)
+                .expect("refresh turn namespace must be in the cycle targets");
             let report = crate::derivation_probe::timed(
                 crate::derivation_probe::Stage::HypeRefresh,
                 run_refresh_turn(
                     worker,
                     ctx,
-                    stores[&turn.namespace()],
+                    &targets[index].1,
                     hype,
                     &turn,
                     deadline,
@@ -2044,28 +2048,19 @@ async fn run_refresh_turn(
     let mut batch = Vec::with_capacity(turn.grant());
     let mut scanned = 0;
     let mut last_scanned = None;
-    let mut faulted = false;
-    {
-        let Ok(rtxn) = store.read_txn() else {
-            return TurnReport::new(0, TurnEnd::Stopped(None));
-        };
+    let namespace = turn.namespace();
+    let read = (|| -> Result<bool, redb::Error> {
+        let rtxn = store.read_txn()?;
         // The memory row identifies the subject key needed to open its text.
-        let Ok(table) = rtxn.open_table(MEMORIES_TABLE) else {
-            return TurnReport::new(0, TurnEnd::Stopped(None));
-        };
+        let table = rtxn.open_table(MEMORIES_TABLE)?;
         let keys = store.subject_keys();
         let lower = turn
             .after()
             .map_or(Unbounded, |id| Excluded(id.to_be_bytes()));
-        let Ok(rows) = table.range((lower, Unbounded)) else {
-            return TurnReport::new(0, TurnEnd::Stopped(None));
-        };
+        let rows = table.range((lower, Unbounded))?;
         for entry in rows.take(turn.grant()) {
             scanned += 1;
-            let Ok((key, value)) = entry else {
-                faulted = true;
-                break;
-            };
+            let (key, value) = entry?;
             let id = MemoryId::from_be_bytes(key.value());
             match open_sweep_text(&rtxn, keys, &value.value()) {
                 Ok(None) => {}
@@ -2073,17 +2068,30 @@ async fn run_refresh_turn(
                 Err(e) => {
                     warn!(
                         target: "brain_workers::extractor",
+                        namespace = %format_args!("{:08x}", namespace.raw()),
                         memory_id = %format_args!("{:032x}", id.raw()),
                         error = %e,
                         "hype refresh turn stopped: memory text did not open",
                     );
-                    faulted = true;
-                    break;
+                    return Ok(false);
                 }
             }
             last_scanned = Some(id);
         }
-    }
+        Ok(true)
+    })();
+    let faulted = match read {
+        Ok(complete) => !complete,
+        Err(e) => {
+            warn!(
+                target: "brain_workers::extractor",
+                namespace = %format_args!("{:08x}", namespace.raw()),
+                error = %e,
+                "hype refresh turn stopped: memory scan failed",
+            );
+            true
+        }
+    };
 
     let end = if faulted {
         TurnEnd::Stopped(last_scanned)
@@ -2121,7 +2129,7 @@ async fn run_refresh_turn(
         let Some(namespace) = namespace.as_deref() else {
             warn!(
                 target: "brain_workers::extractor",
-                memory_id = ?memory_id,
+                memory_id = %format_args!("{:032x}", memory_id.raw()),
                 "memory's owning namespace carries no registry row; HyPE refresh refused",
             );
             last_examined = Some(*memory_id);
@@ -8395,7 +8403,7 @@ mod tests {
 
     /// The store the test-only wrappers below pass to their `*_in_store`
     /// function: the caller's own tenant store, which is where a test seeds and
-    /// one of the stores production reaches through `sweep_targets()`. Never
+    /// one of the stores production reaches through `sweep_namespaces()`. Never
     /// `stores.shared()` — a tenant row never lives there.
     fn wrapper_store(ctx: &WorkerContext) -> MetadataStore {
         ctx.ops
@@ -14499,7 +14507,7 @@ define kind audit_entry {
     }
 
     #[test]
-    fn extractor_hype_deadline_preserves_queued_work_and_refresh_cursor() {
+    fn extractor_hype_deadline_preserves_queued_work_and_refresh_bookmark() {
         use std::time::Duration;
 
         let (mut worker, ctx, metadata) = __join_env();
@@ -14564,10 +14572,11 @@ define kind audit_entry {
 
             let namespace = target.namespace();
             let bookmark = worker.refresh.lock().resume_after(namespace);
-            let mut cycle = worker
-                .refresh
-                .lock()
-                .begin(&[namespace], RefreshBudget::new(1).unwrap());
+            let mut cycle =
+                worker
+                    .refresh
+                    .lock()
+                    .begin(&[namespace], RefreshBudget::new(1).unwrap(), |ns| *ns);
             let turn = cycle.next_turn(&worker.refresh.lock(), || false).unwrap();
             client.pending.store(false, Ordering::Relaxed);
             let started = Instant::now();
@@ -14668,7 +14677,8 @@ define kind audit_entry {
             let deadline = CycleDeadline::new(Instant::now(), std::time::Duration::from_secs(30));
             let mut schedule = RefreshSchedule::default();
             for expected in rows {
-                let mut cycle = schedule.begin(&[namespace], RefreshBudget::new(1).unwrap());
+                let mut cycle =
+                    schedule.begin(&[namespace], RefreshBudget::new(1).unwrap(), |ns| *ns);
                 let turn = cycle.next_turn(&schedule, || false).unwrap();
                 let report =
                     run_refresh_turn(&worker, &ctx, &metadata, &hype, &turn, deadline, || {
@@ -14679,6 +14689,93 @@ define kind audit_entry {
                 assert_eq!(schedule.resume_after(namespace), Some(expected));
             }
         });
+    }
+
+    #[test]
+    fn hype_refresh_storage_fault_warns_once_and_keeps_bookmark() {
+        use brain_metadata::tables::memory::MEMORIES_TABLE;
+        use std::sync::atomic::AtomicUsize;
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        struct RefreshWarnings(Arc<AtomicUsize>);
+
+        impl Subscriber for RefreshWarnings {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.is_event()
+                    && metadata.target() == "brain_workers::extractor"
+                    && *metadata.level() == Level::WARN
+                    && metadata.fields().field("namespace").is_some()
+                    && metadata.fields().field("error").is_some()
+            }
+
+            fn event(&self, event: &Event<'_>) {
+                if self.enabled(event.metadata()) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let (worker, ctx, metadata) = __join_env();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let (dispatcher, _text_receiver) =
+            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+        let hype = test_hype(
+            &ctx,
+            cache_dir.path(),
+            Arc::new(InterruptibleHypeClient::default()),
+            dispatcher,
+        );
+        let scope = __ts();
+        let namespace = scope.namespace();
+        let bookmark = MemoryId::pack(namespace.raw(), 1, 1);
+        __seed_memory_row(&metadata, bookmark, scope);
+        let deadline = CycleDeadline::new(Instant::now(), std::time::Duration::from_secs(30));
+        let mut schedule = RefreshSchedule::default();
+        let mut cycle = schedule.begin(&[namespace], RefreshBudget::new(1).unwrap(), |ns| *ns);
+        let turn = cycle.next_turn(&schedule, || false).unwrap();
+        let report = futures_lite::future::block_on(run_refresh_turn(
+            &worker,
+            &ctx,
+            &metadata,
+            &hype,
+            &turn,
+            deadline,
+            || false,
+        ));
+        cycle.finish(&mut schedule, turn, report);
+        assert_eq!(schedule.resume_after(namespace), Some(bookmark));
+
+        let wtxn = metadata.write_txn().unwrap();
+        assert!(wtxn.delete_table(MEMORIES_TABLE).unwrap());
+        wtxn.commit().unwrap();
+
+        let mut cycle = schedule.begin(&[namespace], RefreshBudget::new(1).unwrap(), |ns| *ns);
+        let turn = cycle.next_turn(&schedule, || false).unwrap();
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let report = tracing::subscriber::with_default(RefreshWarnings(warnings.clone()), || {
+            futures_lite::future::block_on(run_refresh_turn(
+                &worker,
+                &ctx,
+                &metadata,
+                &hype,
+                &turn,
+                deadline,
+                || false,
+            ))
+        });
+        cycle.finish(&mut schedule, turn, report);
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
+        assert_eq!(schedule.resume_after(namespace), Some(bookmark));
+        assert!(cycle.next_turn(&schedule, || false).is_none());
     }
 
     #[test]
