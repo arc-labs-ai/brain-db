@@ -1198,18 +1198,16 @@ fn default_statement_reclaim_period_seconds() -> u64 {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FrameReclaimWorkerConfig {
-    /// Master switch. Defaults to `true`: reclamation is what makes hard
-    /// FORGET remove a memory's vector bytes, so an engine that ships it off
-    /// does not keep the promise FORGET makes.
+    /// Enables scheduled memory-frame reclamation. Defaults to true.
     #[serde(default = "default_frame_reclaim_enabled")]
     pub enabled: bool,
-    /// Sweep cadence in seconds; daily (86,400) limits write exclusion from segment rewrites.
+    /// Seconds between reclamation cycles. Defaults to 86,400.
     #[serde(default = "default_frame_reclaim_period_seconds")]
     pub period_seconds: u64,
-    /// Spaces visited per cycle; defaults to 16, bounding spaces under write exclusion per cycle.
+    /// Maximum spaces visited per cycle. Defaults to 16.
     #[serde(default = "default_frame_reclaim_batch_size")]
     pub batch_size: usize,
-    /// Source frames per write exclusion; 64 bounds frame work before space writes resume.
+    /// Maximum source frames inspected per space per pass. Defaults to 64.
     #[serde(default = "default_frame_reclaim_frame_ceiling")]
     pub frame_ceiling: usize,
 }

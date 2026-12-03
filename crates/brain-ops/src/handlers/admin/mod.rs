@@ -7,10 +7,7 @@
 //! `Phase::RejectMerge` map to no WAL payload, so their durability
 //! rides the redb commit.
 //!
-//! Backfill control has no wire surface: `ADMIN_BACKFILL` /
-//! `ADMIN_BACKFILL_CANCEL` reject at dispatch (admin is HTTP-only),
-//! and the resumable BackfillWorker is driven from the HTTP admin
-//! listener (`/v1/backfill`), which reaches the per-shard worker
-//! handle through the shard message loop.
+//! The HTTP admin listener serves resumable backfill control at `/v1/backfill`
+//! through the per-shard worker handles.
 
 pub mod merge_review;

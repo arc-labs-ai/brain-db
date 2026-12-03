@@ -46,7 +46,7 @@ pub enum WorkerKind {
     /// tombstone-grace-then-reclaim loop on the statement side, the way
     /// slot reclamation does for memories.
     StatementReclaim,
-    /// Reclaims dead memory-frame bytes. Disabled until explicitly enabled.
+    /// Reclaims dead memory-frame bytes. Enabled by default in server configuration.
     FrameReclaim,
     /// Reclaims coined (`ImplicitFromWrite`) predicates that no live
     /// statement references any more. **Off by default** — enabled via

@@ -6,10 +6,11 @@ use std::{fs, io};
 
 use brain_core::MemoryId;
 use brain_storage::frames::compact::{plan_rewrite, CompactionIntent, CompactionReport};
+use brain_storage::frames::format::FormatError;
 use brain_storage::frames::pipeline::{FrameBinding, FrameOpener, FrameSealer, PipelineError};
 use brain_storage::frames::segment::{read_tip, write_tip, SegmentError, VectorSegment};
 use brain_storage::frames::writer::FrameKey;
-use brain_storage::frames::{row_ids, Tip};
+use brain_storage::frames::{row_ids, FrameError, Tip};
 use brain_storage::layout::SpacePaths;
 
 use crate::tables::entity_mention::SubjectDataKeys;
@@ -25,18 +26,73 @@ const CLASS: &str = "memory_embedding";
 /// that sealed the frame holding it.
 type LiveRow = (u128, VectorPointer, FrameKey);
 
-/// A referenced frame whose key, body, or pointer identities refused validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A referenced frame whose segment, key, body, or pointer failed validation.
+#[derive(Debug, thiserror::Error)]
+#[error("live frame refused: {reason}")]
 pub struct FrameRefusal {
     pub segment: u64,
     pub frame_offset: u64,
     /// Absent when the pointer does not name a readable frame boundary.
     pub frame_index: Option<u64>,
-    pub reason: String,
+    #[source]
+    reason: FrameRefusalReason,
+}
+
+impl FrameRefusal {
+    pub fn reason(&self) -> &FrameRefusalReason {
+        &self.reason
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FrameRefusalReason {
+    #[error("pointer sealing identity disagrees with memory")]
+    PointerSealingIdentity,
+    #[error("frame pointers name different sealing keys")]
+    ConflictingSealingKeys,
+    #[error("pointer row identity disagrees with frame")]
+    PointerRowIdentity,
+    #[error("pointer does not name a frame boundary")]
+    InvalidFrameBoundary,
+    #[error("pointer names unpublished segment")]
+    UnpublishedSegment,
+    #[error("segment sequence disagrees with pathname")]
+    SegmentSequence,
+    #[error("truncated frame payload")]
+    TruncatedPayload,
+    #[error("active segment requires appender recovery")]
+    AppenderRecoveryRequired,
+    #[error("reading source segment failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("invalid segment header: {0}")]
+    SegmentHeader(#[from] FormatError),
+    #[error("opening live frame failed: {0}")]
+    Open(#[source] PipelineError),
+    #[error("invalid live frame body: {0}")]
+    FrameBody(#[source] FrameError),
+}
+
+impl FrameRefusalReason {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::PointerSealingIdentity => "pointer_sealing_identity",
+            Self::ConflictingSealingKeys => "conflicting_sealing_keys",
+            Self::PointerRowIdentity => "pointer_row_identity",
+            Self::InvalidFrameBoundary => "invalid_frame_boundary",
+            Self::UnpublishedSegment => "unpublished_segment",
+            Self::SegmentSequence => "segment_sequence",
+            Self::TruncatedPayload => "truncated_payload",
+            Self::AppenderRecoveryRequired => "appender_recovery_required",
+            Self::Io(_) => "io",
+            Self::SegmentHeader(_) => "segment_header",
+            Self::Open(_) => "open",
+            Self::FrameBody(_) => "frame_body",
+        }
+    }
 }
 
 /// A successful batch certifies only its selected frames.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct ReclaimReport {
     /// True after the sweep's source frames were covered without refusal and
     /// their retirement is complete. If appends occurred between passes, a new
@@ -300,7 +356,7 @@ fn reclaim_bounded_with_hook(
                     tip,
                     pointer,
                     None,
-                    "pointer sealing identity disagrees with memory",
+                    FrameRefusalReason::PointerSealingIdentity,
                 ))
             }
         };
@@ -333,7 +389,7 @@ fn reclaim_bounded_with_hook(
                     tip,
                     pointer,
                     index,
-                    "frame pointers name different sealing keys",
+                    FrameRefusalReason::ConflictingSealingKeys,
                 ));
             }
             let body = match crypto.open(
@@ -347,11 +403,27 @@ fn reclaim_bounded_with_hook(
                 &frame.sealed,
             ) {
                 Ok(body) => body,
-                Err(error) => return Ok(refused_batch(&cursor, tip, pointer, index, error)),
+                Err(error) => {
+                    return Ok(refused_batch(
+                        &cursor,
+                        tip,
+                        pointer,
+                        index,
+                        FrameRefusalReason::Open(error),
+                    ))
+                }
             };
             let ids = match row_ids(&body) {
                 Ok(ids) => ids,
-                Err(error) => return Ok(refused_batch(&cursor, tip, pointer, index, error)),
+                Err(error) => {
+                    return Ok(refused_batch(
+                        &cursor,
+                        tip,
+                        pointer,
+                        index,
+                        FrameRefusalReason::FrameBody(error),
+                    ))
+                }
             };
             for &(id, p, _) in &wanted {
                 if ids.get(usize::from(p.row_index())) != Some(&id) {
@@ -360,7 +432,7 @@ fn reclaim_bounded_with_hook(
                         tip,
                         p,
                         index,
-                        "pointer row identity disagrees with frame",
+                        FrameRefusalReason::PointerRowIdentity,
                     ));
                 }
             }
@@ -405,7 +477,7 @@ fn reclaim_bounded_with_hook(
             tip,
             wanted[0].1,
             None,
-            "pointer does not name a frame boundary",
+            FrameRefusalReason::InvalidFrameBoundary,
         ));
     }
     for group in &mut groups {
@@ -546,7 +618,7 @@ fn refused_batch(
     tip: Tip,
     pointer: VectorPointer,
     index: Option<u64>,
-    reason: impl ToString,
+    reason: FrameRefusalReason,
 ) -> ReclaimReport {
     let mut next = cursor.clone();
     next.refused = true;
@@ -564,7 +636,7 @@ fn read_batch(
     pointers: &[VectorPointer],
     cursor: &mut ReclaimCursor,
     ceiling: usize,
-) -> Result<BatchFrames, (VectorPointer, String)> {
+) -> Result<BatchFrames, (VectorPointer, FrameRefusalReason)> {
     use brain_storage::frames::format::{SegmentHeader, SEGMENT_HEADER_BYTES};
     use brain_storage::frames::segment::SegmentFrame;
     use brain_storage::frames::{FRAME_LEN_BYTES, FRAME_NONCE_BYTES};
@@ -588,46 +660,42 @@ fn read_batch(
                 VectorPointer::new(sequence, cursor.offset, 0, SealedUnder::Space)
                     .expect("zero row index is valid")
             });
-        let mut read = || -> Result<(), String> {
+        let mut read = || -> Result<(), FrameRefusalReason> {
             if sequence > tip.sequence {
-                return Err("pointer names unpublished segment".into());
+                return Err(FrameRefusalReason::UnpublishedSegment);
             }
-            let mut file =
-                fs::File::open(paths.vector_segment(sequence)).map_err(|e| e.to_string())?;
-            let length = file.metadata().map_err(|e| e.to_string())?.len();
+            let mut file = fs::File::open(paths.vector_segment(sequence))?;
+            let length = file.metadata()?.len();
             let mut raw = [0; SEGMENT_HEADER_BYTES];
-            file.read_exact(&mut raw).map_err(|e| e.to_string())?;
-            let header = SegmentHeader::from_bytes(&raw).map_err(|e| e.to_string())?;
-            header
-                .accept(*scope.space().0.as_bytes())
-                .map_err(|e| e.to_string())?;
+            file.read_exact(&mut raw)?;
+            let header = SegmentHeader::from_bytes(&raw)?;
+            header.accept(*scope.space().0.as_bytes())?;
             if header.sequence != sequence {
-                return Err("segment sequence disagrees with pathname".into());
+                return Err(FrameRefusalReason::SegmentSequence);
             }
             let start = cursor.offset;
             while cursor.offset < length
                 && batch.examined < u64::try_from(ceiling).unwrap_or(u64::MAX)
             {
-                file.seek(SeekFrom::Start(cursor.offset))
-                    .map_err(|e| e.to_string())?;
+                file.seek(SeekFrom::Start(cursor.offset))?;
                 let mut nonce = [0; FRAME_NONCE_BYTES];
                 let mut size = [0; FRAME_LEN_BYTES];
-                file.read_exact(&mut nonce).map_err(|e| e.to_string())?;
-                file.read_exact(&mut size).map_err(|e| e.to_string())?;
+                file.read_exact(&mut nonce)?;
+                file.read_exact(&mut size)?;
                 let size = u32::from_le_bytes(size) as usize;
                 let next = cursor
                     .offset
                     .checked_add((FRAME_NONCE_BYTES + FRAME_LEN_BYTES) as u64)
                     .and_then(|offset| offset.checked_add(size as u64))
                     .filter(|&end| end <= length)
-                    .ok_or("truncated frame payload")?;
+                    .ok_or(FrameRefusalReason::TruncatedPayload)?;
                 batch.examined += 1;
                 if pointers
                     .iter()
                     .any(|p| p.segment == sequence && p.frame_offset == cursor.offset)
                 {
                     let mut sealed = vec![0; size];
-                    file.read_exact(&mut sealed).map_err(|e| e.to_string())?;
+                    file.read_exact(&mut sealed)?;
                     batch
                         .frames
                         .entry(sequence)
@@ -663,7 +731,7 @@ fn read_batch(
             );
             if cursor.offset == length {
                 if sequence == tip.sequence && cursor.frame_index != tip.frames {
-                    return Err("active segment requires appender recovery".into());
+                    return Err(FrameRefusalReason::AppenderRecoveryRequired);
                 }
                 cursor.segments.remove(0);
                 cursor.offset = SEGMENT_HEADER_BYTES as u64;
@@ -682,7 +750,7 @@ fn refused(
     tip: Tip,
     pointer: VectorPointer,
     frame_index: Option<u64>,
-    reason: impl ToString,
+    reason: FrameRefusalReason,
 ) -> ReclaimReport {
     ReclaimReport {
         active_sequence: tip.sequence,
@@ -690,7 +758,7 @@ fn refused(
             segment: pointer.segment,
             frame_offset: pointer.frame_offset,
             frame_index,
-            reason: reason.to_string(),
+            reason,
         }),
         ..Default::default()
     }
@@ -1130,6 +1198,42 @@ mod tests {
         dirty.assert_vector(1);
     }
 
+    fn assert_success_report(actual: ReclaimReport, expected: ReclaimReport) {
+        let ReclaimReport {
+            space_complete,
+            frames_examined,
+            next_batch,
+            restart_required,
+            frames_dropped_unopened,
+            dead_frame_sealed_bytes_omitted_from_replacement,
+            frames_rewritten,
+            compaction,
+            segments_retired,
+            segments_superseded_pending_retirement,
+            active_sequence,
+            refused_frame,
+        } = actual;
+        assert!(refused_frame.is_none());
+        assert!(expected.refused_frame.is_none());
+        assert_eq!(space_complete, expected.space_complete);
+        assert_eq!(frames_examined, expected.frames_examined);
+        assert_eq!(next_batch, expected.next_batch);
+        assert_eq!(restart_required, expected.restart_required);
+        assert_eq!(frames_dropped_unopened, expected.frames_dropped_unopened);
+        assert_eq!(
+            dead_frame_sealed_bytes_omitted_from_replacement,
+            expected.dead_frame_sealed_bytes_omitted_from_replacement
+        );
+        assert_eq!(frames_rewritten, expected.frames_rewritten);
+        assert_eq!(compaction, expected.compaction);
+        assert_eq!(segments_retired, expected.segments_retired);
+        assert_eq!(
+            segments_superseded_pending_retirement,
+            expected.segments_superseded_pending_retirement
+        );
+        assert_eq!(active_sequence, expected.active_sequence);
+    }
+
     #[test]
     fn zero_ceiling_does_not_read_or_change_even_an_unreadable_tip() {
         let f = Fixture::new();
@@ -1142,16 +1246,16 @@ mod tests {
         let pointers = [f.pointer(1), f.pointer(3)];
         let cursor = first.next_batch;
         let report = f.batch(0, cursor.clone());
-        assert_eq!(
+        assert_success_report(
             report,
             ReclaimReport {
                 next_batch: cursor,
                 ..Default::default()
-            }
+            },
         );
         assert_eq!(f.disk_state(), before);
         assert_eq!([f.pointer(1), f.pointer(3)], pointers);
-        assert_eq!(f.batch(0, None), ReclaimReport::default());
+        assert_success_report(f.batch(0, None), ReclaimReport::default());
     }
 
     #[test]
@@ -1473,14 +1577,14 @@ mod tests {
 
         let report = f.reclaim();
 
-        assert_eq!(
+        assert_success_report(
             report,
             ReclaimReport {
                 space_complete: true,
                 frames_examined: 1,
                 active_sequence: read_tip(&f.paths).unwrap().sequence,
                 ..Default::default()
-            }
+            },
         );
         assert_eq!(fs::read(f.paths.tip()).unwrap(), tip);
         assert_eq!(
@@ -1593,6 +1697,10 @@ mod tests {
         assert!(f.keys.destroy_subject(SUBJECT));
         let report = reclaim_memory_frames(&f.db, f.scope, &f.paths, &f.keys).unwrap();
         let refusal = report.refused_frame.unwrap();
+        assert!(matches!(
+            refusal.reason(),
+            FrameRefusalReason::Open(PipelineError::Open { .. })
+        ));
         assert_eq!(refusal.segment, 0);
         assert_eq!(refusal.frame_index, Some(1));
         assert_eq!(refusal.frame_offset, pointers[1].unwrap().frame_offset);

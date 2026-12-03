@@ -5,9 +5,7 @@
 //! onto the extractor channel. The resumable worker walks
 //! `memory_range × extractor_ids` under a durable per-(memory,
 //! extractor) checkpoint table, reports progress, and is cancellable.
-//! Admin is HTTP-only on the wire, so these routes are the sole
-//! operator surface for the worker (the `ADMIN_BACKFILL` /
-//! `ADMIN_BACKFILL_CANCEL` opcodes reject at dispatch).
+//! Operators submit, inspect, and cancel resumable runs through these HTTP routes.
 //!
 //! The worker is per-shard, so a single logical run spans every shard.
 //! We mint one `BackfillId` and submit it to every shard's worker

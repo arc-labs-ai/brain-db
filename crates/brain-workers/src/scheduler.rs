@@ -455,7 +455,30 @@ async fn worker_loop(
                 }
                 Ok(Err(e)) => {
                     metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    warn!(worker = name, error = %e, "worker cycle error");
+                    match e {
+                        WorkerError::FrameReclaimRefused {
+                            namespace,
+                            space,
+                            refusal,
+                        } => {
+                            tracing::warn_span!(
+                                "frame_reclaim_space",
+                                namespace = namespace.raw(),
+                                space = %space.0.simple(),
+                            )
+                            .in_scope(|| {
+                                warn!(
+                                    worker = name,
+                                    segment = refusal.segment,
+                                    frame_offset = refusal.frame_offset,
+                                    frame_index = refusal.frame_index,
+                                    reason = refusal.reason().code(),
+                                    "frame reclaim refused live frame"
+                                );
+                            });
+                        }
+                        _ => warn!(worker = name, error = %e, "worker cycle error"),
+                    }
                 }
                 Err(panic) => {
                     // Caught panic: count it and survive to the next tick. The

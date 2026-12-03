@@ -295,7 +295,14 @@ impl FrameReclaimWorker {
                 self.knobs.frame_ceiling,
                 cursor,
             )
-            .map_err(internal)?;
+            .map_err(WorkerError::FrameReclaim)?;
+            if let Some(refusal) = report.refused_frame {
+                return Err(WorkerError::FrameReclaimRefused {
+                    namespace,
+                    space,
+                    refusal,
+                });
+            }
             if !report.restart_required {
                 let progress = match report.next_batch.clone() {
                     Some(cursor) => Some(SweepProgress::InFlight { cursor, appended }),
@@ -310,16 +317,27 @@ impl FrameReclaimWorker {
                 }
             }
             drop(pass);
-            if let Some(refused) = &report.refused_frame {
-                tracing::warn!(
-                    ?namespace,
-                    ?space,
-                    ?refused,
-                    "frame reclaim refused live frame"
+            tracing::debug_span!(
+                "frame_reclaim_space",
+                namespace = namespace.raw(),
+                space = %space.0.simple(),
+            )
+            .in_scope(|| {
+                tracing::debug!(
+                    active_sequence = report.active_sequence,
+                    frames_examined = report.frames_examined,
+                    frames_rewritten = report.frames_rewritten,
+                    frames_dropped_unopened = report.frames_dropped_unopened,
+                    dead_frame_sealed_bytes_omitted_from_replacement =
+                        report.dead_frame_sealed_bytes_omitted_from_replacement,
+                    segments_retired = report.segments_retired.len() as u64,
+                    segments_superseded_pending_retirement =
+                        report.segments_superseded_pending_retirement.len() as u64,
+                    space_complete = report.space_complete,
+                    restart_required = report.restart_required,
+                    "frame reclaim batch finished"
                 );
-            } else {
-                tracing::debug!(?namespace, ?space, ?report, "frame reclaim batch finished");
-            }
+            });
             visited += 1;
             futures_lite::future::yield_now().await;
         }
@@ -901,7 +919,22 @@ mod tests {
         let mut corrupt = original.clone();
         corrupt[second.frame_offset as usize] ^= 1;
         std::fs::write(&path, corrupt).unwrap();
-        worker.run_cycle(&ctx).await.unwrap();
+        let Err(WorkerError::FrameReclaimRefused {
+            namespace: refused_namespace,
+            space: refused_space,
+            refusal,
+        }) = worker.run_cycle(&ctx).await
+        else {
+            panic!("corrupt live frame must fail the worker cycle");
+        };
+        assert_eq!(refused_namespace, namespace);
+        assert_eq!(refused_space, space);
+        assert_eq!(refusal.segment, second.segment);
+        assert_eq!(refusal.frame_offset, second.frame_offset);
+        assert!(matches!(
+            refusal.reason(),
+            brain_metadata::frames::reclaim::FrameRefusalReason::Open(_)
+        ));
         assert!(!worker.sweeps.borrow().contains_key(&(namespace, space)));
         assert_eq!(pointer(&store, 2), second);
         std::fs::write(path, original).unwrap();

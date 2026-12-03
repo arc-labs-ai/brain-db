@@ -4517,13 +4517,8 @@ pub fn spawn_shard(
             // `arena` isn't touched again before this point.
             let arena_cell = Rc::new(RefCell::new(arena));
 
-            // Construct the resumable BackfillWorker up front so the same
-            // `Arc` can be both threaded onto the executor context (giving
-            // the ADMIN_BACKFILL / ADMIN_BACKFILL_CANCEL dispatch path a
-            // submit/cancel handle) and registered in the scheduler below
-            // (which drives its checkpoint walk). It's a provisioned C2
-            // worker — `run_cycle` no-ops when no run is active — and not
-            // in the C0 always-on set, so it stays controllable.
+            // HTTP backfill control and the scheduler share this shard's
+            // resumable worker.
             let backfill_worker = Rc::new(brain_workers::workers::backfill::BackfillWorker::new());
 
             let mut executor_ctx = ExecutorContext::new(
@@ -5021,12 +5016,8 @@ pub fn spawn_shard(
             )
             .expect("register Phase-8 workers");
 
-            // BackfillWorker — provisioned unconditionally (C2). It idles
-            // (run_cycle returns 0) until an ADMIN_BACKFILL submits a run
-            // via the handle threaded onto the executor context above; the
-            // scheduler then drives its checkpoint walk. Registering the
-            // same Arc means the dispatch handle and the running worker are
-            // one instance, so submit/cancel/progress see the live run.
+            // The scheduler drives active runs through their checkpoints.
+            // An idle worker reports zero processed items.
             scheduler
                 .register(backfill_worker.clone(), ops.clone())
                 .expect("register BackfillWorker");

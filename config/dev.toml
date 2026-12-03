@@ -323,15 +323,13 @@ max_related_statements_per_entity = 5
 # for its duration. The segment it superseded stays on disk until a later
 # pass retires it.
 [workers.frame_reclaim]
-# Enabled by default: reclamation makes hard FORGET remove vector bytes.
+# Enables scheduled memory-frame reclamation. Defaults to true.
 enabled = true
-# Daily sweep limits write exclusion from segment rewrites; avoid aggressive cadences.
+# Seconds between reclamation cycles. Defaults to 86400.
 period_seconds = 86400
-# Spaces visited per cycle; 16 bounds the cycle's space visit budget.
+# Maximum spaces visited per cycle. Defaults to 16.
 batch_size = 16
-# Frames one pass rewrites before it stops and resumes next cycle. This is what
-# bounds how long a space sits excluded from writes; batch_size bounds only how
-# many spaces a cycle visits.
+# Maximum source frames inspected per space per pass. Defaults to 64.
 frame_ceiling = 64
 
 # Per-shard coined-predicate GC. Reclaims ImplicitFromWrite predicates that no
