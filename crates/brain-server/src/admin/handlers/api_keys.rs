@@ -56,17 +56,13 @@ struct MintBody {
     /// Allowlist of namespaces this key may act *for* under the `ACT_AS`
     /// grant. Only meaningful when the resolved permission set carries the
     /// `ACT_AS` bit; empty (the default) for every ordinary key. A single
-    /// `"*"` entry is the wildcard grant — the key may act as *any*
-    /// namespace, the trusted-front-door case for a gateway/edge that fronts
-    /// every tenant and can't enumerate an allowlist that grows per tenant.
+    /// `"*"` entry grants delegation across all namespaces to an explicitly
+    /// marked internal service principal.
     #[serde(default)]
     may_act: Vec<String>,
-    /// Opt-in marker for minting the internal gateway service principal.
-    /// The wildcard `may_act = ["*"]` grant is reserved for that principal;
-    /// an ordinary (customer-tier) mint MUST NOT carry it, since a wildcard
-    /// customer key is a cross-tenant hole. Defaults to `false`, so the
-    /// customer-facing path rejects wildcard unless the operator explicitly
-    /// asks for the service principal.
+    /// Opt-in marker for an internal service principal, such as gateway or
+    /// metadata. Wildcard `may_act` requires this marker. Ordinary keys
+    /// enumerate the namespaces they may act for.
     #[serde(default)]
     service_principal: bool,
 }
@@ -227,16 +223,13 @@ async fn mint(
             "ACT_AS grant requires a non-empty may_act allowlist\n",
         ));
     }
-    // Wildcard `may_act = ["*"]` is reserved for the internal gateway service
-    // principal. A customer-tier mint carrying it would be a cross-tenant
-    // hole (the key could act for every namespace), so reject it unless the
-    // operator explicitly asked for the service principal.
+    // Cross-namespace wildcard delegation requires an explicit internal
+    // service-principal mint.
     if parsed.may_act.iter().any(|ns| ns == "*") && !parsed.service_principal {
         return Ok(error_response(
             StatusCode::BAD_REQUEST,
-            "wildcard may_act = [\"*\"] is reserved for the internal gateway service \
-             principal; a customer-tier key must enumerate its namespaces \
-             (set service_principal=true only for the gateway bootstrap)\n",
+            "wildcard may_act = [\"*\"] requires service_principal=true for an internal \
+             service principal. Customer keys must enumerate their namespaces.\n",
         ));
     }
     let now = SystemTime::now()

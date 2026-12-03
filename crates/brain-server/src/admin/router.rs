@@ -5,7 +5,7 @@
 //! - [`build_public`] — `/healthz`, `/readyz`, `/metrics`. Safe to
 //!   expose to load balancers and Prometheus scrapers. Bound to
 //!   `metrics_addr`.
-//! - [`build_admin`] — all 34 `/v1/*` route registrations.
+//! - [`build_admin`] — all 31 `/v1/*` route registrations.
 //!   Operationally sensitive (audit log, snapshots, worker control,
 //!   config). Bound to `admin_addr` — loopback in the shipped config.
 //! - [`build_unified`] — both of the above on one router. Test-only.
@@ -24,7 +24,7 @@ use hyper::body::Incoming;
 use crate::admin::handlers::{
     api_keys, audit, backfill, bounds, config, diagnostics, erasure, extract,
     health::{healthz, readyz},
-    memory, metrics, rebuild, schema, shard, snapshot, space, worker,
+    memory, metrics, rebuild, schema, shard, snapshot, worker,
 };
 use crate::admin::AdminState;
 
@@ -35,7 +35,7 @@ pub fn build_public(state: Arc<AdminState>) -> Router<Incoming> {
     with_state(r, Method::GET, "/metrics", state, metrics::handle)
 }
 
-/// All 34 `/v1/*` admin route registrations over 26 distinct path
+/// All 31 `/v1/*` admin route registrations over 24 distinct path
 /// patterns. Bind to loopback or front with mTLS.
 pub fn build_admin(state: Arc<AdminState>) -> Router<Incoming> {
     let r = Router::new();
@@ -221,20 +221,6 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
         "/v1/api-keys/",
         state.clone(),
         api_keys::handle,
-    );
-
-    // ──────── /v1/spaces ───────────────────────────────────────────────
-    let r = with_state(r, Method::GET, "/v1/spaces", state.clone(), space::list);
-    // /v1/spaces/{id} prefix handler dispatches GET vs DELETE internally.
-    // brain-http's match_route(MethodMismatch) handles wrong method;
-    // we register both methods on the same prefix so they hit `by_id`.
-    let r = with_state_prefix(r, Method::GET, "/v1/spaces/", state.clone(), space::by_id);
-    let r = with_state_prefix(
-        r,
-        Method::DELETE,
-        "/v1/spaces/",
-        state.clone(),
-        space::by_id,
     );
 
     // ──────── /v1/memories ─────────────────────────────────────────────

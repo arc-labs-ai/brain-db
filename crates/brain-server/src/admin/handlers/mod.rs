@@ -1,7 +1,7 @@
 //! Admin route handlers.
 //!
 //! One module per route family. Multi-action families (snapshot,
-//! worker, config, audit, space, shard, diagnostics, health) are folders with
+//! worker, config, audit, shard, diagnostics, health) are folders with
 //! one file per action. Single-action handlers (metrics, rebuild) are flat
 //! files inside `handlers/`.
 //!
@@ -23,5 +23,4 @@ pub mod rebuild;
 pub mod schema;
 pub mod shard;
 pub mod snapshot;
-pub mod space;
 pub mod worker;

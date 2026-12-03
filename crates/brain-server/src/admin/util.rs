@@ -56,8 +56,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Uniform `501 Not Implemented` problem. Returned by
-/// `GET /v1/spaces`, `GET /v1/spaces/{id}`, `POST`/`DELETE /v1/shards*`,
+/// Uniform `501 Not Implemented` problem. Returned by `POST`/`DELETE /v1/shards*`,
 /// `POST /v1/diagnostics/profile`, and `POST /v1/config` for any key
 /// other than `monitoring.logging.level`.
 ///
