@@ -57,14 +57,15 @@ impl SharedHnsw {
     /// either landed in the arena (will be replayed on load) or hadn't
     /// reached durable state yet (no WAL record → not visible at all).
     ///
-    /// `dir` must already exist (matches `hnsw_rs::Hnsw::file_dump`).
+    /// `dir` must already exist. Returns false for an empty published graph
+    /// without creating files.
     pub fn save_snapshot(
         &self,
         dir: &std::path::Path,
         basename: &str,
         taken_at_lsn: u64,
         shard_uuid: [u8; 16],
-    ) -> Result<(), HnswError> {
+    ) -> Result<bool, HnswError> {
         use crate::persistence::{compute_footer, Body, Header};
 
         // 1. Snapshot the published main. ArcSwap → no writer locking.
@@ -73,13 +74,9 @@ impl SharedHnsw {
         let idx = &epoch.index;
         let params = idx.params();
 
-        // 2. Empty-main guard: `hnsw_rs::Hnsw::file_dump` errors on an
-        //    empty graph. An empty snapshot has no value over the arena-
-        //    rebuild fallback (no nodes to load), so skip the write
-        //    silently. Recovery's `find_latest_snapshot_dir` won't find a
-        //    `<basename>.brain` here and will run the rebuild path.
+        // 2. Only a published graph is eligible for a snapshot.
         if idx.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         // 3. Dump the inner graph: hnsw_rs writes
@@ -122,7 +119,7 @@ impl SharedHnsw {
         //    fails the "load .brain first" probe and the caller cleanly
         //    falls back to arena rebuild.
         std::fs::write(dir.join(format!("{basename}.brain")), &wrapper)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Reload a snapshot triple+wrapper into `(HnswIndex, taken_at_lsn)`.
@@ -2010,6 +2007,26 @@ mod tests {
         let (index, _) = crate::rebuild::rebuild_impl(shared.params(), vectors).unwrap();
         publication.prepare(index).publish().ok().unwrap();
         (shared, writer, ids)
+    }
+
+    #[test]
+    fn save_snapshot_requires_a_published_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, mut writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let id = MemoryId::pack(0, 1, 1);
+        let vector = unit_vec(1);
+        writer.insert(id, &vector).unwrap();
+        assert_eq!(shared.pending_len(), 1);
+        assert!(!shared
+            .save_snapshot(dir.path(), "hnsw", 0, [0; 16])
+            .unwrap());
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+
+        let (published, _, _) = fixture_with_writes(1);
+        assert!(published
+            .save_snapshot(dir.path(), "hnsw", 0, [0; 16])
+            .unwrap());
+        assert!(dir.path().join("hnsw.brain").is_file());
     }
 
     #[test]

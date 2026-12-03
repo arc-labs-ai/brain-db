@@ -32,7 +32,7 @@
 #![allow(clippy::await_holding_refcell_ref)]
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -59,7 +59,9 @@ use brain_workers::wal_retention::{
 };
 use redb::ReadableTable;
 
-use crate::shard::snapshot_manifest::{blake3_hex, FileDigest, SnapshotManifest, MANIFEST_FILE};
+use crate::shard::snapshot_manifest::{
+    blake3_hex, parse_snapshot_id, staging_dir, FileDigest, SnapshotManifest, MANIFEST_FILE,
+};
 
 // ---------------------------------------------------------------------------
 // EntityVectorIndex — expose the per-shard entity HNSW to the resolver's
@@ -559,11 +561,59 @@ fn persist_snapshot_high_water(root: &std::path::Path, id: u64) -> std::io::Resu
     writeln!(file, "{id}")?;
     file.sync_all()?;
     std::fs::rename(&temporary, root.join(SNAPSHOT_ID_HIGH_WATER_FILE))?;
-    std::fs::File::open(root)?.sync_all()?;
+    sync_path(root)?;
     if let Some(parent) = root.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
+        sync_path(parent)?;
     }
     Ok(())
+}
+
+fn sync_path(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+/// Sync the staged files and nested directories before writing the manifest.
+fn sync_snapshot_contents(dir: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            sync_snapshot_contents(&path)?;
+        }
+        sync_path(&path)?;
+    }
+    Ok(())
+}
+
+/// A staging directory exists only while its snapshot is being built or after a crash.
+struct SnapshotStagingDir {
+    path: PathBuf,
+    published: bool,
+}
+
+impl SnapshotStagingDir {
+    fn publish(mut self, final_dir: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.path, final_dir)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for SnapshotStagingDir {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        let path = &self.path;
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => tracing::debug!(path = %path.display(), "removed snapshot staging directory"),
+            Err(error) => tracing::warn!(
+                path = %path.display(),
+                %error,
+                "snapshot staging cleanup failed"
+            ),
+        }
+    }
 }
 
 fn now_unix_nanos() -> u64 {
@@ -587,11 +637,7 @@ fn scan_max_snapshot_id(root: &std::path::Path) -> u64 {
         if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
         }
-        if let Some(id) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u64>().ok())
-        {
+        if let Some(id) = entry.file_name().to_str().and_then(parse_snapshot_id) {
             max_id = max_id.max(id);
         }
     }
@@ -698,12 +744,20 @@ impl SnapshotSource for ShardSnapshotSource {
                 .record_checkpoint_end(end_lsn, completed_at, &end_payload)
                 .map_err(|e| SnapshotSourceError::Failed(format!("record checkpoint end: {e}")))?;
 
-            // 4. Lay out the snapshot directory.
+            // The bundle is built under a staging name and takes its final name
+            // only after all files and the manifest are durable. A failed or
+            // interrupted build leaves no bundle that boot or restore can select.
             let snap_id = SnapshotId(ckpt_id);
-            let dir = self.snapshot_dir(snap_id);
-            std::fs::create_dir_all(&dir).map_err(|e| {
-                SnapshotSourceError::Failed(format!("create_dir_all {}: {e}", dir.display()))
+            let final_dir = self.snapshot_dir(snap_id);
+            let dir = staging_dir(&final_dir);
+            std::fs::create_dir(&dir).map_err(|e| {
+                SnapshotSourceError::Failed(format!("create_dir {}: {e}", dir.display()))
             })?;
+
+            let staging = SnapshotStagingDir {
+                path: dir.clone(),
+                published: false,
+            };
 
             // 5. Reflink arena.bin. The checkpoint-sequence msync has already
             //    put every reactor-side arena write on disk. This image is a
@@ -808,7 +862,8 @@ impl SnapshotSource for ShardSnapshotSource {
             //    BLAKE3 footer.
             let durable_lsn_for_hnsw =
                 brain_storage::recovery::MetadataSink::durable_lsn(self.metadata.as_ref());
-            self.hnsw
+            let memory_graph_present = self
+                .hnsw
                 .save_snapshot(&dir, "hnsw", durable_lsn_for_hnsw, self.shard_uuid)
                 .map_err(|e| SnapshotSourceError::Failed(format!("hnsw save_snapshot: {e}")))?;
             // The derived snapshots are caches over rows this bundle already
@@ -856,16 +911,51 @@ impl SnapshotSource for ShardSnapshotSource {
                 files.insert(rel, FileDigest { size, blake3 });
             }
 
-            let manifest = SnapshotManifest {
-                snapshot_lsn: target_lsn_hint,
-                checkpoint_id: ckpt_id,
-                shard_uuid: hex_lower(&self.shard_uuid),
-                taken_at_unix_nanos: started,
+            let manifest = SnapshotManifest::new(
+                target_lsn_hint,
+                ckpt_id,
+                hex_lower(&self.shard_uuid),
+                started,
                 files,
-            };
-            manifest
-                .write_to(&dir.join(MANIFEST_FILE))
-                .map_err(|e| SnapshotSourceError::Failed(format!("write manifest: {e}")))?;
+                memory_graph_present,
+            );
+            let snapshots_root = self.snapshots_root.clone();
+            let snapshot_span = tracing::Span::current();
+            glommio::executor()
+                .spawn_blocking(move || -> Result<(), SnapshotSourceError> {
+                    let _entered = snapshot_span.enter();
+                    sync_snapshot_contents(&dir).map_err(|e| {
+                        SnapshotSourceError::Failed(format!(
+                            "sync snapshot files in {}: {e}",
+                            dir.display()
+                        ))
+                    })?;
+                    let manifest_path = dir.join(MANIFEST_FILE);
+                    manifest
+                        .write_to(&manifest_path)
+                        .map_err(|e| SnapshotSourceError::Failed(format!("write manifest: {e}")))?;
+                    sync_path(&manifest_path)
+                        .and_then(|()| sync_path(&dir))
+                        .map_err(|e| {
+                            SnapshotSourceError::Failed(format!(
+                                "sync manifest in {}: {e}",
+                                dir.display()
+                            ))
+                        })?;
+                    staging.publish(&final_dir).map_err(|e| {
+                        SnapshotSourceError::Failed(format!(
+                            "publish snapshot {}: {e}",
+                            final_dir.display()
+                        ))
+                    })?;
+                    sync_path(&snapshots_root).map_err(|e| {
+                        SnapshotSourceError::Failed(format!(
+                            "sync snapshots root {}: {e}",
+                            snapshots_root.display()
+                        ))
+                    })
+                })
+                .await?;
 
             Ok(snap_id)
         })
@@ -890,14 +980,8 @@ impl SnapshotSource for ShardSnapshotSource {
                 if !file_type.is_dir() {
                     continue;
                 }
-                let name = entry.file_name();
-                let name_str = match name.to_str() {
-                    Some(s) => s,
-                    None => continue,
-                };
-                let id_u64: u64 = match name_str.parse() {
-                    Ok(v) => v,
-                    Err(_) => continue,
+                let Some(id_u64) = entry.file_name().to_str().and_then(parse_snapshot_id) else {
+                    continue;
                 };
                 let manifest_path = entry.path().join(MANIFEST_FILE);
                 let taken_at = SnapshotManifest::read_from(&manifest_path)
@@ -1437,6 +1521,68 @@ mod tests {
     /// digests match the on-disk files. Then list + delete it.
     #[test]
     fn snapshot_bundle_is_complete_and_blake3_matches() {
+        assert_snapshot_bundle(true);
+    }
+
+    #[test]
+    fn snapshot_bundle_with_pending_memory_has_no_graph() {
+        assert_snapshot_bundle(false);
+    }
+
+    #[test]
+    fn snapshot_removes_staging_directory_when_arena_copy_fails() {
+        glommio_run(|| async {
+            let tmp = TempDir::new().unwrap();
+            let snapshots_root = tmp.path().join("snapshots");
+            let md_path = tmp.path().join("metadata.redb");
+            let wal_dir = tmp.path().join("wal");
+            std::fs::create_dir(&wal_dir).unwrap();
+            let uuid = *uuid::Uuid::now_v7().as_bytes();
+            let metadata = std::sync::Arc::new(
+                brain_metadata::MetadataDb::open(&md_path)
+                    .unwrap()
+                    .with_entity_keys(std::sync::Arc::new(
+                        brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                    )),
+            );
+            let arena = ArenaFile::open(&tmp.path().join("arena.bin"), uuid, 8).unwrap();
+            let wal = Wal::create_with_config(&wal_dir, uuid, WalConfig::default())
+                .await
+                .unwrap();
+            let wal_cell = Rc::new(RefCell::new(Some(wal)));
+            let (hnsw_shared, _) =
+                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+            let src = ShardSnapshotSource::new(
+                uuid,
+                snapshots_root.clone(),
+                tmp.path().join("missing-arena.bin"),
+                md_path,
+                Rc::new(RefCell::new(arena)),
+                wal_cell.clone(),
+                metadata.clone(),
+                test_resolver(&metadata),
+                hnsw_shared,
+                RedbCommittedWatermark::sealed_through(u64::MAX),
+                crate::shard::rebuild::DerivedIndexes::empty(),
+            );
+
+            let error = src.take_snapshot().await.unwrap_err();
+            assert!(error.to_string().contains("reflink arena.bin"), "{error}");
+            assert!(std::fs::read_dir(&snapshots_root).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            }));
+            assert!(src.list_snapshots().await.unwrap().is_empty());
+
+            let wal = wal_cell.borrow_mut().take().unwrap();
+            wal.shutdown().await.unwrap();
+        });
+    }
+
+    fn assert_snapshot_bundle(memory_graph_present: bool) {
         use crate::shard::snapshot_manifest::{blake3_hex, SnapshotManifest, MANIFEST_FILE};
         use brain_core::MemoryId;
 
@@ -1504,18 +1650,22 @@ mod tests {
                     .expect("Wal::create_with_config");
                 let wal_cell = Rc::new(RefCell::new(Some(wal)));
 
-                // Populate the HNSW so save_snapshot isn't a no-op.
-                let (hnsw_shared, _hnsw_writer) =
+                let (hnsw_shared, mut writer) =
                     brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
                         .expect("SharedHnsw::new");
                 let mut v = [0.0_f32; VECTOR_DIM];
                 v[0] = 1.0;
                 let mid = MemoryId::pack(0, 0, 1);
-                let mut index = brain_index::HnswIndex::new(hnsw_shared.params())
-                    .expect("create snapshot graph");
-                index.insert(mid, &v).expect("insert snapshot vector");
-                hnsw_shared.swap(index);
-                assert!(!hnsw_shared.is_empty(), "HNSW main must be non-empty");
+                if memory_graph_present {
+                    let mut index = brain_index::HnswIndex::new(hnsw_shared.params())
+                        .expect("create snapshot graph");
+                    index.insert(mid, &v).expect("insert snapshot vector");
+                    hnsw_shared.swap(index);
+                } else {
+                    writer.insert(mid, &v).expect("insert pending vector");
+                    assert_eq!(hnsw_shared.pending_len(), 1);
+                }
+                assert!(!hnsw_shared.is_empty());
 
                 let src = ShardSnapshotSource::new(
                     uuid,
@@ -1567,13 +1717,15 @@ mod tests {
             !wal_segs.is_empty(),
             "bundle must carry ≥1 WAL segment (the checkpoint tail)"
         );
-        assert!(
-            snap_dir.join("hnsw.brain").is_file(),
-            "non-empty HNSW snapshot marker present"
-        );
+        assert!(snap_dir.is_dir());
+        assert!(!staging_dir(&snap_dir).exists());
+        for name in ["hnsw.brain", "hnsw.hnsw.graph", "hnsw.hnsw.data"] {
+            assert_eq!(snap_dir.join(name).is_file(), memory_graph_present);
+        }
 
         let manifest =
             SnapshotManifest::read_from(&snap_dir.join(MANIFEST_FILE)).expect("manifest.json");
+        assert_eq!(manifest.memory_graph_present(), memory_graph_present);
         assert!(manifest.files.contains_key("arena.bin"));
         assert!(manifest.files.contains_key("metadata.redb"));
         assert!(
@@ -1830,6 +1982,8 @@ mod tests {
             std::fs::create_dir_all(root.join(format!("{id:020}"))).unwrap();
         }
         std::fs::create_dir_all(root.join("not-a-snapshot")).unwrap();
+        std::fs::create_dir(root.join(format!("{:020}.tmp", 4))).unwrap();
+        std::fs::create_dir(root.join("+5")).unwrap();
         assert_eq!(scan_max_snapshot_id(&root), 3);
     }
 

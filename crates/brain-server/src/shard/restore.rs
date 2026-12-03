@@ -254,13 +254,7 @@ mod tests {
                 },
             );
         }
-        let m = SnapshotManifest {
-            snapshot_lsn: 123,
-            checkpoint_id: 4,
-            shard_uuid: hex_lower(&uuid),
-            taken_at_unix_nanos: 99,
-            files,
-        };
+        let m = SnapshotManifest::new(123, 4, hex_lower(&uuid), 99, files, false);
         m.write_to(&dir.join(MANIFEST_FILE)).unwrap();
         m
     }

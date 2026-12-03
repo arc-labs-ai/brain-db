@@ -4996,39 +4996,31 @@ pub fn spawn_shard(
             let outcome = glommio::executor()
                 .spawn_blocking(move || {
                     let _entered = recovery_span.enter();
-                    let snapshot =
-                        find_latest_snapshot_dir(&memory_snapshots_root).and_then(|dir| {
-                            match SharedHnsw::load_snapshot(&dir, "hnsw", shard_uuid) {
-                                Ok((index, taken_at_lsn)) => {
-                                    debug!(taken_at_lsn, "memory HNSW snapshot loaded");
-                                    Some(index)
-                                }
-                                Err(error) => {
-                                    warn!(error = %error, "memory HNSW snapshot load failed");
-                                    None
-                                }
-                            }
-                        });
+                    clean_interrupted_snapshots(&memory_snapshots_root);
+                    let bundle = find_latest_snapshot_dir(&memory_snapshots_root);
+                    let snapshot = bundle.as_ref().and_then(|(dir, manifest)| {
+                        load_memory_snapshot(dir, manifest, shard_uuid)
+                    });
+                    let snapshot_dir = bundle.map(|(dir, _)| dir);
                     let started = std::time::Instant::now();
                     let scan = source.snapshot_vectors()?;
                     let (index, summary) = recover_memory_index(params, snapshot, scan)?;
                     let elapsed_ms = started.elapsed().as_millis() as u64;
-                    Ok::<_, brain_workers::RebuildError>((index, summary, elapsed_ms))
+                    Ok::<_, brain_workers::RebuildError>((index, summary, elapsed_ms, snapshot_dir))
                 })
                 .await;
-            match outcome {
-                Ok((index, summary, elapsed_ms)) => {
+            let derived_snap_dir = match outcome {
+                Ok((index, summary, elapsed_ms, snapshot_dir)) => {
                     let nodes = index.len();
                     hnsw_shared.swap(index);
                     summary.log(nodes, hnsw_shared.epoch(), elapsed_ms);
+                    snapshot_dir
                 }
                 Err(error) => {
                     let _ = shard_ready_tx.send(Err(ShardError::MemoryIndexRecovery(error)));
                     return;
                 }
-            }
-
-            let derived_snap_dir = find_latest_snapshot_dir(&snapshots_root_for_executor);
+            };
 
             // Restore each derived index from a checkpoint snapshot when its
             // authoritative rows prove it current, and rebuild from those
@@ -6490,34 +6482,86 @@ fn snapshot_entity_type_qnames(
 // UUID helper
 // ---------------------------------------------------------------------------
 
-/// Scan a snapshots root for the most-recent checkpoint subdirectory.
-/// Snapshot worker writes each checkpoint into `<root>/<NN20>/` where
-/// `NN20` is a zero-padded 20-digit checkpoint id; the highest id is
-/// the freshest. Returns `None` when the root doesn't exist or contains
-/// no numeric subdirectories — the caller falls back to a full arena
-/// rebuild.
-fn find_latest_snapshot_dir(root: &Path) -> Option<PathBuf> {
+/// Select the highest numeric checkpoint with a readable bundle manifest.
+fn find_latest_snapshot_dir(root: &Path) -> Option<(PathBuf, snapshot_manifest::SnapshotManifest)> {
+    use snapshot_manifest::{parse_snapshot_id, SnapshotManifest, MANIFEST_FILE};
+
     let entries = std::fs::read_dir(root).ok()?;
-    let mut best: Option<(u64, PathBuf)> = None;
+    let mut best: Option<(u64, PathBuf, SnapshotManifest)> = None;
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let id: u64 = match path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|s| s.parse().ok())
-        {
-            Some(v) => v,
-            None => continue,
+        let Some(id) = entry.file_name().to_str().and_then(parse_snapshot_id) else {
+            continue;
         };
-        match &best {
-            Some((cur, _)) if *cur >= id => {}
-            _ => best = Some((id, path)),
+        if best.as_ref().is_some_and(|(current, _, _)| *current >= id) {
+            continue;
+        }
+        let path = entry.path();
+        match SnapshotManifest::read_from(&path.join(MANIFEST_FILE)) {
+            Ok(manifest) => best = Some((id, path, manifest)),
+            Err(error) => {
+                debug!(snapshot_id = id, error = %error, "snapshot bundle skipped: manifest unreadable");
+            }
         }
     }
-    best.map(|(_, p)| p)
+    best.map(|(_, path, manifest)| (path, manifest))
+}
+
+fn clean_interrupted_snapshots(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let id = name
+            .to_str()
+            .and_then(snapshot_manifest::parse_staging_snapshot_id);
+        if let Some(id) = id {
+            let path = entry.path();
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => warn!(
+                    snapshot_id = id,
+                    path = %path.display(),
+                    "removed interrupted snapshot"
+                ),
+                Err(error) => warn!(
+                    snapshot_id = id,
+                    path = %path.display(),
+                    %error,
+                    "interrupted snapshot cleanup failed"
+                ),
+            }
+        }
+    }
+}
+
+fn load_memory_snapshot(
+    dir: &Path,
+    manifest: &snapshot_manifest::SnapshotManifest,
+    shard_uuid: [u8; 16],
+) -> Option<HnswIndex> {
+    if !manifest.memory_graph_present() {
+        debug!(
+            snapshot_id = manifest.checkpoint_id,
+            "snapshot has no published memory HNSW graph"
+        );
+        return None;
+    }
+    match SharedHnsw::load_snapshot(dir, "hnsw", shard_uuid) {
+        Ok((index, taken_at_lsn)) => {
+            debug!(taken_at_lsn, "memory HNSW snapshot loaded");
+            Some(index)
+        }
+        Err(error) => {
+            warn!(error = %error, "memory HNSW snapshot load failed");
+            None
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -6673,6 +6717,103 @@ const _: fn() = || {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn write_snapshot_manifest(dir: &Path, id: u64, memory_graph_present: bool) {
+        std::fs::create_dir(dir).unwrap();
+        snapshot_manifest::SnapshotManifest::new(
+            0,
+            id,
+            "00".repeat(16),
+            0,
+            Default::default(),
+            memory_graph_present,
+        )
+        .write_to(&dir.join(snapshot_manifest::MANIFEST_FILE))
+        .unwrap();
+    }
+
+    #[test]
+    fn boot_skips_missing_memory_graph_without_warning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+        use tracing_subscriber::Layer;
+
+        struct CountWarnings(Arc<AtomicUsize>);
+
+        impl<S: tracing::Subscriber> Layer<S> for CountWarnings {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join(format!("{:020}", 1));
+        write_snapshot_manifest(&dir, 1, false);
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountWarnings(warnings.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            clean_interrupted_snapshots(root.path());
+            let (dir, manifest) = find_latest_snapshot_dir(root.path()).unwrap();
+            assert!(load_memory_snapshot(&dir, &manifest, [0; 16]).is_none());
+            assert_eq!(warnings.load(Ordering::Relaxed), 0);
+
+            let broken = root.path().join(format!("{:020}", 2));
+            write_snapshot_manifest(&broken, 2, true);
+            clean_interrupted_snapshots(root.path());
+            let (dir, manifest) = find_latest_snapshot_dir(root.path()).unwrap();
+            assert!(load_memory_snapshot(&dir, &manifest, [0; 16]).is_none());
+            assert_eq!(warnings.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn boot_ignores_and_removes_interrupted_snapshot() {
+        let root = TempDir::new().unwrap();
+        let complete = root.path().join(format!("{:020}", 1));
+        write_snapshot_manifest(&complete, 1, true);
+
+        let mut index = HnswIndex::new(brain_index::IndexParams::default_v1()).unwrap();
+        let mut vector = [0.0; VECTOR_DIM];
+        vector[0] = 1.0;
+        index.insert(MemoryId::pack(0, 1, 1), &vector).unwrap();
+        assert!(SharedHnsw::from_index(index)
+            .0
+            .save_snapshot(&complete, "hnsw", 0, [0; 16])
+            .unwrap());
+
+        let partial = snapshot_manifest::staging_dir(&root.path().join(format!("{:020}", 2)));
+        std::fs::create_dir(&partial).unwrap();
+        std::fs::write(partial.join("hnsw.brain"), b"partial").unwrap();
+        let no_manifest = root.path().join(format!("{:020}", 3));
+        std::fs::create_dir(&no_manifest).unwrap();
+        let missing_field = root.path().join(format!("{:020}", 4));
+        std::fs::create_dir(&missing_field).unwrap();
+        let manifest_path = complete.join(snapshot_manifest::MANIFEST_FILE);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("memory_graph_present");
+        std::fs::write(
+            missing_field.join(snapshot_manifest::MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        clean_interrupted_snapshots(root.path());
+        let (dir, manifest) = find_latest_snapshot_dir(root.path()).unwrap();
+        assert_eq!(dir, complete);
+        assert_eq!(
+            load_memory_snapshot(&dir, &manifest, [0; 16])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!partial.exists());
+    }
 
     #[test]
     fn erasure_drops_the_space_graph_and_the_next_query_recreates_it() {
@@ -7829,10 +7970,10 @@ mod tests {
             let mut index = HnswIndex::new(params).unwrap();
             index.insert(damaged, &damaged_vector).unwrap();
             std::fs::create_dir_all(&snapshot_dir).unwrap();
-            SharedHnsw::from_index(index)
+            assert!(SharedHnsw::from_index(index)
                 .0
                 .save_snapshot(&snapshot_dir, "hnsw", 0, shard_uuid)
-                .unwrap();
+                .unwrap());
 
             let source = RedbRebuildSource::<VECTOR_DIM>::new(resolver, shard_root.clone());
             let (snapshot, _) =
@@ -7948,10 +8089,10 @@ mod tests {
                 snapshot.mark_tombstoned(readable).unwrap();
             }
             std::fs::create_dir_all(&snapshot_dir).unwrap();
-            SharedHnsw::from_index(snapshot)
+            assert!(SharedHnsw::from_index(snapshot)
                 .0
                 .save_snapshot(&snapshot_dir, "hnsw", 0, fixture.shard_uuid)
-                .unwrap();
+                .unwrap());
 
             let (snapshot, _) =
                 SharedHnsw::load_snapshot(&snapshot_dir, "hnsw", fixture.shard_uuid).unwrap();
@@ -8042,10 +8183,10 @@ mod tests {
 
         let snapshot_dir = fixture._dir.path().join("snapshot");
         std::fs::create_dir_all(&snapshot_dir).unwrap();
-        SharedHnsw::from_index(snapshot)
+        assert!(SharedHnsw::from_index(snapshot)
             .0
             .save_snapshot(&snapshot_dir, "hnsw", 0, fixture.shard_uuid)
-            .unwrap();
+            .unwrap());
 
         let read = metadata.read_txn().unwrap();
         let mut invalid_pointer = memory_vector_pointer_get(&read, erased)
