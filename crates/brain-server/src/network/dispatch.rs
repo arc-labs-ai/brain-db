@@ -1237,9 +1237,7 @@ fn is_transient_dispatch_error(e: &DispatchError) -> bool {
         DispatchError::Op(brain_ops::error::OpError::TxnStoreFull) => false,
         DispatchError::Op(op) => matches!(
             op.error_code(),
-            brain_ops::error::ErrorCode::Overloaded
-                | brain_ops::error::ErrorCode::RetrievalUnavailable
-                | brain_ops::error::ErrorCode::InternalError
+            brain_ops::error::ErrorCode::Overloaded | brain_ops::error::ErrorCode::InternalError
         ),
     }
 }
@@ -1512,7 +1510,6 @@ fn error_frame_from_op_error(stream_id: u32, e: &OpError) -> Frame {
             (ErrorCode::LlmCredentialMissing, None)
         }
         brain_ops::error::ErrorCode::Overloaded => (ErrorCode::Overloaded, Some(1000u32)),
-        brain_ops::error::ErrorCode::RetrievalUnavailable => (ErrorCode::ShardUnavailable, None),
         brain_ops::error::ErrorCode::ShardStorageFaulted => (ErrorCode::ShardStorageFaulted, None),
         brain_ops::error::ErrorCode::PermanentFault => (ErrorCode::UnrecoverableInternal, None),
         brain_ops::error::ErrorCode::InternalError => (ErrorCode::Internal, None),
@@ -2506,9 +2503,6 @@ mod tests {
     fn txn_route_begin_transient_error_retains_route_and_settles_attempt() {
         for error in [
             DispatchError::Op(brain_ops::error::OpError::Overloaded("busy".into())),
-            DispatchError::Op(brain_ops::error::OpError::RetrievalUnavailable(
-                "busy".into(),
-            )),
             DispatchError::Op(brain_ops::error::OpError::Internal("fault".into())),
             DispatchError::ShardDisconnected,
         ] {
