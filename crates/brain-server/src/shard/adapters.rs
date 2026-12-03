@@ -592,6 +592,20 @@ struct SnapshotStagingDir {
 }
 
 impl SnapshotStagingDir {
+    fn create(path: PathBuf) -> Result<Self, SnapshotSourceError> {
+        std::fs::create_dir(&path).map_err(|e| {
+            SnapshotSourceError::Failed(format!("create_dir {}: {e}", path.display()))
+        })?;
+        Ok(Self {
+            path,
+            published: false,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn publish(mut self, final_dir: &Path) -> std::io::Result<()> {
         std::fs::rename(&self.path, final_dir)?;
         self.published = true;
@@ -614,6 +628,40 @@ impl Drop for SnapshotStagingDir {
             ),
         }
     }
+}
+
+fn publish_snapshot_bundle(
+    staging: SnapshotStagingDir,
+    manifest: &SnapshotManifest,
+    final_dir: &Path,
+    snapshots_root: &Path,
+    snap_id: SnapshotId,
+    sync_root: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), SnapshotSourceError> {
+    let dir = staging.path();
+    sync_snapshot_contents(dir).map_err(|e| {
+        SnapshotSourceError::Failed(format!("sync snapshot files in {}: {e}", dir.display()))
+    })?;
+    let manifest_path = dir.join(MANIFEST_FILE);
+    manifest
+        .write_to(&manifest_path)
+        .map_err(|e| SnapshotSourceError::Failed(format!("write manifest: {e}")))?;
+    sync_path(&manifest_path)
+        .and_then(|()| sync_path(dir))
+        .map_err(|e| {
+            SnapshotSourceError::Failed(format!("sync manifest in {}: {e}", dir.display()))
+        })?;
+    staging.publish(final_dir).map_err(|e| {
+        SnapshotSourceError::Failed(format!("publish snapshot {}: {e}", final_dir.display()))
+    })?;
+    if let Err(error) = sync_root(snapshots_root) {
+        tracing::warn!(
+            snapshot_id = snap_id.0,
+            %error,
+            "published snapshot root sync failed"
+        );
+    }
+    Ok(())
 }
 
 fn now_unix_nanos() -> u64 {
@@ -749,15 +797,8 @@ impl SnapshotSource for ShardSnapshotSource {
             // interrupted build leaves no bundle that boot or restore can select.
             let snap_id = SnapshotId(ckpt_id);
             let final_dir = self.snapshot_dir(snap_id);
-            let dir = staging_dir(&final_dir);
-            std::fs::create_dir(&dir).map_err(|e| {
-                SnapshotSourceError::Failed(format!("create_dir {}: {e}", dir.display()))
-            })?;
-
-            let staging = SnapshotStagingDir {
-                path: dir.clone(),
-                published: false,
-            };
+            let staging = SnapshotStagingDir::create(staging_dir(&final_dir))?;
+            let dir = staging.path();
 
             // 5. Reflink arena.bin. The checkpoint-sequence msync has already
             //    put every reactor-side arena write on disk. This image is a
@@ -864,7 +905,7 @@ impl SnapshotSource for ShardSnapshotSource {
                 brain_storage::recovery::MetadataSink::durable_lsn(self.metadata.as_ref());
             let memory_graph_present = self
                 .hnsw
-                .save_snapshot(&dir, "hnsw", durable_lsn_for_hnsw, self.shard_uuid)
+                .save_snapshot(dir, "hnsw", durable_lsn_for_hnsw, self.shard_uuid)
                 .map_err(|e| SnapshotSourceError::Failed(format!("hnsw save_snapshot: {e}")))?;
             // The derived snapshots are caches over rows this bundle already
             // captured, so a sweep that cannot be completed costs the bundle
@@ -874,7 +915,7 @@ impl SnapshotSource for ShardSnapshotSource {
                 &self.shard_root,
             ) {
                 Ok(stores) => crate::shard::rebuild::save_derived_snapshots(
-                    &dir,
+                    dir,
                     self.shard_uuid,
                     durable_lsn_for_hnsw,
                     &stores,
@@ -924,36 +965,14 @@ impl SnapshotSource for ShardSnapshotSource {
             glommio::executor()
                 .spawn_blocking(move || -> Result<(), SnapshotSourceError> {
                     let _entered = snapshot_span.enter();
-                    sync_snapshot_contents(&dir).map_err(|e| {
-                        SnapshotSourceError::Failed(format!(
-                            "sync snapshot files in {}: {e}",
-                            dir.display()
-                        ))
-                    })?;
-                    let manifest_path = dir.join(MANIFEST_FILE);
-                    manifest
-                        .write_to(&manifest_path)
-                        .map_err(|e| SnapshotSourceError::Failed(format!("write manifest: {e}")))?;
-                    sync_path(&manifest_path)
-                        .and_then(|()| sync_path(&dir))
-                        .map_err(|e| {
-                            SnapshotSourceError::Failed(format!(
-                                "sync manifest in {}: {e}",
-                                dir.display()
-                            ))
-                        })?;
-                    staging.publish(&final_dir).map_err(|e| {
-                        SnapshotSourceError::Failed(format!(
-                            "publish snapshot {}: {e}",
-                            final_dir.display()
-                        ))
-                    })?;
-                    sync_path(&snapshots_root).map_err(|e| {
-                        SnapshotSourceError::Failed(format!(
-                            "sync snapshots root {}: {e}",
-                            snapshots_root.display()
-                        ))
-                    })
+                    publish_snapshot_bundle(
+                        staging,
+                        &manifest,
+                        &final_dir,
+                        &snapshots_root,
+                        snap_id,
+                        sync_path,
+                    )
                 })
                 .await?;
 
@@ -1527,6 +1546,40 @@ mod tests {
     #[test]
     fn snapshot_bundle_with_pending_memory_has_no_graph() {
         assert_snapshot_bundle(false);
+    }
+
+    #[test]
+    fn snapshot_publish_succeeds_when_root_sync_fails_after_rename() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let snap_id = SnapshotId(1);
+        let final_dir = root.join(format!("{:020}", snap_id.0));
+        let staging = SnapshotStagingDir::create(staging_dir(&final_dir)).unwrap();
+        let file = staging.path().join("arena.bin");
+        std::fs::write(&file, b"arena").unwrap();
+        let files = std::collections::BTreeMap::from([(
+            "arena.bin".to_string(),
+            FileDigest {
+                size: std::fs::metadata(&file).unwrap().len(),
+                blake3: blake3_hex(&file).unwrap(),
+            },
+        )]);
+        let manifest = SnapshotManifest::new(1, snap_id.0, hex_lower(&[0; 16]), 1, files, false);
+        let manifest_path = final_dir.join(MANIFEST_FILE);
+
+        publish_snapshot_bundle(staging, &manifest, &final_dir, root, snap_id, |path| {
+            assert_eq!(path, root);
+            assert!(manifest_path.is_file());
+            Err(std::io::Error::other("injected"))
+        })
+        .expect("published snapshot remains selectable");
+
+        assert!(manifest_path.is_file());
+        assert!(std::fs::read_dir(root).unwrap().all(|entry| {
+            let name = entry.unwrap().file_name();
+            !name.to_string_lossy().ends_with(".tmp")
+        }));
+        assert_eq!(scan_max_snapshot_id(root), snap_id.0);
     }
 
     #[test]
