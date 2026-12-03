@@ -197,6 +197,45 @@ pub fn memory_allowed(
         .is_some_and(|pending| sessions.contains(pending.session_id)))
 }
 
+/// Return up to `k` active memories admitted by the caller's evidence scope.
+pub fn search_scoped_memories(
+    rtxn: &redb::ReadTransaction,
+    ctx: &ExecutorContext,
+    vector: &[f32; VECTOR_DIM],
+    sessions: &SessionScope,
+    k: usize,
+    ef: usize,
+) -> Result<Vec<(MemoryId, f32)>, ExecError> {
+    search_with_admission(
+        |admit| ctx.index.search_scoped(vector, k, Some(ef), admit),
+        |id| memory_allowed(rtxn, ctx, id, sessions),
+    )
+}
+
+fn search_with_admission(
+    search: impl FnOnce(&dyn Fn(MemoryId) -> bool) -> Vec<(MemoryId, f32)>,
+    admit: impl Fn(MemoryId) -> Result<bool, ExecError>,
+) -> Result<Vec<(MemoryId, f32)>, ExecError> {
+    let error = std::cell::RefCell::new(None);
+    let hits = search(&|id| {
+        let mut error = error.borrow_mut();
+        if error.is_some() {
+            return false;
+        }
+        match admit(id) {
+            Ok(allowed) => allowed,
+            Err(cause) => {
+                *error = Some(cause);
+                false
+            }
+        }
+    });
+    match error.into_inner() {
+        Some(cause) => Err(cause),
+        None => Ok(hits),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Endpoint resolution.
 // ---------------------------------------------------------------------------
@@ -282,11 +321,7 @@ fn resolve_endpoint(
     match state {
         PlanState::ByMemoryId(raw) => {
             let id = MemoryId::from(*raw);
-            // Tombstoned memories aren't visible unless explicitly
-            // requested. A tombstoned start / goal returns an empty
-            // endpoint set; `execute_path` short-circuits to
-            // `NoPathFound`. Matches `search_active`'s silent-filter
-            // behavior for ByText endpoints.
+            // Tombstoned starts and goals yield an empty endpoint set.
             if ctx.index.is_tombstoned(id) {
                 return Ok(Vec::new());
             }
@@ -305,19 +340,14 @@ fn resolve_endpoint(
             // Caller-supplied query text (PLAN endpoint resolution) —
             // BGE asymmetric retrieval prefix applies.
             let vector = block_on(ctx.embedder.embed_query(text))?;
-            let hits =
-                ctx.index
-                    .search_active(&vector, ENDPOINT_RECALL_K, Some(ENDPOINT_RECALL_EF));
-            // The shard HNSW is tenant-blind; keep only the caller's own
-            // memories as endpoints so a text seed can't anchor on a
-            // foreign-tenant memory.
-            let mut scoped = Vec::with_capacity(hits.len());
-            for hit in hits {
-                if memory_allowed(&rtxn, ctx, hit.0, sessions)? {
-                    scoped.push(hit);
-                }
-            }
-            Ok(scoped)
+            search_scoped_memories(
+                &rtxn,
+                ctx,
+                &vector,
+                sessions,
+                ENDPOINT_RECALL_K,
+                ENDPOINT_RECALL_EF,
+            )
         }
         PlanState::ByVector { .. } => Err(ExecError::Unsupported(
             "PLAN endpoint ByVector — wire vector window not yet exposed to the executor",
@@ -1122,6 +1152,7 @@ mod scope_tests {
     use brain_metadata::tables::edge::{link, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
     use brain_metadata::{tables::memory::MemoryMetadata, MetadataDb};
     use brain_protocol::envelope::request::{PlanBudget, PlanRequest};
+    use redb::ReadableDatabase;
     use std::sync::Arc;
 
     struct Embedder;
@@ -1257,6 +1288,83 @@ mod scope_tests {
             &crate::context::PlannerContext::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn scoped_search_propagates_first_metadata_error() {
+        let f = fixture(&[7, 7, 7], &[]);
+        let db = redb::Database::create(f._dir.path().join("without-memories.redb")).unwrap();
+        let rtxn = db.begin_read().unwrap();
+        let sessions = SessionScope(vec![SessionId(7)]);
+        let mut query = [0.0; VECTOR_DIM];
+        query[0] = 1.0;
+        let error = search_scoped_memories(&rtxn, &f.ctx, &query, &sessions, 3, ENDPOINT_RECALL_EF)
+            .unwrap_err();
+        let ExecError::MetadataReadFailed(expected) = error else {
+            panic!("expected metadata read error, got {error:?}");
+        };
+
+        let [first, failing, later] = f.ids.as_slice() else {
+            panic!("expected three candidates");
+        };
+        let checked = std::cell::RefCell::new(Vec::new());
+        let result = search_with_admission(
+            |admit| {
+                assert!(admit(*first));
+                assert!(!admit(*failing));
+                assert!(!admit(*later));
+                vec![(*first, 1.0)]
+            },
+            |id| {
+                checked.borrow_mut().push(id);
+                if id == *first {
+                    Ok(true)
+                } else {
+                    memory_allowed(&rtxn, &f.ctx, id, &sessions)
+                }
+            },
+        );
+        assert!(matches!(result, Err(ExecError::MetadataReadFailed(cause)) if cause == expected));
+        assert_eq!(checked.into_inner(), vec![*first, *failing]);
+    }
+
+    #[test]
+    fn text_endpoint_searches_past_out_of_scope_top_k() {
+        block_on(async {
+            let excluded_count = 2 * ENDPOINT_RECALL_K;
+            let start = excluded_count;
+            let goal = start + 1;
+            let mut sessions = vec![8; excluded_count];
+            sessions.extend([7, 7]);
+            let f = fixture(&sessions, &[(start, EdgeKind::Caused, goal)]);
+
+            let mut query = [0.0; VECTOR_DIM];
+            query[0] = 1.0;
+            let mut allowed = [0.0; VECTOR_DIM];
+            allowed[0] = 0.6;
+            allowed[1] = 0.8;
+            let mut main = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+            for &id in &f.ids[..excluded_count] {
+                main.insert(id, &query).unwrap();
+            }
+            main.insert(f.ids[start], &allowed).unwrap();
+            f.ctx.index.swap(main);
+
+            let unscoped =
+                f.ctx
+                    .index
+                    .search_active(&query, ENDPOINT_RECALL_K, Some(ENDPOINT_RECALL_EF));
+            assert_eq!(unscoped.len(), ENDPOINT_RECALL_K);
+            assert!(unscoped
+                .iter()
+                .all(|(id, _)| f.ids[..excluded_count].contains(id)));
+
+            let mut scoped = plan(&f, Some(vec![7]), goal);
+            scoped.start = PlanState::ByText("OAuth login flow".into());
+            let result = execute_path(scoped, &f.ctx, false).await.unwrap();
+            assert_eq!(result.status, PlanStatus::GoalReached);
+            assert_eq!(result.paths[0].nodes, vec![f.ids[start], f.ids[goal]]);
+        });
     }
 
     #[test]

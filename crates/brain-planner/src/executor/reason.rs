@@ -32,7 +32,7 @@ use brain_metadata::RowScope;
 use brain_metadata::TextReader;
 use brain_protocol::envelope::request::ObservationInput;
 
-use super::path::memory_allowed;
+use super::path::{memory_allowed, search_scoped_memories};
 use crate::plan::common::SessionScope;
 use crate::plan::reason::ReasonPlan;
 use crate::vsa::{cosine_to_centroid, semantic_centroid, Codebook};
@@ -675,9 +675,7 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
     match &plan.observation {
         ObservationInput::ByMemoryId(raw) => {
             let id = MemoryId::from(*raw);
-            // A tombstoned seed returns an empty base. The downstream
-            // BFS short-circuits to an empty result set, matching
-            // `search_active`'s silent-filter for ByText seeds.
+            // A tombstoned seed yields an empty base.
             if ctx.index.is_tombstoned(id) {
                 return Ok((HashMap::new(), Vec::new(), ReasonTraceBase::default()));
             }
@@ -714,12 +712,14 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
                 .max_supporting
                 .saturating_add(plan.aggregation.max_contradicting)
                 .max(1);
-            let mut hits = Vec::new();
-            for hit in ctx.index.search_active(&vector, k, Some(BASE_RECALL_EF)) {
-                if memory_allowed(&rtxn, ctx, hit.0, &plan.session_scope)? {
-                    hits.push(hit);
-                }
-            }
+            let hits = search_scoped_memories(
+                &rtxn,
+                ctx,
+                &vector,
+                &plan.session_scope,
+                k,
+                BASE_RECALL_EF,
+            )?;
             let base_trace = if trace {
                 let ids: Vec<MemoryId> = hits.iter().map(|(id, _)| *id).collect();
                 let texts = fetch_trace_texts(&ids, ctx)?;
@@ -1567,6 +1567,33 @@ mod session_scope_tests {
                 assert_eq!(result.supporting.len(), expected);
                 assert_eq!(result.trace.unwrap().base.candidates.len(), expected);
             }
+        });
+    }
+
+    #[test]
+    fn text_base_searches_past_out_of_scope_top_k() {
+        block_on(async {
+            let f = fixture(&[8, 8, 7], &[]);
+            let mut query = [0.0; VECTOR_DIM];
+            query[0] = 1.0;
+            let mut allowed = [0.0; VECTOR_DIM];
+            allowed[0] = 0.6;
+            allowed[1] = 0.8;
+            f.ctx.index.insert_recovery(f.ids[2], &allowed);
+
+            let mut p = plan(&f, Some(vec![7]));
+            p.observation = ObservationInput::ByText("OAuth login flow is blocked".into());
+            p.aggregation.max_supporting = 1;
+            p.aggregation.max_contradicting = 1;
+            let unscoped = f.ctx.index.search_active(&query, 2, Some(BASE_RECALL_EF));
+            assert_eq!(unscoped.len(), 2);
+            assert!(unscoped.iter().all(|(id, _)| f.ids[..2].contains(id)));
+
+            let result = execute_reason(p, &f.ctx, true).await.unwrap();
+            assert_eq!(result.base_memories, vec![f.ids[2]]);
+            let trace = result.trace.unwrap();
+            assert_eq!(trace.base.candidates.len(), 1);
+            assert_eq!(trace.base.candidates[0].memory_id, f.ids[2]);
         });
     }
 

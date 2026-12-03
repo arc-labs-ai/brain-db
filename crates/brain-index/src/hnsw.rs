@@ -26,6 +26,12 @@ use crate::tombstones::TombstoneBitmap;
 /// can drop some, so we over-fetch and escalate `ef` until we have `k`.
 const OVER_FACTOR: usize = 2;
 
+#[derive(Clone, Copy)]
+enum SearchPolicy {
+    GraphWide,
+    Bounded,
+}
+
 /// Per-shard HNSW over memory embeddings (full-precision, cosine).
 ///
 /// **Single-writer** by `&mut self` discipline.
@@ -131,31 +137,57 @@ impl HnswIndex {
     where
         F: Fn(MemoryId) -> bool,
     {
+        self.search_with_policy(query, k, ef, filter, SearchPolicy::GraphWide)
+    }
+
+    /// Search with a bounded published candidate window and beam.
+    /// Sparse scopes may return fewer than `k` hits.
+    #[must_use]
+    pub fn search_scoped<F>(
+        &self,
+        query: &[f32; VECTOR_DIM],
+        k: usize,
+        ef: Option<usize>,
+        filter: F,
+    ) -> Vec<(MemoryId, f32)>
+    where
+        F: Fn(MemoryId) -> bool,
+    {
+        self.search_with_policy(query, k, ef, filter, SearchPolicy::Bounded)
+    }
+
+    fn search_with_policy<F>(
+        &self,
+        query: &[f32; VECTOR_DIM],
+        k: usize,
+        ef: Option<usize>,
+        filter: F,
+        policy: SearchPolicy,
+    ) -> Vec<(MemoryId, f32)>
+    where
+        F: Fn(MemoryId) -> bool,
+    {
         if k == 0 || self.is_empty() {
             return Vec::new();
         }
 
         let total_nodes = self.len();
+        let (window_limit, beam_limit, result_capacity) = match policy {
+            SearchPolicy::GraphWide => (total_nodes, self.params.ef_search_max, k),
+            SearchPolicy::Bounded => {
+                let ceiling = total_nodes.min(self.params.ef_search_max);
+                (ceiling, ceiling, k.min(ceiling))
+            }
+        };
         let mut ef = self.resolve_ef(k, ef);
-        let mut fetch_multiplier = OVER_FACTOR;
-        let mut results: Vec<(MemoryId, f32)> = Vec::with_capacity(k);
+        let mut fetch_k = k.saturating_mul(OVER_FACTOR).min(window_limit);
+        let mut results = Vec::with_capacity(result_capacity);
+        let mut admission_checks = 0_usize;
 
         loop {
             results.clear();
-            let fetch_k = k.saturating_mul(fetch_multiplier).min(total_nodes);
-            // THE BEAM HAS TO COVER WHAT WE ASK FOR.
-            //
-            // `resolve_ef` floors `ef` on `k`, but the call below asks for
-            // `fetch_k` neighbours — `OVER_FACTOR * k`, doubling on each retry.
-            // At the shipped defaults that was `search(fetch_k = 128, ef = 64)`:
-            // requesting 128 neighbours from a 64-wide beam, which a graph walk
-            // cannot honestly answer. The over-fetch exists so tombstones and
-            // the caller's filter can be applied without under-returning, so
-            // the beam has to be sized to the fetch, not to the final `k`.
-            //
-            // Capped at `ef_search_max` (500), which is already the ceiling the
-            // escalation below respects and matches Weaviate's `efMax`.
-            let ef_eff = ef.max(fetch_k).min(self.params.ef_search_max);
+            // hnsw_rs uses the larger of the requested window and beam.
+            let ef_eff = ef.max(fetch_k).min(beam_limit);
             let neighbours: Vec<Neighbour> = self.inner.search(query.as_slice(), fetch_k, ef_eff);
 
             for n in neighbours {
@@ -175,6 +207,9 @@ impl HnswIndex {
                     );
                     continue;
                 };
+                if matches!(policy, SearchPolicy::Bounded) {
+                    admission_checks += 1;
+                }
                 if !filter(memory_id) {
                     continue;
                 }
@@ -184,8 +219,18 @@ impl HnswIndex {
             if results.len() >= k {
                 break;
             }
-            let fetch_saturated = fetch_k >= total_nodes;
-            let ef_saturated = ef_eff >= self.params.ef_search_max;
+            let fetch_saturated = fetch_k == window_limit;
+            if fetch_saturated && matches!(policy, SearchPolicy::Bounded) {
+                tracing::debug!(
+                    requested_k = k,
+                    returned = results.len(),
+                    window = fetch_k,
+                    admission_checks,
+                    "hnsw scoped search exhausted its candidate window"
+                );
+                break;
+            }
+            let ef_saturated = ef_eff >= beam_limit;
             if fetch_saturated && ef_saturated {
                 tracing::debug!(
                     requested_k = k,
@@ -195,10 +240,15 @@ impl HnswIndex {
                 break;
             }
             if !fetch_saturated {
-                fetch_multiplier = fetch_multiplier.saturating_mul(2);
+                let doubled = fetch_k.saturating_mul(2);
+                // All passes before the ceiling sum to at most one ceiling.
+                fetch_k = match policy {
+                    SearchPolicy::Bounded if doubled > window_limit / 2 => window_limit,
+                    _ => doubled.min(window_limit),
+                };
             }
             if !ef_saturated {
-                ef = ef.saturating_mul(2).min(self.params.ef_search_max);
+                ef = ef.saturating_mul(2).min(beam_limit);
             }
         }
 
