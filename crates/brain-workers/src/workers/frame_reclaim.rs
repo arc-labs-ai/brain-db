@@ -1028,6 +1028,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cycle_recovers_unpublished_successor_without_vector_write() {
+        use brain_storage::frames::segment::VectorSegment;
+
+        let (_dir, fx) = fixture();
+        let space = SpaceId::new();
+        let (writer, ctx, store, paths) = context(fx, space);
+        let namespace = ctx.ops.executor.caller_namespace;
+        for n in 1..=2 {
+            write_memory(&writer, namespace, space, n).await;
+        }
+        let forgotten = pointer(&store, 1);
+        let segment = VectorSegment::open_read_only(&paths, space, forgotten.segment).unwrap();
+        let (_, seal) = segment.read_at(forgotten.frame_offset).unwrap();
+        drop(segment);
+        forget_memory(&writer, namespace, space, 1).await;
+
+        let tip = read_tip(&paths).unwrap();
+        let successor = tip.sequence.checked_add(1).unwrap();
+        let staged = b"unpublished replacement bytes";
+        std::fs::write(paths.vector_segment(successor), staged).unwrap();
+
+        let worker = bounded_worker(writer, 1);
+        finish_space(&worker, &ctx, (namespace, space)).await;
+        assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 0);
+        assert!(!paths.vector_segment(forgotten.segment).exists());
+        for entry in std::fs::read_dir(paths.vectors()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("vec") {
+                let bytes = std::fs::read(path).unwrap();
+                assert!(!bytes.windows(staged.len()).any(|window| window == staged));
+                assert!(!bytes.windows(seal.len()).any(|window| window == seal));
+            }
+        }
+        assert_vector(&store, namespace, space, &paths, 2);
+    }
+
+    #[tokio::test]
     async fn bounded_cycles_finish_and_preserve_every_vector() {
         let (_dir, fx) = fixture();
         let space = SpaceId::new();

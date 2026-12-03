@@ -24,6 +24,7 @@ use crate::{
 };
 
 const CLASS: &str = "memory_embedding";
+const RETIREMENT_BUDGET: u64 = 64;
 
 /// A live row's id, the pointer naming where its vector sits, and the key
 /// that sealed the frame holding it.
@@ -123,8 +124,8 @@ pub struct ReclaimReport {
     pub compaction: CompactionReport,
     /// Segment sequences whose files were actually retired during this pass.
     pub segments_retired: Vec<u64>,
-    /// Segments superseded during this pass, retained for readers of old pointers.
-    /// A later pass may retire them once they are unreferenced at pass entry.
+    /// Superseded segments encountered in this pass's retirement page and
+    /// retained for readers of old pointers. Further work is tracked by `next_batch`.
     pub segments_superseded_pending_retirement: Vec<u64>,
     /// Published tip sequence; zero is unspecified when the ceiling is zero.
     pub active_sequence: u64,
@@ -148,6 +149,8 @@ pub enum ReclaimError {
     Commit(#[from] redb::CommitError),
     #[error("no vector segment sequence remains above {0}")]
     SequenceExhausted(u64),
+    #[error("unpublished vector segment {0} has indexed placements")]
+    ReferencedSuccessor(u64),
 }
 
 struct Group {
@@ -194,20 +197,22 @@ struct Group {
 /// this pass does not provide that guarantee.
 ///
 /// The replacement is durable before its tip, and the tip before one atomic
-/// pointer commit. Retirement removes only segments below the tip that were
+/// pointer commit. Below the tip, retirement removes only segments that were
 /// already unreferenced at pass entry and remain unreferenced after publication.
 /// Segments superseded by this pass remain on disk pending a later pass.
-/// No crash state produced by this pass makes `FrameAppender::open` refuse the
-/// space: unpublished replacements above the tip are retired on open; published
-/// replacements preserve old pointer targets until a subsequent pass relocates
-/// them. No separate boot-time reconciliation is required.
+/// Published replacements preserve old pointer targets until a subsequent pass
+/// relocates them.
 ///
-/// A failed publication or commit can leave a replacement for the next pass.
-/// After any such error the caller must reopen its appender. A successful clean
-/// retry preserves the tip and active bytes and retires any obsolete segments.
-/// Each retirement phase syncs the vector directory when present, including
-/// when the scan finds no obsolete segments. This retries any failed directory
-/// sync after an earlier unlink. A sync error fails the pass.
+/// Reclaim recovers an unpublished replacement at the checked successor of the
+/// published tip without opening an appender. It retires the successor only if
+/// it is a regular file with no indexed placements. A removed successor counts
+/// toward the retirement budget and its sequence is available for allocation.
+/// Each retirement phase checks a bounded page of sequence positions and
+/// syncs the vector directory when present, including pages with no unlinks.
+/// A sync error fails the pass without returning retirement progress.
+///
+/// Each call starts a fresh retirement sweep. To continue, pass the returned
+/// `next_batch` to [`reclaim_memory_frames_bounded`].
 pub fn reclaim_memory_frames(
     db: &MetadataDb,
     scope: RowScope,
@@ -241,6 +246,7 @@ fn reclaim_with_hook(
 pub struct ReclaimCursor {
     through_segment: u64,
     segment: Option<u64>,
+    retire_from: u64,
     offset: u64,
     frame_index: u64,
     refused: bool,
@@ -252,10 +258,25 @@ impl ReclaimCursor {
         Ok(Self {
             through_segment,
             segment: placements.first_segment(0, through_segment)?,
+            retire_from: 0,
             offset: SEGMENT_HEADER_BYTES as u64,
             frame_index: 0,
             refused: false,
         })
+    }
+
+    fn revisit_retirement(&mut self, sequence: u64) {
+        self.retire_from = self.retire_from.min(sequence);
+    }
+
+    fn advance_retirement(&mut self, next: u64) {
+        self.retire_from = next;
+    }
+
+    fn finish_page(self, active: u64, report: &mut ReclaimReport) {
+        report.space_complete =
+            self.segment.is_none() && !self.refused && self.retire_from == active;
+        report.next_batch = (!report.space_complete).then_some(self);
     }
 
     fn advance_segment(
@@ -569,29 +590,38 @@ fn reclaim_pass(
         })
     };
     let placements = PlacementReader::open(&snapshot, scope)?;
-    let sequences = sequences(paths)?;
-    if !(sequences.is_empty() && tip == Tip::empty()) && !sequences.contains(&tip.sequence) {
-        return Err(PipelineError::MissingActiveSegment {
-            sequence: tip.sequence,
-            highest: sequences.last().copied(),
+    let active_path = paths.vector_segment(tip.sequence);
+    let active_len = match fs::symlink_metadata(&active_path) {
+        Ok(metadata) if metadata.is_file() => Some(metadata.len()),
+        Ok(_) => return Err(PipelineError::InvalidSegmentFile { path: active_path }.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && tip == Tip::empty() => None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(PipelineError::MissingActiveSegment {
+                sequence: tip.sequence,
+                highest: None,
+            }
+            .into());
         }
-        .into());
-    }
+        Err(error) => return Err(error.into()),
+    };
     let mut cursor = match cursor {
         Some(cursor) => cursor,
         None => ReclaimCursor::start(&placements)?,
     };
+    let source_at_entry = cursor.segment;
     let batch = match read_batch(paths, scope, tip, &placements, &mut cursor, frame_ceiling)? {
         Ok(batch) => batch,
         Err(report) => return uncertified(report),
     };
+    if let Some(sequence) = source_at_entry.filter(|_| source_at_entry != cursor.segment) {
+        cursor.revisit_retirement(sequence);
+    }
     let mut report = ReclaimReport {
         active_sequence: tip.sequence,
         frames_examined: batch.examined,
         frames_dropped_unopened: batch.dropped,
         dead_frame_sealed_bytes_omitted_from_replacement: batch.dead_bytes,
         restart_required: cursor.refused,
-        next_batch: Some(cursor.clone()),
         ..Default::default()
     };
     let mut pointers = BTreeMap::new();
@@ -742,32 +772,44 @@ fn reclaim_pass(
     let any_referenced = last_referenced.is_some();
     let located_on_active =
         first_referenced == Some(tip.sequence) && last_referenced == Some(tip.sequence);
-    let empty_active = tip.frames == 0
-        && match fs::metadata(paths.vector_segment(tip.sequence)) {
-            Ok(metadata) => metadata.len() == SEGMENT_HEADER_BYTES as u64,
-            Err(error) if error.kind() == io::ErrorKind::NotFound && sequences.is_empty() => true,
+    let successor = tip.sequence.checked_add(1);
+    if let Some(sequence) = successor {
+        let path = paths.vector_segment(sequence);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                if placements.first_segment(sequence, sequence)?.is_some() {
+                    return Err(ReclaimError::ReferencedSuccessor(sequence));
+                }
+                if VectorSegment::retire(paths, scope.space(), sequence)? {
+                    report.segments_retired.push(sequence);
+                }
+            }
+            Ok(_) => return Err(PipelineError::InvalidSegmentFile { path }.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
-        };
+        }
+    }
+    let empty_active =
+        tip.frames == 0 && active_len.is_none_or(|length| length == SEGMENT_HEADER_BYTES as u64);
     let clean = cursor.segment.is_none()
         && (any_referenced || empty_active)
-        && sequences.iter().all(|&s| s <= tip.sequence)
         && (batch.examined == 0
             || (located_on_active
                 && (!any_referenced || selected_segments.contains(&tip.sequence))
                 && report.frames_dropped_unopened == 0
                 && groups.iter().all(|group| group.bodies == group.rewritten)));
     if clean {
-        let retained = retained_segments(&placements, &sequences, tip.sequence, cursor.segment)?;
         report.compaction = CompactionReport::default();
-        retire_below(
+        let next = retire_page(
             paths,
-            &sequences,
+            &placements,
+            &cursor,
             tip.sequence,
-            &retained,
             &BTreeSet::new(),
             &mut report,
             sync_directory,
         )?;
+        cursor.advance_retirement(next);
         let observed = if matches!(watch, WatchMode::Track) && !cursor.refused {
             let observed = SweepSnapshot::arm(&wtxn, scope, paths, tip)?;
             wtxn.commit()?;
@@ -775,10 +817,7 @@ fn reclaim_pass(
         } else {
             None
         };
-        report.space_complete = cursor.segment.is_none() && !cursor.refused;
-        if report.space_complete {
-            report.next_batch = None;
-        }
+        cursor.finish_page(tip.sequence, &mut report);
         return Ok(BatchOutcome {
             report,
             snapshot: observed,
@@ -786,14 +825,7 @@ fn reclaim_pass(
     }
     drop(placements);
     drop(snapshot);
-    let highest = sequences
-        .last()
-        .copied()
-        .unwrap_or(tip.sequence)
-        .max(tip.sequence);
-    let sequence = highest
-        .checked_add(1)
-        .ok_or(ReclaimError::SequenceExhausted(highest))?;
+    let sequence = successor.ok_or(ReclaimError::SequenceExhausted(tip.sequence))?;
     let mut replacement = VectorSegment::create_exclusive(paths, scope.space(), sequence)?;
     let mut updated = Vec::new();
     let mut replacement_tip = Tip {
@@ -848,22 +880,20 @@ fn reclaim_pass(
     report.frames_rewritten = report.compaction.frames_read;
     let snapshot = db.read_txn()?;
     let placements = PlacementReader::open(&snapshot, scope)?;
-    let retained = retained_segments(&placements, &sequences, sequence, cursor.segment)?;
-    retire_below(
+    if let Some(&source) = selected_segments.first() {
+        cursor.revisit_retirement(source);
+    }
+    let next = retire_page(
         paths,
-        &sequences,
+        &placements,
+        &cursor,
         sequence,
-        &retained,
         &selected_segments,
         &mut report,
         sync_directory,
     )?;
-    report.space_complete = cursor.segment.is_none()
-        && !cursor.refused
-        && report.segments_superseded_pending_retirement.is_empty();
-    if report.space_complete {
-        report.next_batch = None;
-    }
+    cursor.advance_retirement(next);
+    cursor.finish_page(sequence, &mut report);
     Ok(BatchOutcome {
         report,
         snapshot: observed,
@@ -1070,21 +1100,6 @@ fn read_batch(
     Ok(Ok(batch))
 }
 
-fn retained_segments(
-    placements: &PlacementReader<'_>,
-    sequences: &[u64],
-    active: u64,
-    current: Option<u64>,
-) -> Result<BTreeSet<u64>, VectorPointerOpError> {
-    let mut retained = BTreeSet::new();
-    for &sequence in sequences.iter().take_while(|&&sequence| sequence < active) {
-        if current == Some(sequence) || placements.first_segment(sequence, sequence)?.is_some() {
-            retained.insert(sequence);
-        }
-    }
-    Ok(retained)
-}
-
 fn refused(
     tip: Tip,
     pointer: VectorPointer,
@@ -1113,25 +1128,40 @@ fn add_report(total: &mut CompactionReport, next: CompactionReport) {
     total.bytes_reclaimed += next.bytes_reclaimed;
 }
 
-fn retire_below(
+fn retire_page(
     paths: &SpacePaths,
-    sequences: &[u64],
+    placements: &PlacementReader<'_>,
+    cursor: &ReclaimCursor,
     active: u64,
-    referenced: &BTreeSet<u64>,
     superseded: &BTreeSet<u64>,
     report: &mut ReclaimReport,
     sync_directory: fn(&fs::File) -> io::Result<()>,
-) -> Result<(), ReclaimError> {
+) -> Result<u64, ReclaimError> {
+    let start = cursor.retire_from.min(active);
     let retired_before = report.segments_retired.len();
-    for &sequence in sequences {
-        if sequence >= active || referenced.contains(&sequence) {
+    let remaining = RETIREMENT_BUDGET - retired_before as u64;
+    let end = start.saturating_add(remaining).min(active);
+    let mut next = end;
+    for sequence in start..end {
+        if cursor.segment == Some(sequence) {
+            continue;
+        }
+        let path = paths.vector_segment(sequence);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(PipelineError::InvalidSegmentFile { path }.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(SegmentError::from(error).into()),
+        }
+        if placements.first_segment(sequence, sequence)?.is_some() {
             continue;
         }
         if superseded.contains(&sequence) {
+            next = next.min(sequence);
             report.segments_superseded_pending_retirement.push(sequence);
             continue;
         }
-        match fs::remove_file(paths.vector_segment(sequence)) {
+        match fs::remove_file(path) {
             Ok(()) => report.segments_retired.push(sequence),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(SegmentError::from(error).into()),
@@ -1145,9 +1175,10 @@ fn retire_below(
                 && report.segments_retired.len() == retired_before => {}
         Err(error) => return Err(SegmentError::from(error).into()),
     }
-    Ok(())
+    Ok(next)
 }
 
+#[cfg(test)]
 fn sequences(paths: &SpacePaths) -> Result<Vec<u64>, ReclaimError> {
     let entries = match fs::read_dir(paths.vectors()) {
         Ok(entries) => entries,
@@ -2157,19 +2188,23 @@ mod tests {
         write_tip(&f.paths, tip).unwrap();
         let live_bytes = fs::read(f.paths.vector_segment(0)).unwrap();
         let tip_bytes = fs::read(f.paths.vector_segment(2)).unwrap();
+        let snapshot = f.db.read_txn().unwrap();
+        let placements = PlacementReader::open(&snapshot, f.scope).unwrap();
+        let mut cursor = ReclaimCursor::start(&placements).unwrap();
+        cursor.segment = None;
         for pass in 0..2 {
-            let referenced = BTreeSet::from([f.pointer(1).unwrap().segment]);
             let mut report = ReclaimReport::default();
-            retire_below(
+            let next = retire_page(
                 &f.paths,
-                &sequences(&f.paths).unwrap(),
+                &placements,
+                &cursor,
                 tip.sequence,
-                &referenced,
                 &BTreeSet::new(),
                 &mut report,
                 fs::File::sync_all,
             )
             .unwrap();
+            assert_eq!(next, tip.sequence);
             assert_eq!(
                 report.segments_retired,
                 if pass == 0 { vec![1] } else { vec![] }
@@ -2478,18 +2513,87 @@ mod tests {
     }
 
     #[test]
-    fn replacement_sequence_exceeds_unpublished_files_without_opening_them() {
+    fn reclaim_recovers_unpublished_successor_without_appender_open() {
         let f = Fixture::new();
-        f.add_frame(None, &[1, 2]);
+        f.add_frame(None, &[1]);
+        let forgotten = f.add_frame(None, &[2]);
         f.forget(2, true);
-        fs::write(f.paths.vector_segment(7), b"incomplete crashed replacement").unwrap();
+        let tip = read_tip(&f.paths).unwrap();
+        let pointer = f.pointer(1);
+        let successor = tip.sequence.checked_add(1).unwrap();
+        f.crash(Stage::ReplacementSynced);
+        assert_eq!(read_tip(&f.paths).unwrap(), tip);
+        assert_eq!(f.pointer(1), pointer);
+        let segment = VectorSegment::open_read_only(&f.paths, f.scope.space(), successor).unwrap();
+        let (_, orphan) = segment.read_at(SEGMENT_HEADER_BYTES as u64).unwrap();
+        drop(segment);
+
         let report = f.reclaim();
-        assert_eq!(report.active_sequence, 8);
-        assert_eq!(report.segments_retired, vec![7]);
-        assert_eq!(report.segments_superseded_pending_retirement, vec![0]);
-        assert_eq!(sequences(&f.paths).unwrap(), vec![0, 8]);
+        assert_eq!(report.active_sequence, successor);
+        assert_eq!(report.segments_retired, vec![successor]);
+        assert_eq!(
+            report.segments_superseded_pending_retirement,
+            vec![tip.sequence]
+        );
+        f.assert_seal_absent(&orphan);
+        assert_eq!(f.reclaim().segments_retired, vec![tip.sequence]);
+        f.assert_seal_absent(&forgotten);
         f.assert_vector(1);
-        f.reopen_appender();
+    }
+
+    #[test]
+    fn retirement_budget_counts_existing_files_and_sequence_gaps() {
+        for dense in [false, true] {
+            let f = Fixture::new();
+            let active = 2 * RETIREMENT_BUDGET;
+            for sequence in 0..=active {
+                if dense || sequence == RETIREMENT_BUDGET || sequence == active {
+                    drop(
+                        VectorSegment::create_exclusive(&f.paths, f.scope.space(), sequence)
+                            .unwrap(),
+                    );
+                }
+            }
+            let tip = Tip {
+                sequence: active,
+                frames: 0,
+                rows: 0,
+            };
+            write_tip(&f.paths, tip).unwrap();
+            let active_path = f.paths.vector_segment(active);
+            let active_bytes = fs::read(&active_path).unwrap();
+
+            let first = f.batch(1, None);
+            assert_eq!(first.frames_examined, 0);
+            assert!(!first.space_complete);
+            assert_eq!(
+                first.segments_retired,
+                if dense {
+                    (0..RETIREMENT_BUDGET).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                }
+            );
+            let cursor = first.next_batch.unwrap();
+            assert_eq!(cursor.retire_from, RETIREMENT_BUDGET);
+            assert!(f.paths.vector_segment(RETIREMENT_BUDGET).exists());
+
+            let second = f.batch(1, Some(cursor));
+            assert_eq!(second.frames_examined, 0);
+            assert!(second.space_complete);
+            assert!(second.next_batch.is_none());
+            assert_eq!(
+                second.segments_retired,
+                if dense {
+                    (RETIREMENT_BUDGET..active).collect::<Vec<_>>()
+                } else {
+                    vec![RETIREMENT_BUDGET]
+                }
+            );
+            assert_eq!(sequences(&f.paths).unwrap(), vec![active]);
+            assert_eq!(read_tip(&f.paths).unwrap(), tip);
+            assert_eq!(fs::read(active_path).unwrap(), active_bytes);
+        }
     }
 
     #[test]
