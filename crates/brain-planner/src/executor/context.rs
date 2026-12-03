@@ -206,9 +206,8 @@ pub type SharedMetadataDb = Arc<MetadataDb>;
 pub struct NamespaceStores {
     shared: SharedMetadataDb,
     per_namespace: Arc<std::sync::RwLock<BTreeMap<brain_core::NamespaceId, OpenNamespaceStore>>>,
-    /// The shard root. Every per-namespace path derives from it through
-    /// `brain_storage`'s layout, which owns the on-disk shape.
-    shard_root: std::path::PathBuf,
+    catalog: Arc<brain_storage::NamespaceCatalog>,
+    open: Arc<std::sync::Mutex<()>>,
     /// What supplies each namespace's key sources, injected by whoever holds
     /// the deployment key material.
     ///
@@ -231,7 +230,7 @@ struct OpenNamespaceStore {
 impl std::fmt::Debug for NamespaceStores {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NamespaceStores")
-            .field("shard_root", &self.shard_root)
+            .field("shard_root", &self.catalog.shard_root())
             .field(
                 "open_namespaces",
                 &self.per_namespace.read().map(|m| m.len()).ok(),
@@ -245,14 +244,63 @@ impl NamespaceStores {
     /// `shared` keeps the namespace registry and anything else a boot must read
     /// before it knows which namespaces exist; `shard_root` is the shard
     /// directory whose per-namespace layout `brain_storage` defines.
+    ///
+    /// # Panics
+    /// If the registry cannot be read or the shard catalog cannot be reconciled.
     #[must_use]
     pub fn new(shared: SharedMetadataDb, shard_root: std::path::PathBuf) -> Self {
+        Self::try_new(shared, &shard_root).unwrap_or_else(|error| {
+            panic!(
+                "reconcile namespace catalog at {}: {error}",
+                shard_root.display()
+            )
+        })
+    }
+
+    /// Resolve the registry and its durable catalog before opening tenant stores.
+    pub fn try_new(
+        shared: SharedMetadataDb,
+        shard_root: &std::path::Path,
+    ) -> std::io::Result<Self> {
+        use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
+        use redb::ReadableTable;
+
+        let registry = {
+            let txn = shared.read_txn().map_err(std::io::Error::other)?;
+            let table = txn
+                .open_table(NAMESPACE_BY_NAME_TABLE)
+                .map_err(std::io::Error::other)?;
+            let mut registry = Vec::new();
+            for row in table.iter().map_err(std::io::Error::other)? {
+                let (name, id) = row.map_err(std::io::Error::other)?;
+                registry.push((id.value(), name.value().to_owned()));
+            }
+            registry
+        };
+        let catalog = brain_storage::NamespaceCatalog::reconcile(shard_root, &registry)
+            .map_err(std::io::Error::other)?;
+        Ok(Self::from_catalog(shared, catalog))
+    }
+
+    /// Build the store resolver over the shard's reconciled catalog.
+    #[must_use]
+    pub fn from_catalog(
+        shared: SharedMetadataDb,
+        catalog: Arc<brain_storage::NamespaceCatalog>,
+    ) -> Self {
         Self {
             shared,
             per_namespace: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
-            shard_root,
+            catalog,
+            open: Arc::new(std::sync::Mutex::new(())),
             keys: None,
         }
+    }
+
+    /// The catalog shared by all stores on this shard.
+    #[must_use]
+    pub fn catalog(&self) -> &Arc<brain_storage::NamespaceCatalog> {
+        &self.catalog
     }
 
     /// Inject what supplies each namespace's key sources. Called once, by
@@ -302,21 +350,19 @@ impl NamespaceStores {
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
-        if let Ok(map) = self.per_namespace.read() {
-            if let Some(found) = map.get(&namespace) {
-                return Ok(Arc::clone(&found.store));
-            }
+        if let Some(store) = self.open_store(namespace) {
+            return Ok(store);
         }
-        // An authenticated namespace always has a store. Its directory is
-        // named by the address the shard's catalog holds for it, allocated
-        // here when this namespace has never had one, so a context that never
-        // ran a namespace intern is not a special case and the call is
-        // idempotent. This is not a fallback: a freshly created store holds no
-        // rows, so it can never answer with another tenant's data, and an
-        // address is allocated once and never reallocated, so a namespace that
-        // already holds rows is never handed a second, empty directory.
-        let paths = brain_storage::NamespacePaths::resolve(&self.shard_root, namespace)?;
-        let _ = brain_storage::ensure_namespace_dirs_at(&paths);
+        let _guard = self
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(store) = self.open_store(namespace) {
+            return Ok(store);
+        }
+        let paths = self.catalog.resolve(namespace)?;
+        brain_storage::ensure_namespace_dirs_at(&paths)
+            .map_err(brain_storage::NamespaceCatalogError::from)?;
         let path = paths.metadata_db();
         let mut db = brain_metadata::MetadataDb::open(&path)?;
         // §2's `aids.cache`, beside the row store it was taken out of. Opened
@@ -373,7 +419,17 @@ impl NamespaceStores {
             .per_namespace
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(Arc::clone(&map.entry(namespace).or_insert(opened).store))
+        let store = Arc::clone(&opened.store);
+        map.insert(namespace, opened);
+        Ok(store)
+    }
+
+    fn open_store(&self, namespace: brain_core::NamespaceId) -> Option<SharedMetadataDb> {
+        self.per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&namespace)
+            .map(|opened| Arc::clone(&opened.store))
     }
 
     /// The directory `namespace` owns on this shard, and the address that
@@ -392,10 +448,15 @@ impl NamespaceStores {
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<brain_storage::NamespacePaths, brain_metadata::MetadataDbError> {
-        Ok(brain_storage::NamespacePaths::resolve(
-            &self.shard_root,
-            namespace,
-        )?)
+        if let Some(opened) = self
+            .per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&namespace)
+        {
+            return Ok(opened.paths.clone());
+        }
+        Ok(self.catalog.resolve(namespace)?)
     }
 
     /// The shard-level store: the namespace registry and anything else that
@@ -405,43 +466,38 @@ impl NamespaceStores {
         &self.shared
     }
 
-    /// Every store a background sweep must visit — one per namespace the
-    /// shard's catalog names whose directory is on disk.
-    ///
-    /// Unlike [`Self::get`] this is best-effort: a store that will not open is
-    /// logged and skipped, because a background sweep that aborts entirely on
-    /// one tenant's storage fault is worse than one that misses a pass. Skipping
-    /// is safe in a way falling back never is — it reads no one else's rows.
+    /// The stores open on this shard, in namespace ID order.
     pub fn sweep_targets(&self) -> Vec<SharedMetadataDb> {
-        self.sweep_namespaces()
-            .into_iter()
-            .map(|(_, store)| store)
+        self.per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(|opened| Arc::clone(&opened.store))
             .collect()
     }
 
-    /// Every store a background sweep must visit, each with the namespace that
-    /// owns it.
-    ///
-    /// A caller that must address a namespace's own derived structures — its
-    /// lexical indexes — needs the id as well as the store, and the directory
-    /// scan that finds them is defined here once:
-    /// [`Self::sweep_targets`] is this list with the ids dropped.
-    ///
-    /// Best-effort, for the reason stated on [`Self::sweep_targets`]: a store
-    /// that will not open is logged and skipped, which reads no one else's
-    /// rows.
+    /// The stores open on this shard and the namespaces that own them.
     pub fn sweep_namespaces(&self) -> Vec<(brain_core::NamespaceId, SharedMetadataDb)> {
-        self.sweep_namespace_stores(|namespace| match self.get(namespace) {
-            Ok(store) => Some(store),
-            Err(error) => {
-                tracing::warn!(
-                    namespace = namespace.raw(),
-                    %error,
-                    "namespace store unopenable; sweep skips it this pass",
-                );
-                None
-            }
-        })
+        self.per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(&namespace, opened)| (namespace, Arc::clone(&opened.store)))
+            .collect()
+    }
+
+    /// Cataloged namespaces whose stores have yet to open.
+    pub fn unopened(&self) -> Vec<brain_core::NamespaceId> {
+        let stores = self
+            .per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.catalog
+            .snapshot()
+            .keys()
+            .copied()
+            .filter(|namespace| !stores.contains_key(namespace))
+            .collect()
     }
 
     /// Upper namespace ID among the stores published on this shard.
@@ -479,39 +535,6 @@ impl NamespaceStores {
             .map(|(&namespace, opened)| {
                 (namespace, Arc::clone(&opened.store), opened.paths.clone())
             })
-    }
-
-    fn sweep_namespace_stores(
-        &self,
-        mut lookup: impl FnMut(brain_core::NamespaceId) -> Option<SharedMetadataDb>,
-    ) -> Vec<(brain_core::NamespaceId, SharedMetadataDb)> {
-        let ns_root = brain_storage::ShardPaths::at(&self.shard_root).ns_root();
-        // The catalog is what maps a directory back to the namespace that owns
-        // it: a directory is named by an address, and the interned id is not
-        // recoverable from that name. A sweep with no catalog visits nothing
-        // rather than guessing.
-        let catalog = match brain_storage::load_catalog(&self.shard_root) {
-            Ok(entries) => entries,
-            Err(error) => {
-                tracing::warn!(
-                    ns_root = %ns_root.display(),
-                    %error,
-                    "namespace catalog unreadable; sweep visits nothing this pass",
-                );
-                return Vec::new();
-            }
-        };
-        let mut targets = Vec::new();
-        for entry in catalog {
-            if !ns_root.join(entry.uuid.to_string()).is_dir() {
-                continue;
-            };
-            let namespace = brain_core::NamespaceId::from(entry.id);
-            if let Some(store) = lookup(namespace) {
-                targets.push((namespace, store));
-            }
-        }
-        targets
     }
 }
 
@@ -809,9 +832,6 @@ mod namespace_stores_tests {
             }
             wtxn.commit().expect("registry commit");
         }
-        for id in &ids {
-            brain_storage::ensure_namespace_dirs(dir.path(), *id).expect("ns dirs");
-        }
         let stores = NamespaceStores::new(Arc::clone(&shared), dir.path().to_path_buf());
         (dir, stores, shared, ids)
     }
@@ -884,7 +904,7 @@ mod namespace_stores_tests {
             }
         }
 
-        let (dir, stores, _shared, ids) = shard(&["acme", "globex"]);
+        let (_dir, stores, _shared, ids) = shard(&["acme", "globex"]);
         let recorder = Arc::new(Recording::default());
         let stores = stores.with_key_sources(Arc::clone(&recorder) as Arc<dyn NamespaceKeySources>);
 
@@ -901,7 +921,8 @@ mod namespace_stores_tests {
         let expected: Vec<String> = ids
             .iter()
             .map(|id| {
-                brain_storage::NamespacePaths::resolve(dir.path(), *id)
+                stores
+                    .namespace_paths(*id)
                     .expect("address")
                     .uuid()
                     .to_string()
@@ -1024,18 +1045,47 @@ mod namespace_stores_tests {
         assert!(!Arc::ptr_eq(&tenant, &shared));
     }
 
-    /// A sweep visits every namespace on disk.
     #[test]
-    fn a_sweep_visits_every_namespace() {
-        let (_dir, stores, shared, _ids) = shard(&["acme", "globex", "initech"]);
+    fn a_sweep_uses_only_open_stores_even_without_the_catalog_file() {
+        let (dir, stores, shared, ids) = shard(&["acme", "globex", "initech"]);
+        let opened = stores.get(ids[0]).unwrap();
         let targets = stores.sweep_targets();
-        assert_eq!(targets.len(), 3, "one target per namespace directory");
-        for target in &targets {
-            assert!(
-                !Arc::ptr_eq(target, &shared),
-                "a sweep must visit tenant stores, not the shard store"
-            );
-        }
+        assert_eq!(targets.len(), 1);
+        assert!(Arc::ptr_eq(&targets[0], &opened));
+        assert_eq!(stores.unopened(), [NamespaceId::SYSTEM, ids[1], ids[2]]);
+
+        let second = stores.get(ids[1]).unwrap();
+        let system = stores.get(NamespaceId::SYSTEM).unwrap();
+        let catalog = brain_storage::ShardPaths::at(dir.path()).namespace_catalog();
+        std::fs::remove_file(catalog).unwrap();
+        let targets = stores.sweep_targets();
+        assert_eq!(targets.len(), 3);
+        assert!(Arc::ptr_eq(&targets[0], &system));
+        assert!(Arc::ptr_eq(&targets[1], &opened));
+        assert!(Arc::ptr_eq(&targets[2], &second));
+        assert!(targets.iter().all(|target| !Arc::ptr_eq(target, &shared)));
+    }
+
+    #[test]
+    fn concurrent_first_access_returns_the_same_store() {
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
+        let namespace = ids[0];
+        let start = std::sync::Barrier::new(4);
+        let opened = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        stores.get(namespace).unwrap()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(opened.iter().all(|store| Arc::ptr_eq(store, &opened[0])));
     }
 
     #[test]

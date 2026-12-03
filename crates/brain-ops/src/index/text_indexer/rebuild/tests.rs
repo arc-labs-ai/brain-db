@@ -33,7 +33,10 @@ const PERSON_TYPE: &str = "brain:Person";
 const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
 
 fn lexical_dirs(dir: &TempDir) -> crate::index::text_indexer::ShardLexicalDirs {
-    crate::index::text_indexer::ShardLexicalDirs::new(dir.path())
+    let catalog =
+        brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
+            .expect("reconcile fresh shard catalog");
+    crate::index::text_indexer::ShardLexicalDirs::from_catalog(catalog)
 }
 
 fn path_with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {

@@ -412,7 +412,9 @@ mod tests {
     use brain_crypto::{generate_kek, KeyRing};
     use brain_llm::embedding::transport::{EmbedHttpFuture, EmbedHttpRequest, EmbedHttpResponse};
     use brain_llm::embedding::{VectorSpaceReference, IDENTITY_PROBE_INPUTS};
-    use brain_metadata::llm_credential::{CredentialWrite, ShardNamespaceDirectory};
+    use brain_metadata::llm_credential::CredentialWrite;
+
+    use crate::shard::credential_resolver::LiveCredentialDirectory;
     use brain_metadata::tables::scope::{DeclScope, SPACE_BASE};
 
     const NS: &str = "acme";
@@ -546,11 +548,13 @@ mod tests {
             }
             wtxn.commit().expect("commit");
         }
+        let stores =
+            brain_planner::executor::context::NamespaceStores::new(shard, dir.path().to_path_buf());
         Arc::new(LlmCredentialAccess::new(
             Arc::new(ring),
-            Arc::new(ShardNamespaceDirectory::new(
-                shard,
-                dir.path().to_path_buf(),
+            Arc::new(LiveCredentialDirectory::new(
+                stores.shared().clone(),
+                stores.catalog().clone(),
             )),
         ))
     }

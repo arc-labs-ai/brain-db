@@ -18,7 +18,6 @@ use brain_core::SpaceId;
 use brain_metadata::api_keys::bits as perm_bits;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
-use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
@@ -826,54 +825,12 @@ pub fn build_per_request_ctx(
                         .map_err(|e| OpError::Internal(format!("namespace intern: {e}")))?;
                 wtxn.commit()
                     .map_err(|e| OpError::Internal(format!("namespace intern commit: {e}")))?;
-                // The redb commit is the authority.  Only after it succeeds
-                // may the best-effort cache name this namespace; a catalog
-                // failure must never turn a committed namespace into an API
-                // failure or make the store appear inconsistent.
-                // Shard store again: this asks the database for its own path to
-                // locate the shard root for the namespace catalog. A
-                // per-namespace handle would answer with the wrong directory.
-                if let Some(shard_root) = owned.executor.stores.shared().path().parent() {
-                    // The catalog is where this namespace's directory gets its
-                    // name: an address is allocated the first time the
-                    // namespace is reconciled or a path is built for it, and
-                    // never reallocated. Reconciling here keeps the committed
-                    // registry and the addresses in one file, so a boot does
-                    // not have to be the first thing that names this tenant's
-                    // directory.
-                    let registry =
-                        owned
-                            .executor
-                            .stores
-                            .shared()
-                            .read_txn()
-                            .ok()
-                            .and_then(|rtxn| {
-                                rtxn.open_table(
-                                    brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE,
-                                )
-                                .ok()
-                                .and_then(|table| {
-                                    table.iter().ok().map(|rows| {
-                                        rows.filter_map(Result::ok)
-                                            .map(|(name, id)| (id.value(), name.value().to_owned()))
-                                            .collect::<Vec<_>>()
-                                    })
-                                })
-                            });
-                    if let Some(registry) = registry {
-                        if let Err(error) = brain_storage::reconcile_catalog(shard_root, &registry)
-                        {
-                            tracing::warn!(%error, "namespace catalog update failed after metadata commit");
-                        }
-                    } else {
-                        tracing::warn!(
-                            "namespace catalog update could not read committed metadata"
-                        );
-                    }
-                    if let Err(error) = brain_storage::ensure_namespace_dirs(shard_root, ns) {
-                        tracing::warn!(%error, "namespace catalog update failed after metadata commit");
-                    }
+                // The committed registry entry owns this name even if directory setup fails.
+                let address = owned.executor.stores.catalog().admit(ns, &caller.namespace);
+                if let Err(error) = address.and_then(|paths| {
+                    brain_storage::ensure_namespace_dirs_at(&paths).map_err(Into::into)
+                }) {
+                    tracing::warn!(%error, "namespace directory setup failed after metadata commit");
                 }
                 ns
             }

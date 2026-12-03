@@ -929,7 +929,9 @@ mod tests {
         fn namespace(&self, shard: &str, id: NamespaceId) -> NamespacePaths {
             let root = self.dir.path().join(shard);
             brain_storage::ensure_dirs(&root).expect("shard dirs");
-            let paths = NamespacePaths::resolve(&root, id).expect("namespace address");
+            let catalog =
+                brain_storage::NamespaceCatalog::reconcile(&root, &[]).expect("namespace catalog");
+            let paths = catalog.resolve(id).expect("namespace address");
             brain_storage::ensure_namespace_dirs_at(&paths).expect("namespace dirs");
             paths
         }
@@ -1536,9 +1538,11 @@ mod tests {
             acme_id, globex_id,
             "two shards hand two tenants one id, which is the premise of this test",
         );
-        let acme_paths =
-            NamespacePaths::resolve(d.dir.path().join("shard-a"), acme_id).expect("acme address");
-        let globex_paths = NamespacePaths::resolve(d.dir.path().join("shard-b"), globex_id)
+        let acme_paths = brain_storage::ShardPaths::at(d.dir.path().join("shard-a"))
+            .namespace(acme_id)
+            .expect("acme address");
+        let globex_paths = brain_storage::ShardPaths::at(d.dir.path().join("shard-b"))
+            .namespace(globex_id)
             .expect("globex address");
         assert_ne!(
             acme_paths.uuid(),
@@ -1645,10 +1649,10 @@ mod tests {
         let sources = d.sources();
         let shard_root = d.dir.path().join("shard");
         brain_storage::ensure_dirs(&shard_root).expect("shard dirs");
-        brain_storage::reconcile_catalog(&shard_root, &[(1, "acme".to_owned())])
-            .expect("first catalog");
-
-        let before = NamespacePaths::resolve(&shard_root, NamespaceId::from(1)).expect("address");
+        let catalog =
+            brain_storage::NamespaceCatalog::reconcile(&shard_root, &[(1, "acme".to_owned())])
+                .expect("first catalog");
+        let before = catalog.resolve(NamespaceId::from(1)).expect("address");
         let aad = MentionAad::new(
             RowScope::from_bytes(1, [0xAB; 16]),
             EntityId::new(),
@@ -1663,9 +1667,9 @@ mod tests {
             .seal_mention(Some(subject()), &aad, b"Priya Raman")
             .expect("seal");
 
-        brain_storage::reconcile_catalog(&shard_root, &[(1, "acme-eu".to_owned())])
+        let after = catalog
+            .admit(NamespaceId::from(1), "acme-eu")
             .expect("rename");
-        let after = NamespacePaths::resolve(&shard_root, NamespaceId::from(1)).expect("address");
         assert_eq!(before.uuid(), after.uuid(), "the address does not move");
 
         // From disk, as a restart after the rename does.

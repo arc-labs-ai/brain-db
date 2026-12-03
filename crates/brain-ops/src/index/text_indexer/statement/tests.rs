@@ -33,6 +33,8 @@ fn fresh_shard() -> (
     brain_index::IndexHandle,
 ) {
     let dir = TempDir::new().expect("tempdir");
+    brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
+        .expect("reconcile fresh shard catalog");
     let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
     let startup = NamespaceLexical::open(&dirs, NS).expect("open");
     assert!(

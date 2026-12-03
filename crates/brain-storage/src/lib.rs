@@ -61,7 +61,7 @@ pub use layout::{
     NamespacePaths, ShardPaths, NAMESPACE_CATALOG_FILE, NS_DIR,
 };
 pub use namespace_catalog::{
-    load_catalog, reconcile_catalog, resolve_or_allocate, write_catalog, NamespaceCatalogEntry,
+    load_catalog, reconcile_catalog, write_catalog, NamespaceCatalog, NamespaceCatalogEntry,
     NamespaceCatalogError, NamespaceUuid,
 };
 pub use reflink::reflink_or_copy;

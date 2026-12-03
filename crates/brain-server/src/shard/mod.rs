@@ -72,7 +72,7 @@ pub mod snapshot_manifest;
 pub mod tantivy_recovery;
 pub mod tenant_embedder;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -85,7 +85,6 @@ use brain_index::hype_hnsw::HypeHnswIndex;
 use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{HnswError, HnswIndex, IndexParams, PendingCapacity, SharedHnsw};
-use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
 use brain_metadata::tables::shard_model::{
     decide_bind, persist_binding, read_binding, BoundModel, NO_MODEL, SHARD_MODEL_TABLE,
 };
@@ -93,6 +92,7 @@ use brain_metadata::MetadataDb;
 use brain_ops::error::OpError;
 use brain_ops::subscribe::EventEnvelope;
 use brain_ops::{OpsContext, RealWriterHandle};
+use brain_planner::executor::context::NamespaceStores;
 use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 use brain_protocol::envelope::request::{ForgetMode, RequestBody};
 use brain_storage::arena::{
@@ -123,7 +123,6 @@ use self::adapters::{
 };
 use flume::{Receiver, Sender};
 use glommio::{ExecutorJoinHandle, LocalExecutorBuilder, Placement, PoolPlacement};
-use redb::ReadableTable;
 use tracing::{debug, error, info, warn, Instrument as _};
 
 // ---------------------------------------------------------------------------
@@ -1340,6 +1339,13 @@ pub enum ShardError {
     #[error("shard embedding model metadata failed: {0}")]
     EmbeddingModelStore(#[from] redb::Error),
 
+    #[error("shard {shard_id} namespace catalog activation failed: {source}")]
+    NamespaceCatalogActivation {
+        shard_id: ShardId,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("failed to create shard directory at {path}: {source}")]
     DirCreate {
         path: PathBuf,
@@ -2382,9 +2388,6 @@ struct Shard {
     /// up the replacement on that namespace's next query, so one tenant's
     /// rebuild never disturbs another's readers.
     lexical_indexes: Arc<brain_index::LexicalIndexes>,
-    /// Shard directory — the root `ns/<id>/` hangs off, which is where each
-    /// namespace's two lexical index directories live.
-    tantivy_dir: std::path::PathBuf,
     /// Shard directory — root of `ns/<id>/`, the per-namespace stores every
     /// derived-index rebuild reads its rows from.
     shard_root: std::path::PathBuf,
@@ -2994,7 +2997,9 @@ impl Shard {
         target: rebuild::RebuildTarget,
     ) -> Result<RebuildReport, String> {
         let start = std::time::Instant::now();
-        let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(&self.tantivy_dir);
+        let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(
+            self.ops.executor.stores.catalog().clone(),
+        );
         let sweep = self.tenant_stores()?;
 
         let mut entries: u64 = 0;
@@ -3377,95 +3382,86 @@ fn wal_segments_present(wal_dir: &Path) -> Result<bool, ShardError> {
     Ok(false)
 }
 
-/// Bring the shard's namespace catalog into step with the metadata store,
-/// after the shared store is open and WAL recovery has completed.
-///
-/// Two authorities, and the split is load-bearing. The metadata store decides
-/// **which namespaces exist and what they are called**: the registry is where
-/// interning commits. `namespaces.catalog` decides **where each one's bytes
-/// are**: the address a namespace's directory is named by is allocated once
-/// and recorded there and nowhere else. So this refreshes the names and
-/// allocates an address for a namespace that has never had one, and never
-/// reallocates one — which is what makes a rename move no bytes.
-///
-/// It refuses rather than rebuilding when the catalog is unreadable and `ns/`
-/// already holds directories: their addresses were recorded only there, so a
-/// rebuild would allocate fresh ones and orphan every one of them. The
-/// directories are left exactly as they are.
-///
-/// No per-namespace store is opened here.
-fn reconcile_namespace_catalog(shard_root: &Path, metadata: &MetadataDb) -> Result<(), ShardError> {
-    let registry = {
-        let rtxn = metadata
-            .read_txn()
-            .map_err(|source| ShardError::DirCreate {
-                path: shard_root.to_path_buf(),
-                source: std::io::Error::other(format!("namespace catalog read txn: {source}")),
-            })?;
-        let table =
-            rtxn.open_table(NAMESPACE_BY_NAME_TABLE)
-                .map_err(|source| ShardError::DirCreate {
-                    path: shard_root.to_path_buf(),
-                    source: std::io::Error::other(format!("namespace catalog table: {source}")),
-                })?;
-        let mut rows = table
-            .iter()
-            .map_err(|source| ShardError::DirCreate {
-                path: shard_root.to_path_buf(),
-                source: std::io::Error::other(format!("namespace catalog scan: {source}")),
-            })?
-            .map(|row| {
-                let (name, id) = row.map_err(|source| ShardError::DirCreate {
-                    path: shard_root.to_path_buf(),
-                    source: std::io::Error::other(format!("namespace catalog row: {source}")),
-                })?;
-                Ok((id.value(), name.value().to_owned()))
-            })
-            .collect::<Result<Vec<(u32, String)>, ShardError>>()?;
-        rows.sort_by_key(|(id, _)| *id);
-        rows
+/// Open the shard's catalog before WAL replay resolves a tenant store.
+fn activate_namespace_stores(
+    shard_id: ShardId,
+    shard_root: &Path,
+    metadata: SharedMetadataDb,
+) -> Result<NamespaceStores, ShardError> {
+    let activate = || -> std::io::Result<NamespaceStores> {
+        let stores = NamespaceStores::try_new(metadata, shard_root)?;
+        let entries = stores.catalog().snapshot();
+        let addressed: std::collections::HashSet<_> =
+            entries.values().map(|entry| entry.uuid).collect();
+        debug!(
+            namespaces = entries.len(),
+            "namespace catalog reconciled with the metadata store"
+        );
+        for item in std::fs::read_dir(ShardPaths::at(shard_root).ns_root())? {
+            let item = item?;
+            if !item.file_type()?.is_dir() {
+                continue;
+            }
+            let name = item.file_name();
+            let known = name
+                .to_str()
+                .and_then(brain_storage::NamespaceUuid::parse_dir_name)
+                .is_some_and(|uuid| addressed.contains(&uuid));
+            if !known {
+                warn!(path = %item.path().display(),
+                    "namespace directory names no namespace this catalog holds; preserved");
+            }
+        }
+        Ok(stores)
     };
+    activate().map_err(|source| ShardError::NamespaceCatalogActivation { shard_id, source })
+}
 
-    let reconciled = brain_storage::reconcile_catalog(shard_root, &registry).map_err(|error| {
-        ShardError::DirCreate {
-            path: ShardPaths::at(shard_root).namespace_catalog(),
-            source: std::io::Error::other(error.to_string()),
-        }
-    })?;
-    debug!(
-        namespaces = reconciled.len(),
-        "namespace catalog reconciled with the metadata store"
-    );
+#[derive(Default)]
+struct NamespaceOpenSummary {
+    opened: usize,
+    failed: usize,
+}
 
-    for entry in &reconciled {
-        brain_storage::ensure_namespace_dirs(shard_root, brain_core::NamespaceId::from(entry.id))
-            .map_err(|source| ShardError::dir_create(shard_root.to_path_buf(), source))?;
+impl NamespaceOpenSummary {
+    fn log(&self, elapsed_ms: u64) {
+        info!(
+            opened = self.opened,
+            failed = self.failed,
+            elapsed_ms,
+            "namespace stores opened"
+        );
     }
+}
 
-    let ns_root = ShardPaths::at(shard_root).ns_root();
-    for item in std::fs::read_dir(&ns_root)
-        .map_err(|source| ShardError::dir_create(ns_root.clone(), source))?
-    {
-        let item = item.map_err(|source| ShardError::dir_create(ns_root.clone(), source))?;
-        if !item
-            .file_type()
-            .map_err(|source| ShardError::dir_create(ns_root.clone(), source))?
-            .is_dir()
-        {
-            continue;
+/// Shutdown lets an in-flight open complete and stops the backlog between namespaces.
+async fn open_namespace_backlog(stores: NamespaceStores, stop: Rc<Cell<bool>>) {
+    let started = std::time::Instant::now();
+    let mut summary = NamespaceOpenSummary::default();
+    for namespace in stores.unopened() {
+        if stop.get() {
+            break;
         }
-        let name = item.file_name();
-        let addressed = name.to_str().is_some_and(|name| {
-            reconciled
-                .iter()
-                .any(|entry| entry.uuid.to_string() == name)
-        });
-        if !addressed {
-            warn!(path = %item.path().display(),
-                "namespace directory names no namespace this catalog holds; preserved");
+        let stores = stores.clone();
+        let span = tracing::Span::current();
+        let result = glommio::executor()
+            .spawn_blocking(move || span.in_scope(move || stores.get(namespace).map(drop)))
+            .await;
+        match result {
+            Ok(()) => summary.opened += 1,
+            Err(error) => {
+                summary.failed += 1;
+                warn!(
+                    namespace = %format_args!("{:08x}", namespace.raw()),
+                    %error,
+                    opened = summary.opened,
+                    failed = summary.failed,
+                    "namespace store open failed"
+                );
+            }
         }
     }
-    Ok(())
+    summary.log(started.elapsed().as_millis() as u64);
 }
 
 // ---------------------------------------------------------------------------
@@ -3955,19 +3951,15 @@ pub fn spawn_shard(
     //
     // One resolver, not two: it caches each database it opens, and a second
     // resolver over the same shard root would try to open the same file again
-    // — redb refuses that. `with_key_sources` is on the chain from `new` for
-    // the same reason, because a store already opened keyless cannot be
-    // re-keyed. It is built HERE, before WAL recovery, because recovery is the
-    // first thing that opens a tenant store and every later reader must reach
-    // the handle it opened.
+    // — redb refuses that. Key sources are attached before WAL recovery
+    // opens any tenant store.
     //
     // With no key material the resolver keys nothing, and every namespace
     // store it opens refuses every entity write and every space provisioning.
     // That is the state to be in, named at boot rather than discovered on a
     // first write.
     let stores = {
-        let resolver =
-            brain_planner::executor::context::NamespaceStores::new(metadata.clone(), dir.clone());
+        let resolver = activate_namespace_stores(shard_id, &dir, metadata.clone())?;
         match cfg.key_sources.clone() {
             Some(sources) => resolver.with_key_sources(sources),
             None => {
@@ -4028,7 +4020,6 @@ pub fn spawn_shard(
         SlotAllocator::rebuild_from_arena(&arena)
     };
     summary.record_arena(&arena, &allocator);
-    reconcile_namespace_catalog(&dir, &metadata)?;
 
     // ---- 4b. Lexical registry + recovery (must succeed at spawn) ---------
     //
@@ -4037,19 +4028,18 @@ pub fn spawn_shard(
     // so spawn refuses rather than silently flipping to a degraded mode.
     // This runs outside the Glommio executor closure so the error bubbles
     // through `spawn_shard`'s `Result`.
-    let lexical_dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(&dir);
-    let lexical_indexes = brain_ops::index::text_indexer::lexical_indexes_at(&dir);
+    let lexical_dirs =
+        brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(stores.catalog().clone());
+    let lexical_indexes = brain_ops::index::text_indexer::lexical_indexes(lexical_dirs.clone());
+    // Every on-disk namespace must finish recovery before it can serve.
+    // Catalog entries without directories have no rows to recover.
+    let tenant_stores = rebuild::NamespaceSweep::complete(&stores, &dir).map_err(|reason| {
+        ShardError::TantivyRecoveryFailed {
+            source: tantivy_recovery::RecoveryError::Stores(reason),
+        }
+    })?;
     {
-        // Complete or refused: every namespace's rows must be reachable
-        // before any namespace's index is published, because a namespace
-        // whose store will not open would be published as holding nothing.
-        let sweep =
-            crate::shard::rebuild::NamespaceSweep::complete(&stores, &dir).map_err(|reason| {
-                ShardError::TantivyRecoveryFailed {
-                    source: crate::shard::tantivy_recovery::RecoveryError::Stores(reason),
-                }
-            })?;
-        let namespaces: Vec<(brain_core::NamespaceId, &brain_metadata::MetadataDb)> = sweep
+        let namespaces: Vec<(brain_core::NamespaceId, &brain_metadata::MetadataDb)> = tenant_stores
             .pairs()
             .map(|(namespace, store)| (namespace, store.as_ref()))
             .collect();
@@ -4261,7 +4251,6 @@ pub fn spawn_shard(
     // Registry + shard dir, captured for the shard's hot per-namespace
     // rebuild (`do_rebuild_tantivy`).
     let lexical_indexes_for_shard = lexical_indexes.clone();
-    let tantivy_dir_for_closure = dir.clone();
     let shard_root_for_closure = dir.clone();
     let stores_for_closure = stores.clone();
     // The executor reports WAL open errors and signals success when the shard is ready.
@@ -4478,9 +4467,9 @@ pub fn spawn_shard(
             // answers for the namespaces this shard owns and for no others.
             // Opened before the resolver, which reads through it.
             let llm_credentials_for_ops = llm_config_for_closure.credentials.as_ref().map(|c| {
-                c.open_for_shard(
+                c.publish_for_shard(
                     stores_for_closure.shared().clone(),
-                    shard_dir_for_executor.clone(),
+                    stores_for_closure.catalog().clone(),
                 )
             });
             let llm_deps =
@@ -5022,70 +5011,51 @@ pub fn spawn_shard(
                 }
             };
 
-            // Restore each derived index from a checkpoint snapshot when its
-            // authoritative rows prove it current, and rebuild from those
-            // rows otherwise. Boot continues after a failed recovery because
-            // a degraded index is safer than refusing to start the shard.
-            //
-            // The rows are read from the PER-NAMESPACE stores under `ns/<id>/`.
-            // The shard store holds the namespace registry and no tenant row,
-            // so recovering from it publishes every derived index empty and
-            // leaves the entity resolver's embedding tier dark until an admin
-            // rebuild. The sweep is complete or it refuses: an index missing
-            // one namespace is published as though that tenant had no rows.
-            match self::rebuild::NamespaceSweep::complete(&stores, &shard_root_for_closure) {
-                Ok(tenant_stores) => {
-                    summary.record_index(
-                        BootIndex::Entity,
-                        self::rebuild::load_or_rebuild_entity_hnsw(
-                            &entity_hnsw_for_shard,
-                            &tenant_stores,
-                            dispatcher.as_ref(),
-                            shard_uuid,
-                            derived_snap_dir.as_deref(),
-                        ),
-                    );
-                    summary.record_index(
-                        BootIndex::Hype,
-                        self::rebuild::load_or_rebuild_hype_hnsw(
-                            &hype_hnsw_for_shard,
-                            &tenant_stores,
-                            shard_uuid,
-                            derived_snap_dir.as_deref(),
-                        ),
-                    );
-                    summary.record_index(
-                        BootIndex::QuestionBridge,
-                        self::rebuild::load_or_rebuild_statement_question_hnsw(
-                            &statement_question_hnsw_for_shard,
-                            &tenant_stores,
-                            shard_uuid,
-                            derived_snap_dir.as_deref(),
-                        ),
-                    );
-
-                    // Seed the embed queue when no current statement snapshot
-                    // restored the index; the worker then rebuilds statement
-                    // vectors from the live authoritative statements. The queue
-                    // is per store, so each namespace seeds its own.
-                    if let Err(reason) = self::rebuild::load_statement_hnsw(
-                        &statement_hnsw_for_shard,
-                        &tenant_stores,
-                        shard_uuid,
-                        dispatcher.fingerprint(),
-                        derived_snap_dir.as_deref(),
-                    ) {
-                        tenant_stores.seed_statement_embed_queues(&reason);
-                    }
-                }
-                Err(e) => error!(
-                    error = %e,
-                    "derived-index recovery refused: the per-namespace stores could not be \
-                     swept completely. The entity, HyPE and statement-question indexes stay \
-                     empty and the entity resolver's embedding tier is dark until \
-                     POST /v1/rebuild succeeds",
+            // Restore each derived index from a checkpoint validated against
+            // the recovered tenant stores, or rebuild it from those rows.
+            summary.record_index(
+                BootIndex::Entity,
+                self::rebuild::load_or_rebuild_entity_hnsw(
+                    &entity_hnsw_for_shard,
+                    &tenant_stores,
+                    dispatcher.as_ref(),
+                    shard_uuid,
+                    derived_snap_dir.as_deref(),
                 ),
+            );
+            summary.record_index(
+                BootIndex::Hype,
+                self::rebuild::load_or_rebuild_hype_hnsw(
+                    &hype_hnsw_for_shard,
+                    &tenant_stores,
+                    shard_uuid,
+                    derived_snap_dir.as_deref(),
+                ),
+            );
+            summary.record_index(
+                BootIndex::QuestionBridge,
+                self::rebuild::load_or_rebuild_statement_question_hnsw(
+                    &statement_question_hnsw_for_shard,
+                    &tenant_stores,
+                    shard_uuid,
+                    derived_snap_dir.as_deref(),
+                ),
+            );
+
+            // Seed the embed queue when no current statement snapshot
+            // restored the index; the worker then rebuilds statement
+            // vectors from the live authoritative statements. The queue
+            // is per store, so each namespace seeds its own.
+            if let Err(reason) = self::rebuild::load_statement_hnsw(
+                &statement_hnsw_for_shard,
+                &tenant_stores,
+                shard_uuid,
+                dispatcher.fingerprint(),
+                derived_snap_dir.as_deref(),
+            ) {
+                tenant_stores.seed_statement_embed_queues(&reason);
             }
+            drop(tenant_stores);
 
             let wal_retention_source: Arc<dyn WalRetentionSource> =
                 Arc::new(WalDirRetentionSource::new(
@@ -5617,7 +5587,6 @@ pub fn spawn_shard(
                 memory_text_task: __memory_text_task,
                 statement_text_task: __statement_text_task,
                 lexical_indexes: lexical_indexes_for_shard,
-                tantivy_dir: tantivy_dir_for_closure,
                 shard_root: shard_root_for_closure.clone(),
                 memory_text_control: __memory_text_control,
                 statement_text_control: __statement_text_control,
@@ -5625,7 +5594,11 @@ pub fn spawn_shard(
             summary.finish(init_started);
             summary.log();
             let _ = shard_ready_tx.send(Ok(()));
-            shard_main_loop(shard, rx, max_in_flight).await;
+            let opener_stop = Rc::new(Cell::new(false));
+            let opener = glommio::spawn_local(
+                open_namespace_backlog(stores, Rc::clone(&opener_stop)).in_current_span(),
+            );
+            shard_main_loop(shard, rx, max_in_flight, (opener_stop, opener)).await;
         };
         run.instrument(executor_span)
     };
@@ -5720,7 +5693,12 @@ where
     glommio::spawn_local(request.in_current_span()).detach();
 }
 
-async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_flight: usize) {
+async fn shard_main_loop(
+    mut shard: Shard,
+    rx: Receiver<ShardRequest>,
+    max_in_flight: usize,
+    namespace_opener: (Rc<Cell<bool>>, glommio::Task<()>),
+) {
     let (permit_tx, permit_rx) = flume::bounded::<()>(max_in_flight);
     for _ in 0..max_in_flight {
         permit_tx
@@ -6117,6 +6095,10 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
     }
     let shutdown_started = std::time::Instant::now();
     debug!("shard main loop exiting (channel closed)");
+
+    let (opener_stop, opener) = namespace_opener;
+    opener_stop.set(true);
+    opener.await;
 
     // Every detached dispatch returns its permit as its final statement, so holding all
     // max_in_flight permits proves that no dispatch is still in flight; no task-handle
@@ -6716,6 +6698,8 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
+    use redb::ReadableTable;
     use tempfile::TempDir;
 
     fn write_snapshot_manifest(dir: &Path, id: u64, memory_graph_present: bool) {
@@ -7812,19 +7796,24 @@ mod tests {
         joiner.join().expect("shard should join cleanly");
     }
 
-    /// Spawning a shard creates lexical directories per namespace.
+    /// Spawning a shard recovers lexical indexes for a namespace with a store.
     #[test]
     fn spawn_creates_graph_directories() {
         let dir = TempDir::new().unwrap();
-        let cfg = stub_spawn_config(dir.path());
-        let (handle, joiner) = spawn_shard(3, cfg).expect("spawn");
-        // Stop the executor before inspecting state so the test isn't
-        // racing with shard startup.
+        let shard_dir = dir.path().join("3");
+        let paths = ShardPaths::at(&shard_dir);
+        brain_storage::ensure_dirs(&shard_dir).unwrap();
+        let metadata = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+        let stores = NamespaceStores::new(metadata, shard_dir.clone());
+        let system = brain_core::NamespaceId::SYSTEM;
+        stores.get(system).expect("provision the system store");
+        drop(stores);
+
+        let (handle, joiner) = spawn_shard(3, stub_spawn_config(dir.path())).expect("spawn");
+        let catalog = handle.namespace_stores.as_ref().unwrap().catalog().clone();
         drop(handle);
         joiner.join().expect("shard should join cleanly");
 
-        let shard_dir = dir.path().join("3");
-        let paths = brain_storage::ShardPaths::at(&shard_dir);
         assert!(paths.wal_dir().is_dir(), "wal/ should exist");
         assert!(paths.ns_root().is_dir(), "ns/ should exist");
         // A lexical index belongs to a namespace, so none of them belongs at
@@ -7868,38 +7857,18 @@ mod tests {
         // for a namespace the shard holds. For every namespace directory
         // present, spawn opened both of its indexes: the `meta.json` is the
         // observable proof, because a bare mkdir leaves the directory empty.
-        let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(&shard_dir);
-        let mut namespaces_checked = 0usize;
-        // The catalog names the directories; a directory's own name is an
-        // address, and the interned id is not recoverable from it.
-        for entry in brain_storage::load_catalog(&shard_dir).expect("namespace catalog") {
-            if !paths.ns_root().join(entry.uuid.to_string()).is_dir() {
-                continue;
-            }
-            let id = entry.id;
-            let namespace = brain_core::NamespaceId::from(id);
-            for scope in [
-                brain_index::LexicalScope::MemoryText,
-                brain_index::LexicalScope::StatementText,
-            ] {
-                let index_dir = brain_index::LexicalDirs::dir(&dirs, namespace, scope)
-                    .expect("a lexical directory");
-                assert!(
-                    index_dir.is_dir(),
-                    "namespace {id}'s {scope:?} index directory should exist after spawn"
-                );
-                assert!(
-                    index_dir.join("meta.json").exists(),
-                    "namespace {id}'s {scope:?} index should be opened, not just mkdir'd"
-                );
-            }
-            namespaces_checked += 1;
+        let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(catalog);
+        for scope in [
+            brain_index::LexicalScope::MemoryText,
+            brain_index::LexicalScope::StatementText,
+        ] {
+            let index_dir =
+                brain_index::LexicalDirs::dir(&dirs, system, scope).expect("a lexical directory");
+            assert!(
+                index_dir.join("meta.json").exists(),
+                "{scope:?} must be ready"
+            );
         }
-        assert!(
-            namespaces_checked > 0,
-            "the reserved system namespace is seeded at open, so spawn holds at least one \
-             namespace directory; zero means the catalog named none and this proved nothing"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7974,6 +7943,19 @@ mod tests {
                 .0
                 .save_snapshot(&snapshot_dir, "hnsw", 0, shard_uuid)
                 .unwrap());
+            snapshot_manifest::SnapshotManifest::new(
+                0,
+                1,
+                shard_uuid
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+                0,
+                Default::default(),
+                true,
+            )
+            .write_to(&snapshot_dir.join(snapshot_manifest::MANIFEST_FILE))
+            .unwrap();
 
             let source = RedbRebuildSource::<VECTOR_DIM>::new(resolver, shard_root.clone());
             let (snapshot, _) =
@@ -8291,11 +8273,11 @@ mod tests {
     // These tests pin that asymmetry, and pin the rule that an unrecognised
     // namespace directory is preserved rather than deleted.
 
-    fn catalog_fixture() -> (TempDir, MetadataDb) {
+    fn catalog_fixture() -> (TempDir, SharedMetadataDb) {
         let dir = TempDir::new().unwrap();
         brain_storage::ensure_dirs(dir.path()).expect("shard dirs");
         let md = MetadataDb::open(dir.path().join("metadata.redb")).expect("open metadata");
-        (dir, md)
+        (dir, Arc::new(md))
     }
 
     fn intern_ns(md: &MetadataDb, name: &str) -> u32 {
@@ -8307,6 +8289,149 @@ mod tests {
     }
 
     #[test]
+    fn shard_activation_opens_the_catalog_backlog_on_blocking_threads() {
+        use brain_planner::executor::context::{
+            FixtureKeySources, NamespaceKeyError, NamespaceKeySources, NamespaceKeys,
+        };
+
+        struct RecordingKeys(flume::Sender<Option<String>>);
+
+        impl NamespaceKeySources for RecordingKeys {
+            fn key_sources(
+                &self,
+                paths: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                self.0
+                    .send(std::thread::current().name().map(str::to_owned))
+                    .unwrap();
+                FixtureKeySources.key_sources(paths)
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let shard_dir = dir.path().join("7");
+        brain_storage::ensure_dirs(&shard_dir).unwrap();
+        let paths = ShardPaths::at(&shard_dir);
+        let metadata = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+        intern_ns(&metadata, "acme");
+        intern_ns(&metadata, "other");
+        let stores = NamespaceStores::new(metadata, shard_dir);
+        let expected = stores.unopened().len();
+        assert_eq!(expected, 3);
+        drop(stores);
+
+        let (opened, opens) = flume::unbounded();
+        let cfg = stub_spawn_config(dir.path()).with_key_sources(Arc::new(RecordingKeys(opened)));
+        let (handle, joiner) = spawn_shard(7, cfg).expect("spawn");
+        let wait = std::time::Duration::from_secs(5);
+        for _ in 0..expected {
+            let thread = opens.recv_timeout(wait).expect("namespace open");
+            assert!(
+                !thread.as_deref().unwrap_or("").starts_with("brain-shard-7"),
+                "opened on {thread:?}"
+            );
+        }
+        let stores = handle.namespace_stores.as_ref().unwrap();
+        let deadline = std::time::Instant::now() + wait;
+        while !stores.unopened().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "backlog did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(handle);
+        joiner.join().expect("join");
+    }
+
+    #[test]
+    fn shard_join_releases_namespace_backlog_stores() {
+        use brain_planner::executor::context::{
+            FixtureKeySources, NamespaceKeyError, NamespaceKeySources, NamespaceKeys,
+        };
+
+        struct BlockingKeys {
+            started: flume::Sender<()>,
+            release: flume::Receiver<()>,
+        }
+
+        impl NamespaceKeySources for BlockingKeys {
+            fn key_sources(
+                &self,
+                paths: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                self.started.send(()).unwrap();
+                let _ = self.release.recv();
+                FixtureKeySources.key_sources(paths)
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let shard_dir = dir.path().join("7");
+        brain_storage::ensure_dirs(&shard_dir).unwrap();
+        let paths = ShardPaths::at(&shard_dir);
+        let metadata = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+        intern_ns(&metadata, "acme");
+        intern_ns(&metadata, "other");
+        let stores = NamespaceStores::new(metadata, shard_dir);
+        let unopened = stores.unopened();
+        assert_eq!(unopened.len(), 3);
+        let metadata_paths: Vec<_> = unopened
+            .into_iter()
+            .map(|namespace| stores.namespace_paths(namespace).unwrap().metadata_db())
+            .collect();
+        drop(stores);
+
+        let (started, starts) = flume::unbounded();
+        let (release, released) = flume::bounded(1);
+        let cfg = stub_spawn_config(dir.path()).with_key_sources(Arc::new(BlockingKeys {
+            started,
+            release: released,
+        }));
+        let (handle, joiner) = spawn_shard(7, cfg).expect("spawn");
+        starts
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("backlog open in flight");
+        drop(handle);
+        drop(release);
+        joiner.join().expect("join");
+
+        for path in metadata_paths {
+            std::fs::create_dir_all(path.parent().unwrap()).expect("namespace metadata directory");
+            MetadataDb::open(path).expect("reopen namespace metadata after shard join");
+        }
+    }
+
+    #[test]
+    fn shard_namespace_backlog_logs_one_summary() {
+        let (dir, md) = catalog_fixture();
+        intern_ns(&md, "acme");
+        let stores = activate_namespace_stores(7, dir.path(), md)
+            .unwrap()
+            .with_key_sources(Arc::new(
+                brain_planner::executor::context::FixtureKeySources,
+            ));
+        let expected = stores.unopened().len();
+        let executor = LocalExecutorBuilder::new(Placement::Unbound)
+            .make()
+            .expect("local executor for namespace opener");
+        let events = crate::logging::capture_json(|| {
+            let span = tracing::info_span!("shard", shard_id = 7);
+            let stop = Rc::new(Cell::new(false));
+            executor.run(open_namespace_backlog(stores, stop).instrument(span));
+        });
+        let [event] = events.as_slice() else {
+            panic!("expected one opener summary, got {events:?}");
+        };
+        assert_eq!(event["span"]["shard_id"], 7);
+        assert_eq!(event["level"], "INFO");
+        assert_eq!(event["fields"]["message"], "namespace stores opened");
+        assert_eq!(event["fields"]["opened"].as_u64(), Some(expected as u64));
+        assert_eq!(event["fields"]["failed"], 0);
+        assert!(event["fields"]["elapsed_ms"].is_u64());
+    }
+
+    #[test]
     fn catalog_absent_is_rebuilt_from_the_store() {
         let (dir, md) = catalog_fixture();
         let id = intern_ns(&md, "acme");
@@ -8314,7 +8439,7 @@ mod tests {
             brain_storage::load_catalog(dir.path()).is_err(),
             "no catalog yet"
         );
-        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        activate_namespace_stores(7, dir.path(), md).expect("reconcile");
         let entries = brain_storage::load_catalog(dir.path()).expect("catalog written");
         assert!(entries.iter().any(|e| e.id == id && e.name == "acme"));
     }
@@ -8332,7 +8457,7 @@ mod tests {
             }],
         )
         .expect("seed a wrong catalog");
-        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        activate_namespace_stores(7, dir.path(), md).expect("reconcile");
         let entries = brain_storage::load_catalog(dir.path()).expect("catalog");
         assert!(
             entries.iter().any(|e| e.id == id && e.name == "acme"),
@@ -8354,7 +8479,11 @@ mod tests {
     fn a_rename_leaves_the_namespace_directory_where_it_was() {
         let (dir, md) = catalog_fixture();
         let id = intern_ns(&md, "acme");
-        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        let stores = activate_namespace_stores(7, dir.path(), md.clone()).expect("reconcile");
+        stores
+            .get(brain_core::NamespaceId::from(id))
+            .expect("open store");
+        drop(stores);
         let before = brain_storage::load_catalog(dir.path()).expect("catalog");
         let address = before.iter().find(|e| e.id == id).unwrap().uuid;
 
@@ -8367,7 +8496,7 @@ mod tests {
             }
             wtxn.commit().expect("commit");
         }
-        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile after rename");
+        activate_namespace_stores(7, dir.path(), md).expect("reconcile after rename");
 
         let after = brain_storage::load_catalog(dir.path()).expect("catalog");
         let row = after.iter().find(|e| e.id == id).unwrap();
@@ -8384,24 +8513,34 @@ mod tests {
     /// in that file, so a rebuild would allocate new ones and leave a tenant's
     /// rows, indexes and key material on disk and unreachable.
     #[test]
-    fn a_lost_catalog_over_existing_directories_refuses_rather_than_orphaning_them() {
-        let (dir, md) = catalog_fixture();
-        let id = intern_ns(&md, "acme");
-        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
-        let address = brain_storage::load_catalog(dir.path())
-            .expect("catalog")
-            .iter()
-            .find(|e| e.id == id)
-            .unwrap()
-            .uuid;
-        let ns_dir = ShardPaths::at(dir.path())
+    fn shard_activation_refuses_an_unreadable_catalog_over_existing_directories() {
+        let dir = TempDir::new().unwrap();
+        let shard_dir = dir.path().join("7");
+        let paths = ShardPaths::at(&shard_dir);
+        brain_storage::ensure_dirs(&shard_dir).unwrap();
+        let metadata = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+        let id = brain_core::NamespaceId::from(intern_ns(&metadata, "acme"));
+        let stores = NamespaceStores::new(metadata, shard_dir);
+        stores.get(id).expect("open store");
+        let ns_dir = paths
             .ns_root()
-            .join(address.to_string());
-        assert!(ns_dir.is_dir());
-        std::fs::remove_file(ShardPaths::at(dir.path()).namespace_catalog()).expect("lose it");
+            .join(stores.namespace_paths(id).unwrap().uuid().to_string());
+        drop(stores);
+        std::fs::write(paths.namespace_catalog(), b"{ unreadable catalog").unwrap();
 
-        reconcile_namespace_catalog(dir.path(), &md)
-            .expect_err("a lost catalog over a populated ns/ must stop the boot");
+        let error = match spawn_shard(7, stub_spawn_config(dir.path())) {
+            Err(error) => error,
+            Ok((handle, joiner)) => {
+                drop(handle);
+                joiner.join().expect("join");
+                panic!("an unreadable catalog over a populated ns/ must stop the boot");
+            }
+        };
+        assert!(matches!(
+            error,
+            ShardError::NamespaceCatalogActivation { shard_id: 7, .. }
+        ));
+        assert!(error.to_string().contains("shard 7"));
         assert!(
             ns_dir.is_dir(),
             "the refusal leaves the tenant's directory exactly where it was"
@@ -8417,7 +8556,8 @@ mod tests {
             b"{ not json",
         )
         .expect("write a corrupt catalog");
-        reconcile_namespace_catalog(dir.path(), &md).expect("a corrupt catalog must not be fatal");
+        activate_namespace_stores(7, dir.path(), md)
+            .expect("a corrupt catalog over an empty shard can be rebuilt");
         let entries = brain_storage::load_catalog(dir.path()).expect("catalog rebuilt");
         assert!(entries.iter().any(|e| e.id == id));
     }
@@ -8426,7 +8566,11 @@ mod tests {
     fn a_namespace_in_the_store_gets_its_directory() {
         let (dir, md) = catalog_fixture();
         let id = intern_ns(&md, "acme");
-        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        let stores = activate_namespace_stores(7, dir.path(), md).expect("reconcile");
+        stores
+            .get(brain_core::NamespaceId::from(id))
+            .expect("open store");
+        drop(stores);
         let address = brain_storage::load_catalog(dir.path())
             .expect("catalog")
             .iter()
@@ -8458,7 +8602,7 @@ mod tests {
         std::fs::create_dir_all(&stray).unwrap();
         let witness = stray.join("tenant.data");
         std::fs::write(&witness, b"a tenant's bytes").unwrap();
-        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        activate_namespace_stores(7, dir.path(), md).expect("reconcile");
         assert!(
             stray.is_dir(),
             "an unrecognised namespace directory must never be deleted"
@@ -8476,7 +8620,7 @@ mod tests {
         intern_ns(&md, "acme");
         let stray = ShardPaths::at(dir.path()).ns_root().join("not-an-address");
         std::fs::create_dir_all(&stray).unwrap();
-        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        activate_namespace_stores(7, dir.path(), md).expect("reconcile");
         assert!(
             stray.is_dir(),
             "a directory whose name is not an address is preserved too"
@@ -8488,7 +8632,7 @@ mod tests {
     #[test]
     fn reconciliation_survives_a_store_with_no_namespaces_yet() {
         let (dir, md) = catalog_fixture();
-        reconcile_namespace_catalog(dir.path(), &md)
+        activate_namespace_stores(7, dir.path(), md)
             .expect("a store with no interned namespace must not fail boot");
     }
 

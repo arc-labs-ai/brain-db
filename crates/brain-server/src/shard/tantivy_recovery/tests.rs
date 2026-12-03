@@ -36,6 +36,7 @@ fn fresh() -> (
         .expect("open metadata")
         .with_entity_keys(Arc::new(fixture_entity_keys()))
         .with_space_keys(Arc::new(InMemorySpaceKeys::new()));
+    brain_storage::reconcile_catalog(dir.path(), &[(NS.raw(), "brain".into())]).unwrap();
     let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(dir.path());
     (dir, metadata, dirs)
 }

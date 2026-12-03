@@ -2411,7 +2411,8 @@ mod tests {
             .get(NamespaceId::from(1))
             .expect("namespace 1 opens");
         // Namespace 7's store path is a DIRECTORY, so redb cannot open it.
-        let unopenable = brain_storage::NamespacePaths::resolve(root.path(), NamespaceId::from(7))
+        let unopenable = resolver
+            .namespace_paths(NamespaceId::from(7))
             .expect("namespace address")
             .metadata_db();
         std::fs::create_dir_all(&unopenable).unwrap();

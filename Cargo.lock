@@ -674,6 +674,7 @@ dependencies = [
 name = "brain-storage"
 version = "0.4.3"
 dependencies = [
+ "arc-swap",
  "brain-core",
  "bytemuck",
  "crc32c",

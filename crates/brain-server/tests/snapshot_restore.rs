@@ -233,7 +233,8 @@ fn count_memory_rows_at(metadata_db: &Path) -> u64 {
 /// log and the worker state, and no tenant row at all.
 fn count_namespace_memory_rows(dir: &Path, namespace: brain_core::NamespaceId) -> u64 {
     count_memory_rows_at(
-        &brain_storage::NamespacePaths::resolve(shard_root(dir), namespace)
+        &brain_storage::ShardPaths::at(shard_root(dir))
+            .namespace(namespace)
             .expect("namespace address")
             .metadata_db(),
     )
@@ -261,7 +262,8 @@ fn run_recovery(dir: &Path, uuid: [u8; 16], namespace: brain_core::NamespaceId) 
     );
     let tenant = std::sync::Arc::new(
         brain_metadata::MetadataDb::open(
-            brain_storage::NamespacePaths::resolve(&root, namespace)
+            brain_storage::ShardPaths::at(&root)
+                .namespace(namespace)
                 .expect("namespace address")
                 .metadata_db(),
         )

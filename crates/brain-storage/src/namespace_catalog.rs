@@ -24,22 +24,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwap;
 
 use brain_core::NamespaceId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ShardPaths;
+use crate::{NamespacePaths, ShardPaths};
 
 const CATALOG_VERSION: u32 = 1;
-
-/// Serialises every read-modify-write of one catalog file.
-///
-/// Allocating a uuid is load+append+rename, and two threads resolving the same
-/// unknown namespace concurrently would otherwise allocate two uuids and leave
-/// one of them addressing a directory nothing will ever read again.
-static CATALOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// Distinguishes the scratch files of two concurrent writers in one process.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -127,6 +122,8 @@ pub enum NamespaceCatalogError {
     Json(#[from] serde_json::Error),
     #[error("unsupported catalog version {0}")]
     Version(u32),
+    #[error("namespace {0} has no catalog address")]
+    UnknownNamespace(u32),
     /// The catalog is absent or unreadable and `ns/` already holds namespace
     /// directories. Those directories are addressed by uuids this file was the
     /// only record of, so rebuilding it would allocate fresh addresses and
@@ -157,48 +154,105 @@ pub fn load_catalog(
     Ok(file.namespaces)
 }
 
-/// Replace the catalog with a durable, same-directory atomic rename.
-pub fn write_catalog(
-    shard_root: &Path,
-    entries: &[NamespaceCatalogEntry],
-) -> Result<(), NamespaceCatalogError> {
-    let _guard = CATALOG_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    write_catalog_locked(shard_root, entries)
+/// A shard's namespace addresses. Readers see a complete durable snapshot.
+pub struct NamespaceCatalog {
+    shard_root: PathBuf,
+    entries: ArcSwap<BTreeMap<NamespaceId, NamespaceCatalogEntry>>,
+    write: Mutex<()>,
 }
 
-/// The namespace address `id` holds on this shard, allocating one when the
-/// catalog has never named this namespace.
-///
-/// Allocation is the first directory a namespace gets, never a second: an id
-/// already in the catalog keeps its address forever, and the whole
-/// load-allocate-write runs under one lock so two callers resolving the same
-/// unknown id agree.
-///
-/// # Errors
-/// Any failure reading or writing the catalog. A namespace whose address
-/// cannot be read has no directory, and this refuses rather than guessing one.
-pub fn resolve_or_allocate(
-    shard_root: &Path,
-    id: NamespaceId,
-) -> Result<NamespaceUuid, NamespaceCatalogError> {
-    let _guard = CATALOG_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut entries = load_for_update(shard_root)?;
-    if let Some(found) = entries.iter().find(|entry| entry.id == id.raw()) {
-        return Ok(found.uuid);
+impl fmt::Debug for NamespaceCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NamespaceCatalog")
+            .field("shard_root", &self.shard_root)
+            .finish_non_exhaustive()
     }
-    let uuid = NamespaceUuid::allocate();
-    entries.push(NamespaceCatalogEntry {
-        id: id.raw(),
-        name: String::new(),
-        uuid,
-    });
-    entries.sort_by_key(|entry| entry.id);
-    write_catalog_locked(shard_root, &entries)?;
-    Ok(uuid)
+}
+
+impl NamespaceCatalog {
+    /// Reconcile the catalog before serving requests for this shard.
+    pub fn reconcile(
+        shard_root: &Path,
+        registry: &[(u32, String)],
+    ) -> Result<Arc<Self>, NamespaceCatalogError> {
+        let entries = reconcile_catalog(shard_root, registry)?
+            .into_iter()
+            .map(|entry| (NamespaceId::from(entry.id), entry))
+            .collect();
+        Ok(Arc::new(Self {
+            shard_root: shard_root.to_path_buf(),
+            entries: ArcSwap::from_pointee(entries),
+            write: Mutex::new(()),
+        }))
+    }
+
+    #[must_use]
+    pub fn shard_root(&self) -> &Path {
+        &self.shard_root
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<BTreeMap<NamespaceId, NamespaceCatalogEntry>> {
+        self.entries.load_full()
+    }
+
+    /// Return a published address without allocating or reading the catalog file.
+    #[must_use]
+    pub fn lookup(&self, id: NamespaceId) -> Option<NamespacePaths> {
+        self.entries
+            .load()
+            .get(&id)
+            .map(|entry| NamespacePaths::at(&self.shard_root, entry.uuid))
+    }
+
+    /// Return an existing address or durably allocate one.
+    pub fn resolve(&self, id: NamespaceId) -> Result<NamespacePaths, NamespaceCatalogError> {
+        if let Some(paths) = self.lookup(id) {
+            return Ok(paths);
+        }
+        self.update(id, None)
+    }
+
+    /// Record the registry's name and return the namespace's durable address.
+    pub fn admit(
+        &self,
+        id: NamespaceId,
+        name: &str,
+    ) -> Result<NamespacePaths, NamespaceCatalogError> {
+        self.update(id, Some(name))
+    }
+
+    fn update(
+        &self,
+        id: NamespaceId,
+        name: Option<&str>,
+    ) -> Result<NamespacePaths, NamespaceCatalogError> {
+        let _guard = self
+            .write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.entries.load_full();
+        if let Some(entry) = current.get(&id) {
+            if name.is_none_or(|name| name == entry.name.as_str()) {
+                return Ok(NamespacePaths::at(&self.shard_root, entry.uuid));
+            }
+        }
+
+        let mut next = (*current).clone();
+        let entry = next.entry(id).or_insert_with(|| NamespaceCatalogEntry {
+            id: id.raw(),
+            name: String::new(),
+            uuid: NamespaceUuid::allocate(),
+        });
+        if let Some(name) = name {
+            entry.name = name.to_owned();
+        }
+        let uuid = entry.uuid;
+        let rows: Vec<_> = next.values().cloned().collect();
+        write_catalog(&self.shard_root, &rows)?;
+        self.entries.store(Arc::new(next));
+        Ok(NamespacePaths::at(&self.shard_root, uuid))
+    }
 }
 
 /// Bring the catalog into step with the registry, keeping every address it
@@ -221,12 +275,10 @@ pub fn reconcile_catalog(
     shard_root: &Path,
     registry: &[(u32, String)],
 ) -> Result<Vec<NamespaceCatalogEntry>, NamespaceCatalogError> {
-    let _guard = CATALOG_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let existing = load_for_update(shard_root)?;
     let mut by_id: BTreeMap<u32, NamespaceCatalogEntry> = existing
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|entry| (entry.id, entry))
         .collect();
     for (id, name) in registry {
@@ -245,7 +297,9 @@ pub fn reconcile_catalog(
         registered.contains(id) || ns_root.join(entry.uuid.to_string()).is_dir()
     });
     let reconciled: Vec<NamespaceCatalogEntry> = by_id.into_values().collect();
-    write_catalog_locked(shard_root, &reconciled)?;
+    if reconciled != existing || reconciled.is_empty() {
+        write_catalog(shard_root, &reconciled)?;
+    }
     Ok(reconciled)
 }
 
@@ -298,7 +352,8 @@ fn refuse_rebuild_over_populated_ns(shard_root: &Path) -> Result<(), NamespaceCa
     })
 }
 
-fn write_catalog_locked(
+/// Replace the catalog atomically. The caller must own writes to this shard.
+pub fn write_catalog(
     shard_root: &Path,
     entries: &[NamespaceCatalogEntry],
 ) -> Result<(), NamespaceCatalogError> {
@@ -390,12 +445,13 @@ mod tests {
     fn an_address_is_allocated_once_and_never_reallocated() {
         let dir = tempfile::tempdir().unwrap();
         crate::ensure_dirs(dir.path()).unwrap();
-        let first = resolve_or_allocate(dir.path(), NamespaceId::from(7)).unwrap();
-        let again = resolve_or_allocate(dir.path(), NamespaceId::from(7)).unwrap();
+        let catalog = NamespaceCatalog::reconcile(dir.path(), &[]).unwrap();
+        let first = catalog.resolve(NamespaceId::from(7)).unwrap().uuid();
+        let again = catalog.resolve(NamespaceId::from(7)).unwrap().uuid();
         assert_eq!(first, again);
         assert_ne!(
             first,
-            resolve_or_allocate(dir.path(), NamespaceId::from(8)).unwrap(),
+            catalog.resolve(NamespaceId::from(8)).unwrap().uuid(),
             "two namespaces on one shard are two addresses",
         );
     }
@@ -409,10 +465,91 @@ mod tests {
         let two = dir.path().join("shard-b");
         crate::ensure_dirs(&one).unwrap();
         crate::ensure_dirs(&two).unwrap();
+        let first = NamespaceCatalog::reconcile(&one, &[]).unwrap();
+        let second = NamespaceCatalog::reconcile(&two, &[]).unwrap();
+        let id = NamespaceId::from(1);
         assert_ne!(
-            resolve_or_allocate(&one, NamespaceId::from(1)).unwrap(),
-            resolve_or_allocate(&two, NamespaceId::from(1)).unwrap(),
+            first.resolve(id).unwrap().uuid(),
+            second.resolve(id).unwrap().uuid(),
         );
+    }
+
+    #[test]
+    fn a_hit_needs_neither_the_file_nor_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = NamespaceCatalog::reconcile(dir.path(), &[(7, "acme".into())]).unwrap();
+        let id = NamespaceId::from(7);
+        let expected = catalog.snapshot()[&id].uuid;
+        fs::remove_file(ShardPaths::at(dir.path()).namespace_catalog()).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = Arc::clone(&catalog);
+            let guard = catalog.write.lock().unwrap();
+            scope.spawn(move || send.send(reader.resolve(id).map(|paths| paths.uuid())));
+            let result = receive.recv_timeout(std::time::Duration::from_secs(5));
+            drop(guard);
+            assert_eq!(
+                result.expect("hit must not wait for the writer").unwrap(),
+                expected
+            );
+        });
+    }
+
+    #[test]
+    fn concurrent_misses_publish_one_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = NamespaceCatalog::reconcile(dir.path(), &[]).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let id = NamespaceId::from(7);
+        let addresses = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        catalog.resolve(id).unwrap().uuid()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let rows = load_catalog(dir.path()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(addresses.iter().all(|&uuid| uuid == rows[0].uuid));
+    }
+
+    #[test]
+    fn a_failed_rename_does_not_publish_the_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = NamespaceCatalog::reconcile(dir.path(), &[]).unwrap();
+        let target = ShardPaths::at(dir.path()).namespace_catalog();
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        let before = catalog.snapshot();
+        assert!(catalog.resolve(NamespaceId::from(7)).is_err());
+        assert!(Arc::ptr_eq(&before, &catalog.snapshot()));
+    }
+
+    #[test]
+    fn a_shard_writer_does_not_block_another_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("shard-a");
+        let two = dir.path().join("shard-b");
+        crate::ensure_dirs(&one).unwrap();
+        crate::ensure_dirs(&two).unwrap();
+        let first = NamespaceCatalog::reconcile(&one, &[]).unwrap();
+        let second = NamespaceCatalog::reconcile(&two, &[]).unwrap();
+
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = first.write.lock().unwrap();
+            scope.spawn(move || send.send(second.resolve(NamespaceId::from(1))));
+            let result = receive.recv_timeout(std::time::Duration::from_secs(5));
+            drop(guard);
+            result.expect("other shard must make progress").unwrap();
+        });
     }
 
     /// A rename changes the label and nothing else: the address the directory
@@ -421,12 +558,17 @@ mod tests {
     fn a_rename_keeps_the_address_and_changes_only_the_label() {
         let dir = tempfile::tempdir().unwrap();
         crate::ensure_dirs(dir.path()).unwrap();
-        let before = reconcile_catalog(dir.path(), &[(1, "acme".to_owned())]).unwrap();
-        let after = reconcile_catalog(dir.path(), &[(1, "acme-eu".to_owned())]).unwrap();
+        let catalog = NamespaceCatalog::reconcile(dir.path(), &[(1, "acme".into())]).unwrap();
+        let id = NamespaceId::from(1);
+        let before = catalog.resolve(id).unwrap();
+        let after = catalog.admit(id, "acme-eu").unwrap();
 
-        assert_eq!(before[0].uuid, after[0].uuid, "the directory does not move");
-        assert_eq!(after[0].name, "acme-eu");
-        assert_eq!(load_catalog(dir.path()).unwrap(), after);
+        assert_eq!(before.uuid(), after.uuid(), "the directory does not move");
+        assert_eq!(catalog.snapshot()[&id].name, "acme-eu");
+        assert_eq!(
+            load_catalog(dir.path()).unwrap(),
+            vec![catalog.snapshot()[&id].clone()]
+        );
     }
 
     /// A namespace the registry no longer lists keeps its row while its
@@ -481,7 +623,9 @@ mod tests {
     fn an_absent_catalog_over_existing_directories_refuses_rather_than_orphaning_them() {
         let dir = tempfile::tempdir().unwrap();
         crate::ensure_dirs(dir.path()).unwrap();
-        let uuid = resolve_or_allocate(dir.path(), NamespaceId::from(1)).unwrap();
+        let catalog = NamespaceCatalog::reconcile(dir.path(), &[]).unwrap();
+        let uuid = catalog.resolve(NamespaceId::from(1)).unwrap().uuid();
+        drop(catalog);
         fs::create_dir_all(ShardPaths::at(dir.path()).ns_root().join(uuid.to_string())).unwrap();
         fs::remove_file(ShardPaths::at(dir.path()).namespace_catalog()).unwrap();
 

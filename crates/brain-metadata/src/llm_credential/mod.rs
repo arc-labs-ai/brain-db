@@ -1321,7 +1321,8 @@ impl NamespaceDirectory for ShardNamespaceDirectory {
             .map_err(|e| unavailable("reading the namespace registry", &e))?
             .ok_or_else(|| NamespaceDirectoryError::Unknown(namespace.to_owned()))?;
         drop(rtxn);
-        NamespacePaths::resolve(&self.shard_root, id)
+        brain_storage::ShardPaths::at(&self.shard_root)
+            .namespace(id)
             .map_err(|e| unavailable("resolving the namespace's directory", &e))
     }
 }

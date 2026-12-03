@@ -45,7 +45,8 @@ use brain_llm::{
     Provider, ResolvedCredential,
 };
 use brain_metadata::llm_credential::{
-    LlmCredentialAccess, LlmCredentialError, ShardNamespaceDirectory,
+    LlmCredentialAccess, LlmCredentialError, NamespaceDirectory, NamespaceDirectoryError,
+    ShardNamespaceDirectory,
 };
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
 use brain_metadata::tables::scope::SPACE_BASE;
@@ -54,6 +55,46 @@ use parking_lot::RwLock;
 use crate::shard::tenant_embedder::EmbedTransportPool;
 
 use super::llm_bridge::bridge;
+
+/// Resolves credential directories from the shard registry and its published addresses.
+#[derive(Debug)]
+pub(super) struct LiveCredentialDirectory {
+    shard: Arc<brain_metadata::MetadataDb>,
+    catalog: Arc<brain_storage::NamespaceCatalog>,
+}
+
+impl LiveCredentialDirectory {
+    pub(super) fn new(
+        shard: Arc<brain_metadata::MetadataDb>,
+        catalog: Arc<brain_storage::NamespaceCatalog>,
+    ) -> Self {
+        Self { shard, catalog }
+    }
+}
+
+impl NamespaceDirectory for LiveCredentialDirectory {
+    fn paths_for(
+        &self,
+        namespace: &str,
+    ) -> Result<brain_storage::NamespacePaths, NamespaceDirectoryError> {
+        let registry_error = |error: &dyn std::fmt::Display| {
+            NamespaceDirectoryError::Unavailable(format!("reading the namespace registry: {error}"))
+        };
+        let txn = self
+            .shard
+            .read_txn()
+            .map_err(|error| registry_error(&error))?;
+        let id = brain_metadata::namespace::namespace_lookup_by_name(&txn, namespace)
+            .map_err(|error| registry_error(&error))?
+            .ok_or_else(|| NamespaceDirectoryError::Unknown(namespace.to_owned()))?;
+        self.catalog.lookup(id).ok_or_else(|| {
+            NamespaceDirectoryError::Unavailable(format!(
+                "namespace {:08x} has no published catalog address",
+                id.raw()
+            ))
+        })
+    }
+}
 
 /// The deployment's credential sealing key, and every shard's view of the
 /// namespaces it holds.
@@ -101,10 +142,20 @@ impl ShardCredentials {
         shard: Arc<brain_metadata::MetadataDb>,
         shard_root: std::path::PathBuf,
     ) -> Arc<LlmCredentialAccess> {
-        let access = Arc::new(LlmCredentialAccess::new(
-            Arc::clone(&self.ring),
-            Arc::new(ShardNamespaceDirectory::new(shard, shard_root)),
-        ));
+        self.publish(Arc::new(ShardNamespaceDirectory::new(shard, shard_root)))
+    }
+
+    /// Publish the live credential view for an activated shard.
+    pub(super) fn publish_for_shard(
+        &self,
+        shard: Arc<brain_metadata::MetadataDb>,
+        catalog: Arc<brain_storage::NamespaceCatalog>,
+    ) -> Arc<LlmCredentialAccess> {
+        self.publish(Arc::new(LiveCredentialDirectory::new(shard, catalog)))
+    }
+
+    fn publish(&self, dirs: Arc<dyn NamespaceDirectory>) -> Arc<LlmCredentialAccess> {
+        let access = Arc::new(LlmCredentialAccess::new(Arc::clone(&self.ring), dirs));
         self.published.write().push(Arc::clone(&access));
         access
     }
@@ -395,7 +446,27 @@ mod tests {
         brain_metadata::namespace::namespace_intern_or_get(&wtxn, NS, NOW)
             .expect("intern the namespace");
         wtxn.commit().expect("commit");
-        credentials.open_for_shard(shard, shard_root);
+        let stores = brain_planner::executor::context::NamespaceStores::new(shard, shard_root);
+        credentials.publish_for_shard(stores.shared().clone(), stores.catalog().clone());
+    }
+
+    #[test]
+    fn live_credential_directory_uses_the_published_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard =
+            Arc::new(brain_metadata::MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let txn = shard.write_txn().unwrap();
+        let id = brain_metadata::namespace::namespace_intern_or_get(&txn, NS, NOW).unwrap();
+        txn.commit().unwrap();
+        let stores =
+            brain_planner::executor::context::NamespaceStores::new(shard, dir.path().to_path_buf());
+        let directory =
+            LiveCredentialDirectory::new(stores.shared().clone(), stores.catalog().clone());
+        let expected = stores.catalog().lookup(id).unwrap().uuid();
+        std::fs::remove_file(brain_storage::ShardPaths::at(dir.path()).namespace_catalog())
+            .unwrap();
+
+        assert_eq!(directory.paths_for(NS).unwrap().uuid(), expected);
     }
 
     /// A one-shard deployment holding `NS`, with a resolver over it.
@@ -415,7 +486,8 @@ mod tests {
                 .expect("intern the namespace");
             wtxn.commit().expect("commit");
         }
-        credentials.open_for_shard(shard, shard_root);
+        let stores = brain_planner::executor::context::NamespaceStores::new(shard, shard_root);
+        credentials.publish_for_shard(stores.shared().clone(), stores.catalog().clone());
 
         StoreCredentialResolver::over_pool(
             credentials,

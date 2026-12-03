@@ -40,20 +40,38 @@ pub use statement::{StatementTextDispatcher, StatementTextOp};
 /// single definition of where. Two namespaces never resolve to one directory.
 #[derive(Debug, Clone)]
 pub struct ShardLexicalDirs {
-    shard_root: std::path::PathBuf,
+    source: LexicalAddressSource,
+}
+
+#[derive(Debug, Clone)]
+enum LexicalAddressSource {
+    OnDisk(std::path::PathBuf),
+    Live(std::sync::Arc<brain_storage::NamespaceCatalog>),
 }
 
 impl ShardLexicalDirs {
+    /// Resolve recorded addresses for a caller that has only the shard root.
     #[must_use]
     pub fn new(shard_root: impl Into<std::path::PathBuf>) -> Self {
         Self {
-            shard_root: shard_root.into(),
+            source: LexicalAddressSource::OnDisk(shard_root.into()),
+        }
+    }
+
+    /// Resolve addresses using the shard's live catalog.
+    #[must_use]
+    pub fn from_catalog(catalog: std::sync::Arc<brain_storage::NamespaceCatalog>) -> Self {
+        Self {
+            source: LexicalAddressSource::Live(catalog),
         }
     }
 
     #[must_use]
     pub fn shard_root(&self) -> &std::path::Path {
-        &self.shard_root
+        match &self.source {
+            LexicalAddressSource::OnDisk(root) => root,
+            LexicalAddressSource::Live(catalog) => catalog.shard_root(),
+        }
     }
 }
 
@@ -63,16 +81,18 @@ impl brain_index::LexicalDirs for ShardLexicalDirs {
         namespace: brain_core::NamespaceId,
         scope: brain_index::LexicalScope,
     ) -> Result<std::path::PathBuf, brain_index::LexicalOpenError> {
-        // A namespace whose address cannot be read has no directory yet, and
-        // naming another would put its postings where a neighbour's, or its
-        // own once the catalog recovers, belong. The registry caches what it
-        // opens, so the refusal is what keeps a transient fault transient.
-        let paths = brain_storage::NamespacePaths::resolve(&self.shard_root, namespace).map_err(
-            |error| brain_index::LexicalOpenError::Unaddressed {
-                namespace,
-                reason: error.to_string(),
-            },
-        )?;
+        let paths = match &self.source {
+            LexicalAddressSource::OnDisk(root) => {
+                brain_storage::ShardPaths::at(root).namespace(namespace)
+            }
+            LexicalAddressSource::Live(catalog) => catalog.lookup(namespace).ok_or_else(|| {
+                brain_storage::NamespaceCatalogError::UnknownNamespace(namespace.raw())
+            }),
+        }
+        .map_err(|error| brain_index::LexicalOpenError::Unaddressed {
+            namespace,
+            reason: error.to_string(),
+        })?;
         Ok(match scope {
             brain_index::LexicalScope::MemoryText => paths.memory_text_tantivy(),
             brain_index::LexicalScope::StatementText => paths.statements_tantivy(),
@@ -85,8 +105,14 @@ impl brain_index::LexicalDirs for ShardLexicalDirs {
 pub fn lexical_indexes_at(
     shard_root: impl Into<std::path::PathBuf>,
 ) -> std::sync::Arc<brain_index::LexicalIndexes> {
+    lexical_indexes(ShardLexicalDirs::new(shard_root))
+}
+
+/// A registry using the supplied shard address resolver.
+#[must_use]
+pub fn lexical_indexes(dirs: ShardLexicalDirs) -> std::sync::Arc<brain_index::LexicalIndexes> {
     std::sync::Arc::new(brain_index::LexicalIndexes::new(
-        std::sync::Arc::new(ShardLexicalDirs::new(shard_root)),
+        std::sync::Arc::new(dirs),
         brain_index::DEFAULT_RESIDENT_NAMESPACES,
         brain_index::WriterPermits::new(brain_index::DEFAULT_WRITER_PERMITS),
     ))
@@ -347,23 +373,28 @@ mod tests {
         assert_eq!(p.interval, Duration::from_millis(1000));
     }
 
-    /// A namespace opened while the catalog is unreadable is refused and not
-    /// cached. Once the catalog reads again the same registry opens the
-    /// namespace's own directory, so no stand-in index outlives the fault.
     #[test]
     fn an_unreadable_catalog_refuses_the_open_and_caches_nothing() {
         let root = tempfile::tempdir().expect("a shard root");
-        let indexes = lexical_indexes_at(root.path());
-        // A populated `ns/` is what makes an unreadable catalog a fault and
-        // not a fresh shard.
+        let namespace = brain_core::NamespaceId::from(1);
+        let catalog = brain_storage::NamespaceCatalog::reconcile(
+            root.path(),
+            &[(1, "acme".into()), (2, "other".into())],
+        )
+        .expect("seed namespace addresses");
+        let expected = catalog.resolve(namespace).unwrap().memory_text_tantivy();
+        let indexes = brain_index::LexicalIndexes::new(
+            std::sync::Arc::new(ShardLexicalDirs::new(root.path())),
+            brain_index::DEFAULT_RESIDENT_NAMESPACES,
+            brain_index::WriterPermits::new(brain_index::DEFAULT_WRITER_PERMITS),
+        );
         indexes
             .get(brain_core::NamespaceId::from(2))
             .expect("an addressable namespace opens");
-        let catalog = brain_storage::ShardPaths::at(root.path()).namespace_catalog();
-        let good = std::fs::read(&catalog).expect("the catalog was written");
-        std::fs::write(&catalog, b"not a catalog").expect("corrupt the catalog");
+        let catalog_path = brain_storage::ShardPaths::at(root.path()).namespace_catalog();
+        let good = std::fs::read(&catalog_path).expect("read the seeded catalog");
+        std::fs::write(&catalog_path, b"not a catalog").expect("corrupt the catalog");
 
-        let namespace = brain_core::NamespaceId::from(1);
         let refused = indexes.get(namespace);
         assert!(
             matches!(
@@ -372,27 +403,29 @@ mod tests {
             ),
             "an unaddressable namespace must be refused, got {refused:?}",
         );
-        assert!(!indexes.is_resident(namespace), "a refusal caches nothing");
+        assert!(!indexes.is_resident(namespace));
+        assert!(!expected.exists());
 
-        std::fs::write(&catalog, good).expect("repair the catalog");
-        indexes
-            .get(namespace)
-            .expect("the open succeeds once it can be addressed");
-        let own = brain_storage::NamespacePaths::resolve(root.path(), namespace)
-            .expect("the namespace's address")
-            .memory_text_tantivy();
-        assert!(
-            own.is_dir(),
-            "the index lives in the namespace's own directory"
-        );
-        let strays: Vec<_> = std::fs::read_dir(root.path().join(brain_storage::NS_DIR))
-            .expect("the ns directory")
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
-            .collect();
-        assert!(
-            strays.is_empty(),
-            "no reserved stand-in directory: {strays:?}"
+        std::fs::write(&catalog_path, good).expect("repair the catalog");
+        indexes.get(namespace).expect("open after catalog repair");
+        assert!(indexes.is_resident(namespace));
+        assert!(expected.is_dir());
+    }
+
+    #[test]
+    fn live_lexical_resolution_uses_the_published_address() {
+        let root = tempfile::tempdir().expect("a shard root");
+        let namespace = brain_core::NamespaceId::from(1);
+        let catalog =
+            brain_storage::NamespaceCatalog::reconcile(root.path(), &[(1, "acme".into())]).unwrap();
+        let expected = catalog.resolve(namespace).unwrap().memory_text_tantivy();
+        let dirs = ShardLexicalDirs::from_catalog(catalog);
+        std::fs::remove_file(brain_storage::ShardPaths::at(root.path()).namespace_catalog())
+            .unwrap();
+        assert_eq!(
+            brain_index::LexicalDirs::dir(&dirs, namespace, brain_index::LexicalScope::MemoryText)
+                .unwrap(),
+            expected,
         );
     }
 }
