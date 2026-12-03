@@ -106,7 +106,7 @@ pub enum RebuildSourceError {
 pub struct RebuildScan<const D: usize> {
     vectors: Vec<(MemoryId, [f32; D])>,
     carry_forward: std::collections::HashSet<MemoryId>,
-    unreadable_frames: usize,
+    unreadable_rows: usize,
 }
 
 impl<const D: usize> RebuildScan<D> {
@@ -115,7 +115,7 @@ impl<const D: usize> RebuildScan<D> {
         Self {
             vectors,
             carry_forward: std::collections::HashSet::new(),
-            unreadable_frames: 0,
+            unreadable_rows: 0,
         }
     }
 
@@ -124,14 +124,15 @@ impl<const D: usize> RebuildScan<D> {
         self.vectors.push((id, vector));
     }
 
-    /// Count one failed read. Supply the ID when its existing graph vector may be reused.
+    /// Count one authoritative live row whose vector read failed.
+    /// Supply its ID when the existing graph vector may be reused.
     pub fn record_unreadable(&mut self, carry_forward: Option<MemoryId>) {
-        self.unreadable_frames += 1;
+        self.unreadable_rows += 1;
         self.carry_forward.extend(carry_forward);
     }
 
-    pub fn unreadable_frames(&self) -> usize {
-        self.unreadable_frames
+    pub fn unreadable_rows(&self) -> usize {
+        self.unreadable_rows
     }
 
     /// Split the readable vectors from the disjoint set eligible for carry-forward.
@@ -164,7 +165,7 @@ pub enum RebuildOutcome {
     /// The graph was installed after scanning the durable active set.
     Published {
         report: FlushReport,
-        unreadable_frames: usize,
+        unreadable_rows: usize,
     },
     /// A publication is active or the retired epoch is still pinned.
     Busy,
@@ -186,16 +187,16 @@ pub enum RebuildError {
 enum RebuildSummary {
     Published {
         report: FlushReport,
-        unreadable_frames: usize,
+        unreadable_rows: usize,
     },
     Busy,
     Stale {
-        unreadable_frames: usize,
+        unreadable_rows: usize,
     },
     Disabled,
     Failed {
         error: RebuildError,
-        unreadable_frames: Option<usize>,
+        unreadable_rows: Option<usize>,
     },
 }
 
@@ -205,7 +206,7 @@ impl RebuildSummary {
         match self {
             Self::Published {
                 report,
-                unreadable_frames,
+                unreadable_rows,
             } => {
                 macro_rules! emit_publication {
                     ($level:expr) => {
@@ -215,13 +216,13 @@ impl RebuildSummary {
                             entries_flushed = report.entries_flushed,
                             graph_len = report.main_len_after,
                             elapsed_ms,
-                            unreadable_frames,
+                            unreadable_rows,
                             outcome = "published",
                             "memory HNSW publication complete"
                         );
                     };
                 }
-                if *unreadable_frames > 0 {
+                if *unreadable_rows > 0 {
                     emit_publication!(tracing::Level::WARN);
                 } else {
                     emit_publication!(tracing::Level::DEBUG);
@@ -230,19 +231,19 @@ impl RebuildSummary {
             Self::Busy => {
                 tracing::debug!(outcome = "busy", elapsed_ms, "memory HNSW rebuild complete");
             }
-            Self::Stale { unreadable_frames } => {
+            Self::Stale { unreadable_rows } => {
                 macro_rules! emit_stale {
                     ($level:expr) => {
                         tracing::event!(
                             $level,
                             outcome = "stale",
                             elapsed_ms,
-                            unreadable_frames,
+                            unreadable_rows,
                             "memory HNSW rebuild complete"
                         );
                     };
                 }
-                if *unreadable_frames > 0 {
+                if *unreadable_rows > 0 {
                     emit_stale!(tracing::Level::WARN);
                 } else {
                     emit_stale!(tracing::Level::DEBUG);
@@ -257,12 +258,12 @@ impl RebuildSummary {
             }
             Self::Failed {
                 error,
-                unreadable_frames,
+                unreadable_rows,
             } => {
                 tracing::warn!(
                     outcome = "failed",
                     elapsed_ms,
-                    unreadable_frames,
+                    unreadable_rows,
                     error = %error,
                     "memory HNSW rebuild complete"
                 );
@@ -275,10 +276,10 @@ impl RebuildSummary {
         match self {
             Self::Published {
                 report,
-                unreadable_frames,
+                unreadable_rows,
             } => Ok(RebuildOutcome::Published {
                 report,
-                unreadable_frames,
+                unreadable_rows,
             }),
             Self::Busy => Ok(RebuildOutcome::Busy),
             Self::Stale { .. } => Ok(RebuildOutcome::Stale),
@@ -325,22 +326,22 @@ async fn rebuild_with_lease(
                             RebuildSourceError::Disabled => RebuildSummary::Disabled,
                             error => RebuildSummary::Failed {
                                 error: error.into(),
-                                unreadable_frames: None,
+                                unreadable_rows: None,
                             },
                         })?;
-                        let unreadable_frames = scan.unreadable_frames();
+                        let unreadable_rows = scan.unreadable_rows();
                         let (mut vectors, carry_forward) = scan.into_vectors_and_carry_forward();
                         lease.fold_unreadable_and_pending_into(&carry_forward, &mut vectors);
                         let (graph, _) = brain_index::rebuild::rebuild_impl(params, vectors)
                             .map_err(|error| RebuildSummary::Failed {
                                 error: error.into(),
-                                unreadable_frames: Some(unreadable_frames),
+                                unreadable_rows: Some(unreadable_rows),
                             })?;
-                        Ok(Some((lease.prepare(graph), unreadable_frames)))
+                        Ok(Some((lease.prepare(graph), unreadable_rows)))
                     })
                     .await;
             let summary = match built {
-                Ok(Some((prepared, unreadable_frames))) => match prepared.publish() {
+                Ok(Some((prepared, unreadable_rows))) => match prepared.publish() {
                     Ok(report) => {
                         let span = tracing::Span::current();
                         glommio::executor()
@@ -348,7 +349,7 @@ async fn rebuild_with_lease(
                             .await;
                         RebuildSummary::Published {
                             report,
-                            unreadable_frames,
+                            unreadable_rows,
                         }
                     }
                     Err(stale) => {
@@ -356,7 +357,7 @@ async fn rebuild_with_lease(
                         glommio::executor()
                             .spawn_blocking(move || span.in_scope(|| drop(stale)))
                             .await;
-                        RebuildSummary::Stale { unreadable_frames }
+                        RebuildSummary::Stale { unreadable_rows }
                     }
                 },
                 Ok(None) => RebuildSummary::Busy,
@@ -371,7 +372,7 @@ async fn rebuild_with_lease(
         Ok(result) => result,
         Err(_) => RebuildSummary::Failed {
             error: RebuildError::JobEnded,
-            unreadable_frames: None,
+            unreadable_rows: None,
         }
         .finish(started),
     }

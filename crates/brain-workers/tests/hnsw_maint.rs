@@ -433,16 +433,16 @@ fn rebuild_carries_unreadable_vector_unless_pending_tombstone_wins() {
             let (outcome, level, fields) = capture_rebuild(&index, source).await;
             let RebuildOutcome::Published {
                 report,
-                unreadable_frames,
+                unreadable_rows,
             } = outcome.unwrap()
             else {
                 panic!("rebuild must publish");
             };
-            assert_eq!(unreadable_frames, 1);
+            assert_eq!(unreadable_rows, 1);
             assert_eq!(level, Level::WARN);
             assert_eq!(fields["message"], "memory HNSW publication complete");
             assert_eq!(fields["outcome"], "published");
-            assert_eq!(fields["unreadable_frames"].as_u64(), Some(1));
+            assert_eq!(fields["unreadable_rows"].as_u64(), Some(1));
             assert_eq!(fields["new_epoch"].as_u64(), Some(report.new_epoch));
             assert_eq!(
                 fields["entries_flushed"].as_u64(),
@@ -481,7 +481,7 @@ fn rebuild_skips_unreadable_graph_tombstone() {
         assert!(matches!(
             outcome,
             RebuildOutcome::Published {
-                unreadable_frames: 1,
+                unreadable_rows: 1,
                 ..
             }
         ));
@@ -492,7 +492,7 @@ fn rebuild_skips_unreadable_graph_tombstone() {
 }
 
 #[test]
-fn stale_rebuild_reports_unreadable_frames_after_scan() {
+fn stale_rebuild_reports_unreadable_rows_after_scan() {
     glommio_run(|| async {
         let damaged = make_id(1);
         let readable = make_id(2);
@@ -516,7 +516,7 @@ fn stale_rebuild_reports_unreadable_frames_after_scan() {
         assert_eq!(level, Level::WARN);
         assert_eq!(fields["message"], "memory HNSW rebuild complete");
         assert_eq!(fields["outcome"], "stale");
-        assert_eq!(fields["unreadable_frames"].as_u64(), Some(1));
+        assert_eq!(fields["unreadable_rows"].as_u64(), Some(1));
     });
 }
 
@@ -533,7 +533,7 @@ fn busy_rebuild_reports_no_scan_count() {
         assert_eq!(level, Level::DEBUG);
         assert_eq!(fields["message"], "memory HNSW rebuild complete");
         assert_eq!(fields["outcome"], "busy");
-        assert!(!fields.contains_key("unreadable_frames"));
+        assert!(!fields.contains_key("unreadable_rows"));
     });
 }
 
@@ -553,7 +553,7 @@ fn disabled_rebuild_reports_debug_summary() {
         assert_eq!(fields["message"], "memory HNSW rebuild complete");
         assert_eq!(fields["outcome"], "disabled");
         assert!(fields["elapsed_ms"].is_u64());
-        assert!(!fields.contains_key("unreadable_frames"));
+        assert!(!fields.contains_key("unreadable_rows"));
     });
 }
 
@@ -576,7 +576,7 @@ fn failing_source_rebuild_reports_error_summary() {
             fields["error"],
             "rebuild source: rebuild source failed: boom"
         );
-        assert!(!fields.contains_key("unreadable_frames"));
+        assert!(!fields.contains_key("unreadable_rows"));
     });
 }
 

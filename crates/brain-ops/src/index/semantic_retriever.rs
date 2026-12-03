@@ -528,6 +528,10 @@ impl BrainSemanticRetriever {
         }
     }
 
+    /// Named-space recall on the shard read path tries each space's durable
+    /// exact scan or resident HNSW graph independently. The shared shard graph
+    /// serves namespace-wide recall, calls without per-space routing, and
+    /// named spaces their own lanes could not serve.
     fn search_memory(
         &self,
         vector: &[f32; VECTOR_DIM],

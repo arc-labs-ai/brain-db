@@ -163,9 +163,8 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                 .map_err(RebuildSourceError::Failed)?;
         let shard_store = self.stores.shared().clone();
         let mut out = RebuildScan::new(Vec::new());
-        // Every memory id a namespace store holds a row for, whatever its
-        // state. The shard store's replayed copy of such a row is skipped,
-        // so a FORGET that landed after the restart stands.
+        // The first tenant row in sweep order claims each ID, including rows
+        // excluded by the live-row filter. Replay contributes only unclaimed IDs.
         let mut claimed: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
         let scan = |metadata: &SharedMetadataDb,
                     claimed: &mut std::collections::HashSet<[u8; 16]>,
@@ -185,9 +184,12 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                 let (key_guard, row_guard) =
                     entry.map_err(|e| RebuildSourceError::Failed(format!("memories row: {e}")))?;
                 let key = key_guard.value();
-                if claim {
-                    claimed.insert(key);
-                } else if claimed.contains(&key) {
+                let authoritative = if claim {
+                    claimed.insert(key)
+                } else {
+                    !claimed.contains(&key)
+                };
+                if !authoritative {
                     continue;
                 }
                 let row = row_guard.value();
@@ -207,12 +209,14 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                 let vec = match vectors.read_for_rebuild(&row) {
                     Ok(Some(v)) => v,
                     Ok(None) => continue,
-                    Err(RebuildFrameError::VerifiedBinding(_)) => {
-                        out.record_unreadable(Some(id));
-                        continue;
-                    }
-                    Err(RebuildFrameError::UnverifiedBinding(_)) => {
-                        out.record_unreadable(None);
+                    Err(error) => {
+                        let carry_forward = matches!(&error, RebuildFrameError::VerifiedBinding(_));
+                        tracing::debug!(
+                            memory_id = %format_args!("{:032x}", id.raw()),
+                            error = %error,
+                            "memory HNSW vector read failed"
+                        );
+                        out.record_unreadable(carry_forward.then_some(id));
                         continue;
                     }
                 };
@@ -1117,8 +1121,21 @@ mod tests {
     use brain_storage::arena::ArenaFile;
     use brain_storage::wal::{Wal, WalConfig};
     use glommio::LocalExecutorBuilder;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
+
+    struct TestLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     /// A namespace resolver over the same shard root the snapshot bundle uses.
     ///
@@ -1188,10 +1205,10 @@ mod tests {
             .expect("the namespace store opens");
 
         let space: SpaceId = [0u8; 16].into();
-        let row = |slot: u64| {
+        let row = |namespace, slot: u64| {
             MemoryMetadata::new_active(
                 MemoryId::pack(0, slot, 1),
-                NamespaceId::SYSTEM,
+                namespace,
                 space,
                 SessionId(1),
                 slot,
@@ -1214,35 +1231,72 @@ mod tests {
             v
         };
 
-        // slot 1 + 2: active with a stored vector → returned.
-        // slot 3: tombstoned (ACTIVE cleared) but has a vector → skipped.
-        // slot 4: active but no artifact bundle → skipped.
-        {
+        // slot 1 + 2: active vectors in one physical frame.
+        // slot 3: tombstoned with a vector.
+        // slot 4: active with no vector.
+        let grouped_segment = {
             let wtxn = metadata.write_txn().expect("write_txn");
             {
                 let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
-                let m1 = row(1);
-                let m2 = row(2);
-                let mut m3 = row(3);
+                let m1 = row(NamespaceId::SYSTEM, 1);
+                let m2 = row(NamespaceId::SYSTEM, 2);
+                let mut m3 = row(NamespaceId::SYSTEM, 3);
                 m3.set_flag(flags::ACTIVE, false);
-                let m4 = row(4);
+                let m4 = row(NamespaceId::SYSTEM, 4);
                 t.insert(&m1.memory_id_bytes, &m1).unwrap();
                 t.insert(&m2.memory_id_bytes, &m2).unwrap();
                 t.insert(&m3.memory_id_bytes, &m3).unwrap();
                 t.insert(&m4.memory_id_bytes, &m4).unwrap();
             }
-            for (slot, first) in [(1u64, 0.25_f32), (2, 0.5), (3, 0.75)] {
+            use brain_storage::frames::{pipeline::FrameAppender, writer::FrameKey};
+            use brain_storage::layout::SpacePaths;
+
+            let scope =
+                brain_metadata::RowScope::from_bytes(NamespaceId::SYSTEM.into(), space.into());
+            let paths = SpacePaths::at(metadata.path().parent().unwrap(), space);
+            let crypto = brain_metadata::FrameCrypto::new(scope, metadata.subject_keys().unwrap());
+            let key = FrameKey {
+                space,
+                subject: None,
+            };
+            let mut appender =
+                FrameAppender::open(paths.clone(), space, "memory_embedding").unwrap();
+            for (slot, first) in [(1u64, 0.25_f32), (2, 0.5)] {
                 let id = MemoryId::pack(0, slot, 1);
-                brain_metadata::memory_frames::append_memory_frame(
-                    &metadata,
-                    &wtxn,
-                    id,
-                    live_vec(first).as_slice().try_into().unwrap(),
-                )
-                .expect("seed vector");
+                let vector: [f32; VECTOR_DIM] = live_vec(first).try_into().unwrap();
+                assert!(appender
+                    .push(&crypto, key, id.raw(), vector)
+                    .unwrap()
+                    .is_empty());
             }
+            let placements = appender.flush(&crypto).unwrap();
+            assert_eq!(placements.len(), 2);
+            assert_eq!(placements[0].segment, placements[1].segment);
+            assert_eq!(placements[0].frame_offset, placements[1].frame_offset);
+            assert_ne!(placements[0].row_index, placements[1].row_index);
+            let segment = paths.vector_segment(placements[0].segment);
+            for placement in placements {
+                let id = MemoryId::from_be_bytes(placement.row_id.to_be_bytes());
+                let pointer = brain_metadata::VectorPointer::new(
+                    placement.segment,
+                    placement.frame_offset,
+                    placement.row_index,
+                    brain_metadata::SealedUnder::Space,
+                )
+                .unwrap();
+                brain_metadata::memory_vector_pointer_put(&wtxn, id, pointer).unwrap();
+            }
+            drop(appender);
+            brain_metadata::memory_frames::append_memory_frame(
+                &metadata,
+                &wtxn,
+                MemoryId::pack(0, 3, 1),
+                live_vec(0.75).as_slice().try_into().unwrap(),
+            )
+            .unwrap();
             wtxn.commit().expect("commit");
-        }
+            segment
+        };
 
         // The shard store is where WAL replay applies, so it holds two kinds
         // of row and the rebuild must treat them differently.
@@ -1256,8 +1310,8 @@ mod tests {
             let wtxn = shard_store.write_txn().expect("write_txn");
             {
                 let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
-                let replay_only = row(9);
-                let forgotten_live = row(3);
+                let replay_only = row(NamespaceId::SYSTEM, 9);
+                let forgotten_live = row(NamespaceId::SYSTEM, 3);
                 t.insert(&replay_only.memory_id_bytes, &replay_only)
                     .unwrap();
                 t.insert(&forgotten_live.memory_id_bytes, &forgotten_live)
@@ -1278,7 +1332,7 @@ mod tests {
 
         let source = Arc::new(RedbRebuildSource::<VECTOR_DIM>::new(resolver, shard_root));
         let scan = source.snapshot_vectors().expect("snapshot_vectors");
-        assert_eq!(scan.unreadable_frames(), 0);
+        assert_eq!(scan.unreadable_rows(), 0);
         let (pairs, carry_forward) = scan.into_vectors_and_carry_forward();
         assert!(carry_forward.is_empty());
 
@@ -1312,30 +1366,89 @@ mod tests {
         );
 
         let id = MemoryId::pack(0, 1, 1);
-        let (query, mut pointer) = {
+        let second = MemoryId::pack(0, 2, 1);
+        let query = {
             let read = metadata.read_txn().unwrap();
-            let query = brain_metadata::memory_frames::read_memory_frame(&metadata, &read, id)
+            brain_metadata::memory_frames::read_memory_frame(&metadata, &read, id)
                 .unwrap()
-                .unwrap();
-            let pointer = brain_metadata::memory_vector_pointer_get(&read, id)
                 .unwrap()
-                .unwrap();
-            (query, pointer)
         };
-        pointer.segment = u64::MAX;
-        let write = metadata.write_txn().unwrap();
-        brain_metadata::memory_vector_pointer_put(&write, id, pointer).unwrap();
-        write.commit().unwrap();
 
-        let damaged = source.snapshot_vectors().unwrap();
-        assert_eq!(damaged.unreadable_frames(), 1);
-        let (_, carry_forward) = damaged.into_vectors_and_carry_forward();
-        assert_eq!(carry_forward, std::collections::HashSet::from([id]));
+        // A live copy in a later tenant store must not contribute a second outcome.
+        let duplicate_namespace = {
+            let write = shard_store.write_txn().unwrap();
+            let namespace =
+                brain_metadata::namespace::namespace_intern_or_get(&write, "duplicate", 1).unwrap();
+            write.commit().unwrap();
+            namespace
+        };
+        assert_ne!(duplicate_namespace, NamespaceId::SYSTEM);
+        let duplicate_store = source.stores.get(duplicate_namespace).unwrap();
+        {
+            let write = duplicate_store.write_txn().unwrap();
+            let duplicate = row(duplicate_namespace, 1);
+            write
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(id.to_be_bytes(), duplicate)
+                .unwrap();
+            brain_metadata::memory_frames::append_memory_frame(
+                &duplicate_store,
+                &write,
+                id,
+                &query,
+            )
+            .unwrap();
+            write.commit().unwrap();
+        }
+
+        std::fs::remove_file(grouped_segment).unwrap();
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let damaged = {
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || TestLogWriter(writer.clone()))
+                .finish();
+            tracing::subscriber::with_default(subscriber, || source.snapshot_vectors().unwrap())
+        };
+        let logs = Arc::try_unwrap(logs).unwrap().into_inner().unwrap();
+        let events: Vec<serde_json::Value> = std::str::from_utf8(&logs)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|event: &serde_json::Value| {
+                event["fields"]["message"] == "memory HNSW vector read failed"
+            })
+            .collect();
+        assert_eq!(events.len(), 2);
+        for memory_id in [id, second] {
+            let hex = format!("{:032x}", memory_id.raw());
+            let matching: Vec<_> = events
+                .iter()
+                .filter(|event| event["fields"]["memory_id"].as_str() == Some(hex.as_str()))
+                .collect();
+            assert_eq!(matching.len(), 1);
+            assert_eq!(matching[0]["level"], "DEBUG");
+            assert!(matching[0]["fields"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("absent segment"));
+        }
+        assert_eq!(damaged.unreadable_rows(), 2);
+        let (pairs, carry_forward) = damaged.into_vectors_and_carry_forward();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, MemoryId::pack(0, 9, 1));
+        assert_eq!(carry_forward, std::collections::HashSet::from([id, second]));
 
         let (index, _) =
             brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
         let mut previous = brain_index::HnswIndex::new(index.params()).unwrap();
         previous.insert(id, &query).unwrap();
+        previous
+            .insert(second, live_vec(0.5).as_slice().try_into().unwrap())
+            .unwrap();
         index.swap(previous);
         let after = index.clone();
         glommio_run(move || async move {
@@ -1343,15 +1456,16 @@ mod tests {
                 .await
                 .unwrap();
             let brain_workers::RebuildOutcome::Published {
-                unreadable_frames, ..
+                unreadable_rows, ..
             } = outcome
             else {
                 panic!("periodic rebuild must publish");
             };
-            assert_eq!(unreadable_frames, 1);
+            assert_eq!(unreadable_rows, 2);
         });
         let hits = after.search_active(&query, after.len(), None);
-        for expected in [id, MemoryId::pack(0, 2, 1), MemoryId::pack(0, 9, 1)] {
+        assert_eq!(hits.len(), 3);
+        for expected in [id, second, MemoryId::pack(0, 9, 1)] {
             assert!(hits.iter().any(|(found, _)| *found == expected));
         }
     }
@@ -2010,7 +2124,7 @@ mod tests {
         let scan = RedbRebuildSource::<VECTOR_DIM>::new(resolver, shard_root)
             .snapshot_vectors()
             .expect("snapshot_vectors");
-        assert_eq!(scan.unreadable_frames(), 0);
+        assert_eq!(scan.unreadable_rows(), 0);
         let (pairs, carry_forward) = scan.into_vectors_and_carry_forward();
         assert!(carry_forward.is_empty());
         assert_eq!(pairs.len(), 1);

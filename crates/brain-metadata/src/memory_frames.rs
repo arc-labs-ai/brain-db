@@ -38,12 +38,14 @@ pub struct MemoryFrameReader<'a> {
 }
 
 /// A rebuild may reuse a graph vector only after a verified binding fails to read.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum RebuildFrameError {
     /// The pointer decoded, its sealing variant matched the row's subject or space, and the matching payload key is held. The frame read failed, so the rebuild may keep the last graph vector.
-    VerifiedBinding(MemoryPayloadError),
+    #[error("vector read failed with a verified binding: {0}")]
+    VerifiedBinding(#[source] MemoryPayloadError),
     /// The pointer, binding, or key could not be confirmed, including on refresh errors or at the relocation limit. The rebuild counts the row and never carries its vector.
-    UnverifiedBinding(MemoryPayloadError),
+    #[error("vector read failed with an unverified binding: {0}")]
+    UnverifiedBinding(#[source] MemoryPayloadError),
 }
 
 impl RebuildFrameError {

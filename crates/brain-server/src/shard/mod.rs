@@ -4986,11 +4986,8 @@ pub fn spawn_shard(
                 .spawn_blocking(move || {
                     let _entered = recovery_span.enter();
                     clean_interrupted_snapshots(&memory_snapshots_root);
-                    let bundle = find_latest_snapshot_dir(&memory_snapshots_root);
-                    let snapshot = bundle.as_ref().and_then(|(dir, manifest)| {
-                        load_memory_snapshot(dir, manifest, shard_uuid)
-                    });
-                    let snapshot_dir = bundle.map(|(dir, _)| dir);
+                    let (snapshot, snapshot_dir) =
+                        load_memory_snapshot(&memory_snapshots_root, shard_uuid);
                     let started = std::time::Instant::now();
                     let scan = source.snapshot_vectors()?;
                     let (index, summary) = recover_memory_index(params, snapshot, scan)?;
@@ -6464,31 +6461,47 @@ fn snapshot_entity_type_qnames(
 // UUID helper
 // ---------------------------------------------------------------------------
 
-/// Select the highest numeric checkpoint with a readable bundle manifest.
-fn find_latest_snapshot_dir(root: &Path) -> Option<(PathBuf, snapshot_manifest::SnapshotManifest)> {
+/// Select the newest bundle with a readable manifest.
+/// A missing root or a scan with only missing or invalid manifests returns `Ok(None)`.
+/// Other root or entry failures are discovery faults, as is a hard manifest
+/// fault on a checkpoint newer than every readable bundle.
+/// Once a bundle is selected, no older manifest is read.
+fn find_latest_snapshot_dir(
+    root: &Path,
+) -> std::io::Result<Option<(PathBuf, snapshot_manifest::SnapshotManifest)>> {
     use snapshot_manifest::{parse_snapshot_id, SnapshotManifest, MANIFEST_FILE};
+    use std::io::ErrorKind;
 
-    let entries = std::fs::read_dir(root).ok()?;
-    let mut best: Option<(u64, PathBuf, SnapshotManifest)> = None;
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry?;
         let Some(id) = entry.file_name().to_str().and_then(parse_snapshot_id) else {
             continue;
         };
-        if best.as_ref().is_some_and(|(current, _, _)| *current >= id) {
-            continue;
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         }
-        let path = entry.path();
+        candidates.push((id, entry.path()));
+    }
+    candidates.sort_unstable_by_key(|&(id, _)| std::cmp::Reverse(id));
+    for (id, path) in candidates {
         match SnapshotManifest::read_from(&path.join(MANIFEST_FILE)) {
-            Ok(manifest) => best = Some((id, path, manifest)),
-            Err(error) => {
+            Ok(manifest) => return Ok(Some((path, manifest))),
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
                 debug!(snapshot_id = id, error = %error, "snapshot bundle skipped: manifest unreadable");
             }
+            Err(error) => return Err(error),
         }
     }
-    best.map(|(_, path, manifest)| (path, manifest))
+    Ok(None)
 }
 
 fn clean_interrupted_snapshots(root: &Path) {
@@ -6522,28 +6535,47 @@ fn clean_interrupted_snapshots(root: &Path) {
     }
 }
 
-fn load_memory_snapshot(
-    dir: &Path,
-    manifest: &snapshot_manifest::SnapshotManifest,
-    shard_uuid: [u8; 16],
-) -> Option<HnswIndex> {
-    if !manifest.memory_graph_present() {
-        debug!(
-            snapshot_id = manifest.checkpoint_id,
-            "snapshot has no published memory HNSW graph"
-        );
-        return None;
-    }
-    match SharedHnsw::load_snapshot(dir, "hnsw", shard_uuid) {
-        Ok((index, taken_at_lsn)) => {
+/// Restore the memory graph from the newest published bundle and log one
+/// outcome: loaded (DEBUG), no snapshot (INFO) or a fault (WARN with the
+/// cause). Returns the graph, if restored, and the bundle directory the
+/// derived indexes restore from; a discovery fault yields neither.
+fn load_memory_snapshot(root: &Path, shard_uuid: [u8; 16]) -> (Option<HnswIndex>, Option<PathBuf>) {
+    let (outcome, bundle_dir) = match find_latest_snapshot_dir(root) {
+        Ok(Some((dir, manifest))) => (read_memory_snapshot(&dir, &manifest, shard_uuid), Some(dir)),
+        Ok(None) => (Ok(None), None),
+        Err(error) => (Err(HnswError::SnapshotIo(error)), None),
+    };
+    let index = match outcome {
+        Ok(Some((index, taken_at_lsn))) => {
             debug!(taken_at_lsn, "memory HNSW snapshot loaded");
             Some(index)
+        }
+        Ok(None) => {
+            info!("memory HNSW no snapshot");
+            None
         }
         Err(error) => {
             warn!(error = %error, "memory HNSW snapshot load failed");
             None
         }
+    };
+    (index, bundle_dir)
+}
+
+/// The bundle's memory graph, or `None` when the bundle published none.
+fn read_memory_snapshot(
+    dir: &Path,
+    manifest: &snapshot_manifest::SnapshotManifest,
+    shard_uuid: [u8; 16],
+) -> Result<Option<(HnswIndex, u64)>, HnswError> {
+    if !manifest.memory_graph_present() {
+        debug!(
+            snapshot_id = manifest.checkpoint_id,
+            "snapshot has no published memory HNSW graph"
+        );
+        return Ok(None);
     }
+    SharedHnsw::load_snapshot(dir, "hnsw", shard_uuid).map(Some)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -6557,7 +6589,7 @@ struct MemoryIndexRecovery {
     source: RecoverySource,
     inserted: u64,
     forgotten: usize,
-    unreadable_frames: usize,
+    unreadable_rows: usize,
 }
 
 impl MemoryIndexRecovery {
@@ -6575,14 +6607,14 @@ impl MemoryIndexRecovery {
                     nodes,
                     inserted = self.inserted,
                     forgotten = self.forgotten,
-                    unreadable_frames = self.unreadable_frames,
+                    unreadable_rows = self.unreadable_rows,
                     epoch,
                     elapsed_ms,
                     "memory HNSW recovered"
                 )
             };
         }
-        if self.unreadable_frames > 0 {
+        if self.unreadable_rows > 0 {
             emit_recovery!(tracing::Level::WARN);
         } else {
             emit_recovery!(tracing::Level::DEBUG);
@@ -6596,7 +6628,7 @@ fn recover_memory_index(
     snapshot: Option<HnswIndex>,
     scan: brain_workers::hnsw_maint::RebuildScan<VECTOR_DIM>,
 ) -> Result<(HnswIndex, MemoryIndexRecovery), HnswError> {
-    let unreadable_frames = scan.unreadable_frames();
+    let unreadable_rows = scan.unreadable_rows();
     let (mut vectors, carry_forward) = scan.into_vectors_and_carry_forward();
     if let Some(index) = &snapshot {
         index.append_searchable_vectors(&carry_forward, &mut vectors);
@@ -6636,7 +6668,7 @@ fn recover_memory_index(
                     source: RecoverySource::Snapshot,
                     inserted,
                     forgotten: forgotten_count,
-                    unreadable_frames,
+                    unreadable_rows,
                 },
             ));
         }
@@ -6649,7 +6681,7 @@ fn recover_memory_index(
             source,
             inserted: report.memories_inserted,
             forgotten: 0,
-            unreadable_frames,
+            unreadable_rows,
         },
     ))
 }
@@ -6739,15 +6771,13 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(CountWarnings(warnings.clone()));
         tracing::subscriber::with_default(subscriber, || {
             clean_interrupted_snapshots(root.path());
-            let (dir, manifest) = find_latest_snapshot_dir(root.path()).unwrap();
-            assert!(load_memory_snapshot(&dir, &manifest, [0; 16]).is_none());
+            assert!(load_memory_snapshot(root.path(), [0; 16]).0.is_none());
             assert_eq!(warnings.load(Ordering::Relaxed), 0);
 
             let broken = root.path().join(format!("{:020}", 2));
             write_snapshot_manifest(&broken, 2, true);
             clean_interrupted_snapshots(root.path());
-            let (dir, manifest) = find_latest_snapshot_dir(root.path()).unwrap();
-            assert!(load_memory_snapshot(&dir, &manifest, [0; 16]).is_none());
+            assert!(load_memory_snapshot(root.path(), [0; 16]).0.is_none());
             assert_eq!(warnings.load(Ordering::Relaxed), 1);
         });
     }
@@ -6788,14 +6818,9 @@ mod tests {
         .unwrap();
 
         clean_interrupted_snapshots(root.path());
-        let (dir, manifest) = find_latest_snapshot_dir(root.path()).unwrap();
-        assert_eq!(dir, complete);
-        assert_eq!(
-            load_memory_snapshot(&dir, &manifest, [0; 16])
-                .unwrap()
-                .len(),
-            1
-        );
+        let (snapshot, dir) = load_memory_snapshot(root.path(), [0; 16]);
+        assert_eq!(dir, Some(complete));
+        assert_eq!(snapshot.unwrap().len(), 1);
         assert!(!partial.exists());
     }
 
@@ -7963,7 +7988,7 @@ mod tests {
             let (index, summary) =
                 recover_memory_index(params, Some(snapshot), source.snapshot_vectors().unwrap())
                     .unwrap();
-            assert_eq!(summary.unreadable_frames, 1);
+            assert_eq!(summary.unreadable_rows, 1);
             assert_eq!(summary.source, RecoverySource::Snapshot);
             assert_eq!(summary.inserted, 1);
             assert_eq!(summary.forgotten, 0);
@@ -7978,7 +8003,7 @@ mod tests {
 
             let (index, summary) =
                 recover_memory_index(params, None, source.snapshot_vectors().unwrap()).unwrap();
-            assert_eq!(summary.unreadable_frames, 1);
+            assert_eq!(summary.unreadable_rows, 1);
             assert_eq!(summary.source, RecoverySource::Rebuilt);
             assert_eq!(index.len(), 1);
             assert_eq!(
@@ -8082,7 +8107,7 @@ mod tests {
             let (index, summary) =
                 recover_memory_index(params, Some(snapshot), source.snapshot_vectors().unwrap())
                     .unwrap();
-            assert_eq!(summary.unreadable_frames, 1);
+            assert_eq!(summary.unreadable_rows, 1);
             let hits = index.search(&damaged_vector, 2, None, |_| true);
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].0, readable);
@@ -8204,13 +8229,243 @@ mod tests {
             recover_memory_index(params, Some(snapshot), source.snapshot_vectors().unwrap())
                 .unwrap();
         assert_eq!(summary.source, RecoverySource::Snapshot);
-        assert_eq!(summary.unreadable_frames, 2);
+        assert_eq!(summary.unreadable_rows, 2);
         assert_eq!(summary.forgotten, 2);
         assert!(index.is_tombstoned(erased));
         assert!(index.is_tombstoned(key_unavailable));
         let hits = index.search(&readable_vector, 3, None, |_| true);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, readable);
+    }
+
+    #[test]
+    fn memory_index_recovery_boot_classifies_absent_partial_and_corrupt_snapshots() {
+        enum Prepare {
+            Nothing,
+            EmptyCheckpoint,
+            Manifest { memory_graph_present: bool },
+            CorruptArtifact(&'static str),
+        }
+
+        let root = TempDir::new().unwrap();
+        let checkpoint = root.path().join("00000000000000000001");
+        let missing_root = root.path().join("missing");
+        let file_root = root.path().join("file");
+        std::fs::write(&file_root, b"not a directory").unwrap();
+        let discovery_error = match find_latest_snapshot_dir(&file_root) {
+            Err(error) => error,
+            Ok(_) => panic!("expected snapshot discovery I/O error"),
+        };
+        assert_eq!(discovery_error.kind(), std::io::ErrorKind::NotADirectory);
+        let discovery_cause = discovery_error.to_string();
+        let params = IndexParams::default_v1();
+        let id = MemoryId::pack(0, 1, 1);
+        let mut vector = [0.0; VECTOR_DIM];
+        vector[0] = 1.0;
+
+        for (snapshots_root, prepare, level, message) in [
+            (
+                missing_root.as_path(),
+                Prepare::Nothing,
+                "INFO",
+                "memory HNSW no snapshot",
+            ),
+            (
+                file_root.as_path(),
+                Prepare::Nothing,
+                "WARN",
+                "memory HNSW snapshot load failed",
+            ),
+            (
+                root.path(),
+                Prepare::Nothing,
+                "INFO",
+                "memory HNSW no snapshot",
+            ),
+            (
+                root.path(),
+                Prepare::EmptyCheckpoint,
+                "INFO",
+                "memory HNSW no snapshot",
+            ),
+            (
+                root.path(),
+                Prepare::Manifest {
+                    memory_graph_present: false,
+                },
+                "INFO",
+                "memory HNSW no snapshot",
+            ),
+            (
+                root.path(),
+                Prepare::Manifest {
+                    memory_graph_present: true,
+                },
+                "WARN",
+                "memory HNSW snapshot load failed",
+            ),
+            (
+                root.path(),
+                Prepare::CorruptArtifact("hnsw.hnsw.graph"),
+                "WARN",
+                "memory HNSW snapshot load failed",
+            ),
+            (
+                root.path(),
+                Prepare::CorruptArtifact("hnsw.brain"),
+                "WARN",
+                "memory HNSW snapshot load failed",
+            ),
+        ] {
+            let artifact = match prepare {
+                Prepare::Nothing => None,
+                Prepare::EmptyCheckpoint => {
+                    std::fs::create_dir_all(&checkpoint).unwrap();
+                    None
+                }
+                Prepare::Manifest {
+                    memory_graph_present,
+                } => {
+                    snapshot_manifest::SnapshotManifest::new(
+                        0,
+                        1,
+                        "07".repeat(16),
+                        0,
+                        Default::default(),
+                        memory_graph_present,
+                    )
+                    .write_to(&checkpoint.join(snapshot_manifest::MANIFEST_FILE))
+                    .unwrap();
+                    None
+                }
+                Prepare::CorruptArtifact(artifact) => {
+                    std::fs::write(checkpoint.join(artifact), b"corrupt snapshot").unwrap();
+                    Some(artifact)
+                }
+            };
+            let events = crate::logging::capture_json(|| {
+                let (snapshot, _) = load_memory_snapshot(snapshots_root, [7; 16]);
+                assert!(snapshot.is_none());
+                let scan = brain_workers::hnsw_maint::RebuildScan::new(vec![(id, vector)]);
+                let (index, summary) = recover_memory_index(params, snapshot, scan).unwrap();
+                assert_eq!(summary.source, RecoverySource::Rebuilt);
+                assert!(index.contains(id));
+            });
+            let snapshot_events: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event["fields"]["message"].as_str(),
+                        Some("memory HNSW no snapshot" | "memory HNSW snapshot load failed")
+                    )
+                })
+                .collect();
+            assert_eq!(snapshot_events.len(), 1);
+            assert_eq!(snapshot_events[0]["level"], level);
+            assert_eq!(snapshot_events[0]["fields"]["message"], message);
+            if snapshots_root == file_root.as_path() {
+                assert!(snapshot_events[0]["fields"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(discovery_cause.as_str()));
+            }
+            if level == "WARN" {
+                assert!(snapshot_events[0]["fields"]["error"].is_string());
+            }
+            if let Some(artifact) = artifact {
+                std::fs::remove_file(checkpoint.join(artifact)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn memory_index_recovery_selects_newest_bundle_regardless_of_listing_order() {
+        use snapshot_manifest::{SnapshotManifest, MANIFEST_FILE};
+        use std::io::ErrorKind;
+
+        let create_checkpoint = |root: &Path, id: u64| {
+            let dir = root.join(format!("{id:020}"));
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        };
+        let write_manifest = |dir: &Path, id| {
+            SnapshotManifest::new(0, id, "07".repeat(16), 0, Default::default(), false)
+                .write_to(&dir.join(MANIFEST_FILE))
+                .unwrap();
+        };
+
+        for ids in [[1, 2], [2, 1]] {
+            let root = TempDir::new().unwrap();
+            let [first, second] = ids.map(|id| {
+                let dir = create_checkpoint(root.path(), id);
+                if id == 1 {
+                    std::fs::create_dir(dir.join(MANIFEST_FILE)).unwrap();
+                } else {
+                    write_manifest(&dir, id);
+                }
+                dir
+            });
+            let expected = if ids[0] == 2 { first } else { second };
+            let (dir, manifest) = find_latest_snapshot_dir(root.path()).unwrap().unwrap();
+            assert_eq!(dir, expected, "creation order {ids:?}");
+            assert_eq!(manifest.checkpoint_id, 2);
+        }
+
+        {
+            let root = TempDir::new().unwrap();
+            write_manifest(&create_checkpoint(root.path(), 1), 1);
+            let newer = create_checkpoint(root.path(), 2);
+            std::fs::create_dir(newer.join(MANIFEST_FILE)).unwrap();
+
+            let error = find_latest_snapshot_dir(root.path()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::IsADirectory);
+            let cause = error.to_string();
+            let events = crate::logging::capture_json(|| {
+                let (snapshot, bundle_dir) = load_memory_snapshot(root.path(), [7; 16]);
+                assert!(snapshot.is_none());
+                assert!(bundle_dir.is_none());
+
+                let id = MemoryId::pack(0, 1, 1);
+                let mut vector = [0.0; VECTOR_DIM];
+                vector[0] = 1.0;
+                let scan = brain_workers::hnsw_maint::RebuildScan::new(vec![(id, vector)]);
+                let (index, summary) =
+                    recover_memory_index(IndexParams::default_v1(), snapshot, scan).unwrap();
+                assert_eq!(summary.source, RecoverySource::Rebuilt);
+                assert!(index.contains(id));
+            });
+            let snapshot_events: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event["fields"]["message"].as_str(),
+                        Some("memory HNSW no snapshot" | "memory HNSW snapshot load failed")
+                    )
+                })
+                .collect();
+            assert_eq!(snapshot_events.len(), 1);
+            assert_eq!(snapshot_events[0]["level"], "WARN");
+            assert_eq!(
+                snapshot_events[0]["fields"]["message"],
+                "memory HNSW snapshot load failed"
+            );
+            assert!(snapshot_events[0]["fields"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(cause.as_str()));
+        }
+
+        {
+            let root = TempDir::new().unwrap();
+            let older = create_checkpoint(root.path(), 1);
+            write_manifest(&older, 1);
+            let newer = create_checkpoint(root.path(), 2);
+            std::fs::write(newer.join(MANIFEST_FILE), b"invalid manifest").unwrap();
+
+            let (dir, manifest) = find_latest_snapshot_dir(root.path()).unwrap().unwrap();
+            assert_eq!(dir, older);
+            assert_eq!(manifest.checkpoint_id, 1);
+        }
     }
 
     #[test]
