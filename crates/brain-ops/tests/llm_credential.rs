@@ -81,7 +81,7 @@ fn build_ctx() -> (tempfile::TempDir, OpsContext, SharedMetadataDb) {
         Arc::new(ring),
         Arc::new(ShardNamespaceDirectory::new(
             metadata.clone(),
-            dir.path().to_path_buf(),
+            executor.stores.catalog().clone(),
         )),
     ));
 
@@ -92,10 +92,11 @@ fn build_ctx() -> (tempfile::TempDir, OpsContext, SharedMetadataDb) {
 
 /// Intern a namespace so the dispatcher's fail-closed namespace gate resolves
 /// it, mirroring what key minting does.
-fn intern(metadata: &SharedMetadataDb, name: &str) {
+fn intern(ctx: &OpsContext, metadata: &SharedMetadataDb, name: &str) {
     let wtxn = metadata.write_txn().unwrap();
-    brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 0).unwrap();
+    let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 0).unwrap();
     wtxn.commit().unwrap();
+    ctx.executor.stores.catalog().admit(id, name).unwrap();
 }
 
 /// A caller bound to `namespace`, holding `permissions`, over a connection
@@ -169,7 +170,7 @@ async fn send(
 fn every_credential_op_needs_the_llm_credential_bit() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         // Everything except LLM_CREDENTIAL: a key that can write memories,
         // upload schemas and call admin ops still cannot touch the
@@ -220,7 +221,7 @@ fn a_delegated_op_can_never_register_a_credential() {
 fn a_plaintext_key_is_refused_over_an_unprotected_transport() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         let cleartext = RequestCaller::from_scope(
             SpaceId::derive_from_string(NS, "default"),
@@ -243,7 +244,7 @@ fn the_reads_do_not_require_a_protected_transport() {
     // credential unreadable over a connection it was never at risk on.
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         let cleartext = RequestCaller::from_scope(
             SpaceId::derive_from_string(NS, "default"),
@@ -266,7 +267,7 @@ fn the_reads_do_not_require_a_protected_transport() {
 fn a_provider_key_shorter_than_eight_characters_is_rejected() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         let err = send(&ctx, caller(NS, bits::FULL), put_body("sk-1234"))
             .await
@@ -282,7 +283,7 @@ fn a_provider_key_shorter_than_eight_characters_is_rejected() {
 fn a_normal_length_provider_key_is_accepted() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         send(&ctx, caller(NS, bits::FULL), put_body(KEY))
             .await
@@ -294,7 +295,7 @@ fn a_normal_length_provider_key_is_accepted() {
 fn a_registered_credential_reads_back_without_its_key() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         let put = send(&ctx, caller(NS, bits::FULL), put_body(KEY))
             .await
@@ -329,7 +330,7 @@ fn a_registered_credential_reads_back_without_its_key() {
 fn registering_again_reports_that_it_replaced_one() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         send(&ctx, caller(NS, bits::FULL), put_body(KEY))
             .await
@@ -348,7 +349,7 @@ fn registering_again_reports_that_it_replaced_one() {
 fn a_delete_reports_whether_anything_was_revoked() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         let nothing = send(&ctx, caller(NS, bits::FULL), delete_body())
             .await
@@ -375,8 +376,8 @@ fn a_delete_reports_whether_anything_was_revoked() {
 fn one_tenants_credential_is_invisible_to_another() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
-        intern(&metadata, OTHER_NS);
+        intern(&ctx, &metadata, NS);
+        intern(&ctx, &metadata, OTHER_NS);
 
         send(&ctx, caller(NS, bits::FULL), put_body(KEY))
             .await
@@ -418,7 +419,7 @@ fn verifying_with_no_credential_reports_that_rather_than_failing() {
     // key" is a successful verification, not an error.
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         let out = send(&ctx, caller(NS, bits::FULL), verify_body())
             .await
@@ -439,7 +440,7 @@ fn verifying_without_a_resolver_is_unreachable_not_unauthorized() {
     // never tried.
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         send(&ctx, caller(NS, bits::FULL), put_body(KEY))
             .await
@@ -532,7 +533,7 @@ type VerifyFailureCase = (&'static str, fn() -> brain_llm::LlmError);
 /// and hand back exactly what the tenant receives.
 async fn verify_against(failure: fn() -> brain_llm::LlmError) -> LlmCredentialVerifyResponse {
     let (_dir, ctx, metadata) = build_ctx();
-    intern(&metadata, NS);
+    intern(&ctx, &metadata, NS);
     let ctx =
         ctx.with_llm_credential_resolver(Some(Arc::new(ReadyResolver(Arc::new(FailingClient {
             failure,
@@ -692,7 +693,7 @@ fn a_deployment_with_no_store_refuses_rather_than_pretending() {
         );
         // No `with_llm_credentials`.
         let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path());
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         let err = send(&ctx, caller(NS, bits::FULL), put_body(KEY))
             .await
@@ -714,7 +715,7 @@ fn a_deployment_with_no_store_refuses_rather_than_pretending() {
 fn a_tenant_names_the_dialect_and_their_own_host_separately() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         send(
             &ctx,
@@ -758,8 +759,8 @@ fn a_tenant_names_the_dialect_and_their_own_host_separately() {
 fn two_tenants_on_one_dialect_reach_different_hosts() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
-        intern(&metadata, OTHER_NS);
+        intern(&ctx, &metadata, NS);
+        intern(&ctx, &metadata, OTHER_NS);
 
         send(
             &ctx,
@@ -804,7 +805,7 @@ fn two_tenants_on_one_dialect_reach_different_hosts() {
 fn a_dialect_this_build_cannot_frame_is_refused() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         for kind in ["azure", "gemini", "OpenAI", ""] {
             let err = send(
@@ -828,7 +829,7 @@ fn a_dialect_this_build_cannot_frame_is_refused() {
 fn a_cleartext_endpoint_off_the_loopback_is_refused_naming_the_host() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         let err = send(
             &ctx,
@@ -856,7 +857,7 @@ fn a_cleartext_endpoint_off_the_loopback_is_refused_naming_the_host() {
 fn an_endpoint_that_is_not_an_absolute_url_is_refused() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         for base_url in ["api.openai.com/v1", "", "ftp://api.openai.com/v1", "/v1"] {
             let err = send(
@@ -878,7 +879,7 @@ fn an_endpoint_that_is_not_an_absolute_url_is_refused() {
 fn a_registration_with_no_label_is_refused() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         let err = send(
             &ctx,
@@ -901,7 +902,7 @@ fn a_registration_with_no_label_is_refused() {
 fn a_vendor_endpoint_without_its_version_segment_is_refused_naming_the_url_that_works() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         for (kind, base_url, corrected) in [
             (
@@ -939,7 +940,7 @@ fn a_vendor_endpoint_without_its_version_segment_is_refused_naming_the_url_that_
 fn a_deployment_that_is_not_a_vendor_host_keeps_whatever_path_it_names() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         for base_url in [
             "https://gateway.acme.example/anthropic",
@@ -971,7 +972,7 @@ fn a_deployment_that_is_not_a_vendor_host_keeps_whatever_path_it_names() {
 fn verifying_a_stored_endpoint_registration_refuses_names_the_url_that_works() {
     brain_ops::test_support::run_in_glommio(|| async {
         let (_dir, ctx, metadata) = build_ctx();
-        intern(&metadata, NS);
+        intern(&ctx, &metadata, NS);
 
         let store = ctx.llm_credentials.clone().expect("a credential store");
         store

@@ -96,7 +96,7 @@ use brain_metadata::MetadataDb;
 use brain_ops::error::OpError;
 use brain_ops::subscribe::EventEnvelope;
 use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::executor::context::NamespaceStores;
+use brain_planner::executor::context::{NamespaceStores, NamespaceStoresError};
 use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 use brain_protocol::envelope::request::{ForgetMode, RequestBody};
 use brain_storage::arena::{
@@ -1375,7 +1375,7 @@ pub enum ShardError {
     NamespaceCatalogActivation {
         shard_id: ShardId,
         #[source]
-        source: std::io::Error,
+        source: NamespaceStoresError,
     },
 
     #[error("failed to create shard directory at {path}: {source}")]
@@ -3487,8 +3487,9 @@ fn activate_namespace_stores(
     shard_root: &Path,
     metadata: SharedMetadataDb,
 ) -> Result<NamespaceStores, ShardError> {
-    let activate = || -> std::io::Result<NamespaceStores> {
-        let stores = NamespaceStores::try_new(metadata, shard_root)?;
+    let activation_error = |source| ShardError::NamespaceCatalogActivation { shard_id, source };
+    let stores = NamespaceStores::try_new(metadata, shard_root).map_err(activation_error)?;
+    let scan = || -> std::io::Result<()> {
         let entries = stores.catalog().snapshot();
         let addressed: std::collections::HashSet<_> =
             entries.values().map(|entry| entry.uuid).collect();
@@ -3511,9 +3512,14 @@ fn activate_namespace_stores(
                     "namespace directory names no namespace this catalog holds; preserved");
             }
         }
-        Ok(stores)
+        Ok(())
     };
-    activate().map_err(|source| ShardError::NamespaceCatalogActivation { shard_id, source })
+    scan().map_err(|error| {
+        activation_error(NamespaceStoresError::Catalog(
+            brain_storage::NamespaceCatalogError::Io(error),
+        ))
+    })?;
+    Ok(stores)
 }
 
 #[derive(Default)]
@@ -4571,7 +4577,7 @@ pub fn spawn_shard(
             // answers for the namespaces this shard owns and for no others.
             // Opened before the resolver, which reads through it.
             let llm_credentials_for_ops = llm_config_for_closure.credentials.as_ref().map(|c| {
-                c.publish_for_shard(
+                c.open_for_shard(
                     stores_for_closure.shared().clone(),
                     stores_for_closure.catalog().clone(),
                 )
@@ -9137,15 +9143,10 @@ mod tests {
     fn catalog_contradicting_the_store_loses() {
         let (dir, md) = catalog_fixture();
         let id = intern_ns(&md, "acme");
-        brain_storage::write_catalog(
-            dir.path(),
-            &[brain_storage::NamespaceCatalogEntry {
-                id: 999,
-                name: "ghost".to_owned(),
-                uuid: brain_storage::NamespaceUuid::allocate(),
-            }],
-        )
-        .expect("seed a wrong catalog");
+        drop(
+            brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(999, "ghost".into())])
+                .expect("seed a wrong catalog"),
+        );
         activate_namespace_stores(7, dir.path(), md).expect("reconcile");
         let entries = brain_storage::load_catalog(dir.path()).expect("catalog");
         assert!(

@@ -271,7 +271,7 @@ impl NamespaceCatalog {
 /// # Errors
 /// [`NamespaceCatalogError::WouldOrphan`] when the catalog is unusable and
 /// `ns/` is populated; otherwise the I/O and JSON failures of rewriting it.
-pub fn reconcile_catalog(
+fn reconcile_catalog(
     shard_root: &Path,
     registry: &[(u32, String)],
 ) -> Result<Vec<NamespaceCatalogEntry>, NamespaceCatalogError> {
@@ -353,7 +353,7 @@ fn refuse_rebuild_over_populated_ns(shard_root: &Path) -> Result<(), NamespaceCa
 }
 
 /// Replace the catalog atomically. The caller must own writes to this shard.
-pub fn write_catalog(
+fn write_catalog(
     shard_root: &Path,
     entries: &[NamespaceCatalogEntry],
 ) -> Result<(), NamespaceCatalogError> {

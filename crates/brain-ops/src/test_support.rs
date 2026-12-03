@@ -36,16 +36,13 @@ pub fn single_body(outcome: DispatchOutcome) -> ResponseBody {
     }
 }
 
-/// Build a real `LexicalRetriever` over the namespace lexical registry rooted
-/// at `dir`. Tests pass a `tempfile::TempDir` so the indexes live for the
-/// duration of the test only.
-///
-/// Nothing is opened here: a namespace's index is opened the first time that
-/// namespace is read or written, so this helper cannot fail.
+/// Build a lexical retriever that opens each namespace's index on first use.
 #[must_use]
-pub fn tantivy_for_tests(dir: &Path) -> Arc<dyn LexicalRetriever> {
+pub fn tantivy_for_tests(
+    dirs: crate::index::text_indexer::ShardLexicalDirs,
+) -> Arc<dyn LexicalRetriever> {
     Arc::new(TantivyLexicalRetriever::new(
-        crate::index::text_indexer::lexical_indexes_at(dir),
+        crate::index::text_indexer::lexical_indexes(dirs),
     ))
 }
 
@@ -58,19 +55,18 @@ pub fn tantivy_for_tests(dir: &Path) -> Arc<dyn LexicalRetriever> {
 /// after seeding and before recall so the fixture matches a fully-indexed
 /// shard.
 #[must_use]
-pub fn reindex_memory_lexical_for_tests(
-    dir: &Path,
-    ctx: &crate::OpsContext,
-) -> Arc<dyn LexicalRetriever> {
+pub fn reindex_memory_lexical_for_tests(ctx: &crate::OpsContext) -> Arc<dyn LexicalRetriever> {
     // One rebuild per namespace: an index belongs to one namespace and its
     // swap touches that namespace's directory alone, so every namespace the
     // fixture seeded needs its own pass.
-    let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir);
+    let dirs = crate::index::text_indexer::ShardLexicalDirs::from_catalog(
+        ctx.executor.stores.catalog().clone(),
+    );
     for (namespace, store) in ctx.executor.stores.sweep_namespaces() {
         crate::index::text_indexer::rebuild_memory_text(&dirs, namespace, store.as_ref())
             .expect("rebuild_memory_text on a tempdir must succeed");
     }
-    tantivy_for_tests(dir)
+    tantivy_for_tests(dirs)
 }
 
 /// Build a real `SemanticRetriever` over the in-memory HNSW. The
@@ -116,7 +112,6 @@ pub fn graph_for_tests(
 /// each test's set-up stays a one-liner.
 #[must_use]
 pub fn retrievers_for_tests(
-    dir: &Path,
     embedder: Arc<dyn Dispatcher>,
     memory_index: SharedHnsw,
     stores: brain_planner::executor::context::NamespaceStores,
@@ -126,20 +121,22 @@ pub fn retrievers_for_tests(
     Arc<dyn GraphRetriever>,
 ) {
     (
-        tantivy_for_tests(dir),
+        tantivy_for_tests(crate::index::text_indexer::ShardLexicalDirs::from_catalog(
+            stores.catalog().clone(),
+        )),
         semantic_for_tests(embedder, memory_index, stores.clone()),
         graph_for_tests(stores),
     )
 }
 
 /// One-shot helper: build a default `OpsContext` whose three retriever
-/// slots are wired to real impls backed by `dir`. Pulls the embedder /
+/// slots are wired to the executor's namespace stores. Pulls the embedder /
 /// memory HNSW / metadata out of the already-built `ExecutorContext`
 /// so the test only has to pass one `ExecutorContext` value.
 #[must_use]
 pub fn ops_context_for_tests(
     executor: brain_planner::ExecutorContext,
-    dir: &Path,
+    _dir: &Path,
 ) -> crate::OpsContext {
     let embedder = executor.embedder.clone();
     let memory_index = executor.index.clone();
@@ -150,7 +147,7 @@ pub fn ops_context_for_tests(
     // every lane comes back empty. Both the semantic and the graph lane
     // resolve their store per call from this resolver.
     let (lexical, semantic, graph) =
-        retrievers_for_tests(dir, embedder, memory_index, executor.stores.clone());
+        retrievers_for_tests(embedder, memory_index, executor.stores.clone());
     let executor = executor.with_semantic_retriever(semantic.clone());
     crate::OpsContext::new(executor, lexical, semantic, graph)
 }

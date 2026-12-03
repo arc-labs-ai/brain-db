@@ -54,7 +54,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::namespace_catalog::{load_catalog, NamespaceCatalogError, NamespaceUuid};
+use crate::namespace_catalog::NamespaceUuid;
 
 // ---------------------------------------------------------------------------
 // Substrate names.
@@ -233,18 +233,6 @@ impl ShardPaths {
     /// The shard-level namespace ownership catalog.
     pub fn namespace_catalog(&self) -> PathBuf {
         self.root.join(NAMESPACE_CATALOG_FILE)
-    }
-
-    /// Read the paths for an address already recorded in the catalog.
-    pub fn namespace(
-        &self,
-        namespace: brain_core::NamespaceId,
-    ) -> Result<NamespacePaths, NamespaceCatalogError> {
-        let entry = load_catalog(&self.root)?
-            .into_iter()
-            .find(|entry| entry.id == namespace.raw())
-            .ok_or(NamespaceCatalogError::UnknownNamespace(namespace.raw()))?;
-        Ok(NamespacePaths::at(&self.root, entry.uuid))
     }
 
     // ---- typed-graph phases ----
@@ -470,7 +458,7 @@ pub fn wal_segment_stats(wal_dir: &Path) -> (u64, u64) {
 ///
 /// No lexical index directory is created here, because none exists at the
 /// shard root: both belong to a namespace and are created by
-/// [`ensure_namespace_dirs`].
+/// [`ensure_namespace_dirs_at`].
 ///
 /// Files (`arena.bin`, `metadata.redb`, `*.hnsw`, `llm_cache.redb`)
 /// are NOT created here — their owning modules open or create them on
@@ -485,20 +473,8 @@ pub fn ensure_dirs(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Create the store directories for an address already recorded in the catalog.
+/// Create the store directories at a resolved namespace address.
 /// Repeated calls are idempotent.
-pub fn ensure_namespace_dirs(
-    shard_root: &Path,
-    namespace: brain_core::NamespaceId,
-) -> std::io::Result<()> {
-    let p = ShardPaths::at(shard_root)
-        .namespace(namespace)
-        .map_err(std::io::Error::other)?;
-    ensure_namespace_dirs_at(&p)
-}
-
-/// [`ensure_namespace_dirs`] for a caller that has already resolved the
-/// namespace's address, so the catalog is not read twice.
 pub fn ensure_namespace_dirs_at(paths: &NamespacePaths) -> std::io::Result<()> {
     std::fs::create_dir_all(paths.root())?;
     std::fs::create_dir_all(paths.memory_text_tantivy())?;
@@ -695,25 +671,18 @@ mod tests {
     fn a_namespaces_directory_survives_a_rename() {
         let dir = tempfile::tempdir().unwrap();
         ensure_dirs(dir.path()).unwrap();
-        let before =
-            crate::namespace_catalog::reconcile_catalog(dir.path(), &[(1, "acme".to_owned())])
-                .unwrap();
-        let path_before = ShardPaths::at(dir.path())
-            .namespace(brain_core::NamespaceId::from(1))
+        let id = brain_core::NamespaceId::from(1);
+        let before = crate::NamespaceCatalog::reconcile(dir.path(), &[(1, "acme".into())])
             .unwrap()
-            .root()
-            .to_path_buf();
-        let after =
-            crate::namespace_catalog::reconcile_catalog(dir.path(), &[(1, "acme-eu".to_owned())])
-                .unwrap();
-        let path_after = ShardPaths::at(dir.path())
-            .namespace(brain_core::NamespaceId::from(1))
+            .lookup(id)
+            .unwrap();
+        let after = crate::NamespaceCatalog::reconcile(dir.path(), &[(1, "acme-eu".into())])
             .unwrap()
-            .root()
-            .to_path_buf();
+            .lookup(id)
+            .unwrap();
 
-        assert_eq!(before[0].uuid, after[0].uuid);
-        assert_eq!(path_before, path_after);
+        assert_eq!(before.uuid(), after.uuid());
+        assert_eq!(before.root(), after.root());
     }
 
     /// Two shards hand their first tenant the same interned id. Their
@@ -778,9 +747,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         ensure_dirs(dir.path()).unwrap();
         let id = brain_core::NamespaceId::from(7);
-        crate::reconcile_catalog(dir.path(), &[(id.raw(), "acme".into())]).unwrap();
-        ensure_namespace_dirs(dir.path(), id).unwrap();
-        let p = ShardPaths::at(dir.path()).namespace(id).unwrap();
+        let p = crate::NamespaceCatalog::reconcile(dir.path(), &[(id.raw(), "acme".into())])
+            .unwrap()
+            .lookup(id)
+            .unwrap();
+        ensure_namespace_dirs_at(&p).unwrap();
         assert!(p.root().is_dir());
         assert!(p.memory_text_tantivy().is_dir());
         assert!(p.statements_tantivy().is_dir());
@@ -826,13 +797,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         ensure_dirs(dir.path()).unwrap();
         let id = brain_core::NamespaceId::from(7);
-        crate::reconcile_catalog(dir.path(), &[(id.raw(), "acme".into())]).unwrap();
-        ensure_namespace_dirs(dir.path(), id).unwrap();
-        assert!(!ShardPaths::at(dir.path())
-            .namespace(id)
+        let p = crate::NamespaceCatalog::reconcile(dir.path(), &[(id.raw(), "acme".into())])
             .unwrap()
-            .aids_cache()
-            .exists());
+            .lookup(id)
+            .unwrap();
+        ensure_namespace_dirs_at(&p).unwrap();
+        assert!(!p.aids_cache().exists());
     }
 
     /// A namespace's provider credentials are inside its own directory and
@@ -858,13 +828,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         ensure_dirs(dir.path()).unwrap();
         let id = brain_core::NamespaceId::from(7);
-        crate::reconcile_catalog(dir.path(), &[(id.raw(), "acme".into())]).unwrap();
-        ensure_namespace_dirs(dir.path(), id).unwrap();
-        assert!(!ShardPaths::at(dir.path())
-            .namespace(id)
+        let p = crate::NamespaceCatalog::reconcile(dir.path(), &[(id.raw(), "acme".into())])
             .unwrap()
-            .llm_credentials_db()
-            .exists());
+            .lookup(id)
+            .unwrap();
+        ensure_namespace_dirs_at(&p).unwrap();
+        assert!(!p.llm_credentials_db().exists());
     }
 
     #[test]
@@ -872,14 +841,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         ensure_dirs(dir.path()).unwrap();
         let id = brain_core::NamespaceId::from(7);
-        crate::reconcile_catalog(dir.path(), &[(id.raw(), "acme".into())]).unwrap();
-        ensure_namespace_dirs(dir.path(), id).unwrap();
-        ensure_namespace_dirs(dir.path(), id).unwrap();
-        assert!(ShardPaths::at(dir.path())
-            .namespace(id)
+        let p = crate::NamespaceCatalog::reconcile(dir.path(), &[(id.raw(), "acme".into())])
             .unwrap()
-            .root()
-            .is_dir());
+            .lookup(id)
+            .unwrap();
+        ensure_namespace_dirs_at(&p).unwrap();
+        ensure_namespace_dirs_at(&p).unwrap();
+        assert!(p.root().is_dir());
     }
 
     #[test]

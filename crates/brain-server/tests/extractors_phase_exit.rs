@@ -222,8 +222,15 @@ fn read_pipeline_audit_after_stop(
     shard_root: &std::path::Path,
     memory_id: brain_core::MemoryId,
 ) -> Option<ExtractorPipelineAuditEntry> {
-    let path = ShardPaths::at(shard_root)
-        .namespace(memory_id.namespace())
+    let shard = std::sync::Arc::new(
+        MetadataDb::open(ShardPaths::at(shard_root).metadata_db())
+            .expect("open shard metadata after stop"),
+    );
+    let stores = brain_planner::executor::context::NamespaceStores::try_new(shard, shard_root)
+        .expect("reconcile shard catalog");
+    let path = stores
+        .catalog()
+        .lookup(memory_id.namespace())
         .expect("namespace address")
         .metadata_db();
     let db = MetadataDb::open(&path).expect("open the memory's namespace store after stop");

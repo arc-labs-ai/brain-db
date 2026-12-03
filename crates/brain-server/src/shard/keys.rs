@@ -1538,12 +1538,18 @@ mod tests {
             acme_id, globex_id,
             "two shards hand two tenants one id, which is the premise of this test",
         );
-        let acme_paths = brain_storage::ShardPaths::at(d.dir.path().join("shard-a"))
-            .namespace(acme_id)
-            .expect("acme address");
-        let globex_paths = brain_storage::ShardPaths::at(d.dir.path().join("shard-b"))
-            .namespace(globex_id)
-            .expect("globex address");
+        let acme_catalog = brain_storage::NamespaceCatalog::reconcile(
+            &d.dir.path().join("shard-a"),
+            &[(acme_id.raw(), "acme".into())],
+        )
+        .expect("acme catalog");
+        let globex_catalog = brain_storage::NamespaceCatalog::reconcile(
+            &d.dir.path().join("shard-b"),
+            &[(globex_id.raw(), "globex".into())],
+        )
+        .expect("globex catalog");
+        let acme_paths = acme_catalog.lookup(acme_id).expect("acme address");
+        let globex_paths = globex_catalog.lookup(globex_id).expect("globex address");
         assert_ne!(
             acme_paths.uuid(),
             globex_paths.uuid(),

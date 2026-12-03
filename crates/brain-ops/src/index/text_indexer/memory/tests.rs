@@ -22,8 +22,9 @@ use tantivy::{TantivyDocument, Term};
 use tempfile::TempDir;
 
 use crate::index::text_indexer::{
+    lexical_indexes,
     memory::{run_memory_text_indexer, MemoryTextDispatcher, MemoryTextOp},
-    CommitPolicy,
+    CommitPolicy, ShardLexicalDirs,
 };
 use crate::test_support::run_in_glommio;
 
@@ -32,11 +33,11 @@ use crate::test_support::run_in_glommio;
 /// op to a different namespace's index than the test reads.
 const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
 
-fn fresh_shard_dir() -> TempDir {
+fn fresh_shard_dir(registry: &[(u32, String)]) -> (TempDir, ShardLexicalDirs) {
     let dir = TempDir::new().expect("tempdir");
-    brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
+    let catalog = brain_storage::NamespaceCatalog::reconcile(dir.path(), registry)
         .expect("reconcile fresh shard catalog");
-    dir
+    (dir, ShardLexicalDirs::from_catalog(catalog))
 }
 
 /// Spin up a fresh namespace lexical registry and harvest its memory handle.
@@ -45,20 +46,31 @@ fn fresh_shard() -> (
     std::sync::Arc<brain_index::LexicalIndexes>,
     brain_index::IndexHandle,
 ) {
-    let dir = fresh_shard_dir();
-    let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
+    let (dir, _, indexes, handle) = fresh_shard_with_namespaces(&[(NS.raw(), "brain".into())]);
+    (dir, indexes, handle)
+}
+
+fn fresh_shard_with_namespaces(
+    registry: &[(u32, String)],
+) -> (
+    TempDir,
+    ShardLexicalDirs,
+    std::sync::Arc<brain_index::LexicalIndexes>,
+    brain_index::IndexHandle,
+) {
+    let (dir, dirs) = fresh_shard_dir(registry);
     let startup = NamespaceLexical::open(&dirs, NS).expect("open");
     assert!(
         matches!(startup.memory_status, IndexStatus::NeedsRebuild { .. }),
         "an empty lexical directory means the namespace's rows have not been indexed, which a rebuild is what settles",
     );
-    let indexes = crate::index::text_indexer::lexical_indexes_at(dir.path());
+    let indexes = lexical_indexes(dirs.clone());
     let handle = indexes
         .get(NS)
         .expect("get lexical namespace")
         .memory_text
         .clone();
-    (dir, indexes, handle)
+    (dir, dirs, indexes, handle)
 }
 
 fn fresh_metadata(dir: &Path) -> MetadataDb {
@@ -469,13 +481,13 @@ fn commit_by_count_flushes_at_n() {
 #[test]
 fn payload_stamped_on_commit_survives_reopen() {
     run_in_glommio(|| async {
-        let dir = fresh_shard_dir();
+        let (_dir, dirs) = fresh_shard_dir(&[(NS.raw(), "brain".into())]);
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
 
         // Run a scope so the drain task fully exits before we
         // Re-open the namespace lexical indexes after the drain task exits.
         {
-            let indexes = crate::index::text_indexer::lexical_indexes_at(dir.path());
+            let indexes = lexical_indexes(dirs.clone());
             let _handle = indexes
                 .get(NS)
                 .expect("get lexical namespace")
@@ -501,7 +513,6 @@ fn payload_stamped_on_commit_survives_reopen() {
             // writer already so we're safe.
         }
 
-        let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
         let reopen = NamespaceLexical::open(&dirs, NS).expect("reopen");
         assert!(
             matches!(reopen.memory_status, IndexStatus::Ready),
@@ -780,8 +791,8 @@ fn end_to_end_indexer_to_retriever() {
             TantivyLexicalRetriever,
         };
 
-        let dir = fresh_shard_dir();
-        let indexes = crate::index::text_indexer::lexical_indexes_at(dir.path());
+        let (_dir, dirs) = fresh_shard_dir(&[(NS.raw(), "brain".into())]);
+        let indexes = lexical_indexes(dirs);
         let _handle = indexes
             .get(NS)
             .expect("get lexical namespace")
@@ -849,8 +860,8 @@ fn live_retriever_observes_commit_via_shared_generation() {
             TantivyLexicalRetriever,
         };
 
-        let dir = fresh_shard_dir();
-        let indexes = crate::index::text_indexer::lexical_indexes_at(dir.path());
+        let (_dir, dirs) = fresh_shard_dir(&[(NS.raw(), "brain".into())]);
+        let indexes = lexical_indexes(dirs);
 
         // Read side built FIRST, from the same shard the indexer will write to
         // — mirrors `brain-server::shard::spawn`.
@@ -964,7 +975,8 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
     }
 
     run_in_glommio(|| async {
-        let (dir, indexes, _handle) = fresh_shard();
+        let (_dir, dirs, indexes, _handle) =
+            fresh_shard_with_namespaces(&[(NS.raw(), "brain".into())]);
         // N=1 so every op commits immediately — no interval races.
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
 
@@ -1009,7 +1021,6 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
         //    would fail with a LockFailure if the indexer still held it).
         //    Write beta through it, mimicking the rebuild populating the dir.
         {
-            let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
             let startup = NamespaceLexical::open(&dirs, NS).expect("reopen for rebuild");
             let idx = &startup.lexical.memory_text.index;
             let mut w = idx
@@ -1091,13 +1102,11 @@ fn a_namespace_whose_writer_cannot_be_built_does_not_stop_the_others() {
             panic!("timed out waiting for {want} hit(s) for {query:?}");
         }
 
-        let (dir, indexes, _handle) = fresh_shard();
         let other = NamespaceId::from(9);
-        brain_storage::NamespaceCatalog::reconcile(
-            dir.path(),
-            &[(NS.raw(), "brain".into()), (other.raw(), "other".into())],
-        )
-        .expect("reconcile both test namespaces");
+        let (_dir, dirs, indexes, _handle) = fresh_shard_with_namespaces(&[
+            (NS.raw(), "brain".into()),
+            (other.raw(), "other".into()),
+        ]);
         // N=1 so each op commits on arrival and the failure is observable
         // without waiting out an interval.
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
@@ -1113,7 +1122,6 @@ fn a_namespace_whose_writer_cannot_be_built_does_not_stop_the_others() {
 
         // Hold NS's per-directory writer lock for the whole test, so the
         // indexer cannot build a writer for NS.
-        let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
         let blocked = brain_index::NamespaceLexical::open(&dirs, NS)
             .expect("open NS")
             .lexical;

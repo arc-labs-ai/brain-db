@@ -461,7 +461,7 @@ fn erasure_hides_vectors_but_preserves_another_subjects_memory_and_shared_entity
         // Only the survivor needs lexical support; the erased memory is reached
         // through its vector. This fixture has no background text indexer.
         fix.ctx.lexical_retriever =
-            brain_ops::test_support::reindex_memory_lexical_for_tests(fix._dir.path(), &fix.ctx);
+            brain_ops::test_support::reindex_memory_lexical_for_tests(&fix.ctx);
         let erased = encode(&fix.ctx, gateway_for(priya), 11, cue).await;
         let orphaned = EntityId::from_bytes(
             create_entity(&fix.ctx, gateway_for(priya), 12, "Priya Patel")

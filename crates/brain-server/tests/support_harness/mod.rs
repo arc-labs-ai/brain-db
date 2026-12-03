@@ -228,14 +228,20 @@ pub async fn start_full_pipeline_in(
             brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
                 .expect("the shard store"),
         );
-        {
+        let id = {
             let wtxn = shard.write_txn().expect("a write transaction");
-            brain_metadata::namespace::namespace_intern_or_get(&wtxn, &namespace, 0)
+            let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, &namespace, 0)
                 .expect("intern the namespace");
             wtxn.commit().expect("commit");
-        }
+            id
+        };
+        let catalog = brain_storage::NamespaceCatalog::reconcile(
+            &shard_root,
+            &[(id.raw(), namespace.clone())],
+        )
+        .expect("reconcile shard catalog");
         setup
-            .open_for_shard(shard, shard_root)
+            .open_for_shard(shard, catalog)
             .put(
                 brain_metadata::tables::scope::DeclScope::base(&namespace),
                 brain_metadata::llm_credential::CredentialWrite {

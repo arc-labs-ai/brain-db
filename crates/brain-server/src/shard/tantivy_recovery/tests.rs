@@ -36,24 +36,22 @@ fn fresh() -> (
         .expect("open metadata")
         .with_entity_keys(Arc::new(fixture_entity_keys()))
         .with_space_keys(Arc::new(InMemorySpaceKeys::new()));
-    brain_storage::reconcile_catalog(dir.path(), &[(NS.raw(), "brain".into())]).unwrap();
-    let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(dir.path());
+    let catalog =
+        brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
+            .unwrap();
+    let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(catalog);
     (dir, metadata, dirs)
 }
 
 /// The namespace these tests recover.
 const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
 
-fn registry(root: &std::path::Path) -> std::sync::Arc<brain_index::LexicalIndexes> {
-    brain_ops::index::text_indexer::lexical_indexes_at(root)
-}
-
 #[test]
 /// An empty lexical directory means the namespace's rows have not been
 /// indexed, and recovery is what settles it — for a namespace holding no rows
 /// that costs an empty, stamped index.
 fn recover_makes_a_fresh_namespace_ready() {
-    let (dir, metadata, dirs) = fresh();
+    let (_dir, metadata, dirs) = fresh();
     let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
     assert!(matches!(
         startup.memory_status,
@@ -69,7 +67,7 @@ fn recover_makes_a_fresh_namespace_ready() {
     ));
     drop(startup);
 
-    let indexes = registry(dir.path());
+    let indexes = brain_ops::index::text_indexer::lexical_indexes(dirs.clone());
     let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
     assert_eq!(summary.namespaces, 1);
     assert_eq!(summary.ready, 0);
@@ -105,7 +103,7 @@ fn recover_makes_a_fresh_namespace_ready() {
 
 #[test]
 fn recover_with_corrupt_memory_index_rebuilds() {
-    let (dir, metadata, dirs) = fresh();
+    let (_dir, metadata, dirs) = fresh();
     let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
     drop(startup);
 
@@ -131,7 +129,7 @@ fn recover_with_corrupt_memory_index_rebuilds() {
     );
     drop(startup);
 
-    let indexes = registry(dir.path());
+    let indexes = brain_ops::index::text_indexer::lexical_indexes(dirs.clone());
     let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
     assert_eq!(summary.ready, 0);
     assert_eq!(summary.initialised, 1);
@@ -155,7 +153,7 @@ fn recover_with_corrupt_memory_index_rebuilds() {
 
 #[test]
 fn recover_with_indexed_form_mismatch_rebuilds() {
-    let (dir, metadata, dirs) = fresh();
+    let (_dir, metadata, dirs) = fresh();
     let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
     drop(startup);
 
@@ -192,7 +190,7 @@ fn recover_with_indexed_form_mismatch_rebuilds() {
         "statement index was never committed to"
     );
     drop(startup);
-    let indexes = registry(dir.path());
+    let indexes = brain_ops::index::text_indexer::lexical_indexes(dirs.clone());
     let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
     assert_eq!(summary.ready, 0);
     assert_eq!(summary.initialised, 1);
@@ -212,7 +210,7 @@ fn recover_with_indexed_form_mismatch_rebuilds() {
 
 #[test]
 fn recover_rebuilds_statements_with_join() {
-    let (dir, metadata, dirs) = fresh();
+    let (_dir, metadata, dirs) = fresh();
 
     // Set up entity + predicate + statement.
     let type_id: EntityTypeId = {
@@ -279,7 +277,7 @@ fn recover_rebuilds_statements_with_join() {
         id
     };
 
-    let indexes = registry(dir.path());
+    let indexes = brain_ops::index::text_indexer::lexical_indexes(dirs.clone());
     let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
     assert_eq!(summary.namespaces, 1);
     assert_eq!(summary.ready, 0);

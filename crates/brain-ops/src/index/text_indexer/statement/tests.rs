@@ -33,15 +33,16 @@ fn fresh_shard() -> (
     brain_index::IndexHandle,
 ) {
     let dir = TempDir::new().expect("tempdir");
-    brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
-        .expect("reconcile fresh shard catalog");
-    let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
+    let catalog =
+        brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
+            .expect("reconcile fresh shard catalog");
+    let dirs = crate::index::text_indexer::ShardLexicalDirs::from_catalog(catalog);
     let startup = NamespaceLexical::open(&dirs, NS).expect("open");
     assert!(
         matches!(startup.statements_status, IndexStatus::NeedsRebuild { .. }),
         "an empty lexical directory means the namespace's rows have not been indexed, which a rebuild is what settles",
     );
-    let indexes = crate::index::text_indexer::lexical_indexes_at(dir.path());
+    let indexes = crate::index::text_indexer::lexical_indexes(dirs);
     let handle = indexes
         .get(NS)
         .expect("get lexical namespace")

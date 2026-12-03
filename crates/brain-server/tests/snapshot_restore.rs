@@ -21,6 +21,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use brain_planner::executor::context::NamespaceStores;
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
@@ -232,9 +233,15 @@ fn count_memory_rows_at(metadata_db: &Path) -> u64 {
 /// The shard-root `metadata.redb` holds the namespace registry, the checkpoint
 /// log and the worker state, and no tenant row at all.
 fn count_namespace_memory_rows(dir: &Path, namespace: brain_core::NamespaceId) -> u64 {
+    let root = shard_root(dir);
+    let shard = std::sync::Arc::new(
+        brain_metadata::MetadataDb::open(root.join("metadata.redb")).expect("open metadata"),
+    );
+    let stores = NamespaceStores::try_new(shard, &root).expect("reconcile shard catalog");
     count_memory_rows_at(
-        &brain_storage::ShardPaths::at(shard_root(dir))
-            .namespace(namespace)
+        &stores
+            .catalog()
+            .lookup(namespace)
             .expect("namespace address")
             .metadata_db(),
     )
@@ -260,10 +267,13 @@ fn run_recovery(dir: &Path, uuid: [u8; 16], namespace: brain_core::NamespaceId) 
     let md = std::sync::Arc::new(
         brain_metadata::MetadataDb::open(root.join("metadata.redb")).expect("open metadata"),
     );
+    let stores = NamespaceStores::try_new(std::sync::Arc::clone(&md), &root)
+        .expect("reconcile shard catalog");
     let tenant = std::sync::Arc::new(
         brain_metadata::MetadataDb::open(
-            brain_storage::ShardPaths::at(&root)
-                .namespace(namespace)
+            stores
+                .catalog()
+                .lookup(namespace)
                 .expect("namespace address")
                 .metadata_db(),
         )

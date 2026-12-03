@@ -240,6 +240,14 @@ impl std::fmt::Debug for NamespaceStores {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum NamespaceStoresError {
+    #[error("namespace registry read failed")]
+    Registry(#[source] redb::Error),
+    #[error("namespace catalog activation failed")]
+    Catalog(#[source] brain_storage::NamespaceCatalogError),
+}
+
 impl NamespaceStores {
     /// `shared` keeps the namespace registry and anything else a boot must read
     /// before it knows which namespaces exist; `shard_root` is the shard
@@ -261,24 +269,23 @@ impl NamespaceStores {
     pub fn try_new(
         shared: SharedMetadataDb,
         shard_root: &std::path::Path,
-    ) -> std::io::Result<Self> {
+    ) -> Result<Self, NamespaceStoresError> {
         use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
         use redb::ReadableTable;
 
-        let registry = {
-            let txn = shared.read_txn().map_err(std::io::Error::other)?;
-            let table = txn
-                .open_table(NAMESPACE_BY_NAME_TABLE)
-                .map_err(std::io::Error::other)?;
+        let registry = (|| -> Result<_, redb::Error> {
+            let txn = shared.read_txn()?;
+            let table = txn.open_table(NAMESPACE_BY_NAME_TABLE)?;
             let mut registry = Vec::new();
-            for row in table.iter().map_err(std::io::Error::other)? {
-                let (name, id) = row.map_err(std::io::Error::other)?;
+            for row in table.iter()? {
+                let (name, id) = row?;
                 registry.push((id.value(), name.value().to_owned()));
             }
-            registry
-        };
+            Ok(registry)
+        })()
+        .map_err(NamespaceStoresError::Registry)?;
         let catalog = brain_storage::NamespaceCatalog::reconcile(shard_root, &registry)
-            .map_err(std::io::Error::other)?;
+            .map_err(NamespaceStoresError::Catalog)?;
         Ok(Self::from_catalog(shared, catalog))
     }
 

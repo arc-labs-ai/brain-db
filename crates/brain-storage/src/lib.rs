@@ -57,12 +57,11 @@ pub mod reflink;
 pub mod wal;
 
 pub use layout::{
-    ensure_dirs, ensure_namespace_dirs, ensure_namespace_dirs_at, wal_segment_stats,
-    NamespacePaths, ShardPaths, NAMESPACE_CATALOG_FILE, NS_DIR,
+    ensure_dirs, ensure_namespace_dirs_at, wal_segment_stats, NamespacePaths, ShardPaths,
+    NAMESPACE_CATALOG_FILE, NS_DIR,
 };
 pub use namespace_catalog::{
-    load_catalog, reconcile_catalog, write_catalog, NamespaceCatalog, NamespaceCatalogEntry,
-    NamespaceCatalogError, NamespaceUuid,
+    load_catalog, NamespaceCatalog, NamespaceCatalogEntry, NamespaceCatalogError, NamespaceUuid,
 };
 pub use reflink::reflink_or_copy;
 

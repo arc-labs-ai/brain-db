@@ -67,7 +67,7 @@ impl Dispatcher for MockDispatcher {
 
 struct Fixture {
     ctx: OpsContext,
-    tempdir: tempfile::TempDir,
+    _tempdir: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -78,10 +78,8 @@ impl Fixture {
     /// last encode and before recall; the read path's structural
     /// abstention needs a stored memory's own words to confirm it.
     fn reindex_lexical(&mut self) {
-        self.ctx.lexical_retriever = brain_ops::test_support::reindex_memory_lexical_for_tests(
-            self.tempdir.path(),
-            &self.ctx,
-        );
+        self.ctx.lexical_retriever =
+            brain_ops::test_support::reindex_memory_lexical_for_tests(&self.ctx);
     }
 }
 
@@ -104,7 +102,10 @@ fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
     );
 
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
-    Fixture { ctx, tempdir }
+    Fixture {
+        ctx,
+        _tempdir: tempdir,
+    }
 }
 
 // `_kind` is accepted for call-site compatibility but ignored: the

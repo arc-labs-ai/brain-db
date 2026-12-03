@@ -244,7 +244,7 @@ fn build(probe_outcome: VerifyOutcome, measured: Option<&str>) -> Fixture {
         Arc::new(ring),
         Arc::new(ShardNamespaceDirectory::new(
             metadata.clone(),
-            dir.path().to_path_buf(),
+            executor.stores.catalog().clone(),
         )),
     ));
 
@@ -409,6 +409,7 @@ fn the_vector_space_check_now_needs_the_provider_to_have_been_called() {
         let dir = tempfile::tempdir().unwrap();
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        intern(&metadata, NS);
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let executor = brain_ops::test_support::keyed_executor_for_tests(
             Arc::new(TaggedDispatcher {
@@ -425,7 +426,7 @@ fn the_vector_space_check_now_needs_the_provider_to_have_been_called() {
             Arc::new(ring),
             Arc::new(ShardNamespaceDirectory::new(
                 metadata.clone(),
-                dir.path().to_path_buf(),
+                executor.stores.catalog().clone(),
             )),
         ));
         let (probe, probe_calls) = ScriptedProbe::new(VerifyOutcome::Ok, Some(OTHER_SPACE));
@@ -433,7 +434,6 @@ fn the_vector_space_check_now_needs_the_provider_to_have_been_called() {
             .with_llm_credentials(Some(credentials.clone()))
             .with_embed_provider_registry(Some(Arc::new(TestRegistry::new())))
             .with_embed_key_probe(Some(probe));
-        intern(&metadata, NS);
 
         send(&ctx, caller(NS, bits::FULL), put_body("house-openai", KEY))
             .await

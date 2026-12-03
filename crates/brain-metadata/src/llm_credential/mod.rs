@@ -1045,6 +1045,7 @@ mod tests {
     struct Deployment {
         dir: tempfile::TempDir,
         shard: Arc<crate::MetadataDb>,
+        catalog: Arc<brain_storage::NamespaceCatalog>,
     }
 
     impl Deployment {
@@ -1054,20 +1055,23 @@ mod tests {
             let shard =
                 Arc::new(crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
             let wtxn = shard.write_txn().unwrap();
-            crate::namespace::namespace_intern_or_get(&wtxn, NS, NOW).unwrap();
-            crate::namespace::namespace_intern_or_get(&wtxn, OTHER_NS, NOW).unwrap();
+            let id = crate::namespace::namespace_intern_or_get(&wtxn, NS, NOW).unwrap();
+            let other_id = crate::namespace::namespace_intern_or_get(&wtxn, OTHER_NS, NOW).unwrap();
             wtxn.commit().unwrap();
-            Self { dir, shard }
+            let catalog = brain_storage::NamespaceCatalog::reconcile(
+                dir.path(),
+                &[(id.raw(), NS.into()), (other_id.raw(), OTHER_NS.into())],
+            )
+            .unwrap();
+            Self {
+                dir,
+                shard,
+                catalog,
+            }
         }
 
         fn access(&self, ring: KeyRing) -> LlmCredentialAccess {
-            LlmCredentialAccess::new(
-                Arc::new(ring),
-                Arc::new(ShardNamespaceDirectory::new(
-                    Arc::clone(&self.shard),
-                    self.dir.path().to_path_buf(),
-                )),
-            )
+            LlmCredentialAccess::new(Arc::new(ring), Arc::new(self.dirs()))
         }
 
         fn shard_roots(&self) -> Vec<PathBuf> {
@@ -1075,7 +1079,7 @@ mod tests {
         }
 
         fn dirs(&self) -> ShardNamespaceDirectory {
-            ShardNamespaceDirectory::new(Arc::clone(&self.shard), self.dir.path().to_path_buf())
+            ShardNamespaceDirectory::new(Arc::clone(&self.shard), Arc::clone(&self.catalog))
         }
     }
 
@@ -1287,24 +1291,26 @@ pub enum NamespaceDirectoryError {
 /// namespace this shard holds.
 pub struct ShardNamespaceDirectory {
     shard: Arc<crate::MetadataDb>,
-    shard_root: PathBuf,
+    catalog: Arc<brain_storage::NamespaceCatalog>,
 }
 
 impl std::fmt::Debug for ShardNamespaceDirectory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShardNamespaceDirectory")
-            .field("shard_root", &self.shard_root)
+            .field("shard_root", &self.catalog.shard_root())
             .finish_non_exhaustive()
     }
 }
 
 impl ShardNamespaceDirectory {
     /// `shard` is the shard-level store holding the namespace registry;
-    /// `shard_root` is the directory its `ns/` and `namespaces.catalog` sit
-    /// in.
+    /// `catalog` holds the shard's published namespace addresses.
     #[must_use]
-    pub fn new(shard: Arc<crate::MetadataDb>, shard_root: PathBuf) -> Self {
-        Self { shard, shard_root }
+    pub fn new(
+        shard: Arc<crate::MetadataDb>,
+        catalog: Arc<brain_storage::NamespaceCatalog>,
+    ) -> Self {
+        Self { shard, catalog }
     }
 }
 
@@ -1321,9 +1327,12 @@ impl NamespaceDirectory for ShardNamespaceDirectory {
             .map_err(|e| unavailable("reading the namespace registry", &e))?
             .ok_or_else(|| NamespaceDirectoryError::Unknown(namespace.to_owned()))?;
         drop(rtxn);
-        brain_storage::ShardPaths::at(&self.shard_root)
-            .namespace(id)
-            .map_err(|e| unavailable("resolving the namespace's directory", &e))
+        self.catalog.lookup(id).ok_or_else(|| {
+            NamespaceDirectoryError::Unavailable(format!(
+                "namespace {:08x} has no published catalog address",
+                id.raw()
+            ))
+        })
     }
 }
 

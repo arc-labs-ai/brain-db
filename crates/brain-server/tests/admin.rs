@@ -1461,8 +1461,15 @@ fn intern_tenant(shard_dir: &std::path::Path, tenant: &str) -> brain_core::Names
 fn namespace_store_path(shard_dir: &std::path::Path, memory: [u8; 16]) -> std::path::PathBuf {
     let raw = u32::from_be_bytes([memory[0], memory[1], memory[2], memory[3]]);
     let namespace = brain_core::NamespaceId::from(raw);
-    let paths = brain_storage::ShardPaths::at(shard_dir)
-        .namespace(namespace)
+    let shard = Arc::new(
+        brain_metadata::MetadataDb::open(brain_storage::ShardPaths::at(shard_dir).metadata_db())
+            .expect("open shard metadata"),
+    );
+    let stores = brain_planner::executor::context::NamespaceStores::try_new(shard, shard_dir)
+        .expect("reconcile shard catalog");
+    let paths = stores
+        .catalog()
+        .lookup(namespace)
         .expect("namespace address");
     brain_storage::ensure_namespace_dirs_at(&paths).expect("create namespace directories");
     paths.metadata_db()

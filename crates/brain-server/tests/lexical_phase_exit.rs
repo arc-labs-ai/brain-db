@@ -158,7 +158,14 @@ fn retrieve_memory_hits(
     namespace: brain_core::NamespaceId,
     term: &str,
 ) -> Vec<RankedItemId> {
-    let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(shard_dir);
+    let shard = std::sync::Arc::new(
+        brain_metadata::MetadataDb::open(brain_storage::ShardPaths::at(shard_dir).metadata_db())
+            .expect("open shard metadata post-stop"),
+    );
+    let stores = brain_planner::executor::context::NamespaceStores::try_new(shard, shard_dir)
+        .expect("reconcile shard catalog post-stop");
+    let dirs =
+        brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(stores.catalog().clone());
     let startup =
         NamespaceLexical::open(&dirs, namespace).expect("open namespace lexical index post-stop");
     {
@@ -169,7 +176,7 @@ fn retrieve_memory_hits(
         );
     }
     drop(startup);
-    let indexes = brain_ops::index::text_indexer::lexical_indexes_at(shard_dir);
+    let indexes = brain_ops::index::text_indexer::lexical_indexes(dirs);
     let retriever = TantivyLexicalRetriever::new(indexes);
     retriever
         .retrieve(

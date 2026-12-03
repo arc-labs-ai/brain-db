@@ -110,7 +110,7 @@ impl Dispatcher for MockDispatcher {
 
 struct Fixture {
     ctx: OpsContext,
-    tempdir: tempfile::TempDir,
+    _tempdir: tempfile::TempDir,
     metadata: SharedMetadataDb,
 }
 
@@ -119,10 +119,8 @@ impl Fixture {
     /// corpus the way a production shard does (no text-indexer worker runs
     /// in-process).
     fn reindex_lexical(&mut self) {
-        self.ctx.lexical_retriever = brain_ops::test_support::reindex_memory_lexical_for_tests(
-            self.tempdir.path(),
-            &self.ctx,
-        );
+        self.ctx.lexical_retriever =
+            brain_ops::test_support::reindex_memory_lexical_for_tests(&self.ctx);
     }
 
     /// Intern a tenant namespace into the shared metadata, returning its
@@ -154,7 +152,7 @@ fn build_fixture() -> Fixture {
 
     Fixture {
         ctx: brain_ops::test_support::ops_context_for_tests(executor, tempdir.path()),
-        tempdir,
+        _tempdir: tempdir,
         metadata,
     }
 }

@@ -98,7 +98,7 @@ impl Dispatcher for MockDispatcher {
 struct Fixture {
     clock: Arc<TestClock>,
     ctx: OpsContext,
-    tempdir: tempfile::TempDir,
+    _tempdir: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -107,10 +107,8 @@ impl Fixture {
     /// test). Call after the writes are committed and before the recall.
     /// In-txn pending writes are not in redb, so this does not affect them.
     fn reindex_lexical(&mut self) {
-        self.ctx.lexical_retriever = brain_ops::test_support::reindex_memory_lexical_for_tests(
-            self.tempdir.path(),
-            &self.ctx,
-        );
+        self.ctx.lexical_retriever =
+            brain_ops::test_support::reindex_memory_lexical_for_tests(&self.ctx);
     }
 }
 
@@ -135,7 +133,7 @@ fn build_fixture_with_index(shared: SharedHnsw, hnsw_writer: Writer) -> Fixture 
     ctx.txn_store = Arc::new(brain_ops::TxnStore::with_clock(clock.clone()));
     Fixture {
         ctx,
-        tempdir,
+        _tempdir: tempdir,
         clock,
     }
 }

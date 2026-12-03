@@ -67,7 +67,7 @@ impl Dispatcher for MockDispatcher {
 
 struct Fixture {
     ctx: OpsContext,
-    tempdir: tempfile::TempDir,
+    _tempdir: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -75,10 +75,8 @@ impl Fixture {
     /// corpus (no text-indexer worker runs in a unit test). Call after
     /// the last encode and before recall.
     fn reindex_lexical(&mut self) {
-        self.ctx.lexical_retriever = brain_ops::test_support::reindex_memory_lexical_for_tests(
-            self.tempdir.path(),
-            &self.ctx,
-        );
+        self.ctx.lexical_retriever =
+            brain_ops::test_support::reindex_memory_lexical_for_tests(&self.ctx);
     }
 }
 
@@ -95,7 +93,10 @@ fn build_fixture() -> Fixture {
         tempdir.path(),
     );
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
-    Fixture { ctx, tempdir }
+    Fixture {
+        ctx,
+        _tempdir: tempdir,
+    }
 }
 
 fn encode_req(rid: [u8; 16], text: &str) -> EncodeRequest {

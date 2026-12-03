@@ -379,8 +379,7 @@ fn recall_fills_buffer_then_boost_worker_applies() {
         // Populate the lexical lane from redb so recall sees a fully-indexed
         // corpus, the way a production shard does — without it the read path's
         // structural abstention drops the unanchored semantic-only hit.
-        let lexical =
-            brain_ops::test_support::reindex_memory_lexical_for_tests(tempdir.path(), &ctx);
+        let lexical = brain_ops::test_support::reindex_memory_lexical_for_tests(&ctx);
         ctx.lexical_retriever = lexical;
         let ctx = Rc::new(ctx);
 
