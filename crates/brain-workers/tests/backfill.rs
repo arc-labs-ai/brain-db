@@ -1,7 +1,7 @@
 //! Backfill worker integration tests.
 //!
-//! Guards the resumable/cancelable backfill machinery now wired to the
-//! `ADMIN_BACKFILL` / `ADMIN_BACKFILL_CANCEL` wire ops: a submitted run
+//! Guards the resumable/cancelable backfill machinery behind the HTTP
+//! backfill routes: a submitted run
 //! walks the `(memory × extractor)` grid, checkpointing each pair in the
 //! shared `worker_checkpoints` redb table; a restart (drop + re-create the
 //! worker over the same redb) resumes from the checkpoints without

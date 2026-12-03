@@ -6,15 +6,6 @@ use std::path::PathBuf;
 
 use brain_protocol::codec::opcode::Opcode;
 
-/// Wire identities unavailable to requests and responses.
-const RETIRED_RANGES: &[(u16, u16)] = &[(0x0060, 0x006F), (0x00E0, 0x00EF)];
-
-fn is_retired(value: u16) -> bool {
-    RETIRED_RANGES
-        .iter()
-        .any(|&(lo, hi)| (lo..=hi).contains(&value))
-}
-
 fn spec_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec")
 }
@@ -84,10 +75,9 @@ fn the_spec_is_readable_and_tabulates_opcodes() {
 }
 
 #[test]
-fn every_active_tabulated_opcode_exists_in_the_enum() {
+fn every_tabulated_opcode_exists_in_the_enum() {
     let missing: Vec<String> = tabulated_opcodes()
         .into_iter()
-        .filter(|(value, _)| !is_retired(*value))
         .filter(|(value, _)| Opcode::from_u16(*value).is_err())
         .map(|(value, name)| format!("  {value:#06x}  {name}"))
         .collect();
@@ -101,10 +91,32 @@ fn every_active_tabulated_opcode_exists_in_the_enum() {
     );
 }
 
+/// Retired substrate admin opcode values: 16 requests (`0x0060–0x006F`)
+/// and 16 responses (`0x00E0–0x00EF`), none of which may be reassigned.
+const RETIRED_OPCODE_COUNT: u32 = 32;
+
 #[test]
 fn retired_wire_identities_are_unknown() {
-    for &(lo, hi) in RETIRED_RANGES {
+    let retired: Vec<_> = reserved_ranges()
+        .into_iter()
+        .filter(|(_, _, bullet)| bullet.to_ascii_lowercase().contains("retired"))
+        .collect();
+    let width: u32 = retired
+        .iter()
+        .map(|(lo, hi, _)| u32::from(hi - lo) + 1)
+        .sum();
+    assert_eq!(
+        width, RETIRED_OPCODE_COUNT,
+        "the spec's retired ranges must cover all {RETIRED_OPCODE_COUNT} retired opcode values"
+    );
+
+    let tabulated = tabulated_opcodes();
+    for (lo, hi, _) in retired {
         for value in lo..=hi {
+            assert!(
+                !tabulated.contains_key(&value),
+                "retired wire identity {value:#06x} must stay out of opcode tables"
+            );
             assert!(
                 matches!(Opcode::from_u16(value), Err(brain_protocol::ProtocolError::UnknownOpcode(v)) if v == value),
                 "retired wire identity {value:#06x} must stay unknown"

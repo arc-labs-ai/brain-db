@@ -522,15 +522,8 @@ These are checked in order — dimension first (cheapest), then finiteness, then
 
 #### 16.8 ADMIN_*
 
-- The connection's key MUST carry the `ADMIN` permission bit (resolved during AUTH). Otherwise `PermissionDenied`.
-- The permission check comes first, and for the substrate admin range it is the
-  only check that runs: an authorized caller then receives `InvalidRequest`
-  naming the HTTP admin listener, because those opcodes are refused on this
-  plane by design (§03 §1.6). So a client cannot distinguish "I lack the admin
-  bit" from "this operation is HTTP-only" by the error alone — the first is
-  `PermissionDenied`, the second `InvalidRequest`.
-- `ADMIN_LIST_PENDING_CONTRADICTIONS` is the one that proceeds to parameter
-  validation, as documented in its request shape.
+- Live typed-graph admin operations require the `ADMIN` permission bit resolved during AUTH. Otherwise the operation returns `PermissionDenied`.
+- Retired substrate admin opcodes return `BadOpcode` during frame decoding. The connection stays open.
 
 #### 16.9 Typed-graph opcodes (`0x01xx`)
 

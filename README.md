@@ -408,8 +408,8 @@ tree, not a roadmap summary.
   the `summarizer-llm` or `summarizer-ollama` build feature, and the published
   image is built with neither.
 - **One embedding model per data set, bound at first boot.** There is no
-  in-place migration — `ADMIN_MIGRATE_EMBEDDINGS` is a reserved opcode with no
-  handler. Changing models means a fresh data directory and a full re-ingest.
+  in-place migration. Changing models means a fresh data directory and a full
+  re-ingest.
   Retrieval quality and language coverage are properties of the endpoint you
   pointed `[embedder]` at, not of Brain.
 - **A delegated write names no subject.** `act_as` selects a namespace and a

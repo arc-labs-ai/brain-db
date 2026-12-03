@@ -302,7 +302,7 @@ Every memory belongs to exactly one session. The `session_id` field names a sess
 
 The default session (`session_id = 0`) is implicitly present for every space. Memories without an explicit session belong to the default.
 
-**INVARIANT:** A memory's `session_id` is fixed at encode. An opcode is allocated for moving a memory between sessions (`0x0067`), but it is refused on the wire with the rest of the substrate admin set and has no route on the admin listener, so nothing reaches it. A memory encoded into the wrong session stays there; the fix is to re-encode under the right id and forget the original.
+**INVARIANT:** A memory's `session_id` is fixed at encode. To correct the session, re-encode under the right id and forget the original.
 
 ## 11. Memory kinds
 
@@ -394,7 +394,7 @@ Each `Consolidated` memory has `DERIVED_FROM` edges pointing to its source episo
 
 **A memory's kind does not change.** No transition is reachable.
 
-An opcode is allocated for operator reclassification (`ADMIN_RECLASSIFY`, `0x0068`, carrying `memory_id` and `new_kind`), but it is refused on the wire with the rest of the substrate admin set and has no route on the admin listener, so nothing reaches it. There is no salience-driven promotion path, and no worker rewrites a `kind` byte.
+A memory's kind cannot be reclassified through the wire protocol or the HTTP admin listener. There is no salience-driven promotion path, and no worker rewrites a `kind` byte.
 
 The one thing that happens across kinds is not a transition at all: the consolidation worker leaves each episodic memory episodic and writes a *new* `Consolidated` memory carrying a `DERIVED_FROM` edge to each source.
 
@@ -504,7 +504,7 @@ Three states: `Active`, `Tombstoned`, `Reclaimed`. A memory's kind never changes
 - Its lexical-index and hypothetical-question rows are dropped, its timeline-index entry is removed, and its deduplication fingerprint is evicted, so a re-encode of the same text does not fold into a dead memory.
 - Edges adjacent to it are tagged for cleanup but may still be present.
 
-The tombstone state is **not** brief. It is a grace window, seven days by default, and it exists to be long: a soft forget stays reversible for its whole duration. Reversal is an admin-plane operation on the memory id, and it is refused in exactly two cases — the forget was hard, or the grace window has passed. The state is never observable to client queries. An opcode is reserved for listing tombstoned memories, but like the rest of the substrate admin set it is refused on the wire and has no route on the admin listener, so there is no operator surface reading it today either.
+The tombstone state is **not** brief. It is a grace window, seven days by default, and it exists to be long: a soft forget stays reversible for its whole duration. Reversal is an admin-plane operation on the memory id, and it is refused in exactly two cases — the forget was hard, or the grace window has passed. The state is never observable to client queries. The HTTP admin listener provides no route for listing tombstoned memories.
 
 **Reclaimed.** The grace window has passed and the reclamation worker has reaped the memory. Its `MemoryId` now resolves to nothing.
 

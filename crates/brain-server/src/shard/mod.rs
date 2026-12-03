@@ -5969,8 +5969,8 @@ async fn shard_main_loop(
                 }
             }
             ShardRequest::BackfillSubmit { request, reply_tx } => {
-                // Reach the same per-shard worker handle the rejected wire
-                // op would: the `Arc<dyn BackfillControl>` threaded
+                // Reach the per-shard worker handle: the
+                // `Arc<dyn BackfillControl>` threaded
                 // onto the executor context at shard construction. `submit`
                 // is a synchronous `&self` push onto worker-owned state, so
                 // no borrow crosses the reply `.await`.

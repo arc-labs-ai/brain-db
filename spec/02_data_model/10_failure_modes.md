@@ -55,7 +55,7 @@ That is what rules the check out, not an omission. Because writing to a session 
 
 **Failure mode.** A memory's stored vector has been corrupted (cosmic ray, disk error, software bug) and no longer represents the memory's text. The vector has two at-rest copies — the authoritative redb row and the arena image rebuilt from the log at startup — and either can be the corrupted one.
 
-**Detection.** There is none. Brain does not verify a vector against its text, and it does not check a stored vector's norm on read: the embedding layer normalizes on the way in, and nothing re-asserts that afterwards. There is no integrity-check worker scanning for it either — the admin integrity-check opcode is allocated but refused on the wire and has no route on the admin listener, so no surface runs such a scan.
+**Detection.** There is none. Brain does not verify a vector against its text, and it does not check a stored vector's norm on read: the embedding layer normalizes on the way in, and nothing re-asserts that afterwards. No worker runs such a scan, and neither the wire protocol nor the HTTP admin listener exposes one.
 
 What *is* checked is redb's own page checksums (§6), which catch the corruption modes that reach a page rather than a single value. A corrupted vector that survives its page checksum is silently scored against the query.
 

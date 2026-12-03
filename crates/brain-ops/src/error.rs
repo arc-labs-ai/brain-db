@@ -211,8 +211,8 @@ pub enum OpError {
     /// Diagnostic-only: a retrieval retriever degraded after the shard
     /// spawned (tantivy segment corruption, an HNSW reader going
     /// stale, etc.). Surfaced only by admin / health surfaces
-    /// (`/health`, `ADMIN_STATS`) so operators learn about the
-    /// degradation; never returned from `handle_recall` in v1,
+    /// (`/health`) so operators learn about the degradation;
+    /// never returned from `handle_recall` in v1,
     /// because RECALL is a single verb whose path the server picks
     /// and whose required sinks shard spawn guarantees.
     #[error("retrieval unavailable on this shard: {0}")]

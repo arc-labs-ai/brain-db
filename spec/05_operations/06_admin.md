@@ -17,18 +17,9 @@ port (`[server] admin_addr`), gated by a bearer admin token (`[admin] token`,
 or `BRAIN__ADMIN__TOKEN` from the environment — prefer the environment for a
 production secret) — not a family of wire opcodes.
 
-**Twelve** `ADMIN_*` request bodies decode and are then rejected permanently
-with *"admin operations are served over the HTTP admin listener, not the wire
-protocol"* — `ADMIN_STATS`, `ADMIN_SNAPSHOT`, `ADMIN_RESTORE`,
-`ADMIN_INTEGRITY_CHECK`, `ADMIN_MIGRATE_EMBEDDINGS`, `ADMIN_CREATE_SESSION`,
-`ADMIN_RENAME_SESSION`, `ADMIN_MOVE_MEMORY`, `ADMIN_RECLASSIFY`,
-`ADMIN_LIST_TOMBSTONED`, `ADMIN_BACKFILL`, `ADMIN_BACKFILL_CANCEL`
-(`crates/brain-ops/src/dispatch.rs:486-500`). It is a refusal rather than a
-`NotYetImplemented`, because the plane is wrong, not the version.
-
-Four more are opcode *numbers* only — `ADMIN_TOKENIZE`, `ADMIN_REGISTER_MODEL`,
-`ADMIN_ABORT_MIGRATION`, `ADMIN_RETIRE_FINGERPRINT` — with no request type, no
-decode and no dispatch arm, so they never reach a rejection either (§2).
+The substrate admin opcode ranges are retired and reserved. Frames carrying
+them return `BadOpcode` and leave the connection open. See
+[03 Opcodes](../04_wire_protocol/03_opcodes.md) §3.
 
 **Four** `ADMIN_*` opcodes are genuine per-shard wire ops and are dispatched —
 the typed-graph admin range: `ADMIN_LIST_MERGE_PROPOSALS` (0x0170),
@@ -87,9 +78,9 @@ Specified in this section and **not built**:
 | `ADMIN_FLUSH_CACHES` | No route; caches are dropped by restarting |
 | `ADMIN_PROMOTE_TO_CONSOLIDATED` | No route; consolidation is the worker's business only |
 | `ADMIN_HEALTH_CHECK`'s detailed report | `/healthz` and `/readyz` answer yes/no; the per-check report below does not exist |
-| `ADMIN_STATS`'s per-space scope | `GET /v1/spaces/{id}` answers **501** — it needs a `space_id` secondary index |
-| `ADMIN_MOVE_MEMORY`, `ADMIN_RECLASSIFY`, `ADMIN_LIST_TOMBSTONED` | Opcode numbers allocated and rejected; nothing implements them. The closest live paths are `POST /v1/extract/backfill` for re-extraction, and `MEMORY_LIST`, whose `include_tombstoned` flag is honoured at the row level while the timeline index holds no tombstoned rows to surface |
-| `ADMIN_TOKENIZE`, `ADMIN_REGISTER_MODEL`, `ADMIN_ABORT_MIGRATION`, `ADMIN_RETIRE_FINGERPRINT` | Opcode *numbers* only: no request type, no decode, no dispatch arm. See [07.06 Migration](../07_embedding/06_migration.md) |
+| Per-space statistics | `GET /v1/spaces/{id}` answers **501** — it needs a `space_id` secondary index |
+| Moving memories, reclassifying memories, and listing tombstones | No operator routes. The closest live paths are `POST /v1/extract/backfill` for re-extraction, and `MEMORY_LIST`, whose `include_tombstoned` flag is honoured at the row level while the timeline index holds no tombstoned rows to surface |
+| Token inspection and embedding migration | No operator routes. See [07.06 Migration](../07_embedding/06_migration.md) |
 
 ## 3. Statistics — `GET /metrics` and the debug snapshot
 
@@ -209,9 +200,7 @@ not call anything.
 A **space** is the tenant's store; a **session** is the tier below it
 ([20. Tenancy](../20_tenancy/00_purpose.md)). Neither is administered by an
 `ADMIN_*` operation: both are first-class wire ops, because an agent creates and
-lists its own sessions. The two `ADMIN_*` numbers that named this tier —
-`ADMIN_CREATE_SESSION` and `ADMIN_RENAME_SESSION` — are among the twelve the
-dispatcher refuses (§1).
+lists its own sessions.
 
 ```
 SPACE_CREATE / SPACE_LIST / SPACE_DELETE          (wire)

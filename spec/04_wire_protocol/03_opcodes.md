@@ -83,66 +83,9 @@ The opcode is a big-endian `u16` in the frame header (bytes 5–6). The high byt
 
 ### 1.6 Admin operations
 
-**Read this table as a numbering record, not as a menu.** The operator control
-plane is the HTTP admin listener; these numbers are kept so the admin range
-never has to be renumbered, and the dispatcher refuses all of them with
-*"admin operations are served over the HTTP admin listener, not the wire
-protocol"*. That is a permanent rejection, not a `NotYetImplemented`: the
-plane is wrong, not the version. The one admin op that IS dispatched —
-`ADMIN_LIST_PENDING_CONTRADICTIONS`, 0x0178 — sits with the typed-graph family
-in §2.6, because it is a genuine per-shard read.
-
-The `Status` column says which of three things a number is:
-
-- **rejected** — request and response bodies exist, the opcode decodes, and
-  the dispatcher refuses it, naming the route that serves it instead.
-- **number only** — no request or response body is defined and there is no
-  dispatch arm. A frame carrying one decodes its header and is then refused.
-- **dispatched** — a live wire op (none in this section; see §1.7).
-
-| Opcode | Name | Direction | Purpose | Status |
-|---|---|---|---|---|
-| 0x0060 | `ADMIN_STATS_REQ` | C → S | Request stats | rejected — `GET /metrics`, `GET /v1/diagnostics/debug-snapshot?shard=N` |
-| 0x00E0 | `ADMIN_STATS_RESP` | S → C | Stats response | rejected |
-| 0x0061 | `ADMIN_SNAPSHOT_REQ` | C → S | Take a snapshot | rejected — `POST /v1/snapshots` |
-| 0x00E1 | `ADMIN_SNAPSHOT_RESP` | S → C | Snapshot result | rejected |
-| 0x0062 | `ADMIN_RESTORE_REQ` | C → S | Restore from snapshot | rejected — `POST /v1/snapshots/{id}/restore` |
-| 0x00E2 | `ADMIN_RESTORE_RESP` | S → C | Restore result | rejected |
-| 0x0063 | `ADMIN_INTEGRITY_CHECK_REQ` | C → S | Run integrity check | rejected — no standalone route; integrity is verified inside snapshot restore |
-| 0x00E3 | `ADMIN_INTEGRITY_CHECK_RESP` | S → C | Integrity result | rejected |
-| 0x0064 | `ADMIN_MIGRATE_EMBEDDINGS_REQ` | C → S | Re-embed all memories | rejected — embedding migration is unbuilt ([07.06](../07_embedding/06_migration.md)) |
-| 0x00E4 | `ADMIN_MIGRATE_EMBEDDINGS_RESP` | S → C | Migration progress (streaming) | rejected |
-| 0x0065 | `ADMIN_CREATE_SESSION_REQ` | C → S | Create a named session with metadata | rejected — `SESSION_CREATE` (§1.6a) is the live op |
-| 0x00E5 | `ADMIN_CREATE_SESSION_RESP` | S → C | Session creation ack | rejected |
-| 0x0066 | `ADMIN_RENAME_SESSION_REQ` | C → S | Rename a session | rejected — nothing renames a session on either plane |
-| 0x00E6 | `ADMIN_RENAME_SESSION_RESP` | S → C | Rename ack | rejected |
-| 0x0067 | `ADMIN_MOVE_MEMORY_REQ` | C → S | Move a memory between sessions | rejected — unimplemented anywhere |
-| 0x00E7 | `ADMIN_MOVE_MEMORY_RESP` | S → C | Move ack | rejected |
-| 0x0068 | `ADMIN_RECLASSIFY_REQ` | C → S | Change a memory's kind | rejected — nearest live path is `POST /v1/extract/backfill` |
-| 0x00E8 | `ADMIN_RECLASSIFY_RESP` | S → C | Reclassify ack | rejected |
-| 0x0069 | `ADMIN_LIST_TOMBSTONED_REQ` | C → S | List tombstoned memories (debug) | rejected — `MEMORY_LIST`'s `include_tombstoned` is honoured at the row level, but the timeline index holds no tombstoned rows to surface |
-| 0x00E9 | `ADMIN_LIST_TOMBSTONED_RESP` | S → C | List response (streaming) | rejected |
-| 0x006A | `ADMIN_TOKENIZE_REQ` | C → S | Tokenize text for inspection | number only |
-| 0x00EA | `ADMIN_TOKENIZE_RESP` | S → C | Tokenizer output | number only |
-| 0x006B | `ADMIN_REGISTER_MODEL_REQ` | C → S | Register an additional embedding-model fingerprint | number only |
-| 0x00EB | `ADMIN_REGISTER_MODEL_RESP` | S → C | Registration ack | number only |
-| 0x006C | `ADMIN_ABORT_MIGRATION_REQ` | C → S | Abort an in-progress embedding migration | number only |
-| 0x00EC | `ADMIN_ABORT_MIGRATION_RESP` | S → C | Abort ack | number only |
-| 0x006D | `ADMIN_RETIRE_FINGERPRINT_REQ` | C → S | Retire a model fingerprint after a completed migration | number only |
-| 0x00ED | `ADMIN_RETIRE_FINGERPRINT_RESP` | S → C | Retire ack | number only |
-| 0x006E | `ADMIN_BACKFILL_REQ` | C → S | Submit a backfill run (re-run extractors over a memory range) | rejected — `POST /v1/backfill`, which returns the run id |
-| 0x00EE | `ADMIN_BACKFILL_RESP` | S → C | Backfill submission ack (id + initial progress) | rejected — `GET /v1/backfill` |
-| 0x006F | `ADMIN_BACKFILL_CANCEL_REQ` | C → S | Cancel an in-flight backfill run by id | rejected — `DELETE /v1/backfill/{id}` |
-| 0x00EF | `ADMIN_BACKFILL_CANCEL_RESP` | S → C | Cancel ack (final progress snapshot) | rejected |
-
-The backfill pair is worth singling out, because it is the one admin family
-with a live per-shard worker behind it: the HTTP routes reach the same
-resumable `BackfillWorker` handle through the shard's message loop. The wire
-opcodes are refused all the same — the control plane is the listener, not the
-protocol.
-
-The admin plane's full route table is
-[05.06 Admin operations](../05_operations/06_admin.md).
+Substrate admin opcodes are retired and reserved (§3). Operator actions use the
+[HTTP admin listener](../05_operations/06_admin.md). The live typed-graph admin
+operations are listed in §2.6.
 
 ### 1.6a Space & session registry
 
@@ -163,7 +106,7 @@ Non-admin registry ops, scoped to the caller's `(namespace, space)` and `act_as`
 | 0x0075 | `SESSION_DELETE_REQ` | C → S | Remove a session's memories + graph rows (soft by default) |
 | 0x00F5 | `SESSION_DELETE_RESP` | S → C | Delete ack (`existed`, `memories_forgotten`) |
 
-These are the **tenant-facing** registry. `ADMIN_CREATE_SESSION` / `ADMIN_RENAME_SESSION` (§1.6) are a separate, admin-gated operator surface that names sessions and is not `act_as`-aware. Spaces and sessions are also created lazily by the first write that names one, so an explicit create is for provisioning metadata ahead of time, not a precondition for writing.
+Sessions are created only through tenant-facing operations, explicitly by `SESSION_CREATE` or lazily by the first write that names the session. No operation renames a session. Spaces are also created lazily on first write. Explicit creation provisions metadata ahead of that write.
 
 ### 1.6b Tenant LLM provider credentials
 
@@ -375,14 +318,12 @@ The substrate `RECALL` opcode (`0x0021`) is the primary vector recall. The pipel
 Responses live at `0x01F0–0x01FF`: `0x01F0`, `0x01F1`, `0x01F2` and `0x01F8` respectively.
 
 **These four are the `ADMIN_*` opcodes the dispatcher serves.** Each requires
-the `ADMIN` permission bit like the rest of the family, but unlike the
-substrate admin numbers in §1.6 none of them is an operational command: the
-merge-review trio decides rows in this shard's own entity-ambiguity queue and
-the contradiction listing reads this shard's own audit, so they belong on the
-plane the shard answers. Everything operational — snapshots, rebuilds,
-backfill control, key provisioning — is HTTP.
+the `ADMIN` permission bit. The merge-review trio decides rows in this shard's
+own entity-ambiguity queue and the contradiction listing reads this shard's
+own audit. Deployment-wide operator actions use the
+[HTTP admin listener](../05_operations/06_admin.md).
 
-`0x0173`–`0x0177` are **unallocated**. Backfill is not among them: it is a substrate admin op at `0x006E` / `0x006F` (§1.6), where it is implemented with a scope selector, extractor-id list, dry-run flag and a cancel verb — see [`05_frame_layouts.md`](05_frame_layouts.md) §35.
+`0x0173`–`0x0177` are **unallocated**.
 
 ### 2.7 SUBSCRIBE event types (typed graph)
 
@@ -417,6 +358,7 @@ There is no `SCHEMA_NOT_DECLARED` error: the gate is per-type, not per-namespace
 
 Within the substrate namespace (`0x00xx`), the following low-byte ranges are reserved:
 
+- `0x0060–0x006F` and `0x00E0–0x00EF` — retired and reserved. These opcodes MUST NOT be reassigned. The decoder treats them as unknown opcodes (`BadOpcode`). Operator actions use the [HTTP admin listener](../05_operations/06_admin.md).
 - 0x70–0x75 / 0xF0–0xF5 — **allocated** to the space & session registry (§1.6a).
 - 0x76–0x79 / 0xF6–0xF9 — **allocated** to the tenant LLM provider credential ops (§1.6b).
 - 0x7A–0x7C / 0xFA–0xFC — **allocated** to the tenant embedding credential ops (§1.6c).
@@ -436,8 +378,6 @@ Receivers MUST treat unknown opcodes as protocol errors (sending `ERROR` with `B
 ## 4. Symmetry between request and response
 
 For most operations, the request opcode `0x002N` corresponds to the response opcode `0x00AN`. Mnemonic: low byte's high bit set = response, low nibble selects the operation.
-
-For admin operations, the pattern is `0x006N` → `0x00EN`.
 
 Typed-graph opcodes follow the same convention within their `0x01xx` namespace: e.g. `0x0130 ENTITY_CREATE` (request) ↔ `0x01B0 ENTITY_CREATE_RESP`.
 
@@ -609,7 +549,7 @@ If, after handshake, the server receives a frame whose `wire_version` differs fr
 
 ### Diagnostic surfaces
 
-- `WELCOME.chosen_version` is the wire version a connection settled on, and `WELCOME.server_id` carries the server build. There is no wire op that reports the version separately: `ADMIN_STATS` (`0x0060`) is refused on this plane (§1.6), so the operator's view of a running server is the HTTP admin listener's `GET /metrics` and `GET /v1/diagnostics/debug-snapshot`.
+- `WELCOME.chosen_version` is the wire version a connection settled on, and `WELCOME.server_id` carries the server build. There is no wire op that reports the version separately: the operator's view of a running server is the HTTP admin listener's `GET /metrics` and `GET /v1/diagnostics/debug-snapshot`.
 - Logs record connections that fail handshake with a version mismatch.
 
 ### Client responsibilities

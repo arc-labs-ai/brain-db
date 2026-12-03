@@ -631,7 +631,7 @@ Returns:
 
 #### Wire surface
 
-In v1.0 contradiction inspection is internal to Brain (used by query routing here) and surfaced by one admin op, `ADMIN_LIST_PENDING_CONTRADICTIONS` (`0x0178` / `0x01F8`, see [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md) §4). Unlike the substrate admin set, that op **is** served on the wire, admin-gated. There is **no** `STATEMENT_LIST_CONTRADICTIONS` wire opcode in v1.
+In v1.0 contradiction inspection is internal to Brain (used by query routing here) and surfaced by one admin op, `ADMIN_LIST_PENDING_CONTRADICTIONS` (`0x0178` / `0x01F8`, see [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md) §4). That op is served on the wire, admin-gated. There is **no** `STATEMENT_LIST_CONTRADICTIONS` wire opcode in v1.
 
 Clients that want contradictions:
 

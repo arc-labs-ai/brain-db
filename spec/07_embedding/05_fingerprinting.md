@@ -112,7 +112,7 @@ What is **not** a swap is moving the same model to another host. The new endpoin
 
 A shard holds one model, in one place: `embedding_model_fp_active` in its arena header. There is no per-shard set of fingerprints to keep, because a second fingerprint cannot enter — §6 refuses it at the write.
 
-`ADMIN_REGISTER_MODEL` (`0x006B`) and `ADMIN_RETIRE_FINGERPRINT` (`0x006D`) are allocated opcode numbers with no request body and no dispatch arm, and nothing for a handler to act on: a model becomes a shard's model by being the one the startup probe measured when its arena was empty, not by being registered.
+The startup probe establishes a shard's model fingerprint when its arena is empty.
 
 The recorded reference set sits beside the arena, in the data directory, and is what a later boot compares an endpoint against (§3.1). It is not a registry either: it holds one space, and a boot that measures another is refused rather than adding a second.
 

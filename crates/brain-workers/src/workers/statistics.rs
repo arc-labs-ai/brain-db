@@ -1,9 +1,9 @@
 //! Statistics update worker.
 //!
 //! Every 5 min, scans `MEMORIES_TABLE` + `SharedHnsw` and refreshes
-//! a per-shard `Stats` cache. The `ADMIN_STATS` handler holds a clone
-//! of [`StatisticsUpdateWorker::cache_handle`] and reads the cache
-//! without doing the scan itself.
+//! a per-shard `Stats` cache. Readers take
+//! [`StatisticsUpdateWorker::cache_handle`] or [`StatisticsUpdateWorker::snapshot`]
+//! and read the cache without doing the scan.
 //!
 //! ## v1 deviations (documented)
 //!
@@ -79,8 +79,7 @@ impl StatisticsUpdateWorker {
         self.cache.read().clone()
     }
 
-    /// Hand the cache handle to consumers (e.g., the `ADMIN_STATS`
-    /// handler). Cloning bumps the `Arc` refcount.
+    /// Hand the cache handle to a reader. Cloning bumps the `Arc` refcount.
     #[must_use]
     pub fn cache_handle(&self) -> Arc<RwLock<Stats>> {
         self.cache.clone()

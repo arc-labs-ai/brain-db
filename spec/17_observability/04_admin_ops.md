@@ -511,7 +511,7 @@ curl -s           http://127.0.0.1:9092/v1/backfill
 curl -s -X DELETE http://127.0.0.1:9092/v1/backfill/<backfill-id>
 ```
 
-`POST /v1/extract/backfill` is fire-and-forget: it reports how many memories it enqueued and skipped, and then the normal ExtractorWorker drains them. `POST /v1/backfill` drives the resumable worker — per-`(memory, extractor)` checkpoints, progress accounting, and a cancel verb. Use the first for a small nudge, the second for a real re-extraction run. Both are also reachable over the wire protocol as `ADMIN_BACKFILL` (`0x006E`) / `ADMIN_BACKFILL_CANCEL` (`0x006F`).
+`POST /v1/extract/backfill` is fire-and-forget: it reports how many memories it enqueued and skipped, and then the normal ExtractorWorker drains them. `POST /v1/backfill` drives the resumable worker — per-`(memory, extractor)` checkpoints, progress accounting, and a cancel verb. Use the first for a small nudge, the second for a real re-extraction run.
 
 Related single-record repair:
 

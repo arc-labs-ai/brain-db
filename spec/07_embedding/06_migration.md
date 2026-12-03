@@ -2,14 +2,9 @@
 
 The procedure for changing the embedding model on a running deployment.
 
-> **Status: specified, not built.** Nothing in the engine performs an embedding
-> migration. The four opcode numbers this section leans on —
-> `ADMIN_MIGRATE_EMBEDDINGS` (`0x0064`), `ADMIN_ABORT_MIGRATION` (`0x006C`),
-> `ADMIN_REGISTER_MODEL` (`0x006B`) and `ADMIN_RETIRE_FINGERPRINT` (`0x006D`) —
-> are allocated in the wire table and have no implementation: the first is
-> refused by the dispatcher along with the rest of the substrate admin range,
-> and the other three have no request body and no dispatch arm at all. There is
-> no admin route either.
+> **Status: specified, not built.** The engine provides no migration route.
+> The substrate migration opcodes are retired and reserved and return
+> `BadOpcode` without closing the connection.
 >
 > **Refusal is built; conversion is not.** A shard's arena holds one
 > embedding-model fingerprint, and both the write path and the semantic read
@@ -198,7 +193,7 @@ A different-dim migration may need 2× disk space. If Brain runs out:
 
 ## 11. Aborting a migration
 
-Aborting an in-progress migration was to be `ADMIN_ABORT_MIGRATION`. Intended behaviour:
+An abort would have the following behaviour:
 
 - Same-dim migration: half-migrated memories have the new fingerprint and the new vector; the other half have old fingerprint and old vector. Configuration determines which the active model is. The operator can re-start migration with the same or a different new model.
 
@@ -211,8 +206,6 @@ Aborting is rare. The common path is "let it finish".
 A migration would need to record *two* models as legitimate for the duration of the pass, and nowhere records more than one: a shard's model is the single fingerprint in its arena header, and the write path refuses anything else ([`05_fingerprinting.md`](05_fingerprinting.md) §6, §8). Whatever admits the second model for the length of a migration is part of the migration, and is not built.
 
 No fingerprint record carries a dimension field either, which is why `ENCODE_VECTOR_DIRECT` checks a submitted vector's length against the server's `VECTOR_DIM` rather than against anything the fingerprint claims.
-
-`ADMIN_REGISTER_MODEL` (`0x006B`) and `ADMIN_RETIRE_FINGERPRINT` (`0x006D`) remain allocated opcode numbers with no request body and no dispatch arm.
 
 ## 13. Cross-version migrations
 

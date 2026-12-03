@@ -353,7 +353,7 @@ Transactions are local to a single shard. Cross-shard transactions are not suppo
 
 A small set of operations for administrative use, never on the agent's hot path.
 
-**Administration is a separate plane.** The wire protocol reserves opcodes for the substrate admin operations — statistics, snapshot and restore, integrity check, embedding re-encode, operator session create and rename, move-memory, reclassify, tombstone listing, backfill — and then **refuses all of them**: a client that sends one is answered with an error saying administration is served over the HTTP admin listener. The refusal is uniform across that set, so holding the admin permission bit on a wire connection reaches none of them.
+**Administration is a separate plane.** Operator actions use the HTTP admin listener. The retired substrate admin opcodes are reserved and return `BadOpcode` without closing the connection.
 
 The admin operations served on the wire are the merge-review trio — `ADMIN_LIST_MERGE_PROPOSALS` (`0x0170` / `0x01F0`), `ADMIN_APPROVE_MERGE` (`0x0171` / `0x01F1`) and `ADMIN_REJECT_MERGE` (`0x0172` / `0x01F2`) — and the pending-contradiction listing (`0x0178` / `0x01F8`). All four are admin-gated like the rest but answered inline. Each decides or reads a shard's own reconciliation state — the entity-ambiguity queue and the contradiction audit — rather than acting on the deployment, which is why they sit with the typed-graph opcodes and not behind the admin listener.
 
@@ -361,7 +361,7 @@ The reason to split them off rather than gate them is that the two surfaces want
 
 The administrative surface covers snapshot and restore, index rebuilds, extraction backfill, worker control, configuration read and reload, audit query and export, API-key and space management, per-memory restore, shard listing and creation, and runtime diagnostics. The routes, their permission model, and the authorization boundary are specified in [17. Observability](../17_observability/00_purpose.md).
 
-Re-embedding every memory under a new model is **not** currently part of that surface. An opcode is reserved for it, but it is refused on the wire like the rest and has no route on the admin listener, so there is no path to invoke it; the model-fingerprint machinery that such an operation would drive is described in [07. Embedding Layer](../07_embedding/00_purpose.md).
+Re-embedding every memory under a new model has no wire operation or HTTP admin route. The model-fingerprint machinery is described in [07. Embedding Layer](../07_embedding/00_purpose.md).
 
 ---
 
@@ -376,7 +376,7 @@ Re-embedding every memory under a new model is **not** currently part of that su
 | `FORGET` | Write | No | Yes | ~3 ms |
 | `SUBSCRIBE` | Read | Yes | No | ~1 ms (setup) |
 | `TXN_*` | Both | No | Yes (on commit) | ~5 ms |
-| `ADMIN_*` | — | — | — | Refused on the wire; the operator plane is HTTP (`05.06`). `ADMIN_LIST_PENDING_CONTRADICTIONS` is the exception |
+| `ADMIN_*` | — | — | — | Four typed-graph admin ops are served, admin-gated (`0x0170`–`0x0172`, `0x0178`; 04.09). The substrate admin opcodes are retired and return `BadOpcode` (04.03 §3). Operator actions use HTTP (`05.06`). |
 
 ---
 

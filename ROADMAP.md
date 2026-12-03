@@ -118,10 +118,9 @@ cannot satisfy.
 - **Multi-region active-active.** Cross-region writes with replication.
 - **Federated knowledge graphs.** Cross-node entity and statement queries — a
   different system from Brain's local-first design.
-- **Embedding-model migration.** An offline re-embed path behind the reserved
-  `ADMIN_MIGRATE_EMBEDDINGS` opcode, plus a register-model /
-  retire-fingerprint admin surface. Today a model change means a fresh
-  deployment and a re-ingest.
+- **Embedding-model migration.** An offline re-embed path on the HTTP
+  admin listener, plus register-model / retire-fingerprint operator routes.
+  Today a model change means a fresh deployment and a re-ingest.
 - **A query language.** The wire protocol is typed RPC; a SQL-like text
   language would be a separate, much larger effort.
 

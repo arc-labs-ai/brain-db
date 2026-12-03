@@ -61,9 +61,9 @@ The registry is **derived, recomputable view state**. Every row summarizes memor
 
 ## 6. Memory ↔ session relationship
 
-A memory's `session_id` is set at encode time. It is **not** mutable on the hot path, and it is not mutable by an application at all: an opcode is reserved for moving a memory between sessions (`0x0067`), but it is refused on the wire with the rest of the substrate admin set and has no route on the admin listener, so nothing reaches it today.
+A memory's `session_id` is fixed at encode time.
 
-Why it is kept off the hot path: most applications never need to move a memory at runtime, and exposing it there invites a mass-move from a logic bug. The practical consequence of it being unreachable is that a memory encoded into the wrong session stays there; the fix is to re-encode under the right id and forget the original.
+Brain offers no operation to move a memory between sessions. A memory encoded into the wrong session stays there. To correct it, re-encode the memory under the intended session ID and forget the original.
 
 ## 7. Querying by session
 
@@ -110,7 +110,7 @@ The v1 cascade is synchronous: it tombstones every matching memory in one pass. 
 
 There is nothing to rename. A session has no server-side name; `title` is a display field set at `SESSION_CREATE`. Changing how a session is labelled in a UI is a client concern.
 
-Opcodes are reserved for an operator-side session create and rename (`0x0065` / `0x0066`) whose payloads do carry a `name`. They are refused on the wire with the rest of the substrate admin set and have no route on the admin listener, so they are not a surface an application — or an operator — reaches today. Nothing in the client-facing model resolves a session through a name.
+Nothing in the client-facing model resolves a session through a name. Sessions cannot be renamed through either interface.
 
 ## 12. Statistics and listing
 

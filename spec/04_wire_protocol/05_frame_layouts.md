@@ -35,7 +35,7 @@ The selector field is named `space`, not `space_id`. `space_id` is the derived 1
 
 It is honored only if the connection principal holds `can_act_as` and `act_as.namespace` is within its `may_act` allowlist — otherwise the op is rejected with `ActAsDenied` (see [`07_error_handling.md`](07_error_handling.md) §3.3). Every schema namespace check binds to the effective namespace, and `GET_CAPABILITIES.schema_namespaces` is filtered to the (effective) caller's own namespace for every caller.
 
-`act_as` is **absent** from the frames that are not tenant-scoped: the handshake (`HELLO`, `AUTH`), liveness and stream control (`PING`, `CLIENT_PONG`, `BYE`, `CANCEL_STREAM`, `UNSUBSCRIBE`), the mid-transaction frames (`TXN_COMMIT`, `TXN_ABORT` — the txn is already bound to an identity by `TXN_BEGIN`), and every operator admin frame (`ADMIN_STATS`, `ADMIN_SNAPSHOT`, `ADMIN_RESTORE`, `ADMIN_INTEGRITY_CHECK`, `ADMIN_MIGRATE_EMBEDDINGS`, `ADMIN_CREATE_SESSION`, `ADMIN_RENAME_SESSION`, `ADMIN_MOVE_MEMORY`, `ADMIN_RECLASSIFY`, `ADMIN_LIST_TOMBSTONED`, `ADMIN_LIST_PENDING_CONTRADICTIONS`, `ADMIN_BACKFILL`, `ADMIN_BACKFILL_CANCEL`). Admin frames act on the shard, not on a tenant's rows, and are gated by the `ADMIN` permission bit instead.
+`act_as` is **absent** from the frames that are not tenant-scoped: the handshake (`HELLO`, `AUTH`), liveness and stream control (`PING`, `CLIENT_PONG`, `BYE`, `CANCEL_STREAM`, `UNSUBSCRIBE`), the mid-transaction frames (`TXN_COMMIT`, `TXN_ABORT` — the txn is already bound to an identity by `TXN_BEGIN`), and `ADMIN_LIST_PENDING_CONTRADICTIONS`, which is gated by the `ADMIN` permission bit.
 
 **Delegated grant.** `ActAs` carries a third, optional key, `grant: u32` (omitted from the CBOR map when `0`, defaulted to `0` when absent, so a two-key selector is byte-identical to the historical form). A delegated op always runs with the fixed `STANDARD_SPACE` mask; `grant` lets the trusted delegator add the **delegable** bits — `SCHEMA_UPLOAD` (`1 << 4`) and `ADMIN` (`1 << 5`) — for that one op: `effective = STANDARD_SPACE | (grant & delegator_permissions & (SCHEMA_UPLOAD | ADMIN))`. A grant naming any other bit (including `ACT_AS`), or a bit the connection principal does not itself hold, is rejected with `ActAsDenied`. Whether a tenant's role allows schema rights is the delegator's decision; Brain only guarantees the delegator can never hand out more than it holds. (`SUBSCRIBE_REQ`'s `act_as` support has a structural history worth knowing — see the note under §7 below.)
 
@@ -376,135 +376,6 @@ struct ByeRequest {
 }
 ```
 
-## Substrate admin frames (§16-§25, §35, §51-§60, §70) — layouts for refused opcodes
-
-The frames below are the ones the substrate admin range was designed with, and
-they are documented because the opcode numbers are allocated and must not be
-renumbered. **The dispatcher refuses every one of them** with *"admin
-operations are served over the HTTP admin listener, not the wire protocol"* —
-a permanent rejection, not a version gate. A client that needs one of these
-operations calls the corresponding route in
-[05.06 Admin operations](../05_operations/06_admin.md); §03 §1.6 maps each
-opcode to its route. The one admin frame that is served is
-`ADMIN_LIST_PENDING_CONTRADICTIONS` (§36 / §71).
-
-### 16. ADMIN_STATS_REQ (0x60)
-
-```rust
-struct AdminStatsRequest {
-    detail: StatsDetail,
-}
-
-enum StatsDetail {
-    Summary = 0,                             // top-level metrics only
-    PerShard = 1,                            // include per-shard breakdowns
-    PerSession = 2,                          // include per-session breakdowns
-    Full = 3,                                // all of the above
-}
-```
-
-### 17. ADMIN_SNAPSHOT_REQ (0x61)
-
-```rust
-struct AdminSnapshotRequest {
-    snapshot_name: String,                   // human-readable label
-    target_path: Option<String>,             // server-side path; None = default location
-    include_wal: bool,                       // include the WAL in the snapshot
-    request_id: RequestId,
-}
-```
-
-### 18. ADMIN_RESTORE_REQ (0x62)
-
-```rust
-struct AdminRestoreRequest {
-    snapshot_name: String,
-    target_shard: Option<ShardId>,           // None = restore to all shards in snapshot
-    request_id: RequestId,
-}
-```
-
-### 19. ADMIN_INTEGRITY_CHECK_REQ (0x63)
-
-```rust
-struct AdminIntegrityCheckRequest {
-    scope: CheckScope,
-    repair_if_possible: bool,
-}
-
-enum CheckScope {
-    QuickSample,                             // check a sample, fast
-    PerShard(Vec<ShardId>),                  // specific shards
-    Full,                                    // all data, slow
-}
-```
-
-### 20. ADMIN_MIGRATE_EMBEDDINGS_REQ (0x64)
-
-```rust
-struct AdminMigrateEmbeddingsRequest {
-    target_model: ModelIdentifier,           // the model to migrate to
-    batch_size: u32,                         // memories per batch; default 100
-    rate_limit_qps: u32,                     // throttle, 0 = unthrottled
-}
-
-struct ModelIdentifier {
-    name: String,                            // e.g., "bge-large-en-v1.5"
-    fingerprint: [u8; 16],
-}
-```
-
-### 21. ADMIN_CREATE_SESSION_REQ (0x65)
-
-```rust
-struct AdminCreateSessionRequest {
-    name: String,
-    description: String,
-    request_id: RequestId,
-}
-```
-
-The operator-facing counterpart to the tenant-facing `SESSION_CREATE` (§33). This one is admin-gated and names the session; `SESSION_CREATE` is non-admin, takes the client's own `session_id`, and is `act_as`-aware.
-
-### 22. ADMIN_RENAME_SESSION_REQ (0x66)
-
-```rust
-struct AdminRenameSessionRequest {
-    session_id: SessionId,
-    new_name: String,
-}
-```
-
-### 23. ADMIN_MOVE_MEMORY_REQ (0x67)
-
-```rust
-struct AdminMoveMemoryRequest {
-    memory_id: MemoryId,
-    new_session_id: SessionId,
-}
-```
-
-### 24. ADMIN_RECLASSIFY_REQ (0x68)
-
-```rust
-struct AdminReclassifyRequest {
-    memory_id: MemoryId,
-    new_kind: MemoryKind,
-}
-```
-
-### 25. ADMIN_LIST_TOMBSTONED_REQ (0x69)
-
-```rust
-struct AdminListTombstonedRequest {
-    session_id: Option<SessionId>,
-    max_age_seconds: u32,                    // tombstoned within this many seconds
-    limit: u32,                              // max returned
-}
-```
-
-Specified as a multi-frame response with one tombstoned memory per frame. Refused on the wire (§03 §1.6); nothing dispatches it.
-
 ### 26. LINK_REQ (0x25) / UNLINK_REQ (0x26)
 
 The explicit edge verbs. `ENCODE` carries no `edges` list; a client that wants a specific edge writes it with `LINK`.
@@ -674,7 +545,7 @@ struct SessionDeleteRequest {
 
 `SESSION_CREATE` is idempotent. `SESSION_LIST` returns one space's sessions newest-first by `last_active`. The default session (`session_id = 0`) is **non-deletable**.
 
-These are the tenant-facing registry ops, and they are the only session surface that works: `SESSION_CREATE` carries the optional `title` and is `act_as`-aware. The `ADMIN_CREATE_SESSION` / `ADMIN_RENAME_SESSION` frames (§21, §22) are refused on the wire, and nothing renames a session anywhere.
+These are the tenant-facing registry ops, and they are the only session surface that works: `SESSION_CREATE` carries the optional `title` and is `act_as`-aware. Sessions cannot be renamed through either interface.
 
 ### 33a. LLM_CREDENTIAL_PUT_REQ (0x76) / GET (0x77) / DELETE (0x78) / VERIFY (0x79)
 
@@ -773,31 +644,6 @@ struct ExtractorListRequest {
 ```
 
 Read-only introspection of the extractors registered for the effective caller's namespace.
-
-### 35. ADMIN_BACKFILL_REQ (0x6E) / ADMIN_BACKFILL_CANCEL_REQ (0x6F)
-
-Operator control surface for the per-shard backfill worker: re-run extractors over a `(memory_range × extractor_ids)` grid, and cancel an in-flight run by id.
-
-```rust
-struct AdminBackfillRequest {
-    scope: BackfillScope,
-    extractor_ids: Vec<u32>,                 // empty = every registered extractor
-    dry_run: bool,
-    request_id: RequestId,
-}
-
-enum BackfillScope {
-    All,
-    MemoryRange { start: MemoryId, end_inclusive: MemoryId },
-}
-
-struct AdminBackfillCancelRequest {
-    backfill_id: [u8; 16],
-    request_id: RequestId,
-}
-```
-
-Admin-gated, and therefore **not** `act_as`-aware: a backfill acts on the shard, not on one tenant's rows.
 
 ### 36. ADMIN_LIST_PENDING_CONTRADICTIONS_REQ (0x178)
 
@@ -1327,193 +1173,6 @@ struct ServerPingResponse {
 
 The client responds with `CLIENT_PONG`.
 
-### 51. ADMIN_STATS_RESP (0xE0)
-
-```rust
-struct AdminStatsResponse {
-    summary: StatsSummary,
-    per_shard: Option<Vec<ShardStats>>,
-    per_session: Option<Vec<SessionStats>>,
-    server_uptime_seconds: u64,
-    server_version: String,
-}
-
-struct StatsSummary {
-    total_memories: u64,
-    total_active_memories: u64,
-    total_tombstoned_memories: u64,
-    total_sessions: u32,
-    encode_qps: f32,                         // recent average
-    recall_qps: f32,
-    p99_encode_latency_ms: f32,
-    p99_recall_latency_ms: f32,
-    resident_memory_bytes: u64,
-    disk_used_bytes: u64,
-}
-
-struct ShardStats {
-    shard_id: u16,
-    memory_count: u64,
-    salience_distribution: SalienceHistogram,
-    wal_segment_count: u32,
-    last_checkpoint_lsn: u64,
-    arena_used_bytes: u64,
-}
-
-struct SalienceHistogram {
-    buckets: [u32; 10],                      // bucket counts for [0,0.1), [0.1,0.2), ..., [0.9,1.0]
-}
-
-struct SessionStats {
-    session_id: SessionId,
-    name: String,
-    memory_count: u64,
-    last_encoded_at_unix_nanos: u64,
-    last_recalled_at_unix_nanos: u64,
-}
-```
-
-### 52. ADMIN_SNAPSHOT_RESP (0xE1)
-
-```rust
-struct AdminSnapshotResponse {
-    snapshot_id: [u8; 16],
-    snapshot_name: String,
-    snapshot_path: String,
-    started_at_unix_nanos: u64,
-    completed_at_unix_nanos: u64,
-    bytes_written: u64,
-    used_reflink: bool,                      // true if reflink was used (vs full copy)
-}
-```
-
-### 53. ADMIN_RESTORE_RESP (0xE2)
-
-```rust
-struct AdminRestoreResponse {
-    snapshot_name: String,
-    shards_restored: Vec<ShardId>,
-    completed_at_unix_nanos: u64,
-    memories_restored: u64,
-}
-```
-
-### 54. ADMIN_INTEGRITY_CHECK_RESP (0xE3)
-
-```rust
-struct AdminIntegrityCheckResponse {
-    scope: CheckScope,
-    issues_found: Vec<IntegrityIssue>,
-    issues_repaired: u32,
-    completed_at_unix_nanos: u64,
-}
-
-struct IntegrityIssue {
-    issue_type: IntegrityIssueType,
-    affected_memory_id: Option<MemoryId>,
-    affected_shard_id: Option<u16>,
-    description: String,
-    repaired: bool,
-}
-
-enum IntegrityIssueType {
-    VectorCorruption,
-    TextCorruption,
-    StaleEdge,
-    OrphanIndex,
-    SchemaVersionMismatch,
-    Other(String),
-}
-```
-
-### 55. ADMIN_MIGRATE_EMBEDDINGS_RESP (0xE4)
-
-The multi-frame shape this body was specified in is not implemented, and the opcode is refused on the wire (§03 §1.6). The layout is recorded so the number is not reused for something else.
-
-```rust
-struct AdminMigrateEmbeddingsResponseFrame {
-    is_final: bool,
-    progress: MigrationProgress,
-    status: Option<MigrationStatus>,
-}
-
-struct MigrationProgress {
-    total_memories: u64,
-    migrated_so_far: u64,
-    failed_so_far: u64,
-    current_qps: f32,
-    estimated_remaining_seconds: u32,
-}
-
-enum MigrationStatus {
-    InProgress,
-    Completed,
-    Failed(String),
-    Cancelled,
-}
-```
-
-Intermediate frames carry progress updates (every few seconds). The final frame carries `status = Completed | Failed | Cancelled`.
-
-### 56. ADMIN_CREATE_SESSION_RESP (0xE5)
-
-```rust
-struct AdminCreateSessionResponse {
-    session_id: SessionId,
-    name: String,
-}
-```
-
-### 57. ADMIN_RENAME_SESSION_RESP (0xE6)
-
-```rust
-struct AdminRenameSessionResponse {
-    session_id: SessionId,
-    new_name: String,
-    old_name: String,
-}
-```
-
-### 58. ADMIN_MOVE_MEMORY_RESP (0xE7)
-
-```rust
-struct AdminMoveMemoryResponse {
-    memory_id: MemoryId,
-    new_session_id: SessionId,
-    old_session_id: SessionId,
-}
-```
-
-### 59. ADMIN_RECLASSIFY_RESP (0xE8)
-
-```rust
-struct AdminReclassifyResponse {
-    memory_id: MemoryId,
-    new_kind: MemoryKind,
-    old_kind: MemoryKind,
-}
-```
-
-### 60. ADMIN_LIST_TOMBSTONED_RESP (0xE9)
-
-The multi-frame shape this body was specified in is not implemented, and the opcode is refused on the wire (§03 §1.6). The layout is recorded so the number is not reused for something else.
-
-```rust
-struct AdminListTombstonedResponseFrame {
-    memory: TombstonedMemoryInfo,
-    is_final: bool,
-}
-
-struct TombstonedMemoryInfo {
-    memory_id: MemoryId,
-    text: String,                            // preserved for soft-forgotten
-    forgot_at_unix_nanos: u64,
-    forget_mode: ForgetMode,
-    age_seconds: u32,
-    eligible_for_reclaim: bool,
-}
-```
-
 ### 61. LINK_RESP (0xA5) / UNLINK_RESP (0xA6)
 
 ```rust
@@ -1724,32 +1383,6 @@ struct ExtractorListResponseFrame {
     is_final: bool,
 }
 ```
-
-### 70. ADMIN_BACKFILL_RESP (0xEE) / ADMIN_BACKFILL_CANCEL_RESP (0xEF)
-
-```rust
-struct AdminBackfillResponse {
-    backfill_id: [u8; 16],
-    progress: BackfillProgress,
-}
-
-struct AdminBackfillCancelResponse {
-    backfill_id: [u8; 16],
-    cancelled: bool,
-    progress: BackfillProgress,
-}
-
-struct BackfillProgress {
-    running: bool,
-    completed: u64,
-    failed: u64,
-    skipped_already_completed: u64,
-    last_processed_memory_id_present: bool,
-    last_processed_memory_id: MemoryId,
-}
-```
-
-`skipped_already_completed` is counted separately from `completed` so a re-run over an already-backfilled range reports honestly instead of looking like fresh work.
 
 ### 71. ADMIN_LIST_PENDING_CONTRADICTIONS_RESP (0x1F8)
 

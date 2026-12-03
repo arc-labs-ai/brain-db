@@ -574,9 +574,9 @@ pub struct PendingMemorySnapshot {
 /// dependency graph, so the concrete worker can't be named here. The
 /// shard registers one worker in its scheduler and threads the *same*
 /// `Arc` onto the executor context as this trait object, giving the
-/// dispatch path (`ADMIN_BACKFILL` / `ADMIN_BACKFILL_CANCEL`) a way to
-/// submit and cancel resumable runs without a back-dependency on
-/// `brain-workers`.
+/// HTTP backfill routes (`/v1/backfill`), via the shard's message loop,
+/// a way to submit and cancel resumable runs without a back-dependency
+/// on `brain-workers`.
 ///
 /// The worker's `submit` / `cancel` / `progress` are all `&self` over
 /// interior state (single-writer-per-shard; no new lock on a hot
@@ -646,7 +646,7 @@ pub struct ExecutorContext {
     /// Per-shard backfill worker handle, wired at shard construction
     /// from the registered `BackfillWorker` `Arc`. `None` on contexts
     /// that didn't provision the worker (unit tests, non-shard callers);
-    /// the `ADMIN_BACKFILL` dispatch arm returns a clean "backfill worker
+    /// a backfill request to the shard returns a clean "backfill worker
     /// not provisioned" error rather than panicking in that case. Held
     /// as `Arc<dyn BackfillControl>` (not the concrete type) to avoid a
     /// back-dependency on `brain-workers`.

@@ -323,13 +323,13 @@ pub enum Phase {
     },
 
     /// Mutate a memory's kind classification. No production submitter:
-    /// reclassification is an admin concern and `ADMIN_RECLASSIFY` is
-    /// refused on the wire.
+    /// reclassification is an admin concern and no operation
+    /// reclassifies a memory.
     UpdateKind { id: MemoryId, new_kind: MemoryKind },
 
     /// Move a memory to another session, re-keying its timeline index
-    /// entry. No production submitter: `ADMIN_MOVE_MEMORY` is refused
-    /// on the wire.
+    /// entry. No production submitter: no operation moves a memory
+    /// between sessions.
     UpdateSession {
         id: MemoryId,
         new_session_id: SessionId,

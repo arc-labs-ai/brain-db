@@ -77,7 +77,7 @@ Tests:
 - Hard FORGET: the memory's text row is dropped and its arena slot's floats are zeroed; not recoverable.
 - The slot is retired after the grace window.
 
-There is **no `UNFORGET` wire verb.** Un-tombstoning lives on the admin HTTP plane as `POST /v1/memories/{id}/restore?namespace=<name>`; the reserved `AdminRestore` wire opcode (0x0062) stays rejected. The route refuses a hard-forgotten or past-grace memory with `409 Conflict` (`crates/brain-server/src/admin/handlers/memory/restore.rs:1-29`).
+There is **no `UNFORGET` wire verb.** Un-tombstoning lives on the admin HTTP plane as `POST /v1/memories/{id}/restore?namespace=<name>`; opcode `0x0062` is retired and returns `BadOpcode` ([03 Opcodes](../04_wire_protocol/03_opcodes.md) §3). The route refuses a hard-forgotten or past-grace memory with `409 Conflict` (`crates/brain-server/src/admin/handlers/memory/restore.rs:1-29`).
 
 Tests:
 - Soft-FORGET, then RECALL: memory not returned. Restore via the admin route. RECALL: returned again.

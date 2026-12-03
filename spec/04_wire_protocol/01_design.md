@@ -243,7 +243,7 @@ The cost is wire bandwidth on updates with many unchanged aliases. Acceptable un
 
 ### Reasoning
 
-Brain implements (b) for `PLAN_RESP` and `REASON_RESP`, which are the only two ops that emit more than one response frame. Everything else answers in exactly one frame carrying EOS: `RECALL_RESP` returns the whole answer set at once, and the list ops (`MEMORY_LIST`, `ENTITY_LIST`, `STATEMENT_LIST`, `RELATION_LIST_*`, `GRAPH_FETCH`, `EXTRACTOR_LIST`) return one page plus a keyset cursor, which is pagination rather than streaming. (`ADMIN_MIGRATE_EMBEDDINGS_RESP` and `ADMIN_LIST_TOMBSTONED_RESP` were specified in the multi-frame shape and are not implemented — the admin numbers are refused on the wire, §03 §1.6.) Using the per-frame model for the two that do stream avoids a second streaming model in one server.
+Brain implements (b) for `PLAN_RESP` and `REASON_RESP`, which are the only two ops that emit more than one response frame. Everything else answers in exactly one frame carrying EOS: `RECALL_RESP` returns the whole answer set at once, and the list ops (`MEMORY_LIST`, `ENTITY_LIST`, `STATEMENT_LIST`, `RELATION_LIST_*`, `GRAPH_FETCH`, `EXTRACTOR_LIST`) return one page plus a keyset cursor, which is pagination rather than streaming. Using the per-frame model for the two that do stream avoids a second streaming model in one server.
 
 ## 15. Opaque attribute / property / evidence blobs
 

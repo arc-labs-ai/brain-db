@@ -61,7 +61,7 @@ Brain holds no tokenizer, no vocabulary and no special-token table. Casing, whit
 Two consequences a client should know:
 
 - **A text's vector depends on the endpoint, not only on the text.** Two deployments on different endpoints answer different vectors for the same memory, and no arrangement of inputs on this side reproduces one from the other.
-- **Nothing reports how a text was tokenized.** The wire protocol carries text, not tokens. `ADMIN_TOKENIZE` (`0x006A`) was allocated when the engine held a tokenizer and is **a number only** — no request body, no dispatch arm — so there is no way to ask the server this, and nothing for it to answer.
+- **Nothing reports how a text was tokenized.** The wire protocol carries text only.
 
 ### 5. Order is the endpoint's `index`, not the response order
 

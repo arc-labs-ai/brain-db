@@ -922,7 +922,7 @@ When a shard fails during a multi-shard query the planner returns a partial resu
 
 ## Admin frames
 
-Request/response body schemas for `0x0170–0x0172` and `0x0178` — the typed-graph admin operations. These are operator-facing and non-operational: entity-ambiguity resolution through the merge-review queue, and contradiction-audit inspection. Index rebuilds, backfill and job status are substrate admin numbers, refused on the wire.
+Request/response body schemas for `0x0170–0x0172` and `0x0178` — the typed-graph admin operations. These are operator-facing and non-operational: entity-ambiguity resolution through the merge-review queue, and contradiction-audit inspection. Index rebuilds, backfill and job status use the [HTTP admin listener](../05_operations/06_admin.md).
 
 Every operation here requires the `ADMIN` permission bit (per §"Schema authorization" above). A caller whose key lacks it is refused by `enforce_permission` with `PermissionDenied` (`0x0030`); `AdminPermissionRequired` (`0x0031`) exists in the error enum and nothing raises it.
 
@@ -942,7 +942,7 @@ Cross-references:
 
 Responses live at `0x01F0–0x01FF`: `0x01F0`, `0x01F1`, `0x01F2` and `0x01F8`. `0x0173`–`0x0177` are unallocated.
 
-The typed-graph admin range holds four operations, and they are the only `ADMIN_*` opcodes the dispatcher serves. The substrate admin range (`0x00xx`) holds the numbers for everything else — backfill at `0x006E` / `0x006F`, snapshots, restore, integrity check and embedding migration at `0x0061`–`0x0064` — and every one of them is **refused on the wire**, because the operator surface is the HTTP admin listener. These four are dispatched because each acts on a shard's own reconciliation state — the merge-review queue and the contradiction audit — rather than on the deployment. See [`03_opcodes.md`](03_opcodes.md) §1.6, [`05_frame_layouts.md`](05_frame_layouts.md) §35, and [`../05_operations/06_admin.md`](../05_operations/06_admin.md) for the route table.
+The four typed-graph admin operations act on a shard's reconciliation state. The substrate admin opcodes `0x0060–0x006F` and `0x00E0–0x00EF` are retired and reserved. Frames carrying them return `BadOpcode`, and the connection stays open. Operator actions use the [HTTP admin listener](../05_operations/06_admin.md).
 
 ### ADMIN_LIST_MERGE_PROPOSALS (0x0170)
 
@@ -1070,7 +1070,7 @@ currently-live contradictions.
 
 ### Backfill runs
 
-Backfill is the one long-running admin operation, and it does not use a generic "job" surface. It is driven by `POST /v1/backfill` (submit, returning the run id), `GET /v1/backfill` (progress) and `DELETE /v1/backfill/{id}` (cancel); the `ADMIN_BACKFILL` opcodes `0x006E` / `0x006F` are allocated and refused, like the rest of the substrate admin range. The request names a `BackfillScope` (`All`, or an inclusive `MemoryId` range) and a list of `extractor_ids`, and the response returns a `backfill_id` plus an immediate `BackfillProgress` snapshot. `ADMIN_BACKFILL_CANCEL` (`0x006F`) stops an in-flight run by that id and returns the final snapshot.
+Backfill runs use the HTTP admin listener. `POST /v1/backfill` submits a run and returns its id, `GET /v1/backfill` reports progress, and `DELETE /v1/backfill/{id}` cancels the run and returns the final progress snapshot. The substrate backfill opcodes are reserved and return `BadOpcode` without closing the connection.
 
 ```
 BackfillProgress {
