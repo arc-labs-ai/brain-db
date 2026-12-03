@@ -480,6 +480,7 @@ pub(crate) struct ShardSnapshotSource {
     /// the memory graph's.
     derived: crate::shard::rebuild::DerivedIndexes,
     next_checkpoint_id: RefCell<u64>,
+    snapshot_id_persist: Rc<glommio::sync::Semaphore>,
     /// The per-shard writer's redb-committed-LSN watermark. The
     /// checkpoint's `durable_lsn` must be this value (clamped to the
     /// WAL-durable tail at CHECKPOINT_BEGIN), NOT the WAL-appended tail:
@@ -522,10 +523,9 @@ impl ShardSnapshotSource {
         let shard_root = metadata_path
             .parent()
             .map_or_else(|| metadata_path.clone(), std::path::Path::to_path_buf);
-        let high_water = std::fs::read_to_string(snapshots_root.join(SNAPSHOT_ID_HIGH_WATER_FILE))
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        let high_water =
+            read_snapshot_high_water(&snapshots_root.join(SNAPSHOT_ID_HIGH_WATER_FILE))
+                .unwrap_or(0);
         let next_id = scan_max_snapshot_id(&snapshots_root)
             .max(high_water)
             .saturating_add(1);
@@ -543,17 +543,52 @@ impl ShardSnapshotSource {
             hnsw,
             derived,
             next_checkpoint_id: RefCell::new(next_id),
+            snapshot_id_persist: Rc::new(glommio::sync::Semaphore::new(1)),
             redb_committed_watermark,
         }
     }
 
-    fn next_ckpt_id(&self) -> Result<u64, SnapshotSourceError> {
-        let mut g = self.next_checkpoint_id.borrow_mut();
-        let id = *g;
-        *g = id
-            .checked_add(1)
-            .ok_or_else(|| SnapshotSourceError::Failed("snapshot id space exhausted".into()))?;
-        persist_snapshot_high_water(&self.snapshots_root, id).map_err(|e| {
+    async fn next_ckpt_id(&self) -> Result<u64, SnapshotSourceError> {
+        let id = {
+            let mut next_id = self.next_checkpoint_id.borrow_mut();
+            let id = *next_id;
+            *next_id = id
+                .checked_add(1)
+                .ok_or_else(|| SnapshotSourceError::Failed("snapshot id space exhausted".into()))?;
+            id
+        };
+        let permit = self
+            .snapshot_id_persist
+            .acquire_static_permit(1)
+            .await
+            .map_err(|e| {
+                SnapshotSourceError::Failed(format!("persist snapshot id high-water mark: {e}"))
+            })?;
+        let root = self.snapshots_root.clone();
+        #[cfg(test)]
+        let reactor_thread = std::thread::current().id();
+
+        // One persist runs at a time, even after a snapshot caller is canceled, and the
+        // persisted high-water mark only grows.
+        glommio::spawn_local(async move {
+            let _permit = permit;
+            glommio::executor()
+                .spawn_blocking(move || {
+                    #[cfg(test)]
+                    assert_ne!(std::thread::current().id(), reactor_thread);
+                    persist_snapshot_high_water(&root, id)
+                })
+                .await
+        })
+        .detach()
+        .await
+        .ok_or_else(|| {
+            SnapshotSourceError::Failed(
+                "persist snapshot id high-water mark: persistence task ended without a result"
+                    .into(),
+            )
+        })?
+        .map_err(|e| {
             SnapshotSourceError::Failed(format!("persist snapshot id high-water mark: {e}"))
         })?;
         Ok(id)
@@ -564,15 +599,30 @@ impl ShardSnapshotSource {
     }
 }
 
+fn read_snapshot_high_water(path: &std::path::Path) -> std::io::Result<u64> {
+    match std::fs::read_to_string(path) {
+        Ok(value) => Ok(value.trim().parse().unwrap_or(0)),
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData => Ok(0),
+            _ => Err(error),
+        },
+    }
+}
+
 fn persist_snapshot_high_water(root: &std::path::Path, id: u64) -> std::io::Result<()> {
     use std::io::Write;
+
+    let path = root.join(SNAPSHOT_ID_HIGH_WATER_FILE);
+    if read_snapshot_high_water(&path)? >= id {
+        return Ok(());
+    }
 
     std::fs::create_dir_all(root)?;
     let temporary = root.join(format!("{SNAPSHOT_ID_HIGH_WATER_FILE}.tmp"));
     let mut file = std::fs::File::create(&temporary)?;
     writeln!(file, "{id}")?;
     file.sync_all()?;
-    std::fs::rename(&temporary, root.join(SNAPSHOT_ID_HIGH_WATER_FILE))?;
+    std::fs::rename(&temporary, path)?;
     sync_path(root)?;
     if let Some(parent) = root.parent() {
         sync_path(parent)?;
@@ -707,7 +757,7 @@ fn scan_max_snapshot_id(root: &std::path::Path) -> u64 {
 impl SnapshotSource for ShardSnapshotSource {
     fn take_snapshot(&self) -> TakeFuture<'_> {
         Box::pin(async move {
-            let ckpt_id = self.next_ckpt_id()?;
+            let ckpt_id = self.next_ckpt_id().await?;
             let started = now_unix_nanos();
 
             // 1-3. Inline the checkpoint sequence so the
@@ -2225,7 +2275,10 @@ mod tests {
             drop(src);
 
             let restarted = snapshot_id_test_source(&tmp_path, uuid);
-            restarted.next_ckpt_id().expect("allocate after restart")
+            restarted
+                .next_ckpt_id()
+                .await
+                .expect("allocate after restart")
         });
         assert_eq!(next_id, 3);
     }
@@ -2243,6 +2296,7 @@ mod tests {
             assert!(!snapshots_root.join(SNAPSHOT_ID_HIGH_WATER_FILE).exists());
             let src = snapshot_id_test_source(&tmp_path, *uuid::Uuid::now_v7().as_bytes());
             src.next_ckpt_id()
+                .await
                 .expect("allocate past existing snapshots")
         });
         assert_eq!(next_id, 4);
@@ -2257,16 +2311,48 @@ mod tests {
             std::fs::create_dir_all(snapshots_root.join(format!("{:020}", 1))).unwrap();
             let uuid = *uuid::Uuid::now_v7().as_bytes();
             let src = snapshot_id_test_source(&tmp_path, uuid);
-            assert_eq!(src.next_ckpt_id().expect("allocate without a bundle"), 2);
+            assert_eq!(
+                src.next_ckpt_id().await.expect("allocate without a bundle"),
+                2
+            );
             assert_eq!(scan_max_snapshot_id(&snapshots_root), 1);
             drop(src);
 
             let restarted = snapshot_id_test_source(&tmp_path, uuid);
             restarted
                 .next_ckpt_id()
+                .await
                 .expect("allocate past high-water mark")
         });
         assert_eq!(next_id, 3);
+    }
+
+    #[test]
+    fn snapshot_high_water_preserves_the_larger_id_when_persisted_out_of_order() {
+        let tmp = TempDir::new().unwrap();
+        let snapshots_root = tmp.path().join("snapshots");
+        persist_snapshot_high_water(&snapshots_root, 5).unwrap();
+        persist_snapshot_high_water(&snapshots_root, 3).unwrap();
+        let path = snapshots_root.join(SNAPSHOT_ID_HIGH_WATER_FILE);
+        assert_eq!(std::fs::read_to_string(path).unwrap().trim(), "5");
+    }
+
+    #[test]
+    fn overlapping_snapshot_id_reservations_persist_the_larger_id() {
+        let tmp = TempDir::new().unwrap();
+        let tmp_path = tmp.path().to_path_buf();
+        glommio_run(move || async move {
+            let src = snapshot_id_test_source(&tmp_path, *uuid::Uuid::now_v7().as_bytes());
+            let (first, second) =
+                futures_lite::future::zip(src.next_ckpt_id(), src.next_ckpt_id()).await;
+            let first = first.expect("first snapshot id");
+            let second = second.expect("second snapshot id");
+            assert_ne!(first, second);
+            let high_water =
+                std::fs::read_to_string(src.snapshots_root.join(SNAPSHOT_ID_HIGH_WATER_FILE))
+                    .expect("read snapshot id high-water mark");
+            assert_eq!(high_water.trim().parse::<u64>().unwrap(), first.max(second));
+        });
     }
 
     // ---- CORE-DURABILITY: checkpoint durable_lsn vs redb-committed watermark
