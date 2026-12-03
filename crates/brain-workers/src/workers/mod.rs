@@ -32,6 +32,7 @@ pub mod forget_cascade;
 pub mod frame_reclaim;
 pub mod hnsw_maint;
 pub mod hype;
+mod hype_refresh;
 pub mod idempotency_cleanup;
 pub mod llm_cache_sweeper;
 pub mod predicate_gc;

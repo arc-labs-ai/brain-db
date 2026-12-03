@@ -47,12 +47,14 @@
 //!   extraction queue.
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::cycle_deadline::CycleDeadline;
+use super::hype_refresh::{RefreshBudget, RefreshSchedule, RefreshTurn, TurnEnd, TurnReport};
 use crate::workers::hype::{HypeCallBudget, HypeGenOutcome, HypeGenerator};
 use brain_core::{
     AuditId, EntityId, ExtractorId, Memory as CoreMemory, MemoryId, MemoryKind, Salience,
@@ -151,8 +153,7 @@ pub struct ExtractorKnobs {
     /// questions become writable after the connecting facts land). Each
     /// examined memory is a cheap neighborhood-hash check; only the ones
     /// whose neighborhood actually changed cost an LLM call. `0` disables
-    /// the sweep. A round-robin cursor advances across cycles so the whole
-    /// corpus is revisited over time.
+    /// the sweep. Each namespace keeps a bookmark across cycles.
     pub hype_refresh_per_cycle: usize,
 }
 
@@ -275,12 +276,9 @@ pub struct ExtractorWorker {
     /// unset. Production shards stamp it when the LLM tier is provisioned
     /// and `[extractors.hype]` is enabled.
     hype: Option<HypeGenerator>,
-    /// Round-robin cursor for the HyPE refresh sweep: the last memory key
-    /// examined, so each cycle resumes after it and the whole corpus is
-    /// revisited over time. Wraps to the start of `TEXTS_TABLE` at the end.
-    /// `Mutex` so the `&self` cycle can mutate it with no real contention
-    /// (one shard, one drainer).
-    refresh_cursor: Mutex<[u8; 16]>,
+    /// HyPE refresh rotation and per-namespace resume bookmarks kept across cycles.
+    /// Locked only between turns, never across an `.await`.
+    refresh: Mutex<RefreshSchedule>,
     /// Consecutive apply/gate infra failures per memory, with the instant
     /// the next attempt becomes due. The map is bounded by construction.
     apply_failures: Mutex<HashMap<MemoryId, ApplyFailureState>>,
@@ -330,7 +328,7 @@ impl ExtractorWorker {
             embed_deps: None,
             entity_disambiguator: None,
             hype: None,
-            refresh_cursor: Mutex::new([0u8; 16]),
+            refresh: Mutex::new(RefreshSchedule::default()),
             apply_failures: Mutex::new(HashMap::new()),
             last_llm_success_unix_nanos: AtomicU64::new(0),
             rebuild_deps: None,
@@ -575,16 +573,16 @@ async fn do_extractor_cycle_inner(
     // batch settles committed work and leaves deferred work queued.
     let max_in_flight = overlapped_batches(brain_core::bounds::active(), micro_batch);
     let mut processed = 0usize;
-    let mut hype_refresh_remaining = worker.knobs.hype_refresh_per_cycle;
     let stop_launching = || ctx.is_shutdown() || deadline.expired();
-    for store in ctx.ops.executor.stores.sweep_targets() {
+    let targets = ctx.ops.executor.stores.sweep_namespaces();
+    for (_, store) in &targets {
         if stop_launching() {
             break;
         }
         let remaining = cycle_cap.saturating_sub(processed);
         let cycle_ids = match crate::derivation_probe::timed_sync(
             crate::derivation_probe::Stage::LoadPending,
-            || load_pending_batch_in_store(worker, &store, remaining),
+            || load_pending_batch_in_store(worker, store, remaining),
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -601,23 +599,39 @@ async fn do_extractor_cycle_inner(
             run_bounded_concurrently(
                 cycle_ids
                     .chunks(micro_batch)
-                    .map(|chunk| process_chunk(worker, ctx, &store, chunk, deadline)),
+                    .map(|chunk| process_chunk(worker, ctx, store, chunk, deadline)),
                 max_in_flight,
                 stop_launching,
             ),
         )
         .await;
+    }
 
-        if stop_launching() {
-            break;
+    if let (Some(hype), Some(budget)) = (
+        worker.hype.as_ref(),
+        RefreshBudget::new(worker.knobs.hype_refresh_per_cycle),
+    ) {
+        let ids: Vec<_> = targets.iter().map(|(namespace, _)| *namespace).collect();
+        let stores: HashMap<_, _> = targets.iter().map(|(ns, store)| (*ns, store)).collect();
+        let mut cycle = worker.refresh.lock().begin(&ids, budget);
+        loop {
+            let turn = cycle.next_turn(&worker.refresh.lock(), stop_launching);
+            let Some(turn) = turn else { break };
+            let report = crate::derivation_probe::timed(
+                crate::derivation_probe::Stage::HypeRefresh,
+                run_refresh_turn(
+                    worker,
+                    ctx,
+                    stores[&turn.namespace()],
+                    hype,
+                    &turn,
+                    deadline,
+                    stop_launching,
+                ),
+            )
+            .await;
+            cycle.finish(&mut worker.refresh.lock(), turn, report);
         }
-
-        let inspected = crate::derivation_probe::timed(
-            crate::derivation_probe::Stage::HypeRefresh,
-            run_hype_refresh_sweep(worker, ctx, &store, hype_refresh_remaining, deadline),
-        )
-        .await;
-        hype_refresh_remaining = hype_refresh_remaining.saturating_sub(inspected);
     }
 
     let elapsed = started.elapsed();
@@ -1995,29 +2009,11 @@ async fn run_hype_pass(
     futures_util::future::join_all(futs).await
 }
 
-/// Graph-aware HyPE refresh sweep — the Phase-3 path that keeps a memory's
-/// hypothetical questions in step with a growing typed graph.
-///
-/// A memory is first HyPE'd at encode time against whatever neighborhood
-/// existed then (often empty — the connecting facts arrive in later memories).
-/// This sweep revisits already-encoded memories in round-robin, recomputes each
-/// one's current neighborhood, and asks [`HypeGenerator::refresh_for`] to
-/// regenerate **only when the neighborhood actually changed** (cheap
-/// hash-compare otherwise). That is what lets a multi-hop bridge question —
-/// "Where did Niraj's manager work before?" — become writable once the
-/// reports-to and prior-employer facts both exist, even though they landed in
-/// separate memories at different times.
-///
-/// Bounded by `hype_refresh_per_cycle` memories examined per cycle, with a
-/// round-robin cursor advancing across cycles so the whole corpus is
-/// revisited. Every regeneration's provider spend is reported into the same
-/// cost metric the extraction tiers use. No-op when HyPE has no provider or
-/// the knob is `0`.
 /// One memory's text for the HyPE refresh sweep, opened under the row's own
 /// subject data key.
 ///
 /// `Ok(None)` is a memory with no text row. An `Err` is a text that exists and
-/// does not open, which stops the sweep.
+/// does not open, which stops the namespace turn.
 fn open_sweep_text(
     rtxn: &redb::ReadTransaction,
     keys: Option<&dyn brain_metadata::SubjectDataKeys>,
@@ -2031,131 +2027,73 @@ fn open_sweep_text(
     .get_string_of_row(row)
 }
 
-async fn run_hype_refresh_sweep(
+/// Revisits one namespace's memories strictly after its bookmark.
+/// Regeneration uses the current graph neighborhood and bills the owning tenant.
+async fn run_refresh_turn(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     store: &MetadataStore,
-    limit: usize,
+    hype: &HypeGenerator,
+    turn: &RefreshTurn,
     deadline: CycleDeadline,
-) -> usize {
+    stop_launching: impl Fn() -> bool,
+) -> TurnReport {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
 
-    let stop_launching = || ctx.is_shutdown() || deadline.expired();
-
-    let Some(hype) = worker.hype.as_ref() else {
-        return 0;
-    };
-    if limit == 0 || stop_launching() {
-        return 0;
-    }
-    // Scan a bounded window of (memory_id, text) starting strictly after the
-    // cursor. Read into an owned Vec and drop the txn before any async work —
-    // a read txn must never be held across the refresh `.await`.
-    let start = *worker.refresh_cursor.lock();
-    let mut batch: Vec<(MemoryId, String)> = Vec::with_capacity(limit);
-    let mut wrapped = false;
+    // Own the text batch so the read transaction ends before any refresh awaits.
+    let mut batch = Vec::with_capacity(turn.grant());
     let mut scanned = 0;
-    let mut last_scanned = start;
+    let mut last_scanned = None;
+    let mut faulted = false;
     {
         let Ok(rtxn) = store.read_txn() else {
-            return 0;
+            return TurnReport::new(0, TurnEnd::Stopped(None));
         };
-        // The sweep walks the MEMORY rows, not the text rows: a text is sealed
-        // under its own memory's subject data key, and the row is the only
-        // place that names it. Both tables are keyed by the same big-endian
-        // memory id, so the round-robin cursor keeps its meaning.
-        let Ok(t) = rtxn.open_table(MEMORIES_TABLE) else {
-            return 0;
+        // The memory row identifies the subject key needed to open its text.
+        let Ok(table) = rtxn.open_table(MEMORIES_TABLE) else {
+            return TurnReport::new(0, TurnEnd::Stopped(None));
         };
-        // A store with no key source opens no text. Logged rather than
-        // silently sweeping zero memories, because `0` is also what a
-        // caught-up cursor returns.
-        // Optional: an unattributed memory's text needs no key, and a
-        // SEALED one refuses inside `open_sweep_text`, which stops the sweep
-        // with the memory named. A store with no key source therefore still
-        // refreshes what it can read and reports what it cannot.
         let keys = store.subject_keys();
-        // Exclusive lower bound: keys strictly greater than the cursor.
-        let lo = {
-            let mut k = start;
-            // Increment the 16-byte key by one to make the bound exclusive;
-            // on all-0xFF (vanishingly unlikely) just reuse it — a duplicate
-            // examine is harmless.
-            for byte in k.iter_mut().rev() {
-                if *byte == u8::MAX {
-                    *byte = 0;
-                } else {
-                    *byte += 1;
+        let lower = turn
+            .after()
+            .map_or(Unbounded, |id| Excluded(id.to_be_bytes()));
+        let Ok(rows) = table.range((lower, Unbounded)) else {
+            return TurnReport::new(0, TurnEnd::Stopped(None));
+        };
+        for entry in rows.take(turn.grant()) {
+            scanned += 1;
+            let Ok((key, value)) = entry else {
+                faulted = true;
+                break;
+            };
+            let id = MemoryId::from_be_bytes(key.value());
+            match open_sweep_text(&rtxn, keys, &value.value()) {
+                Ok(None) => {}
+                Ok(Some(text)) => batch.push((id, text)),
+                Err(e) => {
+                    warn!(
+                        target: "brain_workers::extractor",
+                        memory_id = %format_args!("{:032x}", id.raw()),
+                        error = %e,
+                        "hype refresh turn stopped: memory text did not open",
+                    );
+                    faulted = true;
                     break;
                 }
             }
-            k
-        };
-        if let Ok(iter) = t.range(lo..) {
-            for entry in iter.take(limit) {
-                scanned += 1;
-                let Ok((k, v)) = entry else { continue };
-                let mut id = [0u8; 16];
-                id.copy_from_slice(&k.value());
-                last_scanned = id;
-                let row = v.value();
-                match open_sweep_text(&rtxn, keys, &row) {
-                    Ok(None) => {}
-                    Ok(Some(text)) => batch.push((MemoryId::from_be_bytes(id), text)),
-                    Err(e) => {
-                        // A memory whose text does not open ends the sweep
-                        // rather than being skipped past: skipping would
-                        // advance the cursor over exactly the memories a
-                        // destroyed key covers and report a clean cycle.
-                        warn!(
-                            target: "brain_workers::extractor",
-                            memory_id = ?MemoryId::from_be_bytes(id),
-                            error = %e,
-                            "hype refresh sweep stopped: memory text did not open",
-                        );
-                        return scanned;
-                    }
-                }
-            }
-        }
-        // If the window didn't fill, wrap: take from the start of the table to
-        // complete the round, so a small corpus is fully revisited each cycle.
-        if scanned < limit {
-            wrapped = true;
-            if let Ok(iter) = t.range([0u8; 16]..) {
-                for entry in iter.take(limit - scanned) {
-                    scanned += 1;
-                    let Ok((k, v)) = entry else { continue };
-                    let mut id = [0u8; 16];
-                    id.copy_from_slice(&k.value());
-                    last_scanned = id;
-                    let mid = MemoryId::from_be_bytes(id);
-                    if batch.iter().any(|(seen, _)| *seen == mid) {
-                        continue;
-                    }
-                    let row = v.value();
-                    match open_sweep_text(&rtxn, keys, &row) {
-                        Ok(None) => {}
-                        Ok(Some(text)) => batch.push((mid, text)),
-                        Err(e) => {
-                            warn!(
-                                target: "brain_workers::extractor",
-                                memory_id = ?mid,
-                                error = %e,
-                                "hype refresh sweep stopped: memory text did not open",
-                            );
-                            return scanned;
-                        }
-                    }
-                }
-            }
+            last_scanned = Some(id);
         }
     }
+
+    let end = if faulted {
+        TurnEnd::Stopped(last_scanned)
+    } else if scanned == turn.grant() {
+        TurnEnd::Paused(last_scanned.expect("a full refresh grant has a last row"))
+    } else {
+        TurnEnd::ReachedEnd
+    };
     if batch.is_empty() {
-        if scanned != 0 {
-            *worker.refresh_cursor.lock() = last_scanned;
-        }
-        return scanned;
+        return TurnReport::new(scanned, end);
     }
 
     // Same billing rule as the generate pass: a refresh re-calls the LLM, so
@@ -2172,11 +2110,10 @@ async fn run_hype_refresh_sweep(
         &refresh_row_facts,
     );
 
-    let mut last_examined = start;
-    let mut examined = 0;
+    let mut last_examined = None;
     for ((memory_id, text), namespace) in batch.iter().zip(refresh_namespaces.iter()) {
         if stop_launching() {
-            break;
+            return TurnReport::new(scanned, TurnEnd::Stopped(last_examined));
         }
         // A refresh re-calls the provider under the memory's own namespace. A
         // memory whose owning namespace carries no registry row is passed over,
@@ -2187,8 +2124,7 @@ async fn run_hype_refresh_sweep(
                 memory_id = ?memory_id,
                 "memory's owning namespace carries no registry row; HyPE refresh refused",
             );
-            last_examined = memory_id.to_be_bytes();
-            examined += 1;
+            last_examined = Some(*memory_id);
             continue;
         };
         let neighborhood = build_neighborhood(
@@ -2197,8 +2133,7 @@ async fn run_hype_refresh_sweep(
             text.as_str(),
         );
         if neighborhood.is_empty() {
-            last_examined = memory_id.to_be_bytes();
-            examined += 1;
+            last_examined = Some(*memory_id);
             continue;
         }
         let Some(outcome) = hype
@@ -2211,7 +2146,7 @@ async fn run_hype_refresh_sweep(
             )
             .await
         else {
-            break;
+            return TurnReport::new(scanned, TurnEnd::Stopped(last_examined));
         };
         if outcome.cost_micro_usd > 0 {
             worker.metrics.add_llm_micro_usd(outcome.cost_micro_usd);
@@ -2221,19 +2156,10 @@ async fn run_hype_refresh_sweep(
                 .metrics
                 .add_items_written(ExtractorItemKind::HyPe, outcome.questions_written as u64);
         }
-        last_examined = memory_id.to_be_bytes();
-        examined += 1;
+        last_examined = Some(*memory_id);
     }
 
-    // Keep interrupted refreshes reachable from the saved cursor.
-    *worker.refresh_cursor.lock() = if examined < batch.len() {
-        last_examined
-    } else if wrapped {
-        [0u8; 16]
-    } else {
-        last_scanned
-    };
-    scanned
+    TurnReport::new(scanned, end)
 }
 
 /// Render a terse, bounded view of the typed-graph facts already stored about
@@ -14636,26 +14562,39 @@ define kind audit_entry {
             assert_eq!(worker.metrics.snapshot().hype_deadline_timeouts_total, 1);
             assert_eq!(load_pending_batch(&worker, &ctx, 2).unwrap(), vec![target]);
 
-            let cursor = *worker.refresh_cursor.lock();
+            let namespace = target.namespace();
+            let bookmark = worker.refresh.lock().resume_after(namespace);
+            let mut cycle = worker
+                .refresh
+                .lock()
+                .begin(&[namespace], RefreshBudget::new(1).unwrap());
+            let turn = cycle.next_turn(&worker.refresh.lock(), || false).unwrap();
             client.pending.store(false, Ordering::Relaxed);
             let started = Instant::now();
             let deadline = CycleDeadline::new(started, budget);
             let remaining = deadline.remaining();
-            assert_eq!(
-                run_hype_refresh_sweep(&worker, &ctx, &metadata, 1, deadline).await,
-                1,
-            );
+            let report = run_refresh_turn(
+                &worker,
+                &ctx,
+                &metadata,
+                worker.hype.as_ref().unwrap(),
+                &turn,
+                deadline,
+                || deadline.expired(),
+            )
+            .await;
+            cycle.finish(&mut worker.refresh.lock(), turn, report);
             assert!(started.elapsed() < budget + margin);
             assert!(client.pending.load(Ordering::Relaxed));
             let timeout = Duration::from_nanos(client.timeout_nanos.load(Ordering::Relaxed));
             assert!(!timeout.is_zero() && timeout <= remaining);
             assert_eq!(worker.metrics.snapshot().hype_deadline_timeouts_total, 2);
-            assert_eq!(*worker.refresh_cursor.lock(), cursor);
+            assert_eq!(worker.refresh.lock().resume_after(namespace), bookmark);
         });
     }
 
     #[test]
-    fn hype_refresh_budget_counts_inspected_rows() {
+    fn hype_refresh_serves_every_namespace() {
         let (mut worker, ctx, _) = __join_env();
         worker.config.max_runtime = std::time::Duration::from_secs(30);
         let cache_dir = tempfile::tempdir().unwrap();
@@ -14667,30 +14606,79 @@ define kind audit_entry {
             Arc::new(InterruptibleHypeClient::default()),
             dispatcher,
         ));
-        let budget = 2;
-        worker.knobs.hype_refresh_per_cycle = budget;
+        worker.knobs.hype_refresh_per_cycle = 6;
         let stores = &ctx.ops.executor.stores;
-        let tenant = __registry_id(&ctx, "refresh_budget");
-        stores.get(tenant).unwrap();
+        for name in ["refresh_a", "refresh_b"] {
+            stores.get(__registry_id(&ctx, name)).unwrap();
+        }
         let targets = stores.sweep_namespaces();
-        assert_eq!(targets.len(), 2);
+        assert_eq!(targets.len(), 3);
         for (namespace, store) in &targets {
             let scope = brain_metadata::RowScope::from_bytes(namespace.raw(), [0xA1; 16]);
-            for slot in 1..=3 {
+            for slot in 1..=20 {
                 __seed_memory_row(store, MemoryId::pack(namespace.raw(), slot, 1), scope);
             }
         }
 
         let (hint_tx, hint_rx) = flume::bounded(1);
         worker.queue = hint_rx;
-        let (first_namespace, _) = targets[0];
-        let last_allowed = MemoryId::pack(first_namespace.raw(), budget as u64, 1);
-        hint_tx.send((last_allowed, Arc::from(""))).unwrap();
+        let hint = MemoryId::pack(targets[0].0.raw(), 1, 1);
         glommio::LocalExecutor::default().run(async {
+            for slot in (2..=20).step_by(2) {
+                hint_tx.send((hint, Arc::from(""))).unwrap();
+                assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 0);
+                let schedule = worker.refresh.lock();
+                for (namespace, _) in &targets {
+                    assert_eq!(
+                        schedule.resume_after(*namespace),
+                        Some(MemoryId::pack(namespace.raw(), slot, 1)),
+                    );
+                }
+            }
+
+            hint_tx.send((hint, Arc::from(""))).unwrap();
             assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 0);
+            let schedule = worker.refresh.lock();
+            for (namespace, _) in &targets {
+                assert_eq!(schedule.resume_after(*namespace), None);
+            }
         });
-        // The first store consumes the full allowance, so its last inspected row is the cursor.
-        assert_eq!(*worker.refresh_cursor.lock(), last_allowed.to_be_bytes());
+    }
+
+    #[test]
+    fn hype_refresh_turn_resumes_strictly_after_bookmark() {
+        let (worker, ctx, metadata) = __join_env();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let (dispatcher, _text_receiver) =
+            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+        let hype = test_hype(
+            &ctx,
+            cache_dir.path(),
+            Arc::new(InterruptibleHypeClient::default()),
+            dispatcher,
+        );
+        let scope = __ts();
+        let namespace = scope.namespace();
+        let rows = [1, 3, 9].map(|slot| MemoryId::pack(namespace.raw(), slot, 1));
+        for id in rows {
+            __seed_memory_row(&metadata, id, scope);
+        }
+
+        glommio::LocalExecutor::default().run(async {
+            let deadline = CycleDeadline::new(Instant::now(), std::time::Duration::from_secs(30));
+            let mut schedule = RefreshSchedule::default();
+            for expected in rows {
+                let mut cycle = schedule.begin(&[namespace], RefreshBudget::new(1).unwrap());
+                let turn = cycle.next_turn(&schedule, || false).unwrap();
+                let report =
+                    run_refresh_turn(&worker, &ctx, &metadata, &hype, &turn, deadline, || {
+                        deadline.expired()
+                    })
+                    .await;
+                cycle.finish(&mut schedule, turn, report);
+                assert_eq!(schedule.resume_after(namespace), Some(expected));
+            }
+        });
     }
 
     #[test]
