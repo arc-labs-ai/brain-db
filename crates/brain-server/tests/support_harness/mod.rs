@@ -257,14 +257,13 @@ pub async fn start_full_pipeline_in(
     let credentials =
         Arc::new(brain_server::shard::credential_resolver::ShardCredentials::new(ring));
     start_in_with(data_dir, 1, move |dd| {
-        let mut cfg = ShardSpawnConfig::new(dd, dispatcher.clone());
-        cfg.llm = LlmSpawnConfig {
-            extractor_max_tokens: None,
-            model: None,
-            credentials: Some(credentials.clone()),
-        };
-        cfg.rerank = RerankSpawnConfig { enabled: false };
-        cfg
+        ShardSpawnConfig::new(dd, dispatcher.clone())
+            .with_llm(LlmSpawnConfig {
+                extractor_max_tokens: None,
+                model: None,
+                credentials: Some(credentials.clone()),
+            })
+            .with_rerank(RerankSpawnConfig { enabled: false })
     })
     .await
 }
@@ -301,7 +300,7 @@ where
         // harness proves nothing about cross-namespace tag isolation either.
         // A test that wants to prove the keyless refusal builds its own
         // `ShardSpawnConfig` and leaves `key_sources` unset.
-        if cfg.key_sources.is_none() {
+        if !cfg.has_key_sources() {
             cfg = cfg.with_key_sources(std::sync::Arc::new(
                 brain_planner::executor::context::FixtureKeySources,
             ));

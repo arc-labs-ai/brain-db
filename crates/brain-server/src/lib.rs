@@ -483,13 +483,7 @@ mod linux_main {
     use crate::bootstrap::signals::{self, BootPhase, BootProgress};
     use crate::connection::{ConnectionLimits, ConnectionListener, Topology};
     use crate::routing::RoutingTable;
-    use crate::shard::{
-        spawn_shard, AmbiguityResolverSpawnConfig, AutoEdgeSpawnConfig, CausalEdgeSpawnConfig,
-        ConfidenceSweepSpawnConfig, ExtractorSpawnConfig, ExtractorTuningSpawnConfig,
-        IndexSpawnConfig, LlmCacheSweepSpawnConfig, PredicateGcSpawnConfig, RerankSpawnConfig,
-        ShardHandle, ShardJoiner, ShardSpawnConfig, StatementReclaimSpawnConfig,
-        SupersessionSweeperSpawnConfig, TemporalEdgeSpawnConfig,
-    };
+    use crate::shard::{spawn_shard, ShardDeps, ShardHandle, ShardJoiner, ShardSpawnConfig};
 
     /// The embedder this deployment configured, and the vector space it is bound
     /// to.
@@ -1216,204 +1210,22 @@ mod linux_main {
         key_sources: Option<Arc<crate::shard::keys::KeystoreKeySources>>,
         classifier: crate::shard::ShardClassifier,
     ) -> Result<(Vec<ShardHandle>, Vec<ShardJoiner>), ExitCode> {
-        let dispatcher = &embedder.dispatcher;
         let shard_count = cfg.storage.shards();
-        let mut configs = Vec::with_capacity(shard_count);
-        for _ in 0..shard_count {
-            let mut spawn_cfg =
-                ShardSpawnConfig::new(cfg.storage.data_dir.clone(), dispatcher.clone())
-                    .with_classifier(classifier.clone());
-            spawn_cfg.summarizer = summarizer.clone();
-            // The space this deployment's arena is bound to. The per-tenant
-            // embedder tier resolves only where one exists: a tenant
-            // credential is registered against a measured space, and a
-            // tenant's dispatcher reports this deployment's own fingerprint
-            // so the stamp and the vector it stamps agree by construction.
-            spawn_cfg.embedding_identity = Some(embedder.identity.clone());
-            spawn_cfg.index_params = cfg.hnsw.index_params();
-            spawn_cfg.pending_capacity = cfg.hnsw.pending_capacity;
-            // Ferry the `[workers]` maintenance cadences. A worker takes its
-            // cadence at registration and keeps it for the life of the
-            // process, so this is the only point at which a value from the
-            // file can take effect.
-            spawn_cfg.maintenance_worker_configs = cfg.workers.maintenance_worker_configs();
-            // Each shard opens its own view over the namespaces it holds, out
-            // of the one sealing key; nothing here carries a provider key.
-            spawn_cfg.llm = crate::shard::LlmSpawnConfig {
-                model: cfg.llm.model.clone(),
-                extractor_max_tokens: Some(cfg.extractors.llm.max_tokens),
-                credentials: Some(credentials.clone()),
-            };
-            // Every shard resolves a namespace's key sources through the one
-            // deployment keystore, for the same reason it resolves credentials
-            // through one store: there is one answer per namespace and all
-            // shards must agree on it.
-            spawn_cfg.key_sources = key_sources
-                .clone()
-                .map(|s| s as Arc<dyn brain_planner::executor::context::NamespaceKeySources>);
-            // Ferry the operator's `[workers.auto_edge]`
-            // overrides into the per-shard spawn config so the
-            // AutoEdgeWorker registers with the configured knobs
-            // (or stays unwired when disabled).
-            spawn_cfg.auto_edge = AutoEdgeSpawnConfig {
-                enabled: cfg.workers.auto_edge.enabled,
-                interval_ms: cfg.workers.auto_edge.interval_ms,
-                batch_size: cfg.workers.auto_edge.batch_size,
-                similarity_threshold: cfg.workers.auto_edge.similarity_threshold,
-                top_k: cfg.workers.auto_edge.top_k,
-                ef_search: cfg.workers.auto_edge.ef_search,
-                channel_capacity: cfg.workers.auto_edge.channel_capacity,
-            };
-            // Ferry the operator's `[workers.extractor]` TUNING overrides into
-            // the per-shard spawn config. The worker's existence is derived
-            // from the extractor tier gates (`[extractors.<tier>].enabled`),
-            // not a separate flag here — so only tuning knobs are ferried.
-            spawn_cfg.extractor = ExtractorSpawnConfig {
-                interval_ms: cfg.workers.extractor.interval_ms,
-                drain_per_cycle: cfg.workers.extractor.drain_per_cycle,
-                channel_capacity: cfg.workers.extractor.channel_capacity,
-                skip_already_extracted: cfg.workers.extractor.skip_already_extracted,
-                // The resolved width, not the configured one: an operator
-                // value is folded into the resolution and held to the shard's
-                // request lane there, so this is the figure the process
-                // reports.
-                batch_size: brain_core::bounds::active().llm_fanout,
-                retry_policy: brain_workers::workers::extractor::ExtractorRetryPolicy {
-                    max_apply_attempts_per_memory: cfg
-                        .workers
-                        .extractor
-                        .max_apply_attempts_per_memory,
-                    provider_reachable_window_nanos: cfg
-                        .workers
-                        .extractor
-                        .provider_reachable_window_ms
-                        .saturating_mul(1_000_000),
-                    transient: brain_metadata::tables::extractor_audit::TransientRetryBudget {
-                        max_item_attributable_failures: cfg
-                            .workers
-                            .extractor
-                            .max_item_attributable_failures,
-                        max_attempts: cfg.workers.extractor.max_transient_attempts,
-                    },
-                },
-                reextract_on_schema_change: cfg.workers.extractor.reextract_on_schema_change,
-            };
-            // Ferry the operator's `[workers.temporal_edge]`
-            // overrides into the per-shard spawn config.
-            spawn_cfg.temporal_edge = TemporalEdgeSpawnConfig {
-                enabled: cfg.workers.temporal_edge.enabled,
-                interval_ms: cfg.workers.temporal_edge.interval_ms,
-                batch_size: cfg.workers.temporal_edge.batch_size,
-                window_seconds: cfg.workers.temporal_edge.window_seconds,
-                weight_min: cfg.workers.temporal_edge.weight_min,
-                channel_capacity: cfg.workers.temporal_edge.channel_capacity,
-                cross_session: cfg.workers.temporal_edge.cross_session,
-                topical_threshold: cfg.workers.temporal_edge.topical_threshold,
-            };
-            // Ferry the operator's `[workers.causal_edge]`
-            // overrides. The whitelist strings are split into
-            // (namespace, name) pairs here so the spawn config never
-            // carries unparsed qnames. Malformed entries (missing or
-            // extra `:`) are dropped with a warn — the worker resolver
-            // also tolerates this on its side via the validator.
-            let causal_whitelist: Vec<(String, String)> = cfg
-                .workers
-                .causal_edge
-                .whitelist_qnames
-                .iter()
-                .filter_map(|s| {
-                    let (ns, name) = s.split_once(':')?;
-                    if ns.is_empty() || name.is_empty() {
-                        tracing::warn!(
-                            qname = %s,
-                            "causal_edge whitelist entry is not in `namespace:name` form; skipping",
-                        );
-                        return None;
-                    }
-                    Some((ns.to_string(), name.to_string()))
-                })
-                .collect();
-            spawn_cfg.causal_edge = CausalEdgeSpawnConfig {
-                enabled: cfg.workers.causal_edge.enabled,
-                interval_ms: cfg.workers.causal_edge.interval_ms,
-                batch_size: cfg.workers.causal_edge.batch_size,
-                min_confidence: cfg.workers.causal_edge.min_confidence,
-                whitelist_qnames: causal_whitelist,
-                max_effect_memories_per_statement: cfg
-                    .workers
-                    .causal_edge
-                    .max_effect_memories_per_statement,
-                max_cause_memories_per_statement: cfg
-                    .workers
-                    .causal_edge
-                    .max_cause_memories_per_statement,
-                max_related_statements_per_entity: cfg
-                    .workers
-                    .causal_edge
-                    .max_related_statements_per_entity,
-                channel_capacity: cfg.workers.causal_edge.channel_capacity,
-            };
-            // Cross-encoder rerank capability gate. The operator opt-out
-            // rides the same config plumbing the worker knobs above use;
-            // spawn_shard hard-fails when an enabled capability can't be
-            // brought up. Extraction has no such gate — all three tiers are
-            // always-on (see `spawn_shard`'s tier gate).
-            spawn_cfg.rerank = RerankSpawnConfig {
-                enabled: cfg.rerank.enabled,
-            };
-            // Ferry the per-worker cadence / gate knobs from the config file,
-            // which is the one place a deployment sets them.
-            spawn_cfg.predicate_gc = PredicateGcSpawnConfig {
-                enabled: cfg.workers.predicate_gc.enabled,
-                grace_seconds: cfg.workers.predicate_gc.grace_seconds,
-                period_seconds: cfg.workers.predicate_gc.period_seconds,
-                dry_run: cfg.workers.predicate_gc.dry_run,
-            };
-            spawn_cfg.statement_reclaim = StatementReclaimSpawnConfig {
-                enabled: cfg.workers.statement_reclaim.enabled,
-                grace_seconds: cfg.workers.statement_reclaim.grace_seconds,
-                period_seconds: cfg.workers.statement_reclaim.period_seconds,
-            };
-            spawn_cfg.frame_reclaim = cfg.workers.frame_reclaim.worker_config();
-            spawn_cfg.frame_reclaim_knobs = cfg.workers.frame_reclaim.knobs();
-            spawn_cfg.supersession_sweeper = SupersessionSweeperSpawnConfig {
-                enabled: cfg.workers.supersession_sweeper.enabled,
-                retention_seconds: cfg.workers.supersession_sweeper.retention_seconds,
-                period_seconds: cfg.workers.supersession_sweeper.period_seconds,
-                dry_run: cfg.workers.supersession_sweeper.dry_run,
-            };
-            spawn_cfg.ambiguity_resolver = AmbiguityResolverSpawnConfig {
-                enabled: cfg.workers.ambiguity_resolver.enabled,
-                interval_secs: cfg.workers.ambiguity_resolver.interval_secs,
-            };
-            spawn_cfg.confidence_sweep = ConfidenceSweepSpawnConfig {
-                enabled: cfg.workers.confidence_sweep.enabled,
-                interval_secs: cfg.workers.confidence_sweep.interval_secs,
-            };
-            spawn_cfg.llm_cache_sweep = LlmCacheSweepSpawnConfig {
-                enabled: cfg.workers.llm_cache_sweep.enabled,
-                interval_secs: cfg.workers.llm_cache_sweep.interval_secs,
-            };
-            spawn_cfg.extractor_tuning = ExtractorTuningSpawnConfig {
-                resolver_embed_threshold: cfg.extractors.resolver.embed_threshold,
-                hype_num_questions: cfg.extractors.hype.num_questions,
-            };
-            // The deployment's shard count. A shard reads only its own
-            // data, so handlers need this to say whether a per-shard answer
-            // is the whole answer (`SPACE_LIST.cross_shard_complete`).
-            spawn_cfg.total_shards = cfg.storage.shards();
-            // Ferry the per-shard WAL configuration.
-            spawn_cfg.wal_config = crate::shard::wal_config_for(
-                brain_core::bounds::active(),
-                cfg.shard.wal_segment_size_bytes,
-            );
-            // Ferry the tantivy commit cadence.
-            spawn_cfg.index = IndexSpawnConfig {
-                tantivy_commit_n: cfg.index.tantivy_commit_n,
-                tantivy_commit_ms: cfg.index.tantivy_commit_ms,
-            };
-            configs.push(spawn_cfg);
-        }
+        let deps = ShardDeps::new(
+            embedder.dispatcher.clone(),
+            summarizer.clone(),
+            Some(embedder.identity.clone()),
+            Some(credentials.clone()),
+            key_sources.map(|sources| {
+                sources as Arc<dyn brain_planner::executor::context::NamespaceKeySources>
+            }),
+            classifier,
+        );
+        let spawn_cfg = ShardSpawnConfig::from_config(cfg, deps).map_err(|error| {
+            tracing::error!(error = %error, "invalid shard spawn configuration");
+            ExitCode::FAILURE
+        })?;
+        let configs = vec![spawn_cfg; shard_count];
 
         std::thread::scope(|scope| {
             let initializers: Vec<_> = configs

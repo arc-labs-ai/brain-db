@@ -2755,13 +2755,14 @@ mod tests {
                 "[workers.frame_reclaim]\nenabled = {enabled}\nperiod_seconds = 172800\nbatch_size = 3\nframe_ceiling = 7\n"
             ))
             .unwrap();
-            let mut spawn =
-                crate::shard::ShardSpawnConfig::new(dir.path(), Arc::new(UnusedDispatcher));
-            spawn.frame_reclaim = cfg.workers.frame_reclaim.worker_config();
-            spawn.frame_reclaim_knobs = cfg.workers.frame_reclaim.knobs();
+            let spawn = crate::shard::ShardSpawnConfig::new(dir.path(), Arc::new(UnusedDispatcher))
+                .with_frame_reclaim(
+                    cfg.workers.frame_reclaim.worker_config(),
+                    cfg.workers.frame_reclaim.knobs(),
+                );
             let worker = brain_workers::FrameReclaimWorker::new(writer.clone())
-                .with_config(spawn.frame_reclaim)
-                .with_knobs(spawn.frame_reclaim_knobs);
+                .with_config(spawn.frame_reclaim().clone())
+                .with_knobs(spawn.frame_reclaim_knobs());
             let received = worker.config();
             assert_eq!(received.enabled, enabled);
             assert_eq!(received.interval, Duration::from_secs(172_800));

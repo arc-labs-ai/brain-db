@@ -521,19 +521,17 @@ impl std::fmt::Debug for ResolutionAuditView {
 // Spawn config
 // ---------------------------------------------------------------------------
 
-/// `Debug` is not derived — `Arc<dyn Summarizer>` doesn't
-/// implement `Debug`. A caller that needs to print the spawn
-/// config formats individual fields directly.
+/// Validated settings and shared dependencies for shard startup.
 #[derive(Clone)]
 pub struct ShardSpawnConfig {
-    pub channel_capacity: usize,
+    channel_capacity: usize,
     /// How many shards this deployment runs in total (`[storage]
     /// shard_count`). A shard only ever reads its own data, so handlers
     /// need this to say whether their answer covers the deployment —
     /// `SPACE_LIST`'s `cross_shard_complete`. Defaults to 1.
-    pub total_shards: usize,
+    total_shards: usize,
     /// Root data directory. Per-shard subdir is `<data_dir>/<shard_id>/`.
-    pub data_dir: PathBuf,
+    data_dir: PathBuf,
     /// Initial arena capacity in slots. The arena is populated only
     /// during WAL replay, which grows it on demand via
     /// `ArenaFile::grow_to` to fit the whole recovered dataset
@@ -541,83 +539,81 @@ pub struct ShardSpawnConfig {
     /// that reaches it is a hard FORGET zeroing a slot, and the only
     /// read is the one boot-time scan that rebuilds the memory HNSW;
     /// every live vector is served from its pointer-selected sealed frame.
-    pub arena_initial_capacity_slots: u64,
+    arena_initial_capacity_slots: u64,
     /// WAL configuration (group commit window, segment size limit, ...).
-    pub wal_config: WalConfig,
+    wal_config: WalConfig,
     /// HNSW geometry + search knobs for this shard's vector index,
     /// ferried from `[hnsw]`. The section's defaults equal
     /// `IndexParams::default_v1()`.
-    pub index_params: IndexParams,
+    index_params: IndexParams,
     /// Maximum number of occupied or reserved slots in the memory index's pending tier.
-    pub pending_capacity: PendingCapacity,
+    pending_capacity: PendingCapacity,
     /// Maintenance-worker cadences from `[workers]`, resolved against the
     /// built-in table and paired with the kind each one governs.
     ///
     /// Applied before registration because that is the only moment that
     /// matters: the scheduler reads a worker's config once and sleeps on that
     /// interval for the life of the process.
-    pub maintenance_worker_configs: [(WorkerKind, WorkerConfig); 12],
-    /// Consolidation worker's Summarizer. Defaults to
-    /// [`DisabledSummarizer`], which makes consolidation a no-op.
-    /// `main.rs::linux_main::run` injects an LLM-backed impl when
-    /// `cfg.summarizer.backend != Disabled`.
-    pub summarizer: Arc<dyn Summarizer>,
+    maintenance_worker_configs: [(WorkerKind, WorkerConfig); 12],
+    /// Defaults to [`DisabledSummarizer`], which makes consolidation a no-op.
+    /// [`Self::from_config`] takes the process-wide summarizer from [`ShardDeps`].
+    summarizer: Arc<dyn Summarizer>,
     /// Per-shard auto-edge worker knobs. Defaults registered
     /// every shard with a 100 ms tick, top_k=5, threshold=0.85,
     /// channel cap 1024. Set `enabled=false` to skip registration
     /// entirely (no worker, no channel, encodes see a `None` sender).
-    pub auto_edge: AutoEdgeSpawnConfig,
+    auto_edge: AutoEdgeSpawnConfig,
     /// Per-shard extractor pipeline knobs. Same shape as
     /// `auto_edge` — `enabled=false` skips registration entirely.
-    pub extractor: ExtractorSpawnConfig,
+    extractor: ExtractorSpawnConfig,
     /// Per-shard temporal-edge worker knobs. Same shape as
     /// `auto_edge`; `enabled=false` skips registration entirely.
-    pub temporal_edge: TemporalEdgeSpawnConfig,
+    temporal_edge: TemporalEdgeSpawnConfig,
     /// Per-shard causal-edge worker knobs. Extractor-driven;
     /// `enabled=false` skips registration entirely (no worker, no
     /// channel, the extractor's enqueue path stays `None`).
-    pub causal_edge: CausalEdgeSpawnConfig,
+    causal_edge: CausalEdgeSpawnConfig,
     /// Retracted-statement GC worker knobs. Off by default.
-    pub statement_reclaim: StatementReclaimSpawnConfig,
+    statement_reclaim: StatementReclaimSpawnConfig,
     /// Memory-frame reclamation is disabled unless explicitly provisioned.
-    pub frame_reclaim: WorkerConfig,
+    frame_reclaim: WorkerConfig,
     /// Source-frame limit for each frame-reclaim write exclusion.
-    pub frame_reclaim_knobs: FrameReclaimKnobs,
-    pub predicate_gc: PredicateGcSpawnConfig,
+    frame_reclaim_knobs: FrameReclaimKnobs,
+    predicate_gc: PredicateGcSpawnConfig,
     /// Superseded-statement GC worker knobs. Off by default.
-    pub supersession_sweeper: SupersessionSweeperSpawnConfig,
+    supersession_sweeper: SupersessionSweeperSpawnConfig,
     /// Entity merge-review-queue sweeper cadence.
-    pub ambiguity_resolver: AmbiguityResolverSpawnConfig,
+    ambiguity_resolver: AmbiguityResolverSpawnConfig,
     /// Statement confidence-refresh sweep cadence.
-    pub confidence_sweep: ConfidenceSweepSpawnConfig,
+    confidence_sweep: ConfidenceSweepSpawnConfig,
     /// LLM extractor response-cache TTL sweep cadence.
-    pub llm_cache_sweep: LlmCacheSweepSpawnConfig,
+    llm_cache_sweep: LlmCacheSweepSpawnConfig,
     classifier: ShardClassifier,
     /// Extractor pipeline tuning (resolver / HyPE).
-    pub extractor_tuning: ExtractorTuningSpawnConfig,
+    extractor_tuning: ExtractorTuningSpawnConfig,
     /// Index-pipeline tuning (tantivy commit cadence).
-    pub index: IndexSpawnConfig,
+    index: IndexSpawnConfig,
     /// Text → vector dispatcher used inside the shard's executor.
     ///
     /// The same `Arc` is cloned into every shard at process startup, so one
     /// endpoint binding and one cue cache serve all N shards. In production
     /// this is a `CachingDispatcher` over the configured endpoint; tests
     /// inject a file-local stub.
-    pub dispatcher: Arc<dyn Dispatcher>,
+    dispatcher: Arc<dyn Dispatcher>,
     /// Operator gate on the cross-encoder rerank capability. Operator
     /// flips `enabled = false` to opt out — recall then orders by RRF
     /// alone, with no rerank stage and no error. Enabled-but-fails-to-load
     /// is a hard spawn failure (see [`ShardError::CrossEncoderInitFailed`]).
-    pub rerank: RerankSpawnConfig,
+    rerank: RerankSpawnConfig,
     /// Provider credentials / model overrides for the LLM extractor
     /// tier, ferried from `Config.llm`. Resolved env-first /
     /// config-fallback at shard spawn (`llm_setup::build_llm_deps`).
-    pub llm: LlmSpawnConfig,
+    llm: LlmSpawnConfig,
     /// The vector space this deployment's embedder is bound to, measured
     /// from its own rows. `None` on a deployment whose embedder serves no
     /// measurable space, where no tenant embedding credential can be
     /// registered and every tenant embeds on the operator's key.
-    pub embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
+    embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
     /// What supplies each namespace store's key sources: the space key a
     /// provisioning mints, the name-tag MAC key the entity index is keyed
     /// on, and the per-subject data keys mentions are sealed under.
@@ -628,7 +624,7 @@ pub struct ShardSpawnConfig {
     /// one from `[keystore]` (`self::keys::open`); a test that needs a write
     /// to land supplies
     /// [`FixtureKeySources`](brain_planner::executor::context::FixtureKeySources).
-    pub key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
+    key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
 }
 
 /// Knobs ferried from `Config.llm` into the spawn path: the single
@@ -973,6 +969,49 @@ impl Default for IndexSpawnConfig {
     }
 }
 
+/// Process-wide dependencies shared by all shards.
+pub struct ShardDeps {
+    dispatcher: Arc<dyn Dispatcher>,
+    summarizer: Arc<dyn Summarizer>,
+    embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
+    credentials: Option<Arc<credential_resolver::ShardCredentials>>,
+    key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
+    classifier: ShardClassifier,
+}
+
+impl ShardDeps {
+    /// Collects the process-wide dependencies shared by all shards.
+    #[must_use]
+    pub fn new(
+        dispatcher: Arc<dyn Dispatcher>,
+        summarizer: Arc<dyn Summarizer>,
+        embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
+        credentials: Option<Arc<credential_resolver::ShardCredentials>>,
+        key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
+        classifier: ShardClassifier,
+    ) -> Self {
+        Self {
+            dispatcher,
+            summarizer,
+            embedding_identity,
+            credentials,
+            key_sources,
+            classifier,
+        }
+    }
+}
+
+/// Refusal to construct a shard configuration with insufficient pending capacity.
+#[derive(Debug, thiserror::Error)]
+pub enum ShardSpawnConfigError {
+    /// The pending buffer cannot hold a maximum-size transaction.
+    #[error("hnsw.pending_capacity is {capacity} and must be >= {limit}")]
+    PendingCapacityBelowTxnLimit { capacity: usize, limit: usize },
+}
+
+/// Bounds the number of queued requests in a shard's request channel.
+const SHARD_CHANNEL_CAPACITY: usize = 1024;
+
 impl ShardSpawnConfig {
     /// Construct with arena under `data_dir`, every other knob
     /// defaulted. The caller supplies the embedding `dispatcher` because a
@@ -981,7 +1020,7 @@ impl ShardSpawnConfig {
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>, dispatcher: Arc<dyn Dispatcher>) -> Self {
         Self {
-            channel_capacity: 1024,
+            channel_capacity: SHARD_CHANNEL_CAPACITY,
             total_shards: 1,
             data_dir: data_dir.into(),
             arena_initial_capacity_slots: DEFAULT_INITIAL_CAPACITY_SLOTS,
@@ -1018,11 +1057,211 @@ impl ShardSpawnConfig {
         }
     }
 
-    /// Attach the process-wide classifier.
+    /// Resolve shard settings and require enough pending slots for a maximum-size transaction.
+    pub fn from_config(
+        cfg: &crate::config::Config,
+        deps: ShardDeps,
+    ) -> Result<Self, ShardSpawnConfigError> {
+        let pending_capacity = Self::validate_pending_capacity(cfg.hnsw.pending_capacity)?;
+        let bounds = brain_core::bounds::active();
+        let causal_whitelist: Vec<(String, String)> = cfg
+            .workers
+            .causal_edge
+            .whitelist_qnames
+            .iter()
+            .filter_map(|s| {
+                let (ns, name) = s.split_once(':')?;
+                if ns.is_empty() || name.is_empty() {
+                    tracing::warn!(
+                        qname = %s,
+                        "causal_edge whitelist entry is not in `namespace:name` form; skipping",
+                    );
+                    return None;
+                }
+                Some((ns.to_string(), name.to_string()))
+            })
+            .collect();
+
+        Ok(Self {
+            channel_capacity: SHARD_CHANNEL_CAPACITY,
+            total_shards: cfg.storage.shards(),
+            data_dir: cfg.storage.data_dir.clone(),
+            arena_initial_capacity_slots: DEFAULT_INITIAL_CAPACITY_SLOTS,
+            wal_config: wal_config_for(bounds, cfg.shard.wal_segment_size_bytes),
+            index_params: cfg.hnsw.index_params(),
+            pending_capacity,
+            maintenance_worker_configs: cfg.workers.maintenance_worker_configs(),
+            summarizer: deps.summarizer,
+            auto_edge: AutoEdgeSpawnConfig {
+                enabled: cfg.workers.auto_edge.enabled,
+                interval_ms: cfg.workers.auto_edge.interval_ms,
+                batch_size: cfg.workers.auto_edge.batch_size,
+                similarity_threshold: cfg.workers.auto_edge.similarity_threshold,
+                top_k: cfg.workers.auto_edge.top_k,
+                ef_search: cfg.workers.auto_edge.ef_search,
+                channel_capacity: cfg.workers.auto_edge.channel_capacity,
+            },
+            extractor: ExtractorSpawnConfig {
+                interval_ms: cfg.workers.extractor.interval_ms,
+                drain_per_cycle: cfg.workers.extractor.drain_per_cycle,
+                channel_capacity: cfg.workers.extractor.channel_capacity,
+                skip_already_extracted: cfg.workers.extractor.skip_already_extracted,
+                // The process reports this resolved fan-out width, which incorporates
+                // the operator setting and is bounded by the shard's request lane.
+                batch_size: bounds.llm_fanout,
+                retry_policy: brain_workers::workers::extractor::ExtractorRetryPolicy {
+                    max_apply_attempts_per_memory: cfg
+                        .workers
+                        .extractor
+                        .max_apply_attempts_per_memory,
+                    provider_reachable_window_nanos: cfg
+                        .workers
+                        .extractor
+                        .provider_reachable_window_ms
+                        .saturating_mul(1_000_000),
+                    transient: brain_metadata::tables::extractor_audit::TransientRetryBudget {
+                        max_item_attributable_failures: cfg
+                            .workers
+                            .extractor
+                            .max_item_attributable_failures,
+                        max_attempts: cfg.workers.extractor.max_transient_attempts,
+                    },
+                },
+                reextract_on_schema_change: cfg.workers.extractor.reextract_on_schema_change,
+            },
+            temporal_edge: TemporalEdgeSpawnConfig {
+                enabled: cfg.workers.temporal_edge.enabled,
+                interval_ms: cfg.workers.temporal_edge.interval_ms,
+                batch_size: cfg.workers.temporal_edge.batch_size,
+                window_seconds: cfg.workers.temporal_edge.window_seconds,
+                weight_min: cfg.workers.temporal_edge.weight_min,
+                channel_capacity: cfg.workers.temporal_edge.channel_capacity,
+                cross_session: cfg.workers.temporal_edge.cross_session,
+                topical_threshold: cfg.workers.temporal_edge.topical_threshold,
+            },
+            causal_edge: CausalEdgeSpawnConfig {
+                enabled: cfg.workers.causal_edge.enabled,
+                interval_ms: cfg.workers.causal_edge.interval_ms,
+                batch_size: cfg.workers.causal_edge.batch_size,
+                min_confidence: cfg.workers.causal_edge.min_confidence,
+                whitelist_qnames: causal_whitelist,
+                max_effect_memories_per_statement: cfg
+                    .workers
+                    .causal_edge
+                    .max_effect_memories_per_statement,
+                max_cause_memories_per_statement: cfg
+                    .workers
+                    .causal_edge
+                    .max_cause_memories_per_statement,
+                max_related_statements_per_entity: cfg
+                    .workers
+                    .causal_edge
+                    .max_related_statements_per_entity,
+                channel_capacity: cfg.workers.causal_edge.channel_capacity,
+            },
+            statement_reclaim: StatementReclaimSpawnConfig {
+                enabled: cfg.workers.statement_reclaim.enabled,
+                grace_seconds: cfg.workers.statement_reclaim.grace_seconds,
+                period_seconds: cfg.workers.statement_reclaim.period_seconds,
+            },
+            frame_reclaim: cfg.workers.frame_reclaim.worker_config(),
+            frame_reclaim_knobs: cfg.workers.frame_reclaim.knobs(),
+            predicate_gc: PredicateGcSpawnConfig {
+                enabled: cfg.workers.predicate_gc.enabled,
+                grace_seconds: cfg.workers.predicate_gc.grace_seconds,
+                period_seconds: cfg.workers.predicate_gc.period_seconds,
+                dry_run: cfg.workers.predicate_gc.dry_run,
+            },
+            supersession_sweeper: SupersessionSweeperSpawnConfig {
+                enabled: cfg.workers.supersession_sweeper.enabled,
+                retention_seconds: cfg.workers.supersession_sweeper.retention_seconds,
+                period_seconds: cfg.workers.supersession_sweeper.period_seconds,
+                dry_run: cfg.workers.supersession_sweeper.dry_run,
+            },
+            ambiguity_resolver: AmbiguityResolverSpawnConfig {
+                enabled: cfg.workers.ambiguity_resolver.enabled,
+                interval_secs: cfg.workers.ambiguity_resolver.interval_secs,
+            },
+            confidence_sweep: ConfidenceSweepSpawnConfig {
+                enabled: cfg.workers.confidence_sweep.enabled,
+                interval_secs: cfg.workers.confidence_sweep.interval_secs,
+            },
+            llm_cache_sweep: LlmCacheSweepSpawnConfig {
+                enabled: cfg.workers.llm_cache_sweep.enabled,
+                interval_secs: cfg.workers.llm_cache_sweep.interval_secs,
+            },
+            classifier: deps.classifier,
+            extractor_tuning: ExtractorTuningSpawnConfig {
+                resolver_embed_threshold: cfg.extractors.resolver.embed_threshold,
+                hype_num_questions: cfg.extractors.hype.num_questions,
+            },
+            index: IndexSpawnConfig {
+                tantivy_commit_n: cfg.index.tantivy_commit_n,
+                tantivy_commit_ms: cfg.index.tantivy_commit_ms,
+            },
+            dispatcher: deps.dispatcher,
+            rerank: RerankSpawnConfig {
+                enabled: cfg.rerank.enabled,
+            },
+            llm: LlmSpawnConfig {
+                model: cfg.llm.model.clone(),
+                extractor_max_tokens: Some(cfg.extractors.llm.max_tokens),
+                credentials: deps.credentials,
+            },
+            embedding_identity: deps.embedding_identity,
+            key_sources: deps.key_sources,
+        })
+    }
+
+    fn validate_pending_capacity(
+        pending_capacity: PendingCapacity,
+    ) -> Result<PendingCapacity, ShardSpawnConfigError> {
+        let capacity = pending_capacity.get();
+        let limit = brain_ops::handlers::txn::MAX_TXN_OPS as usize;
+        if capacity < limit {
+            return Err(ShardSpawnConfigError::PendingCapacityBelowTxnLimit { capacity, limit });
+        }
+        Ok(pending_capacity)
+    }
+
+    /// Attaches the LLM configuration for the shard.
     #[must_use]
-    pub fn with_classifier(mut self, classifier: ShardClassifier) -> Self {
-        self.classifier = classifier;
+    pub fn with_llm(mut self, llm: LlmSpawnConfig) -> Self {
+        self.llm = llm;
         self
+    }
+
+    /// Attaches the rerank configuration for the shard.
+    #[must_use]
+    pub fn with_rerank(mut self, rerank: RerankSpawnConfig) -> Self {
+        self.rerank = rerank;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_frame_reclaim(mut self, config: WorkerConfig, knobs: FrameReclaimKnobs) -> Self {
+        self.frame_reclaim = config;
+        self.frame_reclaim_knobs = knobs;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn frame_reclaim(&self) -> &WorkerConfig {
+        &self.frame_reclaim
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn frame_reclaim_knobs(&self) -> FrameReclaimKnobs {
+        self.frame_reclaim_knobs
+    }
+
+    /// Reports whether namespace key sources are attached. Without them the shard provisions no space.
+    #[must_use]
+    pub fn has_key_sources(&self) -> bool {
+        self.key_sources.is_some()
     }
 
     /// Attach what supplies each namespace store's key sources.
@@ -1045,8 +1284,6 @@ impl ShardSpawnConfig {
     /// matters: the material is held in a map, so a destruction here is not a
     /// destruction record and proves nothing, and every namespace shares one
     /// tag key, so nothing on it proves cross-namespace tag isolation.
-    ///
-    /// Production uses [`Self::with_key_sources`] with `shard::keys::open`.
     #[doc(hidden)]
     #[must_use]
     pub fn with_fixture_key_sources(self) -> Self {
@@ -6551,6 +6788,62 @@ mod tests {
         Arc::new(TestStubDispatcher {
             fingerprint: NO_MODEL,
         })
+    }
+
+    fn stub_shard_deps() -> ShardDeps {
+        ShardDeps::new(
+            stub_dispatcher(),
+            Arc::new(DisabledSummarizer),
+            None,
+            None,
+            None,
+            ShardClassifier::default(),
+        )
+    }
+
+    #[test]
+    fn from_config_maps_resolved_settings() {
+        let mut cfg = crate::config::Config::for_tests();
+        cfg.hnsw.pending_capacity = PendingCapacity::new(1_000).unwrap();
+        cfg.hnsw.m = 32;
+        cfg.storage.shard_count = Some(3);
+        cfg.rerank.enabled = true;
+        cfg.workers.frame_reclaim.enabled = true;
+        cfg.workers.frame_reclaim.period_seconds = 172_800;
+        cfg.workers.frame_reclaim.batch_size = 3;
+        cfg.workers.frame_reclaim.frame_ceiling = 7;
+
+        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
+
+        assert_eq!(spawn.pending_capacity, cfg.hnsw.pending_capacity);
+        assert_eq!(spawn.index_params, cfg.hnsw.index_params());
+        assert_eq!(spawn.total_shards, cfg.storage.shards());
+        assert_eq!(spawn.rerank.enabled, cfg.rerank.enabled);
+        let frame_reclaim = cfg.workers.frame_reclaim.worker_config();
+        assert_eq!(spawn.frame_reclaim.enabled, frame_reclaim.enabled);
+        assert_eq!(spawn.frame_reclaim.interval, frame_reclaim.interval);
+        assert_eq!(spawn.frame_reclaim.batch_size, frame_reclaim.batch_size);
+        assert_eq!(spawn.frame_reclaim.max_runtime, frame_reclaim.max_runtime);
+        assert_eq!(spawn.frame_reclaim_knobs.frame_ceiling, 7);
+    }
+
+    #[test]
+    fn from_config_rejects_pending_capacity_below_txn_limit() {
+        let mut cfg = crate::config::Config::for_tests();
+        cfg.hnsw.pending_capacity = PendingCapacity::new(999).unwrap();
+
+        assert!(matches!(
+            ShardSpawnConfig::from_config(&cfg, stub_shard_deps()),
+            Err(ShardSpawnConfigError::PendingCapacityBelowTxnLimit {
+                capacity: 999,
+                limit: 1_000,
+            })
+        ));
+    }
+
+    #[test]
+    fn default_pending_capacity_admits_a_maximum_size_transaction() {
+        assert!(ShardSpawnConfig::validate_pending_capacity(PendingCapacity::default()).is_ok());
     }
 
     async fn encode_with_model_and_stop(dir: &Path, fingerprint: [u8; 16], text: &str) {
