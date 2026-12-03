@@ -494,11 +494,10 @@ async fn do_extractor_cycle_inner(
     // an O(1) atomic read.
     let initial_queue_len = worker.queue.len();
     if initial_queue_len > 0 {
-        tracing::info!(
+        tracing::debug!(
             target: "brain_debug::extractor",
             queue_len = initial_queue_len,
             sender_count = worker.queue.sender_count(),
-            registry_size = ctx.ops.extractor_registry.read().iter_enabled().count(),
             "do_extractor_cycle: entering with non-empty queue",
         );
     }
@@ -3234,31 +3233,26 @@ fn fold_tier_result(
     slot.llm_cost_micro_usd = slot
         .llm_cost_micro_usd
         .saturating_add(result.cost_micro_usd);
-    // Per-tier visibility: log exactly what THIS tier's extractor produced
-    // for THIS memory, before the items are merged into the cumulative
-    // slot. Lets an operator see the pattern → classifier → LLM
-    // contribution split for any encode.
+    // The count covers this tier before its items are merged into the slot.
     match &result.status {
-        ExtractionStatus::Success => tracing::info!(
+        ExtractionStatus::Success => tracing::debug!(
             target: "brain_debug::extractor",
-            tier = ?tier_kind,
-            memory_id = ?memory_id,
+            tier = tier_kind.as_u8(),
+            memory_id = %format_args!("{:032x}", u128::from(memory_id)),
             extracted = result.items.len(),
-            items = %summarize_extracted_items(&result.items),
             "extractor tier output",
         ),
         ExtractionStatus::SkippedDisabled => tracing::debug!(
             target: "brain_debug::extractor",
-            tier = ?tier_kind,
-            memory_id = ?memory_id,
+            tier = tier_kind.as_u8(),
+            memory_id = %format_args!("{:032x}", u128::from(memory_id)),
             "extractor tier skipped (disabled)",
         ),
-        other => tracing::info!(
+        other => tracing::debug!(
             target: "brain_debug::extractor",
-            tier = ?tier_kind,
-            memory_id = ?memory_id,
-            status = ?other,
-            reason = %result.status_reason,
+            tier = tier_kind.as_u8(),
+            memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+            status = other.as_u8(),
             "extractor tier produced nothing (non-success)",
         ),
     }
@@ -3402,42 +3396,6 @@ fn llm_extractor_effective_for(
     } else {
         ext_ns == SYSTEM_NAMESPACE
     }
-}
-
-/// Compact one-line summary of what a tier extracted, for the
-/// per-tier debug log. Capped so a large micro-batch can't flood the
-/// log; the elided count is still reported.
-fn summarize_extracted_items(items: &[ExtractedItem]) -> String {
-    const MAX: usize = 16;
-    let mut parts: Vec<String> = Vec::with_capacity(items.len().min(MAX));
-    for item in items.iter().take(MAX) {
-        let part = match item {
-            ExtractedItem::EntityMention(m) => {
-                let ty = if m.entity_type_qname.is_empty() {
-                    "?"
-                } else {
-                    m.entity_type_qname.as_str()
-                };
-                format!("entity[{ty}] {:?}@{:.2}", m.text, m.confidence)
-            }
-            ExtractedItem::StatementMention(m) => format!(
-                "stmt[{}] {:?}->{:?}@{:.2}",
-                m.predicate_qname,
-                m.subject_text.as_deref().unwrap_or(""),
-                m.object_text.as_deref().unwrap_or(""),
-                m.confidence,
-            ),
-            ExtractedItem::RelationMention(m) => format!(
-                "rel[{}] {:?}->{:?}@{:.2}",
-                m.relation_type_qname, m.subject_text, m.object_text, m.confidence,
-            ),
-        };
-        parts.push(part);
-    }
-    if items.len() > MAX {
-        parts.push(format!("… +{} more", items.len() - MAX));
-    }
-    parts.join(", ")
 }
 
 /// Normalize an entity surface form for in-cycle de-duplication. Delegates to
@@ -4504,8 +4462,7 @@ fn run_apply_body(
                 && !em.entity_type_qname.is_empty()
             {
                 trace!(
-                    memory_id = ?memory_id,
-                    text = %em.text,
+                    memory_id = %format_args!("{:032x}", u128::from(memory_id)),
                     was = %em.entity_type_qname,
                     "entity type untrusted: the LLM tier used this surface only as a value",
                 );
@@ -4518,8 +4475,7 @@ fn run_apply_body(
         {
             if !entity_mention_is_acceptable(&em.text) {
                 trace!(
-                    memory_id = ?memory_id,
-                    text = %em.text,
+                    memory_id = %format_args!("{:032x}", u128::from(memory_id)),
                     "extractor entity mention rejected by surface guards",
                 );
                 continue;
@@ -4586,13 +4542,12 @@ fn run_apply_body(
         // Stage journal (S8 entity resolution). The resolver's own logs
         // never carry `memory_id`, so a resolve verdict couldn't be tied
         // back to the encode that triggered it. Log it here, where
-        // `memory_id` is in scope: which surface resolved to which entity
+        // `memory_id` is in scope: which entity a mention resolved to
         // via which tier (Created = a genuinely new entity row).
         tracing::debug!(
             target: "brain_debug::stage",
             stage = "S8_resolve",
             memory_id = memory_id.raw(),
-            surface = %em.text,
             tier = ?tier,
             entity_id = ?entity_id,
             "write stage: entity mention resolved",
@@ -4930,9 +4885,8 @@ fn run_apply_body(
                                     .inc_apply_dropped("declared_value_type_mismatch");
                                 counts.dropped = counts.dropped.saturating_add(1);
                                 debug!(
-                                    memory_id = ?memory_id,
+                                    memory_id = %format_args!("{:032x}", u128::from(memory_id)),
                                     predicate = %sm.predicate_qname,
-                                    object = ?sm.object_text,
                                     "statement: object violates the predicate's declared \
                                      value type; skipping triple",
                                 );
@@ -5370,8 +5324,7 @@ fn run_apply_body(
                     worker.metrics.inc_apply_dropped("subject_unresolved");
                     counts.dropped = counts.dropped.saturating_add(1);
                     warn!(
-                        memory_id = ?memory_id,
-                        subject = ?sm.subject_text,
+                        memory_id = %format_args!("{:032x}", u128::from(memory_id)),
                         "statement subject unresolved; skipping triple (recoverable via coref re-ingest)",
                     );
                 }
@@ -5414,9 +5367,8 @@ fn run_apply_body(
                     worker.metrics.inc_apply_dropped("endpoint_unresolved");
                     counts.dropped = counts.dropped.saturating_add(1);
                     warn!(
-                        memory_id = ?memory_id,
-                        from = ?rm.subject_text,
-                        to = ?rm.object_text,
+                        memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+                        relation_type = %rm.relation_type_qname,
                         "relation endpoint unresolved; skipping relation",
                     );
                     continue;
@@ -5717,11 +5669,11 @@ async fn publish_extracted_graph(
         StageAuditStatus::Skipped => StageOutcome::Empty,
         StageAuditStatus::Failed => StageOutcome::Failed,
     };
-    tracing::info!(
+    tracing::debug!(
         target: "brain_debug::extractor",
-        memory_id = ?memory_id,
-        audit_status = ?audit_status,
-        outcome = ?outcome,
+        memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+        audit_status = audit_status as u8,
+        outcome = outcome as u8,
         entities = counts.entities,
         statements = counts.statements,
         relations = counts.relations,

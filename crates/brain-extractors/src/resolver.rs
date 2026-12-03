@@ -1561,7 +1561,6 @@ pub fn resolve_or_create_with_deps(
                 tracing::debug!(
                     target: "brain_extractors::resolver",
                     ?entity_id,
-                    surface_form,
                     "embedding auto-alias skipped: digit runs differ",
                 );
             }
@@ -1588,10 +1587,9 @@ pub fn resolve_or_create_with_deps(
                         // Confirmed distinct despite the high cosine.
                         // Fall through to Create without enqueuing a
                         // merge proposal — there is nothing to review.
-                        tracing::info!(
+                        tracing::debug!(
                             target: "brain_extractors::resolver",
                             ?entity_id,
-                            surface_form,
                             "high-cosine auto-alias rejected by disambiguator; minting a distinct entity",
                         );
                     }
@@ -1602,7 +1600,7 @@ pub fn resolve_or_create_with_deps(
                             entity,
                             &ctx.mention(surface_form, now_unix_nanos),
                         )?;
-                        tracing::info!(
+                        tracing::debug!(
                             target: "brain_extractors::resolver",
                             ?entity,
                             confidence,
@@ -1640,7 +1638,6 @@ pub fn resolve_or_create_with_deps(
             Err(reason) => {
                 tracing::warn!(
                     target: "brain_extractors::resolver",
-                    surface_form,
                     reason,
                     "tier-3 embedding probe failed; falling through to create",
                 );
@@ -1671,7 +1668,7 @@ pub fn resolve_or_create_with_deps(
                     entity,
                     &ctx.mention(surface_form, now_unix_nanos),
                 )?;
-                tracing::info!(
+                tracing::debug!(
                     target: "brain_extractors::resolver",
                     ?entity,
                     confidence,
@@ -1695,7 +1692,6 @@ pub fn resolve_or_create_with_deps(
             MatchVerdict::Skipped { reason } => {
                 tracing::warn!(
                     target: "brain_extractors::resolver",
-                    surface_form,
                     %reason,
                     "disambiguator skipped; falling through to create",
                 );
@@ -1718,7 +1714,6 @@ pub fn resolve_or_create_with_deps(
     if embed_deps.is_none() {
         tracing::warn!(
             target: "brain_extractors::resolver",
-            surface_form,
             "resolver fell through to create with no embedding tier wired; paraphrases the trigram tier misses will over-split into duplicate entities",
         );
     }
@@ -1739,12 +1734,11 @@ pub fn resolve_or_create_with_deps(
 
     // Minting a new node is normal much of the time, but it is also the
     // exact event that grows entity cardinality. Record it at debug so a
-    // suspected over-split can be reconstructed from logs — which surface
-    // forms produced fresh entities, and how many collapse onto the same
-    // real-world thing once aliased.
+    // suspected over-split can be reconstructed from logs — which entity
+    // ids were minted, and how many collapse onto the same real-world
+    // thing once aliased.
     tracing::debug!(
         target: "brain_extractors::resolver",
-        surface_form,
         entity_id = ?new_id,
         "all resolver tiers missed; created a new entity",
     );
@@ -2106,7 +2100,10 @@ async fn ask_if_same_entity(
         .map(|reply| (reply, cost_micro_usd))
         .ok_or_else(|| {
             (
-                format!("unparseable disambiguator reply: {:?}", resp.content),
+                format!(
+                    "unparseable disambiguator reply ({} bytes)",
+                    resp.content.len()
+                ),
                 cost_micro_usd,
             )
         })

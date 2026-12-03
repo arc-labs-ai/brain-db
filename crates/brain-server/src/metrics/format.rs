@@ -1546,7 +1546,7 @@ fn emit_extractor_metrics(out: &mut String, shards: &[ShardHandle]) {
     emit_header(
         out,
         "brain_extractor_drops_total",
-        "Encode-side enqueues dropped because the extractor channel was full.",
+        "Extractor wakeup hints dropped because the extractor channel was full.",
         "counter",
     );
     for shard in shards {
@@ -1556,6 +1556,23 @@ fn emit_extractor_metrics(out: &mut String, shards: &[ShardHandle]) {
                 out,
                 "brain_extractor_drops_total{labels} {}",
                 m.snapshot().drops_total
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_extractor_hints_sent_total",
+        "Extractor wakeup hints delivered to the extractor channel.",
+        "counter",
+    );
+    for shard in shards {
+        if let Some(m) = shard.extractor_metrics() {
+            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+            let _ = writeln!(
+                out,
+                "brain_extractor_hints_sent_total{labels} {}",
+                m.snapshot().hints_sent_total
             );
         }
     }

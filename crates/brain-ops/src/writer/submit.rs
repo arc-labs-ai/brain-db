@@ -800,12 +800,6 @@ impl RealWriterHandle {
                     });
                 }
                 let extractor_enqueued = super::try_enqueue_extractor(self, *id, text);
-                tracing::info!(
-                    target: "brain_debug::extractor",
-                    memory_id = ?id,
-                    enqueued = extractor_enqueued,
-                    "submit: post-commit extractor enqueue attempt",
-                );
                 if extractor_enqueued {
                     pending_stages.push(crate::write::PendingStage {
                         memory_id: *id,

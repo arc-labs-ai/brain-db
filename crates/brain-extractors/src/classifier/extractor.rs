@@ -417,7 +417,6 @@ impl Extractor for ClassifierExtractor {
                 tracing::debug!(
                     target: "brain_extractors::classifier",
                     label = %s.label,
-                    text = %s.text,
                     score = s.confidence,
                     threshold = self.confidence_threshold,
                     accepted = s.confidence >= self.confidence_threshold,
@@ -533,7 +532,6 @@ impl Extractor for ClassifierExtractor {
                         tracing::debug!(
                             target: "brain_extractors::classifier",
                             label = %s.label,
-                            text = %s.text,
                             score = s.confidence,
                             threshold = self.confidence_threshold,
                             accepted = s.confidence >= self.confidence_threshold,

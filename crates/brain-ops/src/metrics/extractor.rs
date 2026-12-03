@@ -138,6 +138,7 @@ impl TierStatus {
 #[derive(Debug)]
 pub struct ExtractorMetrics {
     drops_total: AtomicU64,
+    hints_sent_total: AtomicU64,
     /// Real extracted items the apply pass could not persist, keyed by a
     /// low-cardinality `reason` (e.g. `subject_unresolved`,
     /// `predicate_invalid`, `create_rejected`). A memory database must never
@@ -187,6 +188,7 @@ impl ExtractorMetrics {
             .collect();
         Self {
             drops_total: AtomicU64::new(0),
+            hints_sent_total: AtomicU64::new(0),
             apply_dropped_total: parking_lot::Mutex::new(std::collections::HashMap::new()),
             predicate_consolidated_total: AtomicU64::new(0),
             items_written_total,
@@ -202,10 +204,14 @@ impl ExtractorMetrics {
         }
     }
 
-    /// Bumped by the writer when the bounded extractor channel is
-    /// full and the encode-side enqueue is dropped.
+    /// Bumped when the bounded extractor channel is full and a wakeup hint is dropped.
     pub fn inc_drop(&self) {
         self.drops_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts wakeup hints accepted by the extractor channel after commit.
+    pub fn inc_hint_sent(&self) {
+        self.hints_sent_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Bumped by the apply pass when a genuine extracted item (entity,
@@ -303,6 +309,7 @@ impl ExtractorMetrics {
             .collect();
         ExtractorMetricsSnapshot {
             drops_total: self.drops_total.load(Ordering::Relaxed),
+            hints_sent_total: self.hints_sent_total.load(Ordering::Relaxed),
             apply_dropped_total,
             predicate_consolidated_total: self.predicate_consolidated_total.load(Ordering::Relaxed),
             items_written_total,
@@ -327,6 +334,7 @@ impl Default for ExtractorMetrics {
 #[derive(Debug, Clone)]
 pub struct ExtractorMetricsSnapshot {
     pub drops_total: u64,
+    pub hints_sent_total: u64,
     /// Apply-pass signal loss keyed by `reason`. Any nonzero entry is a real
     /// extracted item that did not persist.
     pub apply_dropped_total: std::collections::HashMap<String, u64>,
@@ -355,6 +363,7 @@ mod tests {
     fn extractor_counters_round_trip() {
         let m = ExtractorMetrics::new();
         m.inc_drop();
+        m.inc_hint_sent();
         m.add_items_written(ExtractorItemKind::Entity, 3);
         m.add_items_written(ExtractorItemKind::Mention, 3);
         m.add_items_written(ExtractorItemKind::Statement, 2);
@@ -366,6 +375,7 @@ mod tests {
         m.inc_resolver_outcome(ResolverOutcome::Create);
         let s = m.snapshot();
         assert_eq!(s.drops_total, 1);
+        assert_eq!(s.hints_sent_total, 1);
         assert_eq!(s.items_written_total[ExtractorItemKind::Entity as usize], 3);
         assert_eq!(
             s.items_written_total[ExtractorItemKind::Mention as usize],

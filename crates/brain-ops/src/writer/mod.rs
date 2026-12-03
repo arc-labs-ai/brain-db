@@ -1387,38 +1387,10 @@ impl WriterHandle for RealWriterHandle {
         self
     }
 
-    /// `WriterHandle` entry point used by the `EXTRACT_BACKFILL` admin
-    /// op. Operators call this to replay an existing memory through the
-    /// extractor pipeline (e.g. after declaring a new schema or
-    /// enabling a previously-disabled extractor).
-    ///
-    /// The encode-time post-commit enqueue goes through
-    /// `try_enqueue_extractor` instead — it lives outside the trait
-    /// because the submit pipeline doesn't go through the
-    /// `WriterHandle` indirection. Both ultimately push onto the same
-    /// `flume::Sender<ExtractorEnqueue>` channel (`extractor_sender`).
+    /// Sends an `EXTRACT_BACKFILL` hint through [`try_enqueue_extractor`].
+    /// A `false` return means the hint was not delivered and the caller reports it as skipped.
     fn enqueue_for_extraction(&self, memory_id: MemoryId, text: &str) -> bool {
-        let Some(sender) = self.extractor_sender() else {
-            return false;
-        };
-        let payload: ExtractorEnqueue = (memory_id, std::sync::Arc::from(text));
-        match sender.try_send(payload) {
-            Ok(()) => true,
-            Err(flume::TrySendError::Full(_)) => {
-                tracing::warn!(
-                    memory_id = ?memory_id,
-                    "extract_backfill: extractor channel full; dropping enqueue"
-                );
-                false
-            }
-            Err(flume::TrySendError::Disconnected(_)) => {
-                tracing::debug!(
-                    memory_id = ?memory_id,
-                    "extract_backfill: extractor worker disconnected"
-                );
-                false
-            }
-        }
+        try_enqueue_extractor(self, memory_id, text)
     }
 }
 
@@ -1529,47 +1501,29 @@ pub(crate) fn try_enqueue_temporal_edge(
     }
 }
 
-/// Submit-path post-commit helper. Sends a low-latency *wakeup hint*
-/// onto the ExtractorWorker channel if one is wired.
+/// Sends a wakeup hint for the encode post-commit and `EXTRACT_BACKFILL` paths.
 ///
-/// This is NOT the durable source of truth for extraction work — the
-/// memory is durably enqueued in `EXTRACTION_QUEUE_TABLE` inside the
-/// same redb txn that wrote the memory row (`apply_upsert_memory`), so
-/// a crash, restart, or full/dropped channel never loses the work. The
-/// flume send here only wakes the worker sooner than its interval tick;
-/// the worker reads its actual work list from the durable table. A
-/// full channel therefore drops harmlessly (logged + counted), and a
-/// disconnected channel logs at debug.
-///
-/// The admin path (`EXTRACT_BACKFILL` op) uses
-/// [`WriterHandle::enqueue_for_extraction`] instead — same
-/// destination channel, different caller surface (trait method vs
-/// free function) because the submit pipeline doesn't go through the
-/// `WriterHandle` indirection.
+/// When metrics are wired, a successful send increments `hints_sent_total`
+/// and a full channel increments `drops_total`. A full channel logs at DEBUG.
+/// On the encode path, the durable `EXTRACTION_QUEUE_TABLE` row preserves
+/// extraction work if the hint is dropped.
 pub(crate) fn try_enqueue_extractor(
     writer: &RealWriterHandle,
     memory_id: MemoryId,
     text: &str,
 ) -> bool {
     let Some(sender) = writer.extractor_sender() else {
-        tracing::info!(
-            target: "brain_debug::extractor",
-            memory_id = ?memory_id,
-            sender_present = false,
-            send_result = "no_sender",
-            "try_enqueue_extractor: no sender wired on writer",
-        );
         return false;
     };
     let payload: ExtractorEnqueue = (memory_id, std::sync::Arc::from(text));
     match sender.try_send(payload) {
         Ok(()) => {
-            tracing::info!(
+            if let Some(m) = writer.extractor_metrics() {
+                m.inc_hint_sent();
+            }
+            tracing::trace!(
                 target: "brain_debug::extractor",
-                memory_id = ?memory_id,
-                sender_present = true,
-                send_result = "ok",
-                receiver_count = sender.receiver_count(),
+                memory_id = %format_args!("{:032x}", u128::from(memory_id)),
                 "try_enqueue_extractor: enqueued",
             );
             true
@@ -1578,22 +1532,18 @@ pub(crate) fn try_enqueue_extractor(
             if let Some(m) = writer.extractor_metrics() {
                 m.inc_drop();
             }
-            tracing::warn!(
+            tracing::debug!(
                 target: "brain_debug::extractor",
-                memory_id = ?memory_id,
-                sender_present = true,
-                send_result = "full",
-                "extractor channel full; dropping enqueue"
+                memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+                "extractor channel full; dropping wakeup hint",
             );
             false
         }
         Err(flume::TrySendError::Disconnected(_)) => {
-            tracing::warn!(
+            tracing::debug!(
                 target: "brain_debug::extractor",
-                memory_id = ?memory_id,
-                sender_present = true,
-                send_result = "disconnected",
-                "try_enqueue_extractor: receiver dropped — worker not listening",
+                memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+                "extractor worker disconnected",
             );
             false
         }
@@ -1724,6 +1674,31 @@ mod cursor_tests {
             .insert(&memory_key, memory)
             .unwrap();
         txn.commit().unwrap();
+    }
+
+    #[test]
+    fn extractor_enqueue_counts_sent_and_full_hints() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata = Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let mut writer = writer(metadata);
+        let (sender, receiver) = flume::bounded(1);
+        let metrics = Arc::new(crate::metrics::ExtractorMetrics::new());
+        writer.set_extractor_sender(sender);
+        writer.set_extractor_metrics(Arc::clone(&metrics));
+
+        let memory_id = MemoryId::pack(1, 1, 1);
+        assert!(try_enqueue_extractor(&writer, memory_id, "first hint"));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.hints_sent_total, 1);
+        assert_eq!(snapshot.drops_total, 0);
+
+        assert!(!try_enqueue_extractor(&writer, memory_id, "second hint"));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.hints_sent_total, 1);
+        assert_eq!(snapshot.drops_total, 1);
+        assert_eq!(receiver.try_recv().unwrap().0, memory_id);
     }
 
     #[test]

@@ -63,16 +63,6 @@ pub(super) const LLM_INPUT_TOKEN_BUDGET: u64 = 4_000;
 /// case the helper's cap changes.
 const NEIGHBOR_TEXT_CHAR_CAP_IN_PROMPT: usize = 200;
 
-/// Chars of a model reply echoed into a diagnostic when the reply could
-/// not be parsed or validated.
-///
-/// A reply is derived from memory text, which is untrusted user content,
-/// so it is never logged whole — this is the same bounded-preview
-/// convention the storage layer uses for memory text. 200 chars is
-/// enough to tell a prose preamble from a Markdown fence from a refusal,
-/// which is the whole question such a failure poses.
-const RESPONSE_PREVIEW_CHARS: usize = 200;
-
 /// Hard cap on the rolling summary's chars in the prompt. The summary
 /// section truncates to this; separately, the per-call token budget drops
 /// the whole section before it peels off any neighbour.
@@ -1106,21 +1096,22 @@ pub(super) fn render_prompt(
     } else {
         format_prior_entities_section(prior_entities)
     };
-    let mut out = template.to_string();
-    let has_text_placeholder = out.contains("{TEXT}");
-    out = out.replace("{TEXT}", memory_text);
-    out = out.replace("{PRIOR_ENTITIES}", prior_section.trim_end());
-    // Detect placeholders the runtime didn't fill. We log+strip rather
-    // than panic — a stuck `{FOO}` in a prompt is a configuration bug
-    // an operator can fix without losing the in-flight extraction.
-    if let Some(unfilled) = find_unfilled_placeholder(&out) {
+    if let Some(unfilled) = find_unfilled_placeholder(
+        &template
+            .replace("{TEXT}", "")
+            .replace("{PRIOR_ENTITIES}", ""),
+    ) {
         tracing::warn!(
             target: "brain_extractors::llm",
-            memory_id = ?memory_id,
+            memory_id = %format_args!("{:032x}", u128::from(memory_id)),
             placeholder = %unfilled,
             "llm prompt template contains an unfilled placeholder; leaving literal text in place",
         );
     }
+    let mut out = template.to_string();
+    let has_text_placeholder = out.contains("{TEXT}");
+    out = out.replace("{TEXT}", memory_text);
+    out = out.replace("{PRIOR_ENTITIES}", prior_section.trim_end());
     if !has_text_placeholder {
         // Fallback: append the standard text section so prompts that
         // predate the templating layer still receive the memory body.
@@ -1737,11 +1728,11 @@ impl Extractor for LlmExtractor {
                     Err(FreeformError::MalformedJson(e)) => {
                         tracing::warn!(
                             target: "brain_extractors::llm",
-                            memory_id = ?mem.id,
+                            memory_id = %format_args!("{:032x}", u128::from(mem.id)),
                             extractor_id = extractor_id_raw,
                             truncated = resp1.truncated,
                             error = %e,
-                            response_prefix = %truncate_chars(&resp1.content, RESPONSE_PREVIEW_CHARS),
+                            response_len = resp1.content.len(),
                             "llm extraction reply is malformed JSON",
                         );
                         return ExtractionResult::failure(
@@ -1781,17 +1772,12 @@ impl Extractor for LlmExtractor {
                         .with_failure_class(ExtractionFailureClass::Permanent);
                     }
                     Err(err1) => {
-                        // What the model actually sent, bounded. Without it a
-                        // repeated failure is undiagnosable: the validator's
-                        // error names the offending OFFSET, never the bytes,
-                        // so an operator cannot tell a prose preamble from a
-                        // code fence from a refusal.
                         tracing::debug!(
                             target: "brain_extractors::llm",
-                            memory_id = ?mem.id,
+                            memory_id = %format_args!("{:032x}", u128::from(mem.id)),
                             extractor_id = extractor_id_raw,
                             error = %err1,
-                            response_prefix = %truncate_chars(&resp1.content, RESPONSE_PREVIEW_CHARS),
+                            response_len = resp1.content.len(),
                             "llm extraction reply failed schema validation; re-prompting once",
                         );
                         // Retry with the validation error in the prompt, plus
@@ -1810,10 +1796,11 @@ impl Extractor for LlmExtractor {
                             role: brain_llm::LlmRole::User,
                             content: format!(
                                 "Your previous response did not match the expected schema. \
-                                 Error: {err1}. Reply again with the JSON document ONLY: \
+                                 Error: {}. Reply again with the JSON document ONLY: \
                                  no explanation, no preamble, no Markdown code fences. \
                                  The first character of your reply must be {{ and the \
-                                 last must be }}."
+                                 last must be }}.",
+                                err1.model_feedback()
                             ),
                         });
                         let resp2 = match client.complete(request).await {
@@ -1875,20 +1862,14 @@ impl Extractor for LlmExtractor {
                                 // differ — the retry carries err1 in its prompt,
                                 // so a *changed* err2 means the model moved and
                                 // an *identical* one means it did not.
-                                //
-                                // Both replies are logged (bounded) alongside:
-                                // the errors say WHERE each reply disagreed,
-                                // only the bytes say WHAT it sent, and without
-                                // them an identical pair of errors is a dead
-                                // end for whoever reads the audit row.
                                 tracing::warn!(
                                     target: "brain_extractors::llm",
-                                    memory_id = ?mem.id,
+                                    memory_id = %format_args!("{:032x}", u128::from(mem.id)),
                                     extractor_id = extractor_id_raw,
                                     attempt1_error = %err1,
                                     attempt2_error = %err2,
-                                    attempt1_prefix = %truncate_chars(&resp1.content, RESPONSE_PREVIEW_CHARS),
-                                    attempt2_prefix = %truncate_chars(&resp2.content, RESPONSE_PREVIEW_CHARS),
+                                    attempt1_len = resp1.content.len(),
+                                    attempt2_len = resp2.content.len(),
                                     "llm extraction reply failed schema validation twice",
                                 );
                                 return ExtractionResult::failure(

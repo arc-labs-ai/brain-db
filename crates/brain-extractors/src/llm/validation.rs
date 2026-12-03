@@ -11,8 +11,38 @@
 //! entirely: the prompt is unchanged, so the model would stop at the same
 //! ceiling and the operator would pay twice for the same bytes.
 
+use std::fmt;
+
 use jsonschema::JSONSchema;
 use serde_json::Value;
+
+/// Display never contains reply content. Use `model_feedback` only in the retry prompt.
+pub struct SchemaViolation {
+    location: String,
+    feedback: String,
+}
+
+impl SchemaViolation {
+    pub fn model_feedback(&self) -> &str {
+        &self.feedback
+    }
+}
+
+impl fmt::Display for SchemaViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.location)
+    }
+}
+
+impl fmt::Debug for SchemaViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SchemaViolation")
+            .field("location", &self.location)
+            .finish()
+    }
+}
+
+impl std::error::Error for SchemaViolation {}
 
 /// The operator-declared response schema, in the two forms the extractor
 /// needs: the raw document sent to the provider as the tool schema, and the
@@ -38,16 +68,26 @@ impl ResponseSchema {
     }
 
     /// Parse, normalise and validate one model reply.
-    pub fn validate(&self, content: &str) -> Result<Value, String> {
-        let mut parsed: Value =
-            parse_json_payload(content).map_err(|e| format!("response is not valid JSON: {e}"))?;
+    pub fn validate(&self, content: &str) -> Result<Value, SchemaViolation> {
+        let mut parsed: Value = parse_json_payload(content).map_err(|e| {
+            let location = format!("response is not valid JSON: {e}");
+            SchemaViolation {
+                feedback: location.clone(),
+                location,
+            }
+        })?;
         normalize_nullable_required(&self.raw, &mut parsed);
         if let Err(mut errs) = self.validator.validate(&parsed) {
-            let msg = match errs.next() {
-                Some(e) => e.to_string(),
-                None => "unknown validation failure".into(),
-            };
-            return Err(msg);
+            return Err(match errs.next() {
+                Some(e) => SchemaViolation {
+                    location: format!("reply violates the response schema at {}", e.schema_path),
+                    feedback: e.to_string(),
+                },
+                None => SchemaViolation {
+                    location: "unknown validation failure".into(),
+                    feedback: "unknown validation failure".into(),
+                },
+            });
         }
         Ok(parsed)
     }
@@ -408,6 +448,7 @@ mod tests {
             let error = schema
                 .validate(content)
                 .expect_err("non-JSON reply must fail");
+            let error = error.model_feedback();
             assert!(
                 error.starts_with("response is not valid JSON") || error.contains("is not of type"),
                 "unexpected error for {content:?}: {error}"
@@ -421,9 +462,19 @@ mod tests {
         let error = schema.validate("I cannot help with that.").unwrap_err();
         // serde's verdict on offset 0 of the reply itself.
         assert!(
-            error.contains("expected value at line 1 column 1"),
+            error
+                .to_string()
+                .contains("expected value at line 1 column 1"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn schema_violation_display_carries_no_reply_content() {
+        let schema = ResponseSchema::compile(statement_schema()).unwrap();
+        let error = schema.validate(r#"["Zorvath Quillmere"]"#).unwrap_err();
+        assert!(!error.to_string().contains("Zorvath"));
+        assert!(error.model_feedback().contains("Zorvath"));
     }
 
     #[test]
@@ -525,7 +576,12 @@ mod tests {
                 r#"{"statements":[{"predicate":"knows","object":"B","object_is_entity":true}]}"#,
             )
             .unwrap_err();
-        assert!(error.contains("subject"), "{error}");
+        assert!(error.to_string().contains("/required"), "{error}");
+        assert!(
+            error.model_feedback().contains("subject"),
+            "{}",
+            error.model_feedback()
+        );
     }
 
     #[test]
