@@ -159,14 +159,14 @@ struct Group {
 
 /// Erase rows without pointers in a batch and publish its survivors.
 ///
-/// The caller exclusively owns this space's frame lifecycle for the entire call:
-/// appenders must be closed, and key destruction and other segment/tip writers
-/// must be serialized with it. Readers may finish using pointers superseded by
-/// this pass. A reader that outlives the pass which retires its segment is
-/// corrected rather than wrong: both read paths take one fresh row and pointer
-/// read when a segment is absent, and only a fresh pointer still naming an
-/// absent segment is reported as corruption. Draining readers between passes
-/// spares them that reread; it is not what keeps the answer correct.
+/// The caller must close this space's appenders and exclude other segment and
+/// tip writers for the entire call. Readers may overlap successive passes.
+/// An absent segment requires a fresh pointer read. A pointer still naming
+/// that segment is corruption. Continued relocation can exhaust a reader's
+/// retry budget.
+/// Key destruction may overlap a pass. Every open and seal uses the live key
+/// source. A refused open of a referenced frame aborts its batch. A failed
+/// replacement seal prevents tip and pointer publication.
 /// Paths and keys must belong to `scope`. A redb write transaction excludes
 /// metadata writers from snapshot acquisition through pointer publication.
 /// Tombstones with pointers survive. Every referenced frame in the selected batch

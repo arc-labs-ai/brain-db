@@ -37,16 +37,22 @@ pub struct MemoryFrameReader<'a> {
     scope: RowScope,
 }
 
+/// Maximum replacement reads after the initial vector read misses its segment.
+pub const VECTOR_RELOCATION_RETRIES: usize = 2;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_POINT_POINTER_REFRESH: std::cell::RefCell<Option<Box<dyn FnMut(u64)>>> = const { std::cell::RefCell::new(None) };
+}
+
 impl<'a> MemoryFrameReader<'a> {
     #[must_use]
     pub const fn new(db: &'a MetadataDb, rtxn: &'a ReadTransaction, scope: RowScope) -> Self {
         Self { db, rtxn, scope }
     }
 
-    /// A missing row or pointer has no vector. Reclamation cannot hide a live
-    /// vector: an absent segment triggers one fresh row and pointer read. A fresh
-    /// pointer to an absent segment reports `AbsentVectorSegment` corruption.
-    /// A subject pointer never falls back to the space key.
+    /// A missing row or pointer has no vector. A subject pointer never falls
+    /// back to the space key.
     pub fn get(&self, id: MemoryId) -> Result<Option<[f32; VECTOR_DIM]>, MemoryPayloadError> {
         let memories = self.rtxn.open_table(MEMORIES_TABLE).map_err(storage)?;
         let Some(row) = memories.get(id.to_be_bytes()).map_err(storage)? else {
@@ -62,42 +68,54 @@ impl<'a> MemoryFrameReader<'a> {
     }
 
     /// Read using the owning row's scope, for a sweep spanning several spaces.
-    /// An absent segment refreshes the owning row and pointer once; a fresh
-    /// pointer to an absent segment is a reported fault, never a missing vector.
+    /// After a missing segment, a fresh snapshot must show a different segment
+    /// before the read can retry. A still-referenced absent segment is corruption.
     pub fn get_of_row(
         &self,
         row: &MemoryMetadata,
     ) -> Result<Option<[f32; VECTOR_DIM]>, MemoryPayloadError> {
-        let Some(pointer) =
-            crate::memory_vector_pointer_get(self.rtxn, row.memory_id()).map_err(storage)?
+        let id = row.memory_id();
+        let Some(pointer) = crate::memory_vector_pointer_get(self.rtxn, id).map_err(storage)?
         else {
             return Ok(None);
         };
-        match self.read_at(row, pointer) {
-            Err(MemoryPayloadError::AbsentVectorSegment { .. }) => {
-                let fresh = self.db.read_txn().map_err(storage)?;
-                let memories = fresh.open_table(MEMORIES_TABLE).map_err(storage)?;
-                let Some(current) = memories
-                    .get(row.memory_id().to_be_bytes())
-                    .map_err(storage)?
-                else {
-                    return Ok(None);
-                };
-                let current = current.value();
-                if current.namespace_id != row.namespace_id
-                    || current.space_id_bytes != row.space_id_bytes
-                {
-                    return Ok(None);
+        let mut result = self.read_at(row, pointer);
+        for attempt in 0..=VECTOR_RELOCATION_RETRIES {
+            let Err(MemoryPayloadError::AbsentVectorSegment { segment, .. }) = result else {
+                return result;
+            };
+            #[cfg(test)]
+            BEFORE_POINT_POINTER_REFRESH.with(|hook| {
+                let callback = hook.borrow_mut().take();
+                if let Some(mut callback) = callback {
+                    callback(segment);
+                    *hook.borrow_mut() = Some(callback);
                 }
-                let Some(pointer) =
-                    crate::memory_vector_pointer_get(&fresh, row.memory_id()).map_err(storage)?
-                else {
-                    return Ok(None);
-                };
-                self.read_at(&current, pointer)
+            });
+            let fresh = self.db.read_txn().map_err(storage)?;
+            let memories = fresh.open_table(MEMORIES_TABLE).map_err(storage)?;
+            let Some(current) = memories.get(id.to_be_bytes()).map_err(storage)? else {
+                return Ok(None);
+            };
+            let current = current.value();
+            if current.namespace_id != row.namespace_id
+                || current.space_id_bytes != row.space_id_bytes
+            {
+                return Ok(None);
             }
-            result => result,
+            let Some(pointer) = crate::memory_vector_pointer_get(&fresh, id).map_err(storage)?
+            else {
+                return Ok(None);
+            };
+            if pointer.segment == segment {
+                return result;
+            }
+            if attempt == VECTOR_RELOCATION_RETRIES {
+                return Err(MemoryPayloadError::VectorRelocationLimit { memory_id: id });
+            }
+            result = self.read_at(&current, pointer);
         }
+        unreachable!("the final relocation check returns");
     }
 
     fn read_at(
@@ -316,6 +334,57 @@ mod tests {
             read_memory_frame(&db, &db.read_txn().unwrap(), id).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn point_read_reports_vector_relocation_limit() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            MetadataDb::open(dir.path().join("metadata.redb"))
+                .unwrap()
+                .with_entity_keys(Arc::new(fixture_entity_keys())),
+        );
+        let id = seed(&db, true);
+        let rtxn = db.read_txn().unwrap();
+        let initial = crate::memory_vector_pointer_get(&rtxn, id)
+            .unwrap()
+            .unwrap();
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        assert!(VectorSegment::retire(&paths(&db, scope), scope.space(), initial.segment).unwrap());
+
+        let misses = Rc::new(Cell::new(0));
+        let hook_misses = Rc::clone(&misses);
+        let hook_db = Arc::clone(&db);
+        BEFORE_POINT_POINTER_REFRESH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |segment| {
+                let count = hook_misses.get();
+                assert_eq!(segment, initial.segment + count);
+                let replacement = VectorPointer::new(
+                    segment + 1,
+                    initial.frame_offset,
+                    initial.row_index(),
+                    initial.sealed_under,
+                )
+                .unwrap();
+                let txn = hook_db.write_txn().unwrap();
+                crate::memory_vector_pointer_put(&txn, id, replacement).unwrap();
+                txn.commit().unwrap();
+                hook_misses.set(count + 1);
+            }));
+        });
+        let result = MemoryFrameReader::new(&db, &rtxn, scope).get(id);
+        BEFORE_POINT_POINTER_REFRESH.with(|hook| {
+            *hook.borrow_mut() = None;
+        });
+
+        assert_eq!(
+            result,
+            Err(MemoryPayloadError::VectorRelocationLimit { memory_id: id })
+        );
+        assert_eq!(misses.get(), 3);
     }
 
     #[test]

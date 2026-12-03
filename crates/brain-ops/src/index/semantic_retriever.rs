@@ -69,9 +69,8 @@ impl Liveness for ExactScanLiveness {
     }
 }
 
-/// Recall retains live memories moved by reclamation. Only rows whose segments
-/// are absent need fresh pointers; a fresh pointer to an absent segment is a
-/// reported corruption fault, never a successful recall with that row omitted.
+/// Refresh only rows whose segment was absent. A row still pointing to that
+/// segment is a storage fault. Score each available row exactly once.
 fn rescore_with_pointer_refresh<L: Liveness>(
     reader: &FrameReader<'_>,
     liveness: &L,
@@ -79,49 +78,73 @@ fn rescore_with_pointer_refresh<L: Liveness>(
     query: &[f32; VECTOR_DIM],
     threshold: f32,
     top_k: usize,
-    refresh: impl FnOnce(
+    mut refresh: impl FnMut(
         &[(u128, u64)],
     ) -> Result<Vec<(u128, VectorPointer, FrameKey)>, MemoryPayloadError>,
 ) -> Result<(Vec<(u128, f32)>, ScanReport), ScanError> {
+    use brain_metadata::memory_frames::VECTOR_RELOCATION_RETRIES;
+
     let (mut hits, mut report) = reader.rescore(liveness, pointers, query, threshold, top_k)?;
     if report.absent_segment_rows.is_empty() {
         return Ok((hits, report));
     }
-    let fresh = refresh(&report.absent_segment_rows)?;
-    let fresh_live = ExactScanLiveness(fresh.iter().map(|(id, _, _)| *id).collect());
-    let (retry_hits, retry) = reader.rescore(&fresh_live, &fresh, query, threshold, top_k)?;
-    if let Some(&(id, segment)) = retry.absent_segment_rows.first() {
-        return Err(MemoryPayloadError::AbsentVectorSegment {
-            memory_id: MemoryId::from_raw(id),
-            segment,
+    for attempt in 0..=VECTOR_RELOCATION_RETRIES {
+        let absent = std::mem::take(&mut report.absent_segment_rows);
+        let fresh = refresh(&absent)?;
+        if fresh.is_empty() {
+            break;
         }
-        .into());
+        let missing: HashMap<_, _> = absent.into_iter().collect();
+        for &(id, pointer, _) in &fresh {
+            if missing.get(&id) == Some(&pointer.segment) {
+                return Err(MemoryPayloadError::AbsentVectorSegment {
+                    memory_id: MemoryId::from_raw(id),
+                    segment: pointer.segment,
+                }
+                .into());
+            }
+        }
+        if attempt == VECTOR_RELOCATION_RETRIES {
+            return Err(MemoryPayloadError::VectorRelocationLimit {
+                memory_id: MemoryId::from_raw(fresh[0].0),
+            }
+            .into());
+        }
+
+        let fresh_live = ExactScanLiveness(fresh.iter().map(|(id, _, _)| *id).collect());
+        let (retry_hits, retry) = reader.rescore(&fresh_live, &fresh, query, threshold, top_k)?;
+        report.absent_segment_rows = retry.absent_segment_rows;
+        report.rows_retried_after_reclamation = report
+            .rows_retried_after_reclamation
+            .saturating_add(retry.rows_scored);
+        report.frames_opened = report.frames_opened.saturating_add(retry.frames_opened);
+        report.frames_refused = report.frames_refused.saturating_add(retry.frames_refused);
+        report.rows_absent = report.rows_absent.saturating_add(retry.rows_absent);
+        report.rows_scored = report.rows_scored.saturating_add(retry.rows_scored);
+        report.rows_dropped_dead = report
+            .rows_dropped_dead
+            .saturating_add(retry.rows_dropped_dead);
+        hits.extend(retry_hits);
+        hits.sort_by(|a, b| {
+            let order = if a.1 == b.1 {
+                std::cmp::Ordering::Equal
+            } else {
+                b.1.total_cmp(&a.1)
+            };
+            order.then_with(|| a.0.cmp(&b.0))
+        });
+        hits.truncate(top_k);
+        if report.absent_segment_rows.is_empty() {
+            break;
+        }
     }
-    report.absent_segment_rows.clear();
-    report.rows_retried_after_reclamation = retry.rows_scored;
-    report.frames_opened = report.frames_opened.saturating_add(retry.frames_opened);
-    report.frames_refused = report.frames_refused.saturating_add(retry.frames_refused);
-    report.rows_absent = report.rows_absent.saturating_add(retry.rows_absent);
-    report.rows_scored = report.rows_scored.saturating_add(retry.rows_scored);
-    report.rows_dropped_dead = report
-        .rows_dropped_dead
-        .saturating_add(retry.rows_dropped_dead);
-    hits.extend(retry_hits);
-    hits.sort_by(|a, b| {
-        let order = if a.1 == b.1 {
-            std::cmp::Ordering::Equal
-        } else {
-            b.1.total_cmp(&a.1)
-        };
-        order.then_with(|| a.0.cmp(&b.0))
-    });
-    hits.truncate(top_k);
     Ok((hits, report))
 }
 
 #[cfg(test)]
 thread_local! {
     static BEFORE_EXACT_FRAME_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static AFTER_EXACT_POINTER_REFRESH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {
@@ -268,7 +291,8 @@ fn vector_will_not_open(error: &MemoryPayloadError) -> bool {
         | MemoryPayloadError::SubjectUnnamed => true,
         MemoryPayloadError::NoRow
         | MemoryPayloadError::Storage(_)
-        | MemoryPayloadError::AbsentVectorSegment { .. } => false,
+        | MemoryPayloadError::AbsentVectorSegment { .. }
+        | MemoryPayloadError::VectorRelocationLimit { .. } => false,
     }
 }
 
@@ -1046,9 +1070,11 @@ impl BrainSemanticRetriever {
     /// lane lives in the retriever, so single-space paraphrase recall is
     /// never dropped.
     ///
-    /// Reclamation never omits a live memory whose vector moved: absent segments
-    /// trigger one fresh row and pointer read. A fresh pointer to an absent segment
-    /// reports corruption instead of returning a recall with that memory missing.
+    /// Rows whose segment is absent get a fresh row and pointer read and are
+    /// rescored with up to `VECTOR_RELOCATION_RETRIES` replacement reads.
+    /// A fresh pointer naming the same absent segment yields `AbsentVectorSegment`.
+    /// A placement still changing after the budget yields `VectorRelocationLimit`.
+    /// Either error fails this exact scan with no hits.
     fn brute_force_memory(
         &self,
         vector: &[f32; VECTOR_DIM],
@@ -1264,6 +1290,13 @@ impl BrainSemanticRetriever {
                                 },
                             ));
                         }
+                        #[cfg(test)]
+                        AFTER_EXACT_POINTER_REFRESH.with(|hook| {
+                            let callback = hook.borrow_mut().take();
+                            if let Some(callback) = callback {
+                                callback();
+                            }
+                        });
                         Ok(refreshed)
                     },
                 )

@@ -1134,6 +1134,172 @@ fn retired_segment_memory_is_scored_and_returned_by_recall_with_one_retry() {
 }
 
 #[test]
+fn recall_survives_two_same_space_reclaim_relocations() {
+    use brain_metadata::frames::reclaim::reclaim_memory_frames_bounded;
+    use brain_metadata::RowScope;
+
+    fn relocate_and_retire(
+        stores: &NamespaceStores,
+        metadata: &MetadataDb,
+        space: SpaceId,
+        live: MemoryId,
+        orphan_slot: u64,
+    ) {
+        let scope = RowScope::from_bytes(ns(), space.into());
+        let paths = stores.namespace_paths(ns().into()).unwrap().space(space);
+        let keys = metadata.subject_keys().unwrap();
+        let old = brain_metadata::memory_vector_pointer_get(&metadata.read_txn().unwrap(), live)
+            .unwrap()
+            .unwrap();
+
+        let orphan =
+            plant_space_memory(metadata, orphan_slot, space, orphan_slot, one_hot(1), true);
+        let txn = metadata.write_txn().unwrap();
+        brain_metadata::tables::memory::memory_scope_index_put(
+            &txn,
+            ns(),
+            space.into(),
+            orphan.to_be_bytes(),
+        )
+        .unwrap();
+        brain_metadata::memory_vector_pointer_remove(&txn, orphan).unwrap();
+        txn.commit().unwrap();
+
+        let rewritten =
+            reclaim_memory_frames_bounded(metadata, scope, &paths, keys, 8, None).unwrap();
+        assert!(rewritten.refused_frame.is_none());
+        assert!(rewritten
+            .segments_superseded_pending_retirement
+            .contains(&old.segment));
+        let moved = brain_metadata::memory_vector_pointer_get(&metadata.read_txn().unwrap(), live)
+            .unwrap()
+            .unwrap();
+        assert_ne!(moved.segment, old.segment);
+        let retired =
+            reclaim_memory_frames_bounded(metadata, scope, &paths, keys, 8, rewritten.next_batch)
+                .unwrap();
+        assert!(retired.refused_frame.is_none());
+        assert!(retired.segments_retired.contains(&old.segment));
+    }
+
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let id = plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
+    let txn = metadata.write_txn().unwrap();
+    brain_metadata::tables::memory::memory_scope_index_put(
+        &txn,
+        ns(),
+        space.into(),
+        id.to_be_bytes(),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    register_space(&metadata, space, 1);
+    let retriever = build_retriever(stores.clone());
+
+    let first_stores = stores.clone();
+    let first_metadata = metadata.clone();
+    super::BEFORE_EXACT_FRAME_SCAN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            relocate_and_retire(&first_stores, &first_metadata, space, id, 2);
+        }));
+    });
+    super::AFTER_EXACT_POINTER_REFRESH.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            relocate_and_retire(&stores, &metadata, space, id, 3);
+        }));
+    });
+
+    let config = filters_for(space, vec![]);
+    let (result, events) = collect_exact_scan(|| retrieve_space(&retriever, &config, one_hot(0)));
+    assert_eq!(ids(&result), vec![id]);
+    assert_eq!(result[0].score, 1.0);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["rows_retried_after_reclamation"], "1");
+    assert_eq!(events[0]["frames_refused"], "0");
+    assert_eq!(events[0]["frames_opened"], "1");
+}
+
+#[test]
+fn exact_scan_reports_vector_relocation_limit_without_partial_hits() {
+    use brain_metadata::tables::memory_payload::MemoryPayloadError;
+    use brain_metadata::{memory_vector_pointer_get, memory_vector_pointer_put, VectorPointer};
+
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let stable = plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
+    let moving = plant_row_only(&metadata, 2, space, 2);
+    let txn = metadata.write_txn().unwrap();
+    for id in [stable, moving] {
+        brain_metadata::tables::memory::memory_scope_index_put(
+            &txn,
+            ns(),
+            space.into(),
+            id.to_be_bytes(),
+        )
+        .unwrap();
+    }
+    txn.commit().unwrap();
+    register_space(&metadata, space, 2);
+    let retriever = build_retriever(stores);
+    let config = filters_for(space, vec![]);
+    let query = one_hot(0);
+    let baseline = retriever
+        .brute_force_memory(&query, &config, &config.filters.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ids(&baseline), vec![stable]);
+    assert_eq!(baseline[0].score, 1.0);
+
+    let readable = memory_vector_pointer_get(&metadata.read_txn().unwrap(), stable)
+        .unwrap()
+        .unwrap();
+    let first_missing = readable.segment + 1000;
+    let publish_missing = move |segment| {
+        let pointer = VectorPointer::new(
+            segment,
+            readable.frame_offset,
+            readable.row_index(),
+            readable.sealed_under,
+        )
+        .unwrap();
+        let txn = metadata.write_txn().unwrap();
+        memory_vector_pointer_put(&txn, moving, pointer).unwrap();
+        txn.commit().unwrap();
+    };
+    publish_missing(first_missing);
+
+    let publish_first_replacement = publish_missing.clone();
+    super::BEFORE_EXACT_FRAME_SCAN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            publish_first_replacement(first_missing + 1);
+        }));
+    });
+    super::AFTER_EXACT_POINTER_REFRESH.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            publish_missing(first_missing + 2);
+            super::AFTER_EXACT_POINTER_REFRESH.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    publish_missing(first_missing + 3);
+                }));
+            });
+        }));
+    });
+
+    let result = retriever.brute_force_memory(&query, &config, &config.filters.0);
+    super::AFTER_EXACT_POINTER_REFRESH.with(|hook| {
+        assert!(hook.borrow_mut().take().is_none());
+    });
+    let expected =
+        super::ScanError::Payload(MemoryPayloadError::VectorRelocationLimit { memory_id: moving });
+    assert!(matches!(
+        result,
+        Err(SemanticError::Internal(message))
+            if message == format!("single-space frame scan: {expected}")
+    ));
+}
+
+#[test]
 fn fresh_pointer_to_an_absent_segment_is_typed_corruption_and_recall_fails() {
     use brain_metadata::tables::memory_payload::MemoryPayloadError;
     use brain_metadata::{FrameCrypto, RowScope, VectorPointer};
@@ -1185,12 +1351,13 @@ fn fresh_pointer_to_an_absent_segment_is_typed_corruption_and_recall_fails() {
         0.0,
         10,
         |absent| {
+            let expected = [old.segment, fresh.segment][refreshes];
+            assert_eq!(absent, &[(id.raw(), expected)]);
             refreshes += 1;
-            assert_eq!(absent, &[(id.raw(), old.segment)]);
             Ok(vec![(id.raw(), fresh, key)])
         },
     );
-    assert_eq!(refreshes, 1);
+    assert_eq!(refreshes, 2);
     assert!(
         matches!(result, Err(super::ScanError::Payload(MemoryPayloadError::AbsentVectorSegment { memory_id, segment })) if memory_id == id && segment == fresh.segment)
     );
