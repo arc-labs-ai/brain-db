@@ -100,6 +100,9 @@ pub enum OpError {
     #[error("overloaded: {0}")]
     Overloaded(String),
 
+    #[error("overloaded: transaction store capacity reached")]
+    TxnStoreFull,
+
     /// — single FORGET targets > 100 000 memories.
     #[error("too many memories targeted by one request")]
     TooManyMemories,
@@ -177,13 +180,13 @@ pub enum OpError {
     /// Transaction was Active and either ran past its deadline (the
     /// sweeper marked it Expired), or has already moved past Active
     /// (Committed / Aborted). Distinct from `TxnNotFound` — the id
-    /// was real at some point.
+    /// still has a retained entry.
     #[error("transaction expired")]
     TxnExpired,
 
-    /// The supplied transaction id has never existed on this server.
-    /// Distinct from `TxnExpired` so clients can tell a typo from a
-    /// timed-out txn and recover accordingly.
+    /// The transaction id is unknown, its terminal entry was evicted after
+    /// retention or under capacity pressure, or it belongs to another connection.
+    /// `TxnExpired` identifies a retained entry that is no longer Active.
     #[error("transaction not found")]
     TxnNotFound,
 
@@ -328,7 +331,7 @@ impl OpError {
             Self::CardinalityViolation { .. } => ErrorCode::CardinalityViolation,
             Self::QuotaExceeded(_) => ErrorCode::QuotaExceeded,
             Self::Unauthorized(_) => ErrorCode::Unauthorized,
-            Self::Overloaded(_) => ErrorCode::Overloaded,
+            Self::Overloaded(_) | Self::TxnStoreFull => ErrorCode::Overloaded,
             Self::RetrievalUnavailable(_) => ErrorCode::RetrievalUnavailable,
             // Operator opted out of this capability — surfaces as an
             // invalid request because the client can fix it without

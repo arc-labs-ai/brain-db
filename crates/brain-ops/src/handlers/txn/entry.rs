@@ -1,22 +1,27 @@
+use std::time::{Duration, Instant};
+
 use super::{
     DelegatedIdentity, OpError, TxnBuffer, TxnFinalAbort, TxnFinalCommit, TxnFinalResponse,
     TxnState,
 };
 
+const TERMINAL_RETENTION: Duration = Duration::from_secs(30);
+
 pub struct TxnEntry {
     state: TxnState,
-    pub started_at_unix_nanos: u64,
-    pub expires_at_unix_nanos: u64,
-    pub timeout_seconds: u32,
-    pub final_response: Option<TxnFinalResponse>,
-    pub buffer: Option<TxnBuffer>,
-    pub delegated: Option<DelegatedIdentity>,
+    started_at_unix_nanos: u64,
+    deadline: Instant,
+    timeout_seconds: u32,
+    final_response: Option<TxnFinalResponse>,
+    buffer: Option<TxnBuffer>,
+    delegated: Option<DelegatedIdentity>,
     /// Session that opened the transaction. All-zero denotes an in-process caller.
-    pub connection_id: [u8; 16],
+    connection_id: [u8; 16],
 }
 
 impl TxnEntry {
     pub fn begin(
+        now: Instant,
         started_at_unix_nanos: u64,
         timeout_seconds: u32,
         delegated: Option<DelegatedIdentity>,
@@ -25,8 +30,7 @@ impl TxnEntry {
         Self {
             state: TxnState::Active,
             started_at_unix_nanos,
-            expires_at_unix_nanos: started_at_unix_nanos
-                .saturating_add(u64::from(timeout_seconds) * 1_000_000_000),
+            deadline: now + Duration::from_secs(u64::from(timeout_seconds)),
             timeout_seconds,
             final_response: None,
             buffer: Some(TxnBuffer::default()),
@@ -37,6 +41,47 @@ impl TxnEntry {
 
     pub fn state(&self) -> TxnState {
         self.state
+    }
+
+    pub fn started_at_unix_nanos(&self) -> u64 {
+        self.started_at_unix_nanos
+    }
+
+    pub fn scheduled_deadline(&self) -> Option<Instant> {
+        (self.state != TxnState::Committing).then_some(self.deadline)
+    }
+
+    pub fn timeout_seconds(&self) -> u32 {
+        self.timeout_seconds
+    }
+
+    pub fn final_response(&self) -> Option<TxnFinalResponse> {
+        self.final_response
+    }
+
+    pub fn delegated(&self) -> Option<&DelegatedIdentity> {
+        self.delegated.as_ref()
+    }
+
+    pub fn connection_id(&self) -> [u8; 16] {
+        self.connection_id
+    }
+
+    pub fn touch_active(&mut self, now: Instant) -> Result<Instant, OpError> {
+        self.require_state(TxnState::Active)?;
+        self.deadline = now + Duration::from_secs(u64::from(self.timeout_seconds));
+        Ok(self.deadline)
+    }
+
+    pub fn with_active_buffer<R>(
+        &mut self,
+        now: Instant,
+        f: impl FnOnce(&mut TxnBuffer) -> Result<R, OpError>,
+    ) -> Result<R, OpError> {
+        self.require_state(TxnState::Active)?;
+        let result = f(self.buffer.as_mut().ok_or(OpError::TxnExpired)?)?;
+        self.touch_active(now)?;
+        Ok(result)
     }
 
     fn require_state(&self, expected: TxnState) -> Result<(), OpError> {
@@ -54,10 +99,10 @@ impl TxnEntry {
         Ok(buffer)
     }
 
-    pub fn abort(&mut self) -> Result<u32, OpError> {
+    pub fn abort(&mut self, now: Instant) -> Result<u32, OpError> {
         self.require_state(TxnState::Active)?;
         let ops = self.buffer.as_ref().map(TxnBuffer::ops_count).unwrap_or(0);
-        self.record_abort(ops);
+        self.record_abort(ops, now);
         Ok(ops)
     }
 
@@ -65,21 +110,23 @@ impl TxnEntry {
         self.require_state(TxnState::Active)?;
         self.state = TxnState::Expired;
         self.buffer = None;
+        self.deadline += TERMINAL_RETENTION;
         Ok(())
     }
 
-    pub fn abort_commit(&mut self, operations_discarded: u32) -> Result<(), OpError> {
+    pub fn abort_commit(&mut self, operations_discarded: u32, now: Instant) -> Result<(), OpError> {
         self.require_state(TxnState::Committing)?;
-        self.record_abort(operations_discarded);
+        self.record_abort(operations_discarded, now);
         Ok(())
     }
 
-    fn record_abort(&mut self, operations_discarded: u32) {
+    fn record_abort(&mut self, operations_discarded: u32, now: Instant) {
         self.state = TxnState::Aborted;
         self.buffer = None;
         self.final_response = Some(TxnFinalResponse::Abort(TxnFinalAbort {
             operations_discarded,
         }));
+        self.deadline = now + TERMINAL_RETENTION;
     }
 
     pub fn restore_active_after_refusal(&mut self, buffer: TxnBuffer) -> Result<(), OpError> {
@@ -89,10 +136,15 @@ impl TxnEntry {
         Ok(())
     }
 
-    pub fn mark_committed(&mut self, response: TxnFinalCommit) -> Result<(), OpError> {
+    pub fn mark_committed(
+        &mut self,
+        response: TxnFinalCommit,
+        now: Instant,
+    ) -> Result<(), OpError> {
         self.require_state(TxnState::Committing)?;
         self.state = TxnState::Committed;
         self.final_response = Some(TxnFinalResponse::Commit(response));
+        self.deadline = now + TERMINAL_RETENTION;
         Ok(())
     }
 }
@@ -186,7 +238,7 @@ mod tests {
         state: TxnState,
         buffer: Option<BufferSnapshot>,
         final_response: Option<TxnFinalResponse>,
-        expires_at_unix_nanos: u64,
+        deadline: Instant,
     }
 
     impl EntrySnapshot {
@@ -258,13 +310,13 @@ mod tests {
                 state: entry.state(),
                 buffer,
                 final_response: entry.final_response,
-                expires_at_unix_nanos: entry.expires_at_unix_nanos,
+                deadline: entry.deadline,
             }
         }
     }
 
     fn entry_in(state: TxnState) -> TxnEntry {
-        let mut entry = TxnEntry::begin(10, 60, None, [1; 16]);
+        let mut entry = TxnEntry::begin(Instant::now(), 10, 60, None, [1; 16]);
         match state {
             TxnState::Active => entry.buffer = Some(populated_buffer(1)),
             TxnState::Committing => {
@@ -273,15 +325,18 @@ mod tests {
             TxnState::Committed => {
                 entry.mark_committing().unwrap();
                 entry
-                    .mark_committed(TxnFinalCommit {
-                        committed_at_unix_nanos: 20,
-                        operations_applied: 2,
-                    })
+                    .mark_committed(
+                        TxnFinalCommit {
+                            committed_at_unix_nanos: 20,
+                            operations_applied: 2,
+                        },
+                        Instant::now(),
+                    )
                     .unwrap();
             }
             TxnState::Aborted => {
                 entry.mark_committing().unwrap();
-                entry.abort_commit(3).unwrap();
+                entry.abort_commit(3, Instant::now()).unwrap();
             }
             TxnState::Expired => entry.expire().unwrap(),
         }
@@ -304,10 +359,12 @@ mod tests {
             ("mark_committing", TxnState::Active, |entry| {
                 entry.mark_committing().map(drop)
             }),
-            ("abort", TxnState::Active, |entry| entry.abort().map(drop)),
+            ("abort", TxnState::Active, |entry| {
+                entry.abort(Instant::now()).map(drop)
+            }),
             ("expire", TxnState::Active, TxnEntry::expire),
             ("abort_commit", TxnState::Committing, |entry| {
-                entry.abort_commit(7)
+                entry.abort_commit(7, Instant::now())
             }),
             (
                 "restore_active_after_refusal",
@@ -315,10 +372,13 @@ mod tests {
                 |entry| entry.restore_active_after_refusal(populated_buffer(20)),
             ),
             ("mark_committed", TxnState::Committing, |entry| {
-                entry.mark_committed(TxnFinalCommit {
-                    committed_at_unix_nanos: 30,
-                    operations_applied: 9,
-                })
+                entry.mark_committed(
+                    TxnFinalCommit {
+                        committed_at_unix_nanos: 30,
+                        operations_applied: 9,
+                    },
+                    Instant::now(),
+                )
             }),
         ];
 

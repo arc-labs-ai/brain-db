@@ -752,12 +752,8 @@ where
         limits.max_concurrent_requests.max(1) as usize
     ));
 
-    // Confirmed transaction outcomes flow back here from the per-op tasks. A
-    // txn route is demoted / dropped only when the shard's real answer arrives
-    // on this channel — never optimistically at dispatch time — so a lost or
-    // mid-flight commit keeps its route long enough for a retry to resolve it.
-    // The receiver-loop retains the sender for the connection's lifetime, so
-    // `recv_async` never observes a closed channel.
+    // The receiver loop owns the routing table. The sender stays alive for
+    // the connection lifetime so the outcome receiver never sees closure.
     let (txn_outcome_tx, txn_outcome_rx) = flume::unbounded::<TxnRouteOutcome>();
 
     // Return helper so every exit path surfaces the session id the
@@ -809,7 +805,22 @@ where
                     }
                 }
             }
-            result = read_one_frame(read, limits.max_payload_bytes, limits.read_timeout) => {
+            // Keep a partial frame read alive while settling route outcomes.
+            result = async {
+                let read_frame = read_one_frame(read, limits.max_payload_bytes, limits.read_timeout);
+                tokio::pin!(read_frame);
+                loop {
+                    tokio::select! {
+                        biased;
+                        outcome = txn_outcome_rx.recv_async() => {
+                            if let Ok(outcome) = outcome {
+                                state.txn_shards.apply_outcome(outcome);
+                            }
+                        }
+                        result = &mut read_frame => break result,
+                    }
+                }
+            } => {
                 idle.on_frame_received();
                 match result {
                     Ok(frame) => {
@@ -852,6 +863,9 @@ where
                                 let permit = match op_limiter.clone().try_acquire_owned() {
                                     Ok(p) => p,
                                     Err(_) => {
+                                        if let brain_protocol::envelope::request::RequestBody::TxnBegin(begin) = &op.req {
+                                            state.txn_shards.reject_begin(&begin.txn_id);
+                                        }
                                         let frame = error_frame(
                                             op.stream_id,
                                             ErrorCode::StreamLimitExceeded,
@@ -994,16 +1008,6 @@ where
                         metrics.record_close(CloseReason::Fatal);
                         exit!(Err(e));
                     }
-                }
-            }
-            // A per-op task confirmed a transaction outcome: update the router
-            // so a committed txn's route is demoted into the bounded retry
-            // window (and a rejected begin's route is dropped). Placed last in
-            // the biased select so frame reading is never starved; outcomes
-            // arrive only as in-flight ops finish, so this can't busy-loop.
-            outcome = txn_outcome_rx.recv_async() => {
-                if let Ok(outcome) = outcome {
-                    state.txn_shards.apply_outcome(outcome);
                 }
             }
         }

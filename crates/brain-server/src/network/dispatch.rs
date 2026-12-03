@@ -126,32 +126,38 @@ const TERMINATED_TXN_ROUTE_WINDOW: usize = 256;
 /// `TXN_COMMIT` / `TXN_ABORT` misroute to the bound shard (`TxnNotFound`,
 /// losing the buffered writes). So when the active tier is full a fresh
 /// `TXN_BEGIN` is instead REJECTED with `TransactionLimitExceeded`; only
-/// confirmed-terminated / begin-rejected routes ever leave the tier (via
+/// confirmed-terminated / definitively refused routes ever leave the tier (via
 /// [`TxnShardRouter::apply_outcome`]). Sized well above any realistic count of
 /// concurrently-open transactions on one connection.
 const ACTIVE_TXN_ROUTE_CAP: usize = 1024;
 
-/// Outcome of a dispatched transaction op, reported back to the router by the
-/// per-op task once the shard has actually answered. Drives route lifetime:
-/// a route is only demoted or dropped on a *confirmed* outcome, never
-/// optimistically at dispatch time (a commit that is lost, times out, or is
-/// rejected before reaching the shard leaves its route in place so an
-/// idempotent retry still resolves it).
+/// Completion of a BEGIN attempt or confirmation of a terminal transaction.
 pub(crate) struct TxnRouteOutcome {
     pub(crate) txn_id: [u8; 16],
     pub(crate) kind: TxnRouteOutcomeKind,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum TxnRouteOutcomeKind {
-    /// A `TXN_COMMIT` / `TXN_ABORT` reached a definitive terminal state — the
-    /// shard acked it, or reported the txn already gone (`TxnNotFound` /
-    /// `TxnExpired`). Demote the route into the bounded retry window so an
-    /// idempotent retry still reaches the shard holding the replay response.
-    ConfirmedTerminal,
-    /// A `TXN_BEGIN` was definitively rejected by the shard (it never opened).
-    /// Drop the optimistically-recorded route so it doesn't sit in the active
-    /// tier until the backstop cap reclaims it.
+    ConfirmedTerminal(u16),
+    BeginSucceeded(u16),
+    BeginUnconfirmed(u16),
     BeginRejected,
+}
+
+struct ActiveTxnRoute {
+    shard: u16,
+    latest_begin_shard: u16,
+    pending_begins: usize,
+    state: ActiveTxnRouteState,
+}
+
+#[derive(PartialEq, Eq)]
+enum ActiveTxnRouteState {
+    Optimistic,
+    Unconfirmed,
+    Succeeded,
+    Terminated,
 }
 
 /// Per-connection `txn_id` → begin-shard routing table.
@@ -159,26 +165,17 @@ pub(crate) enum TxnRouteOutcomeKind {
 /// Split into two tiers so the state a pooled, long-lived connection carries
 /// is bounded regardless of how many transactions it runs:
 ///
-/// - `active`: transactions begun on this connection whose terminal outcome
-///   has not been confirmed. A terminal `TXN_COMMIT` / `TXN_ABORT` moves an
-///   entry out *only once the shard confirms it* (see [`TxnRouteOutcome`]) —
-///   never at dispatch time — so a mid-flight or failed terminal keeps its
-///   route long enough for a retry to resolve. The tier is hard-capped at
-///   [`ACTIVE_TXN_ROUTE_CAP`]: a live route is never evicted (that would
-///   misroute a later commit/abort), so a `TXN_BEGIN` that would exceed the cap
-///   is rejected rather than admitted — see [`TxnShardRouter::begin`].
+/// - `active`: routes for open transactions and outstanding BEGIN attempts.
+///   A confirmed terminal moves its route to the retry window once outstanding
+///   BEGINs for that ID settle. A BEGIN that would exceed
+///   [`ACTIVE_TXN_ROUTE_CAP`] is refused.
 /// - `terminated`: a bounded FIFO window of confirmed-terminated txns. Retained
 ///   only briefly so an idempotent retry of a delegated `TXN_COMMIT` /
 ///   `TXN_ABORT` still routes to the shard holding the cached replay response.
 ///   Oldest entries are evicted once the window is full, so this tier can never
 ///   grow past [`TERMINATED_TXN_ROUTE_WINDOW`].
 pub(crate) struct TxnShardRouter {
-    active: std::collections::HashMap<[u8; 16], u16>,
-    /// Begin-order of active `txn_id`s, for oldest-begun backstop eviction.
-    /// May hold ids no longer in `active` (a confirmed terminal removes from
-    /// the map but not from here); such stale ids are skipped on eviction and
-    /// compacted out when the deque outgrows the live set.
-    active_order: std::collections::VecDeque<[u8; 16]>,
+    active: std::collections::HashMap<[u8; 16], ActiveTxnRoute>,
     terminated: std::collections::HashMap<[u8; 16], u16>,
     terminated_order: std::collections::VecDeque<[u8; 16]>,
 }
@@ -187,40 +184,36 @@ impl TxnShardRouter {
     pub(crate) fn new() -> Self {
         Self {
             active: std::collections::HashMap::new(),
-            active_order: std::collections::VecDeque::new(),
             terminated: std::collections::HashMap::new(),
             terminated_order: std::collections::VecDeque::new(),
         }
     }
 
-    /// Record the shard a `TXN_BEGIN` landed on, enforcing the active-tier
-    /// hard cap.
-    ///
-    /// Returns `true` when the route was recorded (dispatch the begin) and
-    /// `false` when the active tier is full of live, unconfirmed routes (reject
-    /// the begin — the caller surfaces `TransactionLimitExceeded`). A live route
-    /// is NEVER evicted to make room: evicting one would make its later
-    /// `TXN_COMMIT` / `TXN_ABORT` fail to resolve and misroute to the bound
-    /// shard, losing the buffered writes. Re-recording an already-active
-    /// `txn_id` (an idempotent re-begin) is always accepted — it updates the
-    /// existing entry rather than growing the tier.
+    /// Record a BEGIN attempt before dispatch. Both the active tier and the
+    /// number of outstanding BEGINs for any single ID are capped.
     #[must_use]
     pub(crate) fn begin(&mut self, txn_id: [u8; 16], shard: u16) -> bool {
-        let known = self.active.contains_key(&txn_id);
-        if !known && self.active.len() >= ACTIVE_TXN_ROUTE_CAP {
-            // Full of genuinely-open transactions. Reject rather than evict a
-            // live route; only terminated/rejected routes free up capacity.
+        let at_capacity = self.active.len() >= ACTIVE_TXN_ROUTE_CAP;
+        let route = match self.active.entry(txn_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) if !at_capacity => {
+                entry.insert(ActiveTxnRoute {
+                    shard,
+                    latest_begin_shard: shard,
+                    pending_begins: 0,
+                    state: ActiveTxnRouteState::Optimistic,
+                })
+            }
+            std::collections::hash_map::Entry::Vacant(_) => return false,
+        };
+        if route.pending_begins >= ACTIVE_TXN_ROUTE_CAP {
             return false;
         }
-        if self.active.insert(txn_id, shard).is_none() {
-            self.active_order.push_back(txn_id);
+        if route.state == ActiveTxnRouteState::Optimistic {
+            route.shard = shard;
         }
-        // Keep the order deque from accumulating stale ids (terminated txns
-        // whose id lingers here) without bound on a high-churn connection:
-        // once it dwarfs the live set, drop the dead ids.
-        if self.active_order.len() > self.active.len().saturating_mul(2) + ACTIVE_TXN_ROUTE_CAP {
-            self.active_order.retain(|id| self.active.contains_key(id));
-        }
+        route.latest_begin_shard = shard;
+        route.pending_begins += 1;
         true
     }
 
@@ -229,34 +222,79 @@ impl TxnShardRouter {
     pub(crate) fn route(&self, txn_id: &[u8; 16]) -> Option<u16> {
         self.active
             .get(txn_id)
-            .or_else(|| self.terminated.get(txn_id))
-            .copied()
+            .map(|route| route.shard)
+            .or_else(|| self.terminated.get(txn_id).copied())
     }
 
-    /// Apply a confirmed transaction outcome reported by the per-op task.
     pub(crate) fn apply_outcome(&mut self, outcome: TxnRouteOutcome) {
         match outcome.kind {
-            TxnRouteOutcomeKind::ConfirmedTerminal => self.confirm_terminated(&outcome.txn_id),
-            TxnRouteOutcomeKind::BeginRejected => self.remove_active(&outcome.txn_id),
+            TxnRouteOutcomeKind::ConfirmedTerminal(shard) => {
+                self.confirm_terminated(&outcome.txn_id, shard);
+            }
+            kind => self.finish_begin(&outcome.txn_id, kind),
         }
     }
 
-    /// Retire a transaction on a *confirmed* terminal `TXN_COMMIT` /
-    /// `TXN_ABORT`: drop it from the active tier and, if it was active, park
-    /// its route in the bounded terminated window so a delegated retry still
-    /// routes home. A confirmation for an already-terminated (or never-begun)
-    /// txn is a no-op against the active tier and leaves the window untouched.
-    pub(crate) fn confirm_terminated(&mut self, txn_id: &[u8; 16]) {
-        if let Some(shard) = self.active.remove(txn_id) {
+    pub fn reject_begin(&mut self, txn_id: &[u8; 16]) {
+        self.finish_begin(txn_id, TxnRouteOutcomeKind::BeginRejected);
+    }
+
+    fn finish_begin(&mut self, txn_id: &[u8; 16], kind: TxnRouteOutcomeKind) {
+        let Some(route) = self.active.get_mut(txn_id) else {
+            return;
+        };
+        route.pending_begins -= 1;
+        match kind {
+            TxnRouteOutcomeKind::BeginSucceeded(shard)
+                if route.state != ActiveTxnRouteState::Terminated || route.shard != shard =>
+            {
+                route.shard = shard;
+                route.state = ActiveTxnRouteState::Succeeded;
+            }
+            TxnRouteOutcomeKind::BeginUnconfirmed(shard)
+                if (shard == route.latest_begin_shard && shard != route.shard)
+                    || (shard == route.shard && route.state == ActiveTxnRouteState::Optimistic) =>
+            {
+                route.shard = shard;
+                route.state = ActiveTxnRouteState::Unconfirmed;
+            }
+            _ => {}
+        }
+        self.retire_completed_route(txn_id);
+    }
+
+    fn confirm_terminated(&mut self, txn_id: &[u8; 16], shard: u16) {
+        let Some(route) = self
+            .active
+            .get_mut(txn_id)
+            .filter(|route| route.shard == shard)
+        else {
+            return;
+        };
+        route.state = ActiveTxnRouteState::Terminated;
+        self.retire_completed_route(txn_id);
+    }
+
+    // Keep the active slot until its BEGIN results are accounted for, so a
+    // delayed completion cannot consume an attempt on a replacement route.
+    fn retire_completed_route(&mut self, txn_id: &[u8; 16]) {
+        let Some(route) = self.active.get(txn_id) else {
+            return;
+        };
+        if route.pending_begins != 0
+            || matches!(
+                route.state,
+                ActiveTxnRouteState::Unconfirmed | ActiveTxnRouteState::Succeeded
+            )
+        {
+            return;
+        }
+        let terminated_shard =
+            (route.state == ActiveTxnRouteState::Terminated).then_some(route.shard);
+        self.active.remove(txn_id);
+        if let Some(shard) = terminated_shard {
             self.push_terminated(*txn_id, shard);
         }
-    }
-
-    /// Drop a route from the active tier without parking it in the retry
-    /// window — used when a `TXN_BEGIN` was definitively rejected and the txn
-    /// never opened, so there is no replay response to route a retry to.
-    pub(crate) fn remove_active(&mut self, txn_id: &[u8; 16]) {
-        self.active.remove(txn_id);
     }
 
     fn push_terminated(&mut self, txn_id: [u8; 16], shard: u16) {
@@ -847,13 +885,21 @@ pub(crate) async fn run_op_dispatch(
     shards: Arc<Vec<ShardHandle>>,
     txn_route_tx: Option<flume::Sender<TxnRouteOutcome>>,
 ) -> Vec<Frame> {
+    let txn_kind = txn_route_tx
+        .as_ref()
+        .and_then(|_| txn_req_kind(&op.req, op.target_shard));
+    let mut pending_begin = match (&txn_route_tx, &txn_kind) {
+        (Some(tx), Some(TxnReqKind::Begin(txn_id, _))) => Some(PendingBeginOutcome {
+            tx,
+            txn_id: *txn_id,
+            kind: TxnRouteOutcomeKind::BeginUnconfirmed(op.target_shard),
+        }),
+        _ => None,
+    };
     let stream_id = op.stream_id;
     let shard = match shards.get(op.target_shard as usize) {
         Some(s) => s,
         None => {
-            // The op never reached a shard, so any txn route it carries stays
-            // active (unconfirmed): no outcome is reported. A retry that lands
-            // on a valid shard will still resolve the route.
             return vec![error_frame(
                 stream_id,
                 ErrorCode::ShardUnavailable,
@@ -877,7 +923,12 @@ pub(crate) async fn run_op_dispatch(
         // belong to an end user nobody can name again and nobody can erase.
         Some(a) => match op.scope.to_effective_caller(a, op.connection_id) {
             Ok(caller) => caller,
-            Err(message) => return vec![error_frame(stream_id, ErrorCode::ActAsDenied, &message)],
+            Err(message) => {
+                if let Some(begin) = &mut pending_begin {
+                    begin.kind = TxnRouteOutcomeKind::BeginRejected;
+                }
+                return vec![error_frame(stream_id, ErrorCode::ActAsDenied, &message)];
+            }
         },
         None => op.scope.to_caller(op.connection_id),
     };
@@ -971,21 +1022,17 @@ pub(crate) async fn run_op_dispatch(
         }
     }
 
-    // Capture the txn identity before the request is consumed by dispatch, so
-    // the confirmed outcome can be reported back to the router once the shard
-    // answers. Only txn ops carry a kind; everything else reports nothing.
-    let txn_kind = txn_route_tx.as_ref().and_then(|_| txn_req_kind(&op.req));
-
     let result = shard
         .dispatch_op(op.req, caller, request_span.clone())
         .await;
 
-    // Report the confirmed transaction outcome to the per-connection router.
-    // Absent a confirmation (transient failure, disconnect, unreachable shard)
-    // the route is deliberately left in the active tier so a retry resolves it.
     if let (Some(tx), Some(kind)) = (txn_route_tx.as_ref(), txn_kind) {
         if let Some(outcome) = classify_txn_route_outcome(kind, &result) {
-            let _ = tx.send(outcome);
+            if let Some(mut begin) = pending_begin.take() {
+                begin.kind = outcome.kind;
+            } else {
+                let _ = tx.send(outcome);
+            }
         }
     }
 
@@ -1115,38 +1162,46 @@ async fn run_namespace_recall(
     }
 }
 
+struct PendingBeginOutcome<'a> {
+    tx: &'a flume::Sender<TxnRouteOutcome>,
+    txn_id: [u8; 16],
+    kind: TxnRouteOutcomeKind,
+}
+
+impl Drop for PendingBeginOutcome<'_> {
+    fn drop(&mut self) {
+        let _ = self.tx.send(TxnRouteOutcome {
+            txn_id: self.txn_id,
+            kind: self.kind,
+        });
+    }
+}
+
 /// The transaction identity of a request, if it is a txn lifecycle op.
 /// Captured before `dispatch_op` consumes the request body so the router can
 /// be updated from the shard's actual outcome.
 enum TxnReqKind {
-    Begin([u8; 16]),
-    Commit([u8; 16]),
-    Abort([u8; 16]),
+    Begin([u8; 16], u16),
+    Commit([u8; 16], u16),
+    Abort([u8; 16], u16),
 }
 
-fn txn_req_kind(req: &RequestBody) -> Option<TxnReqKind> {
+fn txn_req_kind(req: &RequestBody, shard: u16) -> Option<TxnReqKind> {
     match req {
-        RequestBody::TxnBegin(r) => Some(TxnReqKind::Begin(r.txn_id)),
-        RequestBody::TxnCommit(r) => Some(TxnReqKind::Commit(r.txn_id)),
-        RequestBody::TxnAbort(r) => Some(TxnReqKind::Abort(r.txn_id)),
+        RequestBody::TxnBegin(r) => Some(TxnReqKind::Begin(r.txn_id, shard)),
+        RequestBody::TxnCommit(r) => Some(TxnReqKind::Commit(r.txn_id, shard)),
+        RequestBody::TxnAbort(r) => Some(TxnReqKind::Abort(r.txn_id, shard)),
         _ => None,
     }
 }
 
-/// Map a dispatched txn op's shard result to the route-lifetime action, if any.
-///
-/// - A committed/aborted txn that the shard acked, or reports already gone
-///   (`TxnNotFound` / `TxnExpired`), is a confirmed terminal: demote the route.
-/// - A begin the shard *definitively* rejected (a client/logic error, not a
-///   transient infra failure) never opened: drop its optimistic route.
-/// - Every other failure (transient overload / internal / retrieval error, a
-///   shard disconnect) is left unreported so the route stays active for a retry.
+/// Every BEGIN settles an attempt. COMMIT and ABORT report confirmed terminals.
 fn classify_txn_route_outcome(
     kind: TxnReqKind,
     result: &Result<brain_ops::DispatchOutcome, DispatchError>,
 ) -> Option<TxnRouteOutcome> {
     match kind {
-        TxnReqKind::Commit(txn_id) | TxnReqKind::Abort(txn_id) => {
+        TxnReqKind::Commit(txn_id, shard) | TxnReqKind::Abort(txn_id, shard) => {
             let confirmed = match result {
                 Ok(_) => true,
                 Err(DispatchError::Op(e)) => matches!(
@@ -1158,19 +1213,19 @@ fn classify_txn_route_outcome(
             };
             confirmed.then_some(TxnRouteOutcome {
                 txn_id,
-                kind: TxnRouteOutcomeKind::ConfirmedTerminal,
+                kind: TxnRouteOutcomeKind::ConfirmedTerminal(shard),
             })
         }
-        TxnReqKind::Begin(txn_id) => match result {
-            // Begin succeeded: the route stays active for the txn's lifetime.
-            Ok(_) => None,
-            Err(e) if is_transient_dispatch_error(e) => None,
-            // Definitive rejection: the txn never opened — drop the route.
-            Err(_) => Some(TxnRouteOutcome {
-                txn_id,
-                kind: TxnRouteOutcomeKind::BeginRejected,
-            }),
-        },
+        TxnReqKind::Begin(txn_id, shard) => Some(TxnRouteOutcome {
+            txn_id,
+            kind: match result {
+                Ok(_) => TxnRouteOutcomeKind::BeginSucceeded(shard),
+                Err(e) if is_transient_dispatch_error(e) => {
+                    TxnRouteOutcomeKind::BeginUnconfirmed(shard)
+                }
+                Err(_) => TxnRouteOutcomeKind::BeginRejected,
+            },
+        }),
     }
 }
 
@@ -1179,6 +1234,7 @@ fn classify_txn_route_outcome(
 fn is_transient_dispatch_error(e: &DispatchError) -> bool {
     match e {
         DispatchError::ShardDisconnected => true,
+        DispatchError::Op(brain_ops::error::OpError::TxnStoreFull) => false,
         DispatchError::Op(op) => matches!(
             op.error_code(),
             brain_ops::error::ErrorCode::Overloaded
@@ -2228,7 +2284,11 @@ mod tests {
             assert!(router.begin(txn_id, (i % 8) as u16));
             // Confirmed terminal: the entry leaves the active tier and parks
             // in the bounded retry window.
-            router.confirm_terminated(&txn_id);
+            router.finish_begin(
+                &txn_id,
+                TxnRouteOutcomeKind::BeginUnconfirmed((i % 8) as u16),
+            );
+            router.confirm_terminated(&txn_id, (i % 8) as u16);
             assert!(
                 router.len() <= TERMINATED_TXN_ROUTE_WINDOW,
                 "router grew to {} entries at cycle {i} — should stay <= {}",
@@ -2241,11 +2301,7 @@ mod tests {
         assert_eq!(router.len(), TERMINATED_TXN_ROUTE_WINDOW);
     }
 
-    /// The active tier is bounded even when transactions never produce a client
-    /// terminal — an abandoned / expired txn that only ever gets a `TXN_BEGIN`.
-    /// A live route is never evicted to make room: once the tier is full, every
-    /// further begin is rejected, so the tier never exceeds the cap and the
-    /// order deque never accumulates stale ids without bound.
+    /// The active tier is capped even when transactions never produce a terminal.
     #[test]
     fn active_tier_bounded_across_abandoned_begins() {
         let mut router = TxnShardRouter::new();
@@ -2269,9 +2325,6 @@ mod tests {
         }
         assert_eq!(router.active.len(), ACTIVE_TXN_ROUTE_CAP);
         assert_eq!(router.terminated.len(), 0);
-        // Rejected begins never push onto the order deque, so it exactly tracks
-        // the live set here.
-        assert_eq!(router.active_order.len(), ACTIVE_TXN_ROUTE_CAP);
     }
 
     /// The active tier full of live routes rejects a *new* begin (never
@@ -2306,8 +2359,7 @@ mod tests {
         );
         assert_eq!(router.active.len(), ACTIVE_TXN_ROUTE_CAP);
 
-        // An idempotent re-begin of an already-active txn is still accepted: it
-        // updates the existing entry rather than growing the tier.
+        // A re-begin of an active txn can share its route slot.
         let mut existing = [0u8; 16];
         existing[..4].copy_from_slice(&0u32.to_le_bytes());
         assert!(
@@ -2404,21 +2456,509 @@ mod tests {
         }
     }
 
-    /// FIX (2): a definitively-rejected `TXN_BEGIN` drops its optimistic route
-    /// immediately (not only when the backstop cap reclaims it), and does not
-    /// leave a phantom entry in the retry window.
     #[test]
-    fn begin_rejected_drops_active_route() {
+    fn txn_route_begin_store_full_refusals_release_capacity() {
+        let topo = test_topology_shards(8);
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let begin_frame = |txn_id| {
+            let begin = RequestBody::TxnBegin(brain_protocol::envelope::request::TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 30,
+                act_as: None,
+            });
+            Frame::new(Opcode::TxnBegin.as_u16(), FLAG_EOS, 1, begin.encode())
+        };
+
+        for i in 0..ACTIVE_TXN_ROUTE_CAP {
+            let txn_id = (i as u128).to_le_bytes();
+            let Action::OpDispatch(op) = dispatch_frame(begin_frame(txn_id), &mut state, &topo)
+            else {
+                panic!("expected BEGIN dispatch at refusal {i}");
+            };
+            let outcome = classify_txn_route_outcome(
+                TxnReqKind::Begin(txn_id, op.target_shard),
+                &Err(DispatchError::Op(brain_ops::error::OpError::TxnStoreFull)),
+            )
+            .unwrap();
+            state.txn_shards.apply_outcome(outcome);
+            assert_eq!(state.txn_shards.len(), 0);
+        }
+
+        assert!(matches!(
+            dispatch_frame(begin_frame([0xff; 16]), &mut state, &topo),
+            Action::OpDispatch(_)
+        ));
+    }
+
+    #[test]
+    fn txn_route_begin_transient_error_retains_route_and_settles_attempt() {
+        for error in [
+            DispatchError::Op(brain_ops::error::OpError::Overloaded("busy".into())),
+            DispatchError::Op(brain_ops::error::OpError::RetrievalUnavailable(
+                "busy".into(),
+            )),
+            DispatchError::Op(brain_ops::error::OpError::Internal("fault".into())),
+            DispatchError::ShardDisconnected,
+        ] {
+            let mut router = TxnShardRouter::new();
+            let txn_id = [0x33; 16];
+            assert!(router.begin(txn_id, 4));
+            router.apply_outcome(
+                classify_txn_route_outcome(TxnReqKind::Begin(txn_id, 4), &Err(error)).unwrap(),
+            );
+            assert_eq!(router.active[&txn_id].pending_begins, 0);
+            assert!(router.begin(txn_id, 5));
+            router.reject_begin(&txn_id);
+            assert_eq!(router.route(&txn_id), Some(4));
+            assert_eq!(router.active[&txn_id].pending_begins, 0);
+        }
+    }
+
+    #[test]
+    fn txn_route_begin_same_id_success_survives_rejection_in_both_orders() {
+        for reject_first in [true, false] {
+            let mut router = TxnShardRouter::new();
+            let txn_id = [0x33; 16];
+            assert!(router.begin(txn_id, 4));
+            assert!(router.begin(txn_id, 5));
+            let rejected = classify_txn_route_outcome(
+                TxnReqKind::Begin(txn_id, 5),
+                &Err(DispatchError::Op(brain_ops::error::OpError::TxnStoreFull)),
+            )
+            .unwrap();
+            let succeeded = classify_txn_route_outcome(
+                TxnReqKind::Begin(txn_id, 4),
+                &Ok(brain_ops::DispatchOutcome::Single(ResponseBody::TxnBegin(
+                    brain_protocol::envelope::response::TxnBeginResponse {
+                        txn_id,
+                        timeout_seconds: 30,
+                        started_at_unix_nanos: 1,
+                    },
+                ))),
+            )
+            .unwrap();
+            let outcomes = if reject_first {
+                [rejected, succeeded]
+            } else {
+                [succeeded, rejected]
+            };
+            for outcome in outcomes {
+                router.apply_outcome(outcome);
+                assert!(router.route(&txn_id).is_some());
+            }
+            assert_eq!(router.route(&txn_id), Some(4));
+            assert_eq!(router.active[&txn_id].pending_begins, 0);
+        }
+    }
+
+    #[test]
+    fn txn_route_begin_cross_shard_success_survives_old_terminal_in_both_orders() {
+        use brain_protocol::envelope::{
+            request::{TxnAbortRequest, TxnBeginRequest, TxnCommitRequest},
+            response::{TxnAbortResponse, TxnBeginResponse, TxnCommitResponse},
+        };
+
+        let topo = test_topology_shards(8);
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let txn_id = [0x33; 16];
+        let begin = RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 30,
+            act_as: None,
+        });
+        let begin_succeeded = |shard| {
+            classify_txn_route_outcome(
+                txn_req_kind(&begin, shard).unwrap(),
+                &Ok(brain_ops::DispatchOutcome::Single(ResponseBody::TxnBegin(
+                    TxnBeginResponse {
+                        txn_id,
+                        timeout_seconds: 30,
+                        started_at_unix_nanos: 1,
+                    },
+                ))),
+            )
+            .unwrap()
+        };
+        let commit = RequestBody::TxnCommit(TxnCommitRequest { txn_id });
+        let abort = RequestBody::TxnAbort(TxnAbortRequest { txn_id });
+        for (opcode, request, response) in [
+            (
+                Opcode::TxnCommit,
+                &commit,
+                ResponseBody::TxnCommit(TxnCommitResponse {
+                    txn_id,
+                    committed_at_unix_nanos: 1,
+                    operations_applied: 0,
+                }),
+            ),
+            (
+                Opcode::TxnAbort,
+                &abort,
+                ResponseBody::TxnAbort(TxnAbortResponse {
+                    txn_id,
+                    operations_discarded: 0,
+                }),
+            ),
+        ] {
+            for terminal_first in [true, false] {
+                let mut state = establish(&topo, minted.secret_bytes.to_vec());
+                let dispatch_terminal =
+                    |state: &mut ConnState, opcode: Opcode, req: &RequestBody| {
+                        let frame = Frame::new(opcode.as_u16(), FLAG_EOS, 3, req.encode());
+                        let Action::OpDispatch(op) = dispatch_frame(frame, state, &topo) else {
+                            panic!("expected terminal dispatch");
+                        };
+                        op
+                    };
+                let confirmed_terminal = |op: &OpDispatch| {
+                    classify_txn_route_outcome(
+                        txn_req_kind(&op.req, op.target_shard).unwrap(),
+                        &Ok(brain_ops::DispatchOutcome::Single(response.clone())),
+                    )
+                    .unwrap()
+                };
+
+                assert!(state.txn_shards.begin(txn_id, 4));
+                state.txn_shards.apply_outcome(begin_succeeded(4));
+                let old_terminal = dispatch_terminal(&mut state, opcode, request);
+                assert_eq!(old_terminal.target_shard, 4);
+                assert!(state.txn_shards.begin(txn_id, 5));
+                let terminal = confirmed_terminal(&old_terminal);
+                let succeeded = begin_succeeded(5);
+                let outcomes = if terminal_first {
+                    [terminal, succeeded]
+                } else {
+                    [succeeded, terminal]
+                };
+                for outcome in outcomes {
+                    state.txn_shards.apply_outcome(outcome);
+                }
+
+                assert_eq!(state.txn_shards.route(&txn_id), Some(5));
+                assert!(state.txn_shards.active.contains_key(&txn_id));
+                assert_eq!(state.txn_shards.active[&txn_id].pending_begins, 0);
+                let next_commit = dispatch_terminal(&mut state, Opcode::TxnCommit, &commit);
+                let next_abort = dispatch_terminal(&mut state, Opcode::TxnAbort, &abort);
+                assert_eq!(next_commit.target_shard, 5);
+                assert_eq!(next_abort.target_shard, 5);
+
+                assert!(state.txn_shards.begin(txn_id, 5));
+                let current_terminal = match opcode {
+                    Opcode::TxnCommit => next_commit,
+                    Opcode::TxnAbort => next_abort,
+                    _ => unreachable!(),
+                };
+                state
+                    .txn_shards
+                    .apply_outcome(confirmed_terminal(&current_terminal));
+                state.txn_shards.apply_outcome(begin_succeeded(5));
+                assert!(!state.txn_shards.active.contains_key(&txn_id));
+                assert_eq!(state.txn_shards.terminated.get(&txn_id), Some(&5));
+                assert_eq!(
+                    dispatch_terminal(&mut state, opcode, request).target_shard,
+                    5
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn txn_route_begin_outcome_matrix_follows_latest_begin() {
+        use brain_ops::{error::OpError, DispatchOutcome};
+        use brain_protocol::envelope::{
+            request::{TxnAbortRequest, TxnBeginRequest, TxnCommitRequest},
+            response::{TxnAbortResponse, TxnBeginResponse, TxnCommitResponse},
+        };
+
+        #[derive(Clone, Copy, Debug)]
+        enum BeginResult {
+            Success,
+            Transient,
+            Drop,
+            Rejected,
+        }
+
+        let topo = test_topology_shards(8);
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let txn_id = [0x33; 16];
+        let begin = RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 30,
+            act_as: None,
+        });
+        let begin_success = || {
+            Ok(DispatchOutcome::Single(ResponseBody::TxnBegin(
+                TxnBeginResponse {
+                    txn_id,
+                    timeout_seconds: 30,
+                    started_at_unix_nanos: 1,
+                },
+            )))
+        };
+        let commit = RequestBody::TxnCommit(TxnCommitRequest { txn_id });
+        let abort = RequestBody::TxnAbort(TxnAbortRequest { txn_id });
+        let dispatch = |state: &mut ConnState, opcode: Opcode, req: &RequestBody, cell: &str| {
+            let frame = Frame::new(opcode.as_u16(), FLAG_EOS, 1, req.encode());
+            let Action::OpDispatch(op) = dispatch_frame(frame, state, &topo) else {
+                panic!("{cell}: expected transaction dispatch");
+            };
+            op
+        };
+        let dispatch_begin = |state: &mut ConnState, shard, cell: &str| {
+            let ConnPhase::Established { bound_shard, .. } = &mut state.phase else {
+                panic!("{cell}: expected established connection");
+            };
+            *bound_shard = shard;
+            let op = dispatch(state, Opcode::TxnBegin, &begin, cell);
+            assert_eq!(op.target_shard, shard, "{cell}: BEGIN target");
+            op
+        };
+        let classify = |op: &OpDispatch, result, cell: &str| {
+            let kind = txn_req_kind(&op.req, op.target_shard)
+                .unwrap_or_else(|| panic!("{cell}: expected transaction request"));
+            classify_txn_route_outcome(kind, &result)
+                .unwrap_or_else(|| panic!("{cell}: expected route outcome"))
+        };
+        let check_route = |state: &mut ConnState, shard: u16, active: bool, cell: &str| {
+            let router = &state.txn_shards;
+            let route = router.active.get(&txn_id);
+            assert_eq!(router.route(&txn_id), Some(shard), "{cell}: route");
+            assert_eq!(route.is_some(), active, "{cell}: active");
+            assert_eq!(
+                route.map_or(0, |route| route.pending_begins),
+                0,
+                "{cell}: pending BEGINs"
+            );
+            if !active {
+                assert_eq!(
+                    router.terminated.get(&txn_id),
+                    Some(&shard),
+                    "{cell}: replay"
+                );
+            }
+            let ConnPhase::Established { bound_shard, .. } = &mut state.phase else {
+                panic!("{cell}: expected established connection");
+            };
+            *bound_shard = 7;
+            for (opcode, request) in [(Opcode::TxnCommit, &commit), (Opcode::TxnAbort, &abort)] {
+                assert_eq!(
+                    dispatch(state, opcode, request, cell).target_shard,
+                    shard,
+                    "{cell}: next {opcode:?} target"
+                );
+            }
+        };
+
+        for (opcode, request, response) in [
+            (
+                Opcode::TxnCommit,
+                &commit,
+                ResponseBody::TxnCommit(TxnCommitResponse {
+                    txn_id,
+                    committed_at_unix_nanos: 1,
+                    operations_applied: 0,
+                }),
+            ),
+            (
+                Opcode::TxnAbort,
+                &abort,
+                ResponseBody::TxnAbort(TxnAbortResponse {
+                    txn_id,
+                    operations_discarded: 0,
+                }),
+            ),
+        ] {
+            for new_shard in [4, 5] {
+                for result in [
+                    BeginResult::Success,
+                    BeginResult::Transient,
+                    BeginResult::Drop,
+                    BeginResult::Rejected,
+                ] {
+                    for terminal_first in [true, false] {
+                        let cell = format!("{opcode:?}, BEGIN on {new_shard} {result:?}, terminal_first={terminal_first}");
+                        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+                        let old_begin = dispatch_begin(&mut state, 4, &cell);
+                        state.txn_shards.apply_outcome(classify(
+                            &old_begin,
+                            begin_success(),
+                            &cell,
+                        ));
+                        let old_terminal = dispatch(&mut state, opcode, request, &cell);
+                        assert_eq!(old_terminal.target_shard, 4, "{cell}: old terminal target");
+                        let new_begin = dispatch_begin(&mut state, new_shard, &cell);
+
+                        let terminal = || {
+                            classify(
+                                &old_terminal,
+                                Ok(DispatchOutcome::Single(response.clone())),
+                                &cell,
+                            )
+                        };
+                        if terminal_first {
+                            state.txn_shards.apply_outcome(terminal());
+                        }
+                        let outcome = match result {
+                            BeginResult::Success => classify(&new_begin, begin_success(), &cell),
+                            BeginResult::Transient => {
+                                classify(&new_begin, Err(DispatchError::ShardDisconnected), &cell)
+                            }
+                            BeginResult::Drop => {
+                                let (tx, rx) = flume::unbounded();
+                                run_op_dispatch(new_begin, Arc::new(Vec::new()), Some(tx)).await;
+                                let outcome = rx.try_recv().unwrap_or_else(|error| {
+                                    panic!("{cell}: expected drop outcome, got {error}")
+                                });
+                                assert!(rx.try_recv().is_err(), "{cell}: duplicate drop outcome");
+                                outcome
+                            }
+                            BeginResult::Rejected => classify(
+                                &new_begin,
+                                Err(DispatchError::Op(OpError::TxnStoreFull)),
+                                &cell,
+                            ),
+                        };
+                        state.txn_shards.apply_outcome(outcome);
+                        if !terminal_first {
+                            state.txn_shards.apply_outcome(terminal());
+                        }
+
+                        let active = new_shard == 5 && !matches!(result, BeginResult::Rejected);
+                        check_route(&mut state, if active { 5 } else { 4 }, active, &cell);
+                    }
+                }
+            }
+        }
+
+        let cell = "overlapping BEGINs with stale transient outcome";
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let old_begin = dispatch_begin(&mut state, 4, cell);
+        let new_begin = dispatch_begin(&mut state, 5, cell);
+        state
+            .txn_shards
+            .apply_outcome(classify(&new_begin, begin_success(), cell));
+        state.txn_shards.apply_outcome(classify(
+            &old_begin,
+            Err(DispatchError::ShardDisconnected),
+            cell,
+        ));
+        check_route(&mut state, 5, true, cell);
+    }
+
+    #[test]
+    fn txn_route_begin_local_rejection_releases_attempt_at_cap() {
+        let mut router = TxnShardRouter::new();
+        let txn_id = [0x33; 16];
+        for _ in 0..ACTIVE_TXN_ROUTE_CAP {
+            assert!(router.begin(txn_id, 4));
+        }
+        assert!(!router.begin(txn_id, 4));
+        for _ in 1..ACTIVE_TXN_ROUTE_CAP {
+            router.reject_begin(&txn_id);
+            assert_eq!(router.route(&txn_id), Some(4));
+        }
+        router.reject_begin(&txn_id);
+        assert_eq!(router.len(), 0);
+    }
+
+    #[test]
+    fn txn_route_begin_pending_rejection_settles_after_terminal_confirmation() {
         let mut router = TxnShardRouter::new();
         let txn_id = [0x33; 16];
         assert!(router.begin(txn_id, 4));
+        router.finish_begin(&txn_id, TxnRouteOutcomeKind::BeginSucceeded(4));
+        assert!(router.begin(txn_id, 5));
+
+        router.confirm_terminated(&txn_id, 4);
+        assert_eq!(router.active[&txn_id].pending_begins, 1);
+        router.reject_begin(&txn_id);
+        assert!(router.active.is_empty());
+        assert_eq!(router.terminated.get(&txn_id), Some(&4));
+    }
+
+    #[tokio::test]
+    async fn txn_route_begin_unreachable_shard_settles_attempt() {
+        let mut router = TxnShardRouter::new();
+        let txn_id = [0x33; 16];
+        assert!(router.begin(txn_id, 4));
+        let op = OpDispatch {
+            stream_id: 3,
+            req: RequestBody::TxnBegin(brain_protocol::envelope::request::TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 30,
+                act_as: None,
+            }),
+            target_shard: 4,
+            scope: test_scope(),
+            connection_id: [0u8; 16],
+            transport_confidential: true,
+            act_as: None,
+        };
+        let (tx, rx) = flume::unbounded();
+        let frames = run_op_dispatch(op, Arc::new(Vec::new()), Some(tx)).await;
+        let ResponseBody::Error(error) =
+            ResponseBody::decode(Opcode::Error, &frames[0].payload).unwrap()
+        else {
+            panic!("expected a shard-unavailable error");
+        };
+        assert_eq!(error.code, ErrorCodeWire::ShardUnavailable as u16);
+        router.apply_outcome(rx.try_recv().unwrap());
+        assert!(rx.try_recv().is_err());
         assert_eq!(router.route(&txn_id), Some(4));
-        router.apply_outcome(TxnRouteOutcome {
-            txn_id,
-            kind: TxnRouteOutcomeKind::BeginRejected,
-        });
-        assert_eq!(router.route(&txn_id), None);
-        assert_eq!(router.len(), 0);
+        assert_eq!(router.active[&txn_id].pending_begins, 0);
+    }
+
+    #[test]
+    fn txn_route_begin_store_full_matches_overloaded_wire_frame() {
+        use brain_ops::error::OpError;
+
+        let refused = error_frame_from_op_error(7, &OpError::TxnStoreFull);
+        let overloaded = error_frame_from_op_error(
+            7,
+            &OpError::Overloaded("transaction store capacity reached".into()),
+        );
+        assert_eq!(refused.encode(), overloaded.encode());
+        let ResponseBody::Error(error) =
+            ResponseBody::decode(Opcode::Error, &refused.payload).unwrap()
+        else {
+            panic!("expected an overload error");
+        };
+        assert_eq!(error.code, ErrorCodeWire::Overloaded as u16);
+        assert_eq!(error.retry_after_ms, Some(1000));
     }
 
     /// FIX (1): a still-active route survives the terminal churn of *other*
@@ -2441,7 +2981,8 @@ mod tests {
             txn_id[..4].copy_from_slice(&i.to_le_bytes());
             txn_id[15] = 0xBB; // keep distinct from `a`
             assert!(router.begin(txn_id, 6));
-            router.confirm_terminated(&txn_id);
+            router.finish_begin(&txn_id, TxnRouteOutcomeKind::BeginUnconfirmed(6));
+            router.confirm_terminated(&txn_id, 6);
         }
 
         // `a` was never confirmed terminal, so its route is still resolvable.
@@ -2462,7 +3003,8 @@ mod tests {
         let txn_id = [0x11; 16];
         assert!(router.begin(txn_id, 5));
         assert_eq!(router.route(&txn_id), Some(5));
-        router.confirm_terminated(&txn_id);
+        router.finish_begin(&txn_id, TxnRouteOutcomeKind::BeginUnconfirmed(5));
+        router.confirm_terminated(&txn_id, 5);
         // Retry after terminal still routes home (from the retry window).
         assert_eq!(router.route(&txn_id), Some(5));
         // But the entry no longer occupies the active tier.
@@ -2480,7 +3022,8 @@ mod tests {
             let mut txn_id = [0u8; 16];
             txn_id[..4].copy_from_slice(&i.to_le_bytes());
             assert!(router.begin(txn_id, 3));
-            router.confirm_terminated(&txn_id);
+            router.finish_begin(&txn_id, TxnRouteOutcomeKind::BeginUnconfirmed(3));
+            router.confirm_terminated(&txn_id, 3);
         }
         // The very first txn was evicted; the last remains.
         let mut first = [0u8; 16];
@@ -2614,10 +3157,14 @@ mod tests {
             "the commit dispatch must not demote the route into the retry window"
         );
 
+        let shard = state.txn_shards.route(&txn_id).unwrap();
+        state
+            .txn_shards
+            .finish_begin(&txn_id, TxnRouteOutcomeKind::BeginUnconfirmed(shard));
         // Only the confirmed terminal (reported by the per-op task) demotes it.
         state.txn_shards.apply_outcome(TxnRouteOutcome {
             txn_id,
-            kind: TxnRouteOutcomeKind::ConfirmedTerminal,
+            kind: TxnRouteOutcomeKind::ConfirmedTerminal(shard),
         });
         assert!(!state.txn_shards.active.contains_key(&txn_id));
         assert!(
@@ -2657,7 +3204,7 @@ mod tests {
     #[test]
     fn classify_commit_success_confirms_terminal() {
         let out = classify_txn_route_outcome(
-            TxnReqKind::Commit([1u8; 16]),
+            TxnReqKind::Commit([1u8; 16], 4),
             &Ok(brain_ops::DispatchOutcome::Single(ResponseBody::TxnCommit(
                 brain_protocol::envelope::response::TxnCommitResponse {
                     txn_id: [1u8; 16],
@@ -2669,7 +3216,7 @@ mod tests {
         assert!(matches!(
             out,
             Some(TxnRouteOutcome {
-                kind: TxnRouteOutcomeKind::ConfirmedTerminal,
+                kind: TxnRouteOutcomeKind::ConfirmedTerminal(4),
                 ..
             })
         ));
@@ -2678,14 +3225,14 @@ mod tests {
     #[test]
     fn classify_commit_transient_failure_keeps_route() {
         let out = classify_txn_route_outcome(
-            TxnReqKind::Commit([1u8; 16]),
+            TxnReqKind::Commit([1u8; 16], 4),
             &Err(DispatchError::Op(brain_ops::error::OpError::Overloaded(
                 "shedding".into(),
             ))),
         );
         assert!(out.is_none(), "an overloaded shard is a transient failure");
         let out = classify_txn_route_outcome(
-            TxnReqKind::Abort([1u8; 16]),
+            TxnReqKind::Abort([1u8; 16], 4),
             &Err(DispatchError::ShardDisconnected),
         );
         assert!(out.is_none(), "a disconnect is a transient failure");
@@ -2698,14 +3245,14 @@ mod tests {
             brain_ops::error::OpError::TxnExpired,
         ] {
             let out = classify_txn_route_outcome(
-                TxnReqKind::Commit([1u8; 16]),
+                TxnReqKind::Commit([1u8; 16], 4),
                 &Err(DispatchError::Op(e)),
             );
             assert!(
                 matches!(
                     out,
                     Some(TxnRouteOutcome {
-                        kind: TxnRouteOutcomeKind::ConfirmedTerminal,
+                        kind: TxnRouteOutcomeKind::ConfirmedTerminal(4),
                         ..
                     })
                 ),
@@ -2718,7 +3265,7 @@ mod tests {
     fn classify_begin_rejection_vs_transient_vs_success() {
         // Definitive rejection (idempotency conflict) drops the route.
         let out = classify_txn_route_outcome(
-            TxnReqKind::Begin([1u8; 16]),
+            TxnReqKind::Begin([1u8; 16], 4),
             &Err(DispatchError::Op(brain_ops::error::OpError::Conflict(
                 "dup".into(),
             ))),
@@ -2732,15 +3279,21 @@ mod tests {
         ));
         // Transient begin failure keeps the optimistic route.
         let out = classify_txn_route_outcome(
-            TxnReqKind::Begin([1u8; 16]),
+            TxnReqKind::Begin([1u8; 16], 4),
             &Err(DispatchError::Op(brain_ops::error::OpError::Overloaded(
                 "busy".into(),
             ))),
         );
-        assert!(out.is_none());
+        assert!(matches!(
+            out,
+            Some(TxnRouteOutcome {
+                kind: TxnRouteOutcomeKind::BeginUnconfirmed(4),
+                ..
+            })
+        ));
         // Successful begin keeps the route active for the txn's lifetime.
         let out = classify_txn_route_outcome(
-            TxnReqKind::Begin([1u8; 16]),
+            TxnReqKind::Begin([1u8; 16], 4),
             &Ok(brain_ops::DispatchOutcome::Single(ResponseBody::TxnBegin(
                 brain_protocol::envelope::response::TxnBeginResponse {
                     txn_id: [1u8; 16],
@@ -2749,7 +3302,13 @@ mod tests {
                 },
             ))),
         );
-        assert!(out.is_none());
+        assert!(matches!(
+            out,
+            Some(TxnRouteOutcome {
+                kind: TxnRouteOutcomeKind::BeginSucceeded(4),
+                ..
+            })
+        ));
     }
 
     /// A corrupt row has no useful retry delay: the wire category must tell
