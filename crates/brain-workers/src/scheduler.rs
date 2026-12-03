@@ -11,6 +11,7 @@
 //! soft budget. Tasks still alive after the budget
 //! are cancelled (Glommio `Task::cancel`). Workers then drain blocking jobs.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brain_ops::OpsContext;
 use futures_lite::FutureExt;
+use futures_util::future::{join_all, FutureExt as UtilFutureExt};
 use glommio::timer::sleep;
 use glommio::{Latency, Shares, Task, TaskQueueHandle};
 use tracing::{debug, error, info, warn, Instrument};
@@ -70,6 +72,82 @@ pub struct WorkerHandle {
     pub controls: Arc<WorkerControls>,
     task: Task<()>,
     worker: Rc<dyn Worker>,
+    cycle_in_flight: Rc<Cell<bool>>,
+}
+
+impl WorkerHandle {
+    async fn join_with_budget(
+        self,
+        deadline: impl std::future::Future<Output = ()>,
+    ) -> JoinOutcome {
+        let Self {
+            name,
+            mut task,
+            cycle_in_flight,
+            ..
+        } = self;
+        let join = async {
+            Pin::new(&mut task).await;
+            JoinOutcome::Joined
+        };
+        let timeout = async {
+            deadline.await;
+            let cancelled = if cycle_in_flight.get() {
+                Cancelled::MidCycle
+            } else {
+                Cancelled::Idle
+            };
+            JoinOutcome::Cancelled(cancelled)
+        };
+        let outcome = join.or(timeout).await;
+        match &outcome {
+            JoinOutcome::Joined => debug!(worker = name, "worker exited cleanly"),
+            JoinOutcome::Cancelled(cancelled) => {
+                cancelled.log(name);
+                task.cancel().await;
+            }
+        }
+        outcome
+    }
+}
+
+enum JoinOutcome {
+    Joined,
+    Cancelled(Cancelled),
+}
+
+enum Cancelled {
+    Idle,
+    MidCycle,
+}
+
+impl Cancelled {
+    fn log(&self, name: &'static str) {
+        match self {
+            Self::Idle => debug!(worker = name, "shutdown timed out; cancelling idle worker"),
+            Self::MidCycle => warn!(worker = name, "shutdown timed out; cancelling worker cycle"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ShutdownSummary {
+    joined: usize,
+    cancelled_idle: usize,
+    cancelled_mid_cycle: usize,
+    elapsed_ms: u64,
+}
+
+impl ShutdownSummary {
+    fn log(&self) {
+        info!(
+            workers_joined = self.joined,
+            cancelled_idle = self.cancelled_idle,
+            cancelled_mid_cycle = self.cancelled_mid_cycle,
+            elapsed_ms = self.elapsed_ms,
+            "scheduler shutdown complete"
+        );
+    }
 }
 
 /// each shard owns one scheduler, living on the shard's single Glommio
@@ -166,8 +244,16 @@ impl WorkerScheduler {
             shutdown: self.shutdown.clone(),
         };
         let queue = self.background_queue();
+        let cycle_in_flight = Rc::new(Cell::new(false));
         let task = glommio::spawn_local_into(
-            worker_loop(worker.clone(), ctx, metrics.clone(), controls.clone()).in_current_span(),
+            worker_loop(
+                worker.clone(),
+                ctx,
+                metrics.clone(),
+                controls.clone(),
+                cycle_in_flight.clone(),
+            )
+            .in_current_span(),
             queue,
         )
         .expect("invariant: the worker task queue was created on this executor");
@@ -181,6 +267,7 @@ impl WorkerScheduler {
                 controls,
                 task,
                 worker,
+                cycle_in_flight,
             },
         );
         debug!(worker = name, ?kind, "worker registered");
@@ -297,16 +384,17 @@ impl WorkerScheduler {
     }
 
     /// Join or cancel worker cycles, then drain any outstanding jobs.
-    /// Returns false if any worker cycle had to be cancelled.
+    /// Returns false if any worker task had to be cancelled.
     pub async fn shutdown(self) -> Result<bool, WorkerError> {
-        self.shutdown_with_budget(SHUTDOWN_DRAIN_BUDGET).await
+        let summary = self.shutdown_with_budget(SHUTDOWN_DRAIN_BUDGET).await;
+        Ok(summary.cancelled_idle == 0 && summary.cancelled_mid_cycle == 0)
     }
 
-    async fn shutdown_with_budget(self, budget: Duration) -> Result<bool, WorkerError> {
+    async fn shutdown_with_budget(self, budget: Duration) -> ShutdownSummary {
         let WorkerScheduler {
             handles, shutdown, ..
         } = self;
-        let count = handles.len();
+        let start = Instant::now();
         shutdown.store(true, Ordering::Relaxed);
 
         // Kick every worker's wake channel so a loop parked on
@@ -323,46 +411,24 @@ impl WorkerScheduler {
             .values()
             .map(|handle| handle.worker.clone())
             .collect();
-        let drain_start = Instant::now();
-        let mut drained = true;
-        for (name, handle) in handles {
-            let remaining = budget.saturating_sub(drain_start.elapsed());
-            if remaining.is_zero() {
-                drained = false;
-                warn!(
-                    worker = name,
-                    "shutdown drain budget exhausted; cancelling task"
-                );
-                handle.task.cancel().await;
-                continue;
-            }
-            // Give the worker `remaining` to return on its own, then
-            // cancel it. Racing the task-join against a timer must not
-            // *drop* the still-running `Task` on timeout: a dropped
-            // Glommio `Task` detaches and keeps running, and a live
-            // detached task prevents the executor from terminating (the
-            // shard's join would then hang until the outer budget). So
-            // on timeout we keep the handle and `cancel()` it — matching
-            // this method's contract that alive tasks are cancelled.
-            //
-            // `Task` is `Unpin`, so `Pin::new(&mut task)` only *borrows*
-            // it for the race; once the race resolves the borrow ends and
-            // `task` is ours again to cancel.
-            let mut task = handle.task;
-            let join = async {
-                Pin::new(&mut task).await;
-                false
-            };
-            let timed_out = async {
+        let deadline = UtilFutureExt::shared(async {
+            let remaining = budget.saturating_sub(start.elapsed());
+            if !remaining.is_zero() {
                 sleep(remaining).await;
-                true
-            };
-            if join.or(timed_out).await {
-                drained = false;
-                warn!(worker = name, "shutdown drain timed out; cancelling task");
-                task.cancel().await;
-            } else {
-                debug!(worker = name, "worker exited cleanly");
+            }
+        });
+        let outcomes = join_all(
+            handles
+                .into_values()
+                .map(|handle| handle.join_with_budget(deadline.clone())),
+        )
+        .await;
+        let mut summary = ShutdownSummary::default();
+        for outcome in outcomes {
+            match outcome {
+                JoinOutcome::Joined => summary.joined += 1,
+                JoinOutcome::Cancelled(Cancelled::Idle) => summary.cancelled_idle += 1,
+                JoinOutcome::Cancelled(Cancelled::MidCycle) => summary.cancelled_mid_cycle += 1,
             }
         }
         // Blocking jobs can outlive the cancelled cycle that submitted them.
@@ -372,8 +438,9 @@ impl WorkerScheduler {
             let drain_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             debug!(worker = worker.name(), drain_ms, "worker drained");
         }
-        debug!(workers = count, drained, "scheduler shutdown complete");
-        Ok(drained)
+        summary.elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        summary.log();
+        summary
     }
 }
 
@@ -407,6 +474,7 @@ async fn worker_loop(
     ctx: WorkerContext,
     metrics: Arc<WorkerMetrics>,
     controls: Arc<WorkerControls>,
+    cycle_in_flight: Rc<Cell<bool>>,
 ) {
     let name = worker.name();
     let cfg = worker.config();
@@ -486,7 +554,9 @@ async fn worker_loop(
                     CycleWake::Notified => worker.run_notified_work(&ctx).await,
                 }
             });
-            let outcome = futures_util::future::FutureExt::catch_unwind(cycle).await;
+            cycle_in_flight.set(true);
+            let outcome = UtilFutureExt::catch_unwind(cycle).await;
+            cycle_in_flight.set(false);
             // `last_run` tracks the last *attempted* cycle, updated on
             // every arm (Ok / Err / caught-panic). A worker that errors or
             // panics every tick is still running — freezing `last_run` to
@@ -586,7 +656,6 @@ fn now_unix_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::future::Future;
 
     use brain_core::MemoryId;
@@ -704,7 +773,77 @@ mod tests {
                     .await
                     .is_none());
                 release.try_send(()).unwrap();
-                assert!(!shutdown.await.unwrap());
+                assert_eq!(shutdown.await.cancelled_mid_cycle, 1);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn shutdown_joins_responsive_workers_within_the_shared_budget() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let root = tempfile::tempdir().unwrap();
+                let fixture =
+                    crate::test_support::shard_fixture(root.path(), Arc::new(UnusedDispatcher));
+                let ops = Rc::new(brain_ops::test_support::ops_context_for_tests(
+                    fixture.executor,
+                    root.path(),
+                ));
+                let (started, running) = flume::bounded(1);
+                let (drain_started, _draining) = flume::bounded(1);
+                let (release, release_drain) = flume::bounded(1);
+                release.try_send(()).unwrap();
+                let mut scheduler = WorkerScheduler::new();
+                scheduler
+                    .register(
+                        Rc::new(CancelledWorker {
+                            started,
+                            dropped: Cell::new(false),
+                            drain_started,
+                            release_drain,
+                        }),
+                        ops.clone(),
+                    )
+                    .unwrap();
+                let responsive_worker = || {
+                    let (index, _) = SharedHnsw::new_with_pending_capacity(
+                        IndexParams::default_v1(),
+                        PendingCapacity::new(3).unwrap(),
+                    )
+                    .unwrap();
+                    Rc::new(PendingCountWorker {
+                        index,
+                        enabled: false,
+                        attempts: Cell::new(0),
+                        completed: flume::bounded(1).0,
+                    })
+                };
+                scheduler
+                    .register(responsive_worker(), ops.clone())
+                    .unwrap();
+                running.recv_async().await.unwrap();
+                let budget = Duration::from_millis(50);
+                let summary = scheduler
+                    .shutdown_with_budget(budget)
+                    .or(async {
+                        sleep(Duration::from_secs(1)).await;
+                        panic!("shutdown exceeded the shared budget and scheduling allowance");
+                    })
+                    .await;
+                assert_eq!(summary.joined, 1);
+                assert_eq!(summary.cancelled_mid_cycle, 1);
+                assert_eq!(summary.cancelled_idle, 0);
+                let elapsed = Duration::from_millis(summary.elapsed_ms);
+                assert!(elapsed >= budget);
+                assert!(elapsed < Duration::from_secs(1));
+
+                let mut scheduler = WorkerScheduler::new();
+                scheduler.register(responsive_worker(), ops).unwrap();
+                let summary = scheduler.shutdown_with_budget(Duration::ZERO).await;
+                assert_eq!(summary.cancelled_idle, 1);
+                assert_eq!(summary.cancelled_mid_cycle, 0);
             })
             .unwrap()
             .join()
