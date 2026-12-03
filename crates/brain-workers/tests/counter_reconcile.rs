@@ -208,13 +208,15 @@ fn over_counted_in_is_fixed() {
     glommio_run(|| async {
         let fix = build_fixture();
         let a = seed_memory_with_counts(&fix.metadata, 1, 0, 0);
-        let b = seed_memory_with_counts(&fix.metadata, 2, 0, 5); // claims 5 in, has 1
+        let b = seed_memory_with_counts(&fix.metadata, 2, 0, 5);
+        let c = seed_memory_with_counts(&fix.metadata, 3, 0, 0);
         seed_edge_raw(&fix.metadata, a, EdgeKind::FollowedBy, b);
+        seed_edge_raw(&fix.metadata, c, EdgeKind::FollowedBy, b);
 
         let worker = CounterReconcileWorker::new().with_config(batchy_config(100));
         let fixed = run_one(&worker, fix.ctx).await.unwrap();
         assert!(fixed >= 1);
-        assert_eq!(read_counts(&fix.metadata, b).1, 1);
+        assert_eq!(read_counts(&fix.metadata, b).1, 2);
     });
 }
 

@@ -205,7 +205,7 @@ impl WorkerConfig {
             WorkerKind::SlotReclamation => (true, Duration::from_secs(600), 1_000, 5_000),
             WorkerKind::WalRetention => (true, Duration::from_secs(60), 100, 2_000),
             WorkerKind::EdgeScrub => (true, Duration::from_secs(1800), 5_000, 5_000),
-            WorkerKind::CounterReconcile => (true, Duration::from_secs(3600), 1, 30_000),
+            WorkerKind::CounterReconcile => (true, Duration::from_secs(3600), 43_000, 30_000),
             WorkerKind::Statistics => (true, Duration::from_secs(300), 1, 5_000),
             WorkerKind::EmbedderCacheEvict => (true, Duration::from_secs(60), 5_000, 2_000),
             // On by default: an hourly snapshot bounds the next restart's
