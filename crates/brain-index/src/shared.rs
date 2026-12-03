@@ -1705,6 +1705,120 @@ mod tests {
         v
     }
 
+    #[test]
+    fn recall_at_10_survives_count_publication() {
+        const CAPACITY: usize = 96;
+        const QUERY_COUNT: usize = 100;
+        const K: usize = 10;
+        const SEARCH_WIDTH: usize = 64;
+        const RECALL_FLOOR: f64 = 0.95;
+        const MAX_RECALL_DROP: f64 = 0.05;
+
+        let (reader, mut writer) = with_test_capacity(CAPACITY);
+        let count_demand = reader.pending_count_receiver();
+        assert_eq!(count_demand.try_recv(), Err(flume::TryRecvError::Empty));
+        let epoch_before = reader.epoch();
+
+        let corpus: Vec<_> = (1..=CAPACITY + 1)
+            .map(|seed| (mid(seed as u8), unit_vec(seed as u64)))
+            .collect();
+        for (position, (_, vector)) in corpus.iter().enumerate() {
+            assert!(
+                corpus[..position].iter().all(|(_, other)| vector != other),
+                "duplicate corpus vector at position {position}"
+            );
+        }
+        let (overflow, published_corpus) = corpus.split_last().unwrap();
+        for (id, vector) in published_corpus {
+            writer.insert(*id, vector).unwrap();
+        }
+        assert_eq!(reader.pending_len(), CAPACITY);
+        assert_eq!(reader.epoch(), epoch_before);
+
+        let queries: Vec<_> = (10_000..10_000 + QUERY_COUNT as u64)
+            .map(unit_vec)
+            .collect();
+        let cosine = |a: &[f32; VECTOR_DIM], b: &[f32; VECTOR_DIM]| {
+            let (mut dot_product, mut norm_a, mut norm_b) = (0.0, 0.0, 0.0);
+            for (&a, &b) in a.iter().zip(b) {
+                let (a, b) = (f64::from(a), f64::from(b));
+                dot_product += a * b;
+                norm_a += a * a;
+                norm_b += b * b;
+            }
+            dot_product / (norm_a * norm_b).sqrt()
+        };
+        let exact_top_k: Vec<Vec<MemoryId>> = queries
+            .iter()
+            .map(|query| {
+                let mut ranked: Vec<_> = published_corpus
+                    .iter()
+                    .map(|(id, vector)| (*id, cosine(query, vector)))
+                    .collect();
+                ranked.sort_unstable_by(|(id_a, score_a), (id_b, score_b)| {
+                    score_b
+                        .total_cmp(score_a)
+                        .then_with(|| id_a.raw().cmp(&id_b.raw()))
+                });
+                ranked.into_iter().take(K).map(|(id, _)| id).collect()
+            })
+            .collect();
+
+        let recall = || {
+            let matches: usize = queries
+                .iter()
+                .zip(&exact_top_k)
+                .map(|(query, exact_ids)| {
+                    let hits = reader.search_active(query, K, Some(SEARCH_WIDTH));
+                    exact_ids
+                        .iter()
+                        .filter(|expected| hits.iter().any(|(id, _)| id == *expected))
+                        .count()
+                })
+                .sum();
+            matches as f64 / (QUERY_COUNT * K) as f64
+        };
+        let before = recall();
+
+        count_demand
+            .try_recv()
+            .expect("committed inserts must signal count publication");
+        let publication = reader
+            .try_begin_count_publication()
+            .expect("count publication lease must be available")
+            .expect("committed entries must warrant count publication");
+        let mut vectors = Vec::new();
+        publication.fold_pending_into(&mut vectors);
+        vectors.sort_unstable_by_key(|(id, _)| id.raw());
+        let (index, _) = crate::rebuild::rebuild_impl(reader.params(), vectors).unwrap();
+        let report = publication
+            .prepare(index)
+            .publish()
+            .ok()
+            .expect("count publication must install the replacement graph");
+        assert_eq!(report.entries_flushed, CAPACITY);
+        assert_eq!(report.main_len_after, CAPACITY);
+        assert_eq!(report.new_epoch, epoch_before + 1);
+        assert_eq!(reader.epoch(), report.new_epoch);
+        assert_eq!(reader.pending_len(), 0);
+
+        let after = recall();
+        println!(
+            "recall@{K} over {QUERY_COUNT} queries: before={before:.3}, after={after:.3}, \
+             floor={RECALL_FLOOR:.2}, max_drop={MAX_RECALL_DROP:.2}"
+        );
+        writer.insert(overflow.0, &overflow.1).unwrap();
+        assert_eq!(reader.pending_len(), 1);
+        assert!(reader.contains(overflow.0));
+
+        assert_eq!(before, 1.0, "pending recall@{K}: before={before:.3}");
+        assert!(
+            after >= RECALL_FLOOR && after + MAX_RECALL_DROP >= before,
+            "recall@{K}: before={before:.3}, after={after:.3}, \
+             floor={RECALL_FLOOR:.2}, max_drop={MAX_RECALL_DROP:.2}"
+        );
+    }
+
     fn fixture_with_writes(n: usize) -> (SharedHnsw, Writer, Vec<MemoryId>) {
         let (shared, mut writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let mut ids = Vec::with_capacity(n);
