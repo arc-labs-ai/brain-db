@@ -131,6 +131,16 @@ impl HypeGenOutcome {
     }
 }
 
+async fn prepare_hype<F: std::future::Future>(
+    ctx: Option<&crate::context::WorkerContext>,
+    work: F,
+) -> Option<F::Output> {
+    match ctx {
+        Some(ctx) => ctx.until_shutdown(work).await,
+        None => Some(work.await),
+    }
+}
+
 impl HypeGenerator {
     pub fn new(
         resolver: Arc<dyn LlmCredentialResolver>,
@@ -174,9 +184,10 @@ impl HypeGenerator {
         memory_id: MemoryId,
         text: &str,
         neighborhood: &str,
-    ) -> HypeGenOutcome {
+        ctx: Option<&crate::context::WorkerContext>,
+    ) -> Option<HypeGenOutcome> {
         if text.trim().is_empty() {
-            return HypeGenOutcome::default();
+            return Some(HypeGenOutcome::default());
         }
         let store = match self.stores.get(memory_id.namespace()) {
             Ok(store) => store,
@@ -187,24 +198,26 @@ impl HypeGenerator {
                     %error,
                     "HyPE could not open the owning namespace's store; skipping",
                 );
-                return HypeGenOutcome {
+                return Some(HypeGenOutcome {
                     questions_written: 0,
                     cost_micro_usd: 0,
                     failure: Some(format!("hype namespace store unopenable: {error}")),
-                };
+                });
             }
         };
 
-        let (questions, cost_micro) = match self
-            .questions_for(
+        let (questions, cost_micro) = match prepare_hype(
+            ctx,
+            self.questions_for(
                 &store,
                 memory_id,
                 namespace,
                 text,
                 neighborhood,
                 llm_spend_stage::HYPE_GENERATE,
-            )
-            .await
+            ),
+        )
+        .await?
         {
             Ok(qs) => qs,
             Err(e) => {
@@ -215,11 +228,11 @@ impl HypeGenerator {
                     cost_micro_usd = e.cost_micro_usd,
                     "HyPE question generation failed; skipping",
                 );
-                return HypeGenOutcome {
+                return Some(HypeGenOutcome {
                     failure: Some(e.reason),
                     cost_micro_usd: e.cost_micro_usd,
                     questions_written: 0,
-                };
+                });
             }
         };
         let nbhd_hash = input_hash(text, neighborhood);
@@ -236,23 +249,24 @@ impl HypeGenerator {
                     "HyPE could not record an answered-but-empty generation",
                 );
             }
-            return HypeGenOutcome {
+            return Some(HypeGenOutcome {
                 questions_written: 0,
                 cost_micro_usd: cost_micro,
                 failure: None,
-            };
+            });
         }
 
         // Embed every question with the query transform — at read time the
         // user query is embedded the same way, so question↔query cosine
         // is in-distribution.
-        let vectors = embed_questions(&self.embedder, memory_id, &questions).await;
+        let vectors =
+            prepare_hype(ctx, embed_questions(&self.embedder, memory_id, &questions)).await?;
         if vectors.is_empty() {
-            return HypeGenOutcome {
+            return Some(HypeGenOutcome {
                 questions_written: 0,
                 cost_micro_usd: cost_micro,
                 failure: None,
-            };
+            });
         }
 
         // Persist first (durable source of truth), then publish to the
@@ -269,13 +283,13 @@ impl HypeGenerator {
                     error = %e,
                     "HyPE vector persist failed; not indexing",
                 );
-                return HypeGenOutcome {
+                return Some(HypeGenOutcome {
                     questions_written: 0,
                     cost_micro_usd: cost_micro,
                     // Questions were generated and then lost. That is a
                     // failure, not an absence.
                     failure: Some(format!("hype vector persist failed: {e}")),
-                };
+                });
             }
         }
         {
@@ -342,11 +356,11 @@ impl HypeGenerator {
             }
         }
 
-        HypeGenOutcome {
+        Some(HypeGenOutcome {
             questions_written: vectors.len(),
             cost_micro_usd: cost_micro,
             failure,
-        }
+        })
     }
 
     /// Regenerate a memory's HyPE questions when its typed-graph neighborhood
@@ -368,9 +382,10 @@ impl HypeGenerator {
         memory_id: MemoryId,
         text: &str,
         neighborhood: &str,
-    ) -> HypeGenOutcome {
+        ctx: Option<&crate::context::WorkerContext>,
+    ) -> Option<HypeGenOutcome> {
         if text.trim().is_empty() || neighborhood.trim().is_empty() {
-            return HypeGenOutcome::default();
+            return Some(HypeGenOutcome::default());
         }
         let store = match self.stores.get(memory_id.namespace()) {
             Ok(store) => store,
@@ -381,11 +396,11 @@ impl HypeGenerator {
                     %error,
                     "HyPE refresh could not open the owning namespace's store; skipping",
                 );
-                return HypeGenOutcome {
+                return Some(HypeGenOutcome {
                     questions_written: 0,
                     cost_micro_usd: 0,
                     failure: Some(format!("hype namespace store unopenable: {error}")),
-                };
+                });
             }
         };
         let nbhd_hash = input_hash(text, neighborhood);
@@ -401,21 +416,23 @@ impl HypeGenerator {
         if let Some(aids) = store.aids() {
             if let Ok(rtxn) = aids.read_txn() {
                 if hype_generation_is_current(&rtxn, memory_id, nbhd_hash).unwrap_or(false) {
-                    return HypeGenOutcome::default();
+                    return Some(HypeGenOutcome::default());
                 }
             }
         }
 
-        let (questions, cost_micro) = match self
-            .questions_for(
+        let (questions, cost_micro) = match prepare_hype(
+            ctx,
+            self.questions_for(
                 &store,
                 memory_id,
                 namespace,
                 text,
                 neighborhood,
                 llm_spend_stage::HYPE_REFRESH,
-            )
-            .await
+            ),
+        )
+        .await?
         {
             Ok(qs) => qs,
             Err(e) => {
@@ -426,11 +443,11 @@ impl HypeGenerator {
                     cost_micro_usd = e.cost_micro_usd,
                     "HyPE refresh generation failed; keeping prior questions",
                 );
-                return HypeGenOutcome {
+                return Some(HypeGenOutcome {
                     failure: Some(e.reason),
                     cost_micro_usd: e.cost_micro_usd,
                     questions_written: 0,
-                };
+                });
             }
         };
         if questions.is_empty() {
@@ -446,20 +463,21 @@ impl HypeGenerator {
                     "HyPE could not record an answered-but-empty refresh",
                 );
             }
-            return HypeGenOutcome {
+            return Some(HypeGenOutcome {
                 questions_written: 0,
                 cost_micro_usd: cost_micro,
                 failure: None,
-            };
+            });
         }
 
-        let vectors = embed_questions(&self.embedder, memory_id, &questions).await;
+        let vectors =
+            prepare_hype(ctx, embed_questions(&self.embedder, memory_id, &questions)).await?;
         if vectors.is_empty() {
-            return HypeGenOutcome {
+            return Some(HypeGenOutcome {
                 questions_written: 0,
                 cost_micro_usd: cost_micro,
                 failure: None,
-            };
+            });
         }
 
         // Replace prior rows (delete-then-put) and advance the stored hash in
@@ -473,11 +491,11 @@ impl HypeGenerator {
                     error = %e,
                     "HyPE refresh persist failed; not reindexing",
                 );
-                return HypeGenOutcome {
+                return Some(HypeGenOutcome {
                     questions_written: 0,
                     cost_micro_usd: cost_micro,
                     failure: Some(format!("hype refresh vector persist failed: {e}")),
-                };
+                });
             }
         }
         self.index.write().refresh_memory(memory_id, &vectors);
@@ -534,11 +552,11 @@ impl HypeGenerator {
             }
         }
 
-        HypeGenOutcome {
+        Some(HypeGenOutcome {
             questions_written: vectors.len(),
             cost_micro_usd: cost_micro,
             failure,
-        }
+        })
     }
 
     /// Persist all question vectors for a memory in one write transaction,
@@ -1190,8 +1208,9 @@ mod tests {
         let text = "Caroline moved to Lisbon in 2019.";
 
         let served = generator
-            .generate_for("support_copilot", memory_id, text, "facts")
-            .await;
+            .generate_for("support_copilot", memory_id, text, "facts", None)
+            .await
+            .unwrap();
         assert!(
             !served.failed(),
             "the tenant's own namespace resolves the tenant's credential: {:?}",
@@ -1200,8 +1219,15 @@ mod tests {
         assert!(served.questions_written > 0);
 
         let refused = generator
-            .generate_for("brain", MemoryId::from_be_bytes([32; 16]), text, "facts")
-            .await;
+            .generate_for(
+                "brain",
+                MemoryId::from_be_bytes([32; 16]),
+                text,
+                "facts",
+                None,
+            )
+            .await
+            .unwrap();
         let reason = refused
             .failure
             .expect("the system namespace holds no credential");
@@ -1293,8 +1319,15 @@ mod tests {
         seed_memory_naming_a_subject(&metadata, memory_id);
 
         let outcome = generator
-            .generate_for("ns-test", memory_id, "A memory with a question.", "facts")
-            .await;
+            .generate_for(
+                "ns-test",
+                memory_id,
+                "A memory with a question.",
+                "facts",
+                None,
+            )
+            .await
+            .unwrap();
         assert_ne!(outcome.questions_written, 0);
 
         let sealed_rows = {
@@ -1329,8 +1362,15 @@ mod tests {
         seed_invalid_memory_kind(&metadata, memory_id);
 
         let _ = generator
-            .generate_for("ns-test", memory_id, "A memory with a question.", "facts")
-            .await;
+            .generate_for(
+                "ns-test",
+                memory_id,
+                "A memory with a question.",
+                "facts",
+                None,
+            )
+            .await
+            .unwrap();
 
         let db = generator.cache.lock();
         let rtxn = db.read_txn().unwrap();
@@ -1448,8 +1488,9 @@ mod tests {
         drop(rtxn);
 
         let outcome = generator
-            .generate_for("ns-test", memory_id, text, neighborhood)
-            .await;
+            .generate_for("ns-test", memory_id, text, neighborhood, None)
+            .await
+            .unwrap();
         assert_eq!(outcome.questions_written, 0);
         assert!(
             outcome.failure.is_none(),
@@ -1480,8 +1521,9 @@ mod tests {
         drop(rtxn);
 
         let outcome = generator
-            .refresh_for("ns-test", memory_id, text, neighborhood)
-            .await;
+            .refresh_for("ns-test", memory_id, text, neighborhood, None)
+            .await
+            .unwrap();
         assert_eq!(outcome.questions_written, 0);
         assert!(
             outcome.failure.is_none(),
@@ -1505,8 +1547,15 @@ mod tests {
         seed_invalid_memory_kind(&metadata, memory_id);
 
         let outcome = generator
-            .generate_for("ns-test", memory_id, "A memory with a question.", "facts")
-            .await;
+            .generate_for(
+                "ns-test",
+                memory_id,
+                "A memory with a question.",
+                "facts",
+                None,
+            )
+            .await
+            .unwrap();
 
         assert!(outcome.failed());
         assert!(outcome
@@ -1529,8 +1578,10 @@ mod tests {
                 memory_id,
                 "A memory with a question.",
                 "new facts",
+                None,
             )
-            .await;
+            .await
+            .unwrap();
 
         assert!(outcome.failed());
         assert!(outcome
@@ -1548,8 +1599,9 @@ mod tests {
         replace_hype_vector_table_with_incompatible_schema(&metadata);
 
         let outcome = generator
-            .refresh_for("ns-test", memory_id, "A memory.", "facts")
-            .await;
+            .refresh_for("ns-test", memory_id, "A memory.", "facts", None)
+            .await
+            .unwrap();
 
         assert!(outcome.failed());
         assert!(outcome
@@ -1582,8 +1634,9 @@ mod tests {
         }
 
         let outcome = generator
-            .refresh_for("ns-test", memory_id, text, neighborhood)
-            .await;
+            .refresh_for("ns-test", memory_id, text, neighborhood, None)
+            .await
+            .unwrap();
 
         assert_eq!(
             outcome.questions_written, 0,
@@ -1627,8 +1680,9 @@ mod tests {
             }
 
             let outcome = generator
-                .refresh_for("ns-test", memory_id, text, neighborhood)
-                .await;
+                .refresh_for("ns-test", memory_id, text, neighborhood, None)
+                .await
+                .unwrap();
 
             assert_ne!(
                 outcome.questions_written, 0,

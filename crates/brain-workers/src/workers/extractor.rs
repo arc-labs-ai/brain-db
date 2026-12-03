@@ -478,7 +478,7 @@ async fn do_extractor_cycle_inner(
     ctx: &WorkerContext,
 ) -> Result<usize, WorkerError> {
     let cfg = worker.config.clone();
-    if cfg.batch_size == 0 {
+    if cfg.batch_size == 0 || ctx.is_shutdown() {
         return Ok(0);
     }
 
@@ -487,8 +487,6 @@ async fn do_extractor_cycle_inner(
     // Off the request path by design — the rebuild materialises the
     // classifier model / LLM router, which the handler must not touch.
     maybe_rebuild_registry(worker, ctx);
-
-    let started = Instant::now();
 
     // Log entry only when the queue has something in it. The cycle
     // fires every interval_ms regardless; logging the empty case
@@ -529,20 +527,36 @@ async fn do_extractor_cycle_inner(
         let tick = async {
             sleep(cfg.interval).await;
         };
-        crate::derivation_probe::timed(crate::derivation_probe::Stage::CycleWait, recv.or(tick))
-            .await;
+        if ctx
+            .until_shutdown(crate::derivation_probe::timed(
+                crate::derivation_probe::Stage::CycleWait,
+                recv.or(tick),
+            ))
+            .await
+            .is_none()
+        {
+            return Ok(0);
+        }
     }
-    // Drain whatever else is on the channel so it doesn't accumulate;
-    // the contents are ignored — text comes from TEXTS_TABLE, the work
-    // list from the durable queue.
-    while worker.queue.try_recv().is_ok() {}
+    // Channel entries are wake hints. The durable queue owns pending work.
+    for _ in 0..worker.queue.len() {
+        if worker.queue.try_recv().is_err() {
+            break;
+        }
+        glommio::executor().yield_if_needed().await;
+        if ctx.is_shutdown() {
+            return Ok(0);
+        }
+    }
+
+    let started = Instant::now();
 
     // ONE read of the durable queue for the whole cycle, chunked below into
     // micro-batches.
     //
     // This is what makes overlapping micro-batches safe. A queue row is
-    // removed only once that memory's extraction has committed, so a read
-    // taken while other batches are still in flight would hand back the very
+    // removed only after both stages settle, so a read taken while other
+    // batches are still in flight would hand back the very
     // ids those batches are working on — two batches extracting the same
     // memory. One read, partitioned into disjoint chunks, makes that
     // impossible by construction, and costs one read transaction per cycle
@@ -556,15 +570,16 @@ async fn do_extractor_cycle_inner(
     // worker overlaps shares the shard's one request lane: see
     // `brain_core::bounds::MachineBounds::inflight_memories`.
     //
-    // The runtime budget and the shutdown signal gate LAUNCHING only. Once
-    // either trips, no further batch starts and the ones already in flight are
-    // awaited to completion: abandoning a batch mid-flight would drop its
-    // queue-row removals and its per-memory `StageCompleted` publishes, leaving
-    // memories both extracted and un-announced, or extracted and still queued.
+    // Stop launching at the cycle deadline or on shutdown. A launched
+    // batch settles committed work and leaves deferred work queued.
     let max_in_flight = overlapped_batches(brain_core::bounds::active(), micro_batch);
     let mut processed = 0usize;
-    let mut hype_examined = 0usize;
+    let mut hype_refresh_remaining = worker.knobs.hype_refresh_per_cycle;
+    let stop_launching = || ctx.is_shutdown() || started.elapsed() >= cfg.max_runtime;
     for store in ctx.ops.executor.stores.sweep_targets() {
+        if stop_launching() {
+            break;
+        }
         let remaining = cycle_cap.saturating_sub(processed);
         let cycle_ids = match crate::derivation_probe::timed_sync(
             crate::derivation_probe::Stage::LoadPending,
@@ -587,25 +602,21 @@ async fn do_extractor_cycle_inner(
                     .chunks(micro_batch)
                     .map(|chunk| process_chunk(worker, ctx, &store, chunk)),
                 max_in_flight,
-                || started.elapsed() >= cfg.max_runtime || ctx.is_shutdown(),
+                stop_launching,
             ),
         )
         .await;
 
-        let examined = crate::derivation_probe::timed(
+        if stop_launching() {
+            break;
+        }
+
+        let inspected = crate::derivation_probe::timed(
             crate::derivation_probe::Stage::HypeRefresh,
-            run_hype_refresh_sweep(
-                worker,
-                ctx,
-                &store,
-                worker
-                    .knobs
-                    .hype_refresh_per_cycle
-                    .saturating_sub(hype_examined),
-            ),
+            run_hype_refresh_sweep(worker, ctx, &store, hype_refresh_remaining, stop_launching),
         )
         .await;
-        hype_examined = hype_examined.saturating_add(examined);
+        hype_refresh_remaining = hype_refresh_remaining.saturating_sub(inspected);
     }
 
     let elapsed = started.elapsed();
@@ -668,41 +679,24 @@ async fn process_chunk(
         return processed;
     }
 
-    // Run the whole micro-batch through one pipeline invocation.
-    // `drain_batch` returns one StageDecision per memory in input
-    // order so we can publish per-memory StageCompleted exactly
-    // once even when the batched classifier pass amortises across
-    // multiple memories.
-    let batch_decisions = crate::derivation_probe::timed(
+    // Each stage reports one outcome per memory in input order.
+    let (decisions, hype_settlements) = crate::derivation_probe::timed(
         crate::derivation_probe::Stage::DrainBatch,
         drain_batch_in_store(worker, ctx, store, &micro),
     )
     .await;
-    for ((memory_id, _), decision) in micro.iter().zip(batch_decisions) {
-        // Remove the durable queue row only for outcomes that reached a
-        // terminal state. GateFailed and AppliedFailed stay queued while their
-        // bounded infra-failure retry still has budget; the backoff lives in
-        // the worker's ladder, which `load_pending_batch` consults, so a kept
-        // row is not re-drained the next second. Applied{retry_pending} stays
-        // queued while the retry budget holds — its audit row advances the LLM
-        // attempt count while the queue row keeps the memory reprocessable.
-        //
-        // Abandoned leaves the queue. The extraction queue measures work still
-        // to do, so an item that will never be done must leave it: held there,
-        // it would pin brain_extraction_queue_oldest_age_seconds above the
-        // staleness threshold on a condition the shard can never clear, and
-        // mask real backlog behind an alert nobody can action. Its durable
-        // FAILURE audit row is the record that the memory has no typed-graph
-        // grounding, and an operator backfill with `skip_already_extracted`
-        // cleared is the recovery path.
-        //
-        // A terminal Applied commits an audit row the idempotency gate honors;
-        // AlreadyExtracted is a stale row left by a crash between commit and
-        // remove — the remove here is the cleanup. A crash between the audit
-        // commit and this remove leaves a stale row the next cycle folds into
-        // AlreadyExtracted and removes — at-least-once with idempotent
-        // extraction.
-        let keep_queued = matches!(
+    let mut settled = 0;
+    for (((memory_id, _), decision), hype_settlement) in
+        micro.iter().zip(decisions).zip(hype_settlements)
+    {
+        if matches!(decision, StageDecision::Deferred) {
+            continue;
+        }
+        settled += 1;
+        // GateFailed, AppliedFailed, and Applied with a pending retry stay queued
+        // within the bounded extraction retry budget, using the worker's backoff ladder.
+        // Interrupted HyPE keeps the row queued without spending an extraction attempt.
+        let extraction_retry_pending = matches!(
             decision,
             StageDecision::GateFailed { .. }
                 | StageDecision::AppliedFailed { .. }
@@ -712,6 +706,7 @@ async fn process_chunk(
                 }
         );
         let (counts, audit_status, reason) = match decision {
+            StageDecision::Deferred => unreachable!("deferred work is left queued"),
             StageDecision::Applied {
                 counts,
                 status_byte,
@@ -731,23 +726,25 @@ async fn process_chunk(
                 String::new(),
             ),
         };
-        if !keep_queued {
+        let produced_statements = counts.statements > 0;
+        let space_id = memory_scope_and_session(store, *memory_id).0.space();
+        publish_extracted_graph(ctx, *memory_id, space_id, counts, audit_status, reason).await;
+        // Event-shaped statements make the memory Episodic. Timeless
+        // facts and preferences make it Semantic.
+        if !extraction_retry_pending && produced_statements {
+            writeback_memory_kind(store, *memory_id);
+        }
+        // Once HyPE settles, Abandoned leaves the queue with its FAILURE audit row
+        // as the record. After a crash between a successful audit commit and queue
+        // removal, the next cycle handles the row as AlreadyExtracted and removes
+        // it once HyPE settles.
+        if !extraction_retry_pending && hype_settlement == HypeSettlement::Settled {
             if let Err(e) = remove_queue_row(store, *memory_id) {
                 warn!(memory_id = ?memory_id, error = %e, "queue row remove failed");
             }
         }
-        let produced_statements = counts.statements > 0;
-        let space_id = memory_scope_and_session(store, *memory_id).0.space();
-        publish_extracted_graph(ctx, *memory_id, space_id, counts, audit_status, reason).await;
-        // Reclassify the memory kind from what extraction produced: an
-        // Event-shaped statement → Episodic, timeless facts/preferences →
-        // Semantic. Only on a terminal apply (`!keep_queued`) that produced
-        // statements; a no-statement memory keeps the Episodic default.
-        if !keep_queued && produced_statements {
-            writeback_memory_kind(store, *memory_id);
-        }
     }
-    processed += micro.len();
+    processed += settled;
 
     // Cooperative yield after every micro-batch so the scheduler
     // stays responsive even when a batch lands in one tick.
@@ -1004,8 +1001,8 @@ fn load_memory_text(
 }
 
 /// Remove a memory's durable extraction-queue row in its own small
-/// write txn. Called after the memory's extraction has committed (or
-/// when the row is stale). Idempotent — a missing row is a no-op.
+/// write txn. Called when both stages settle or when the row is stale.
+/// A missing row is a no-op.
 fn remove_queue_row(store: &MetadataStore, memory_id: MemoryId) -> Result<(), String> {
     let wtxn = store
         .write_txn()
@@ -1017,12 +1014,11 @@ fn remove_queue_row(store: &MetadataStore, memory_id: MemoryId) -> Result<(), St
     Ok(())
 }
 
-/// Per-memory drain outcome. `do_extractor_cycle` lifts this into a
-/// `StageCompleted` publish for the memory. There is no Err variant
-/// by design — the contract is "every drained memory_id publishes
-/// exactly once," so internal failures get folded back as decisions
-/// rather than `?`-escaping past the publish path.
+/// Per-memory drain outcome. Settled work publishes a stage event, and
+/// deferred work remains queued for a later cycle.
 enum StageDecision {
+    /// The durable queue row remains eligible for a later cycle.
+    Deferred,
     /// Pipeline ran and `apply_outcome` committed. `counts` and
     /// `status_byte` come from the apply commit; the publish maps
     /// `status_byte` through `audit_status_from_byte`.
@@ -1366,7 +1362,13 @@ async fn drain_batch_in_store(
     ctx: &WorkerContext,
     store: &MetadataStore,
     items: &[ExtractorEnqueue],
-) -> Vec<StageDecision> {
+) -> (Vec<StageDecision>, Vec<HypeSettlement>) {
+    let defer_batch = || {
+        (
+            (0..items.len()).map(|_| StageDecision::Deferred).collect(),
+            vec![HypeSettlement::Deferred; items.len()],
+        )
+    };
     // Pre-allocate the output with a placeholder; we overwrite as
     // each row resolves. The placeholder names itself: a slot still
     // holding it at publish time means no path claimed that memory —
@@ -1424,21 +1426,13 @@ async fn drain_batch_in_store(
         gate_started.elapsed().as_nanos() as u64,
     );
 
-    // HyPE generation is deferred to AFTER this batch's extraction (see the
-    // `run_hype_pass` call at the end). It is graph-aware: each memory's
-    // hypothetical questions are conditioned on the typed-graph neighborhood of
-    // the entities it mentions, so they bridge across connected facts. Running
-    // it post-extraction means the batch's own freshly-written statements and
-    // relations are already in the graph, so a memory's bridge questions can
-    // chain through facts that arrived in the same batch — not just prior ones.
-    // It still runs over EVERY item (not just `live`): HyPE is independent of
-    // the extraction-audit gate, so an already-extracted memory missing its
-    // question vectors (e.g. HyPE added after it was first extracted) still
-    // gets them. Idempotent on the memory's own vector presence.
+    // HyPE and extraction run concurrently and settle independently.
+    // HyPE runs for every input, including memories the extraction audit
+    // gate skips, and uses the graph facts available when it builds its prompt.
     if live.is_empty() {
-        run_hype_pass(worker, ctx, store, items).await;
+        let hype = run_hype_pass(worker, ctx, store, items).await;
         classify_apply_failures(worker, ctx, items, &mut decisions);
-        return decisions;
+        return (decisions, hype);
     }
 
     // Snapshot the registry under a read lock — tier execution
@@ -1497,11 +1491,16 @@ async fn drain_batch_in_store(
             namespaces: live.len(),
             vocabulary_bytes_per_namespace: VOCABULARY_BYTES_PER_NAMESPACE_ESTIMATE,
         };
-        crate::derivation_probe::timed(
-            crate::derivation_probe::Stage::PrepAdmit,
-            brain_llm::admission::reserve_prep(&workload),
-        )
-        .await
+        let Some(reservation) = ctx
+            .until_shutdown(crate::derivation_probe::timed(
+                crate::derivation_probe::Stage::PrepAdmit,
+                brain_llm::admission::reserve_prep(&workload),
+            ))
+            .await
+        else {
+            return defer_batch();
+        };
+        reservation
     };
 
     let row_facts =
@@ -1548,9 +1547,9 @@ async fn drain_batch_in_store(
     }
     let live = named_live;
     if live.is_empty() {
-        run_hype_pass(worker, ctx, store, items).await;
+        let hype = run_hype_pass(worker, ctx, store, items).await;
         classify_apply_failures(worker, ctx, items, &mut decisions);
-        return decisions;
+        return (decisions, hype);
     }
     let live_mems: Vec<CoreMemory> = build_extraction_core_memories(&live, &row_facts);
 
@@ -1562,8 +1561,8 @@ async fn drain_batch_in_store(
     let extractor_context_map = if llm_exts_count(&extractors) == 0 {
         None
     } else {
-        Some(
-            crate::derivation_probe::timed(
+        let Some(context) = ctx
+            .until_shutdown(crate::derivation_probe::timed(
                 crate::derivation_probe::Stage::ContextFetch,
                 fetch_extractor_context_for_batch(
                     ctx,
@@ -1572,9 +1571,12 @@ async fn drain_batch_in_store(
                     &row_facts,
                     &worker.metrics,
                 ),
-            )
-            .await,
-        )
+            ))
+            .await
+        else {
+            return defer_batch();
+        };
+        Some(context)
     };
 
     // Per-memory neighbor-count + approximate token observation. We
@@ -1649,10 +1651,20 @@ async fn drain_batch_in_store(
     let candidate_predicates_started = std::time::Instant::now();
     let mut candidate_predicate_map: Option<HashMap<MemoryId, String>> =
         match worker.embed_deps.as_ref() {
-            Some(_) if llm_exts_count(&extractors) > 0 => Some(
-                build_candidate_predicate_map_in_store(store, ctx, &live_mems, &mem_namespaces)
-                    .await,
-            ),
+            Some(_) if llm_exts_count(&extractors) > 0 => {
+                let Some(predicates) = ctx
+                    .until_shutdown(build_candidate_predicate_map_in_store(
+                        store,
+                        ctx,
+                        &live_mems,
+                        &mem_namespaces,
+                    ))
+                    .await
+                else {
+                    return defer_batch();
+                };
+                Some(predicates)
+            }
             _ => None,
         };
 
@@ -1702,20 +1714,27 @@ async fn drain_batch_in_store(
         keys: keys as &(dyn brain_metadata::SubjectDataKeys + Send + Sync),
     });
     let extract_and_apply = async {
-        let outcomes = crate::derivation_probe::timed(
-            crate::derivation_probe::Stage::Pipeline,
-            run_pipeline_per_namespace(
-                extractors,
-                &live_mems,
-                &mem_namespaces,
-                extractor_context_map,
-                &entity_vocab,
-                candidate_predicate_map.as_ref(),
-                &declared_kinds,
-                llm_cache.as_ref(),
-            ),
-        )
-        .await;
+        let Some(outcomes) = ctx
+            .until_shutdown(crate::derivation_probe::timed(
+                crate::derivation_probe::Stage::Pipeline,
+                run_pipeline_per_namespace(
+                    extractors,
+                    &live_mems,
+                    &mem_namespaces,
+                    extractor_context_map,
+                    &entity_vocab,
+                    candidate_predicate_map.as_ref(),
+                    &declared_kinds,
+                    llm_cache.as_ref(),
+                ),
+            ))
+            .await
+        else {
+            for (idx, _, _) in live {
+                decisions[idx] = StageDecision::Deferred;
+            }
+            return;
+        };
 
         // Provider spend this batch incurred, plus per-tier-run metrics. The
         // sum is what the tenant is billed for the batch, so it is reported
@@ -1749,6 +1768,10 @@ async fn drain_batch_in_store(
         for (((idx, memory_id, _), outcome), namespace) in
             live.into_iter().zip(outcomes).zip(mem_namespaces.iter())
         {
+            if ctx.is_shutdown() {
+                decisions[idx] = StageDecision::Deferred;
+                continue;
+            }
             let decision =
                 match apply_outcome_in_store(worker, ctx, store, memory_id, namespace, &outcome)
                     .await
@@ -1759,6 +1782,7 @@ async fn drain_batch_in_store(
                         retry_pending: applied.retry_pending,
                         reason: applied.reason,
                     },
+                    Err(ApplyError::Deferred) => StageDecision::Deferred,
                     Err(e) => {
                         // A per-item data-shape problem is handled inside
                         // `apply_outcome`; a returned Err is an infra failure that
@@ -1790,7 +1814,7 @@ async fn drain_batch_in_store(
         );
     };
 
-    crate::derivation_probe::timed(
+    let ((), hype) = crate::derivation_probe::timed(
         crate::derivation_probe::Stage::ExtractAndHype,
         futures_lite::future::zip(
             extract_and_apply,
@@ -1806,7 +1830,13 @@ async fn drain_batch_in_store(
     drop(prep_reservation);
 
     classify_apply_failures(worker, ctx, items, &mut decisions);
-    decisions
+    (decisions, hype)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HypeSettlement {
+    Settled,
+    Deferred,
 }
 
 /// Write-time HyPE generation over a whole batch. HyPE is a core,
@@ -1825,9 +1855,9 @@ async fn run_hype_pass(
     ctx: &WorkerContext,
     store: &MetadataStore,
     items: &[ExtractorEnqueue],
-) {
+) -> Vec<HypeSettlement> {
     let Some(hype) = worker.hype.as_ref() else {
-        return;
+        return vec![HypeSettlement::Settled; items.len()];
     };
 
     // Owning namespace per memory, resolved once for the whole pass. HyPE is
@@ -1856,16 +1886,9 @@ async fn run_hype_pass(
             .iter()
             .zip(hype_namespaces.iter())
             .map(|((memory_id, text), namespace)| async move {
-                // Resolved before any exit below, because EVERY exit publishes.
-                // `StageKind::Hype` is enqueued 1:1 with `Extractor` at submit
-                // time, so a path that returns without publishing leaves a
-                // pending stage that never completes: a `WaitMode::Derived`
-                // caller blocks until its timeout and then reports a timeout,
-                // and the memory ends up with no questions and nothing
-                // anywhere saying why. Measured on a 629-write run: 2 memories
-                // reached `extractor` and had no `hype` row at all, with zero
-                // stage failures recorded — the same invisibility
-                // `HypeGenOutcome::failure` exists to end, one level up.
+                if ctx.is_shutdown() {
+                    return HypeSettlement::Deferred;
+                }
                 let scope = memory_scope_and_session(store, *memory_id).0;
                 // Skip memories that already own question vectors — HyPE generates
                 // once per memory, idempotent across re-ingest, and a second insert
@@ -1887,7 +1910,7 @@ async fn run_hype_pass(
                         HypeGenOutcome::default(),
                     )
                     .await;
-                    return;
+                    return HypeSettlement::Settled;
                 }
                 // HyPE runs under the memory's own namespace and bills that
                 // tenant's provider credential. A memory whose owning namespace
@@ -1915,7 +1938,7 @@ async fn run_hype_pass(
                         },
                     )
                     .await;
-                    return;
+                    return HypeSettlement::Settled;
                 };
                 // Render the typed-graph facts already known about the entities this
                 // memory mentions, so HyPE can write multi-hop bridge questions that
@@ -1923,9 +1946,18 @@ async fn run_hype_pass(
                 // a single cheap ANN probe — no read LLM). Empty for the first memory
                 // about a subject; fills in as the graph grows (and on re-ingest).
                 let neighborhood = build_neighborhood(store, scope, text.as_ref());
-                let outcome = hype
-                    .generate_for(namespace, *memory_id, text.as_ref(), &neighborhood)
-                    .await;
+                let Some(outcome) = hype
+                    .generate_for(
+                        namespace,
+                        *memory_id,
+                        text.as_ref(),
+                        &neighborhood,
+                        Some(ctx),
+                    )
+                    .await
+                else {
+                    return HypeSettlement::Deferred;
+                };
                 // Stage journal (S4 HyPE). Journalling the per-memory question
                 // count, rather than leaving success to a metric, is what lets
                 // the eval probe tell an empty HyPE pass (0 questions) apart
@@ -1954,8 +1986,9 @@ async fn run_hype_pass(
                 // pending-stage checklist — mirrors `publish_extracted_graph`'s
                 // per-memory publish below.
                 publish_hype_completed(ctx, *memory_id, scope.space(), outcome).await;
+                HypeSettlement::Settled
             });
-    futures_util::future::join_all(futs).await;
+    futures_util::future::join_all(futs).await
 }
 
 /// Graph-aware HyPE refresh sweep — the Phase-3 path that keeps a memory's
@@ -1999,13 +2032,14 @@ async fn run_hype_refresh_sweep(
     ctx: &WorkerContext,
     store: &MetadataStore,
     limit: usize,
+    stop_launching: impl Fn() -> bool,
 ) -> usize {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
 
     let Some(hype) = worker.hype.as_ref() else {
         return 0;
     };
-    if limit == 0 {
+    if limit == 0 || stop_launching() {
         return 0;
     }
     // Scan a bounded window of (memory_id, text) starting strictly after the
@@ -2014,6 +2048,8 @@ async fn run_hype_refresh_sweep(
     let start = *worker.refresh_cursor.lock();
     let mut batch: Vec<(MemoryId, String)> = Vec::with_capacity(limit);
     let mut wrapped = false;
+    let mut scanned = 0;
+    let mut last_scanned = start;
     {
         let Ok(rtxn) = store.read_txn() else {
             return 0;
@@ -2050,13 +2086,15 @@ async fn run_hype_refresh_sweep(
             k
         };
         if let Ok(iter) = t.range(lo..) {
-            for entry in iter.flatten() {
-                let (k, v) = entry;
+            for entry in iter.take(limit) {
+                scanned += 1;
+                let Ok((k, v)) = entry else { continue };
                 let mut id = [0u8; 16];
                 id.copy_from_slice(&k.value());
+                last_scanned = id;
                 let row = v.value();
                 match open_sweep_text(&rtxn, keys, &row) {
-                    Ok(None) => continue,
+                    Ok(None) => {}
                     Ok(Some(text)) => batch.push((MemoryId::from_be_bytes(id), text)),
                     Err(e) => {
                         // A memory whose text does not open ends the sweep
@@ -2069,30 +2107,29 @@ async fn run_hype_refresh_sweep(
                             error = %e,
                             "hype refresh sweep stopped: memory text did not open",
                         );
-                        return 0;
+                        return scanned;
                     }
-                }
-                if batch.len() >= limit {
-                    break;
                 }
             }
         }
         // If the window didn't fill, wrap: take from the start of the table to
         // complete the round, so a small corpus is fully revisited each cycle.
-        if batch.len() < limit {
+        if scanned < limit {
             wrapped = true;
             if let Ok(iter) = t.range([0u8; 16]..) {
-                for entry in iter.flatten() {
-                    let (k, v) = entry;
+                for entry in iter.take(limit - scanned) {
+                    scanned += 1;
+                    let Ok((k, v)) = entry else { continue };
                     let mut id = [0u8; 16];
                     id.copy_from_slice(&k.value());
+                    last_scanned = id;
                     let mid = MemoryId::from_be_bytes(id);
                     if batch.iter().any(|(seen, _)| *seen == mid) {
                         continue;
                     }
                     let row = v.value();
                     match open_sweep_text(&rtxn, keys, &row) {
-                        Ok(None) => continue,
+                        Ok(None) => {}
                         Ok(Some(text)) => batch.push((mid, text)),
                         Err(e) => {
                             warn!(
@@ -2101,18 +2138,18 @@ async fn run_hype_refresh_sweep(
                                 error = %e,
                                 "hype refresh sweep stopped: memory text did not open",
                             );
-                            return 0;
+                            return scanned;
                         }
-                    }
-                    if batch.len() >= limit {
-                        break;
                     }
                 }
             }
         }
     }
     if batch.is_empty() {
-        return 0;
+        if scanned != 0 {
+            *worker.refresh_cursor.lock() = last_scanned;
+        }
+        return scanned;
     }
 
     // Same billing rule as the generate pass: a refresh re-calls the LLM, so
@@ -2130,7 +2167,11 @@ async fn run_hype_refresh_sweep(
     );
 
     let mut last_examined = start;
+    let mut examined = 0;
     for ((memory_id, text), namespace) in batch.iter().zip(refresh_namespaces.iter()) {
+        if stop_launching() {
+            break;
+        }
         // A refresh re-calls the provider under the memory's own namespace. A
         // memory whose owning namespace carries no registry row is passed over,
         // never refreshed under the system namespace.
@@ -2141,6 +2182,7 @@ async fn run_hype_refresh_sweep(
                 "memory's owning namespace carries no registry row; HyPE refresh refused",
             );
             last_examined = memory_id.to_be_bytes();
+            examined += 1;
             continue;
         };
         let neighborhood = build_neighborhood(
@@ -2150,11 +2192,21 @@ async fn run_hype_refresh_sweep(
         );
         if neighborhood.is_empty() {
             last_examined = memory_id.to_be_bytes();
+            examined += 1;
             continue;
         }
-        let outcome = hype
-            .refresh_for(namespace, *memory_id, text.as_str(), &neighborhood)
-            .await;
+        let Some(outcome) = hype
+            .refresh_for(
+                namespace,
+                *memory_id,
+                text.as_str(),
+                &neighborhood,
+                Some(ctx),
+            )
+            .await
+        else {
+            break;
+        };
         if outcome.cost_micro_usd > 0 {
             worker.metrics.add_llm_micro_usd(outcome.cost_micro_usd);
         }
@@ -2164,13 +2216,18 @@ async fn run_hype_refresh_sweep(
                 .add_items_written(ExtractorItemKind::HyPe, outcome.questions_written as u64);
         }
         last_examined = memory_id.to_be_bytes();
+        examined += 1;
     }
 
-    // Advance the cursor: to the last memory examined, or reset to the start
-    // when this round wrapped past the end (so the next cycle begins a fresh
-    // pass rather than re-scanning the tail).
-    *worker.refresh_cursor.lock() = if wrapped { [0u8; 16] } else { last_examined };
-    batch.len()
+    // Keep interrupted refreshes reachable from the saved cursor.
+    *worker.refresh_cursor.lock() = if examined < batch.len() {
+        last_examined
+    } else if wrapped {
+        [0u8; 16]
+    } else {
+        last_scanned
+    };
+    scanned
 }
 
 /// Render a terse, bounded view of the typed-graph facts already stored about
@@ -3852,7 +3909,12 @@ async fn apply_outcome_in_store(
             let mut verdicts = PrecomputedVerdicts::new();
             let mut disambiguation_micro: u64 = 0;
             for p in pending {
-                let outcome = dis.confirm(namespace, &p.view, &p.raw_surface).await;
+                let Some(outcome) = ctx
+                    .until_shutdown(dis.confirm(namespace, &p.view, &p.raw_surface))
+                    .await
+                else {
+                    return Err(ApplyError::Deferred);
+                };
                 disambiguation_micro = disambiguation_micro.saturating_add(outcome.cost_micro_usd);
                 verdicts.insert(p.norm_surface, p.candidate, outcome.verdict);
             }
@@ -7725,6 +7787,8 @@ fn now_unix_nanos() -> u64 {
 
 #[derive(thiserror::Error, Debug)]
 enum ApplyError {
+    #[error("extraction deferred by shutdown")]
+    Deferred,
     #[error("resolver: {0}")]
     Resolver(#[from] ResolverError),
     #[error("mention edge: {0}")]
@@ -7766,6 +7830,7 @@ impl ApplyError {
 /// never grounding.
 fn apply_failure_is_deterministic(err: &ApplyError) -> bool {
     match err {
+        ApplyError::Deferred => false,
         ApplyError::Storage { fault, .. } => fault.is_deterministic(),
         ApplyError::Resolver(_) | ApplyError::Edge(_) | ApplyError::Audit(_) => false,
     }
@@ -8474,7 +8539,9 @@ mod tests {
         ctx: &WorkerContext,
         items: &[ExtractorEnqueue],
     ) -> Vec<StageDecision> {
-        drain_batch_in_store(worker, ctx, &wrapper_store(ctx), items).await
+        drain_batch_in_store(worker, ctx, &wrapper_store(ctx), items)
+            .await
+            .0
     }
 
     /// Resolves the memory's owning namespace exactly as the derivation pass
@@ -14289,6 +14356,302 @@ define kind audit_entry {
             2,
             "never more micro-batches resident than the window allows",
         );
+    }
+
+    #[derive(Default)]
+    struct InterruptibleHypeClient {
+        block: std::sync::atomic::AtomicBool,
+        pending: std::sync::atomic::AtomicBool,
+    }
+
+    impl brain_llm::LlmClient for InterruptibleHypeClient {
+        fn complete(&self, request: brain_llm::LlmRequest) -> brain_llm::client::LlmFuture<'_> {
+            Box::pin(async move {
+                let target = request.messages[0].content.contains("Alice likes coffee");
+                if target && self.block.load(Ordering::Relaxed) {
+                    self.pending.store(true, Ordering::Relaxed);
+                    std::future::pending::<()>().await;
+                }
+                Ok(brain_llm::LlmResponse {
+                    content: if target {
+                        "What does Alice like?".into()
+                    } else {
+                        String::new()
+                    },
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    cost_micro_usd: 0,
+                    model_version: self.model().into(),
+                    truncated: false,
+                })
+            })
+        }
+
+        fn model(&self) -> &str {
+            "extractor-test-hype"
+        }
+
+        fn model_id_hash(&self) -> u64 {
+            brain_llm::client::model_id_hash(self.model())
+        }
+    }
+
+    fn test_hype(
+        ctx: &WorkerContext,
+        cache_dir: &std::path::Path,
+        client: Arc<InterruptibleHypeClient>,
+        dispatcher: brain_ops::index::text_indexer::MemoryTextDispatcher,
+    ) -> HypeGenerator {
+        HypeGenerator::new(
+            Arc::new(brain_llm::FixedResolver::new(client)),
+            ctx.ops.executor.embedder.clone(),
+            Arc::new(parking_lot::RwLock::new(
+                brain_index::HypeHnswIndex::new(brain_index::hype_default_params()).unwrap(),
+            )),
+            ctx.ops.executor.stores.clone(),
+            Arc::new(dispatcher),
+            Arc::new(parking_lot::Mutex::new(
+                brain_metadata::llm_cache::LlmCacheDb::open(cache_dir.join("llm_cache.redb"))
+                    .unwrap(),
+            )),
+            1,
+        )
+    }
+
+    struct CoffeeFactExtractor;
+
+    impl Extractor for CoffeeFactExtractor {
+        fn id(&self) -> ExtractorId {
+            ExtractorId::from(91)
+        }
+
+        fn kind(&self) -> brain_core::ExtractorKind {
+            brain_core::ExtractorKind::Pattern
+        }
+
+        fn name(&self) -> &str {
+            "brain:coffee_fact"
+        }
+
+        fn extractor_version(&self) -> u32 {
+            1
+        }
+
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a ExtractionContext<'a>,
+            mem: &'a CoreMemory,
+        ) -> brain_extractors::ExtractionFuture<'a> {
+            Box::pin(async move {
+                let items = if mem.text.as_deref() == Some("Alice likes coffee") {
+                    vec![
+                        __alice(),
+                        __entity_stmt("brain:likes", "coffee", false, StatementKind::Fact, None),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                ExtractionResult::success(items, 0, 0)
+            })
+        }
+    }
+
+    #[test]
+    fn committed_extraction_settles_when_hype_is_interrupted() {
+        use brain_metadata::tables::memory::MEMORIES_TABLE;
+        use std::time::Duration;
+
+        let (mut worker, ctx, metadata) = __join_env();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(InterruptibleHypeClient::default());
+        client.block.store(true, Ordering::Relaxed);
+        let (dispatcher, _text_receiver) =
+            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+        worker = worker.with_hype(test_hype(
+            &ctx,
+            cache_dir.path(),
+            client.clone(),
+            dispatcher,
+        ));
+        worker.knobs.skip_already_extracted = true;
+        worker.knobs.hype_refresh_per_cycle = 0;
+        let (hint_tx, hint_rx) = flume::bounded(1);
+        worker.queue = hint_rx;
+        ctx.ops
+            .extractor_registry
+            .write()
+            .register(Arc::new(CoffeeFactExtractor));
+
+        let target = MemoryId::pack(__ts().namespace().raw(), 1, 1);
+        let sibling = MemoryId::pack(__ts().namespace().raw(), 2, 1);
+        for (id, text) in [
+            (target, "Alice likes coffee"),
+            (sibling, "A sibling memory"),
+        ] {
+            __seed_memory_row(&metadata, id, __ts());
+            let wtxn = metadata.write_txn().unwrap();
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &wtxn,
+                metadata.subject_keys(),
+                id,
+                text.as_bytes(),
+            )
+            .unwrap();
+            brain_metadata::extraction_queue_enqueue(&wtxn, id, now_unix_nanos()).unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let audit = |id| {
+            let rtxn = metadata.read_txn().unwrap();
+            brain_metadata::pipeline_audit_entry(&rtxn, id).unwrap()
+        };
+        let has_questions = |id| {
+            let rtxn = metadata.aids().unwrap().read_txn().unwrap();
+            hype_has_vectors(&rtxn, id).unwrap()
+        };
+        let mut events = ctx.ops.events.receiver();
+        let mut sibling_events = ctx.ops.events.receiver();
+        glommio::LocalExecutor::default().run(async {
+            let trigger_shutdown = async {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut sibling_hype_settled = false;
+                loop {
+                    while let Ok(event) = sibling_events.try_recv() {
+                        sibling_hype_settled |=
+                            event.memory_id == sibling && event.stage_kind == Some(StageKind::Hype);
+                    }
+                    if client.pending.load(Ordering::Relaxed)
+                        && sibling_hype_settled
+                        && audit(target).is_some()
+                        && audit(sibling).is_some()
+                    {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "chunk did not reach both stages");
+                    sleep(Duration::from_millis(1)).await;
+                }
+                ctx.shutdown.store(true, Ordering::Relaxed);
+            };
+            let (processed, ()) = futures_lite::future::zip(
+                process_chunk(&worker, &ctx, &metadata, &[target, sibling]),
+                trigger_shutdown,
+            )
+            .await;
+            assert_eq!(processed, 2);
+
+            let payload = std::iter::from_fn(|| events.try_recv().ok())
+                .filter(|event| event.memory_id == target)
+                .find_map(|event| match event.stage_payload {
+                    Some(StagePayload::Extractor(payload)) => Some(payload),
+                    _ => None,
+                })
+                .expect("committed extraction must publish despite interrupted HyPE");
+            assert_eq!(payload.audit_status, StageAuditStatus::Succeeded);
+            assert_eq!(payload.statement_count, 1);
+            assert_eq!(payload.entity_count, 1);
+            let rtxn = metadata.read_txn().unwrap();
+            let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+            let row = memories.get(&target.to_be_bytes()).unwrap().unwrap();
+            assert_eq!(row.value().kind().unwrap(), MemoryKind::Semantic);
+            assert_eq!(load_pending_batch(&worker, &ctx, 2).unwrap(), vec![target]);
+            assert!(!has_questions(target));
+            let committed = audit(target).unwrap();
+            assert_eq!(committed.attempts, 1);
+            assert!(worker.apply_failures.lock().is_empty());
+            let audit_count = brain_metadata::audit_by_memory(&rtxn, target, 16)
+                .unwrap()
+                .len();
+            drop(row);
+            drop(memories);
+            drop(rtxn);
+
+            client.block.store(false, Ordering::Relaxed);
+            ctx.shutdown.store(false, Ordering::Relaxed);
+            hint_tx
+                .send((target, Arc::from("Alice likes coffee")))
+                .unwrap();
+            assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 1);
+            assert!(load_pending_batch(&worker, &ctx, 2).unwrap().is_empty());
+            assert!(has_questions(target));
+            let replayed = audit(target).unwrap();
+            assert_eq!(
+                replayed.extracted_at_unix_nanos,
+                committed.extracted_at_unix_nanos,
+            );
+            assert_eq!(replayed.attempts, committed.attempts);
+            let rtxn = metadata.read_txn().unwrap();
+            assert_eq!(
+                brain_metadata::audit_by_memory(&rtxn, target, 16)
+                    .unwrap()
+                    .len(),
+                audit_count,
+            );
+        });
+    }
+
+    #[test]
+    fn hype_refresh_budget_counts_inspected_rows() {
+        let (mut worker, ctx, _) = __join_env();
+        worker.config.max_runtime = std::time::Duration::from_secs(30);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let (dispatcher, _text_receiver) =
+            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+        worker = worker.with_hype(test_hype(
+            &ctx,
+            cache_dir.path(),
+            Arc::new(InterruptibleHypeClient::default()),
+            dispatcher,
+        ));
+        let budget = 2;
+        worker.knobs.hype_refresh_per_cycle = budget;
+        let stores = &ctx.ops.executor.stores;
+        let tenant = __registry_id(&ctx, "refresh_budget");
+        stores.get(tenant).unwrap();
+        let targets = stores.sweep_namespaces();
+        assert_eq!(targets.len(), 2);
+        for (namespace, store) in &targets {
+            let scope = brain_metadata::RowScope::from_bytes(namespace.raw(), [0xA1; 16]);
+            for slot in 1..=3 {
+                __seed_memory_row(store, MemoryId::pack(namespace.raw(), slot, 1), scope);
+            }
+        }
+
+        let (hint_tx, hint_rx) = flume::bounded(1);
+        worker.queue = hint_rx;
+        let (first_namespace, _) = targets[0];
+        let last_allowed = MemoryId::pack(first_namespace.raw(), budget as u64, 1);
+        hint_tx.send((last_allowed, Arc::from(""))).unwrap();
+        glommio::LocalExecutor::default().run(async {
+            assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 0);
+        });
+        // The first store consumes the full allowance, so its last inspected row is the cursor.
+        assert_eq!(*worker.refresh_cursor.lock(), last_allowed.to_be_bytes());
+    }
+
+    #[test]
+    fn extractor_shutdown_interrupts_idle_cycle_wait() {
+        use std::time::Duration;
+
+        let (mut worker, ctx, _metadata) = __join_env();
+        worker.config.interval = Duration::from_secs(30);
+        let (sender, receiver) = flume::bounded(1);
+        worker.queue = receiver;
+
+        let shutdown = ctx.shutdown.clone();
+        glommio::LocalExecutor::default().run(async move {
+            let _sender = sender;
+            let started = Instant::now();
+            let (result, ()) =
+                futures_lite::future::zip(do_extractor_cycle_inner(&worker, &ctx), async move {
+                    sleep(Duration::from_millis(50)).await;
+                    shutdown.store(true, Ordering::Relaxed);
+                })
+                .await;
+            assert_eq!(result.unwrap(), 0);
+            assert!(started.elapsed() < Duration::from_secs(1));
+        });
     }
 
     /// The cycle's runtime cut-off and the shutdown signal stop the worker

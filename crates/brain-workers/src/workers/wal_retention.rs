@@ -195,9 +195,10 @@ async fn do_retention_cycle(
     ctx: &WorkerContext,
 ) -> Result<usize, WorkerError> {
     let cfg = worker.config.clone();
-    if cfg.batch_size == 0 {
+    if cfg.batch_size == 0 || ctx.is_shutdown() {
         return Ok(0);
     }
+    let cycle_started = Instant::now();
 
     // 1. Latest checkpoint.
     let checkpoint = match worker.source.current_checkpoint().await {
@@ -211,7 +212,10 @@ async fn do_retention_cycle(
     };
 
     // 2. Segment list.
-    let segments = match worker.source.list_segments().await {
+    let Some(listed) = ctx.until_shutdown(worker.source.list_segments()).await else {
+        return Ok(0);
+    };
+    let segments = match listed {
         Ok(s) => s,
         Err(WalRetentionSourceError::Disabled) | Err(WalRetentionSourceError::Rejected(_)) => {
             return Ok(0);
@@ -220,6 +224,9 @@ async fn do_retention_cycle(
             return Err(WorkerError::Ops(format!("wal list: {e}")));
         }
     };
+    if ctx.is_shutdown() {
+        return Ok(0);
+    }
 
     // 3. Decide.
     let candidates = decide_deletions(&segments, checkpoint, worker.retention_extra_lsns);
@@ -233,10 +240,10 @@ async fn do_retention_cycle(
     //    log refuses to open across a gap in the segment sequence, so a
     //    segment that cannot be retired ends the cycle and every later
     //    candidate stays until the next one.
-    let started = Instant::now();
+    let delete_started = Instant::now();
     let mut deleted = 0usize;
     for id in candidates.into_iter().take(cfg.batch_size) {
-        if started.elapsed() >= cfg.max_runtime {
+        if delete_started.elapsed() >= cfg.max_runtime {
             break;
         }
         if ctx.is_shutdown() {
@@ -256,7 +263,7 @@ async fn do_retention_cycle(
     trace!(
         deleted,
         durable_lsn = checkpoint.durable_lsn,
-        cycle_ms = started.elapsed().as_millis() as u64,
+        cycle_ms = cycle_started.elapsed().as_millis() as u64,
         "wal retention cycle"
     );
     Ok(deleted)

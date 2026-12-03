@@ -348,51 +348,71 @@ impl WalRetentionSource for WalDirRetentionSource {
         let durable_lsn =
             brain_storage::recovery::MetadataSink::durable_lsn(self.metadata.as_ref());
         Box::pin(async move {
-            let reader = WalReader::open(&dir, uuid)
-                .map_err(|e| WalRetentionSourceError::Failed(format!("WalReader::open: {e}")))?;
-            let infos = reader.segments();
-            let mut segs = Vec::with_capacity(infos.len());
-            for (i, s) in infos.iter().enumerate() {
-                // Segments carry a contiguous, gap-free LSN range (the
-                // reader enforces `next.starting_lsn == prev.last + 1`), so
-                // a completed segment's true last LSN is the next segment's
-                // `starting_lsn - 1`. The active (highest-seq) segment has
-                // no successor; use `durable_lsn` as a lower bound. Both
-                // are correct for retention: they never *under*-report a
-                // completed segment (which would risk deleting a straddler),
-                // and the active segment is guarded against deletion anyway.
-                let last_lsn = match infos.get(i + 1) {
-                    Some(next) => next.starting_lsn.saturating_sub(1),
-                    None => durable_lsn,
-                };
-                segs.push(SegmentDesc {
-                    segment_id: s.segment_seq,
-                    first_lsn: s.starting_lsn,
-                    last_lsn: last_lsn.max(s.starting_lsn),
-                    size_bytes: s.file_size,
-                });
-            }
-            Ok(segs)
+            let (tx, rx) = flume::bounded(1);
+            glommio::spawn_local(async move {
+                let listed = glommio::executor()
+                    .spawn_blocking(move || list_retention_segments(dir, uuid, durable_lsn))
+                    .await;
+                let _ = tx.send_async(listed).await;
+            })
+            .detach();
+            rx.recv_async().await.map_err(|_| {
+                WalRetentionSourceError::Failed("WAL segment listing ended without a result".into())
+            })?
         })
     }
 
     fn delete_segment(&self, segment_id: u64) -> WalDeleteFuture<'_> {
         let path = self.segment_path(segment_id);
         Box::pin(async move {
-            match std::fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // Idempotent. The worker may retry, or a concurrent
-                    // path may have removed the file.
-                    Ok(())
-                }
-                Err(e) => Err(WalRetentionSourceError::Failed(format!(
-                    "remove_file {}: {e}",
-                    path.display()
-                ))),
-            }
+            glommio::executor()
+                .spawn_blocking(move || match std::fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // Idempotent. The worker may retry, or a concurrent
+                        // path may have removed the file.
+                        Ok(())
+                    }
+                    Err(e) => Err(WalRetentionSourceError::Failed(format!(
+                        "remove_file {}: {e}",
+                        path.display()
+                    ))),
+                })
+                .await
         })
     }
+}
+
+fn list_retention_segments(
+    dir: PathBuf,
+    uuid: [u8; 16],
+    durable_lsn: u64,
+) -> Result<Vec<SegmentDesc>, WalRetentionSourceError> {
+    let reader = WalReader::open(&dir, uuid)
+        .map_err(|e| WalRetentionSourceError::Failed(format!("WalReader::open: {e}")))?;
+    let infos = reader.segments();
+    let mut segs = Vec::with_capacity(infos.len());
+    for (i, s) in infos.iter().enumerate() {
+        // Segments carry a contiguous, gap-free LSN range (the
+        // reader enforces `next.starting_lsn == prev.last + 1`), so
+        // a completed segment's true last LSN is the next segment's
+        // `starting_lsn - 1`. The active (highest-seq) segment has
+        // no successor; use `durable_lsn` as a lower bound. Both
+        // are correct for retention: they never *under*-report a
+        // completed segment (which would risk deleting a straddler),
+        // and the active segment is guarded against deletion anyway.
+        let last_lsn = match infos.get(i + 1) {
+            Some(next) => next.starting_lsn.saturating_sub(1),
+            None => durable_lsn,
+        };
+        segs.push(SegmentDesc {
+            segment_id: s.segment_seq,
+            first_lsn: s.starting_lsn,
+            last_lsn: last_lsn.max(s.starting_lsn),
+            size_bytes: s.file_size,
+        });
+    }
+    Ok(segs)
 }
 
 // ---------------------------------------------------------------------------
