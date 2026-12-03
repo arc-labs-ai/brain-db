@@ -327,7 +327,8 @@ max_related_statements_per_entity = 5
 enabled = true
 # Seconds between reclamation cycles. Defaults to 86400.
 period_seconds = 86400
-# Maximum spaces visited per cycle. Defaults to 16.
+# Maximum discovery slots per cycle. Each space and each namespace with
+# no eligible space consumes one slot. Defaults to 16.
 batch_size = 16
 # Maximum source frames inspected per space per pass. Defaults to 64.
 frame_ceiling = 64

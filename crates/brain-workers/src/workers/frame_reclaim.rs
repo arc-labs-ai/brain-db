@@ -1,18 +1,21 @@
 //! Reclaims dead memory-frame bytes under per-space write exclusion.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, LinkedList};
 use std::future::Future;
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{NamespaceId, SpaceId};
 use brain_metadata::frames::reclaim::{reclaim_memory_frames_bounded, ReclaimCursor};
-use brain_metadata::tables::space::{space_range_bounds, SPACES_TABLE};
+use brain_metadata::tables::space::{space_key, space_range_bounds, SPACES_TABLE};
 use brain_metadata::tables::vector_pointer::memory_vector_pointer_scan_space;
 use brain_ops::RealWriterHandle;
+use brain_planner::{executor::context::NamespaceStores, SharedMetadataDb};
 use brain_storage::frames::{segment::read_tip, Tip};
+use brain_storage::layout::SpacePaths;
 
 use crate::{Worker, WorkerConfig, WorkerContext, WorkerError, WorkerKind};
 
@@ -126,13 +129,246 @@ impl Default for FrameReclaimKnobs {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SpaceWindow {
+    after: SpaceId,
+    through: SpaceId,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DiscoveryCursor {
+    Start,
+    AfterNamespace {
+        namespace: NamespaceId,
+        through: NamespaceId,
+    },
+    InNamespace {
+        namespace: NamespaceId,
+        through: NamespaceId,
+        spaces: SpaceWindow,
+    },
+}
+
+struct DiscoveryTarget {
+    namespace: NamespaceId,
+    space: SpaceId,
+    store: SharedMetadataDb,
+    paths: SpacePaths,
+}
+
+struct DiscoveryVisit {
+    resume: DiscoveryCursor,
+    target: Result<Option<DiscoveryTarget>, WorkerError>,
+}
+
+struct DiscoveryPage {
+    visits: Vec<DiscoveryVisit>,
+    finishes_rotation: bool,
+}
+
+impl DiscoveryPage {
+    fn read(stores: &NamespaceStores, mut cursor: DiscoveryCursor, budget: usize) -> Self {
+        let mut page = Self {
+            visits: Vec::new(),
+            finishes_rotation: false,
+        };
+        while page.visits.len() < budget {
+            let (opened, through, window) = match cursor {
+                DiscoveryCursor::Start => {
+                    let Some(through) = stores.last_open_namespace() else {
+                        page.finishes_rotation = true;
+                        break;
+                    };
+                    (
+                        stores.next_open_namespace(Unbounded, through),
+                        through,
+                        None,
+                    )
+                }
+                DiscoveryCursor::AfterNamespace { namespace, through } => (
+                    stores.next_open_namespace(Excluded(namespace), through),
+                    through,
+                    None,
+                ),
+                DiscoveryCursor::InNamespace {
+                    namespace,
+                    through,
+                    spaces,
+                } => {
+                    let opened = stores.next_open_namespace(Included(namespace), namespace);
+                    if opened.is_none() {
+                        cursor = DiscoveryCursor::AfterNamespace { namespace, through };
+                        continue;
+                    }
+                    (opened, through, Some(spaces))
+                }
+            };
+            let Some((namespace, store, paths)) = opened else {
+                page.finishes_rotation = true;
+                break;
+            };
+            let after_namespace = DiscoveryCursor::AfterNamespace { namespace, through };
+            let spaces = if paths.root().is_dir() {
+                read_space_page(&store, namespace, window, budget - page.visits.len())
+            } else {
+                Ok(None)
+            };
+            match spaces {
+                Ok(Some((spaces, last, space_through))) => {
+                    for space in spaces {
+                        cursor = if space == last {
+                            after_namespace
+                        } else {
+                            DiscoveryCursor::InNamespace {
+                                namespace,
+                                through,
+                                spaces: SpaceWindow {
+                                    after: space,
+                                    through: space_through,
+                                },
+                            }
+                        };
+                        page.visits.push(DiscoveryVisit {
+                            resume: cursor,
+                            target: Ok(Some(DiscoveryTarget {
+                                namespace,
+                                space,
+                                store: Arc::clone(&store),
+                                paths: paths.space(space),
+                            })),
+                        });
+                    }
+                }
+                Ok(None) => {
+                    cursor = after_namespace;
+                    page.visits.push(DiscoveryVisit {
+                        resume: cursor,
+                        target: Ok(None),
+                    });
+                }
+                Err(error) => {
+                    cursor = after_namespace;
+                    page.visits.push(DiscoveryVisit {
+                        resume: cursor,
+                        target: Err(error),
+                    });
+                    break;
+                }
+            }
+            if cursor
+                == (DiscoveryCursor::AfterNamespace {
+                    namespace: through,
+                    through,
+                })
+            {
+                page.finishes_rotation = true;
+                break;
+            }
+        }
+        if let DiscoveryCursor::AfterNamespace { namespace, through } = cursor {
+            page.finishes_rotation |= namespace == through;
+        }
+        page
+    }
+}
+
+fn space_id_from_key(key: [u8; 20]) -> SpaceId {
+    SpaceId::from(<[u8; 16]>::try_from(&key[4..]).unwrap())
+}
+
+fn read_space_page(
+    store: &brain_metadata::MetadataDb,
+    namespace: NamespaceId,
+    window: Option<SpaceWindow>,
+    limit: usize,
+) -> Result<Option<(Vec<SpaceId>, SpaceId, SpaceId)>, WorkerError> {
+    let snapshot = store.read_txn().map_err(internal)?;
+    let table = snapshot.open_table(SPACES_TABLE).map_err(internal)?;
+    let (lo, hi) = space_range_bounds(namespace.raw());
+    let (lower, upper) = match window {
+        Some(window) => (
+            Excluded(space_key(namespace.raw(), *window.after.0.as_bytes())),
+            space_key(namespace.raw(), *window.through.0.as_bytes()),
+        ),
+        None => (Included(lo), hi),
+    };
+    let mut rows = table
+        .range::<[u8; 20]>((lower, Included(upper)))
+        .map_err(internal)?;
+    let Some(last) = rows.next_back().transpose().map_err(internal)? else {
+        return Ok(None);
+    };
+    let last = space_id_from_key(last.0.value());
+    let through = window.map_or(last, |window| window.through);
+    let spaces = rows
+        .map(|row| {
+            row.map(|(key, _)| space_id_from_key(key.value()))
+                .map_err(internal)
+        })
+        .chain(std::iter::once(Ok(last)))
+        .take(limit)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some((spaces, last, through)))
+}
+
+type SweepKey = (NamespaceId, SpaceId);
+type SweepMap = BTreeMap<SweepKey, SpaceSweep>;
+
+#[derive(Default)]
+struct SweepCache {
+    current: SweepMap,
+    previous: SweepMap,
+    retired: LinkedList<SweepMap>,
+}
+
+impl SweepCache {
+    fn remove(&mut self, key: &SweepKey) -> Option<SpaceSweep> {
+        self.current
+            .remove(key)
+            .or_else(|| self.previous.remove(key))
+    }
+
+    fn insert(&mut self, key: SweepKey, sweep: SpaceSweep) {
+        self.current.insert(key, sweep);
+    }
+
+    fn finish_rotation(&mut self) {
+        let unvisited = std::mem::replace(&mut self.previous, std::mem::take(&mut self.current));
+        if !unvisited.is_empty() {
+            self.retired.push_back(unvisited);
+        }
+    }
+
+    fn release_retired(&mut self, budget: usize) {
+        for _ in 0..budget {
+            let Some(entries) = self.retired.front_mut() else {
+                break;
+            };
+            entries.pop_first();
+            if entries.is_empty() {
+                self.retired.pop_front();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn get(&self, key: &SweepKey) -> Option<&SpaceSweep> {
+        self.current.get(key).or_else(|| self.previous.get(key))
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &SweepKey) -> bool {
+        self.get(key).is_some()
+    }
+}
+
 pub struct FrameReclaimWorker {
     config: WorkerConfig,
     knobs: FrameReclaimKnobs,
     enabled: bool,
     writer: Arc<RealWriterHandle>,
-    cursor: Cell<Option<(NamespaceId, SpaceId)>>,
-    sweeps: RefCell<HashMap<(NamespaceId, SpaceId), SpaceSweep>>,
+    cursor: Cell<DiscoveryCursor>,
+    sweeps: RefCell<SweepCache>,
 }
 
 impl FrameReclaimWorker {
@@ -144,8 +380,8 @@ impl FrameReclaimWorker {
             knobs: FrameReclaimKnobs::default(),
             enabled: false,
             writer,
-            cursor: Cell::new(None),
-            sweeps: RefCell::new(HashMap::new()),
+            cursor: Cell::new(DiscoveryCursor::Start),
+            sweeps: RefCell::new(SweepCache::default()),
         }
     }
 
@@ -185,9 +421,6 @@ impl FrameReclaimWorker {
         self
     }
 
-    /// Appends preserve an in-flight sweep and require another sweep before
-    /// the space can be cached as clean. Other changes invalidate coverage.
-    /// A refusal discards the continuation and requires a fresh sweep.
     async fn reclaim_once(&self, ctx: &WorkerContext) -> Result<usize, WorkerError> {
         if !self.enabled
             || !self.config.enabled
@@ -197,151 +430,146 @@ impl FrameReclaimWorker {
             return Ok(0);
         }
         let start = Instant::now();
-        let stores = &ctx.ops.executor.stores;
-        let discovery_stores = stores.clone();
-        let mut spaces = self
-            .writer
-            .run_frame_reclaim_discovery(move || {
-                let mut spaces = Vec::new();
-                for (namespace, store) in discovery_stores.sweep_open_namespaces() {
-                    let snapshot = store.read_txn().map_err(internal)?;
-                    let table = snapshot.open_table(SPACES_TABLE).map_err(internal)?;
-                    let (lo, hi) = space_range_bounds(namespace.raw());
-                    for entry in table.range(lo..=hi).map_err(internal)? {
-                        let (key, _) = entry.map_err(internal)?;
-                        let bytes = key.value();
-                        spaces.push((
-                            namespace,
-                            SpaceId::from(<[u8; 16]>::try_from(&bytes[4..]).unwrap()),
-                        ));
-                    }
-                }
-                spaces.sort_by_key(|(namespace, space)| (namespace.raw(), *space.0.as_bytes()));
-                Ok::<_, WorkerError>(spaces)
-            })
-            .await
-            .map_err(internal)??;
-        self.sweeps.borrow_mut().retain(|(namespace, space), _| {
-            spaces
-                .binary_search_by_key(
-                    &(namespace.raw(), *space.0.as_bytes()),
-                    |(namespace, space)| (namespace.raw(), *space.0.as_bytes()),
-                )
-                .is_ok()
-        });
-        if let Some((namespace, space)) = self.cursor.get() {
-            let cursor = (namespace.raw(), *space.0.as_bytes());
-            let split = spaces.partition_point(|(namespace, space)| {
-                (namespace.raw(), *space.0.as_bytes()) <= cursor
-            });
-            spaces.rotate_left(split);
+        let budget = self.config.batch_size;
+        let cursor = self.cursor.get();
+        if ctx.is_shutdown() {
+            return Ok(0);
         }
+        self.sweeps.borrow_mut().release_retired(budget);
+        let stores = ctx.ops.executor.stores.clone();
+        let page = self
+            .writer
+            .run_frame_reclaim_discovery(move || DiscoveryPage::read(&stores, cursor, budget))
+            .await
+            .map_err(internal)?;
         let mut visited = 0;
-        // Each cycle acquires exclusion for at most batch_size spaces; each
-        // pass inspects at most frame_ceiling source frames.
-        for (namespace, space) in spaces.into_iter().take(self.config.batch_size) {
+        let mut visits = page.visits.into_iter().peekable();
+        while let Some(visit) = visits.next() {
             if ctx.is_shutdown() || start.elapsed() >= self.config.max_runtime {
-                break;
+                return Ok(visited);
             }
-            let store = stores.get(namespace).map_err(internal)?;
-            let paths = stores
-                .namespace_paths(namespace)
-                .map_err(internal)?
-                .space(space);
-            let keys = store.subject_keys().ok_or_else(|| {
-                WorkerError::Internal("frame reclaim requires payload keys".into())
-            })?;
-            let pass = self.writer.frame_reclaim_pass(namespace, space).await;
-            self.cursor.set(Some((namespace, space)));
-            let scope = brain_metadata::RowScope::new(namespace, space);
-            let previous = self.sweeps.borrow_mut().remove(&(namespace, space));
-            let current = SweepSnapshot::read(&store, scope, &paths)?;
-            let (cursor, appended) = match previous {
-                Some(SpaceSweep {
-                    snapshot,
-                    progress: SweepProgress::Complete,
-                }) if snapshot.matches(&current) => {
-                    self.sweeps.borrow_mut().insert(
-                        (namespace, space),
-                        SpaceSweep {
-                            snapshot: current,
-                            progress: SweepProgress::Complete,
-                        },
-                    );
-                    drop(pass);
-                    futures_lite::future::yield_now().await;
-                    continue;
-                }
-                Some(SpaceSweep {
-                    snapshot,
-                    progress: SweepProgress::InFlight { cursor, appended },
-                }) => {
-                    if snapshot.matches(&current) {
-                        (Some(cursor), appended)
-                    } else if snapshot.extended_by_append(&current) {
-                        (Some(cursor), true)
-                    } else {
-                        (None, false)
-                    }
-                }
-                _ => (None, false),
+            self.cursor.set(visit.resume);
+            let reclaimed = match visit.target {
+                Ok(Some(target)) => self.reclaim_space(target).await,
+                Ok(None) => Ok(false),
+                Err(error) => Err(error),
             };
-            drop(current);
-            let report = reclaim_memory_frames_bounded(
-                &store,
-                scope,
-                &paths,
-                keys,
-                self.knobs.frame_ceiling,
-                cursor,
-            )
-            .map_err(WorkerError::FrameReclaim)?;
-            if let Some(refusal) = report.refused_frame {
-                return Err(WorkerError::FrameReclaimRefused {
-                    namespace,
-                    space,
-                    refusal,
-                });
+            if reclaimed.is_err() && page.finishes_rotation && visits.peek().is_none() {
+                self.finish_rotation();
             }
-            if !report.restart_required {
-                let progress = match report.next_batch.clone() {
-                    Some(cursor) => Some(SweepProgress::InFlight { cursor, appended }),
-                    None if report.space_complete && !appended => Some(SweepProgress::Complete),
-                    None => None,
-                };
-                if let Some(progress) = progress {
-                    let snapshot = SweepSnapshot::read(&store, scope, &paths)?;
-                    self.sweeps
-                        .borrow_mut()
-                        .insert((namespace, space), SpaceSweep { snapshot, progress });
-                }
-            }
-            drop(pass);
-            tracing::debug_span!(
-                "frame_reclaim_space",
-                namespace = namespace.raw(),
-                space = %space.0.simple(),
-            )
-            .in_scope(|| {
-                tracing::debug!(
-                    active_sequence = report.active_sequence,
-                    frames_examined = report.frames_examined,
-                    frames_rewritten = report.frames_rewritten,
-                    frames_dropped_unopened = report.frames_dropped_unopened,
-                    dead_frame_sealed_bytes_omitted_from_replacement =
-                        report.dead_frame_sealed_bytes_omitted_from_replacement,
-                    segments_retired = report.segments_retired.len() as u64,
-                    segments_superseded_pending_retirement =
-                        report.segments_superseded_pending_retirement.len() as u64,
-                    space_complete = report.space_complete,
-                    restart_required = report.restart_required,
-                    "frame reclaim batch finished"
-                );
-            });
-            visited += 1;
+            visited += usize::from(reclaimed?);
             futures_lite::future::yield_now().await;
         }
+        if page.finishes_rotation {
+            self.finish_rotation();
+        }
         Ok(visited)
+    }
+
+    fn finish_rotation(&self) {
+        self.cursor.set(DiscoveryCursor::Start);
+        self.sweeps.borrow_mut().finish_rotation();
+    }
+
+    /// Appends preserve an in-flight sweep and require another sweep before
+    /// the space can be cached as clean. Other changes invalidate coverage.
+    /// A refusal discards the continuation and requires a fresh sweep.
+    async fn reclaim_space(&self, target: DiscoveryTarget) -> Result<bool, WorkerError> {
+        let DiscoveryTarget {
+            namespace,
+            space,
+            store,
+            paths,
+        } = target;
+        let keys = store
+            .subject_keys()
+            .ok_or_else(|| WorkerError::Internal("frame reclaim requires payload keys".into()))?;
+        let pass = self.writer.frame_reclaim_pass(namespace, space).await;
+        let scope = brain_metadata::RowScope::new(namespace, space);
+        let previous = self.sweeps.borrow_mut().remove(&(namespace, space));
+        let current = SweepSnapshot::read(&store, scope, &paths)?;
+        let (cursor, appended) = match previous {
+            Some(SpaceSweep {
+                snapshot,
+                progress: SweepProgress::Complete,
+            }) if snapshot.matches(&current) => {
+                self.sweeps.borrow_mut().insert(
+                    (namespace, space),
+                    SpaceSweep {
+                        snapshot: current,
+                        progress: SweepProgress::Complete,
+                    },
+                );
+                drop(pass);
+                return Ok(false);
+            }
+            Some(SpaceSweep {
+                snapshot,
+                progress: SweepProgress::InFlight { cursor, appended },
+            }) => {
+                if snapshot.matches(&current) {
+                    (Some(cursor), appended)
+                } else if snapshot.extended_by_append(&current) {
+                    (Some(cursor), true)
+                } else {
+                    (None, false)
+                }
+            }
+            _ => (None, false),
+        };
+        drop(current);
+        let report = reclaim_memory_frames_bounded(
+            &store,
+            scope,
+            &paths,
+            keys,
+            self.knobs.frame_ceiling,
+            cursor,
+        )
+        .map_err(WorkerError::FrameReclaim)?;
+        if let Some(refusal) = report.refused_frame {
+            return Err(WorkerError::FrameReclaimRefused {
+                namespace,
+                space,
+                refusal,
+            });
+        }
+        if !report.restart_required {
+            let progress = match report.next_batch.clone() {
+                Some(cursor) => Some(SweepProgress::InFlight { cursor, appended }),
+                None if report.space_complete && !appended => Some(SweepProgress::Complete),
+                None => None,
+            };
+            if let Some(progress) = progress {
+                let snapshot = SweepSnapshot::read(&store, scope, &paths)?;
+                self.sweeps
+                    .borrow_mut()
+                    .insert((namespace, space), SpaceSweep { snapshot, progress });
+            }
+        }
+        drop(pass);
+        tracing::debug_span!(
+            "frame_reclaim_space",
+            namespace = namespace.raw(),
+            space = %space.0.simple(),
+        )
+        .in_scope(|| {
+            tracing::debug!(
+                active_sequence = report.active_sequence,
+                frames_examined = report.frames_examined,
+                frames_rewritten = report.frames_rewritten,
+                frames_dropped_unopened = report.frames_dropped_unopened,
+                dead_frame_sealed_bytes_omitted_from_replacement =
+                    report.dead_frame_sealed_bytes_omitted_from_replacement,
+                segments_retired = report.segments_retired.len() as u64,
+                segments_superseded_pending_retirement =
+                    report.segments_superseded_pending_retirement.len() as u64,
+                space_complete = report.space_complete,
+                restart_required = report.restart_required,
+                "frame reclaim batch finished"
+            );
+        });
+        Ok(true)
     }
 }
 
@@ -372,7 +600,7 @@ mod tests {
     use super::*;
     use brain_core::{MemoryId, MemoryKind, SessionId, TrustTier, VECTOR_DIM};
     use brain_embed::Dispatcher;
-    use brain_metadata::tables::space::{space_key, SpaceMetadata};
+    use brain_metadata::tables::space::SpaceMetadata;
     use brain_ops::write::phase::TombstoneMode;
     use brain_ops::write::{Phase, TombstoneTarget, Write, WriteId};
     use std::rc::Rc;
@@ -400,6 +628,156 @@ mod tests {
         (dir, fx)
     }
 
+    fn seed_discovery_namespace(stores: &NamespaceStores, namespace: u32, spaces: &[u8]) {
+        let namespace = NamespaceId::from(namespace);
+        let store = stores.get(namespace).unwrap();
+        let txn = store.write_txn().unwrap();
+        {
+            let mut table = txn.open_table(SPACES_TABLE).unwrap();
+            for &space in spaces {
+                table
+                    .insert(
+                        space_key(namespace.raw(), [space; 16]),
+                        SpaceMetadata::new(1, "discovery-test".into(), None),
+                    )
+                    .unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+
+    fn discovery_targets(page: &DiscoveryPage) -> Vec<(u32, SpaceId)> {
+        page.visits
+            .iter()
+            .filter_map(|visit| {
+                let target = visit.target.as_ref().unwrap().as_ref()?;
+                Some((target.namespace.raw(), target.space))
+            })
+            .collect()
+    }
+
+    fn next_discovery_cursor(page: &DiscoveryPage) -> DiscoveryCursor {
+        if page.finishes_rotation {
+            DiscoveryCursor::Start
+        } else {
+            page.visits.last().unwrap().resume
+        }
+    }
+
+    #[test]
+    fn discovery_bounds_and_completes_a_stable_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = crate::test_support::shard_parts(dir.path()).stores;
+        for namespace in 1..=5 {
+            seed_discovery_namespace(&stores, namespace, &[1]);
+        }
+        let budget = 2;
+        let mut cursor = DiscoveryCursor::Start;
+        let mut seen = Vec::new();
+        for expected_done in [false, false, true] {
+            let page = DiscoveryPage::read(&stores, cursor, budget);
+            assert!(page.visits.len() <= budget);
+            assert_eq!(page.finishes_rotation, expected_done);
+            seen.extend(discovery_targets(&page));
+            cursor = next_discovery_cursor(&page);
+        }
+        assert_eq!(
+            seen,
+            (1..=5)
+                .map(|id| (id, SpaceId::from([1; 16])))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(cursor, DiscoveryCursor::Start);
+
+        seed_discovery_namespace(&stores, 6, &[]);
+        seed_discovery_namespace(&stores, 7, &[1, 2, 3]);
+        let page = DiscoveryPage::read(
+            &stores,
+            DiscoveryCursor::AfterNamespace {
+                namespace: NamespaceId::from(5),
+                through: NamespaceId::from(7),
+            },
+            budget,
+        );
+        assert_eq!(page.visits.len(), 2);
+        assert!(page.visits[0].target.as_ref().unwrap().is_none());
+        assert_eq!(discovery_targets(&page), vec![(7, SpaceId::from([1; 16]))]);
+        let page = DiscoveryPage::read(&stores, next_discovery_cursor(&page), budget);
+        assert_eq!(page.visits.len(), 2);
+        assert_eq!(
+            discovery_targets(&page),
+            vec![(7, SpaceId::from([2; 16])), (7, SpaceId::from([3; 16]))]
+        );
+        assert!(page.finishes_rotation);
+    }
+
+    #[test]
+    fn discovery_resumes_across_namespace_addition_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = crate::test_support::shard_parts(dir.path()).stores;
+        for namespace in [2, 4, 6] {
+            seed_discovery_namespace(&stores, namespace, &[1]);
+        }
+        let first = DiscoveryPage::read(&stores, DiscoveryCursor::Start, 1);
+        assert_eq!(discovery_targets(&first), vec![(2, SpaceId::from([1; 16]))]);
+
+        seed_discovery_namespace(&stores, 1, &[1]);
+        seed_discovery_namespace(&stores, 8, &[1]);
+        let removed = stores.namespace_paths(NamespaceId::from(4)).unwrap();
+        std::fs::rename(removed.root(), dir.path().join("removed-namespace")).unwrap();
+
+        let second = DiscoveryPage::read(&stores, next_discovery_cursor(&first), 1);
+        assert_eq!(second.visits.len(), 1);
+        assert!(discovery_targets(&second).is_empty());
+        assert!(!second.finishes_rotation);
+        let third = DiscoveryPage::read(&stores, next_discovery_cursor(&second), 1);
+        assert_eq!(discovery_targets(&third), vec![(6, SpaceId::from([1; 16]))]);
+        assert!(third.finishes_rotation);
+
+        let next = DiscoveryPage::read(&stores, next_discovery_cursor(&third), 5);
+        assert_eq!(next.visits.len(), 5);
+        assert_eq!(
+            discovery_targets(&next),
+            [1, 2, 6, 8]
+                .into_iter()
+                .map(|id| (id, SpaceId::from([1; 16])))
+                .collect::<Vec<_>>()
+        );
+        assert!(next.finishes_rotation);
+    }
+
+    #[test]
+    fn discovery_sweep_cache_releases_retired_entries_within_budget() {
+        let mut cache = SweepCache::default();
+        let namespace = NamespaceId::from(1);
+        let key = |id| (namespace, SpaceId::from([id; 16]));
+        for id in 1..=3 {
+            cache.insert(
+                key(id),
+                SpaceSweep {
+                    snapshot: SweepSnapshot {
+                        tip: Tip::empty(),
+                        active_len: 0,
+                        pointers: Vec::new(),
+                    },
+                    progress: SweepProgress::Complete,
+                },
+            );
+        }
+        cache.finish_rotation();
+        let retained = cache.remove(&key(2)).unwrap();
+        cache.insert(key(2), retained);
+        cache.finish_rotation();
+        assert!(cache.contains_key(&key(2)));
+        assert!(!cache.contains_key(&key(1)));
+        assert_eq!(cache.retired.front().unwrap().len(), 2);
+        cache.release_retired(1);
+        assert_eq!(cache.retired.front().unwrap().len(), 1);
+        cache.release_retired(1);
+        assert!(cache.retired.is_empty());
+        assert!(cache.contains_key(&key(2)));
+    }
+
     #[test]
     fn disabled_by_default() {
         let (_dir, fx) = fixture();
@@ -408,8 +786,8 @@ mod tests {
             knobs: FrameReclaimKnobs::default(),
             enabled: false,
             writer: fx.writer,
-            cursor: Cell::new(None),
-            sweeps: RefCell::new(HashMap::new()),
+            cursor: Cell::new(DiscoveryCursor::Start),
+            sweeps: RefCell::new(SweepCache::default()),
         };
         assert!(!worker.enabled);
         assert!(!worker.config.enabled);
@@ -482,8 +860,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cycle_reclaims_hard_forgotten_frame_bytes() {
-        let (_dir, fx) = fixture();
+    async fn cycle_reclaims_hard_forgotten_frame_bytes_without_catalog() {
+        let (dir, fx) = fixture();
         let space = SpaceId::new();
         let (writer, ctx, store, paths) = context(fx, space);
         let namespace = ctx.ops.executor.caller_namespace;
@@ -523,6 +901,8 @@ mod tests {
         )
         .unwrap()
         .is_none());
+        std::fs::remove_file(brain_storage::ShardPaths::at(dir.path()).namespace_catalog())
+            .unwrap();
         let worker = FrameReclaimWorker::new(writer).enabled();
         assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 1);
         let tip = read_tip(&paths).unwrap();
@@ -868,12 +1248,21 @@ mod tests {
         let worker = bounded_worker(writer, 1);
         let original = [pointer(&store, 2), pointer(&store, 5)];
         worker.run_cycle(&ctx).await.unwrap();
-        let first_cursor = worker.sweeps.borrow()[&(namespace, spaces[0])]
+        let first_cursor = worker
+            .sweeps
+            .borrow()
+            .get(&(namespace, spaces[0]))
+            .unwrap()
             .cursor()
             .cloned();
         worker.run_cycle(&ctx).await.unwrap();
         assert_eq!(
-            worker.sweeps.borrow()[&(namespace, spaces[0])].cursor(),
+            worker
+                .sweeps
+                .borrow()
+                .get(&(namespace, spaces[0]))
+                .unwrap()
+                .cursor(),
             first_cursor.as_ref()
         );
         worker.run_cycle(&ctx).await.unwrap();
@@ -910,7 +1299,11 @@ mod tests {
         }
         let worker = bounded_worker(writer, 1);
         worker.run_cycle(&ctx).await.unwrap();
-        assert!(worker.sweeps.borrow()[&(namespace, space)]
+        assert!(worker
+            .sweeps
+            .borrow()
+            .get(&(namespace, space))
+            .unwrap()
             .cursor()
             .is_some());
         let second = pointer(&store, 2);

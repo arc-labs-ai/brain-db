@@ -1204,7 +1204,8 @@ pub struct FrameReclaimWorkerConfig {
     /// Seconds between reclamation cycles. Defaults to 86,400.
     #[serde(default = "default_frame_reclaim_period_seconds")]
     pub period_seconds: u64,
-    /// Maximum spaces visited per cycle. Defaults to 16.
+    /// Maximum discovery slots per cycle. Each space and each namespace with
+    /// no eligible space consumes one slot. Defaults to 16.
     #[serde(default = "default_frame_reclaim_batch_size")]
     pub batch_size: usize,
     /// Maximum source frames inspected per space per pass. Defaults to 64.

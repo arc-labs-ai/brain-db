@@ -8,7 +8,8 @@
 //! side). An `arena: Arc<Arena>` field may be added later if a caller
 //! needs raw arena access — current executors don't.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -204,10 +205,7 @@ pub type SharedMetadataDb = Arc<MetadataDb>;
 #[derive(Clone)]
 pub struct NamespaceStores {
     shared: SharedMetadataDb,
-    /// Per-namespace databases, opened on first use and cached.
-    per_namespace: Arc<
-        std::sync::RwLock<std::collections::HashMap<brain_core::NamespaceId, SharedMetadataDb>>,
-    >,
+    per_namespace: Arc<std::sync::RwLock<BTreeMap<brain_core::NamespaceId, OpenNamespaceStore>>>,
     /// The shard root. Every per-namespace path derives from it through
     /// `brain_storage`'s layout, which owns the on-disk shape.
     shard_root: std::path::PathBuf,
@@ -220,6 +218,11 @@ pub struct NamespaceStores {
     /// store that was handed none — a name tag is only an index key for as long
     /// as every write in the space computes the same one.
     keys: Option<Arc<dyn NamespaceKeySources>>,
+}
+
+struct OpenNamespaceStore {
+    store: SharedMetadataDb,
+    paths: brain_storage::NamespacePaths,
 }
 
 /// Prints shape only, including **whether** key sources are attached — the one
@@ -246,7 +249,7 @@ impl NamespaceStores {
     pub fn new(shared: SharedMetadataDb, shard_root: std::path::PathBuf) -> Self {
         Self {
             shared,
-            per_namespace: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            per_namespace: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             shard_root,
             keys: None,
         }
@@ -301,7 +304,7 @@ impl NamespaceStores {
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
         if let Ok(map) = self.per_namespace.read() {
             if let Some(found) = map.get(&namespace) {
-                return Ok(Arc::clone(found));
+                return Ok(Arc::clone(&found.store));
             }
         }
         // An authenticated namespace always has a store. Its directory is
@@ -362,12 +365,15 @@ impl NamespaceStores {
                  refuses every entity write and every space provisioning",
             );
         }
-        let handle: SharedMetadataDb = Arc::new(db);
+        let opened = OpenNamespaceStore {
+            store: Arc::new(db),
+            paths,
+        };
         let mut map = self
             .per_namespace
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(Arc::clone(map.entry(namespace).or_insert(handle)))
+        Ok(Arc::clone(&map.entry(namespace).or_insert(opened).store))
     }
 
     /// The directory `namespace` owns on this shard, and the address that
@@ -438,12 +444,41 @@ impl NamespaceStores {
         })
     }
 
-    /// Safe to call off the shard thread because it opens no stores.
-    /// A namespace becomes visible once its first `get` publishes its handle.
-    pub fn sweep_open_namespaces(&self) -> Vec<(brain_core::NamespaceId, SharedMetadataDb)> {
-        self.sweep_namespace_stores(|namespace| {
-            self.per_namespace.read().ok()?.get(&namespace).cloned()
-        })
+    /// Upper namespace ID among the stores published on this shard.
+    pub fn last_open_namespace(&self) -> Option<brain_core::NamespaceId> {
+        let stores = self
+            .per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stores.last_key_value().map(|(&namespace, _)| namespace)
+    }
+
+    /// First published store in the requested bounds and its canonical paths.
+    /// This lookup opens no store and reads no catalog.
+    pub fn next_open_namespace(
+        &self,
+        lower: Bound<brain_core::NamespaceId>,
+        through: brain_core::NamespaceId,
+    ) -> Option<(
+        brain_core::NamespaceId,
+        SharedMetadataDb,
+        brain_storage::NamespacePaths,
+    )> {
+        match lower {
+            Bound::Included(namespace) if namespace > through => return None,
+            Bound::Excluded(namespace) if namespace >= through => return None,
+            _ => {}
+        }
+        let stores = self
+            .per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stores
+            .range((lower, Bound::Included(through)))
+            .next()
+            .map(|(&namespace, opened)| {
+                (namespace, Arc::clone(&opened.store), opened.paths.clone())
+            })
     }
 
     fn sweep_namespace_stores(
@@ -1013,11 +1048,9 @@ mod namespace_stores_tests {
         let (_dir, stores, _shared, ids) = shard(&names);
 
         for namespace in ids {
+            let lookup = || stores.next_open_namespace(Bound::Included(namespace), namespace);
             assert!(
-                stores
-                    .sweep_open_namespaces()
-                    .iter()
-                    .all(|(id, _)| *id != namespace),
+                lookup().is_none(),
                 "a cataloged directory alone does not publish a store"
             );
 
@@ -1025,7 +1058,7 @@ mod namespace_stores_tests {
                 let first_access = scope.spawn(|| stores.get(namespace));
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {
-                    stores.sweep_open_namespaces();
+                    let _ = lookup();
                     if first_access.is_finished() {
                         break;
                     }
@@ -1035,12 +1068,11 @@ mod namespace_stores_tests {
             })
             .expect("first access can open the store during a sweep");
 
-            let published = stores
-                .sweep_open_namespaces()
-                .into_iter()
-                .find(|(id, _)| *id == namespace)
-                .expect("first access publishes the store");
-            assert!(Arc::ptr_eq(&opened, &published.1));
+            let (published_id, published, paths) =
+                lookup().expect("first access publishes the store");
+            assert_eq!(published_id, namespace);
+            assert!(Arc::ptr_eq(&opened, &published));
+            assert_eq!(opened.path(), paths.metadata_db().as_path());
         }
     }
 
