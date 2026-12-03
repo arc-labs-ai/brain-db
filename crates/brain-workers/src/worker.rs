@@ -67,6 +67,11 @@ pub trait Worker: 'static {
         Box::pin(async { Ok(NotifiedWork::Complete(0)) })
     }
 
+    /// Await work that can outlive a cancelled cycle before the stores close.
+    fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(async {})
+    }
+
     /// Execute one bounded cycle. Returns the number of units
     /// processed — the scheduler adds it to `processed_total`.
     ///

@@ -1920,8 +1920,8 @@ mod cursor_tests {
 }
 
 impl RealWriterHandle {
-    /// Runs one frame reclaim discovery job on the writer's blocking executor.
-    pub async fn run_frame_reclaim_discovery<T, F>(&self, job: F) -> Result<T, WriterError>
+    /// Runs one frame reclaim job (discovery, staging or retirement) on the writer's blocking executor.
+    pub async fn run_frame_reclaim_job<T, F>(&self, job: F) -> Result<T, WriterError>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,

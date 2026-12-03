@@ -95,6 +95,33 @@ pub struct VectorSegment {
     append_state: AppendState,
 }
 
+/// An unpublished replacement whose header and frames are synced together.
+pub struct ReclaimSegment(VectorSegment);
+
+impl ReclaimSegment {
+    pub fn create(paths: &SpacePaths, space: SpaceId, sequence: u64) -> Result<Self, SegmentError> {
+        VectorSegment::create_exclusive_with_sync(paths, space, sequence, |_| Ok(())).map(Self)
+    }
+
+    /// The offset becomes durable only after the batch sync succeeds.
+    pub fn append_sealed(
+        &mut self,
+        nonce: &[u8; FRAME_NONCE_BYTES],
+        sealed: &[u8],
+    ) -> Result<u64, SegmentError> {
+        self.0.append_with_sync(nonce, sealed, |_| Ok(()))
+    }
+
+    /// Durably seal the replacement before publishing its tip.
+    pub fn finish(self, sync: impl FnOnce(&File) -> io::Result<()>) -> Result<(), SegmentError> {
+        if self.0.append_state == AppendState::RecoveryRequired {
+            return Err(SegmentError::RecoveryRequired { path: self.0.path });
+        }
+        sync(&self.0.file)?;
+        Ok(())
+    }
+}
+
 impl VectorSegment {
     /// Create a new, empty segment, refusing an existing sequence without changes.
     ///
@@ -104,6 +131,15 @@ impl VectorSegment {
         paths: &SpacePaths,
         space: SpaceId,
         sequence: u64,
+    ) -> Result<Self, SegmentError> {
+        Self::create_exclusive_with_sync(paths, space, sequence, File::sync_all)
+    }
+
+    fn create_exclusive_with_sync(
+        paths: &SpacePaths,
+        space: SpaceId,
+        sequence: u64,
+        sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<Self, SegmentError> {
         ensure_durable_directory(&paths.vectors())?;
         let path = paths.vector_segment(sequence);
@@ -124,7 +160,7 @@ impl VectorSegment {
             u64::try_from(nanos).map_err(|_| SegmentError::CreationTimeOverflow { nanos })?;
         let header = SegmentHeader::new(*space.0.as_bytes(), sequence, created_at);
         file.write_all(&header.to_bytes())?;
-        file.sync_all()?;
+        sync(&file)?;
         File::open(paths.vectors())?.sync_all()?;
         Ok(Self {
             file,
@@ -618,6 +654,30 @@ mod tests {
             .unwrap();
         file.write_all(&header.to_bytes()).unwrap();
         file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn reclaim_segment_syncs_header_and_all_frames_together() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = space(root.path());
+        let mut segment = ReclaimSegment::create(&paths, SPACE, 7).unwrap();
+        let nonce = [1; FRAME_NONCE_BYTES];
+        let first = segment.append_sealed(&nonce, b"first").unwrap();
+        let second = segment.append_sealed(&nonce, b"second").unwrap();
+        let mut syncs = 0;
+        segment
+            .finish(|file| {
+                syncs += 1;
+                file.sync_all()
+            })
+            .unwrap();
+        assert_eq!(syncs, 1);
+        let reopened = VectorSegment::open_read_only(&paths, SPACE, 7).unwrap();
+        assert_eq!(reopened.read_at(first).unwrap(), (nonce, b"first".to_vec()));
+        assert_eq!(
+            reopened.read_at(second).unwrap(),
+            (nonce, b"second".to_vec())
+        );
     }
 
     #[test]

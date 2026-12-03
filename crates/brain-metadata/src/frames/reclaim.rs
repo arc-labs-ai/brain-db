@@ -9,18 +9,20 @@ use brain_storage::frames::compact::{plan_rewrite, CompactionIntent, CompactionR
 use brain_storage::frames::format::{FormatError, SegmentHeader, SEGMENT_HEADER_BYTES};
 use brain_storage::frames::pipeline::{FrameBinding, FrameOpener, FrameSealer, PipelineError};
 use brain_storage::frames::segment::{
-    read_tip, write_tip, SegmentError, SegmentFrame, VectorSegment,
+    read_tip, write_tip, ReclaimSegment, SegmentError, SegmentFrame, VectorSegment,
 };
 use brain_storage::frames::writer::FrameKey;
 use brain_storage::frames::{row_ids, FrameError, Tip, FRAME_LEN_BYTES, FRAME_NONCE_BYTES};
 use brain_storage::layout::SpacePaths;
 
 use crate::tables::entity_mention::SubjectDataKeys;
-use crate::tables::memory::MemoryMetadata;
-use crate::tables::vector_pointer::{arm_watch, read_watch, PlacementReader, ReclaimWatchState};
+use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use crate::tables::vector_pointer::{
+    arm_watch, read_watch, PlacementReader, ReclaimWatch, ReclaimWatchState,
+};
 use crate::{
-    memory_vector_pointer_put, FrameCrypto, MetadataDb, RowScope, SealedUnder, VectorPointer,
-    VectorPointerOpError,
+    memory_vector_pointer_get, memory_vector_pointer_put, FrameCrypto, MetadataDb, RowScope,
+    SealedUnder, VectorPointer, VectorPointerOpError,
 };
 
 const CLASS: &str = "memory_embedding";
@@ -118,6 +120,10 @@ pub struct ReclaimReport {
     pub dead_frame_sealed_bytes_omitted_from_replacement: u64,
     /// Opened input frames whose survivors were installed in the replacement.
     pub frames_rewritten: u64,
+    /// Planned ids not moved because their pointer, row scope or subject changed after the snapshot.
+    pub skipped_changed: u64,
+    /// Planned ids not moved because their pointer or row was removed after the snapshot.
+    pub skipped_gone: u64,
     /// Opened plaintext accounting from the installed rewrite plan only.
     /// Its row counts exclude unopened frames whose row counts are unknowable.
     /// Reclaimed plaintext bytes describe the replacement, not physical deletion.
@@ -173,8 +179,9 @@ struct Group {
 /// Key destruction may overlap a pass. Every open and seal uses the live key
 /// source. A refused open of a referenced frame aborts its batch. A failed
 /// replacement seal prevents tip and pointer publication.
-/// Paths and keys must belong to `scope`. A redb write transaction excludes
-/// metadata writers from snapshot acquisition through pointer publication.
+/// Paths and keys must belong to `scope`. Planning uses a read snapshot.
+/// Publication replaces a pointer only while it still names the planned frame
+/// and the memory retains its sealing identity. A changed watch cannot be re-armed.
 /// Tombstones with pointers survive. Every referenced frame in the selected batch
 /// validates before any mutation. A refusal abandons the entire pass without
 /// changes and certifies no erasure for that batch. No claim covers frames outside
@@ -338,6 +345,7 @@ fn reclaim_bounded_with_hook(
         ReclaimHooks {
             stage: hook,
             sync_directory: fs::File::sync_all,
+            sync_replacement: &mut fs::File::sync_all,
         },
     )
 }
@@ -361,11 +369,10 @@ impl SweepSnapshot {
     fn arm(
         wtxn: &redb::WriteTransaction,
         scope: RowScope,
-        paths: &SpacePaths,
         tip: Tip,
+        active_len: u64,
     ) -> Result<Self, ReclaimError> {
         let token = *brain_core::SpaceId::new().0.as_bytes();
-        let active_len = Self::active_len(paths, tip)?;
         arm_watch(wtxn, scope, token, tip.sequence, active_len)?;
         Ok(Self {
             token,
@@ -432,6 +439,7 @@ pub enum TrackedReclaim {
 
 /// Reclaim one bounded batch using a transactional watch to validate prior coverage.
 /// The lifecycle ownership requirements of [`reclaim_memory_frames`] apply.
+/// Stages, commits and retires on the caller's thread.
 pub fn reclaim_memory_frames_tracked(
     db: &MetadataDb,
     scope: RowScope,
@@ -440,18 +448,34 @@ pub fn reclaim_memory_frames_tracked(
     frame_ceiling: usize,
     progress: Option<TrackedProgress<'_>>,
 ) -> Result<TrackedReclaim, ReclaimError> {
+    plan_and_stage(db, scope, paths, keys, frame_ceiling, progress)?
+        .commit(db)?
+        .finish(db, paths)
+}
+
+/// Stage a bounded batch under the space's lifecycle guard using only a read snapshot.
+pub fn plan_and_stage(
+    db: &MetadataDb,
+    scope: RowScope,
+    paths: &SpacePaths,
+    keys: &dyn SubjectDataKeys,
+    frame_ceiling: usize,
+    progress: Option<TrackedProgress<'_>>,
+) -> Result<StagedReclaim, ReclaimError> {
     if frame_ceiling == 0 {
         let cursor = match progress {
             Some(TrackedProgress::InFlight { cursor, .. }) => Some(cursor.clone()),
             _ => None,
         };
-        return Ok(TrackedReclaim::Ran {
-            report: zero_ceiling_report(cursor),
-            snapshot: None,
+        return Ok(StagedReclaim {
+            scope,
+            batch: Some(StagedBatch::Uncertified {
+                report: zero_ceiling_report(cursor),
+            }),
             continuation: SweepContinuation::Unchanged,
         });
     }
-    let transaction = ReclaimTransaction::begin(db, paths)?;
+    let transaction = ReclaimRead::begin(db, paths)?;
     let (cursor, continuation) = match progress {
         None => (None, SweepContinuation::Restarted),
         Some(TrackedProgress::Complete { snapshot }) => {
@@ -459,7 +483,11 @@ pub fn reclaim_memory_frames_tracked(
                 snapshot.continuation(&transaction.snapshot, scope, paths, transaction.tip)?,
                 SweepContinuation::Unchanged
             ) {
-                return Ok(TrackedReclaim::Unchanged);
+                return Ok(StagedReclaim {
+                    scope,
+                    batch: None,
+                    continuation: SweepContinuation::Unchanged,
+                });
             }
             (None, SweepContinuation::Restarted)
         }
@@ -473,8 +501,7 @@ pub fn reclaim_memory_frames_tracked(
             (cursor, continuation)
         }
     };
-    let BatchOutcome { report, snapshot } = reclaim_pass(
-        db,
+    let batch = stage_batch(
         scope,
         paths,
         keys,
@@ -482,34 +509,29 @@ pub fn reclaim_memory_frames_tracked(
         cursor,
         WatchMode::Track,
         transaction,
-        ReclaimHooks {
+        &mut ReclaimHooks {
             stage: |_| {},
             sync_directory: fs::File::sync_all,
+            sync_replacement: &mut fs::File::sync_all,
         },
     )?;
-    Ok(TrackedReclaim::Ran {
-        report,
-        snapshot,
+    Ok(StagedReclaim {
+        scope,
+        batch: Some(batch),
         continuation,
     })
 }
 
-struct ReclaimTransaction {
-    wtxn: redb::WriteTransaction,
+struct ReclaimRead {
     snapshot: redb::ReadTransaction,
     tip: Tip,
 }
 
-impl ReclaimTransaction {
+impl ReclaimRead {
     fn begin(db: &MetadataDb, paths: &SpacePaths) -> Result<Self, ReclaimError> {
-        let wtxn = db.write_txn()?;
         let snapshot = db.read_txn()?;
         let tip = read_tip(paths)?;
-        Ok(Self {
-            wtxn,
-            snapshot,
-            tip,
-        })
+        Ok(Self { snapshot, tip })
     }
 }
 
@@ -518,14 +540,294 @@ enum WatchMode {
     Skip,
 }
 
-struct BatchOutcome {
-    report: ReclaimReport,
-    snapshot: Option<SweepSnapshot>,
+struct PlannedPointer {
+    id: MemoryId,
+    old: VectorPointer,
+    key: FrameKey,
 }
 
-struct ReclaimHooks<H> {
+enum PointerStatus {
+    Current,
+    Changed,
+    Gone,
+}
+
+impl PlannedPointer {
+    fn status(
+        &self,
+        current: &redb::ReadTransaction,
+        memories: &impl redb::ReadableTable<[u8; 16], MemoryMetadata>,
+        scope: RowScope,
+    ) -> Result<PointerStatus, ReclaimError> {
+        let pointer = memory_vector_pointer_get(current, self.id)?;
+        let row = memories
+            .get(self.id.to_be_bytes())
+            .map_err(VectorPointerOpError::from)?
+            .map(|row| row.value());
+        Ok(match (pointer, row) {
+            (None, _) | (_, None) => PointerStatus::Gone,
+            (Some(pointer), Some(row))
+                if pointer == self.old
+                    && row.namespace() == scope.namespace()
+                    && row.space_id() == self.key.space
+                    && row.subject() == self.key.subject =>
+            {
+                PointerStatus::Current
+            }
+            _ => PointerStatus::Changed,
+        })
+    }
+}
+
+struct WatchArm {
+    expected: Option<ReclaimWatch>,
+    active_len: u64,
+}
+
+struct Retirement {
+    cursor: ReclaimCursor,
+    tip: Tip,
+    protected: BTreeSet<u64>,
+}
+
+impl Retirement {
+    fn plan(
+        cursor: ReclaimCursor,
+        tip: Tip,
+        mut protected: BTreeSet<u64>,
+        placements: &PlacementReader<'_>,
+        retired: usize,
+    ) -> Result<Self, ReclaimError> {
+        let (mut from, end) = retirement_range(&cursor, tip.sequence, retired);
+        // Retire only segments that were already unreferenced when the pass began.
+        while from < end {
+            if cursor.segment == Some(from) {
+                from += 1;
+                continue;
+            }
+            let Some(segment) = placements.first_segment(from, end - 1)? else {
+                break;
+            };
+            protected.insert(segment);
+            from = segment + 1;
+        }
+        Ok(Self {
+            cursor,
+            tip,
+            protected,
+        })
+    }
+}
+
+enum StagedBatch {
+    /// Zero ceiling or refused plan: nothing to check or commit.
+    Uncertified { report: ReclaimReport },
+    /// Planned pointers are checked before the watch is armed.
+    Clean {
+        report: ReclaimReport,
+        pointers: Vec<PlannedPointer>,
+        watch: Option<WatchArm>,
+        retirement: Retirement,
+    },
+    /// The replacement is synced and its tip published before pointers can move.
+    Rewritten {
+        report: ReclaimReport,
+        pointers: Vec<(PlannedPointer, VectorPointer)>,
+        watch: Option<WatchArm>,
+        retirement: Retirement,
+    },
+}
+
+/// A staged batch holds no transaction. Keep the lifecycle guard through finish.
+pub struct StagedReclaim {
+    scope: RowScope,
+    batch: Option<StagedBatch>,
+    continuation: SweepContinuation,
+}
+
+impl StagedReclaim {
+    /// Commit pointer and watch changes while holding the namespace write lock.
+    pub fn commit(self, db: &MetadataDb) -> Result<CommittedReclaim, ReclaimError> {
+        self.commit_with_hook(db, &mut |_| {})
+    }
+
+    fn commit_with_hook(
+        self,
+        db: &MetadataDb,
+        hook: &mut impl FnMut(Stage),
+    ) -> Result<CommittedReclaim, ReclaimError> {
+        let Self {
+            scope,
+            batch,
+            mut continuation,
+        } = self;
+        let (report, retirement, observation) = match batch {
+            None => {
+                return Ok(CommittedReclaim {
+                    scope,
+                    outcome: TrackedReclaim::Unchanged,
+                    retirement: None,
+                });
+            }
+            Some(StagedBatch::Uncertified { report }) => (report, None, None),
+            Some(StagedBatch::Clean {
+                report,
+                watch: None,
+                retirement,
+                ..
+            }) => (report, Some(retirement), None),
+            Some(StagedBatch::Clean {
+                mut report,
+                pointers,
+                watch: Some(watch),
+                retirement,
+            }) => {
+                let observation = Self::commit_checked(
+                    db,
+                    scope,
+                    pointers.into_iter().map(|planned| (planned, None)),
+                    Some(watch),
+                    retirement.tip,
+                    &mut report,
+                    &mut continuation,
+                )?;
+                (report, Some(retirement), observation)
+            }
+            Some(StagedBatch::Rewritten {
+                mut report,
+                pointers,
+                watch,
+                retirement,
+            }) => {
+                let observation = Self::commit_checked(
+                    db,
+                    scope,
+                    pointers
+                        .into_iter()
+                        .map(|(planned, replacement)| (planned, Some(replacement))),
+                    watch,
+                    retirement.tip,
+                    &mut report,
+                    &mut continuation,
+                )?;
+                hook(Stage::PointersCommitted);
+                (report, Some(retirement), observation)
+            }
+        };
+
+        Ok(CommittedReclaim {
+            scope,
+            outcome: TrackedReclaim::Ran {
+                report,
+                snapshot: observation,
+                continuation,
+            },
+            retirement,
+        })
+    }
+
+    fn commit_checked(
+        db: &MetadataDb,
+        scope: RowScope,
+        pointers: impl IntoIterator<Item = (PlannedPointer, Option<VectorPointer>)>,
+        watch: Option<WatchArm>,
+        tip: Tip,
+        report: &mut ReclaimReport,
+        continuation: &mut SweepContinuation,
+    ) -> Result<Option<SweepSnapshot>, ReclaimError> {
+        let wtxn = db.write_txn()?;
+        // This snapshot is the transaction's committed base under the writer lock.
+        let current = db.read_txn()?;
+        let watch_matches = match &watch {
+            Some(arm) => read_watch(&current, scope)? == arm.expected,
+            None => true,
+        };
+        let memories = current
+            .open_table(MEMORIES_TABLE)
+            .map_err(VectorPointerOpError::from)?;
+        for (planned, replacement) in pointers {
+            match planned.status(&current, &memories, scope)? {
+                PointerStatus::Current => {
+                    if let Some(pointer) = replacement {
+                        memory_vector_pointer_put(&wtxn, planned.id, pointer)?;
+                    }
+                }
+                PointerStatus::Changed => report.skipped_changed += 1,
+                PointerStatus::Gone => report.skipped_gone += 1,
+            }
+        }
+        let mut observation = None;
+        if !watch_matches || report.skipped_gone != 0 || report.skipped_changed != 0 {
+            report.restart_required = true;
+            *continuation = SweepContinuation::Restarted;
+        } else if let Some(arm) = watch {
+            observation = Some(SweepSnapshot::arm(&wtxn, scope, tip, arm.active_len)?);
+        }
+        drop(memories);
+        drop(current);
+        wtxn.commit()?;
+        Ok(observation)
+    }
+}
+
+/// A committed batch whose bounded retirement page can run off the reactor.
+pub struct CommittedReclaim {
+    scope: RowScope,
+    outcome: TrackedReclaim,
+    retirement: Option<Retirement>,
+}
+
+impl CommittedReclaim {
+    pub fn needs_retirement(&self) -> bool {
+        self.retirement.is_some()
+    }
+
+    pub fn finish(
+        self,
+        db: &MetadataDb,
+        paths: &SpacePaths,
+    ) -> Result<TrackedReclaim, ReclaimError> {
+        self.finish_with_sync(db, paths, fs::File::sync_all)
+    }
+
+    fn finish_with_sync(
+        mut self,
+        db: &MetadataDb,
+        paths: &SpacePaths,
+        sync_directory: fn(&fs::File) -> io::Result<()>,
+    ) -> Result<TrackedReclaim, ReclaimError> {
+        if let (
+            Some(Retirement {
+                mut cursor,
+                tip,
+                protected,
+            }),
+            TrackedReclaim::Ran { report, .. },
+        ) = (self.retirement, &mut self.outcome)
+        {
+            let snapshot = db.read_txn()?;
+            let placements = PlacementReader::open(&snapshot, self.scope)?;
+            let next = retire_page(
+                paths,
+                &placements,
+                &cursor,
+                tip.sequence,
+                &protected,
+                report,
+                sync_directory,
+            )?;
+            cursor.advance_retirement(next);
+            cursor.refused |= report.restart_required;
+            cursor.finish_page(tip.sequence, report);
+        }
+        Ok(self.outcome)
+    }
+}
+
+struct ReclaimHooks<'a, H> {
     stage: H,
     sync_directory: fn(&fs::File) -> io::Result<()>,
+    sync_replacement: &'a mut dyn FnMut(&fs::File) -> io::Result<()>,
 }
 
 fn zero_ceiling_report(cursor: Option<ReclaimCursor>) -> ReclaimReport {
@@ -543,14 +845,13 @@ fn reclaim_bounded_with_hooks(
     keys: &dyn SubjectDataKeys,
     frame_ceiling: usize,
     cursor: Option<ReclaimCursor>,
-    hooks: ReclaimHooks<impl FnMut(Stage)>,
+    mut hooks: ReclaimHooks<'_, impl FnMut(Stage)>,
 ) -> Result<ReclaimReport, ReclaimError> {
     if frame_ceiling == 0 {
         return Ok(zero_ceiling_report(cursor));
     }
-    let transaction = ReclaimTransaction::begin(db, paths)?;
-    let outcome = reclaim_pass(
-        db,
+    let transaction = ReclaimRead::begin(db, paths)?;
+    let batch = stage_batch(
         scope,
         paths,
         keys,
@@ -558,37 +859,33 @@ fn reclaim_bounded_with_hooks(
         cursor,
         WatchMode::Skip,
         transaction,
-        hooks,
+        &mut hooks,
     )?;
-    Ok(outcome.report)
+    let result = StagedReclaim {
+        scope,
+        batch: Some(batch),
+        continuation: SweepContinuation::Restarted,
+    }
+    .commit_with_hook(db, &mut hooks.stage)?
+    .finish_with_sync(db, paths, hooks.sync_directory)?;
+    let TrackedReclaim::Ran { report, .. } = result else {
+        unreachable!("an untracked batch always returns a report");
+    };
+    Ok(report)
 }
 
-fn reclaim_pass(
-    db: &MetadataDb,
+fn stage_batch(
     scope: RowScope,
     paths: &SpacePaths,
     keys: &dyn SubjectDataKeys,
     frame_ceiling: usize,
     cursor: Option<ReclaimCursor>,
     watch: WatchMode,
-    transaction: ReclaimTransaction,
-    hooks: ReclaimHooks<impl FnMut(Stage)>,
-) -> Result<BatchOutcome, ReclaimError> {
-    let ReclaimTransaction {
-        wtxn,
-        snapshot,
-        tip,
-    } = transaction;
-    let ReclaimHooks {
-        stage: mut hook,
-        sync_directory,
-    } = hooks;
-    let uncertified = |report| {
-        Ok(BatchOutcome {
-            report,
-            snapshot: None,
-        })
-    };
+    transaction: ReclaimRead,
+    hooks: &mut ReclaimHooks<'_, impl FnMut(Stage)>,
+) -> Result<StagedBatch, ReclaimError> {
+    let ReclaimRead { snapshot, tip } = transaction;
+    let uncertified = |report| Ok(StagedBatch::Uncertified { report });
     let placements = PlacementReader::open(&snapshot, scope)?;
     let active_path = paths.vector_segment(tip.sequence);
     let active_len = match fs::symlink_metadata(&active_path) {
@@ -798,35 +1095,42 @@ fn reclaim_pass(
                 && (!any_referenced || selected_segments.contains(&tip.sequence))
                 && report.frames_dropped_unopened == 0
                 && groups.iter().all(|group| group.bodies == group.rewritten)));
+    let expected_watch = if matches!(watch, WatchMode::Track) && !cursor.refused {
+        Some(read_watch(&snapshot, scope)?)
+    } else {
+        None
+    };
     if clean {
-        report.compaction = CompactionReport::default();
-        let next = retire_page(
-            paths,
+        let retirement = Retirement::plan(
+            cursor,
+            tip,
+            BTreeSet::new(),
             &placements,
-            &cursor,
-            tip.sequence,
-            &BTreeSet::new(),
-            &mut report,
-            sync_directory,
+            report.segments_retired.len(),
         )?;
-        cursor.advance_retirement(next);
-        let observed = if matches!(watch, WatchMode::Track) && !cursor.refused {
-            let observed = SweepSnapshot::arm(&wtxn, scope, paths, tip)?;
-            wtxn.commit()?;
-            Some(observed)
-        } else {
-            None
-        };
-        cursor.finish_page(tip.sequence, &mut report);
-        return Ok(BatchOutcome {
+        report.compaction = CompactionReport::default();
+        return Ok(StagedBatch::Clean {
             report,
-            snapshot: observed,
+            pointers: pointers
+                .into_iter()
+                .map(|(id, (old, key))| PlannedPointer {
+                    id: MemoryId::from_be_bytes(id.to_be_bytes()),
+                    old,
+                    key,
+                })
+                .collect(),
+            watch: expected_watch.map(|expected| WatchArm {
+                expected,
+                active_len: active_len.unwrap_or(0),
+            }),
+            retirement,
         });
     }
-    drop(placements);
-    drop(snapshot);
     let sequence = successor.ok_or(ReclaimError::SequenceExhausted(tip.sequence))?;
-    let mut replacement = VectorSegment::create_exclusive(paths, scope.space(), sequence)?;
+    if let Some(&source) = selected_segments.first() {
+        cursor.revisit_retirement(source);
+    }
+    let mut replacement = ReclaimSegment::create(paths, scope.space(), sequence)?;
     let mut updated = Vec::new();
     let mut replacement_tip = Tip {
         sequence,
@@ -858,45 +1162,47 @@ fn reclaim_pass(
                 let sealed_under = pointers[&id].0.sealed_under;
                 let pointer = VectorPointer::new(sequence, offset, row_index as u16, sealed_under)
                     .expect("planner bounds frame rows");
-                updated.push((MemoryId::from_be_bytes(id.to_be_bytes()), pointer));
+                let (old, key) = pointers[&id];
+                updated.push((
+                    PlannedPointer {
+                        id: MemoryId::from_be_bytes(id.to_be_bytes()),
+                        old,
+                        key,
+                    },
+                    pointer,
+                ));
             }
         }
     }
-    drop(replacement);
-    hook(Stage::ReplacementSynced);
+    let retirement = Retirement::plan(
+        cursor,
+        replacement_tip,
+        selected_segments,
+        &placements,
+        report.segments_retired.len(),
+    )?;
+    drop(placements);
+    drop(snapshot);
+    // Sync the replacement, publish its tip, commit pointers, then retire later.
+    replacement.finish(&mut *hooks.sync_replacement)?;
+    (hooks.stage)(Stage::ReplacementSynced);
+    let watch = expected_watch
+        .map(|expected| {
+            SweepSnapshot::active_len(paths, replacement_tip).map(|active_len| WatchArm {
+                expected,
+                active_len,
+            })
+        })
+        .transpose()?;
     write_tip(paths, replacement_tip)?;
-    hook(Stage::TipPublished);
-    for (id, pointer) in updated {
-        memory_vector_pointer_put(&wtxn, id, pointer)?;
-    }
-    let observed = if matches!(watch, WatchMode::Track) && !cursor.refused {
-        Some(SweepSnapshot::arm(&wtxn, scope, paths, replacement_tip)?)
-    } else {
-        None
-    };
-    wtxn.commit()?;
-    hook(Stage::PointersCommitted);
+    (hooks.stage)(Stage::TipPublished);
     report.active_sequence = sequence;
     report.frames_rewritten = report.compaction.frames_read;
-    let snapshot = db.read_txn()?;
-    let placements = PlacementReader::open(&snapshot, scope)?;
-    if let Some(&source) = selected_segments.first() {
-        cursor.revisit_retirement(source);
-    }
-    let next = retire_page(
-        paths,
-        &placements,
-        &cursor,
-        sequence,
-        &selected_segments,
-        &mut report,
-        sync_directory,
-    )?;
-    cursor.advance_retirement(next);
-    cursor.finish_page(sequence, &mut report);
-    Ok(BatchOutcome {
+    Ok(StagedBatch::Rewritten {
         report,
-        snapshot: observed,
+        pointers: updated,
+        watch,
+        retirement,
     })
 }
 
@@ -1128,19 +1434,23 @@ fn add_report(total: &mut CompactionReport, next: CompactionReport) {
     total.bytes_reclaimed += next.bytes_reclaimed;
 }
 
+fn retirement_range(cursor: &ReclaimCursor, active: u64, retired: usize) -> (u64, u64) {
+    let start = cursor.retire_from.min(active);
+    let remaining = RETIREMENT_BUDGET - retired as u64;
+    (start, start.saturating_add(remaining).min(active))
+}
+
 fn retire_page(
     paths: &SpacePaths,
     placements: &PlacementReader<'_>,
     cursor: &ReclaimCursor,
     active: u64,
-    superseded: &BTreeSet<u64>,
+    protected: &BTreeSet<u64>,
     report: &mut ReclaimReport,
     sync_directory: fn(&fs::File) -> io::Result<()>,
 ) -> Result<u64, ReclaimError> {
-    let start = cursor.retire_from.min(active);
     let retired_before = report.segments_retired.len();
-    let remaining = RETIREMENT_BUDGET - retired_before as u64;
-    let end = start.saturating_add(remaining).min(active);
+    let (start, end) = retirement_range(cursor, active, retired_before);
     let mut next = end;
     for sequence in start..end {
         if cursor.segment == Some(sequence) {
@@ -1156,7 +1466,7 @@ fn retire_page(
         if placements.first_segment(sequence, sequence)?.is_some() {
             continue;
         }
-        if superseded.contains(&sequence) {
+        if protected.contains(&sequence) {
             next = next.min(sequence);
             report.segments_superseded_pending_retirement.push(sequence);
             continue;
@@ -1218,12 +1528,12 @@ mod tests {
     use brain_storage::frames::{decode_body, encode_body, FRAME_MAX_ROWS};
     use redb::ReadableTable;
 
+    use crate::memory_vector_pointer_remove;
     use crate::tables::entity_mention::MintingFixtureKeys;
     use crate::tables::memory::{
         flags, memory_scope_index_put, MemoryMetadata, MemorySubject, MEMORIES_TABLE,
     };
     use crate::tables::vector_pointer::observe_placement_keys;
-    use crate::{memory_vector_pointer_get, memory_vector_pointer_remove};
 
     use super::*;
 
@@ -1504,6 +1814,238 @@ mod tests {
         }
     }
 
+    fn stage_dirty_fixture(subject: Option<SubjectId>) -> (Fixture, StagedReclaim) {
+        let f = Fixture::new();
+        f.add_frame(subject, &[1, 2]);
+        f.forget(2, true);
+        let tip = read_tip(&f.paths).unwrap();
+        let wtxn = f.db.write_txn().unwrap();
+        SweepSnapshot::arm(
+            &wtxn,
+            f.scope,
+            tip,
+            SweepSnapshot::active_len(&f.paths, tip).unwrap(),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let staged = plan_and_stage(&f.db, f.scope, &f.paths, &f.keys, 64, None).unwrap();
+        assert_eq!(read_tip(&f.paths).unwrap().sequence, tip.sequence + 1);
+        (f, staged)
+    }
+
+    fn row(f: &Fixture, id: MemoryId) -> Option<MemoryMetadata> {
+        f.db.read_txn()
+            .unwrap()
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(id.to_be_bytes())
+            .unwrap()
+            .map(|row| row.value())
+    }
+
+    fn assert_reclaim_restarts_after_change(
+        f: &Fixture,
+        staged: StagedReclaim,
+        skipped_changed: u64,
+        skipped_gone: u64,
+    ) {
+        let before = read_watch(&f.db.read_txn().unwrap(), f.scope).unwrap();
+        assert_eq!(
+            before.as_ref().unwrap().state(),
+            ReclaimWatchState::Invalidated
+        );
+        let TrackedReclaim::Ran {
+            report,
+            snapshot: None,
+            continuation: SweepContinuation::Restarted,
+        } = staged
+            .commit(&f.db)
+            .unwrap()
+            .finish(&f.db, &f.paths)
+            .unwrap()
+        else {
+            panic!("a changed batch must leave coverage uncertified");
+        };
+        assert!(report.restart_required);
+        assert!(!report.space_complete);
+        assert_eq!(report.skipped_changed, skipped_changed);
+        assert_eq!(report.skipped_gone, skipped_gone);
+        assert_eq!(
+            read_watch(&f.db.read_txn().unwrap(), f.scope).unwrap(),
+            before
+        );
+    }
+
+    fn assert_reclaim_visits_again(f: &Fixture) {
+        let tip = read_tip(&f.paths).unwrap();
+        let TrackedReclaim::Ran {
+            report,
+            continuation: SweepContinuation::Restarted,
+            ..
+        } = reclaim_memory_frames_tracked(&f.db, f.scope, &f.paths, &f.keys, 64, None).unwrap()
+        else {
+            panic!("the space must start a fresh pass");
+        };
+        assert!(report.refused_frame.is_some() || report.active_sequence > tip.sequence);
+    }
+
+    #[test]
+    fn reclaim_commit_keeps_hard_forgotten_pointer_absent() {
+        let (f, staged) = stage_dirty_fixture(None);
+        f.forget(1, true);
+        assert_reclaim_restarts_after_change(&f, staged, 0, 1);
+        assert_eq!(f.pointer(1), None);
+        assert_ne!(
+            row(&f, Fixture::id(1)).unwrap().flags & flags::HARD_FORGOTTEN,
+            0
+        );
+        assert_reclaim_visits_again(&f);
+    }
+
+    #[test]
+    fn reclaim_commit_keeps_reclaimed_slot_absent() {
+        let (f, staged) = stage_dirty_fixture(None);
+        let id = Fixture::id(1);
+        f.db.apply_reclaim(
+            1,
+            &brain_storage::wal::payload::ReclaimPayload {
+                slot_id: id.slot(),
+                old_version: id.version(),
+                new_version: id.version() + 1,
+                memory_id: id,
+                at_unix_nanos: 1,
+            },
+        )
+        .unwrap();
+        assert_reclaim_restarts_after_change(&f, staged, 0, 1);
+        assert_eq!(f.pointer(1), None);
+        assert!(row(&f, id).is_none());
+        assert_reclaim_visits_again(&f);
+    }
+
+    #[test]
+    fn reclaim_commit_keeps_erased_subject_unattributed() {
+        let (f, staged) = stage_dirty_fixture(Some(SUBJECT));
+        assert!(f.keys.destroy_subject(SUBJECT));
+        let old = f.pointer(1).unwrap();
+        let id = Fixture::id(1);
+        let wtxn = f.db.write_txn().unwrap();
+        let erased = crate::entity::erasure::subject_erase_phase1_live_store(
+            &wtxn, None, &f.keys, f.scope, SUBJECT,
+        )
+        .unwrap();
+        assert!(erased.affected_memory_ids.contains(&id));
+        wtxn.commit().unwrap();
+        assert_reclaim_restarts_after_change(&f, staged, 1, 0);
+        assert_eq!(f.pointer(1), Some(old));
+        assert_eq!(row(&f, id).unwrap().subject(), None);
+        assert_reclaim_visits_again(&f);
+    }
+
+    #[test]
+    fn reclaim_clean_stage_does_not_rearm_a_changed_watch() {
+        let f = Fixture::new();
+        f.add_frame(None, &[1]);
+        let tip = read_tip(&f.paths).unwrap();
+        let wtxn = f.db.write_txn().unwrap();
+        let previous = SweepSnapshot::arm(
+            &wtxn,
+            f.scope,
+            tip,
+            SweepSnapshot::active_len(&f.paths, tip).unwrap(),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let staged = plan_and_stage(&f.db, f.scope, &f.paths, &f.keys, 64, None).unwrap();
+        assert_eq!(read_tip(&f.paths).unwrap(), tip);
+
+        let wtxn = f.db.write_txn().unwrap();
+        crate::tables::vector_pointer::mark_reclaim_identity_changed(&wtxn, f.scope).unwrap();
+        wtxn.commit().unwrap();
+
+        assert_reclaim_restarts_after_change(&f, staged, 0, 0);
+        let next = reclaim_memory_frames_tracked(
+            &f.db,
+            f.scope,
+            &f.paths,
+            &f.keys,
+            64,
+            Some(TrackedProgress::Complete {
+                snapshot: &previous,
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            next,
+            TrackedReclaim::Ran {
+                continuation: SweepContinuation::Restarted,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reclaim_staging_allows_another_space_write_and_syncs_one_replacement() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let f = Fixture::new();
+        f.add_frame(None, &[1]);
+        f.add_frame(None, &[2]);
+        f.add_frame(Some(SUBJECT), &[3]);
+        f.forget(2, true);
+        let (ready, start) = mpsc::channel();
+        let (committed, written) = mpsc::channel();
+        let mut syncs = 0;
+        std::thread::scope(|threads| {
+            let db = &f.db;
+            let namespace = f.scope.namespace();
+            threads.spawn(move || {
+                start.recv_timeout(Duration::from_secs(5)).unwrap();
+                let wtxn = db.write_txn().unwrap();
+                let other_space = SpaceId::from([0x7f; 16]);
+                {
+                    use crate::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+                    wtxn.open_table(SPACES_TABLE)
+                        .unwrap()
+                        .insert(
+                            space_key(namespace.raw(), *other_space.0.as_bytes()),
+                            SpaceMetadata::new(1, "other space".into(), None),
+                        )
+                        .unwrap();
+                }
+                wtxn.commit().unwrap();
+                let _ = committed.send(());
+            });
+            let report = reclaim_bounded_with_hooks(
+                &f.db,
+                f.scope,
+                &f.paths,
+                &f.keys,
+                64,
+                None,
+                ReclaimHooks {
+                    stage: |_| {},
+                    sync_directory: fs::File::sync_all,
+                    sync_replacement: &mut |file| {
+                        syncs += 1;
+                        ready.send(()).unwrap();
+                        written
+                            .recv_timeout(Duration::from_secs(5))
+                            .map_err(io::Error::other)?;
+                        file.sync_all()
+                    },
+                },
+            )
+            .unwrap();
+            assert_eq!(report.frames_rewritten, 2);
+        });
+        assert_eq!(syncs, 1);
+        assert_eq!(read_tip(&f.paths).unwrap().frames, 2);
+        f.assert_vector(1);
+        f.assert_vector(3);
+    }
+
     #[test]
     fn below_ceiling_publishes_a_whole_batch_and_preserves_every_pointer() {
         let f = Fixture::new();
@@ -1597,6 +2139,8 @@ mod tests {
             frames_dropped_unopened,
             dead_frame_sealed_bytes_omitted_from_replacement,
             frames_rewritten,
+            skipped_changed,
+            skipped_gone,
             compaction,
             segments_retired,
             segments_superseded_pending_retirement,
@@ -1615,6 +2159,8 @@ mod tests {
             expected.dead_frame_sealed_bytes_omitted_from_replacement
         );
         assert_eq!(frames_rewritten, expected.frames_rewritten);
+        assert_eq!(skipped_changed, expected.skipped_changed);
+        assert_eq!(skipped_gone, expected.skipped_gone);
         assert_eq!(compaction, expected.compaction);
         assert_eq!(segments_retired, expected.segments_retired);
         assert_eq!(
@@ -2154,6 +2700,7 @@ mod tests {
                 ReclaimHooks {
                     stage: |_| {},
                     sync_directory: |_| Err(io::Error::other("injected retirement sync failure")),
+                    sync_replacement: &mut fs::File::sync_all,
                 },
             )
             .unwrap_err();

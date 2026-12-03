@@ -4,19 +4,21 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, LinkedList};
 use std::future::Future;
 use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{NamespaceId, SpaceId};
 use brain_metadata::frames::reclaim::{
-    reclaim_memory_frames_tracked, ReclaimCursor, SweepContinuation, SweepSnapshot,
-    TrackedProgress, TrackedReclaim,
+    plan_and_stage, ReclaimCursor, SweepContinuation, SweepSnapshot, TrackedProgress,
+    TrackedReclaim,
 };
 use brain_metadata::tables::space::{space_key, space_range_bounds, SPACES_TABLE};
 use brain_ops::RealWriterHandle;
 use brain_planner::{executor::context::NamespaceStores, SharedMetadataDb};
 use brain_storage::layout::SpacePaths;
+use futures_util::future::{FutureExt, LocalBoxFuture, Shared};
 
 use crate::{Worker, WorkerConfig, WorkerContext, WorkerError, WorkerKind};
 
@@ -289,6 +291,8 @@ impl SweepCache {
     }
 }
 
+type ReclaimJob = Shared<LocalBoxFuture<'static, Result<(), String>>>;
+
 pub struct FrameReclaimWorker {
     config: WorkerConfig,
     knobs: FrameReclaimKnobs,
@@ -296,6 +300,7 @@ pub struct FrameReclaimWorker {
     writer: Arc<RealWriterHandle>,
     cursor: Cell<DiscoveryCursor>,
     sweeps: RefCell<SweepCache>,
+    in_flight: RefCell<Option<ReclaimJob>>,
 }
 
 impl FrameReclaimWorker {
@@ -309,6 +314,7 @@ impl FrameReclaimWorker {
             writer,
             cursor: Cell::new(DiscoveryCursor::Start),
             sweeps: RefCell::new(SweepCache::default()),
+            in_flight: RefCell::new(None),
         }
     }
 
@@ -366,7 +372,7 @@ impl FrameReclaimWorker {
         let stores = ctx.ops.executor.stores.clone();
         let page = self
             .writer
-            .run_frame_reclaim_discovery(move || DiscoveryPage::read(&stores, cursor, budget))
+            .run_frame_reclaim_job(move || DiscoveryPage::read(&stores, cursor, budget))
             .await
             .map_err(internal)?;
         let mut visited = 0;
@@ -398,6 +404,32 @@ impl FrameReclaimWorker {
         self.sweeps.borrow_mut().finish_rotation();
     }
 
+    async fn run_job<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, WorkerError> {
+        let (send, receive) = flume::bounded(1);
+        let writer = self.writer.clone();
+        let completion = async move {
+            writer
+                .run_frame_reclaim_job(move || {
+                    let _ = send.try_send(catch_unwind(AssertUnwindSafe(job)));
+                })
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .boxed_local()
+        .shared();
+        self.in_flight.replace(Some(completion.clone()));
+        let result = completion.await;
+        self.in_flight.take();
+        result.map_err(internal)?;
+        match receive.recv_async().await.map_err(internal)? {
+            Ok(outcome) => Ok(outcome),
+            Err(panic) => resume_unwind(panic),
+        }
+    }
+
     /// Appends preserve an in-flight sweep and require another sweep before
     /// the space can be cached as clean. Other changes invalidate coverage.
     /// A refusal discards the continuation and requires a fresh sweep.
@@ -408,34 +440,56 @@ impl FrameReclaimWorker {
             store,
             paths,
         } = target;
-        let keys = store
-            .subject_keys()
-            .ok_or_else(|| WorkerError::Internal("frame reclaim requires payload keys".into()))?;
+        self.drain().await;
         let pass = self.writer.frame_reclaim_pass(namespace, space).await;
         let scope = brain_metadata::RowScope::new(namespace, space);
         let previous = self.sweeps.borrow_mut().remove(&(namespace, space));
-        let (progress, was_appended) = match previous.as_ref() {
-            Some(SpaceSweep {
-                snapshot,
-                progress: SweepProgress::Complete,
-            }) => (Some(TrackedProgress::Complete { snapshot }), false),
-            Some(SpaceSweep {
-                snapshot,
-                progress: SweepProgress::InFlight { cursor, appended },
-            }) => (
-                Some(TrackedProgress::InFlight { snapshot, cursor }),
-                *appended,
-            ),
-            None => (None, false),
-        };
-        let outcome = reclaim_memory_frames_tracked(
-            &store,
-            scope,
-            &paths,
-            keys,
-            self.knobs.frame_ceiling,
-            progress,
-        )
+        let staging_store = store.clone();
+        let staging_paths = paths.clone();
+        let ceiling = self.knobs.frame_ceiling;
+        // The job owns the pass guard until staging ends. Successful staging
+        // hands it back with the batch for publication and retirement.
+        let (staged, previous, was_appended, pass) = self
+            .run_job(move || {
+                let keys = staging_store.subject_keys().ok_or_else(|| {
+                    WorkerError::Internal("frame reclaim requires payload keys".into())
+                })?;
+                let (progress, was_appended) = match previous.as_ref() {
+                    Some(SpaceSweep {
+                        snapshot,
+                        progress: SweepProgress::Complete,
+                    }) => (Some(TrackedProgress::Complete { snapshot }), false),
+                    Some(SpaceSweep {
+                        snapshot,
+                        progress: SweepProgress::InFlight { cursor, appended },
+                    }) => (
+                        Some(TrackedProgress::InFlight { snapshot, cursor }),
+                        *appended,
+                    ),
+                    None => (None, false),
+                };
+                let staged = plan_and_stage(
+                    &staging_store,
+                    scope,
+                    &staging_paths,
+                    keys,
+                    ceiling,
+                    progress,
+                )
+                .map_err(WorkerError::FrameReclaim)?;
+                Ok::<_, WorkerError>((staged, previous, was_appended, pass))
+            })
+            .await??;
+        let committed = staged.commit(&store).map_err(WorkerError::FrameReclaim)?;
+        let outcome = if committed.needs_retirement() {
+            self.run_job(move || {
+                let _pass = pass;
+                committed.finish(&store, &paths)
+            })
+            .await?
+        } else {
+            committed.finish(&store, &paths)
+        }
         .map_err(WorkerError::FrameReclaim)?;
         let (report, snapshot, appended) = match outcome {
             TrackedReclaim::Unchanged => {
@@ -444,7 +498,6 @@ impl FrameReclaimWorker {
                         .borrow_mut()
                         .insert((namespace, space), previous);
                 }
-                drop(pass);
                 return Ok(false);
             }
             TrackedReclaim::Ran {
@@ -479,7 +532,6 @@ impl FrameReclaimWorker {
                     .insert((namespace, space), SpaceSweep { snapshot, progress });
             }
         }
-        drop(pass);
         tracing::debug_span!(
             "frame_reclaim_space",
             namespace = namespace.raw(),
@@ -490,6 +542,8 @@ impl FrameReclaimWorker {
                 active_sequence = report.active_sequence,
                 frames_examined = report.frames_examined,
                 frames_rewritten = report.frames_rewritten,
+                skipped_changed = report.skipped_changed,
+                skipped_gone = report.skipped_gone,
                 frames_dropped_unopened = report.frames_dropped_unopened,
                 dead_frame_sealed_bytes_omitted_from_replacement =
                     report.dead_frame_sealed_bytes_omitted_from_replacement,
@@ -519,6 +573,17 @@ impl Worker for FrameReclaimWorker {
     fn config(&self) -> WorkerConfig {
         self.config.clone()
     }
+    fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(async {
+            // Shutdown drains the blocking job even if its cycle was cancelled.
+            let completion = self.in_flight.borrow().clone();
+            if let Some(completion) = completion {
+                let _ = completion.await;
+                self.in_flight.take();
+            }
+        })
+    }
+
     fn run_cycle<'a>(
         &'a self,
         ctx: &'a WorkerContext,
@@ -532,6 +597,7 @@ mod tests {
     use super::*;
     use brain_core::{MemoryId, MemoryKind, SessionId, TrustTier, VECTOR_DIM};
     use brain_embed::Dispatcher;
+    use brain_metadata::frames::reclaim::reclaim_memory_frames_tracked;
     use brain_metadata::tables::space::SpaceMetadata;
     use brain_ops::write::phase::TombstoneMode;
     use brain_ops::write::{Phase, TombstoneTarget, Write, WriteId};
@@ -559,6 +625,55 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fx = crate::test_support::shard_fixture(dir.path(), Arc::new(FixedDispatcher));
         (dir, fx)
+    }
+
+    #[test]
+    fn cancelled_reclaim_job_holds_pass_and_drain_waits_for_completion() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let root = tempfile::tempdir().unwrap();
+                let parts = crate::test_support::shard_parts(root.path());
+                let writer = Arc::new(
+                    RealWriterHandle::new(parts.stores, parts.hnsw_writer).with_glommio_frame_io(),
+                );
+                let worker = FrameReclaimWorker::new(writer.clone());
+                let namespace = NamespaceId::SYSTEM;
+                let space = SpaceId::default();
+                let pass = writer.frame_reclaim_pass(namespace, space).await;
+                let (started, running) = flume::bounded(1);
+                let (release, wait) = flume::bounded(1);
+                let budget = Duration::from_secs(5);
+
+                let mut cycle = Box::pin(worker.run_job(move || {
+                    started.try_send(()).unwrap();
+                    wait.recv_timeout(budget).unwrap();
+                    pass
+                }));
+                assert!(futures_lite::future::poll_once(&mut cycle).await.is_none());
+                glommio::timer::timeout(budget, async { Ok(running.recv_async().await.unwrap()) })
+                    .await
+                    .expect("stage must start on the blocking pool");
+                drop(cycle);
+
+                let mut next_pass = Box::pin(writer.frame_reclaim_pass(namespace, space));
+                assert!(futures_lite::future::poll_once(&mut next_pass)
+                    .await
+                    .is_none());
+                let mut drain = worker.drain();
+                assert!(futures_lite::future::poll_once(&mut drain).await.is_none());
+                release.try_send(()).unwrap();
+                glommio::timer::timeout(budget, async {
+                    drain.await;
+                    drop(next_pass.await);
+                    Ok(())
+                })
+                .await
+                .expect("the cancelled job must drain and release the space gate");
+                assert!(worker.in_flight.borrow().is_none());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     fn seed_discovery_namespace(stores: &NamespaceStores, namespace: u32, spaces: &[u8]) {
@@ -738,6 +853,7 @@ mod tests {
             writer: fx.writer,
             cursor: Cell::new(DiscoveryCursor::Start),
             sweeps: RefCell::new(SweepCache::default()),
+            in_flight: RefCell::new(None),
         };
         assert!(!worker.enabled);
         assert!(!worker.config.enabled);

@@ -9,7 +9,7 @@
 //!
 //! Shutdown: set the flag, await every spawned `Task<()>` with a 5 s
 //! soft budget. Tasks still alive after the budget
-//! are cancelled (Glommio `Task::cancel`).
+//! are cancelled (Glommio `Task::cancel`). Workers then drain blocking jobs.
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -69,6 +69,7 @@ pub struct WorkerHandle {
     pub metrics: Arc<WorkerMetrics>,
     pub controls: Arc<WorkerControls>,
     task: Task<()>,
+    worker: Rc<dyn Worker>,
 }
 
 /// each shard owns one scheduler, living on the shard's single Glommio
@@ -166,7 +167,7 @@ impl WorkerScheduler {
         };
         let queue = self.background_queue();
         let task = glommio::spawn_local_into(
-            worker_loop(worker, ctx, metrics.clone(), controls.clone()).in_current_span(),
+            worker_loop(worker.clone(), ctx, metrics.clone(), controls.clone()).in_current_span(),
             queue,
         )
         .expect("invariant: the worker task queue was created on this executor");
@@ -179,6 +180,7 @@ impl WorkerScheduler {
                 metrics,
                 controls,
                 task,
+                worker,
             },
         );
         debug!(worker = name, ?kind, "worker registered");
@@ -294,9 +296,13 @@ impl WorkerScheduler {
         self.handles.is_empty()
     }
 
-    /// Signal shutdown and await every task within the drain budget.
-    /// Returns false if any worker had to be cancelled.
+    /// Join or cancel worker cycles, then drain any outstanding jobs.
+    /// Returns false if any worker cycle had to be cancelled.
     pub async fn shutdown(self) -> Result<bool, WorkerError> {
+        self.shutdown_with_budget(SHUTDOWN_DRAIN_BUDGET).await
+    }
+
+    async fn shutdown_with_budget(self, budget: Duration) -> Result<bool, WorkerError> {
         let WorkerScheduler {
             handles, shutdown, ..
         } = self;
@@ -313,10 +319,14 @@ impl WorkerScheduler {
             let _ = handle.controls.wake_tx.try_send(());
         }
 
+        let workers: Vec<_> = handles
+            .values()
+            .map(|handle| handle.worker.clone())
+            .collect();
         let drain_start = Instant::now();
         let mut drained = true;
         for (name, handle) in handles {
-            let remaining = SHUTDOWN_DRAIN_BUDGET.saturating_sub(drain_start.elapsed());
+            let remaining = budget.saturating_sub(drain_start.elapsed());
             if remaining.is_zero() {
                 drained = false;
                 warn!(
@@ -354,6 +364,13 @@ impl WorkerScheduler {
             } else {
                 debug!(worker = name, "worker exited cleanly");
             }
+        }
+        // Blocking jobs can outlive the cancelled cycle that submitted them.
+        for worker in workers {
+            let start = Instant::now();
+            worker.drain().await;
+            let drain_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            debug!(worker = worker.name(), drain_ms, "worker drained");
         }
         debug!(workers = count, drained, "scheduler shutdown complete");
         Ok(drained)
@@ -596,6 +613,102 @@ mod tests {
         fn fingerprint(&self) -> [u8; 16] {
             [0; 16]
         }
+    }
+
+    struct CancelledWorker {
+        started: flume::Sender<()>,
+        dropped: Cell<bool>,
+        drain_started: flume::Sender<()>,
+        release_drain: flume::Receiver<()>,
+    }
+
+    impl Worker for CancelledWorker {
+        fn name(&self) -> &'static str {
+            self.kind().name()
+        }
+
+        fn kind(&self) -> WorkerKind {
+            WorkerKind::FrameReclaim
+        }
+
+        fn config(&self) -> WorkerConfig {
+            let mut config = WorkerConfig::defaults_for(self.kind());
+            config.enabled = true;
+            config
+        }
+
+        fn run_cycle<'a>(
+            &'a self,
+            _ctx: &'a WorkerContext,
+        ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + 'a>> {
+            struct MarkDropped<'a>(&'a Cell<bool>);
+            impl Drop for MarkDropped<'_> {
+                fn drop(&mut self) {
+                    self.0.set(true);
+                }
+            }
+
+            Box::pin(async {
+                let _guard = MarkDropped(&self.dropped);
+                self.started.try_send(()).unwrap();
+                std::future::pending().await
+            })
+        }
+
+        fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+            Box::pin(async {
+                assert!(self.dropped.get());
+                self.drain_started.try_send(()).unwrap();
+                self.release_drain.recv_async().await.unwrap();
+            })
+        }
+    }
+
+    #[test]
+    fn frame_reclaim_shutdown_cancels_cycle_then_awaits_worker_drain() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let root = tempfile::tempdir().unwrap();
+                let fixture =
+                    crate::test_support::shard_fixture(root.path(), Arc::new(UnusedDispatcher));
+                let ops = Rc::new(brain_ops::test_support::ops_context_for_tests(
+                    fixture.executor,
+                    root.path(),
+                ));
+                let (started, running) = flume::bounded(1);
+                let (drain_started, draining) = flume::bounded(1);
+                let (release, release_drain) = flume::bounded(1);
+                let worker = Rc::new(CancelledWorker {
+                    started,
+                    dropped: Cell::new(false),
+                    drain_started,
+                    release_drain,
+                });
+                let mut scheduler = WorkerScheduler::new();
+                scheduler.register(worker, ops).unwrap();
+                running.recv_async().await.unwrap();
+                let mut shutdown = Box::pin(scheduler.shutdown_with_budget(Duration::ZERO));
+                let mut shutdown_returned = false;
+                while draining.try_recv().is_err() {
+                    if futures_lite::future::poll_once(&mut shutdown)
+                        .await
+                        .is_some()
+                    {
+                        shutdown_returned = true;
+                        break;
+                    }
+                    glommio::executor().yield_now().await;
+                }
+                assert!(!shutdown_returned, "shutdown must await the drain");
+                assert!(futures_lite::future::poll_once(&mut shutdown)
+                    .await
+                    .is_none());
+                release.try_send(()).unwrap();
+                assert!(!shutdown.await.unwrap());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     struct PendingCountWorker {
