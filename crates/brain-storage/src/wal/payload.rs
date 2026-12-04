@@ -2751,8 +2751,10 @@ mod tests {
         prop_oneof![Just(EdgeOrigin::Explicit), Just(EdgeOrigin::AutoDerived)]
     }
 
+    const PROPTEST_CASES: u32 = if cfg!(miri) { 4 } else { 64 };
+
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
+        #![proptest_config(ProptestConfig { cases: PROPTEST_CASES, .. ProptestConfig::default() })]
 
         #[test]
         fn link_payload_round_trips_arbitrary(

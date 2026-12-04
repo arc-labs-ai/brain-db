@@ -89,6 +89,7 @@ fn ids_differing_only_above_bit_64_remain_distinct_after_round_trip() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Exercises a full 256-row frame using safe code.")]
 fn body_size_matches_encoded_lengths_for_empty_single_and_full_frames() {
     for count in [0, 1, FRAME_MAX_ROWS] {
         let rows: Vec<_> = (0..count)
@@ -139,6 +140,7 @@ fn score_body_reads_the_same_bytes_decode_body_does() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Exercises a full 256-row frame using safe code.")]
 fn a_full_frame_is_accepted_and_one_row_more_is_refused() {
     let full: Vec<(u128, [f32; VECTOR_DIM])> = (0..FRAME_MAX_ROWS as u128)
         .map(|i| (i, vector(i as f32)))

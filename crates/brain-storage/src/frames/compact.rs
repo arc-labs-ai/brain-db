@@ -145,6 +145,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Exercises a full 256-row frame using safe code.")]
     fn both_intents_remove_dead_rows_preserve_order_and_refill_frames() {
         let mut bodies = Vec::new();
         let mut expected = Vec::new();
@@ -208,6 +209,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Exercises a full 256-row frame using safe code.")]
     fn full_live_body_passes_through_without_reencoding() {
         let mut rows: Vec<_> = (0..FRAME_MAX_ROWS as u128).map(row).collect();
         rows[0].1[0] = f32::from_bits(0x7fc0_1234);
@@ -338,6 +340,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Exercises a full 256-row frame using safe code.")]
     fn full_body_after_pending_rows_preserves_arrival_order() {
         let mut expected = vec![row(900)];
         let full: Vec<_> = (0..FRAME_MAX_ROWS as u128).map(row).collect();

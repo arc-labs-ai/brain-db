@@ -245,6 +245,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Exercises a full 256-row frame using safe code.")]
     fn frame_body_count_is_derived_from_row_ids() {
         for count in [0, 1, FRAME_MAX_ROWS] {
             let rows: Vec<_> = (0..count)
@@ -290,6 +291,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Exercises a full 256-row frame using safe code.")]
     fn full_writer_refuses_overflow_and_can_be_reused_after_taking() {
         let mut writer = FrameWriter::new(KEY);
         let expected: Vec<_> = (0..FRAME_MAX_ROWS)

@@ -474,7 +474,8 @@ fn segment_sequences(paths: &SpacePaths) -> Result<Vec<SegmentSequence>, Pipelin
     Ok(sequences)
 }
 
-#[cfg(test)]
+// Miri cannot fsync a directory, which every segment open does.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::super::format::SEGMENT_HEADER_BYTES;
     use super::super::{decode_body, encode_body, row_ids};

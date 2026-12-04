@@ -198,6 +198,7 @@ mod tests {
     use super::*;
     use crate::frames::Tip;
     use brain_core::SpaceId;
+    use proptest::prelude::ProptestConfig;
     use uuid::Uuid;
 
     fn policy() -> EvictionPolicy {
@@ -503,7 +504,17 @@ mod tests {
         }
     }
 
+    fn proptest_config() -> ProptestConfig {
+        let mut config = ProptestConfig::default();
+        if cfg!(miri) {
+            config.cases = 8;
+        }
+        config
+    }
+
     proptest::proptest! {
+        #![proptest_config(proptest_config())]
+
         #[test]
         fn every_rebuild_row_count_is_preserved_without_an_embedder(rows in proptest::prelude::any::<u64>()) {
             let work = rebuild_work(rows);

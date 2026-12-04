@@ -828,7 +828,8 @@ fn ensure_durable_directory(path: &Path) -> io::Result<()> {
     File::open(parent)?.sync_all()
 }
 
-#[cfg(test)]
+// Miri cannot fsync a directory, which every segment open does.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
 

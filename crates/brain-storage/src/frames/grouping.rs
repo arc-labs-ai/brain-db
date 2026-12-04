@@ -355,6 +355,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Groups hundreds of 1024-lane vectors using safe code.")]
     fn assignment_preserves_every_row_once_and_sorts_each_frame() {
         let count = FRAME_MAX_ROWS.saturating_mul(4).saturating_add(17);
         let mut rows: Vec<_> = (0..count)
@@ -397,6 +398,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Groups hundreds of 1024-lane vectors using safe code.")]
     fn occupied_centroid_splits_and_unoccupied_centroid_emits_nothing() {
         let count = FRAME_MAX_ROWS.saturating_mul(2).saturating_add(3);
         let rows: Vec<_> = (0..count).rev().map(|id| row(id as u128, 1.0)).collect();
@@ -551,6 +553,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Groups hundreds of 1024-lane vectors using safe code.")]
     fn groups_feed_the_writer_without_vector_lookups() {
         use brain_core::{SpaceId, SubjectId};
 
@@ -698,6 +701,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Groups hundreds of 1024-lane vectors using safe code.")]
     fn one_cluster_shortlist_opens_at_least_sixteen_times_fewer_frames() {
         let mut random = Xorshift(0x243f_6a88_85a3_08d3);
         let mut rows = Vec::new();
