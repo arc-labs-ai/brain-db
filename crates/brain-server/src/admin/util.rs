@@ -57,8 +57,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Uniform `501 Not Implemented` problem. Returned by `POST`/`DELETE /v1/shards*`,
-/// `POST /v1/diagnostics/profile`, and `POST /v1/config` for any key
-/// other than `monitoring.logging.level`.
+/// and `POST /v1/config` for any key other than `monitoring.logging.level`.
 ///
 /// `deferred_to` names the phase that delivers the feature; it travels as
 /// an extension member next to `detail`.

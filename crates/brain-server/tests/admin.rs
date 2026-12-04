@@ -312,6 +312,155 @@ async fn readyz_reports_serving_shards() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_cpu_profile_validates_query_and_auth() {
+    let server = start_admin_only().await;
+    let addr = server.admin_addr;
+    const ROUTE: &str = "/v1/diagnostics/profile";
+    let (status, headers, _) = http_request(addr, "POST", ROUTE).await;
+    assert_eq!(status, 401);
+    assert!(headers
+        .to_ascii_lowercase()
+        .contains("www-authenticate: bearer"));
+
+    for query in [
+        "shard=-1",
+        "shard=+0",
+        "shard=0&shard=0",
+        "shard=",
+        "duration_secs=0",
+        "duration_secs=11",
+        "duration_secs=1.5",
+        "duration_secs=1&duration_secs=2",
+        "duration_secs",
+        "samples=100",
+    ] {
+        let (status, body) = http_post_authed(addr, &format!("{ROUTE}?{query}")).await;
+        assert_eq!(status, 400, "{query}: {body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+        assert_eq!(problem["status"], 400);
+    }
+
+    let (status, body) = http_post_authed(addr, ROUTE).await;
+    assert_eq!(status, 404, "{body}");
+    let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+    assert_eq!(problem["status"], 404);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_cpu_profile_limits_concurrent_captures_across_shards() {
+    let server = start_admin_with_shards(2).await;
+    let addr = server.admin_addr;
+    let (zero, one) = tokio::join!(
+        http_post_authed(addr, "/v1/diagnostics/profile?duration_secs=1"),
+        http_post_authed(addr, "/v1/diagnostics/profile?shard=1&duration_secs=1"),
+    );
+    let statuses = (zero.0, one.0);
+    match statuses {
+        (200, 409) => assert_profile_response(0, &zero.1),
+        (409, 200) => assert_profile_response(1, &one.1),
+        (503, 503 | 409) | (409, 503) => {
+            for (status, body) in [&zero, &one] {
+                if *status == 503 {
+                    let problem: serde_json::Value =
+                        serde_json::from_str(body).expect("problem JSON");
+                    assert_eq!(
+                        problem["detail"],
+                        "CPU profiling requires Linux perf event access"
+                    );
+                }
+            }
+        }
+        _ => panic!("unexpected profile responses: {zero:?}, {one:?}"),
+    }
+    server.stop().await;
+}
+
+#[test]
+fn admin_cpu_profile_recovers_after_blocking_pool_saturation() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime with one blocking worker");
+    runtime.block_on(async {
+        let server = start_admin_with_shards(1).await;
+        let addr = server.admin_addr;
+        const ROUTE: &str = "/v1/diagnostics/profile?duration_secs=1";
+        let (occupied, pool_occupied) = tokio::sync::oneshot::channel();
+        let (release_worker, wait_for_release) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            occupied.send(()).expect("pool saturation observer");
+            let _ = wait_for_release.recv_timeout(Duration::from_secs(10));
+        });
+        pool_occupied.await.expect("blocking worker occupied");
+
+        let (status, body) =
+            tokio::time::timeout(Duration::from_secs(4), http_post_authed(addr, ROUTE))
+                .await
+                .expect("profile request returned within setup budget");
+        assert_eq!(status, 503, "{body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+        if problem["detail"] == "CPU profiling requires Linux perf event access" {
+            drop(release_worker);
+            blocker.await.expect("blocking worker closed");
+            server.stop().await;
+            return;
+        }
+        assert_eq!(
+            problem["detail"],
+            "CPU profile worker did not become ready in time"
+        );
+        let (status, body) = http_post_authed(addr, ROUTE).await;
+        assert_eq!(status, 503, "{body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+        assert_eq!(problem["detail"], "CPU profile worker is unavailable");
+
+        drop(release_worker);
+        blocker.await.expect("blocking worker closed");
+        let (status, body) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (status, body) = http_post_authed(addr, ROUTE).await;
+                if status != 503 {
+                    return (status, body);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("profile requests recovered after the worker became available");
+        assert_eq!(status, 200, "{body}");
+        assert_profile_response(0, &body);
+        server.stop().await;
+    });
+}
+
+fn assert_profile_response(shard: usize, body: &str) {
+    let profile: serde_json::Value = serde_json::from_str(body).expect("profile JSON");
+    assert_eq!(profile["shard"], shard);
+    assert_eq!(profile["duration_secs"], 1);
+    assert!(profile["duration_ms"].as_u64().expect("measured duration") >= 1_000);
+    assert_eq!(profile["sample_period_ns"], 10_000_000);
+    let resolved_samples: u64 = profile["hotspots"]
+        .as_array()
+        .expect("hotspots")
+        .iter()
+        .map(|entry| {
+            assert!(!entry["symbol"].as_str().expect("symbol name").is_empty());
+            entry["samples"].as_u64().expect("symbol sample count")
+        })
+        .sum();
+    assert_eq!(
+        profile["collected_samples"],
+        resolved_samples
+            + profile["unresolved_samples"]
+                .as_u64()
+                .expect("unresolved samples")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn readyz_fails_with_no_shards() {
     let server = start_admin_only().await;
     let body = health_probe(server.admin_addr, "/readyz", 503).await;

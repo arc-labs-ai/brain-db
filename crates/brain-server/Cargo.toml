@@ -54,6 +54,8 @@ uuid.workspace = true
 # (config, routing).
 [target.'cfg(target_os = "linux")'.dependencies]
 glommio.workspace = true
+backtrace.workspace = true
+perf-event-open.workspace = true
 brain-protocol = { path = "../brain-protocol" }
 brain-storage = { path = "../brain-storage" }
 brain-metadata = { path = "../brain-metadata" }

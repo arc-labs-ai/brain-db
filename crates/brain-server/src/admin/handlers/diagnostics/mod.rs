@@ -1,9 +1,8 @@
 //! Admin HTTP handlers for `profile` + `debug-snapshot`.
 //!
 //! Routes:
-//! - `POST /v1/diagnostics/profile?shard=N[&duration_secs=D]` → 501.
-//!   No profiler is wired; `perf record` against the server PID is
-//!   the available route.
+//! - `POST /v1/diagnostics/profile?shard=N[&duration_secs=D]` → 200 + JSON.
+//!   Captures a bounded userspace CPU profile on one shard executor.
 //! - `GET /v1/diagnostics/debug-snapshot?shard=N` → 200 + JSON.
 //!   Populates `workers` (from `scheduler_snapshot`), `pending_requests`
 //!   (the shard's dispatch-queue depth), `derivation_queue` (the durable

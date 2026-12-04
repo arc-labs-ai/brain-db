@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brain_http::server::{BoundServer, HttpServer, ShutdownHandle};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 
 use crate::auth::AuthStore;
@@ -66,14 +67,14 @@ pub fn build_info_from_env() -> BuildInfo {
     }
 }
 
-/// Shared, read-only state the admin server consults per scrape.
-/// All atomics live behind `Arc` so the connection layer and the
-/// admin server can publish / read concurrently.
+/// Shared server state used by the admin and metrics listeners.
 pub struct AdminState {
     pub started_at: Instant,
     pub started_at_unix_secs: u64,
     pub build_info: BuildInfo,
     pub shards: Arc<Vec<ShardHandle>>,
+    profile_slot: Arc<Semaphore>,
+    profile_worker_slot: Arc<Semaphore>,
     pub connections: Arc<ConnectionMetrics>,
     /// Read-only view of the loaded config, surfaced
     /// by `GET /v1/config`.
@@ -133,6 +134,8 @@ impl AdminState {
             started_at_unix_secs,
             build_info: build_info_from_env(),
             shards,
+            profile_slot: Arc::new(Semaphore::new(1)),
+            profile_worker_slot: Arc::new(Semaphore::new(1)),
             connections,
             config,
             request_metrics,
@@ -142,6 +145,14 @@ impl AdminState {
             subject_eraser: None,
         }
         .with_subject_eraser(eraser)
+    }
+
+    fn try_begin_profile(&self) -> Option<OwnedSemaphorePermit> {
+        self.profile_slot.clone().try_acquire_owned().ok()
+    }
+
+    fn try_reserve_profile_worker(&self) -> Option<OwnedSemaphorePermit> {
+        self.profile_worker_slot.clone().try_acquire_owned().ok()
     }
 
     /// Wire the live-config-reload dependencies: the path the config was

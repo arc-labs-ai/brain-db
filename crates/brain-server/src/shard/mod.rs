@@ -62,6 +62,7 @@
 #![allow(clippy::await_holding_refcell_ref)]
 
 pub mod adapters;
+mod cpu_profile;
 pub mod credential_resolver;
 pub mod keys;
 pub mod llm_bridge;
@@ -72,6 +73,8 @@ pub mod snapshot_manifest;
 pub mod tantivy_recovery;
 pub mod tenant_embedder;
 pub mod worker_status;
+
+pub use cpu_profile::{ActiveCpuProfile, CpuProfile, CpuProfileError, PendingCpuProfile};
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -210,6 +213,10 @@ pub(crate) enum ShardRequest {
     },
     /// Registered worker names, independent of pending-depth collection.
     RegisteredWorkerNames { reply_tx: Sender<Vec<&'static str>> },
+    /// Attach a disabled CPU sampling event to this executor thread.
+    OpenCpuProfile {
+        reply_tx: Sender<Result<PendingCpuProfile, CpuProfileError>>,
+    },
     /// Trigger a synchronous snapshot.
     /// The reply carries the snapshot id (mapped from
     /// `brain_workers::snapshot::SnapshotId.0`).
@@ -1864,6 +1871,18 @@ impl ShardHandle {
             .recv_async()
             .await
             .map_err(|_| ShardError::ShardDisconnected)
+    }
+
+    /// Attach a CPU profiler to this shard's executor thread.
+    pub async fn open_cpu_profile(&self) -> Result<PendingCpuProfile, CpuProfileError> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.tx
+            .try_send(ShardRequest::OpenCpuProfile { reply_tx })
+            .map_err(|_| CpuProfileError::ShardUnavailable)?;
+        reply_rx
+            .recv_async()
+            .await
+            .map_err(|_| CpuProfileError::ShardUnavailable)?
     }
 
     async fn scheduler_snapshot_with_read(
@@ -5830,6 +5849,11 @@ async fn shard_main_loop(
                     .map(WorkerScheduler::names)
                     .unwrap_or_default();
                 let _ = reply_tx.try_send(names);
+            }
+            ShardRequest::OpenCpuProfile { reply_tx } => {
+                if !reply_tx.is_disconnected() {
+                    let _ = reply_tx.try_send(cpu_profile::open_current_thread());
+                }
             }
             ShardRequest::SchedulerSnapshot {
                 pending_work,

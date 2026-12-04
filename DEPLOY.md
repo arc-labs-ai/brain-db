@@ -254,6 +254,27 @@ To front it externally, put it behind your own token/mTLS proxy — never map
 `-p 9092` to a public interface. Full admin-op catalog + semantics:
 [`spec/17_observability/04_admin_ops.md`](spec/17_observability/04_admin_ops.md).
 
+### Shard CPU profiling
+
+```bash
+docker compose exec -T brain sh -c '
+  printf "Authorization: Bearer %s\n" "$BRAIN__ADMIN__TOKEN" |
+    curl -sS -X POST -H @- \
+      "http://127.0.0.1:9092/v1/diagnostics/profile?shard=0&duration_secs=5"
+'
+```
+
+`shard` is a zero-based index and defaults to `0`. `duration_secs` accepts
+whole seconds from `1` to `10` and defaults to `5`. The JSON response counts
+userspace CPU samples on the selected shard executor by function symbol and
+reports unresolved and lost samples separately. An idle shard can return zero
+samples.
+
+Each server process accepts one profile at a time. Overlapping requests return
+HTTP `409`. The endpoint returns HTTP `503` when Linux perf sampling is
+unavailable, including when host or container policy denies access.
+[Linux perf permissions](https://docs.kernel.org/admin-guide/perf-security.html).
+
 ### Health probes
 
 Both probes are served on public HTTP port **9091**. GET returns
