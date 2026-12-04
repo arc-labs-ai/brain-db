@@ -23,13 +23,14 @@ use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId, RequestId};
 use brain_index::EntityVectorIndex;
 use brain_metadata::entity::merge::MergeActor;
 use brain_metadata::entity::ops::{
-    entity_get, entity_get_resolved_with_chain, entity_list_by_type_page, entity_lookup_by_alias,
-    entity_lookup_by_name_tag, EntityListFilter,
+    entity_answers_to, entity_get, entity_get_resolved_with_chain, entity_list_by_type_page,
+    entity_lookup_by_alias, entity_lookup_by_name_tag, entity_mention_count, EntityListFilter,
+    MAX_ENTITY_MENTIONS,
 };
 use brain_metadata::entity::trigram::{
     candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
 };
-use brain_metadata::tables::entity_mention::SubjectId;
+use brain_metadata::tables::entity_mention::{EntityKeys, SubjectId};
 use brain_planner::WriterError;
 use brain_protocol::envelope::response::EventType;
 use brain_protocol::{
@@ -114,13 +115,6 @@ fn entity_scope_and_type(
     Some((m.namespace_id, m.space_id_bytes, m.entity_type_id))
 }
 
-/// Upper bound on the alias count of a single entity. Otherwise bounded
-/// only by the 16 MiB payload cap; an explicit cap rejects a crafted
-/// oversized alias list with a clear `InvalidRequest` instead of
-/// persisting it. The bound is generous — far above any real entity's
-/// alias set.
-pub const MAX_ENTITY_ALIASES: usize = 256;
-
 /// The subject this request's entity mentions belong to (§3c).
 ///
 /// Every spelling of an entity's name is sealed under one subject's data
@@ -202,15 +196,23 @@ fn refuse_alias_list(aliases: &[String]) -> Result<(), OpError> {
     }
 }
 
-#[allow(dead_code)]
-fn check_entity_aliases(aliases: &[String]) -> Result<(), OpError> {
-    if aliases.len() > MAX_ENTITY_ALIASES {
-        return Err(OpError::InvalidRequest(format!(
-            "aliases must have <= {MAX_ENTITY_ALIASES} entries"
-        )));
+fn refuse_new_spelling_at_cap(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+    field: &str,
+    spelling: &str,
+) -> Result<(), OpError> {
+    if entity_answers_to(rtxn, keys, id, spelling).map_err(OpError::from)? {
+        return Ok(());
     }
-    for alias in aliases {
-        check_byte_len("alias", alias.len(), ENTITY_NAME_MAX_BYTES)?;
+    if entity_mention_count(rtxn, id).map_err(OpError::from)? >= MAX_ENTITY_MENTIONS {
+        return Err(OpError::InvalidField {
+            field: field.into(),
+            expected: None,
+            actual: None,
+            reason: format!("entity has the maximum number of mentions ({MAX_ENTITY_MENTIONS})"),
+        });
     }
     Ok(())
 }
@@ -367,6 +369,15 @@ pub async fn handle_entity_update(
         });
     }
 
+    {
+        let store = ctx.executor.tenant_store()?;
+        let keys = store.entity_keys()?;
+        let rtxn = store
+            .read_txn()
+            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+        refuse_new_spelling_at_cap(&rtxn, keys, id, "canonical_name", &req.canonical_name)?;
+    }
+
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
@@ -441,6 +452,21 @@ pub async fn handle_entity_rename(
             what: "entity",
             detail: format!("{id:?}"),
         });
+    }
+
+    {
+        let store = ctx.executor.tenant_store()?;
+        let keys = store.entity_keys()?;
+        let rtxn = store
+            .read_txn()
+            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+        refuse_new_spelling_at_cap(
+            &rtxn,
+            keys,
+            id,
+            "new_canonical_name",
+            &req.new_canonical_name,
+        )?;
     }
 
     let real_writer = real_writer_handle(ctx)?;
@@ -1424,9 +1450,12 @@ pub async fn handle_entity_type_list(
 }
 
 #[cfg(test)]
-mod validate_entity_tests {
-    use super::{check_entity_aliases, check_entity_name, ENTITY_NAME_MAX_BYTES};
-    use crate::error::OpError;
+mod tests {
+    use super::*;
+    use brain_core::{EntityType, MemoryId, NamespaceId, SessionId};
+    use brain_metadata::entity::ops::{entity_mention_record, entity_put, MentionWrite};
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::{MetadataDb, RowScope};
 
     /// A name at the cap is accepted; one byte past it is refused as a
     /// client-actionable error. The bound matches the one `ENTITY_RESOLVE`
@@ -1454,22 +1483,87 @@ mod validate_entity_tests {
         ));
     }
 
-    /// The count cap and the per-string cap are independent: a short alias
-    /// list whose entries are oversized is still refused, which is what
-    /// bounds the alias set rather than only its length.
     #[test]
-    fn oversize_alias_string_is_refused_within_the_count_cap() {
-        let aliases = vec!["x".repeat(ENTITY_NAME_MAX_BYTES + 1)];
-        let err = check_entity_aliases(&aliases).expect_err("over-cap alias must be refused");
-        let OpError::InvalidField { field, .. } = err else {
-            panic!("an over-cap alias must name the offending field");
+    fn new_spelling_is_refused_at_the_mention_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let keys = fixture_entity_keys();
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let id = EntityId::new();
+        let mention = |at, spelling| {
+            MentionWrite::named(
+                FIXTURE_SUBJECT,
+                SessionId::DEFAULT,
+                MemoryId::from_raw(1),
+                at,
+                spelling,
+            )
         };
-        assert_eq!(field, "alias");
+
+        let wtxn = db.write_txn().unwrap();
+        entity_put(
+            &wtxn,
+            &keys,
+            scope,
+            id,
+            EntityType::PERSON_ID,
+            &mention(1, "Priya Patel"),
+        )
+        .unwrap();
+        for at in 2..MAX_ENTITY_MENTIONS {
+            entity_mention_record(&wtxn, &keys, id, &mention(at as u64, "P. Patel")).unwrap();
+        }
+        wtxn.commit().unwrap();
+        {
+            let rtxn = db.read_txn().unwrap();
+            assert_eq!(
+                entity_mention_count(&rtxn, id).unwrap(),
+                MAX_ENTITY_MENTIONS - 1
+            );
+            refuse_new_spelling_at_cap(&rtxn, &keys, id, "canonical_name", "Patel").unwrap();
+        }
+
+        let wtxn = db.write_txn().unwrap();
+        entity_mention_record(
+            &wtxn,
+            &keys,
+            id,
+            &mention(MAX_ENTITY_MENTIONS as u64, "P. Patel"),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            entity_mention_count(&rtxn, id).unwrap(),
+            MAX_ENTITY_MENTIONS
+        );
+        let err = refuse_new_spelling_at_cap(&rtxn, &keys, id, "canonical_name", "Patel")
+            .expect_err("a new spelling must be refused at the cap");
+        let OpError::InvalidField { field, reason, .. } = err else {
+            panic!("the mention cap must name the offending field");
+        };
+        assert_eq!(field, "canonical_name");
+        assert_eq!(reason, "entity has the maximum number of mentions (256)");
+        refuse_new_spelling_at_cap(&rtxn, &keys, id, "canonical_name", "P. Patel").unwrap();
     }
 
     #[test]
-    fn aliases_at_both_caps_are_accepted() {
-        let aliases = vec!["x".repeat(ENTITY_NAME_MAX_BYTES); super::MAX_ENTITY_ALIASES];
-        assert!(check_entity_aliases(&aliases).is_ok());
+    fn create_refuses_257_aliases() {
+        let req = EntityCreateRequest {
+            entity_type_id: EntityType::PERSON_ID.raw(),
+            canonical_name: "Priya Patel".into(),
+            aliases: (0..=MAX_ENTITY_MENTIONS)
+                .map(|n| format!("Alias {n}"))
+                .collect(),
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            request_id: [0; 16],
+            act_as: None,
+        };
+        assert!(matches!(
+            validate_entity_create_request(&req),
+            Err(OpError::InvalidRequest(reason)) if reason.starts_with("aliases must be empty")
+        ));
     }
 }

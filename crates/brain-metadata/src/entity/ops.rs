@@ -397,6 +397,51 @@ fn index_spelling(
     Ok(())
 }
 
+/// Maximum mention row count for an entity when adding a new spelling.
+/// A spelling the entity already answers to remains allowed at the cap.
+pub const MAX_ENTITY_MENTIONS: usize = 256;
+
+/// Count stored mention rows, including archived rows, without opening their payloads.
+pub fn entity_mention_count(
+    rtxn: &ReadTransaction,
+    entity_id: EntityId,
+) -> Result<usize, EntityOpError> {
+    let table = rtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+    let (lo, hi) = mentions_of_entity_bounds(entity_id);
+    let mut count = 0;
+    for entry in table.range(lo..=hi)? {
+        entry?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Check whether the spelling matches the entity's identity or an indexed alias.
+pub fn entity_answers_to(
+    rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    entity_id: EntityId,
+    spelling: &str,
+) -> Result<bool, EntityOpError> {
+    let row = entity_identity_get(rtxn, entity_id)?.ok_or(EntityOpError::NotFound(entity_id))?;
+    let tag = name_tag_of(keys, row.entity_type(), spelling)?;
+    if tag == row.name_tag {
+        return Ok(true);
+    }
+
+    let scope = row.scope();
+    let table = rtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
+    Ok(table
+        .get(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            row.entity_type_id,
+            tag,
+            entity_id.to_bytes(),
+        ))?
+        .is_some())
+}
+
 /// Every mention row of one entity, in `recorded_at` order, archived
 /// rows included.
 pub fn entity_mentions(
@@ -2079,6 +2124,50 @@ mod tests {
         .unwrap();
         wtxn.commit().unwrap();
         id
+    }
+
+    #[test]
+    fn mention_count_tracks_recorded_rows() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let id = EntityId::new();
+        assert_eq!(
+            entity_mention_count(&db.read_txn().unwrap(), id).unwrap(),
+            0
+        );
+
+        let keys = db.entity_keys().unwrap();
+        let id = put(&db, "Priya Patel");
+        let wtxn = db.write_txn().unwrap();
+        for offset in 1..=2 {
+            entity_mention_record(&wtxn, keys, id, &mention(1, NOW + offset, "Priya Patel"))
+                .unwrap();
+        }
+        wtxn.commit().unwrap();
+        assert_eq!(
+            entity_mention_count(&db.read_txn().unwrap(), id).unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn entity_answers_to_identity_and_indexed_alias() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let keys = db.entity_keys().unwrap();
+        let id = put(&db, "Priya Patel");
+        let wtxn = db.write_txn().unwrap();
+        entity_mention_record(&wtxn, keys, id, &mention(2, NOW + 1, "P. Patel")).unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(entity_answers_to(&rtxn, keys, id, "priya patel").unwrap());
+        assert!(entity_answers_to(&rtxn, keys, id, "P. Patel").unwrap());
+        assert!(!entity_answers_to(&rtxn, keys, id, "Patel").unwrap());
+        assert!(matches!(
+            entity_answers_to(&rtxn, keys, EntityId::new(), "Priya Patel"),
+            Err(EntityOpError::NotFound(_))
+        ));
     }
 
     // -----------------------------------------------------------------
