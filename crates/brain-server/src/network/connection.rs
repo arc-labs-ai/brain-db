@@ -33,7 +33,7 @@ use brain_protocol::envelope::response::{
     ErrorCategoryWire, ErrorCodeWire, ErrorResponse, ResponseBody,
 };
 use brain_protocol::error::{ErrorCategory, ErrorCode};
-use brain_protocol::{Frame, HEADER_SIZE, MAX_PAYLOAD_BYTES};
+use brain_protocol::{Frame, Header, HEADER_SIZE, MAX_PAYLOAD_BYTES};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -61,6 +61,8 @@ use crate::subscribe::{
 #[path = "gate.rs"]
 pub mod gate;
 use gate::ConnectionGate;
+
+const PRE_AUTH_MAX_PAYLOAD_BYTES: u32 = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // Shutdown signal
@@ -772,6 +774,12 @@ where
             None => idle.next_deadline(),
         };
 
+        let max_payload_bytes = if handshake_deadline.is_some() {
+            limits.max_payload_bytes.min(PRE_AUTH_MAX_PAYLOAD_BYTES)
+        } else {
+            limits.max_payload_bytes
+        };
+
         tokio::select! {
             biased;
             () = shutdown.recv() => exit!(Ok(())),
@@ -807,7 +815,7 @@ where
             }
             // Keep a partial frame read alive while settling route outcomes.
             result = async {
-                let read_frame = read_one_frame(read, limits.max_payload_bytes, limits.read_timeout);
+                let read_frame = read_one_frame(read, max_payload_bytes, limits.read_timeout);
                 tokio::pin!(read_frame);
                 loop {
                     tokio::select! {
@@ -1282,13 +1290,15 @@ where
         Err(e) => return Err(FrameReadError::Io(e)),
     }
 
-    // Peek payload_len *without* validating yet — we want to bound the
-    // allocation before reading from the wire. `decode_with_max` re-
-    // validates the header (including magic / CRC) once the full frame
-    // bytes are present.
-    let payload_len_be = [header_buf[16], header_buf[17], header_buf[18]];
-    let payload_len =
-        u32::from_be_bytes([0, payload_len_be[0], payload_len_be[1], payload_len_be[2]]);
+    let decode_error = |e| {
+        FrameReadError::Protocol(
+            ErrorCode::BadFrame,
+            ErrorCategory::Protocol,
+            format!("frame decode: {e}"),
+        )
+    };
+    let header = Header::decode(&header_buf).map_err(decode_error)?;
+    let payload_len = header.payload_len_u32();
     if payload_len > max_payload_bytes {
         return Err(FrameReadError::Protocol(
             ErrorCode::BadFrame,
@@ -1313,13 +1323,7 @@ where
             })?;
     }
 
-    let (frame, rest) = Frame::decode_with_max(&buf, max_payload_bytes).map_err(|e| {
-        FrameReadError::Protocol(
-            ErrorCode::BadFrame,
-            ErrorCategory::Protocol,
-            format!("frame decode: {e}"),
-        )
-    })?;
+    let (frame, rest) = Frame::decode_with_max(&buf, max_payload_bytes).map_err(decode_error)?;
     debug_assert!(rest.is_empty(), "frame should consume the whole buffer");
     Ok(frame)
 }

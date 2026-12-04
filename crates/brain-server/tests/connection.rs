@@ -11,7 +11,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use brain_protocol::codec::opcode::Opcode;
-use brain_protocol::Frame;
+use brain_protocol::connection::handshake::{
+    AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload, ServerCapabilities,
+};
+use brain_protocol::envelope::request::RequestBody;
+use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
+use brain_protocol::error::{ErrorCode, ProtocolError};
+use brain_protocol::{Frame, Header, HEADER_SIZE, MAX_PAYLOAD_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -27,7 +33,6 @@ use brain_server::network::connection;
 use brain_server::network::routing;
 use brain_server::shard;
 
-use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
 use connection::{ConnectionLimits, ConnectionListener, ShutdownSignal, ShutdownTrigger, Topology};
 use routing::RoutingTable;
 use shard::ShardHandle;
@@ -82,11 +87,19 @@ async fn start(
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     limits: ConnectionLimits,
 ) -> Server {
+    start_with_topology(tls, limits, empty_topology())
+}
+
+fn start_with_topology(
+    tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+    limits: ConnectionLimits,
+    topology: Topology,
+) -> Server {
     let (trigger, signal) = ShutdownSignal::channel();
     let listener = ConnectionListener::new(
         "127.0.0.1:0".parse().unwrap(),
         tls,
-        empty_topology(),
+        topology,
         Arc::new(connection::ConnectionMetrics::default()),
         limits,
         signal,
@@ -144,28 +157,39 @@ async fn ping_works_pre_handshake_and_keeps_connection_alive() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bad_magic_closes_connection() {
+async fn invalid_header_is_rejected_without_payload() {
     let server = start(None, ConnectionLimits::default()).await;
+    let encoded = Frame::new(Opcode::Ping.as_u16(), 0, 0, vec![0; 64 * 1024]).encode();
+    let valid_header: [u8; HEADER_SIZE] = encoded[..HEADER_SIZE].try_into().unwrap();
 
-    let mut client = TcpStream::connect(server.addr).await.expect("connect");
-    // 32 bytes of junk — magic won't validate.
-    let junk = vec![0xABu8; 32];
-    client.write_all(&junk).await.expect("send");
-    client.flush().await.expect("flush");
+    let mut bad_magic = valid_header;
+    bad_magic[0] ^= 1;
+    // The u24 field tops out one byte below 16 MiB.
+    let mut bad_magic_max_len = bad_magic;
+    bad_magic_max_len[16..19].copy_from_slice(&[0xff; 3]);
+    let mut bad_version = valid_header;
+    bad_version[4] = 0;
+    let mut bad_reserved = valid_header;
+    bad_reserved[19] = 1;
+    let mut bad_crc = valid_header;
+    bad_crc[8] ^= 1;
 
-    // Either we get an ERROR frame back, or the server just closes. The
-    // server MUST close the connection; it sends an ERROR for
-    // diagnostics first; either outcome is acceptable.
-    let mut buf = vec![0u8; 1024];
-    let n = client.read(&mut buf).await.expect("read");
-    if n > 0 {
-        let (frame, _) =
-            Frame::decode_with_max(&buf[..n], brain_protocol::MAX_PAYLOAD_BYTES as u32)
-                .expect("response decodes");
-        assert_eq!(frame.header.opcode_u16(), Opcode::Error.as_u16());
+    for (header, error) in [
+        (bad_magic, ProtocolError::BadMagic),
+        (bad_magic_max_len, ProtocolError::BadMagic),
+        (
+            bad_version,
+            ProtocolError::BadVersion {
+                got: 0,
+                expected: brain_protocol::VERSION,
+            },
+        ),
+        (bad_reserved, ProtocolError::ReservedFieldNonZero),
+        (bad_crc, ProtocolError::BadHeaderCrc),
+    ] {
+        let mut client = TcpStream::connect(server.addr).await.expect("connect");
+        assert_header_refused(&mut client, &header, &format!("frame decode: {error}")).await;
     }
-    let n2 = client.read(&mut buf).await.expect("read EOF");
-    assert_eq!(n2, 0, "expected EOF after bad-magic close");
 
     server.stop().await;
 }
@@ -336,43 +360,92 @@ async fn oversized_frame_is_rejected_before_alloc() {
     let server = start(None, limits).await;
 
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
-    // A well-formed frame whose 100-byte payload exceeds the server's 16-byte
-    // cap. The server peeks payload_len from the header and rejects before
-    // allocating or reading the body — the defense against memory-exhaustion
-    // via a giant declared length.
-    let frame = Frame::new(Opcode::Ping.as_u16(), 0, 0, vec![0u8; 100]);
-    client.write_all(&frame.encode()).await.expect("send");
-    client.flush().await.expect("flush");
+    let encoded = Frame::new(Opcode::Ping.as_u16(), 0, 0, vec![0; 100]).encode();
+    assert_header_refused(
+        &mut client,
+        &encoded[..HEADER_SIZE],
+        "payload_len 100 exceeds server max 16",
+    )
+    .await;
 
-    // The server peeks payload_len, rejects before allocating the body, and
-    // closes. It writes a diagnostic ERROR first, but since the client's
-    // 100-byte body is never drained, the close can surface as a RST that
-    // discards that frame — so tolerate either an ERROR-then-EOF or a bare
-    // close, exactly as `bad_magic_closes_connection` does. The invariant
-    // under test is "rejected and closed", not "always diagnosed".
-    let mut buf = vec![0u8; 1024];
-    let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf)).await;
-    match read {
-        Ok(Ok(0)) => {} // bare close
-        Ok(Ok(n)) => {
-            if let Ok((resp, _)) =
-                Frame::decode_with_max(&buf[..n], brain_protocol::MAX_PAYLOAD_BYTES as u32)
-            {
-                assert_eq!(
-                    resp.header.opcode_u16(),
-                    Opcode::Error.as_u16(),
-                    "oversized frame must be rejected with an ERROR, not served"
-                );
-            }
-            // Whether or not the bytes decoded as a frame, the connection
-            // must then close — EOF (Ok(0)) or a reset (Err) both prove it.
-            match client.read(&mut buf).await {
-                Ok(0) | Err(_) => {}
-                Ok(n2) => panic!("expected close after rejection, read {n2} more bytes"),
-            }
-        }
-        Ok(Err(_)) => {} // reset — also acceptable
-        Err(_) => panic!("server neither answered nor closed on an oversized frame"),
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_auth_payload_over_64_kib_is_rejected_without_body() {
+    let server = start(None, ConnectionLimits::default()).await;
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    let encoded = Frame::new(Opcode::Bye.as_u16(), 0, 0, vec![0; 64 * 1024 + 1]).encode();
+    assert_header_refused(
+        &mut client,
+        &encoded[..HEADER_SIZE],
+        "payload_len 65537 exceeds server max 65536",
+    )
+    .await;
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authenticated_payload_at_configured_limit_is_accepted() {
+    let payload_len = 64 * 1024 + 1;
+    let topology = empty_topology();
+    let key = topology
+        .auth_store
+        .mint(
+            [1; 16],
+            [2; 16],
+            "test".to_owned(),
+            [3; 16],
+            brain_metadata::api_keys::bits::FULL,
+            Vec::new(),
+            1,
+        )
+        .expect("mint test key");
+    let server = start_with_topology(
+        None,
+        ConnectionLimits {
+            max_payload_bytes: payload_len,
+            ..ConnectionLimits::default()
+        },
+        topology,
+    );
+
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    let hello = RequestBody::Hello(HelloPayload {
+        client_id: "connection-test".to_owned(),
+        supported_versions: vec![brain_protocol::VERSION],
+        capabilities: HelloCapabilities {
+            streaming: true,
+            compression_zstd: false,
+            server_push: false,
+        },
+        client_connection_token: None,
+    });
+    let auth = RequestBody::Auth(AuthPayload {
+        method: AuthMethod::Token,
+        credentials: AuthCredentials::Token(key.secret_bytes.to_vec()),
+    });
+    for (request, reply) in [
+        (
+            Frame::new(Opcode::Hello.as_u16(), 0, 0, hello.encode()),
+            Opcode::Welcome,
+        ),
+        (
+            Frame::new(Opcode::Auth.as_u16(), 0, 0, auth.encode()),
+            Opcode::AuthOk,
+        ),
+        (
+            Frame::new(Opcode::Bye.as_u16(), 0, 0, vec![0; payload_len as usize]),
+            Opcode::Bye,
+        ),
+    ] {
+        client.write_all(&request.encode()).await.expect("send");
+        let response = tokio::time::timeout(Duration::from_secs(1), read_one_frame(&mut client))
+            .await
+            .expect("response within 1s")
+            .expect("read response");
+        assert_eq!(response.header.opcode_u16(), reply.as_u16());
     }
 
     server.stop().await;
@@ -437,29 +510,48 @@ async fn closed_without_reply(stream: &mut TcpStream) -> bool {
     }
 }
 
+async fn assert_header_refused(client: &mut TcpStream, header: &[u8], message: &str) {
+    assert_eq!(header.len(), HEADER_SIZE);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        client.write_all(header).await.expect("send header");
+        let frame = read_one_frame(client).await.expect("read refusal");
+        assert_eq!(frame.header.opcode_u16(), Opcode::Error.as_u16());
+        let ResponseBody::Error(error) =
+            ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode refusal")
+        else {
+            panic!("expected an error response");
+        };
+        assert_eq!(error.code, ErrorCodeWire::from(ErrorCode::BadFrame) as u16);
+        assert_eq!(error.message, message);
+        assert_eq!(client.read(&mut [0; 1]).await.expect("read EOF"), 0);
+    })
+    .await
+    .expect("header refused within 1s");
+}
+
 async fn read_one_frame<S>(stream: &mut S) -> Result<Frame, String>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let mut header = [0u8; brain_protocol::HEADER_SIZE];
+    let mut header = [0u8; HEADER_SIZE];
     stream
         .read_exact(&mut header)
         .await
         .map_err(|e| format!("header read: {e}"))?;
-    let payload_len_be = [header[16], header[17], header[18]];
-    let payload_len =
-        u32::from_be_bytes([0, payload_len_be[0], payload_len_be[1], payload_len_be[2]]) as usize;
+    let payload_len = Header::decode(&header)
+        .map_err(|e| format!("header decode: {e}"))?
+        .payload_len_u32() as usize;
 
-    let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
+    let mut buf = Vec::with_capacity(HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
-        buf.resize(brain_protocol::HEADER_SIZE + payload_len, 0);
+        buf.resize(HEADER_SIZE + payload_len, 0);
         stream
-            .read_exact(&mut buf[brain_protocol::HEADER_SIZE..])
+            .read_exact(&mut buf[HEADER_SIZE..])
             .await
             .map_err(|e| format!("payload read: {e}"))?;
     }
-    let (frame, rest) = Frame::decode_with_max(&buf, brain_protocol::MAX_PAYLOAD_BYTES as u32)
+    let (frame, rest) = Frame::decode_with_max(&buf, MAX_PAYLOAD_BYTES as u32)
         .map_err(|e| format!("decode: {e}"))?;
     debug_assert!(rest.is_empty());
     Ok(frame)
