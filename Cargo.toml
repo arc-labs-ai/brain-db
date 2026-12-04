@@ -40,7 +40,7 @@ publish = false
 # Centralize dependency versions here. Crates inherit with `dep.workspace = true`.
 [workspace.dependencies]
 # Async / runtime
-glommio = "0.9"
+glommio = { git = "https://github.com/glommio/glommio", rev = "87152827c190d6f12320e617303a0d0c2211184c" }
 backtrace = "0.3"
 perf-event-open = "0.7"
 tokio = { version = "1", features = [

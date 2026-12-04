@@ -25,6 +25,7 @@ pub mod extraction;
 pub mod extractor;
 pub mod frame_crypto;
 pub mod frames;
+mod generation_keys;
 pub mod legal_hold;
 pub mod llm_cache;
 pub mod llm_credential;
@@ -37,6 +38,7 @@ pub mod registry;
 pub mod relation;
 pub mod schema;
 pub mod space;
+mod space_placement;
 pub mod statement;
 pub mod storage_version;
 pub mod system_schema;
@@ -65,7 +67,19 @@ pub use audit::ops::{
     audit_by_extractor, audit_by_memory, audit_get, audit_recent, audit_recent_failures,
     audit_write, resolution_audit_write, AuditOpError,
 };
+#[cfg(target_os = "linux")]
+pub use db::{
+    verify_staged_registration, SpaceCreateReceipt, SpaceRegistrationError,
+    StagedSpaceRegistration, VerifiedStagedRegistration,
+};
+#[cfg(target_os = "linux")]
+pub use db::{
+    ActiveSpaceProvision, ActiveSpaceRequest, SpaceProvisionOutcome, SpacePublicationContinuation,
+    SpacePublicationError,
+};
 pub use db::{MetadataDb, MetadataDbError};
+#[cfg(target_os = "linux")]
+pub use db::{PublishedSpaceRecords, SpaceRecordsError};
 pub use entity::erasure::{
     subject_erase_phase1, subject_erase_phase1_live_store, LiveStoreReport, Phase1Error,
     Phase1Report,
@@ -113,6 +127,10 @@ pub use extractor::ops::{
 };
 pub use frame_crypto::{FrameCrypto, FrameCryptoError, FRAME_PAYLOAD_PURPOSE};
 pub use frames::{reclaim_memory_frames, FrameRefusal, ReclaimError, ReclaimReport};
+pub use generation_keys::{
+    GenerationKeyDestruction, GenerationKeyError, GenerationKeyScope, GenerationKeySnapshot,
+    GenerationKeyState, GenerationRootKeys,
+};
 pub use llm_cache::scoped::{
     drop_row as llm_cache_drop_row, drop_space as llm_cache_drop_space,
     drop_subject as llm_cache_drop_subject, scoped_get as llm_cache_get,
@@ -188,6 +206,10 @@ pub use schema::store::{
 };
 pub use space::purge::{space_purge, SpacePurgeError, SpacePurgeReport};
 pub use space::{space_set_activity, SpaceOpError};
+pub use space_placement::{
+    CreatePlacement, PlacementCorruption, PlacementError, PlacementState, RecordsEvidence,
+    ReservePlacement, SpacePlacement, SpacePlacementPage, SpacePlacements,
+};
 pub use statement::{
     allocate_evidence_overflow, evidence_overflow_load, evidence_overflow_put,
     pack_evidence_entries, pack_evidence_ids, read_evidence_entries_w, read_evidence_ids,

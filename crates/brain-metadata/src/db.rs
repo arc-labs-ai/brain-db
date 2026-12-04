@@ -46,6 +46,32 @@ use crate::system_schema::{seed_system_schema, SystemSchemaError};
 use crate::tables::checkpoint::{max_durable_lsn, CHECKPOINTS_TABLE};
 use crate::tables::entity_mention::{EntityKeys, MentionKeyError};
 
+#[cfg(target_os = "linux")]
+#[path = "space_records.rs"]
+mod space_records;
+
+#[cfg(target_os = "linux")]
+#[path = "space_registration.rs"]
+mod space_registration;
+
+#[cfg(target_os = "linux")]
+#[path = "space_provisioning.rs"]
+mod space_provisioning;
+
+#[cfg(target_os = "linux")]
+pub use space_provisioning::{
+    ActiveSpaceProvision, ActiveSpaceRequest, SpaceProvisionOutcome, SpacePublicationContinuation,
+    SpacePublicationError,
+};
+
+#[cfg(target_os = "linux")]
+pub use space_records::{PublishedSpaceRecords, SpaceRecordsError};
+#[cfg(target_os = "linux")]
+pub use space_registration::{
+    verify_staged_registration, SpaceCreateReceipt, SpaceRegistrationError,
+    StagedSpaceRegistration, VerifiedStagedRegistration,
+};
+
 /// Public type wrapping the redb metadata file.
 ///
 /// Designed to be shared via `Arc<MetadataDb>` across a shard's reader
@@ -167,6 +193,14 @@ pub enum MetadataDbError {
     Compaction(#[from] redb::CompactionError),
 }
 
+fn load_durable_lsn(db: &impl ReadableDatabase) -> Result<u64, MetadataDbError> {
+    let txn = db.begin_read()?;
+    let table = txn
+        .open_table(CHECKPOINTS_TABLE)
+        .map_err(SchemaError::from)?;
+    Ok(max_durable_lsn(&table).map_err(SchemaError::from)?)
+}
+
 impl MetadataDb {
     /// Open or create the metadata file at `path`.
     ///
@@ -189,13 +223,7 @@ impl MetadataDb {
         // Seed the durable point so a reopen never reports below one a
         // previous run already reported: that point authorizes retiring WAL
         // segments.
-        let durable_lsn = {
-            let rtxn = db.begin_read()?;
-            let t = rtxn
-                .open_table(CHECKPOINTS_TABLE)
-                .map_err(|e| MetadataDbError::Schema(SchemaError::from(e)))?;
-            max_durable_lsn(&t).map_err(|e| MetadataDbError::Schema(SchemaError::Storage(e)))?
-        };
+        let durable_lsn = load_durable_lsn(&db)?;
 
         // Single parse-validate-apply over the embedded
         // `system_schema/schema.brain` source. Idempotent — re-opens
@@ -203,7 +231,11 @@ impl MetadataDb {
         // on a previously-seeded DB.
         seed_system_schema(&db)?;
 
-        Ok(Self {
+        Ok(Self::from_opened(db, path, schema_version, durable_lsn))
+    }
+
+    fn from_opened(db: Database, path: PathBuf, schema_version: u32, durable_lsn: u64) -> Self {
+        Self {
             db,
             schema_version,
             path,
@@ -212,7 +244,7 @@ impl MetadataDb {
             entity_keys: None,
             space_keys: None,
             aids: None,
-        })
+        }
     }
 
     /// Reclaim the pages this store's committed writes left behind.

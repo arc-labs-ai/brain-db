@@ -35,9 +35,77 @@
 //! mismatch means a row decodes and its payload cannot be opened. A
 //! reader who cannot tell them apart looks for the wrong fault.
 
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadTransaction, ReadableDatabase, TableDefinition};
 
 pub mod space_stamp;
+
+pub const SPACE_RECORDS_OWNER_STAMP_VERSION: u32 = 1;
+pub const SPACE_RECORDS_OWNER_STAMP_LENGTH: usize = 68;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpaceRecordsOwnerStampError {
+    #[error(
+        "space records owner stamp has length {0}; expected {}",
+        SPACE_RECORDS_OWNER_STAMP_LENGTH
+    )]
+    Length(usize),
+    #[error("space records owner stamp version {0} is unsupported")]
+    Version(u32),
+    #[error("space records owner stamp disagrees with authenticated scope or binding")]
+    Mismatch,
+}
+
+/// Exact records format bound to an authenticated point-in-time key snapshot.
+/// This stamp grants no ongoing key/lifecycle authority.
+#[derive(Debug)]
+pub struct SpaceRecordsOwnerStamp {
+    snapshot: crate::GenerationKeySnapshot,
+}
+
+impl SpaceRecordsOwnerStamp {
+    #[must_use]
+    pub fn from_snapshot(snapshot: crate::GenerationKeySnapshot) -> Self {
+        Self { snapshot }
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> brain_storage::SpaceIdentity {
+        self.snapshot.identity()
+    }
+
+    #[must_use]
+    pub fn binding(&self) -> brain_crypto::GenerationBindingId {
+        self.snapshot.binding()
+    }
+
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; SPACE_RECORDS_OWNER_STAMP_LENGTH] {
+        let identity = self.identity();
+        let mut bytes = [0; SPACE_RECORDS_OWNER_STAMP_LENGTH];
+        bytes[..4].copy_from_slice(&SPACE_RECORDS_OWNER_STAMP_VERSION.to_le_bytes());
+        bytes[4..20].copy_from_slice(identity.namespace().as_bytes());
+        bytes[20..36].copy_from_slice(identity.space().0.as_bytes());
+        bytes[36..52].copy_from_slice(identity.generation().as_bytes());
+        bytes[52..].copy_from_slice(self.binding().as_bytes());
+        bytes
+    }
+
+    pub fn require_exact(&self, bytes: &[u8]) -> Result<(), SpaceRecordsOwnerStampError> {
+        if bytes.len() != SPACE_RECORDS_OWNER_STAMP_LENGTH {
+            return Err(SpaceRecordsOwnerStampError::Length(bytes.len()));
+        }
+        let mut version = [0; 4];
+        version.copy_from_slice(&bytes[..4]);
+        let version = u32::from_le_bytes(version);
+        if version != SPACE_RECORDS_OWNER_STAMP_VERSION {
+            return Err(SpaceRecordsOwnerStampError::Version(version));
+        }
+        if bytes != self.to_bytes().as_slice() {
+            return Err(SpaceRecordsOwnerStampError::Mismatch);
+        }
+        Ok(())
+    }
+}
 
 /// The schema version this crate writes. Every redb file carries it, and a
 /// file written against a different version is refused at open, so a layout
@@ -194,6 +262,12 @@ pub enum SchemaError {
     #[error("redb storage error: {0}")]
     Storage(#[from] redb::StorageError),
 
+    #[error("existing space records have no schema-version stamp")]
+    MissingSchemaStamp,
+
+    #[error("existing space records have no sealed-format stamp")]
+    MissingSealedStamp,
+
     #[error(
         "schema version {found} is newer than this binary supports ({supported}); \
          upgrade the substrate or restore from a compatible backup"
@@ -243,6 +317,49 @@ pub enum SchemaError {
          restore a store this one sealed"
     )]
     SealedFormatTooNew { found: u32, supported: u32 },
+}
+
+/// Validate both exact stamps on existing space records without writing or
+/// interpreting an absent stamp as an empty store.
+pub fn require_existing_space_stamps(txn: &ReadTransaction) -> Result<u32, SchemaError> {
+    let table = match txn.open_table(SCHEMA_META_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Err(SchemaError::MissingSchemaStamp),
+        Err(error) => return Err(error.into()),
+    };
+    let schema = table
+        .get(SCHEMA_VERSION_KEY)?
+        .ok_or(SchemaError::MissingSchemaStamp)?
+        .value();
+    if schema > CURRENT_SCHEMA_VERSION {
+        return Err(SchemaError::SchemaVersionTooNew {
+            found: schema,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    if schema < CURRENT_SCHEMA_VERSION {
+        return Err(SchemaError::SchemaTooOld {
+            found: schema,
+            current: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    let sealed = table
+        .get(SEALED_FORMAT_KEY)?
+        .ok_or(SchemaError::MissingSealedStamp)?
+        .value();
+    if sealed > CURRENT_SEALED_FORMAT {
+        return Err(SchemaError::SealedFormatTooNew {
+            found: sealed,
+            supported: CURRENT_SEALED_FORMAT,
+        });
+    }
+    if sealed < CURRENT_SEALED_FORMAT {
+        return Err(SchemaError::SealedFormatTooOld {
+            found: sealed,
+            current: CURRENT_SEALED_FORMAT,
+        });
+    }
+    Ok(schema)
 }
 
 /// Read the schema version from `db`, or initialize it on a fresh DB.
