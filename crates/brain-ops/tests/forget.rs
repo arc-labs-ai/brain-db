@@ -19,7 +19,8 @@ use brain_ops::test_support::{run_in_glommio, single_body};
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
-    EncodeRequest, ForgetMode, ForgetRequest, RequestBody, TxnBeginRequest, TxnCommitRequest,
+    EncodeRequest, ForgetMode, ForgetRequest, MemoryInspectRequest, RequestBody, TxnBeginRequest,
+    TxnCommitRequest,
 };
 use brain_protocol::envelope::response::{
     EncodeResponse, ForgetResponse, ResponseBody, TxnCommitResponse,
@@ -213,6 +214,162 @@ fn forget_already_tombstoned_returns_flag() {
         );
         assert!(second.was_already_forgotten);
         assert_eq!(second.memory_id, memory_id);
+        assert!(has_stored_text(&fix, memory_id));
+    })
+}
+
+fn has_stored_text(fix: &Fixture, memory_id: u128) -> bool {
+    let id = brain_core::MemoryId::from(memory_id);
+    let store = brain_ops::test_support::store_of_memory(&fix.ctx, id);
+    let rtxn = store.read_txn().unwrap();
+    let texts = rtxn
+        .open_table(brain_metadata::tables::text::TEXTS_TABLE)
+        .unwrap();
+    let payload = texts.get(id.to_be_bytes()).unwrap();
+    payload.is_some()
+}
+
+async fn assert_hard_forgotten(fix: &Fixture, memory_id: u128) {
+    let row = memory_row(fix, memory_id);
+    assert!(!row.is_active());
+    assert_ne!(
+        row.flags & brain_metadata::tables::memory::flags::HARD_FORGOTTEN,
+        0
+    );
+    assert!(!has_stored_text(fix, memory_id));
+    let err = dispatch(
+        RequestBody::MemoryInspect(MemoryInspectRequest {
+            memory_id,
+            act_as: None,
+        }),
+        brain_ops::RequestCaller::for_tests(),
+        &fix.ctx,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, OpError::NotFound { what: "memory", .. }),
+        "{err:?}"
+    );
+
+    let tombstoned_at = row.tombstoned_at_unix_nanos.unwrap();
+    let outcome = brain_ops::handle_admin_restore(
+        &fix.ctx,
+        brain_core::MemoryId::from(memory_id),
+        brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE,
+        1,
+        tombstoned_at,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, brain_ops::AdminRestoreOutcome::HardForgotten);
+}
+
+#[test]
+fn hard_forget_after_soft_erases_text_and_refuses_restore() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let memory_id = encode(&fix, [90; 16], "erase after soft forget").await;
+        dispatch_forget(fix.ctx.clone(), memory_id, [91; 16]).await;
+        assert!(has_stored_text(&fix, memory_id));
+
+        let mut request = forget_req(memory_id, [92; 16]);
+        request.mode = ForgetMode::Hard;
+        let response = brain_ops::forget::handle_forget(request, &fix.ctx)
+            .await
+            .unwrap();
+        assert!(!response.was_already_forgotten);
+        assert_hard_forgotten(&fix, memory_id).await;
+    })
+}
+
+#[test]
+fn hard_forget_after_hard_is_noop() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let memory_id = encode(&fix, [93; 16], "forget twice").await;
+        let mut request = forget_req(memory_id, [94; 16]);
+        request.mode = ForgetMode::Hard;
+        let first = brain_ops::forget::handle_forget(request.clone(), &fix.ctx)
+            .await
+            .unwrap();
+        assert!(!first.was_already_forgotten);
+        let first_row = memory_row(&fix, memory_id);
+
+        request.request_id = [95; 16];
+        let second = brain_ops::forget::handle_forget(request, &fix.ctx)
+            .await
+            .unwrap();
+        assert!(second.was_already_forgotten);
+        assert_eq!(
+            memory_row(&fix, memory_id).tombstoned_at_unix_nanos,
+            first_row.tombstoned_at_unix_nanos
+        );
+    })
+}
+
+#[test]
+fn txn_hard_forget_after_soft_erases_text_at_commit() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let memory_id = encode(&fix, [96; 16], "erase at commit").await;
+        dispatch_forget(fix.ctx.clone(), memory_id, [97; 16]).await;
+        let txn_id = [98; 16];
+        let caller = brain_ops::RequestCaller::for_tests().with_session_id([99; 16]);
+        let begin = dispatch(
+            RequestBody::TxnBegin(TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 60,
+                act_as: None,
+            }),
+            caller.clone(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(single_body(begin), ResponseBody::TxnBegin(_)));
+
+        let mut request = forget_req(memory_id, [100; 16]);
+        request.txn_id = Some(txn_id);
+        let soft = dispatch(
+            RequestBody::Forget(request.clone()),
+            caller.clone(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        assert!(unwrap_forget_resp(soft).was_already_forgotten);
+
+        request.request_id = [101; 16];
+        request.mode = ForgetMode::Hard;
+        let hard = dispatch(
+            RequestBody::Forget(request.clone()),
+            caller.clone(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!unwrap_forget_resp(hard).was_already_forgotten);
+        assert!(has_stored_text(&fix, memory_id));
+
+        request.request_id = [102; 16];
+        let repeat = dispatch(RequestBody::Forget(request), caller.clone(), &fix.ctx)
+            .await
+            .unwrap();
+        assert!(unwrap_forget_resp(repeat).was_already_forgotten);
+
+        let commit = dispatch(
+            RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+            caller,
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        let ResponseBody::TxnCommit(commit) = single_body(commit) else {
+            panic!("expected TxnCommit response");
+        };
+        assert_eq!(commit.operations_applied, 1);
+        assert_hard_forgotten(&fix, memory_id).await;
     })
 }
 

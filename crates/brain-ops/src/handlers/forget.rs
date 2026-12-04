@@ -3,6 +3,7 @@
 
 use crate::clock::now_unix_nanos;
 use brain_core::MemoryId;
+use brain_metadata::tables::memory::{flags, MEMORIES_TABLE};
 use brain_planner::{plan_forget_inner, ForgetOp, ForgetOutcome};
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
 use brain_protocol::envelope::response::ForgetResponse;
@@ -48,8 +49,8 @@ pub async fn handle_forget(
         crate::writer::submit::CacheLookup::Hit(_cached) => {
             // A replay can finish cleanup while the memory is still tombstoned.
             if matches!(
-                peek_forget_outcome(ctx, memory_id),
-                Ok(ForgetOutcome::AlreadyTombstoned)
+                read_lifecycle(ctx, memory_id),
+                Ok(ForgetLifecycle::SoftForgotten | ForgetLifecycle::HardForgotten)
             ) {
                 cleanup_search_aids(ctx, memory_id, req.mode).await;
             }
@@ -70,18 +71,10 @@ pub async fn handle_forget(
         crate::writer::submit::CacheLookup::Miss => {}
     }
 
-    // Peek MEMORIES_TABLE: distinguish MemoryNotFound /
-    // AlreadyTombstoned / Tombstoned. apply_tombstone_memory returns
-    // NotFound for missing rows; the wire contract treats a missing
-    // memory as a successful no-op with was_already_forgotten=true. So
-    // we branch pre-submit rather than swallowing the apply error.
-    let outcome = peek_forget_outcome(ctx, memory_id)?;
-    let was_already_forgotten = matches!(
-        outcome,
-        ForgetOutcome::AlreadyTombstoned | ForgetOutcome::MemoryNotFound
-    );
+    let outcome = read_lifecycle(ctx, memory_id)?.outcome(req.mode);
+    let was_already_forgotten = !matches!(outcome, ForgetOutcome::Tombstoned);
 
-    if matches!(outcome, ForgetOutcome::Tombstoned) {
+    if !was_already_forgotten {
         let phase = Phase::Tombstone {
             target: TombstoneTarget::Memory {
                 id: memory_id,
@@ -129,38 +122,55 @@ fn hex_short(bytes: &[u8; 16]) -> String {
     s
 }
 
-/// Read MEMORIES_TABLE to classify the FORGET outcome before submit.
-/// Returns `MemoryNotFound` when no row exists, `AlreadyTombstoned`
-/// when the row is present but inactive, `Tombstoned` for the
-/// "actually do the work" case.
-fn peek_forget_outcome(ctx: &OpsContext, id: MemoryId) -> Result<ForgetOutcome, OpError> {
+#[derive(Clone, Copy)]
+enum ForgetLifecycle {
+    Missing,
+    Active,
+    SoftForgotten,
+    HardForgotten,
+}
+
+impl ForgetLifecycle {
+    fn outcome(self, mode: ForgetMode) -> ForgetOutcome {
+        match (self, mode) {
+            (Self::Active, _) | (Self::SoftForgotten, ForgetMode::Hard) => {
+                ForgetOutcome::Tombstoned
+            }
+            (Self::SoftForgotten, ForgetMode::Soft) | (Self::HardForgotten, _) => {
+                ForgetOutcome::AlreadyTombstoned
+            }
+            (Self::Missing, _) => ForgetOutcome::MemoryNotFound,
+        }
+    }
+}
+
+fn read_lifecycle(ctx: &OpsContext, id: MemoryId) -> Result<ForgetLifecycle, OpError> {
     let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
-    let t = rtxn
-        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-        .map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-    let Some(guard) = t.get(id.to_be_bytes()).ok().flatten() else {
-        return Ok(ForgetOutcome::MemoryNotFound);
+    let table = rtxn.open_table(MEMORIES_TABLE).map_err(|e| {
+        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
+    })?;
+    let Some(guard) = table.get(id.to_be_bytes()).map_err(|e| {
+        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
+    })?
+    else {
+        return Ok(ForgetLifecycle::Missing);
     };
     let row = guard.value();
-    // Tenant wall — mirror the read paths: a memory owned by another
-    // `(namespace, space)` is indistinguishable from a missing one to this
-    // caller. FORGET is lenient, so a foreign id reads as MemoryNotFound (a
-    // no-op success), never leaking that the id exists in another tenant. The
-    // apply layer re-checks inside the write txn as the authoritative guard.
-    if row.namespace_id != ctx.executor.caller_namespace.raw()
-        || row.space_id_bytes != <[u8; 16]>::from(ctx.executor.caller_space)
+    // Foreign memories are indistinguishable from missing memories.
+    if !brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space)
+        .owns(row.namespace_id, row.space_id_bytes)
     {
-        return Ok(ForgetOutcome::MemoryNotFound);
+        return Ok(ForgetLifecycle::Missing);
     }
-    if row.flags & brain_metadata::tables::memory::flags::ACTIVE == 0 {
-        Ok(ForgetOutcome::AlreadyTombstoned)
+    Ok(if row.flags & flags::HARD_FORGOTTEN != 0 {
+        ForgetLifecycle::HardForgotten
+    } else if row.is_active() {
+        ForgetLifecycle::Active
     } else {
-        Ok(ForgetOutcome::Tombstoned)
-    }
+        ForgetLifecycle::SoftForgotten
+    })
 }
 
 fn map_mode(mode: ForgetMode) -> PhaseTombstoneMode {
@@ -222,85 +232,57 @@ async fn handle_forget_in_txn(
         });
     }
 
-    // Reject the 1001st op now — replay-cache hits still replay, but
-    // a fresh FORGET against a full buffer fails fast.
-    ctx.txn_store
+    let committed = read_lifecycle(ctx, memory_id)?;
+    let outcome = ctx
+        .txn_store
         .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            buf.check_capacity_for_push()
-        })?;
-
-    // Decide the outcome at preview time: look up the memory in
-    // committed state OR pending in-buffer.
-    let outcome = {
-        // Committed?
-        let committed = {
-            let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
-                OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-            })?;
-            let table = rtxn
-                .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-                .map_err(|e| {
-                    OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-                })?;
-            // Scope the existence probe: a foreign-tenant id reads as absent so
-            // this in-txn preview can't be a cross-tenant existence oracle (the
-            // forget itself is scope-walled at apply time; this closes the probe).
-            table
-                .get(memory_id.to_be_bytes())
-                .ok()
-                .flatten()
-                .map(|g| g.value())
-                .is_some_and(|row| {
-                    row.namespace_id == ctx.executor.caller_namespace.raw()
-                        && row.space_id_bytes == <[u8; 16]>::from(ctx.executor.caller_space)
-                })
-        };
-
-        let (pending, tombstoned) =
-            ctx.txn_store
-                .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-                    let pending = buf.encodes.iter().any(|e| e.memory_id == memory_id);
-                    let tombstoned = buf.tombstoned.contains(&memory_id);
-                    Ok((pending, tombstoned))
-                })?;
-
-        if tombstoned {
-            ForgetOutcome::AlreadyTombstoned
-        } else if committed || pending {
-            ForgetOutcome::Tombstoned
-        } else {
-            ForgetOutcome::MemoryNotFound
-        }
-    };
-
-    let buffered = BufferedForget {
-        memory_id,
-        mode: req.mode,
-        request_id: req.request_id,
-        request_hash,
-        created_at_unix_nanos: now_unix_nanos(),
-        space_id: ctx.executor.caller_space,
-    };
-    ctx.txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            buf.forgets.push(buffered);
+            buf.check_capacity_for_push()?;
+            let lifecycle = if matches!(committed, ForgetLifecycle::HardForgotten) {
+                committed
+            } else if buf.tombstoned.contains(&memory_id) {
+                match buf
+                    .forgets
+                    .iter()
+                    .rfind(|forget| forget.memory_id == memory_id)
+                {
+                    Some(forget) if matches!(forget.mode, ForgetMode::Hard) => {
+                        ForgetLifecycle::HardForgotten
+                    }
+                    _ => ForgetLifecycle::SoftForgotten,
+                }
+            } else if matches!(committed, ForgetLifecycle::Missing)
+                && buf
+                    .encodes
+                    .iter()
+                    .any(|encode| encode.memory_id == memory_id)
+            {
+                ForgetLifecycle::Active
+            } else {
+                committed
+            };
+            let outcome = lifecycle.outcome(req.mode);
             if matches!(outcome, ForgetOutcome::Tombstoned) {
+                buf.forgets.push(BufferedForget {
+                    memory_id,
+                    mode: req.mode,
+                    request_id: req.request_id,
+                    request_hash,
+                    created_at_unix_nanos: now_unix_nanos(),
+                    space_id: ctx.executor.caller_space,
+                });
                 buf.tombstoned.insert(memory_id);
+                buf.request_hashes.insert(req.request_id, request_hash);
+                buf.request_id_cache.insert(
+                    req.request_id,
+                    BufferedReplay::Forget { memory_id, outcome },
+                );
             }
-            buf.request_hashes.insert(req.request_id, request_hash);
-            buf.request_id_cache.insert(
-                req.request_id,
-                BufferedReplay::Forget { memory_id, outcome },
-            );
-            Ok(())
+            Ok(outcome)
         })?;
 
     Ok(ForgetResponse {
         memory_id: req.memory_id,
-        was_already_forgotten: matches!(
-            outcome,
-            ForgetOutcome::AlreadyTombstoned | ForgetOutcome::MemoryNotFound
-        ),
+        was_already_forgotten: !matches!(outcome, ForgetOutcome::Tombstoned),
         edges_removed: 0,
     })
 }
