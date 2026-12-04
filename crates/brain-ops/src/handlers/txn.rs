@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use brain_core::{EdgeKind, MemoryId};
+use brain_core::{EdgeKind, MemoryId, NamespaceId};
 use brain_metadata::tables::memory::MemoryMetadata;
 use brain_protocol::envelope::request::{
     ForgetMode, TxnAbortRequest, TxnBeginRequest, TxnCommitRequest,
@@ -288,6 +288,7 @@ impl TxnBuffer {
 // ---------------------------------------------------------------------------
 
 const MAX_TXN_ENTRIES: usize = 4096;
+const MAX_OPEN_TXNS_PER_NAMESPACE: u32 = MAX_TXN_ENTRIES as u32 / 8;
 
 /// A bounded transaction store with monotonic idle and replay deadlines.
 /// Terminal responses are retained for 30 seconds, or until evicted to admit
@@ -309,8 +310,11 @@ impl Default for TxnStore {
 use entries::TxnEntries;
 
 mod entries {
-    use super::{DelegatedIdentity, HashMap, OpError, TxnEntry, TxnId, TxnState, MAX_TXN_ENTRIES};
-    use std::collections::BTreeSet;
+    use super::{
+        HashMap, NamespaceId, OpError, TxnBeginResponse, TxnEntry, TxnId, TxnState,
+        MAX_OPEN_TXNS_PER_NAMESPACE, MAX_TXN_ENTRIES,
+    };
+    use std::collections::{hash_map::Entry, BTreeSet};
     use std::time::Instant;
 
     type DeadlineKey = (Instant, TxnId);
@@ -336,24 +340,15 @@ mod entries {
         }
     }
 
-    pub struct Admission {
-        timeout_seconds: u32,
-        started_at_unix_nanos: u64,
-    }
-
-    impl Admission {
-        pub fn into_response(self, txn_id: TxnId) -> super::TxnBeginResponse {
-            super::TxnBeginResponse {
-                txn_id,
-                timeout_seconds: self.timeout_seconds,
-                started_at_unix_nanos: self.started_at_unix_nanos,
-            }
-        }
+    struct StoredTxn {
+        namespace: NamespaceId,
+        entry: TxnEntry,
     }
 
     #[derive(Default)]
     pub struct TxnEntries {
-        by_id: HashMap<TxnId, TxnEntry>,
+        by_id: HashMap<TxnId, StoredTxn>,
+        open_by_namespace: HashMap<NamespaceId, u32>,
         deadlines: BTreeSet<DeadlineKey>,
         terminal: BTreeSet<DeadlineKey>,
     }
@@ -384,17 +379,22 @@ mod entries {
         pub fn admit(
             &mut self,
             id: TxnId,
-            connection_id: [u8; 16],
-            now: Instant,
-            started_at_unix_nanos: impl FnOnce() -> u64,
-            timeout_seconds: u32,
-            delegated: impl FnOnce() -> Option<DelegatedIdentity>,
-        ) -> Result<Admission, OpError> {
-            if let Some(entry) = self.by_id.get(&id) {
-                return Ok(Admission {
-                    timeout_seconds: entry.timeout_seconds(),
-                    started_at_unix_nanos: entry.started_at_unix_nanos(),
-                });
+            namespace: NamespaceId,
+            begin: impl FnOnce() -> TxnEntry,
+        ) -> Result<TxnBeginResponse, OpError> {
+            let response = |entry: &TxnEntry| TxnBeginResponse {
+                txn_id: id,
+                timeout_seconds: entry.timeout_seconds(),
+                started_at_unix_nanos: entry.started_at_unix_nanos(),
+            };
+            if let Some(stored) = self.by_id.get(&id) {
+                return Ok(response(&stored.entry));
+            }
+            let count = self.open_by_namespace.get(&namespace).copied().unwrap_or(0);
+            if count >= MAX_OPEN_TXNS_PER_NAMESPACE {
+                return Err(OpError::Overloaded(format!(
+                    "namespace open-transaction quota ({MAX_OPEN_TXNS_PER_NAMESPACE}) reached"
+                )));
             }
 
             let evict = if self.by_id.len() == MAX_TXN_ENTRIES {
@@ -402,14 +402,8 @@ mod entries {
             } else {
                 None
             };
-            let started_at_unix_nanos = started_at_unix_nanos();
-            let entry = TxnEntry::begin(
-                now,
-                started_at_unix_nanos,
-                timeout_seconds,
-                delegated(),
-                connection_id,
-            );
+            let entry = begin();
+            let reply = response(&entry);
             if let Some(key) = evict {
                 self.remove_terminal(key);
             }
@@ -420,11 +414,9 @@ mod entries {
                 Schedule::Unscheduled,
                 Schedule::of(&entry),
             );
-            self.by_id.insert(id, entry);
-            Ok(Admission {
-                timeout_seconds,
-                started_at_unix_nanos,
-            })
+            self.by_id.insert(id, StoredTxn { namespace, entry });
+            self.open_by_namespace.insert(namespace, count + 1);
+            Ok(reply)
         }
 
         pub fn abort_for_connection(
@@ -432,21 +424,18 @@ mod entries {
             connection_id: [u8; 16],
             now: Instant,
         ) -> Vec<TxnId> {
-            let mut aborted = Vec::new();
-            for (&id, entry) in &mut self.by_id {
-                if entry.connection_id() != connection_id || entry.state() != TxnState::Active {
-                    continue;
-                }
-                let before = Schedule::of(entry);
-                entry.abort(now).expect("active transaction can abort");
-                Self::reschedule(
-                    &mut self.deadlines,
-                    &mut self.terminal,
-                    id,
-                    before,
-                    Schedule::of(entry),
-                );
-                aborted.push(id);
+            let aborted: Vec<_> = self
+                .by_id
+                .iter()
+                .filter_map(|(&id, stored)| {
+                    let entry = &stored.entry;
+                    (entry.connection_id() == connection_id && entry.state() == TxnState::Active)
+                        .then_some(id)
+                })
+                .collect();
+            for &id in &aborted {
+                self.update(id, |entry| entry.abort(now))
+                    .expect("active transaction can abort");
             }
             aborted
         }
@@ -456,16 +445,22 @@ mod entries {
             id: TxnId,
             f: impl FnOnce(&mut TxnEntry) -> Result<R, OpError>,
         ) -> Result<R, OpError> {
-            let entry = self.by_id.get_mut(&id).ok_or(OpError::TxnNotFound)?;
-            let before = Schedule::of(entry);
-            let result = f(entry);
-            Self::reschedule(
-                &mut self.deadlines,
-                &mut self.terminal,
-                id,
-                before,
-                Schedule::of(entry),
-            );
+            let stored = self.by_id.get_mut(&id).ok_or(OpError::TxnNotFound)?;
+            let before = Schedule::of(&stored.entry);
+            let result = f(&mut stored.entry);
+            let after = Schedule::of(&stored.entry);
+            if !matches!(before, Schedule::Terminal(_)) && matches!(after, Schedule::Terminal(_)) {
+                let Entry::Occupied(mut count) = self.open_by_namespace.entry(stored.namespace)
+                else {
+                    unreachable!("open transaction must have a namespace count");
+                };
+                if *count.get() == 1 {
+                    count.remove();
+                } else {
+                    *count.get_mut() -= 1;
+                }
+            }
+            Self::reschedule(&mut self.deadlines, &mut self.terminal, id, before, after);
             result
         }
 
@@ -509,7 +504,7 @@ mod entries {
 
         #[cfg(test)]
         pub fn get(&self, id: &TxnId) -> Option<&TxnEntry> {
-            self.by_id.get(id)
+            self.by_id.get(id).map(|stored| &stored.entry)
         }
 
         #[cfg(test)]
@@ -712,22 +707,22 @@ impl TxnStore {
         txn_id: TxnId,
         timeout_seconds: u32,
         connection_id: [u8; 16],
+        namespace: NamespaceId,
         delegated: impl FnOnce() -> Option<DelegatedIdentity>,
     ) -> Result<TxnBeginResponse, OpError> {
         let mut entries = self.entries.lock();
         let now = self.clock.monotonic_now();
         entries.sweep(now);
 
-        entries
-            .admit(
-                txn_id,
-                connection_id,
+        entries.admit(txn_id, namespace, || {
+            TxnEntry::begin(
                 now,
-                || self.clock.unix_nanos(),
+                self.clock.unix_nanos(),
                 timeout_seconds,
-                delegated,
+                delegated(),
+                connection_id,
             )
-            .map(|admission| admission.into_response(txn_id))
+        })
     }
 
     fn abort_commit(&self, txn_id: TxnId, operations_discarded: u32) -> Result<(), OpError> {
@@ -794,15 +789,20 @@ pub async fn handle_txn_begin(
     ctx: &OpsContext,
 ) -> Result<TxnBeginResponse, OpError> {
     let timeout_seconds = clamp_timeout(req.timeout_seconds);
-    ctx.txn_store
-        .begin(req.txn_id, timeout_seconds, connection_id, || {
+    ctx.txn_store.begin(
+        req.txn_id,
+        timeout_seconds,
+        connection_id,
+        ctx.executor.caller_namespace,
+        || {
             // Commit uses the authorized identity captured at begin.
             req.act_as.as_ref().map(|_| DelegatedIdentity {
                 space_id: ctx.executor.caller_space,
                 namespace: ctx.executor.caller_namespace,
                 space_string: ctx.executor.caller_space_string.clone(),
             })
-        })
+        },
+    )
 }
 
 enum CommitSubmitError {
@@ -1334,7 +1334,13 @@ mod tests {
         let store = TxnStore::new();
         let id = [1u8; 16];
         store
-            .begin(id, DEFAULT_TIMEOUT_SECONDS, [0u8; 16], || None)
+            .begin(
+                id,
+                DEFAULT_TIMEOUT_SECONDS,
+                [0u8; 16],
+                NamespaceId::SYSTEM,
+                || None,
+            )
             .unwrap();
         store
             .with_buffer(id, [0u8; 16], |buffer| {
@@ -1367,7 +1373,13 @@ mod tests {
         let store = TxnStore::new();
         let id = [2u8; 16];
         store
-            .begin(id, DEFAULT_TIMEOUT_SECONDS, [0u8; 16], || None)
+            .begin(
+                id,
+                DEFAULT_TIMEOUT_SECONDS,
+                [0u8; 16],
+                NamespaceId::SYSTEM,
+                || None,
+            )
             .unwrap();
         store
             .with_buffer(id, [0u8; 16], |buffer| {
@@ -1513,7 +1525,13 @@ mod tests {
                 }
                 let id = (i as u128).to_be_bytes();
                 store
-                    .begin(id, MAX_TIMEOUT_SECONDS, [0; 16], || None)
+                    .begin(
+                        id,
+                        MAX_TIMEOUT_SECONDS,
+                        [0; 16],
+                        NamespaceId::SYSTEM,
+                        || None,
+                    )
                     .unwrap();
                 assert!(matches!(
                     store.claim_for_commit(id, [0; 16]).unwrap(),
@@ -1647,13 +1665,15 @@ mod tests {
         let store = TxnStore::with_clock(clock.clone());
         let id = [1; 16];
         let conn = [2; 16];
-        let begin = store.begin(id, MAX_TIMEOUT_SECONDS, conn, || None).unwrap();
+        let begin = store
+            .begin(id, MAX_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || None)
+            .unwrap();
         let initial_deadline =
             clock.monotonic_now() + Duration::from_secs(u64::from(MAX_TIMEOUT_SECONDS));
         let active_keys = |deadline| (vec![(deadline, id)], vec![]);
         assert_eq!(store.entries.lock().keys(), active_keys(initial_deadline));
         let replay = store
-            .begin(id, MIN_TIMEOUT_SECONDS, conn, || {
+            .begin(id, MIN_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || {
                 panic!("replay must reuse the entry")
             })
             .unwrap();
@@ -1694,7 +1714,7 @@ mod tests {
         let claimed_id = [5; 16];
         for (id, owner) in [(owned_id, conn), (foreign_id, other), (claimed_id, conn)] {
             store
-                .begin(id, MAX_TIMEOUT_SECONDS, owner, || None)
+                .begin(id, MAX_TIMEOUT_SECONDS, owner, NamespaceId::SYSTEM, || None)
                 .unwrap();
         }
         assert!(matches!(
@@ -1758,7 +1778,13 @@ mod tests {
                     ((i - 1) as u128).to_be_bytes()
                 };
                 store
-                    .begin(id, MAX_TIMEOUT_SECONDS, [0; 16], || None)
+                    .begin(
+                        id,
+                        MAX_TIMEOUT_SECONDS,
+                        [0; 16],
+                        NamespaceId::SYSTEM,
+                        || None,
+                    )
                     .unwrap();
                 assert!(matches!(
                     store.claim_for_commit(id, [0; 16]).unwrap(),
@@ -1813,10 +1839,136 @@ mod tests {
         });
     }
 
+    fn in_namespace(ctx: &OpsContext, namespace: u32) -> OpsContext {
+        let mut ctx = ctx.clone();
+        ctx.executor = ctx
+            .executor
+            .with_caller_namespace(NamespaceId::from(namespace));
+        ctx
+    }
+
+    async fn begin_numbered(
+        i: u32,
+        timeout_seconds: u32,
+        ctx: &OpsContext,
+    ) -> Result<TxnBeginResponse, OpError> {
+        handle_txn_begin(
+            TxnBeginRequest {
+                timeout_seconds,
+                ..test_begin_request(u128::from(i).to_be_bytes())
+            },
+            [0; 16],
+            ctx,
+        )
+        .await
+    }
+
+    #[test]
+    fn txn_namespace_quota_refuses_one_namespace_and_releases_one_slot_per_terminal_txn() {
+        run_in_glommio(|| async {
+            let (_dir, ctx, clock) = clock_context();
+            let a = in_namespace(&ctx, 1);
+            let b = in_namespace(&ctx, 2);
+            let store = &*ctx.txn_store;
+            let quota = MAX_OPEN_TXNS_PER_NAMESPACE;
+            let expiring = begin_numbered(0, MIN_TIMEOUT_SECONDS, &a).await.unwrap();
+            let committing = begin_numbered(1, MAX_TIMEOUT_SECONDS, &a).await.unwrap();
+            let aborting = begin_numbered(2, MAX_TIMEOUT_SECONDS, &a).await.unwrap();
+            for i in 3..quota {
+                begin_numbered(i, MAX_TIMEOUT_SECONDS, &a).await.unwrap();
+            }
+
+            let before = store.entries.lock().keys();
+            let reads = clock.unix_reads();
+            let replay = begin_numbered(0, MAX_TIMEOUT_SECONDS, &a).await.unwrap();
+            assert_eq!(replay.timeout_seconds, expiring.timeout_seconds);
+            let error = begin_numbered(quota, MAX_TIMEOUT_SECONDS, &a)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                &error,
+                OpError::Overloaded(message)
+                    if message == "namespace open-transaction quota (512) reached"
+            ));
+            assert_eq!(error.error_code(), crate::error::ErrorCode::Overloaded);
+            assert_eq!(clock.unix_reads(), reads);
+            assert_eq!(store.entries.lock().keys(), before);
+            assert!(store
+                .entries
+                .lock()
+                .get(&u128::from(quota).to_be_bytes())
+                .is_none());
+            begin_numbered(quota + 3, MAX_TIMEOUT_SECONDS, &b)
+                .await
+                .unwrap();
+
+            let commit = TxnCommitRequest {
+                txn_id: committing.txn_id,
+            };
+            let commit_ctx = &a;
+            commit_with_submit(commit, commit_ctx, |_| async move {
+                assert!(matches!(
+                    begin_numbered(quota, MAX_TIMEOUT_SECONDS, commit_ctx).await,
+                    Err(OpError::Overloaded(_))
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                store.mark_committed(
+                    committing.txn_id,
+                    TxnFinalCommit {
+                        committed_at_unix_nanos: 1,
+                        operations_applied: 0,
+                    },
+                    None,
+                ),
+                Err(OpError::TxnExpired)
+            ));
+            begin_numbered(quota, MAX_TIMEOUT_SECONDS, &a)
+                .await
+                .unwrap();
+            assert!(matches!(
+                begin_numbered(quota + 1, MAX_TIMEOUT_SECONDS, &a).await,
+                Err(OpError::Overloaded(_))
+            ));
+
+            let abort = TxnAbortRequest {
+                txn_id: aborting.txn_id,
+            };
+            handle_txn_abort(abort, &a).await.unwrap();
+            handle_txn_abort(abort, &a).await.unwrap();
+            begin_numbered(quota + 1, MAX_TIMEOUT_SECONDS, &a)
+                .await
+                .unwrap();
+            assert!(matches!(
+                begin_numbered(quota + 2, MAX_TIMEOUT_SECONDS, &a).await,
+                Err(OpError::Overloaded(_))
+            ));
+
+            clock.advance(Duration::from_secs(u64::from(MIN_TIMEOUT_SECONDS)));
+            begin_numbered(quota + 2, MAX_TIMEOUT_SECONDS, &a)
+                .await
+                .unwrap();
+            clock.advance(Duration::from_secs(30));
+            assert!(matches!(
+                begin_numbered(quota + 4, MAX_TIMEOUT_SECONDS, &a).await,
+                Err(OpError::Overloaded(_))
+            ));
+            assert!(store.entries.lock().get(&expiring.txn_id).is_none());
+        });
+    }
+
     #[test]
     fn txn_retention_capacity_rejects_all_live_and_admits_after_abort() {
         run_in_glommio(|| async {
             let (_dir, ctx) = txn_test_context();
+            let ctx = in_namespace(&ctx, 1);
+            let overflow_ctx = in_namespace(
+                &ctx,
+                MAX_TXN_ENTRIES as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1,
+            );
             let store = &*ctx.txn_store;
             let first_id = [0; 16];
             let fresh_id = [255; 16];
@@ -1828,9 +1980,13 @@ mod tests {
                 .await
                 .unwrap();
             for i in 1..MAX_TXN_ENTRIES {
-                handle_txn_begin(begin((i as u128).to_be_bytes()), [0; 16], &ctx)
-                    .await
-                    .unwrap();
+                handle_txn_begin(
+                    begin((i as u128).to_be_bytes()),
+                    [0; 16],
+                    &in_namespace(&ctx, i as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1),
+                )
+                .await
+                .unwrap();
             }
 
             let before = store.entries.lock().keys();
@@ -1838,7 +1994,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(replay.started_at_unix_nanos, first.started_at_unix_nanos);
-            let Err(error) = handle_txn_begin(begin(fresh_id), [0; 16], &ctx).await else {
+            let Err(error) = handle_txn_begin(begin(fresh_id), [0; 16], &overflow_ctx).await else {
                 panic!("all-live store must reject fresh BEGIN");
             };
             assert!(matches!(error, OpError::TxnStoreFull));
@@ -1871,6 +2027,11 @@ mod tests {
     fn txn_begin_samples_unix_time_only_on_admission() {
         run_in_glommio(|| async {
             let (_dir, ctx, clock) = clock_context();
+            let ctx = in_namespace(&ctx, 1);
+            let overflow_ctx = in_namespace(
+                &ctx,
+                MAX_TXN_ENTRIES as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1,
+            );
             let store = &*ctx.txn_store;
             let first_id = [0; 16];
             let fresh_id = [255; 16];
@@ -1895,13 +2056,17 @@ mod tests {
             assert_eq!(clock.unix_reads(), 1);
 
             for i in 1..MAX_TXN_ENTRIES {
-                handle_txn_begin(begin((i as u128).to_be_bytes()), [0; 16], &ctx)
-                    .await
-                    .unwrap();
+                handle_txn_begin(
+                    begin((i as u128).to_be_bytes()),
+                    [0; 16],
+                    &in_namespace(&ctx, i as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1),
+                )
+                .await
+                .unwrap();
             }
             let reads = clock.unix_reads();
             assert_eq!(reads, MAX_TXN_ENTRIES as u64);
-            let Err(error) = handle_txn_begin(begin(fresh_id), [0; 16], &ctx).await else {
+            let Err(error) = handle_txn_begin(begin(fresh_id), [0; 16], &overflow_ctx).await else {
                 panic!("all-live store must reject fresh BEGIN");
             };
             assert!(matches!(error, OpError::TxnStoreFull));
