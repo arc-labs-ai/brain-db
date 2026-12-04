@@ -299,7 +299,7 @@ pub struct AttestedStageRecords {
 
 pub enum StageClassification {
     Clean(crate::SpaceCreateReceipt),
-    RepairRequired(AttestedStageRepair),
+    RepairRequired(Box<AttestedStageRepair>),
 }
 
 /// Only an actual read-only RepairRequired result constructs this capability.
@@ -381,11 +381,9 @@ impl AttestedStageRecords {
             cache_bytes,
         ) {
             Ok(receipt) => Ok(StageClassification::Clean(receipt)),
-            Err(SpaceRegistrationError::Records(SpaceRecordsError::RepairRequired)) => {
-                Ok(StageClassification::RepairRequired(AttestedStageRepair {
-                    stage: self,
-                }))
-            }
+            Err(SpaceRegistrationError::Records(SpaceRecordsError::RepairRequired)) => Ok(
+                StageClassification::RepairRequired(Box::new(AttestedStageRepair { stage: self })),
+            ),
             Err(error) => Err(error),
         }
     }

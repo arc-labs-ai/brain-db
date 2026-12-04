@@ -866,7 +866,8 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(visited, [0.."près".len()]);
+        let whole = 0.."près".len();
+        assert_eq!(visited, [whole]);
         assert_eq!(
             result,
             Err(inference(

@@ -151,6 +151,10 @@ impl StagedSpaceRegistration {
     /// Runs entirely on the provisioning blocking owner. On any error the
     /// consumed new-file authority is not reusable; partial files are retained.
     /// No receipt is returned for an uncertain commit or failed readback.
+    // `paths`, `records`, `snapshot` and `reserved` must all name the same
+    // generation, which this refuses as `WrongGeneration`; they are passed
+    // separately because each is consumed from a different owner.
+    #[allow(clippy::too_many_arguments)]
     pub fn initialize(
         self,
         paths: &SpaceGenerationPaths,
@@ -248,7 +252,7 @@ impl SpaceCreateReceipt {
     }
 
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; RECEIPT_LENGTH] {
+    pub fn to_bytes(self) -> [u8; RECEIPT_LENGTH] {
         let mut bytes = [0; RECEIPT_LENGTH];
         bytes[0] = RECEIPT_VERSION;
         bytes[1] = 1; // first-create result, never an existing-space retry
@@ -272,6 +276,7 @@ impl SpaceCreateReceipt {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn initialize(
     request: StagedSpaceRegistration,
     paths: &SpaceGenerationPaths,
