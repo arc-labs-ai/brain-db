@@ -14633,11 +14633,12 @@ define kind audit_entry {
                 assert_eq!(queued(), attempt < limit);
                 assert!(load_pending_batch(&worker, &ctx, 2).unwrap().is_empty());
                 if attempt < limit {
-                    let mut state = worker.apply_failures.lock();
-                    let failure = state.get_mut(&target).unwrap();
-                    assert_eq!(failure.attempts, attempt);
-                    failure.next_due_unix_nanos = 0;
-                    drop(state);
+                    {
+                        let mut state = worker.apply_failures.lock();
+                        let failure = state.get_mut(&target).unwrap();
+                        assert_eq!(failure.attempts, attempt);
+                        failure.next_due_unix_nanos = 0;
+                    }
 
                     worker.config.max_runtime = Duration::from_millis(200);
                     hint_tx.send((target, Arc::from(text))).unwrap();

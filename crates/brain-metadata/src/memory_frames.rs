@@ -111,8 +111,12 @@ impl From<MemoryPayloadError> for RebuildFrameError {
 pub const VECTOR_RELOCATION_RETRIES: usize = 2;
 
 #[cfg(test)]
+type PointPointerRefreshHook = Box<dyn FnMut(u64)>;
+
+#[cfg(test)]
 thread_local! {
-    static BEFORE_POINT_POINTER_REFRESH: std::cell::RefCell<Option<Box<dyn FnMut(u64)>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_POINT_POINTER_REFRESH: std::cell::RefCell<Option<PointPointerRefreshHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl<'a> MemoryFrameReader<'a> {

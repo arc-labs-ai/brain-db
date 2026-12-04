@@ -15,6 +15,12 @@ pub struct WorkerStatus {
     returned: Sender<()>,
 }
 
+impl Default for WorkerStatus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WorkerStatus {
     pub fn new() -> Self {
         let (returned, available) = flume::bounded(1);

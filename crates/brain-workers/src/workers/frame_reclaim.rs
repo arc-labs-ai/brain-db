@@ -510,14 +510,14 @@ impl FrameReclaimWorker {
                     SweepContinuation::Appended => true,
                     SweepContinuation::Restarted => false,
                 };
-                (report, snapshot, appended)
+                (*report, snapshot, appended)
             }
         };
         if let Some(refusal) = report.refused_frame {
             return Err(WorkerError::FrameReclaimRefused {
                 namespace,
                 space,
-                refusal,
+                refusal: Box::new(refusal),
             });
         }
         if !report.restart_required {
@@ -650,9 +650,12 @@ mod tests {
                     pass
                 }));
                 assert!(futures_lite::future::poll_once(&mut cycle).await.is_none());
-                glommio::timer::timeout(budget, async { Ok(running.recv_async().await.unwrap()) })
-                    .await
-                    .expect("stage must start on the blocking pool");
+                glommio::timer::timeout(budget, async {
+                    running.recv_async().await.unwrap();
+                    Ok(())
+                })
+                .await
+                .expect("stage must start on the blocking pool");
                 drop(cycle);
 
                 let mut next_pass = Box::pin(writer.frame_reclaim_pass(namespace, space));
@@ -1422,6 +1425,7 @@ mod tests {
         else {
             panic!("corrupt live frame must fail the worker cycle");
         };
+        let refusal = refusal.as_ref();
         assert_eq!(refused_namespace, namespace);
         assert_eq!(refused_space, space);
         assert_eq!(refusal.segment, second.segment);

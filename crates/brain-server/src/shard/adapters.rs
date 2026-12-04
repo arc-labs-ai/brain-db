@@ -1770,7 +1770,7 @@ mod tests {
                         brain_metadata::tables::entity_mention::fixture_entity_keys(),
                     )),
             );
-            let arena = ArenaFile::open(&tmp.path().join("arena.bin"), uuid, 8).unwrap();
+            let arena = ArenaFile::open(tmp.path().join("arena.bin"), uuid, 8).unwrap();
             let wal = Wal::create_with_config(&wal_dir, uuid, WalConfig::default())
                 .await
                 .unwrap();

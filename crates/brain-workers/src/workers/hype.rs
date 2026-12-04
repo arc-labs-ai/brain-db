@@ -248,28 +248,6 @@ impl HypeGenerator {
         cache: Arc<Mutex<LlmCacheDb>>,
         num_questions: usize,
     ) -> Self {
-        Self::new_with_hype_cleanup(
-            resolver,
-            embedder,
-            index,
-            stores,
-            text_dispatcher,
-            cache,
-            num_questions,
-            Arc::default(),
-        )
-    }
-
-    pub fn new_with_hype_cleanup(
-        resolver: Arc<dyn LlmCredentialResolver>,
-        embedder: Arc<dyn Dispatcher>,
-        index: Arc<RwLock<HypeHnswIndex>>,
-        stores: NamespaceStores,
-        text_dispatcher: Arc<brain_ops::index::text_indexer::MemoryTextDispatcher>,
-        cache: Arc<Mutex<LlmCacheDb>>,
-        num_questions: usize,
-        hype_cleanup: Arc<brain_ops::handlers::HypeCleanup>,
-    ) -> Self {
         Self {
             resolver,
             embedder,
@@ -278,8 +256,16 @@ impl HypeGenerator {
             text_dispatcher,
             cache,
             num_questions: num_questions.clamp(1, MAX_QUESTIONS_PER_MEMORY),
-            hype_cleanup,
+            hype_cleanup: Arc::default(),
         }
+    }
+
+    pub fn with_hype_cleanup(
+        mut self,
+        hype_cleanup: Arc<brain_ops::handlers::HypeCleanup>,
+    ) -> Self {
+        self.hype_cleanup = hype_cleanup;
+        self
     }
 
     /// Generate, embed, persist, and index hypothetical questions for one

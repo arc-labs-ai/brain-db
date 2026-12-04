@@ -592,6 +592,7 @@ async fn worker_loop(
                             space,
                             refusal,
                         } => {
+                            let refusal = refusal.as_ref();
                             tracing::warn_span!(
                                 "frame_reclaim_space",
                                 namespace = namespace.raw(),

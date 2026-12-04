@@ -34,7 +34,7 @@ pub enum WorkerError {
         namespace: NamespaceId,
         space: SpaceId,
         #[source]
-        refusal: FrameRefusal,
+        refusal: Box<FrameRefusal>,
     },
 
     /// A job asked the worker to perform an operation that has no

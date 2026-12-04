@@ -1253,7 +1253,7 @@ mod tests {
         );
         let metadata = crate::test_support::tenant_store(&executor);
         let (lexical, semantic, graph) =
-            brain_ops::test_support::retrievers_for_tests(root, embedder, index, stores);
+            brain_ops::test_support::retrievers_for_tests(embedder, index, stores);
         let ops = brain_ops::OpsContext::new_with_hype_cleanup(
             executor, lexical, semantic, graph, cleanup,
         );

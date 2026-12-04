@@ -248,7 +248,7 @@ mod tests {
             writer,
         );
         let (lexical, semantic, graph) =
-            crate::test_support::retrievers_for_tests(dir.path(), embedder, shared, stores);
+            crate::test_support::retrievers_for_tests(embedder, shared, stores);
         let ctx = OpsContext::new_with_hype_cleanup(executor, lexical, semantic, graph, cleanup);
         (dir, ctx, metadata)
     }

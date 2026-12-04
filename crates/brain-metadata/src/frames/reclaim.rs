@@ -431,7 +431,7 @@ pub enum SweepContinuation {
 pub enum TrackedReclaim {
     Unchanged,
     Ran {
-        report: ReclaimReport,
+        report: Box<ReclaimReport>,
         snapshot: Option<SweepSnapshot>,
         continuation: SweepContinuation,
     },
@@ -505,9 +505,11 @@ pub fn plan_and_stage(
         scope,
         paths,
         keys,
-        frame_ceiling,
-        cursor,
-        WatchMode::Track,
+        BatchTraversal {
+            frame_ceiling,
+            cursor,
+            watch: WatchMode::Track,
+        },
         transaction,
         &mut ReclaimHooks {
             stage: |_| {},
@@ -718,7 +720,7 @@ impl StagedReclaim {
         Ok(CommittedReclaim {
             scope,
             outcome: TrackedReclaim::Ran {
-                report,
+                report: Box::new(report),
                 snapshot: observation,
                 continuation,
             },
@@ -855,9 +857,11 @@ fn reclaim_bounded_with_hooks(
         scope,
         paths,
         keys,
-        frame_ceiling,
-        cursor,
-        WatchMode::Skip,
+        BatchTraversal {
+            frame_ceiling,
+            cursor,
+            watch: WatchMode::Skip,
+        },
         transaction,
         &mut hooks,
     )?;
@@ -871,19 +875,28 @@ fn reclaim_bounded_with_hooks(
     let TrackedReclaim::Ran { report, .. } = result else {
         unreachable!("an untracked batch always returns a report");
     };
-    Ok(report)
+    Ok(*report)
+}
+
+struct BatchTraversal {
+    frame_ceiling: usize,
+    cursor: Option<ReclaimCursor>,
+    watch: WatchMode,
 }
 
 fn stage_batch(
     scope: RowScope,
     paths: &SpacePaths,
     keys: &dyn SubjectDataKeys,
-    frame_ceiling: usize,
-    cursor: Option<ReclaimCursor>,
-    watch: WatchMode,
+    traversal: BatchTraversal,
     transaction: ReclaimRead,
     hooks: &mut ReclaimHooks<'_, impl FnMut(Stage)>,
 ) -> Result<StagedBatch, ReclaimError> {
+    let BatchTraversal {
+        frame_ceiling,
+        cursor,
+        watch,
+    } = traversal;
     let ReclaimRead { snapshot, tip } = transaction;
     let uncertified = |report| Ok(StagedBatch::Uncertified { report });
     let placements = PlacementReader::open(&snapshot, scope)?;

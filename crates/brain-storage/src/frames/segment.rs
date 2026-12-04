@@ -1037,7 +1037,6 @@ mod tests {
             1
         );
         let mut file = OpenOptions::new()
-            .write(true)
             .append(true)
             .open(paths.vector_segment(7))
             .unwrap();

@@ -24,7 +24,7 @@ use brain_core::{
     StatementKind, StatementObject, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::IndexParams;
+use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::entity::ops::{entity_put, MentionWrite};
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::statement_create;

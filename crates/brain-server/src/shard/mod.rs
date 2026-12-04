@@ -5607,7 +5607,7 @@ pub fn spawn_shard(
                 ) {
                     (Some(resolver), Some(cache), Some(text_dispatcher)) => {
                         let num_questions = extractor_tuning_spawn_cfg.hype_num_questions.max(1);
-                        let generator = brain_workers::HypeGenerator::new_with_hype_cleanup(
+                        let generator = brain_workers::HypeGenerator::new(
                             resolver,
                             dispatcher.clone(),
                             hype_hnsw_for_shard.clone(),
@@ -5615,8 +5615,8 @@ pub fn spawn_shard(
                             text_dispatcher,
                             cache,
                             num_questions,
-                            Arc::clone(&hype_cleanup_for_shard),
-                        );
+                        )
+                        .with_hype_cleanup(Arc::clone(&hype_cleanup_for_shard));
                         extractor_worker = extractor_worker.with_hype(generator);
                     }
                     _ => tracing::warn!(

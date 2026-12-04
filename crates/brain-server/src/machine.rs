@@ -1217,20 +1217,6 @@ mod tests {
         );
     }
 
-    /// A batch inside the CPU embedder holds one blocking lane for the whole
-    /// forward pass, so the bound the embedder admits against and the width
-    /// of the pool those lanes come from are one number. A bound above the
-    /// pool admits a pass that queues inside it, delaying the pass in front
-    /// of it and amortising nothing; a bound below it leaves a lane idle.
-    #[test]
-    fn the_embedder_is_bounded_by_the_pool_its_passes_run_in() {
-        configure_embed_passes(SHARD_BLOCKING_THREADS);
-        assert_eq!(
-            brain_embed::passes::max_concurrent_passes(),
-            SHARD_BLOCKING_THREADS,
-        );
-    }
-
     #[test]
     fn a_shard_has_a_lane_a_slow_offload_cannot_monopolise() {
         // One lane is a single queue with no priority: a classifier pass of

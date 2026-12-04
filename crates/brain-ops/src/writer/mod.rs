@@ -1408,7 +1408,7 @@ impl WriterHandle for RealWriterHandle {
         self
     }
 
-    /// Sends an `EXTRACT_BACKFILL` hint through [`try_enqueue_extractor`].
+    /// Sends an `EXTRACT_BACKFILL` hint through `try_enqueue_extractor`.
     /// A `false` return means the hint was not delivered and the caller reports it as skipped.
     fn enqueue_for_extraction(&self, memory_id: MemoryId, text: &str) -> bool {
         try_enqueue_extractor(self, memory_id, text)
