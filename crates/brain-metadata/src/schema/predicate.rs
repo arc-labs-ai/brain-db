@@ -444,20 +444,9 @@ fn scope_remove_entry(
     qname: &str,
     id: u32,
 ) -> Result<(), PredicateOpError> {
-    let owned: Vec<[u8; 16]> = {
-        let idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-        let mut out = Vec::new();
-        for entry in idx.iter()? {
-            let (k, v) = entry?;
-            if k.value().1 == qname && v.value() == id {
-                out.push(k.value().0);
-            }
-        }
-        out
-    };
     let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-    for sp in owned {
-        idx.remove(&(sp, qname))?;
+    for entry in idx.extract_if(.., |key, value| key.1 == qname && value == id)? {
+        entry?;
     }
     Ok(())
 }

@@ -128,18 +128,9 @@ pub fn hype_vectors_delete_memory(
         }
     }
     let mut t = wtxn.inner().open_table(HYPE_QUESTION_VECTORS_TABLE)?;
-    // Collect keys first (the range borrow can't coexist with remove).
-    let mut keys: Vec<[u8; 17]> = Vec::new();
-    for entry in t.range(lo..=hi)? {
-        let (k, _) = entry?;
-        let key = k.value();
-        if key[..16] == prefix {
-            keys.push(key);
-        }
-    }
-    removed += keys.len();
-    for key in keys {
-        t.remove(&key)?;
+    for entry in t.extract_if(lo..=hi, |key, _| key[..16] == prefix)? {
+        entry?;
+        removed += 1;
     }
     Ok(removed)
 }

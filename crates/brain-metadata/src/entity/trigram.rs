@@ -152,19 +152,8 @@ pub fn remove_all_entity_trigrams(
         [0xFFu8; 3],
         [0xFFu8; 16],
     );
-    let mut victims = Vec::new();
-    {
-        use redb::ReadableTable;
-        for entry in t.range(lo..=hi)? {
-            let (k, _) = entry?;
-            let key = k.value();
-            if key.4 == id_bytes {
-                victims.push(key);
-            }
-        }
-    }
-    for v in victims {
-        t.remove(&v)?;
+    for entry in t.extract_if(lo..=hi, |key, _| key.4 == id_bytes)? {
+        entry?;
     }
     Ok(())
 }

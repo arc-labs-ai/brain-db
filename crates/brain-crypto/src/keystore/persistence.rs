@@ -136,16 +136,19 @@ impl Persistence {
         let directory = self
             .before_publication(bytes)
             .map_err(KeyPersistenceError::BeforePublication)?;
-        let result = (|| {
-            #[cfg(test)]
-            self.boundary(FaultPoint::DirectorySync)?;
-            directory.sync_all()
-        })();
-        if let Err(error) = result {
+        if let Err(error) = self.publish(&directory) {
             self.health = Health::PublishedUncertain;
             return Err(KeyPersistenceError::PublishedUncertain(error));
         }
         Ok(())
+    }
+
+    /// Flush the directory entry, so a key reported as committed is one a
+    /// crash cannot lose.
+    fn publish(&self, directory: &File) -> io::Result<()> {
+        #[cfg(test)]
+        self.boundary(FaultPoint::DirectorySync)?;
+        directory.sync_all()
     }
 
     fn before_publication(&self, bytes: &[u8]) -> io::Result<File> {
