@@ -758,7 +758,8 @@ mod tests {
     fn row_of(db: &MetadataDb, id: MemoryId) -> MemoryMetadata {
         let rtxn = db.read_txn().unwrap();
         let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-        t.get(&id.to_be_bytes()).unwrap().unwrap().value()
+        let guard = t.get(&id.to_be_bytes()).unwrap().unwrap();
+        guard.value()
     }
 
     fn is_active(db: &MetadataDb, id: MemoryId) -> bool {

@@ -491,7 +491,7 @@ pub fn cascade_forget_to_edges(
         let prefix = EdgeKey::from_prefix(anchor).to_vec();
         let mut hi = prefix.clone();
         hi.extend_from_slice(&[0xFFu8; EdgeKindRef::MAX_BYTES + NodeRef::BYTES + 16]);
-        for entry in out_t.range::<&[u8]>(prefix.as_slice()..=hi.as_slice())? {
+        for entry in out_t.range(prefix.as_slice()..=hi.as_slice())? {
             let (k, _) = entry?;
             let key = EdgeKey::decode(k.value())?;
             if key.from != anchor {
@@ -511,7 +511,7 @@ pub fn cascade_forget_to_edges(
         let prefix = EdgeKey::from_prefix(anchor).to_vec();
         let mut hi = prefix.clone();
         hi.extend_from_slice(&[0xFFu8; EdgeKindRef::MAX_BYTES + NodeRef::BYTES + 16]);
-        for entry in rev_t.range::<&[u8]>(prefix.as_slice()..=hi.as_slice())? {
+        for entry in rev_t.range(prefix.as_slice()..=hi.as_slice())? {
             let (k, _) = entry?;
             let key = EdgeKey::decode(k.value())?;
             if key.from != anchor {
@@ -1591,7 +1591,8 @@ mod statement_cascade_overflow_tests {
     fn statement_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
         let rtxn = db.read_txn().unwrap();
         let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
-        t.get(&id.to_bytes()).unwrap().unwrap().value()
+        let guard = t.get(&id.to_bytes()).unwrap().unwrap();
+        guard.value()
     }
 
     #[test]
@@ -1793,14 +1794,15 @@ mod statement_cascade_overflow_tests {
         let sc = test_scope();
         let rtxn = db.read_txn().unwrap();
         let t = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).unwrap();
-        t.get(&(
-            sc.namespace_id,
-            sc.space_id_bytes,
-            mem.to_be_bytes(),
-            stmt.to_bytes(),
-        ))
-        .unwrap()
-        .is_some()
+        let hit = t
+            .get(&(
+                sc.namespace_id,
+                sc.space_id_bytes,
+                mem.to_be_bytes(),
+                stmt.to_bytes(),
+            ))
+            .unwrap();
+        hit.is_some()
     }
 
     #[test]
@@ -2128,7 +2130,8 @@ mod tests {
     fn statement_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
         let rtxn = db.read_txn().unwrap();
         let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
-        table.get(&id.to_bytes()).unwrap().unwrap().value()
+        let guard = table.get(&id.to_bytes()).unwrap().unwrap();
+        guard.value()
     }
 
     #[must_use]

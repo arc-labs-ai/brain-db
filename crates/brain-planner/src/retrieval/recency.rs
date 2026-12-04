@@ -32,6 +32,7 @@
 use brain_index::RankedItemId;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::MetadataDb;
+use redb::ReadableTable;
 
 use crate::retrieval::fusion::{sort_by_fused_score, FusedItem};
 

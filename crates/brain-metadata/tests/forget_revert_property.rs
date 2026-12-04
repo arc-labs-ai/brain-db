@@ -339,13 +339,15 @@ struct RelObs {
 fn stmt_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
     let rtxn = db.read_txn().unwrap();
     let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
-    t.get(&id.to_bytes()).unwrap().unwrap().value()
+    let guard = t.get(&id.to_bytes()).unwrap().unwrap();
+    guard.value()
 }
 
 fn rel_meta(db: &MetadataDb, id: RelationId) -> RelationMetadata {
     let rtxn = db.read_txn().unwrap();
     let t = rtxn.open_table(RELATION_METADATA_TABLE).unwrap();
-    t.get(&id.to_bytes()).unwrap().unwrap().value()
+    let guard = t.get(&id.to_bytes()).unwrap().unwrap();
+    guard.value()
 }
 
 fn stmt_obs(db: &MetadataDb, id: StatementId, all_mems: &[MemoryId]) -> StmtObs {

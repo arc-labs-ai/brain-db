@@ -89,6 +89,7 @@ impl MetadataDb {
 mod tests {
     use super::*;
     use brain_storage::recovery::MetadataSink;
+    use redb::ReadableTable;
 
     const TS: u64 = 1_700_000_000_000_000_000;
 

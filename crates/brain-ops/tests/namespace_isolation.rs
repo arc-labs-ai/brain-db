@@ -45,6 +45,7 @@
 
 #![cfg(target_os = "linux")]
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};

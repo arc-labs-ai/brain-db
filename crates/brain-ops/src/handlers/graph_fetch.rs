@@ -46,6 +46,7 @@
 //! node set widens, the client dedups by id. The walk is one hop — far
 //! memories are endpoints, not new seeds — so the page stays bounded.
 
+use redb::ReadableTable;
 use std::collections::HashSet;
 
 use brain_core::{

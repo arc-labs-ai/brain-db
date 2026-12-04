@@ -39,6 +39,7 @@
 //! Tombstoned ids from the txn buffer are dropped from the committed
 //! side before the merge.
 
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 

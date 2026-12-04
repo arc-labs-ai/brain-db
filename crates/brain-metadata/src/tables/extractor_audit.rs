@@ -18,7 +18,9 @@
 
 use crate::impl_redb_rkyv_value;
 use brain_core::MemoryId;
-use redb::{ReadTransaction, ReadableTableMetadata, TableDefinition, WriteTransaction};
+use redb::{
+    ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
+};
 
 // ---------------------------------------------------------------------------
 // Table.
@@ -411,7 +413,8 @@ pub fn pipeline_audit_entry(
     memory_id: MemoryId,
 ) -> Result<Option<ExtractorPipelineAuditEntry>, ExtractorPipelineAuditError> {
     let table = rtxn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)?;
-    Ok(table.get(&memory_id.to_be_bytes())?.map(|r| r.value()))
+    let entry = table.get(&memory_id.to_be_bytes())?.map(|r| r.value());
+    Ok(entry)
 }
 
 /// Commit the pipeline outcome for one memory. Idempotent under

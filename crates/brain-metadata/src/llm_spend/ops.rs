@@ -52,7 +52,8 @@ pub fn llm_spend_get(
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
         Err(e) => return Err(e.into()),
     };
-    Ok(table.get(&(namespace, stage))?.map_or(0, |v| v.value()))
+    let micro_usd = table.get(&(namespace, stage))?.map_or(0, |v| v.value());
+    Ok(micro_usd)
 }
 
 /// Every recorded `(namespace, stage, micro_usd)` triple, in key order.

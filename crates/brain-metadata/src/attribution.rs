@@ -36,6 +36,7 @@
 //! an unbound memory is admitted. The cost of that choice is a missed
 //! refusal; the cost of the opposite is an empty recall on a healthy store.
 
+use redb::ReadableTable;
 use std::collections::HashSet;
 
 use brain_core::nodes::entity::EntityType;

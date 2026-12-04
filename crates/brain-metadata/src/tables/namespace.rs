@@ -74,6 +74,7 @@ mod tests {
     use super::*;
     use crate::tables::fresh_db;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     #[test]
     fn round_trip() {

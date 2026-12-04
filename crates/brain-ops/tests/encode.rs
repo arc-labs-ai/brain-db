@@ -8,6 +8,7 @@
 //! width, the fingerprint and the order in which stages run, none of which
 //! depends on which endpoint served the vector.
 
+use redb::ReadableTable;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;

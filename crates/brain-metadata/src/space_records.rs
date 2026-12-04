@@ -10,7 +10,7 @@ use brain_storage::{
     GenerationFileIdentity, GenerationIoError, NewSpaceRecords, PinnedSpaceGeneration,
     SpaceGenerationPaths, SpaceIdentity,
 };
-use redb::{Database, ReadTransaction, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
 use crate::storage_version::{
@@ -86,7 +86,7 @@ impl MetadataDb {
         }
         let db = Database::builder()
             .set_cache_size(cache_bytes.get())
-            .create_file(file)
+            .create_with_backend(redb::backends::FileBackend::new(file))
             .map_err(engine_error)?;
         initialize_space_schema(&db, &owner)?;
         Ok(Self::from_opened(

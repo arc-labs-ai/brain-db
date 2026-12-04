@@ -61,6 +61,7 @@
 // rejects the per-shard refactor en masse.
 #![allow(clippy::await_holding_refcell_ref)]
 
+use redb::ReadableTable;
 pub mod adapters;
 mod cpu_profile;
 pub mod credential_resolver;
@@ -9589,10 +9590,8 @@ mod tests {
         let Ok(table) = rtxn.open_table(MEMORIES_TABLE) else {
             return false;
         };
-        table
-            .get(&memory_id.to_be_bytes())
-            .expect("memory lookup")
-            .is_some()
+        let hit = table.get(&memory_id.to_be_bytes()).expect("memory lookup");
+        hit.is_some()
     }
 
     fn replay_vector_encode(

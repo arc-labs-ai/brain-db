@@ -27,6 +27,7 @@ use brain_protocol::shared::primitives::EdgeKindWire;
 use brain_protocol::{
     EdgeDirectionWire, MemoryEdgeWire, MemoryInspectRequest, MemoryInspectResponse,
 };
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;

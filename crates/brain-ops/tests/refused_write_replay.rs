@@ -14,6 +14,7 @@
 //! an hour of total unavailability from one malformed request. The boot that
 //! completes is the acceptance criterion.
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_core::{

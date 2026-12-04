@@ -46,6 +46,7 @@ use brain_protocol::envelope::response::{
     EncodeGraphEdge, EncodeGraphNode, EncodeStageArtifact, EncodeStageGraph,
     EncodeStageKeywordField, EncodeStageRecord,
 };
+use redb::ReadableTable;
 use redb::WriteTransaction;
 
 use crate::apply::{RedbFault, StorageFault};
@@ -601,7 +602,7 @@ fn memory_scope(
             context: "open memories",
             source,
         })?;
-    Ok(table
+    let scope = table
         .get(&memory_id.to_be_bytes())
         .map_err(|source| ArtifactError::Storage {
             context: "memory read",
@@ -610,7 +611,8 @@ fn memory_scope(
         .map(|g| {
             let m = g.value();
             brain_metadata::RowScope::from_bytes(m.namespace_id, m.space_id_bytes)
-        }))
+        });
+    Ok(scope)
 }
 
 /// Deterministic synthetic node id for a literal-object statement edge:
@@ -843,6 +845,7 @@ mod tests {
     use brain_protocol::envelope::response::{
         EncodeStageArtifact, EnrichedEntity, EnrichedRelation, EnrichedStatement, GraphEnrichment,
     };
+    use redb::ReadableTable;
     use tempfile::TempDir;
 
     fn open_db() -> (TempDir, MetadataDb) {

@@ -31,6 +31,7 @@
 //!   degrades observability, not data.
 
 use brain_metadata::DeclScope;
+use redb::ReadableTable;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -511,6 +512,7 @@ impl Worker for SchemaMigrationWorker {
 
 #[cfg(test)]
 mod tests {
+    use redb::ReadableTable;
     use std::rc::Rc;
     fn __ts() -> brain_metadata::RowScope {
         brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])

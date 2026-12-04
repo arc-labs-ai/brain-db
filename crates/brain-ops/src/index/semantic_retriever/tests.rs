@@ -9,6 +9,7 @@
 //! coverage proof reads the timeline.
 
 use brain_metadata::DeclScope;
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};

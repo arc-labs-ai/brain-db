@@ -48,6 +48,7 @@
 //! mention index still names every row it archived. That index is what
 //! the revert replays — the undo journal carries only the values the
 //! forward pass destroyed, and an archive destroys none.
+use redb::ReadableTable;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -251,9 +252,9 @@ impl ForgetCascadeWorker {
                     .and_then(|rtxn| {
                         rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
                             .ok()
-                            .and_then(|t| t.get(&job.memory_id.to_be_bytes()).ok().flatten())
+                            .map(|t| t.get(&job.memory_id.to_be_bytes()).ok().flatten().is_some())
                     })
-                    .is_some()
+                    .unwrap_or(false)
             })
             .ok_or_else(|| {
                 WorkerError::Internal(format!("cascade memory {:?} not found", job.memory_id))
@@ -368,9 +369,9 @@ impl ForgetCascadeWorker {
                     .and_then(|rtxn| {
                         rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
                             .ok()
-                            .and_then(|t| t.get(&job.memory_id.to_be_bytes()).ok().flatten())
+                            .map(|t| t.get(&job.memory_id.to_be_bytes()).ok().flatten().is_some())
                     })
-                    .is_some()
+                    .unwrap_or(false)
             })
             .ok_or_else(|| {
                 WorkerError::Internal(format!("revert memory {:?} not found", job.memory_id))
@@ -457,6 +458,7 @@ impl Worker for ForgetCascadeWorker {
 
 #[cfg(test)]
 mod tests {
+    use redb::ReadableTable;
     fn __ts() -> brain_metadata::RowScope {
         brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
     }
@@ -633,7 +635,8 @@ mod tests {
         let Ok(t) = rtxn.open_table(STATEMENTS_TABLE) else {
             return false;
         };
-        match t.get(&stmt_id.to_bytes()) {
+        let row = t.get(&stmt_id.to_bytes());
+        match row {
             Ok(Some(g)) => g.value().is_tombstoned(),
             _ => false,
         }

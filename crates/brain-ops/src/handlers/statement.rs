@@ -56,6 +56,7 @@ use brain_protocol::{
     StatementTombstoneRequest, StatementTombstoneResponse, StatementTombstonedEvent, StatementView,
     StatementVoidRequest, StatementVoidResponse,
 };
+use redb::ReadableTable;
 
 use super::currency::{load_contest, require_currency_move};
 

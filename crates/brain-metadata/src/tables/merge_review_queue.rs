@@ -177,6 +177,7 @@ mod tests {
     use super::*;
     use crate::tables::fresh_db;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     fn sample_proposal(status: u8) -> MergeReviewProposal {
         let mut p = MergeReviewProposal::new_pending(

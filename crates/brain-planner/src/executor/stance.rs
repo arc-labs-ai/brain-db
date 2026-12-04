@@ -34,6 +34,7 @@
 //! scripts into code-point bigrams rather than assuming whitespace
 //! delimits words.
 
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
 
 use brain_core::{MemoryId, Statement, StatementId, StatementObject, SubjectRef};

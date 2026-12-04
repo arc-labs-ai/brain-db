@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+use redb::ReadableTable;
 use std::{
     fs,
     num::{NonZeroU64, NonZeroUsize},

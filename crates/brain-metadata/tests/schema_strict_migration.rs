@@ -156,11 +156,8 @@ fn write_statement(
 fn statement_flags_word(db: &redb::Database, sid: StatementId) -> u32 {
     let rtxn = db.begin_read().unwrap();
     let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
-    t.get(&sid.to_bytes())
-        .unwrap()
-        .expect("row exists")
-        .value()
-        .flags
+    let guard = t.get(&sid.to_bytes()).unwrap().expect("row exists");
+    guard.value().flags
 }
 /// A statement outlives a declaration change only if its row is still readable
 /// AND its predicate still names the qname the row was written with. A row left

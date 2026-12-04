@@ -140,16 +140,7 @@ unicode-normalization = "0.1"
 jsonschema = { version = "0.18", default-features = false }
 
 # Storage / indexing
-# Pinned, not a range. redb 4.6.0 fires an internal debug assertion in
-# `page_manager.rs` (`!read_page_ref_counts.contains_key(&page)` during
-# `process_data_freed_pages_after_commit`) on the workload exercised by
-# `brain_metadata::llm_cache::tests::sweep_retains_live_sibling_with_same_hash_different_expiry`.
-# Bisected: that test passes on 4.1.0 and fails on 4.6.0, with no other
-# change. The assertion is in redb's page reference counting, so the
-# failure is about page lifetime accounting rather than anything this
-# workspace does. 4.6.0 measured no faster on the write path, so there is
-# nothing to trade for it. Lift the pin only once that test passes.
-redb = "=4.1.0"
+redb = "5"
 hnsw_rs = "0.3"
 # Lexical retrieval. We opt out of the default
 # `stopwords` feature because the retrieval contract binds "no stop-word

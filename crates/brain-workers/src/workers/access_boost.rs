@@ -318,17 +318,15 @@ mod tests {
     fn read_salience(metadata: &Arc<MetadataDb>, id: MemoryId) -> f32 {
         let rtxn = metadata.read_txn().unwrap();
         let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-        t.get(id.to_be_bytes()).unwrap().unwrap().value().salience
+        let guard = t.get(id.to_be_bytes()).unwrap().unwrap();
+        guard.value().salience
     }
 
     fn read_access_count(metadata: &Arc<MetadataDb>, id: MemoryId) -> u32 {
         let rtxn = metadata.read_txn().unwrap();
         let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-        t.get(id.to_be_bytes())
-            .unwrap()
-            .unwrap()
-            .value()
-            .access_count
+        let guard = t.get(id.to_be_bytes()).unwrap().unwrap();
+        guard.value().access_count
     }
 
     fn worker() -> AccessBoostWorker {

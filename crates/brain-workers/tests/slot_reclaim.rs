@@ -186,7 +186,8 @@ fn count_memories(metadata: &SharedMetadataDb) -> usize {
 fn memory_exists(metadata: &SharedMetadataDb, id: MemoryId) -> bool {
     let rtxn = metadata.read_txn().unwrap();
     let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
-    table.get(id.to_be_bytes()).unwrap().is_some()
+    let hit = table.get(id.to_be_bytes()).unwrap();
+    hit.is_some()
 }
 
 fn read_meta(metadata: &SharedMetadataDb, id: MemoryId) -> Option<MemoryMetadata> {

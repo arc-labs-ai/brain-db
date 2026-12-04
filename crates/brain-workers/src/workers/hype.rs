@@ -21,6 +21,7 @@
 //! goes through the same dispatcher the rest of the write path uses, so a
 //! stored question and a read-time cue land in the one bound vector space.
 
+use redb::ReadableTable;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1121,6 +1122,7 @@ mod tests {
     use super::{
         cache_request, input_hash, parse_questions, CycleDeadline, HypeCallBudget, HypeGenerator,
     };
+    use redb::ReadableTable;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -1940,7 +1942,8 @@ mod tests {
             .inner()
             .open_table(HYPE_QUESTION_VECTORS_TABLE)
             .unwrap();
-        table.get(&key).unwrap().is_some()
+        let hit = table.get(&key).unwrap();
+        hit.is_some()
     }
 
     #[tokio::test]

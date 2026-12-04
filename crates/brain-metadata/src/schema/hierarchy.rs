@@ -471,7 +471,7 @@ where
         kind.encode_into(&mut lo);
         let mut hi = lo.clone();
         hi.extend_from_slice(&[0xFF; NodeRef::BYTES + 16]);
-        for entry in edges.range::<&[u8]>(lo.as_slice()..=hi.as_slice())? {
+        for entry in edges.range(lo.as_slice()..=hi.as_slice())? {
             let (k, _) = entry?;
             let key = EdgeKey::decode(k.value())?;
             if key.from != anchor || key.kind != kind {

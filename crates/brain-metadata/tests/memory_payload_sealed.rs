@@ -37,6 +37,7 @@
 //! **space purge** makes it unreadable, and **no subject erasure reaches
 //! it**.
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};

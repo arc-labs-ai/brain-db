@@ -18,7 +18,7 @@
 use std::collections::HashSet;
 
 use brain_core::{Entity, EntityId, EntityTypeId};
-use redb::{ReadTransaction, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use super::ops::normalize_name;
 use crate::tables::entity::ENTITY_TRIGRAMS_TABLE;

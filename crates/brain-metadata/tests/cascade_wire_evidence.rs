@@ -27,6 +27,7 @@ use brain_metadata::DeclScope;
 use brain_metadata::{
     entity_put_named, normalize_name, predicate_intern, statement_create, MetadataDb, RowScope,
 };
+use redb::ReadableTable;
 
 /// One wall-clock for create, forget and revert, so per-entry decay is
 /// identical in all three phases.
@@ -172,7 +173,8 @@ fn create_wire_written_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId {
 fn statement_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
     let rtxn = db.read_txn().unwrap();
     let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
-    t.get(&id.to_bytes()).unwrap().unwrap().value()
+    let guard = t.get(&id.to_bytes()).unwrap().unwrap();
+    guard.value()
 }
 
 fn soft_undo() -> Option<UndoWriteCtx> {

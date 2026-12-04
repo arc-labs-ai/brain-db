@@ -351,7 +351,7 @@ mod tests {
     use super::*;
     use crate::tables::entity_mention::{InMemoryEntityKeys, NameTagKey, KEY_LEN};
     use crate::tables::fresh_db;
-    use redb::{ReadableDatabase, ReadableTableMetadata};
+    use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
     /// Fixed test scope: system namespace + a stable test space.
     fn test_scope() -> RowScope {

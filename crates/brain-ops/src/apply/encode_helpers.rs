@@ -16,6 +16,7 @@
 //! into one ENCODE-side preflight: one redb read transaction and one
 //! async hop into the embedder.
 
+use redb::ReadableTable;
 use std::time::Instant;
 
 use brain_core::MemoryId;

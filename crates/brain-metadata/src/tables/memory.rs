@@ -316,7 +316,7 @@ pub fn memory_timeline_page(
         (lo, hi)
     };
 
-    let range = timeline_t.range::<&[u8]>((lower_bound, upper_bound))?;
+    let range = timeline_t.range((lower_bound, upper_bound))?;
 
     // Peek one past `limit` so `has_more` reflects a genuine next page,
     // not merely a full page.

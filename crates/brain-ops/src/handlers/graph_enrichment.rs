@@ -8,6 +8,7 @@
 //! The projection knows nothing about a cue, a plan or a fused result: it
 //! takes memory ids and a read txn.
 
+use redb::ReadableTable;
 use std::collections::HashSet;
 
 use brain_core::MemoryId;

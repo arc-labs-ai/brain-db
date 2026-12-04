@@ -190,6 +190,7 @@ mod tests {
     use crate::extractor::ops::ExtractorOpError;
     use crate::schema::store::{schema_get, schema_list};
     use brain_core::EntityType;
+    use redb::ReadableTable;
 
     #[test]
     fn system_schema_parses_and_validates() {
@@ -528,7 +529,8 @@ mod tests {
             let compiled = {
                 let rtxn = db.begin_read().unwrap();
                 let t = rtxn.open_table(EXTRACTORS_TABLE).unwrap();
-                t.get(&1u32).unwrap().unwrap().value()
+                let guard = t.get(&1u32).unwrap().unwrap();
+                guard.value()
             };
             let wtxn = db.begin_write().unwrap();
             {

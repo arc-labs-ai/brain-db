@@ -40,6 +40,7 @@
 //! HNSW is dropped from the queue with no re-embed. A crash between
 //! HNSW insert and queue delete just costs an idempotent re-embed on
 //! restart.
+use redb::ReadableTable;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;

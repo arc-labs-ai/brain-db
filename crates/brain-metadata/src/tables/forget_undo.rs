@@ -155,6 +155,7 @@ impl ForgetUndoRecord {
 mod tests {
     use super::*;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     #[test]
     fn scope_ranges_isolate_and_round_trip_interleaved_memories() {
