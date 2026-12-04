@@ -24,14 +24,18 @@
 //! file. `restart_reconstruction.rs` is the file that asserts the separation.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use brain_core::{MemoryKind, SessionId, SpaceId};
 use brain_metadata::recovery::phase_bodies::{
-    encode_session_create, encode_space_create, SessionCreateBody, SpaceCreateBody,
+    encode_schema_update, encode_session_create, encode_space_create, SchemaUpdateBody,
+    SessionCreateBody, SpaceCreateBody,
 };
+use brain_metadata::schema::store::{schema_get, schema_upload};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
+use brain_metadata::tables::scope::{DeclScope, SPACE_BASE};
 use brain_metadata::{
     keystore_names, space_delete_registry, space_get, InMemorySpaceKeys, MetadataDb, RowScope,
     SpaceKeyError, SpaceKeys, SpacePurgeReport,
@@ -747,6 +751,131 @@ fn the_same_encode_completes_the_boot_when_the_refusal_is_a_destroyed_key() {
         "the surviving tenant's write in the same WAL still applied",
     );
     assert!(memory_row_exists(&meta, 1));
+}
+
+const SCHEMA_NAMESPACE: &str = "acme";
+
+fn schema_source(predicate: &str) -> String {
+    format!("namespace {SCHEMA_NAMESPACE}\ndefine predicate {predicate} {{ kind: Fact object: Value<text> }}")
+}
+
+fn schema_update_record(blob: Vec<u8>) -> WalRecord {
+    let body = encode_schema_update(&SchemaUpdateBody {
+        namespace: SCHEMA_NAMESPACE.into(),
+        version: 1,
+        space: SPACE_BASE,
+        blob,
+        created_at_unix_nanos: T0,
+        replace_all: false,
+        drops: Vec::new(),
+    });
+    record(
+        WalPayload::PhaseBody(PhaseBodyRecord::new(
+            WalRecordKind::SchemaUpdate,
+            aid(SURVIVOR),
+            body,
+        )),
+        T0,
+    )
+}
+
+#[derive(Clone, Default)]
+struct SchemaReplayWarnings(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for SchemaReplayWarnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event()
+            && metadata.target() == "brain_metadata::recovery"
+            && *metadata.level() == tracing::Level::WARN
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if self.enabled(event.metadata()) {
+            for field in ["lsn", "namespace", "space_id", "version", "refusal"] {
+                assert!(event.metadata().fields().field(field).is_some(), "{field}");
+            }
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn a_schema_update_with_a_refused_predicate_name_skips_and_advances_the_lsn() {
+    let env = Env::new();
+    let source = schema_source(&"p".repeat(65));
+    env.write_wal_records(vec![schema_update_record(source.into_bytes())]);
+
+    let meta = env.open_meta();
+    let warnings = SchemaReplayWarnings::default();
+    let report = tracing::subscriber::with_default(warnings.clone(), || env.boot(&meta)).unwrap();
+
+    assert_eq!(report.records_replayed, 1);
+    assert_eq!(report.next_lsn, 2);
+    assert_eq!(store_next_lsn(&meta), 2);
+    assert_eq!(warnings.0.load(Ordering::Relaxed), 1);
+    assert!(schema_get(
+        &meta.read_txn().unwrap(),
+        DeclScope::base(SCHEMA_NAMESPACE),
+        1
+    )
+    .unwrap()
+    .is_none());
+}
+
+#[test]
+fn a_committed_schema_update_skips_the_existing_version_on_restart() {
+    let env = Env::new();
+    let source = schema_source("likes");
+    env.write_wal_records(vec![schema_update_record(source.clone().into_bytes())]);
+
+    {
+        let meta = env.open_meta();
+        let schema = brain_protocol::schema::parse_schema(&source).unwrap();
+        let validated = brain_protocol::schema::validate(&schema).unwrap();
+        let wtxn = meta.write_txn().unwrap();
+        assert_eq!(schema_upload(&wtxn, &validated, SPACE_BASE, T0).unwrap(), 1);
+        wtxn.commit().unwrap();
+    }
+
+    let meta = env.open_meta();
+    let warnings = SchemaReplayWarnings::default();
+    let report = tracing::subscriber::with_default(warnings.clone(), || env.boot(&meta)).unwrap();
+    assert_eq!(report.records_replayed, 1);
+    assert_eq!(store_next_lsn(&meta), 2);
+    assert_eq!(warnings.0.load(Ordering::Relaxed), 0);
+    let rtxn = meta.read_txn().unwrap();
+    let scope = DeclScope::base(SCHEMA_NAMESPACE);
+    assert!(schema_get(&rtxn, scope, 1).unwrap().is_some());
+    assert!(schema_get(&rtxn, scope, 2).unwrap().is_none());
+}
+
+#[test]
+fn a_schema_update_with_invalid_utf8_refuses_the_boot() {
+    let env = Env::new();
+    env.write_wal_records(vec![schema_update_record(vec![0xff])]);
+
+    let meta = env.open_meta();
+    let before = store_next_lsn(&meta);
+    let err = env
+        .boot(&meta)
+        .expect_err("invalid UTF-8 is WAL corruption");
+    assert!(matches!(
+        err,
+        RecoveryError::SinkError {
+            lsn: 1,
+            source: MetadataSinkError::Corruption(ref message),
+        } if message.contains("schema blob not UTF-8")
+    ));
+    assert_eq!(store_next_lsn(&meta), before);
 }
 
 // ---------------------------------------------------------------------------

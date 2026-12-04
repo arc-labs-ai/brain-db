@@ -266,6 +266,146 @@ pub(super) fn registry_rejection_is_replayable(e: &crate::registry::RegistryErro
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum SchemaReplayError {
+    #[error("schema_update decode: {0}")]
+    Body(#[from] phase_bodies::PhaseBodyError),
+    #[error("schema blob not UTF-8: {0}")]
+    Utf8(#[from] std::str::Utf8Error),
+    #[error("schema drop blob not valid json: {0}")]
+    DropJson(#[from] serde_json::Error),
+    #[error("schema_update carried unknown drop kind {0}")]
+    UnknownDropKind(u8),
+    #[error("schema re-parse: {0}")]
+    Parse(#[from] brain_protocol::schema::ParseError),
+    #[error("schema re-validate failed with {} errors", .0.len())]
+    Validation(brain_protocol::schema::ValidationErrors),
+    #[error("schema store: {0}")]
+    Store(#[from] crate::schema::store::SchemaStoreError),
+    #[error("schema apply: {0}")]
+    Apply(#[from] crate::schema::apply::SchemaApplyError),
+    #[error("schema predicate delta: {0}")]
+    Predicate(#[from] crate::schema::predicate::PredicateOpError),
+    #[error("schema relation type delta: {0}")]
+    RelationType(#[from] crate::relation::types::RelationTypeOpError),
+    #[error("schema extractor delta: {0}")]
+    Extractor(#[from] crate::extractor::ops::ExtractorOpError),
+}
+
+enum SchemaReplayDisposition {
+    Refusal(&'static str),
+    Transient,
+    Corruption,
+}
+
+impl SchemaReplayError {
+    fn disposition(&self) -> SchemaReplayDisposition {
+        use crate::entity::types::EntityTypeOpError as EntityType;
+        use crate::schema::apply::SchemaApplyError as Apply;
+        use crate::schema::hierarchy::HierarchyError as Hierarchy;
+        use crate::schema::kind::KindOpError as Kind;
+        use crate::schema::store::SchemaStoreError as Store;
+        use SchemaReplayDisposition::{Corruption, Refusal, Transient};
+        use SchemaReplayError as Error;
+
+        match self {
+            Error::Parse(_) => Refusal("parse"),
+            Error::Validation(_) => Refusal("validation"),
+            Error::Store(Store::Apply(e)) | Error::Apply(e) => match e {
+                Apply::EntityType(EntityType::AlreadyExists { .. }) => Refusal("already_exists"),
+                Apply::EntityType(EntityType::Storage(_) | EntityType::Table(_))
+                | Apply::Kind(Kind::Storage(_) | Kind::Table(_) | Kind::Commit(_))
+                | Apply::Hierarchy(Hierarchy::Storage(_) | Hierarchy::Table(_))
+                | Apply::Storage(_)
+                | Apply::Table(_) => Transient,
+                Apply::Predicate(e) => predicate_replay_disposition(e),
+                Apply::RelationType(e) => relation_type_replay_disposition(e),
+                Apply::Extractor(e) => extractor_replay_disposition(e),
+                Apply::Kind(Kind::Capacity) => Refusal("kind_capacity"),
+                Apply::Kind(Kind::Conflict(_)) => Refusal("kind_conflict"),
+                Apply::Hierarchy(
+                    Hierarchy::NotFound(_)
+                    | Hierarchy::TierTooLow { .. }
+                    | Hierarchy::AlreadyCyclic { .. }
+                    | Hierarchy::WouldCloseCycle { .. }
+                    | Hierarchy::SearchTooLarge(_),
+                ) => Refusal("hierarchy"),
+                Apply::Hierarchy(Hierarchy::KeyDecode(_)) | Apply::ExtractorEncode(_) => Corruption,
+            },
+            Error::Store(Store::Predicate(e)) | Error::Predicate(e) => {
+                predicate_replay_disposition(e)
+            }
+            Error::RelationType(e) => relation_type_replay_disposition(e),
+            Error::Extractor(e) => extractor_replay_disposition(e),
+            Error::Store(Store::Storage(_) | Store::Table(_) | Store::Transaction(_)) => Transient,
+            Error::Store(Store::VersionOverflow { .. }) => Refusal("version_overflow"),
+            Error::Store(Store::Encode(_))
+            | Error::Body(_)
+            | Error::Utf8(_)
+            | Error::DropJson(_)
+            | Error::UnknownDropKind(_) => Corruption,
+        }
+    }
+
+    fn into_sink_error(self) -> MetadataSinkError {
+        match self.disposition() {
+            SchemaReplayDisposition::Transient => transient(self),
+            SchemaReplayDisposition::Corruption | SchemaReplayDisposition::Refusal(_) => {
+                MetadataSinkError::Corruption(self.to_string())
+            }
+        }
+    }
+}
+
+fn predicate_replay_disposition(
+    e: &crate::schema::predicate::PredicateOpError,
+) -> SchemaReplayDisposition {
+    use crate::schema::predicate::PredicateOpError::*;
+    use SchemaReplayDisposition::*;
+    match e {
+        InvalidIdentifier { .. } => Refusal("invalid_identifier"),
+        AlreadyExists { .. } => Refusal("already_exists"),
+        Storage(_) | Table(_) => Transient,
+        NotFound(_) => Refusal("not_found"),
+        Dependency(_) => Corruption,
+    }
+}
+
+fn relation_type_replay_disposition(
+    e: &crate::relation::types::RelationTypeOpError,
+) -> SchemaReplayDisposition {
+    use crate::relation::types::RelationTypeOpError::*;
+    use SchemaReplayDisposition::*;
+    match e {
+        InvalidIdentifier { .. } => Refusal("invalid_identifier"),
+        AlreadyExists { .. } => Refusal("already_exists"),
+        Storage(_) | Table(_) => Transient,
+    }
+}
+
+fn extractor_replay_disposition(
+    e: &crate::extractor::ops::ExtractorOpError,
+) -> SchemaReplayDisposition {
+    use crate::extractor::ops::ExtractorOpError::*;
+    use SchemaReplayDisposition::*;
+    match e {
+        InvalidIdentifier { .. } => Refusal("invalid_identifier"),
+        AlreadyExists { .. } => Refusal("already_exists"),
+        Storage(_) | Table(_) => Transient,
+        NotFound { .. } | NotSystemNamespace(_) => Corruption,
+    }
+}
+
+/// An absent schema version means the live writer refused the update or
+/// never committed it, or a space purge removed the version. The writer
+/// commits the version row and idempotency stamp together, and only a space
+/// purge removes the version row. Skipping a deterministic apply-rule refusal
+/// reproduces a reachable state. Substrate faults and undecodable bodies are
+/// never skipped.
+fn schema_rejection_is_replayable(e: &SchemaReplayError) -> bool {
+    matches!(e.disposition(), SchemaReplayDisposition::Refusal(_))
+}
+
 // ---------------------------------------------------------------------------
 // Suppress unused-import warning for types referenced only in the docs/
 // match arms above.
@@ -477,6 +617,180 @@ mod tests {
         UnlinkPayload, UpdateKindPayload, UpdateSessionPayload, WalPayload,
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn schema_replay_never_skips_redb_errors() {
+        use crate::entity::types::EntityTypeOpError as EntityType;
+        use crate::extractor::ops::ExtractorOpError as Extractor;
+        use crate::relation::types::RelationTypeOpError as RelationType;
+        use crate::schema::apply::SchemaApplyError as Apply;
+        use crate::schema::hierarchy::HierarchyError as Hierarchy;
+        use crate::schema::kind::KindOpError as Kind;
+        use crate::schema::predicate::PredicateOpError as Predicate;
+        use crate::schema::store::SchemaStoreError as Store;
+        use SchemaReplayError as Error;
+
+        let storage = || redb::StorageError::Io(std::io::Error::other("disk"));
+        let table = || redb::TableError::TableDoesNotExist("schema".into());
+        for error in [
+            Error::Store(Store::Storage(storage())),
+            Error::Store(Store::Table(table())),
+            Error::Store(Store::Transaction(storage().into())),
+            Error::Store(Store::Apply(Apply::Storage(storage()))),
+            Error::Apply(Apply::Table(table())),
+            Error::Apply(Apply::EntityType(EntityType::Storage(storage()))),
+            Error::Apply(Apply::EntityType(EntityType::Table(table()))),
+            Error::Apply(Apply::Kind(Kind::Storage(storage()))),
+            Error::Apply(Apply::Kind(Kind::Table(table()))),
+            Error::Apply(Apply::Kind(Kind::Commit(storage().into()))),
+            Error::Apply(Apply::Hierarchy(Hierarchy::Storage(storage()))),
+            Error::Apply(Apply::Hierarchy(Hierarchy::Table(table()))),
+            Error::Apply(Apply::Predicate(Predicate::Storage(storage()))),
+            Error::Store(Store::Predicate(Predicate::Table(table()))),
+            Error::Predicate(Predicate::Storage(storage())),
+            Error::Predicate(Predicate::Table(table())),
+            Error::Apply(Apply::RelationType(RelationType::Storage(storage()))),
+            Error::Apply(Apply::RelationType(RelationType::Table(table()))),
+            Error::RelationType(RelationType::Storage(storage())),
+            Error::RelationType(RelationType::Table(table())),
+            Error::Apply(Apply::Extractor(Extractor::Storage(storage()))),
+            Error::Apply(Apply::Extractor(Extractor::Table(table()))),
+            Error::Extractor(Extractor::Storage(storage())),
+            Error::Extractor(Extractor::Table(table())),
+        ] {
+            assert!(!schema_rejection_is_replayable(&error), "{error:?}");
+            assert!(matches!(
+                error.into_sink_error(),
+                MetadataSinkError::Transient(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn schema_replay_skips_apply_rule_refusals() {
+        use crate::entity::types::EntityTypeOpError as EntityType;
+        use crate::extractor::ops::ExtractorOpError as Extractor;
+        use crate::relation::types::RelationTypeOpError as RelationType;
+        use crate::schema::apply::SchemaApplyError as Apply;
+        use crate::schema::hierarchy::HierarchyError as Hierarchy;
+        use crate::schema::kind::KindOpError as Kind;
+        use crate::schema::predicate::PredicateOpError as Predicate;
+        use crate::schema::store::SchemaStoreError as Store;
+        use brain_core::{EntityId, ExtractorId, PredicateId, RelationTypeId, TrustTier};
+        use brain_protocol::schema::{ParseError, ValidationError, ValidationErrorCode};
+        use SchemaReplayError as Error;
+
+        let qname = || "tenant:item".to_owned();
+        let predicate_id = PredicateId::from(1);
+        let entity = EntityId::from([1; 16]);
+        for error in [
+            Error::Parse(ParseError::Syntax {
+                line: 1,
+                col: 1,
+                message: "expected declaration".into(),
+            }),
+            Error::Validation(vec![ValidationError {
+                code: ValidationErrorCode::DuplicateDefinition,
+                message: "duplicate declaration".into(),
+                source_span: None,
+            }]),
+            Error::Apply(Apply::Kind(Kind::Conflict(qname()))),
+            Error::Apply(Apply::Kind(Kind::Capacity)),
+            Error::Apply(Apply::Hierarchy(Hierarchy::NotFound(RelationTypeId::from(
+                1,
+            )))),
+            Error::Apply(Apply::Hierarchy(Hierarchy::TierTooLow {
+                qname: qname(),
+                tier: TrustTier::Observed,
+            })),
+            Error::Apply(Apply::Hierarchy(Hierarchy::AlreadyCyclic {
+                qname: qname(),
+                entity,
+            })),
+            Error::Apply(Apply::Hierarchy(Hierarchy::WouldCloseCycle {
+                from: entity,
+                to: EntityId::from([2; 16]),
+            })),
+            Error::Apply(Apply::Hierarchy(Hierarchy::SearchTooLarge(1))),
+            Error::Store(Store::VersionOverflow {
+                namespace: "tenant".into(),
+            }),
+            Error::Predicate(Predicate::NotFound(predicate_id)),
+            Error::Apply(Apply::Predicate(Predicate::NotFound(predicate_id))),
+            Error::Store(Store::Predicate(Predicate::NotFound(predicate_id))),
+            Error::Predicate(Predicate::InvalidIdentifier {
+                reason: "invalid name".into(),
+            }),
+            Error::Predicate(Predicate::AlreadyExists {
+                qname: qname(),
+                existing_id: predicate_id,
+            }),
+            Error::RelationType(RelationType::InvalidIdentifier {
+                reason: "invalid name".into(),
+            }),
+            Error::RelationType(RelationType::AlreadyExists {
+                qname: qname(),
+                existing_id: RelationTypeId::from(1),
+            }),
+            Error::Extractor(Extractor::InvalidIdentifier {
+                reason: "invalid name".into(),
+            }),
+            Error::Extractor(Extractor::AlreadyExists {
+                qname: qname(),
+                existing_id: ExtractorId::from(1),
+            }),
+            Error::Apply(Apply::EntityType(EntityType::AlreadyExists {
+                name: "Person".into(),
+                existing_id: brain_core::EntityType::PERSON_ID,
+            })),
+        ] {
+            assert!(schema_rejection_is_replayable(&error), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn schema_replay_never_skips_corruption() {
+        use crate::extractor::ops::ExtractorOpError as Extractor;
+        use crate::schema::apply::SchemaApplyError as Apply;
+        use crate::schema::hierarchy::HierarchyError as Hierarchy;
+        use crate::schema::predicate::PredicateOpError as Predicate;
+        use crate::schema::store::SchemaStoreError as Store;
+        use crate::tables::edge::EdgeKeyError;
+        use brain_core::ExtractorId;
+        use SchemaReplayError as Error;
+
+        let invalid_utf8 = [u8::MAX; 1];
+        for error in [
+            SchemaReplayError::Body(phase_bodies::PhaseBodyError::Decode(
+                "invalid archive".into(),
+            )),
+            SchemaReplayError::Utf8(
+                String::from_utf8(invalid_utf8.to_vec())
+                    .unwrap_err()
+                    .utf8_error(),
+            ),
+            SchemaReplayError::DropJson(
+                serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+            ),
+            SchemaReplayError::UnknownDropKind(u8::MAX),
+            Error::Store(Store::Encode("schema encoding fault".into())),
+            Error::Apply(Apply::ExtractorEncode("extractor encoding fault".into())),
+            Error::Apply(Apply::Hierarchy(Hierarchy::KeyDecode(EdgeKeyError::Short(
+                0,
+            )))),
+            Error::Predicate(Predicate::Dependency("statement index fault".into())),
+            Error::Extractor(Extractor::NotFound {
+                id: ExtractorId::from(1),
+            }),
+            Error::Extractor(Extractor::NotSystemNamespace("tenant".into())),
+        ] {
+            assert!(!schema_rejection_is_replayable(&error), "{error:?}");
+            assert!(matches!(
+                error.into_sink_error(),
+                MetadataSinkError::Corruption(_)
+            ));
+        }
+    }
 
     fn db_path(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("sink.redb")
