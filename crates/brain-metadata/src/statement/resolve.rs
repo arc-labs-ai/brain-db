@@ -1,7 +1,8 @@
 //! Resolution of a write against the current claims in its
 //! `(subject, predicate)` cell.
 //!
-//! Every pair of claims in one cell enters [`brain_core::resolve_claims`].
+//! An open dispute in a single-valued cell takes precedence over the ladder.
+//! Otherwise, overlapping claims enter [`brain_core::resolve_claims`].
 //! Refinement is a rung inside that ladder, not a gate in front of it, so a
 //! correction at a higher tier wins outright instead of being filed as
 //! evidence for the claim it corrects.
@@ -43,8 +44,8 @@ use crate::tables::contradiction::{
 };
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    cell_index_bounds, metadata_from_statement, statement_from_metadata, StatementMetadata,
-    STATEMENTS_BY_CELL_TABLE, STATEMENTS_TABLE,
+    cell_index_bounds, metadata_from_statement, statement_from_metadata, subject_kind_byte,
+    StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_TABLE,
 };
 
 use super::crud::{flip_by_subject_to_noncurrent, insert_new_statement};
@@ -386,8 +387,19 @@ pub(super) fn resolve_cell(
             .map(|()| incoming.id);
     };
 
-    let cell = load_overlapping_cell(wtxn, scope, subject, incoming)?;
     let facts = predicate_facts(kind_single, pred);
+    if facts.single_valued() && cell_has_open_dispute(wtxn, scope, subject, incoming.predicate)? {
+        return insert_contesting(
+            wtxn,
+            scope,
+            session,
+            subject,
+            incoming,
+            Vec::new(),
+            now_unix_nanos,
+        );
+    }
+    let cell = load_overlapping_cell(wtxn, scope, subject, incoming)?;
     // Rung 2 reads the hierarchy this scope declares (§6a). It is opened on
     // the transaction that is writing the claim, so a `SCHEMA_UPLOAD` and a
     // statement in one transaction agree about what refines what. A scope
@@ -480,29 +492,61 @@ pub(super) fn resolve_cell(
                     now_unix_nanos,
                 )?;
             }
-            let mut row = incoming.clone();
-            row.currency = Currency::Contested;
-            row.state_since_unix_nanos = now_unix_nanos;
-            insert_new_statement(wtxn, scope, session, &row)?;
-
-            let mut contesting = with;
-            contesting.push(row.id);
-            // The contest opens under the id derived from the claim whose
-            // write opened it, never under a freshly minted one: the conflict
-            // id is a handle a caller passes back, so it must survive a
-            // restore.
-            contest_record(
+            insert_contesting(
                 wtxn,
                 scope,
+                session,
                 subject,
-                row.predicate,
-                &contesting,
-                contest_audit_id(subject, row.predicate, row.id, now_unix_nanos),
+                incoming,
+                with,
                 now_unix_nanos,
-            )?;
-            Ok(row.id)
+            )
         }
     }
+}
+
+/// Opens a contest under the audit ID derived from the claim that opened it.
+/// Callers can pass that ID back after a restore. A write into a cell with a
+/// pending contest joins it and preserves its ID.
+fn insert_contesting(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    session: brain_core::SessionId,
+    subject: EntityId,
+    incoming: &Statement,
+    mut contesting: Vec<StatementId>,
+    now_unix_nanos: u64,
+) -> Result<StatementId, StatementOpError> {
+    let mut row = incoming.clone();
+    row.currency = Currency::Contested;
+    row.state_since_unix_nanos = now_unix_nanos;
+    insert_new_statement(wtxn, scope, session, &row)?;
+
+    contesting.push(row.id);
+    contest_record(
+        wtxn,
+        scope,
+        subject,
+        row.predicate,
+        &contesting,
+        contest_audit_id(subject, row.predicate, row.id, now_unix_nanos),
+        now_unix_nanos,
+    )?;
+    Ok(row.id)
+}
+
+/// Returns true when the cell's contest row is pending.
+fn cell_has_open_dispute(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    predicate: brain_core::PredicateId,
+) -> Result<bool, StatementOpError> {
+    let t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
+    let open = t
+        .get(&contest_index_key(scope, subject, predicate))?
+        .is_some_and(|row| row.value().outcome == contradiction_outcome::PENDING);
+    Ok(open)
 }
 
 /// Insert a claim as the cell's current value.
@@ -1089,20 +1133,20 @@ pub fn contest_resolve(
             now_unix_nanos,
         )?;
     }
-    restore_current(wtxn, scope, survivor, now_unix_nanos)?;
-
-    let key = contest_index_key(scope, subject, predicate);
-    let mut t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
-    let existing: Option<ContradictionAudit> = t.get(&key)?.map(|g| g.value());
-    if let Some(mut row) = existing {
-        row.outcome = contradiction_outcome::RESOLVED;
-        row.resolved_at_unix_nanos = Some(now_unix_nanos);
-        t.insert(&key, &row)?;
+    {
+        let key = contest_index_key(scope, subject, predicate);
+        let mut t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
+        let existing: Option<ContradictionAudit> = t.get(&key)?.map(|g| g.value());
+        if let Some(mut row) = existing {
+            row.outcome = contradiction_outcome::RESOLVED;
+            row.resolved_at_unix_nanos = Some(now_unix_nanos);
+            t.insert(&key, &row)?;
+        }
     }
-    Ok(())
+    restore_current(wtxn, scope, survivor, now_unix_nanos)
 }
 
-/// Return a claim to `Current` and to the cell index's current prefix.
+/// Return a claim to the current index only after its cell has no open dispute.
 fn restore_current(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -1118,6 +1162,16 @@ fn restore_current(
         return Err(StatementOpError::NotFound(id));
     }
     if m.is_current() {
+        return Ok(());
+    }
+    if m.subject_kind == subject_kind_byte::ENTITY
+        && cell_has_open_dispute(
+            wtxn,
+            scope,
+            EntityId::from_bytes(m.subject_entity_bytes),
+            brain_core::PredicateId(m.predicate_id),
+        )?
+    {
         return Ok(());
     }
     m.currency = currency_to_byte(Currency::Current);
@@ -2145,6 +2199,57 @@ mod tests {
         let open = contest_list_open(&wtxn, test_scope(), 16, T0 + 4).unwrap();
         wtxn.commit().unwrap();
         assert!(open.is_empty(), "a resolved contest is no longer open");
+    }
+
+    #[test]
+    fn restoring_a_tombstoned_claim_leaves_it_non_current_during_a_dispute() {
+        let (_dir, db) = open_db();
+        let subject = make_entity(&db, "ada");
+        let predicate = intern_single(&db, "home_city");
+        let a = claim(subject, predicate, "berlin", TrustTier::Observed, backend());
+        let b = claim(
+            subject,
+            predicate,
+            "lisbon",
+            TrustTier::Observed,
+            own_channel(subject),
+        );
+        write(&db, &a, T0);
+        write(&db, &b, T0 + 1);
+
+        let wtxn = db.write_txn().unwrap();
+        crate::statement::statement_tombstone(
+            &wtxn,
+            a.id,
+            brain_core::TombstoneReason::SourceMemoryForgotten,
+            T0 + 2,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let tombstoned = load(&db, a.id);
+
+        let wtxn = db.write_txn().unwrap();
+        restore_current(&wtxn, test_scope(), a.id, T0 + 3).unwrap();
+        wtxn.commit().unwrap();
+
+        let restored = load(&db, a.id);
+        assert_ne!(restored.currency, Currency::Current);
+        assert_eq!(restored.currency, tombstoned.currency);
+        assert_eq!(
+            restored.state_since_unix_nanos,
+            tombstoned.state_since_unix_nanos
+        );
+        let rtxn = db.read_txn().unwrap();
+        let statements = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        assert_eq!(
+            statements
+                .get(&a.id.to_bytes())
+                .unwrap()
+                .unwrap()
+                .value()
+                .is_current,
+            0
+        );
     }
 
     /// The contest row names the claims that joined THIS contest, so a later
