@@ -209,29 +209,49 @@ struct HoldBody {
     reason: String,
 }
 
-impl HoldBody {
-    fn parse(body: &[u8]) -> Result<Self, String> {
-        let parsed: Self = serde_json::from_slice(body).map_err(|_| {
-            "invalid JSON body: expected namespace, space_hex, optional subject_hex, \
-             set_by and reason\n"
-                .to_owned()
-        })?;
-        if parsed.set_by.len() > HOLD_SET_BY_MAX_BYTES {
-            return Err(format!(
-                "set_by must be at most {HOLD_SET_BY_MAX_BYTES} bytes\n"
-            ));
-        }
-        if parsed.reason.len() > HOLD_REASON_MAX_BYTES {
-            return Err(format!(
-                "reason must be at most {HOLD_REASON_MAX_BYTES} bytes\n"
-            ));
-        }
-        if parsed.set_by.is_empty() || parsed.reason.is_empty() {
-            return Err(
+#[derive(Debug)]
+enum HoldBodyRefused {
+    Malformed,
+    SetByTooLong { max: usize },
+    ReasonTooLong { max: usize },
+    MissingSetterOrReason,
+}
+
+impl HoldBodyRefused {
+    fn into_response(self) -> Response<ResponseBody> {
+        let message = match self {
+            Self::Malformed => {
+                "invalid JSON body: expected namespace, space_hex, optional subject_hex, \
+                 set_by and reason\n"
+                    .to_owned()
+            }
+            Self::SetByTooLong { max } => format!("set_by must be at most {max} bytes\n"),
+            Self::ReasonTooLong { max } => format!("reason must be at most {max} bytes\n"),
+            Self::MissingSetterOrReason => {
                 "a hold with no setter or no obligation records neither of the two things §8 \
                  requires of it\n"
-                    .into(),
-            );
+                    .to_owned()
+            }
+        };
+        error_response(StatusCode::BAD_REQUEST, &message)
+    }
+}
+
+impl HoldBody {
+    fn parse(body: &[u8]) -> Result<Self, HoldBodyRefused> {
+        let parsed: Self = serde_json::from_slice(body).map_err(|_| HoldBodyRefused::Malformed)?;
+        if parsed.set_by.len() > HOLD_SET_BY_MAX_BYTES {
+            return Err(HoldBodyRefused::SetByTooLong {
+                max: HOLD_SET_BY_MAX_BYTES,
+            });
+        }
+        if parsed.reason.len() > HOLD_REASON_MAX_BYTES {
+            return Err(HoldBodyRefused::ReasonTooLong {
+                max: HOLD_REASON_MAX_BYTES,
+            });
+        }
+        if parsed.set_by.is_empty() || parsed.reason.is_empty() {
+            return Err(HoldBodyRefused::MissingSetterOrReason);
         }
         Ok(parsed)
     }
@@ -505,6 +525,7 @@ pub async fn erase(
 /// `GET /v1/legal-holds?namespace=&space=` — every hold in one space,
 /// broadest first. Both parameters are required: a hold is scoped to a
 /// `(namespace, space)` and there is no listing across spaces.
+/// An unknown namespace returns 404.
 pub async fn holds_list(
     req: Request<Incoming>,
     state: Arc<AdminState>,
@@ -551,6 +572,9 @@ pub async fn holds_list(
 /// exists to carry. `set_by` is attribution and not authentication — the
 /// admin secret authorises and names nobody.
 ///
+/// Empty fields, a setter over 256 bytes, or a reason over 4096 bytes
+/// return 400. An unknown namespace returns 404.
+///
 /// An existing hold is left as it stands and answers `200` rather than
 /// `201`: the attribution that matters is the first setter's.
 pub async fn hold_set(
@@ -566,7 +590,7 @@ pub async fn hold_set(
     };
     let parsed = match HoldBody::parse(&body) {
         Ok(parsed) => parsed,
-        Err(message) => return Ok(error_response(StatusCode::BAD_REQUEST, &message)),
+        Err(failure) => return Ok(failure.into_response()),
     };
     let space = match parse_16(&parsed.space_hex) {
         Ok(v) if v != [0; 16] => v,
@@ -620,8 +644,8 @@ pub async fn hold_set(
 /// `DELETE /v1/legal-holds?namespace=&space=&subject=` — release a hold.
 /// Omitting `subject` releases the space-wide hold.
 ///
-/// Releasing an absent hold is `200 {"released":false}`, not a `404`:
-/// nothing filed here is the truth.
+/// Releasing an absent hold in a known namespace returns `200 {"released":false}`.
+/// An unknown namespace returns 404.
 pub async fn hold_release(
     req: Request<Incoming>,
     state: Arc<AdminState>,
@@ -786,7 +810,7 @@ mod tests {
         assert!(HoldBody::parse(&hold_body_json(&at_cap, "litigation")).is_ok());
         let over_cap = format!("{at_cap}x");
         let error = HoldBody::parse(&hold_body_json(&over_cap, "litigation")).unwrap_err();
-        assert_eq!(error, "set_by must be at most 256 bytes\n");
+        assert!(matches!(error, HoldBodyRefused::SetByTooLong { max: 256 }));
     }
 
     #[test]
@@ -795,14 +819,62 @@ mod tests {
         assert!(HoldBody::parse(&hold_body_json("operator", &at_cap)).is_ok());
         let over_cap = format!("{at_cap}x");
         let error = HoldBody::parse(&hold_body_json("operator", &over_cap)).unwrap_err();
-        assert_eq!(error, "reason must be at most 4096 bytes\n");
+        assert!(matches!(
+            error,
+            HoldBodyRefused::ReasonTooLong { max: 4096 }
+        ));
     }
 
     #[test]
     fn hold_body_rejects_invalid_json_and_empty_fields() {
-        assert!(HoldBody::parse(b"{").is_err());
-        assert!(HoldBody::parse(&hold_body_json("", "litigation")).is_err());
-        assert!(HoldBody::parse(&hold_body_json("operator", "")).is_err());
+        assert!(matches!(
+            HoldBody::parse(b"{"),
+            Err(HoldBodyRefused::Malformed)
+        ));
+        assert!(matches!(
+            HoldBody::parse(&hold_body_json("", "litigation")),
+            Err(HoldBodyRefused::MissingSetterOrReason)
+        ));
+        assert!(matches!(
+            HoldBody::parse(&hold_body_json("operator", "")),
+            Err(HoldBodyRefused::MissingSetterOrReason)
+        ));
+    }
+
+    #[tokio::test]
+    async fn hold_body_refused_renders_400_with_same_text() {
+        let cases = [
+            (
+                HoldBodyRefused::Malformed,
+                "invalid JSON body: expected namespace, space_hex, optional subject_hex, \
+                 set_by and reason",
+            ),
+            (
+                HoldBodyRefused::SetByTooLong { max: 256 },
+                "set_by must be at most 256 bytes",
+            ),
+            (
+                HoldBodyRefused::ReasonTooLong { max: 4096 },
+                "reason must be at most 4096 bytes",
+            ),
+            (
+                HoldBodyRefused::MissingSetterOrReason,
+                "a hold with no setter or no obligation records neither of the two things §8 \
+                 requires of it",
+            ),
+        ];
+        for (failure, expected) in cases {
+            let response = failure.into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = read_to_bytes(response.into_body(), MAX_BODY_BYTES)
+                .await
+                .unwrap();
+            let expected_body = format!(
+                "{{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\
+                 \"detail\":\"{expected}\"}}\n"
+            );
+            assert_eq!(body.as_ref(), expected_body.as_bytes());
+        }
     }
 
     #[test]

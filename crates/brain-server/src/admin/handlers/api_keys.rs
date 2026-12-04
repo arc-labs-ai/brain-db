@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_http::body::{read_to_bytes, ResponseBody, MAX_BODY_BYTES};
 use brain_metadata::api_keys::bits;
-use brain_metadata::namespace::validate_namespace_name;
+use brain_metadata::namespace::{validate_namespace_name, InvalidNamespaceName};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::{Body, Incoming};
@@ -71,26 +71,57 @@ struct MintBody {
     service_principal: bool,
 }
 
+#[derive(Debug)]
+enum MintBodyRefused {
+    Malformed(serde_json::Error),
+    Namespace(InvalidNamespaceName),
+    SpaceTooLong {
+        max: usize,
+    },
+    TooManyMayAct {
+        max: usize,
+    },
+    MayActEntry {
+        index: usize,
+        cause: InvalidNamespaceName,
+    },
+}
+
+impl MintBodyRefused {
+    fn into_response(self) -> Response<ResponseBody> {
+        let message = match self {
+            Self::Malformed(cause) => format!("invalid JSON body: {cause}\n"),
+            Self::Namespace(cause) => format!("{cause}\n"),
+            Self::SpaceTooLong { max } => format!("space exceeds {max} bytes\n"),
+            Self::TooManyMayAct { max } => format!("may_act exceeds {max} entries\n"),
+            Self::MayActEntry { index, cause } => format!("may_act[{index}]: {cause}\n"),
+        };
+        error_response(StatusCode::BAD_REQUEST, &message)
+    }
+}
+
 impl MintBody {
-    fn parse(body: &[u8]) -> Result<Self, String> {
-        let parsed: Self =
-            serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}\n"))?;
-        validate_namespace_name(&parsed.namespace).map_err(|e| format!("{e}\n"))?;
+    fn parse(body: &[u8]) -> Result<Self, MintBodyRefused> {
+        let parsed: Self = serde_json::from_slice(body).map_err(MintBodyRefused::Malformed)?;
+        validate_namespace_name(&parsed.namespace).map_err(MintBodyRefused::Namespace)?;
         if parsed
             .space
             .as_ref()
             .is_some_and(|space| space.len() > API_KEY_SPACE_MAX_BYTES)
         {
-            return Err(format!("space exceeds {API_KEY_SPACE_MAX_BYTES} bytes\n"));
+            return Err(MintBodyRefused::SpaceTooLong {
+                max: API_KEY_SPACE_MAX_BYTES,
+            });
         }
         if parsed.may_act.len() > API_KEY_MAY_ACT_MAX_ENTRIES {
-            return Err(format!(
-                "may_act exceeds {API_KEY_MAY_ACT_MAX_ENTRIES} entries\n"
-            ));
+            return Err(MintBodyRefused::TooManyMayAct {
+                max: API_KEY_MAY_ACT_MAX_ENTRIES,
+            });
         }
         for (index, entry) in parsed.may_act.iter().enumerate() {
             if entry != "*" {
-                validate_namespace_name(entry).map_err(|e| format!("may_act[{index}]: {e}\n"))?;
+                validate_namespace_name(entry)
+                    .map_err(|cause| MintBodyRefused::MayActEntry { index, cause })?;
             }
         }
         Ok(parsed)
@@ -181,6 +212,9 @@ pub async fn handle(
     }
 }
 
+/// Mint a key with a space of at most 256 bytes and at most 256
+/// may_act entries. Each entry must be a namespace name or "*", the
+/// wildcard reserved for internal service principals. Invalid values return 400.
 async fn mint(
     req: Request<Incoming>,
     state: Arc<AdminState>,
@@ -193,7 +227,7 @@ async fn mint(
     };
     let parsed = match MintBody::parse(&body) {
         Ok(b) => b,
-        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
+        Err(failure) => return Ok(failure.into_response()),
     };
     let org_id = match parsed.org_id_hex.as_deref() {
         Some(s) => match parse_16(s) {
@@ -459,7 +493,7 @@ mod tests {
 
         body["space"] = format!("{space}a").into();
         let err = MintBody::parse(body.to_string().as_bytes()).unwrap_err();
-        assert_eq!(err, "space exceeds 256 bytes\n");
+        assert!(matches!(err, MintBodyRefused::SpaceTooLong { max: 256 }));
     }
 
     #[test]
@@ -474,7 +508,7 @@ mod tests {
 
         body["may_act"] = serde_json::json!(vec!["acme"; 257]);
         let err = MintBody::parse(body.to_string().as_bytes()).unwrap_err();
-        assert_eq!(err, "may_act exceeds 256 entries\n");
+        assert!(matches!(err, MintBodyRefused::TooManyMayAct { max: 256 }));
     }
 
     #[test]
@@ -486,7 +520,67 @@ mod tests {
             "may_act": ["acme", "invalid.name"],
         });
         let err = MintBody::parse(body.to_string().as_bytes()).unwrap_err();
-        assert!(err.starts_with("may_act[1]: "), "{err}");
+        assert!(matches!(
+            err,
+            MintBodyRefused::MayActEntry {
+                index: 1,
+                cause: InvalidNamespaceName::Shape,
+            }
+        ));
+    }
+
+    #[test]
+    fn mint_body_rejects_malformed_json_and_invalid_namespace() {
+        assert!(matches!(
+            MintBody::parse(b"{"),
+            Err(MintBodyRefused::Malformed(cause)) if cause.is_eof()
+        ));
+        assert!(matches!(
+            MintBody::parse(br#"{"namespace":"","permissions":["RECALL"]}"#),
+            Err(MintBodyRefused::Namespace(InvalidNamespaceName::Empty))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mint_body_refused_renders_400_with_same_text() {
+        let malformed = serde_json::from_slice::<MintBody>(b"{").unwrap_err();
+        let cases = [
+            (
+                MintBodyRefused::Malformed(malformed),
+                "invalid JSON body: EOF while parsing an object at line 1 column 1",
+            ),
+            (
+                MintBodyRefused::Namespace(InvalidNamespaceName::Empty),
+                "a namespace name must not be empty",
+            ),
+            (
+                MintBodyRefused::SpaceTooLong { max: 256 },
+                "space exceeds 256 bytes",
+            ),
+            (
+                MintBodyRefused::TooManyMayAct { max: 256 },
+                "may_act exceeds 256 entries",
+            ),
+            (
+                MintBodyRefused::MayActEntry {
+                    index: 1,
+                    cause: InvalidNamespaceName::Shape,
+                },
+                "may_act[1]: a namespace name must match [a-z0-9][a-z0-9_-]*",
+            ),
+        ];
+        for (failure, expected) in cases {
+            let response = failure.into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = read_to_bytes(response.into_body(), MAX_BODY_BYTES)
+                .await
+                .unwrap();
+            let expected_body = format!(
+                "{{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\
+                 \"detail\":\"{expected}\"}}\n"
+            );
+            assert_eq!(body.as_ref(), expected_body.as_bytes());
+        }
     }
 
     /// A body that lies about being enormous but yields no data. Proves the

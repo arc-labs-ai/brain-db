@@ -1,5 +1,9 @@
 //! `GET /v1/workers[?shard=N]` — list scheduler worker snapshots.
 //!
+//! `?shard=<n>` selects one shard and must be below the loaded shard count.
+//! An out-of-range index returns `404` with detail `shard out of range`.
+//! Without the selector, the route queries every shard.
+//!
 //! Fan-out is partial-tolerant. A listing where some shards answer and
 //! others error is a *partial success*, not a silent one: the response
 //! carries a top-level `"errors":[…]` array of the per-shard failures and
@@ -9,7 +13,6 @@
 //! shard errored; a clean fan-out stays `200 OK` with no `errors` key.
 
 use std::fmt::Write as _;
-use std::ops::Range;
 use std::sync::Arc;
 
 use brain_http::body::ResponseBody;
@@ -31,9 +34,9 @@ pub async fn list(
         Ok(s) => s,
         Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
-    let shard_indices = match shard_indices(shard_filter, state.shards.len()) {
+    let shard_indices = match query::shard_range(shard_filter, state.shards.len()) {
         Ok(indices) => indices,
-        Err(status) => return Ok(error_response(status, "shard out of range\n")),
+        Err(failure) => return Ok(failure.into_response()),
     };
 
     let mut workers: Vec<String> = Vec::new();
@@ -76,14 +79,6 @@ pub async fn list(
     };
     let body = workers_body_json(&workers, &shard_errors);
     Ok(json_response(status, body))
-}
-
-fn shard_indices(filter: Option<usize>, shard_count: usize) -> Result<Range<usize>, StatusCode> {
-    match filter {
-        Some(id) if id >= shard_count => Err(StatusCode::NOT_FOUND),
-        Some(id) => Ok(id..id + 1),
-        None => Ok(0..shard_count),
-    }
 }
 
 /// Render one worker snapshot as a JSON object. `name` is a controlled
@@ -157,16 +152,6 @@ fn json_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn selects_only_existing_shards() {
-        let select = |query_str| shard_indices(query::shard_optional(query_str).unwrap(), 4);
-
-        assert_eq!(select("shard=99"), Err(StatusCode::NOT_FOUND));
-        assert_eq!(select("shard=4"), Err(StatusCode::NOT_FOUND));
-        assert_eq!(select("shard=3"), Ok(3..4));
-        assert_eq!(select(""), Ok(0..4));
-    }
 
     fn sample_snapshot() -> MetricsSnapshot {
         MetricsSnapshot {

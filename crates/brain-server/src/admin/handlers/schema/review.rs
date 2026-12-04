@@ -1,5 +1,9 @@
 //! `GET /v1/schema/review[?shard=N]` — the predicate review queue.
 //!
+//! `?shard=<n>` selects one shard and must be below the loaded shard count.
+//! An out-of-range index returns `404` with detail `shard out of range`.
+//! Without the selector, the route queries every shard.
+//!
 //! The names this deployment's corpus COINED that no schema declared.
 //! Brain's predicate vocabulary is open: a coined predicate is interned on
 //! demand (`SchemaOrigin::ImplicitFromWrite`) and its statement is
@@ -17,7 +21,6 @@
 //! list. `500` only when every attempted shard errored.
 
 use std::fmt::Write as _;
-use std::ops::Range;
 use std::sync::Arc;
 
 use brain_http::body::ResponseBody;
@@ -38,9 +41,9 @@ pub async fn review(
         Ok(s) => s,
         Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
-    let shard_indices = match shard_indices(shard_filter, state.shards.len()) {
+    let shard_indices = match query::shard_range(shard_filter, state.shards.len()) {
         Ok(indices) => indices,
-        Err(status) => return Ok(error_response(status, "shard out of range\n")),
+        Err(failure) => return Ok(failure.into_response()),
     };
 
     let mut entries: Vec<(usize, String, u64)> = Vec::new();
@@ -76,14 +79,6 @@ pub async fn review(
         StatusCode::MULTI_STATUS
     };
     Ok(json_response(status, body_json(&entries, &shard_errors)))
-}
-
-fn shard_indices(filter: Option<usize>, shard_count: usize) -> Result<Range<usize>, StatusCode> {
-    match filter {
-        Some(id) if id >= shard_count => Err(StatusCode::NOT_FOUND),
-        Some(id) => Ok(id..id + 1),
-        None => Ok(0..shard_count),
-    }
 }
 
 /// Render the response: a `"candidates"` array and — only on a partial
@@ -142,17 +137,7 @@ fn json_string(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{body_json, query, shard_indices, StatusCode};
-
-    #[test]
-    fn selects_only_existing_shards() {
-        let select = |query_str| shard_indices(query::shard_optional(query_str).unwrap(), 4);
-
-        assert_eq!(select("shard=99"), Err(StatusCode::NOT_FOUND));
-        assert_eq!(select("shard=4"), Err(StatusCode::NOT_FOUND));
-        assert_eq!(select("shard=3"), Ok(3..4));
-        assert_eq!(select(""), Ok(0..4));
-    }
+    use super::body_json;
 
     #[test]
     fn clean_fanout_has_no_errors_key() {
