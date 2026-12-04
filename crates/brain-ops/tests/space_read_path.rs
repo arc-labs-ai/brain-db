@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
     use brain_core::{SpaceId, SubjectId, VECTOR_DIM};
     use brain_index::tombstones::TombstoneBitmap;
@@ -16,10 +17,13 @@ mod tests {
     use brain_ops::cache::result::{
         CacheStats, CueDigest, FilterDigest, ResultCache, ResultKey, SpaceState,
     };
+    use brain_ops::handlers::space::{handle_space_create, handle_space_delete};
     use brain_ops::index::frame_reader::FrameReader;
     use brain_ops::index::read_trace::{coverage_name, strategy_name, ReadTrace, SpaceRead};
     use brain_ops::index::scan_plan::{cost, coverage, strategy, Coverage, PlanCost, Strategy};
     use brain_ops::index::space_scan::{Liveness, ScanReport};
+    use brain_ops::{test_support::keyed_ops_context_for_tests, ErrorCode};
+    use brain_protocol::envelope::request::{SpaceCreateRequest, SpaceDeleteRequest};
     use brain_storage::frames::pipeline::{open_frame, FrameAppender};
     use brain_storage::frames::segment::VectorSegment;
     use brain_storage::frames::writer::FrameKey;
@@ -28,6 +32,70 @@ mod tests {
 
     const SPACE: SpaceId = SpaceId(uuid::Uuid::from_bytes([7; 16]));
     const CLASS: &str = "memory_embedding";
+
+    struct UnusedEmbedder;
+
+    impl brain_embed::Dispatcher for UnusedEmbedder {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            panic!("space registry operations do not embed")
+        }
+
+        fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            panic!("space registry operations do not embed")
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    #[tokio::test]
+    async fn recreating_a_deleted_space_reports_state_conflict() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = keyed_ops_context_for_tests(Arc::new(UnusedEmbedder), directory.path());
+        let wtxn = fixture.shard.write_txn().unwrap();
+        let namespace = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant", 1)
+            .expect("intern namespace");
+        wtxn.commit().unwrap();
+
+        let mut ctx = fixture.ctx;
+        let name = "deleted-space";
+        ctx.executor = ctx
+            .executor
+            .with_caller_namespace(namespace)
+            .with_caller_space(SpaceId::derive_from_string("tenant", name))
+            .with_caller_space_string(name.into());
+        let create_request = || SpaceCreateRequest {
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+            metadata: None,
+        };
+        let created = handle_space_create(create_request(), &ctx).await.unwrap();
+        assert!(created.created);
+
+        let deleted = handle_space_delete(
+            SpaceDeleteRequest {
+                request_id: *uuid::Uuid::now_v7().as_bytes(),
+                act_as: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(deleted.existed);
+
+        let error = handle_space_create(create_request(), &ctx)
+            .await
+            .expect_err("the deleted space name must be refused");
+        assert_eq!(error.error_code(), ErrorCode::StateConflict);
+        let message = error.to_string();
+        assert!(message.contains("space name was deleted and cannot be re-created"));
+        assert!(!message.contains("key"), "{message}");
+    }
 
     type Row = (u128, [f32; VECTOR_DIM]);
 

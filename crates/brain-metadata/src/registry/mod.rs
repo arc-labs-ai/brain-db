@@ -62,6 +62,19 @@ pub enum RegistryError {
     SpaceKey(#[from] SpaceKeyError),
 }
 
+impl RegistryError {
+    /// Whether a destruction tombstone prevents provisioning the space.
+    #[must_use]
+    pub fn space_key_destroyed(&self) -> bool {
+        matches!(
+            self,
+            Self::SpaceKey(SpaceKeyError::Keystore(
+                brain_crypto::KeystoreError::SpaceKeyDestroyed { .. }
+            ))
+        )
+    }
+}
+
 /// An upper bound on the live memory count in one scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeBound {

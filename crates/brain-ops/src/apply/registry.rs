@@ -4,10 +4,21 @@
 //! scope by delegating to the idempotent `brain_metadata::registry` helpers —
 //! the same helpers WAL recovery replays, so live apply and replay converge.
 
+use brain_metadata::RegistryError;
+use brain_planner::executor::writer::WriteRefusal;
 use redb::WriteTransaction;
 
 use super::ApplyError;
 use crate::write::{Phase, PhaseAck, Write};
+
+fn registry_err(op: &'static str, e: RegistryError) -> ApplyError {
+    if e.space_key_destroyed() {
+        return ApplyError::Refused(WriteRefusal::StateConflict(
+            "space name was deleted and cannot be re-created".into(),
+        ));
+    }
+    ApplyError::Metadata(format!("{op}: {e}"))
+}
 
 fn scope_bytes(write: &Write) -> (u32, [u8; 16]) {
     (write.namespace.raw(), write.space_id.into())
@@ -38,7 +49,7 @@ pub fn apply_space_create(
         *created_at_unix_nanos,
         metadata.clone(),
     )
-    .map_err(|e| ApplyError::Metadata(format!("space_create: {e}")))?;
+    .map_err(|e| registry_err("space_create", e))?;
     Ok(PhaseAck::SpaceCreated { created })
 }
 
@@ -120,7 +131,7 @@ pub fn apply_session_create(
         *created_at_unix_nanos,
         title.clone(),
     )
-    .map_err(|e| ApplyError::Metadata(format!("session_create: {e}")))?;
+    .map_err(|e| registry_err("session_create", e))?;
     Ok(PhaseAck::SessionCreated { created })
 }
 
@@ -146,7 +157,38 @@ mod tests {
     use crate::apply::dispatch;
     use crate::write::{PhaseAck, Write, WriteId};
     use brain_core::{NamespaceId, SessionId, SpaceId};
-    use brain_metadata::MetadataDb;
+    use brain_crypto::{KeyId, KeystoreError};
+    use brain_metadata::{MetadataDb, SpaceKeyError};
+
+    #[test]
+    fn destroyed_space_key_is_a_state_conflict_without_key_details() {
+        let error = registry_err(
+            "space_create",
+            SpaceKeyError::Keystore(KeystoreError::SpaceKeyDestroyed {
+                key_id: KeyId::space_key("3", "deleted"),
+                seq: 17,
+            })
+            .into(),
+        );
+        assert!(matches!(
+            error,
+            ApplyError::Refused(WriteRefusal::StateConflict(_))
+        ));
+        assert_eq!(
+            error.to_string(),
+            "space name was deleted and cannot be re-created"
+        );
+    }
+
+    #[test]
+    fn missing_key_material_remains_a_metadata_error() {
+        let cause = SpaceKeyError::NoKeyMaterial;
+        let expected = format!("session_create: space key: {cause}");
+        assert!(matches!(
+            registry_err("session_create", cause.into()),
+            ApplyError::Metadata(detail) if detail == expected
+        ));
+    }
 
     fn write_for(phase: Phase, space: SpaceId, ns: NamespaceId) -> Write {
         Write::single(WriteId::new(), space, phase).with_namespace(ns)
