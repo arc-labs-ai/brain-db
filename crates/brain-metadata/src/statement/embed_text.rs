@@ -4,14 +4,20 @@
 //! embed worker and the snapshot source digest render through it, so a snapshot
 //! is validated against the same text that produced its vectors.
 
+use std::borrow::Cow;
+
 use brain_core::{Statement, StatementObject, StatementValue, SubjectRef};
 
 use crate::entity::ops::entity_get;
 use crate::schema::predicate::predicate_get;
 use crate::tables::entity_mention::EntityKeys;
 
+/// Maximum UTF-8 bytes in canonical statement embedding text.
+pub const EMBED_TEXT_MAX_BYTES: usize = 8 * 1024;
+
 /// Render `(subject, predicate, object)` to the canonical embed text
 /// per `crates/brain-index/src/statement_hnsw.rs` module docs.
+/// The byte budget is filled by the subject and predicate before the object.
 ///
 /// `Err(reason)` indicates the statement is structurally fine but
 /// cannot produce a useful embedding (subject entity missing,
@@ -46,19 +52,29 @@ pub fn render_embed_text(
             let entity = entity_get(rtxn, keys, *eid)
                 .map_err(|_| "object entity lookup failed")?
                 .ok_or("object entity missing")?;
-            unnamed_as_empty(entity.canonical_name)
+            Cow::Owned(unnamed_as_empty(entity.canonical_name))
         }
-        StatementObject::Value(v) => render_statement_value(v),
-        StatementObject::Memory(m) => format!("memory:{}", m.raw()),
-        StatementObject::Statement(s) => format!("statement:{}", uuid_hex(&s.to_bytes())),
+        StatementObject::Value(StatementValue::Text(text)) => Cow::Borrowed(text.as_str()),
+        StatementObject::Value(v) => Cow::Owned(render_statement_value(v)),
+        StatementObject::Memory(m) => Cow::Owned(format!("memory:{}", m.raw())),
+        StatementObject::Statement(s) => {
+            Cow::Owned(format!("statement:{}", uuid_hex(&s.to_bytes())))
+        }
     };
 
-    Ok(format!(
-        "{} {} {}",
-        unnamed_as_empty(subject_entity.canonical_name),
-        predicate_text,
-        object_text
-    ))
+    let subject_text = subject_entity.canonical_name.as_deref().unwrap_or_default();
+    let parts = [subject_text, " ", predicate_text, " ", object_text.as_ref()];
+    let len = parts.iter().map(|part| part.len()).sum::<usize>();
+    let mut text = String::with_capacity(len.min(EMBED_TEXT_MAX_BYTES));
+    for part in parts {
+        let remaining = EMBED_TEXT_MAX_BYTES - text.len();
+        let end = part.floor_char_boundary(remaining);
+        text.push_str(&part[..end]);
+        if end < part.len() {
+            break;
+        }
+    }
+    Ok(text)
 }
 
 /// This text's placeholder for an unnamed entity: nothing.
@@ -90,4 +106,90 @@ fn uuid_hex(bytes: &[u8; 16]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::entity::ops::entity_put_named;
+    use crate::schema::predicate::predicate_intern_or_get;
+    use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use crate::{DeclScope, MetadataDb, RowScope};
+    use brain_core::{
+        Entity, EntityId, EntityType, EvidenceRef, ExtractorId, MemoryId, NamespaceId, Polarity,
+        SessionId, StatementId, StatementKind, TrustTier, WriterChannel,
+    };
+
+    const PREFIX: &str = "Ada likes ";
+    const T0: u64 = 1_700_000_000_000_000_000;
+
+    fn render_value(value: String) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("md.redb")).unwrap();
+        let keys = fixture_entity_keys();
+        let subject = EntityId::new();
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let wtxn = db.write_txn().unwrap();
+        entity_put_named(
+            &wtxn,
+            &keys,
+            scope,
+            &Entity::new_active(
+                subject,
+                EntityType::PERSON_ID,
+                "Ada".into(),
+                "ada".into(),
+                T0,
+            ),
+            Some(FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
+        let predicate =
+            predicate_intern_or_get(&wtxn, DeclScope::base("test"), "likes", 0, T0).unwrap();
+        wtxn.commit().unwrap();
+
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Preference,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text(value)),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            T0,
+            1,
+        );
+        render_embed_text(&db.read_txn().unwrap(), &keys, &statement).unwrap()
+    }
+
+    #[test]
+    fn truncates_large_object_at_utf8_boundary() {
+        let expected = format!(
+            "{PREFIX}{}",
+            "🙂".repeat((EMBED_TEXT_MAX_BYTES - PREFIX.len()) / 4)
+        );
+        for bytes in [16 * 1024, 64 * 1024] {
+            let rendered = render_value("🙂".repeat(bytes / 4));
+            assert_eq!(rendered, expected);
+            assert!(rendered.len() <= EMBED_TEXT_MAX_BYTES);
+        }
+    }
+
+    #[test]
+    fn preserves_text_at_the_byte_limit() {
+        let value = "x".repeat(EMBED_TEXT_MAX_BYTES - PREFIX.len());
+        assert_eq!(render_value(value.clone()), format!("{PREFIX}{value}"));
+    }
+
+    #[test]
+    fn preserves_short_statement_text() {
+        assert_eq!(render_value("tea".into()), "Ada likes tea");
+    }
 }
