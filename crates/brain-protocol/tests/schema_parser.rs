@@ -408,3 +408,76 @@ fn hierarchy_carries_its_declared_tier() {
     assert_eq!(r("near").hierarchy, None);
     assert_eq!(r("touches").hierarchy, None);
 }
+
+const MAX_NESTING_DEPTH: usize = 64;
+
+fn assert_json_depth_error(field: &str, open: char, suffix: &str) {
+    let prefix = format!("namespace t\ndefine extractor x {{ {field}");
+    let column = prefix.rsplit_once('\n').unwrap().1.len() + MAX_NESTING_DEPTH - 1;
+    for nested in [MAX_NESTING_DEPTH - 1, 2 * MAX_NESTING_DEPTH] {
+        let brackets = open.to_string().repeat(nested);
+        let src = format!("{prefix}{brackets}{suffix}");
+        match parse_schema(&src).unwrap_err() {
+            ParseError::Syntax { line, col, message } => {
+                assert_eq!((line, col), (2, column));
+                assert_eq!(
+                    message,
+                    format!("bracket nesting depth exceeds maximum of {MAX_NESTING_DEPTH}")
+                );
+            }
+            other => panic!("expected Syntax depth error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn json_depth_guard_counts_brackets_after_hash() {
+    assert_json_depth_error("kind: llmschema: {#", '{', "");
+}
+
+#[test]
+fn json_depth_guard_counts_brackets_after_slash() {
+    assert_json_depth_error("examples: [/", '[', "/]}");
+    assert_json_depth_error("examples: [/", '[', "");
+}
+
+#[test]
+fn json_depth_guard_counts_brackets_after_consecutive_quotes() {
+    assert_json_depth_error("schema: {\"\"\"\"", '[', "\"\"\"}");
+}
+
+#[test]
+fn json_nesting_at_the_limit_parses() {
+    let depth = MAX_NESTING_DEPTH - 2;
+    let open = "[".repeat(depth);
+    let close = "]".repeat(depth);
+    let brackets_in_string = "[{".repeat(MAX_NESTING_DEPTH);
+    let src = format!(
+        r##"namespace t
+define extractor x {{
+    kind: llm
+    target: entity Person
+    schema # before colon
+    : # before body
+    {{"value": {open}"\"#/{brackets_in_string}"{close}}}
+}}"##
+    );
+    assert_eq!(parse_schema(&src).unwrap().items.len(), 1);
+}
+
+#[test]
+fn dsl_regex_and_heredoc_remain_opaque_after_json() {
+    let brackets = "[{(".repeat(MAX_NESTING_DEPTH);
+    let regex = r"\[\{\(".repeat(MAX_NESTING_DEPTH);
+    let src = format!(
+        r#"namespace t
+define extractor x {{
+    kind: llm
+    target: entity Person
+    examples: [{{}}]
+    patterns [ /{regex}/ ]
+    prompt: """{brackets}"""
+}}"#
+    );
+    assert_eq!(parse_schema(&src).unwrap().items.len(), 1);
+}
