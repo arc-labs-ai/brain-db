@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::super::{config::ClassifierConfig, DEFAULT_MAX_SEQ_LEN};
-use super::ClassifiedSpan;
+use super::{ClassifiedSpan, ClassifyBudget, ClassifyCompletion, ClassifyOutcome};
 use crate::framework::extractor::ExtractorError;
 
 const WEIGHTS: &str = super::super::WEIGHTS_FILE;
@@ -26,6 +26,8 @@ const TOKENIZER: &str = "tokenizer.json";
 const CONFIG_LIMIT: u64 = 1024 * 1024;
 const TOKENIZER_LIMIT: u64 = 64 * 1024 * 1024;
 const WEIGHTS_HEADER_LIMIT: u64 = 16 * 1024 * 1024;
+/// Classify only the first 64 KiB of each input, cutting at a word boundary when available.
+const CLASSIFIER_MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_WINDOW_BYTES: usize = 4096;
 const MAX_WORD_BYTES: usize = 1024;
 const OVERLAP_WORDS: usize = 32;
@@ -141,29 +143,64 @@ impl BoundaryClassifier {
     }
 
     pub fn predict_batch(&self, inputs: &[(&str, &[&str])]) -> Result<Vec<Vec<ClassifiedSpan>>> {
+        Ok(self.predict_batch_within(inputs, None)?.into_spans())
+    }
+
+    pub fn predict_batch_within(
+        &self,
+        inputs: &[(&str, &[&str])],
+        budget: Option<&ClassifyBudget>,
+    ) -> Result<ClassifyOutcome> {
         let mut output = vec![Vec::new(); inputs.len()];
+        let mut finished = vec![false; inputs.len()];
+        let mut truncated_inputs = 0;
         let width = inputs.len().clamp(1, CLASSIFIER_GEMM_SATURATION);
         let mut groups = BTreeMap::<Vec<&str>, Vec<(usize, &str)>>::new();
         for (index, &(text, labels)) in inputs.iter().enumerate() {
+            if budget_spent(budget) {
+                break;
+            }
+            let prefix = classifier_prefix(text);
+            truncated_inputs += usize::from(prefix.len() != text.len());
+            let text = prefix;
             if !labels.is_empty() && !text.trim().is_empty() {
                 groups
                     .entry(checked_labels(labels)?)
                     .or_default()
                     .push((index, text));
+            } else {
+                finished[index] = true;
             }
         }
         for (labels, group) in groups {
-            visit_label_prompts(
+            let completion = visit_label_prompts(
                 &labels,
                 self.max_tokens,
+                budget,
                 |schema| self.encoded_len("", schema),
-                |labels, schema| self.predict_prompt(&group, width, schema, labels, &mut output),
+                |labels, schema, final_prompt| {
+                    let done =
+                        self.predict_prompt(&group, width, schema, labels, &mut output, budget)?;
+                    if final_prompt {
+                        for &(index, _) in &group[..done] {
+                            finished[index] = true;
+                        }
+                    }
+                    Ok(if done == group.len() {
+                        ClassifyCompletion::Complete
+                    } else {
+                        ClassifyCompletion::Partial
+                    })
+                },
             )?;
+            if completion == ClassifyCompletion::Partial {
+                break;
+            }
         }
         for spans in &mut output {
             merge_spans(spans);
         }
-        Ok(output)
+        Ok(ClassifyOutcome::new(output, truncated_inputs, finished))
     }
 
     fn encoded_len(&self, text: &str, schema: &Schema) -> Result<usize> {
@@ -181,31 +218,47 @@ impl BoundaryClassifier {
         schema: &Schema,
         labels: &[&str],
         output: &mut [Vec<ClassifiedSpan>],
-    ) -> Result<()> {
+        budget: Option<&ClassifyBudget>,
+    ) -> Result<usize> {
         let mut pending = Vec::with_capacity(width);
         let mut padded_tokens = 0;
+        let mut completed = 0;
         for &(index, text) in group {
-            visit_windows(
+            let completion = visit_windows(
                 text,
                 self.model.word_splitter(),
                 self.max_tokens,
+                budget,
                 |slice| self.encoded_len(slice, schema),
                 |range, tokens| {
                     if !padded_batch_fits(width, pending.len() + 1, padded_tokens.max(tokens)) {
+                        if budget_spent(budget) {
+                            return Ok(ClassifyCompletion::Partial);
+                        }
                         self.infer(&pending, schema, labels, output)?;
                         pending.clear();
                         padded_tokens = 0;
+                        if budget_spent(budget) {
+                            return Ok(ClassifyCompletion::Partial);
+                        }
                     }
                     pending.push((index, range.start, &text[range]));
                     padded_tokens = padded_tokens.max(tokens);
-                    Ok(())
+                    Ok(ClassifyCompletion::Complete)
                 },
             )?;
+            if completion == ClassifyCompletion::Partial {
+                break;
+            }
+            completed += 1;
         }
-        if !pending.is_empty() {
+        if let Some(&(first_pending, _, _)) = pending.first() {
+            if completed < group.len() || budget_spent(budget) {
+                return Ok(group[..completed].partition_point(|&(index, _)| index < first_pending));
+            }
             self.infer(&pending, schema, labels, output)?;
         }
-        Ok(())
+        Ok(completed)
     }
 
     fn infer(
@@ -485,16 +538,37 @@ fn checked_labels<'a>(labels: &[&'a str]) -> Result<Vec<&'a str>> {
     Ok(unique)
 }
 
+fn classifier_prefix(text: &str) -> &str {
+    if text.len() <= CLASSIFIER_MAX_INPUT_BYTES {
+        return text;
+    }
+    let end = text.floor_char_boundary(CLASSIFIER_MAX_INPUT_BYTES);
+    let prefix = &text[..end];
+    if text[end..].starts_with(char::is_whitespace) {
+        return prefix;
+    }
+    let word_end = prefix.rfind(char::is_whitespace).unwrap_or(end);
+    &text[..word_end]
+}
+
+fn budget_spent(budget: Option<&ClassifyBudget>) -> bool {
+    budget.is_some_and(ClassifyBudget::is_spent)
+}
+
 fn visit_label_prompts<'a>(
     labels: &[&'a str],
     max_tokens: usize,
+    budget: Option<&ClassifyBudget>,
     encoded_len: impl Fn(&Schema) -> Result<usize>,
-    mut visit: impl FnMut(&[&'a str], &Schema) -> Result<()>,
-) -> Result<()> {
+    mut visit: impl FnMut(&[&'a str], &Schema, bool) -> Result<ClassifyCompletion>,
+) -> Result<ClassifyCompletion> {
     let allowance = max_tokens - (max_tokens / 4).clamp(1, RESERVED_TEXT_TOKENS);
     let mut kept = Vec::new();
     let mut schema = Schema::new();
     for &label in labels {
+        if budget_spent(budget) {
+            return Ok(ClassifyCompletion::Partial);
+        }
         kept.push(label);
         let extended = Schema::new().entities(kept.iter().copied());
         if encoded_len(&extended)? <= allowance {
@@ -503,8 +577,13 @@ fn visit_label_prompts<'a>(
         }
         kept.pop();
         if !kept.is_empty() {
-            visit(&kept, &schema)?;
+            if visit(&kept, &schema, false)? == ClassifyCompletion::Partial {
+                return Ok(ClassifyCompletion::Partial);
+            }
             kept.clear();
+        }
+        if budget_spent(budget) {
+            return Ok(ClassifyCompletion::Partial);
         }
         schema = Schema::new().entities([label]);
         if encoded_len(&schema)? > allowance {
@@ -513,18 +592,28 @@ fn visit_label_prompts<'a>(
         kept.push(label);
     }
     if !kept.is_empty() {
-        visit(&kept, &schema)?;
+        return visit(&kept, &schema, true);
     }
-    Ok(())
+    Ok(ClassifyCompletion::Complete)
 }
 
 fn visit_windows(
     text: &str,
     splitter: WordSplitter,
     max_tokens: usize,
+    budget: Option<&ClassifyBudget>,
     encoded_len: impl Fn(&str) -> Result<usize>,
-    mut visit: impl FnMut(Range<usize>, usize) -> Result<()>,
-) -> Result<()> {
+    mut on_window: impl FnMut(Range<usize>, usize) -> Result<ClassifyCompletion>,
+) -> Result<ClassifyCompletion> {
+    if budget_spent(budget) {
+        return Ok(ClassifyCompletion::Partial);
+    }
+    let mut visit = |range, tokens| {
+        if budget_spent(budget) {
+            return Ok(ClassifyCompletion::Partial);
+        }
+        on_window(range, tokens)
+    };
     if text.len() <= MAX_WORD_BYTES {
         let tokens = encoded_len(text)?;
         if tokens <= max_tokens {
@@ -533,6 +622,9 @@ fn visit_windows(
     }
     let mut cursor = 0;
     while cursor < text.len() {
+        if budget_spent(budget) {
+            return Ok(ClassifyCompletion::Partial);
+        }
         let remaining = text[cursor..].trim_start();
         cursor = text.len() - remaining.len();
         if remaining.is_empty() {
@@ -566,14 +658,23 @@ fn visit_windows(
             let mut count =
                 available.partition_point(|word| word.byte_end - first_byte <= MAX_WINDOW_BYTES);
             let overlap = loop {
+                if budget_spent(budget) {
+                    return Ok(ClassifyCompletion::Partial);
+                }
                 let range = cursor + first_byte..cursor + available[count - 1].byte_end;
                 let tokens = encoded_len(&text[range.clone()])?;
                 if tokens <= max_tokens {
-                    visit(range, tokens)?;
+                    if visit(range, tokens)? == ClassifyCompletion::Partial {
+                        return Ok(ClassifyCompletion::Partial);
+                    }
                     break OVERLAP_WORDS.min(count / 2);
                 }
                 if count == 1 {
-                    visit_word_pieces(text, range, max_tokens, &encoded_len, &mut visit)?;
+                    if visit_word_pieces(text, range, max_tokens, budget, &encoded_len, &mut visit)?
+                        == ClassifyCompletion::Partial
+                    {
+                        return Ok(ClassifyCompletion::Partial);
+                    }
                     break 0;
                 }
                 count /= 2;
@@ -584,13 +685,17 @@ fn visit_windows(
             }
         }
         if let Some(word) = tail.first() {
-            visit_word_pieces(
+            if visit_word_pieces(
                 text,
                 cursor + word.byte_start..cursor + word.byte_end,
                 max_tokens,
+                budget,
                 &encoded_len,
                 &mut visit,
-            )?;
+            )? == ClassifyCompletion::Partial
+            {
+                return Ok(ClassifyCompletion::Partial);
+            }
             // A clipped word ends at this page boundary. The next page
             // starts at the first unvisited byte of its continuation.
             cursor += word.byte_end;
@@ -602,25 +707,31 @@ fn visit_windows(
                 .map_or(last.byte_end, |word| word.byte_start);
         }
     }
-    Ok(())
+    Ok(ClassifyCompletion::Complete)
 }
 
 fn visit_word_pieces(
     text: &str,
     word: Range<usize>,
     max_tokens: usize,
+    budget: Option<&ClassifyBudget>,
     encoded_len: &impl Fn(&str) -> Result<usize>,
-    visit: &mut impl FnMut(Range<usize>, usize) -> Result<()>,
-) -> Result<()> {
+    visit: &mut impl FnMut(Range<usize>, usize) -> Result<ClassifyCompletion>,
+) -> Result<ClassifyCompletion> {
     let mut start = word.start;
     while start < word.end {
         let scalar_end = text.ceil_char_boundary(start + 1);
         let mut end = start + (word.end - start).min(MAX_WORD_BYTES);
         loop {
+            if budget_spent(budget) {
+                return Ok(ClassifyCompletion::Partial);
+            }
             end = text.floor_char_boundary(end);
             let tokens = encoded_len(&text[start..end])?;
             if tokens <= max_tokens {
-                visit(start..end, tokens)?;
+                if visit(start..end, tokens)? == ClassifyCompletion::Partial {
+                    return Ok(ClassifyCompletion::Partial);
+                }
                 start = end;
                 break;
             }
@@ -632,7 +743,7 @@ fn visit_word_pieces(
             end = scalar_end.max(start + (end - start) / 2);
         }
     }
-    Ok(())
+    Ok(ClassifyCompletion::Complete)
 }
 
 fn padded_batch_fits(width: usize, rows: usize, tokens: usize) -> bool {
@@ -771,6 +882,110 @@ fn decode(reason: impl Into<String>) -> ExtractorError {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn classifier_cap_bounds_window_count_at_two_input_sizes() {
+        let word = format!("{} ", "x".repeat(63));
+        let count_windows = |bytes| {
+            let text = word.repeat(bytes / word.len());
+            let prefix = classifier_prefix(&text);
+            assert!(prefix.len() < text.len());
+            let mut windows = 0;
+            let completion = visit_windows(
+                prefix,
+                WordSplitter::Whitespace,
+                64,
+                None,
+                |slice| Ok(slice.split_whitespace().count()),
+                |range, _| {
+                    assert!(range.end <= CLASSIFIER_MAX_INPUT_BYTES);
+                    windows += 1;
+                    Ok(ClassifyCompletion::Complete)
+                },
+            )
+            .unwrap();
+            assert_eq!(completion, ClassifyCompletion::Complete);
+            windows
+        };
+        let windows = count_windows(1024 * 1024);
+        // The fixture packs 64 words per full window with at most 32 words of overlap.
+        assert!((1..=32).contains(&windows));
+        assert_eq!(windows, count_windows(2 * 1024 * 1024));
+    }
+
+    #[test]
+    fn classifier_expired_budget_skips_tokenization() {
+        let budget = ClassifyBudget::new(Instant::now(), Arc::new(AtomicBool::new(false)));
+        let completion = visit_windows(
+            "Alice",
+            WordSplitter::Whitespace,
+            64,
+            Some(&budget),
+            |_| panic!("an expired budget must skip tokenization"),
+            |_, _| panic!("an expired budget must skip every window"),
+        )
+        .unwrap();
+        assert_eq!(completion, ClassifyCompletion::Partial);
+    }
+
+    #[test]
+    fn classifier_cancel_stops_between_windows() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let budget = ClassifyBudget::new(Instant::now() + Duration::from_secs(60), cancel.clone());
+        let text = "Alice ".repeat(2000);
+        let mut windows = 0;
+        let completion = visit_windows(
+            &text,
+            WordSplitter::Whitespace,
+            64,
+            Some(&budget),
+            |slice| Ok(slice.split_whitespace().count()),
+            |_, _| {
+                windows += 1;
+                cancel.store(true, Ordering::Relaxed);
+                Ok(ClassifyCompletion::Complete)
+            },
+        )
+        .unwrap();
+        assert_eq!(windows, 1);
+        assert_eq!(completion, ClassifyCompletion::Partial);
+    }
+
+    #[test]
+    fn classifier_short_input_keeps_its_window() {
+        let text = "près de Paris";
+        let prefix = classifier_prefix(text);
+        assert_eq!(prefix, text);
+        let mut windows = Vec::new();
+        let completion = visit_windows(
+            prefix,
+            WordSplitter::Whitespace,
+            64,
+            None,
+            |slice| Ok(slice.split_whitespace().count()),
+            |range, _| {
+                windows.push(range);
+                Ok(ClassifyCompletion::Complete)
+            },
+        )
+        .unwrap();
+        assert_eq!(completion, ClassifyCompletion::Complete);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0], 0..text.len());
+    }
+
+    #[test]
+    fn classifier_cap_prefers_word_boundaries_and_preserves_utf8() {
+        let word = "x".repeat(CLASSIFIER_MAX_INPUT_BYTES - 4);
+        let text = format!("{word} café");
+        assert_eq!(classifier_prefix(&text), word);
+
+        let prefix = "x".repeat(CLASSIFIER_MAX_INPUT_BYTES - 1);
+        let text = format!("{prefix}éclair");
+        assert_eq!(classifier_prefix(&text), prefix);
+    }
 
     #[test]
     fn windows_cover_the_tail_with_overlap_without_exceeding_the_encoded_limit() {
@@ -781,12 +996,13 @@ mod tests {
             &text,
             WordSplitter::Whitespace,
             17,
+            None,
             tokens,
             |window, measured| {
                 assert!(measured <= 17);
                 assert_eq!(tokens(&text[window.clone()]).unwrap(), measured);
                 windows.push(window);
-                Ok(())
+                Ok(ClassifyCompletion::Complete)
             },
         )
         .unwrap();
@@ -808,10 +1024,11 @@ mod tests {
             &text,
             WordSplitter::Whitespace,
             32,
+            None,
             |_| Ok(20),
             |window, _| {
                 windows.push(window);
-                Ok(())
+                Ok(ClassifyCompletion::Complete)
             },
         )
         .unwrap();
@@ -838,12 +1055,13 @@ mod tests {
             &text,
             WordSplitter::Whitespace,
             20,
+            None,
             encoded_len,
             |window, tokens| {
                 assert!(tokens <= 20);
                 assert_eq!(tokens, encoded_len(&text[window.clone()])?);
                 windows.push(window);
-                Ok(())
+                Ok(ClassifyCompletion::Complete)
             },
         )
         .unwrap();
@@ -860,13 +1078,15 @@ mod tests {
             text,
             WordSplitter::Whitespace,
             16,
+            None,
             |slice| Ok(if slice.contains('🧪') { 17 } else { 6 }),
             |window, _| {
                 visited.push(window);
-                Ok(())
+                Ok(ClassifyCompletion::Complete)
             },
         );
-        assert_eq!(visited, [0.."près".len()]);
+        assert_eq!(visited.len(), 1);
+        assert_eq!(visited[0], 0.."près".len());
         assert_eq!(
             result,
             Err(inference(
@@ -901,14 +1121,14 @@ mod tests {
         let labels: Vec<_> = labels.iter().map(String::as_str).collect();
         let tokens = |schema: &Schema| Ok(12 + 8 * schema.entities.len());
         let mut prompts = Vec::new();
-        visit_label_prompts(&labels, 384, tokens, |group, schema| {
+        visit_label_prompts(&labels, 384, None, tokens, |group, schema, _| {
             assert!(tokens(schema).unwrap() <= 384 - RESERVED_TEXT_TOKENS);
             assert!(group
                 .iter()
                 .copied()
                 .eq(schema.entities.iter().map(|spec| spec.name.as_str())));
             prompts.push(group.to_vec());
-            Ok(())
+            Ok(ClassifyCompletion::Complete)
         })
         .unwrap();
         assert!(prompts.len() > 1);
@@ -922,10 +1142,10 @@ mod tests {
             "Concept",
         ];
         let mut calls = 0;
-        visit_label_prompts(&ordinary, 384, tokens, |group, _| {
+        visit_label_prompts(&ordinary, 384, None, tokens, |group, _, _| {
             calls += 1;
             assert_eq!(group, &ordinary);
-            Ok(())
+            Ok(ClassifyCompletion::Complete)
         })
         .unwrap();
         assert_eq!(calls, 1);
@@ -1147,10 +1367,11 @@ mod tests {
         visit_label_prompts(
             &labels,
             384,
+            None,
             |schema| classifier.encoded_len("", schema),
-            |_, _| {
+            |_, _, _| {
                 prompts += 1;
-                Ok(())
+                Ok(ClassifyCompletion::Complete)
             },
         )
         .unwrap();
