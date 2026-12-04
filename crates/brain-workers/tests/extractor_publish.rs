@@ -9,6 +9,7 @@
 //! apply-failure branch; this test file freezes the corrected
 //! behavior.
 
+use redb::ReadableTable;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,7 +88,8 @@ impl Fixture {
         let already = {
             let rtxn = self.metadata.read_txn().unwrap();
             let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-            t.get(&memory_id.to_be_bytes()).unwrap().is_some()
+            let hit = t.get(&memory_id.to_be_bytes()).unwrap();
+            hit.is_some()
         };
         if !already {
             seed_memory_row(&self.metadata, memory_id, SpaceId::default());

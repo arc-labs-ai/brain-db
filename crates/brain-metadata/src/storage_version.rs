@@ -35,7 +35,7 @@
 //! mismatch means a row decodes and its payload cannot be opened. A
 //! reader who cannot tell them apart looks for the wrong fault.
 
-use redb::{Database, ReadTransaction, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 
 pub mod space_stamp;
 

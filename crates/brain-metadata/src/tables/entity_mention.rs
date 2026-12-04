@@ -1476,6 +1476,7 @@ pub fn relations_of_subject_bounds(
 mod tests {
     use super::*;
     use brain_core::NamespaceId;
+    use redb::ReadableTable;
 
     fn scope() -> RowScope {
         RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16])

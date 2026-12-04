@@ -43,6 +43,7 @@ use brain_metadata::tables::memory::{flags as memory_flags, MEMORIES_TABLE};
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::MetadataDb;
 use redb::ReadTransaction;
+use redb::ReadableTable;
 
 use crate::retrieval::fusion::FusedItem;
 use crate::retrieval::router::TimeRange;

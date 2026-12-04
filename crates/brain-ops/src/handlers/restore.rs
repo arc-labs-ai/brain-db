@@ -20,6 +20,7 @@
 //!   no longer reversible.
 
 use brain_core::MemoryId;
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;

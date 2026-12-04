@@ -6,6 +6,7 @@ use brain_core::MemoryId;
 use brain_planner::{plan_forget_inner, ForgetOp, ForgetOutcome};
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
 use brain_protocol::envelope::response::ForgetResponse;
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;

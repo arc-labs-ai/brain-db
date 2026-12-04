@@ -438,7 +438,7 @@ impl<'db> SpacePlacements<'db> {
         let mut records = Vec::with_capacity(limit);
         match kind {
             PageKind::Pending => {
-                for entry in pending.range::<&Key>(range)?.take(limit) {
+                for entry in pending.range(range)?.take(limit) {
                     let (key, _) = entry?;
                     let placement = read_placement(&placements, &pending, key.value())?
                         .ok_or(PlacementCorruption::PendingIndex)?;
@@ -446,7 +446,7 @@ impl<'db> SpacePlacements<'db> {
                 }
             }
             PageKind::All => {
-                for entry in placements.range::<&Key>(range)?.take(limit) {
+                for entry in placements.range(range)?.take(limit) {
                     let (key, value) = entry?;
                     let placement = decode(key.value(), value.value())?;
                     check_pending(&pending, key.value(), Some(placement))?;

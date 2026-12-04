@@ -164,7 +164,8 @@ fn create(db: &redb::Database, s: &Statement) {
 fn row(db: &redb::Database, id: StatementId) -> StatementMetadata {
     let rtxn = db.begin_read().unwrap();
     let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
-    t.get(&id.to_bytes()).unwrap().expect("row present").value()
+    let guard = t.get(&id.to_bytes()).unwrap().expect("row present");
+    guard.value()
 }
 
 /// Every statement row in the store, keyed by id. The comparison surface

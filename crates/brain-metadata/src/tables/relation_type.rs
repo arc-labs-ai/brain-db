@@ -280,6 +280,7 @@ mod tests {
     use crate::tables::fresh_db;
     use crate::tables::scope::SPACE_BASE;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     #[test]
     fn round_trip() {

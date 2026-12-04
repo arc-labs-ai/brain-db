@@ -9,6 +9,7 @@
 
 use brain_core::MemoryId;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
+use redb::ReadableTable;
 
 use crate::context::WorkerContext;
 
@@ -82,12 +83,11 @@ pub fn load_memory_scope(ctx: &WorkerContext, memory_id: MemoryId) -> Option<Sco
         .ok()
         .and_then(|store| {
             let rtxn = store.read_txn().ok()?;
-            rtxn.open_table(MEMORIES_TABLE)
-                .ok()
-                .and_then(|t| t.get(&memory_id.to_be_bytes()).ok().flatten())
-                .map(|g| {
+            rtxn.open_table(MEMORIES_TABLE).ok().and_then(|t| {
+                t.get(&memory_id.to_be_bytes()).ok().flatten().map(|g| {
                     let meta = g.value();
                     (meta.namespace_id, meta.space_id_bytes)
                 })
+            })
         })
 }

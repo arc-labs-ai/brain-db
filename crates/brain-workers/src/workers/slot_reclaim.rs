@@ -227,14 +227,14 @@ fn reclaim_one(
         let table = txn
             .open_table(MEMORIES_TABLE)
             .map_err(|e| WorkerError::Ops(e.to_string()))?;
-        table
+        let row = table
             .get(id.to_be_bytes())
-            .map_err(|e| WorkerError::Ops(e.to_string()))?
-            .is_some_and(|row| {
-                row.value()
-                    .tombstoned_at_unix_nanos
-                    .is_some_and(|ts| ts < cutoff_nanos)
-            })
+            .map_err(|e| WorkerError::Ops(e.to_string()))?;
+        row.is_some_and(|row| {
+            row.value()
+                .tombstoned_at_unix_nanos
+                .is_some_and(|ts| ts < cutoff_nanos)
+        })
     };
     if !eligible {
         return Ok(false);

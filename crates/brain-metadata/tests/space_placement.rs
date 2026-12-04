@@ -1,5 +1,6 @@
 //! Control repository fixtures on the workspace-pinned redb engine.
 
+use redb::ReadableTable;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Barrier;
 

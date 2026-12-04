@@ -193,12 +193,8 @@ fn initializes_an_exact_stage_and_reopens_the_same_records_after_publication() {
             meta.get(SEALED_FORMAT_KEY).unwrap().unwrap().value(),
         );
         assert_eq!(versions, (CURRENT_SCHEMA_VERSION, CURRENT_SEALED_FORMAT));
-        let owner = txn
-            .open_table(OWNER)
-            .unwrap()
-            .get("generation")
-            .unwrap()
-            .unwrap();
+        let owner_t = txn.open_table(OWNER).unwrap();
+        let owner = owner_t.get("generation").unwrap().unwrap();
         let mut expected = [0u8; SPACE_RECORDS_OWNER_STAMP_LENGTH];
         expected[..4].copy_from_slice(&SPACE_RECORDS_OWNER_STAMP_VERSION.to_le_bytes());
         expected[4..20].fill(1);

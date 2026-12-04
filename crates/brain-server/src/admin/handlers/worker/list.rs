@@ -1,5 +1,9 @@
 //! `GET /v1/workers[?shard=N]` — list scheduler worker snapshots.
 //!
+//! `?shard=<n>` selects one shard and must be below the loaded shard count.
+//! An out-of-range index returns `404` with detail `shard out of range`.
+//! Without the selector, the route queries every shard.
+//!
 //! Fan-out is partial-tolerant. A listing where some shards answer and
 //! others error is a *partial success*, not a silent one: the response
 //! carries a top-level `"errors":[…]` array of the per-shard failures and
@@ -30,16 +34,16 @@ pub async fn list(
         Ok(s) => s,
         Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
+    let shard_indices = match query::shard_range(shard_filter, state.shards.len()) {
+        Ok(indices) => indices,
+        Err(failure) => return Ok(failure.into_response()),
+    };
 
     let mut workers: Vec<String> = Vec::new();
     let mut shard_errors: Vec<String> = Vec::new();
     let mut attempted: usize = 0;
-    for (idx, shard) in state.shards.iter().enumerate() {
-        if let Some(want) = shard_filter {
-            if idx != want {
-                continue;
-            }
-        }
+    for idx in shard_indices {
+        let shard = &state.shards[idx];
         attempted += 1;
         match shard.scheduler_snapshot().await {
             Ok(mut snaps) => {

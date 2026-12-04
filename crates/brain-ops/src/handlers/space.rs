@@ -182,6 +182,7 @@ mod tests {
     use brain_metadata::MetadataDb;
     use brain_planner::SharedMetadataDb;
     use futures_lite::future::poll_once;
+    use redb::ReadableTable;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -299,10 +300,10 @@ mod tests {
             Err(redb::TableError::TableDoesNotExist(_)) => return false,
             Err(error) => panic!("open spaces table: {error}"),
         };
-        table
+        let hit = table
             .get(&space_key(namespace, space))
-            .expect("get space row")
-            .is_some()
+            .expect("get space row");
+        hit.is_some()
     }
 
     /// Whether `space` still holds live key material in `namespace`'s own

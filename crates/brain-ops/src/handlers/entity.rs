@@ -17,6 +17,7 @@
 //! `From<EntityOpError>` impl.
 
 use crate::clock::now_unix_nanos;
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId, RequestId};

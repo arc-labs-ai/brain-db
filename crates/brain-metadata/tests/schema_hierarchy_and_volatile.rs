@@ -30,6 +30,7 @@ use brain_metadata::RelationAttribution;
 use brain_metadata::{relation_create, DeclScope, MetadataDb, RelationOpError, RowScope};
 use brain_metadata::{relation_get, statement_get, PredicateQnames, RelationTypeQnames};
 use brain_protocol::schema::{parse_schema, validate, ValidatedSchema};
+use redb::ReadableTable;
 
 const T0: u64 = 1_700_000_000_000_000_000;
 

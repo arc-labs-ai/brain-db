@@ -380,10 +380,10 @@ pub fn llm_credential_get_exact(
     purpose: CredentialPurpose,
 ) -> Result<Option<CredentialStatus>, LlmCredentialError> {
     let t = rtxn.open_table(LLM_CREDENTIALS_TABLE)?;
-    Ok(
-        t.get(&(scope.namespace(), scope.space_id(), purpose.as_u8()))?
-            .map(|v| CredentialStatus::from_row(&v.value(), scope.space_id(), purpose)),
-    )
+    let status = t
+        .get(&(scope.namespace(), scope.space_id(), purpose.as_u8()))?
+        .map(|v| CredentialStatus::from_row(&v.value(), scope.space_id(), purpose));
+    Ok(status)
 }
 
 /// The credential a caller in `space` resolves, walking narrowest-first.
@@ -808,10 +808,8 @@ mod tests {
         let chat_row = {
             let rtxn = f.db.read_txn().unwrap();
             let t = rtxn.open_table(LLM_CREDENTIALS_TABLE).unwrap();
-            t.get(&(NS, SPACE_BASE, CHAT.as_u8()))
-                .unwrap()
-                .unwrap()
-                .value()
+            let guard = t.get(&(NS, SPACE_BASE, CHAT.as_u8())).unwrap().unwrap();
+            guard.value()
         };
         {
             let wtxn = f.db.write_txn().unwrap();
@@ -948,10 +946,8 @@ mod tests {
         let stolen = {
             let rtxn = f.db.read_txn().unwrap();
             let t = rtxn.open_table(LLM_CREDENTIALS_TABLE).unwrap();
-            t.get(&(NS, SPACE_BASE, CHAT.as_u8()))
-                .unwrap()
-                .unwrap()
-                .value()
+            let guard = t.get(&(NS, SPACE_BASE, CHAT.as_u8())).unwrap().unwrap();
+            guard.value()
         };
         {
             let wtxn = f.db.write_txn().unwrap();

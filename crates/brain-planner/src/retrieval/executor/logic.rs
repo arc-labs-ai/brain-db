@@ -27,6 +27,7 @@
 //! fan-out is in place either way; the win arrives without
 //! a planner / wire change when retrievers grow async I/O.
 
+use redb::ReadableTable;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;

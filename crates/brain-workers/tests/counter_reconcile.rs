@@ -6,6 +6,7 @@
 //! cycle. Pins the no-op case (already correct), per-cycle batch caps,
 //! and cursor advance across cycles so the full table is swept.
 
+use redb::ReadableTable;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

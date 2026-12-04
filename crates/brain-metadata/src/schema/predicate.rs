@@ -314,9 +314,11 @@ pub fn predicate_retention_seconds(
     id: PredicateId,
 ) -> Result<u64, PredicateOpError> {
     let t = rtxn.open_table(PREDICATES_TABLE)?;
-    Ok(t.get(&id.raw())?
+    let seconds = t
+        .get(&id.raw())?
         .map(|g| g.value().retention_seconds)
-        .unwrap_or(0))
+        .unwrap_or(0);
+    Ok(seconds)
 }
 
 /// Declare whether a predicate's value legitimately changes over time.
@@ -3354,9 +3356,10 @@ mod predicate_gc_tests {
     fn exists(db: &redb::Database, name: &str) -> bool {
         let rtxn = db.begin_read().unwrap();
         let idx = rtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
-        idx.get(&(SPACE_BASE, qname("brain", name).as_str()))
-            .unwrap()
-            .is_some()
+        let hit = idx
+            .get(&(SPACE_BASE, qname("brain", name).as_str()))
+            .unwrap();
+        hit.is_some()
     }
 
     fn reclaim(db: &redb::Database, now: u64, limit: usize) -> PredicateReclaimSummary {

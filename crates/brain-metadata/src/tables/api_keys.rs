@@ -249,6 +249,7 @@ mod tests {
     use super::*;
     use crate::tables::fresh_db;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     fn sample(byte: u8) -> ApiKeyRow {
         let mut hash = [0u8; 32];

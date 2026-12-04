@@ -52,7 +52,7 @@
 //! per-relation identity for typed edges.
 
 use brain_core::{EdgeKind, EdgeKindRef, EdgeKindRefError, MemoryId, NodeRef, NodeRefError};
-use redb::{ReadOnlyTable, ReadTransaction, Table, TableDefinition};
+use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, Table, TableDefinition};
 
 // ---------------------------------------------------------------------------
 // Tables.
@@ -411,7 +411,8 @@ pub fn edge_get(
         disambiguator,
     }
     .encode();
-    Ok(t.get(key.as_slice())?.map(|g| g.value()))
+    let row = t.get(key.as_slice())?.map(|g| g.value());
+    Ok(row)
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +486,7 @@ fn range_scan(
     let (lo, hi) = range_bounds(anchor, kind_filter);
 
     let mut out = Vec::new();
-    for entry in table.range::<&[u8]>(lo.as_slice()..=hi.as_slice())? {
+    for entry in table.range(lo.as_slice()..=hi.as_slice())? {
         let (k, v) = entry?;
         let key = EdgeKey::decode(k.value())?;
         if key.from != anchor {
@@ -540,7 +541,7 @@ fn memory_edge_page(
     let (lo, hi) = range_bounds(anchor, kind_filter);
     let mut rows = Vec::new();
     let mut total = 0u64;
-    for entry in table.range::<&[u8]>(lo.as_slice()..=hi.as_slice())? {
+    for entry in table.range(lo.as_slice()..=hi.as_slice())? {
         let (k, v) = entry?;
         let key = EdgeKey::decode(k.value())?;
         // Defensive: range bounds should already exclude this.

@@ -20,6 +20,7 @@
 
 #![cfg(target_os = "linux")]
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_core::{Currency, EntityId, KindCardinality, PredicateId, SpaceId};
@@ -200,7 +201,8 @@ async fn create_statement(
 fn read_row(metadata: &SharedMetadataDb, id: [u8; 16]) -> StatementMetadata {
     let rtxn = metadata.read_txn().unwrap();
     let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
-    t.get(&id).unwrap().expect("row present").value()
+    let guard = t.get(&id).unwrap().expect("row present");
+    guard.value()
 }
 
 fn write_row(metadata: &SharedMetadataDb, row: &StatementMetadata) {

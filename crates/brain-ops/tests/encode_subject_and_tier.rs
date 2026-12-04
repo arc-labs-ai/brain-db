@@ -25,6 +25,7 @@
 
 #![cfg(target_os = "linux")]
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
@@ -107,10 +108,11 @@ async fn encode_as(fix: &Fixture, caller: RequestCaller, rid: u8, text: &str) ->
     let store = brain_ops::test_support::default_tenant_store(&fix.ctx);
     let rtxn = store.read_txn().unwrap();
     let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-    t.get(&brain_core::MemoryId::from(memory_id).to_be_bytes())
+    let guard = t
+        .get(&brain_core::MemoryId::from(memory_id).to_be_bytes())
         .unwrap()
-        .expect("the committed memory row")
-        .value()
+        .expect("the committed memory row");
+    guard.value()
 }
 
 /// §3c: "A first-party write names itself." The row carries the credential's

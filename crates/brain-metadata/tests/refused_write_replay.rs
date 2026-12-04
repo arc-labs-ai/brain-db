@@ -23,6 +23,7 @@
 //! namespace to the one store under test — see `OneStore` at the end of this
 //! file. `restart_reconstruction.rs` is the file that asserts the separation.
 
+use redb::ReadableTable;
 use std::path::PathBuf;
 use std::sync::Arc;
 

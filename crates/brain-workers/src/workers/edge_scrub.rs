@@ -255,7 +255,7 @@ fn collect_orphans_out(
     let mut scanned = 0usize;
 
     for entry in out
-        .range::<&[u8]>(from_bytes.as_slice()..)
+        .range(from_bytes.as_slice()..)
         .map_err(|e| WorkerError::Ops(format!("EDGES range: {e:?}")))?
     {
         let (key, _) = entry.map_err(|e| WorkerError::Ops(format!("EDGES row: {e:?}")))?;

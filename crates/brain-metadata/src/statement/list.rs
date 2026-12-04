@@ -897,7 +897,7 @@ pub fn statement_list_page(
                 Some(c) => Bound::Excluded(c.id),
                 None => Bound::Unbounded,
             };
-            for entry in s_table.range::<[u8; 16]>((lo_bound, Bound::Unbounded))? {
+            for entry in s_table.range((lo_bound, Bound::Unbounded))? {
                 let (_, v) = entry?;
                 if try_push!(v.value())? {
                     break;

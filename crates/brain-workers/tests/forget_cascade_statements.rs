@@ -6,6 +6,7 @@
 //! whose `evidence_inline` cited the forgotten memory.
 
 use brain_metadata::DeclScope;
+use redb::ReadableTable;
 use std::rc::Rc;
 use std::sync::Arc;
 

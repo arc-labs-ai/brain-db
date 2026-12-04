@@ -6,6 +6,7 @@ use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef, RequestId};
 use brain_planner::{LinkOp, UnlinkOp, WriterError};
 use brain_protocol::envelope::request::{EdgeKindWire, LinkRequest, UnlinkRequest};
 use brain_protocol::envelope::response::{LinkResponse, UnlinkResponse};
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
@@ -292,7 +293,8 @@ fn peek_edge_exists(
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
     }
     .encode();
-    Ok(edges_t.get(key.as_slice()).ok().flatten().is_some())
+    let hit = edges_t.get(key.as_slice()).ok().flatten();
+    Ok(hit.is_some())
 }
 
 async fn handle_link_in_txn(
@@ -574,7 +576,8 @@ async fn handle_unlink_in_txn(
             disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
         }
         .encode();
-        table.get(key.as_slice()).ok().flatten().is_some()
+        let hit = table.get(key.as_slice()).ok().flatten();
+        hit.is_some()
     };
     let pending_has = ctx
         .txn_store

@@ -5,6 +5,7 @@
 //! worker deletes the same rows at grace expiry. Deletion is idempotent.
 //! A store without an aid cache has nothing to remove.
 
+use redb::ReadableTable;
 #[cfg(panic = "unwind")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};

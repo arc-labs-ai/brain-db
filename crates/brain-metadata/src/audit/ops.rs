@@ -5,7 +5,7 @@
 //! `audit_by_*` / `audit_recent_*` are MVCC-safe (`&ReadTransaction`).
 
 use brain_core::{AuditId, MemoryId};
-use redb::{ReadTransaction, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::audit::{
     extraction_status, ExtractionAudit, ResolutionAudit, ENTITY_RESOLUTION_AUDIT_TABLE,

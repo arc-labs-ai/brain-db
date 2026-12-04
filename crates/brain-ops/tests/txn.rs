@@ -7,6 +7,7 @@
 //! - Validation + replay error paths
 
 use brain_ops::clock::TxnClock;
+use redb::ReadableTable;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -549,7 +550,8 @@ fn txn_pending_capacity_refusal_can_retry_same_id() {
             let table = rtxn
                 .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
                 .unwrap();
-            table.get(mid.to_be_bytes()).unwrap().is_some()
+            let hit = table.get(mid.to_be_bytes()).unwrap();
+            hit.is_some()
         };
 
         let err = dispatch(
