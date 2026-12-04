@@ -215,8 +215,7 @@ pub struct MentionWrite {
     /// The memory that cited the entity. A `FORGET` of this memory
     /// archives the mention.
     pub memory_id: MemoryId,
-    /// Record-axis instant. A read renders the entity by the earliest
-    /// surviving mention by this value.
+    /// Record-axis instant used to order mentions for rendering.
     pub recorded_at_unix_nanos: u64,
     pub payload: MentionPayload,
 }
@@ -496,13 +495,13 @@ impl MentionResidency {
     }
 }
 
-/// Assemble what an entity's surviving mentions say about its name.
+/// Render an entity's name and attributes from its readable mentions.
 ///
 /// The earliest readable mention by `recorded_at` supplies the canonical
-/// name and the attributes; every other distinct spelling becomes an
-/// alias. A mention whose subject's data key is destroyed is not
-/// readable and contributes nothing — which is exactly how an erasure
-/// changes a displayed name without rewriting a row.
+/// name. Every other distinct spelling becomes an alias. The latest readable
+/// mention with a non-empty attribute set supplies the attributes. At equal
+/// timestamps, the later mention in iteration order supplies the attributes.
+/// An update with an empty attribute set leaves the previous attributes in place.
 ///
 /// Returns `None` when no mention is readable: the entity is **unnamed**.
 pub fn rendered_name_from(
@@ -512,6 +511,7 @@ pub fn rendered_name_from(
     residency: MentionResidency,
 ) -> Option<RenderedName> {
     let mut out: Option<RenderedName> = None;
+    let mut latest_attributes = None;
     let mut seen_norm: HashSet<String> = HashSet::new();
     for m in mentions {
         if !residency.admits(m) {
@@ -524,6 +524,14 @@ pub fn rendered_name_from(
         let Ok(payload) = MentionPayload::decode(&plain) else {
             continue;
         };
+        let recorded_at = m.recorded_at_unix_nanos;
+        if !payload.attributes.is_empty()
+            && latest_attributes
+                .as_ref()
+                .is_none_or(|(at, _)| recorded_at >= *at)
+        {
+            latest_attributes = Some((recorded_at, payload.attributes));
+        }
         let norm = normalize_name(&payload.spelling);
         match out.as_mut() {
             None => {
@@ -531,7 +539,7 @@ pub fn rendered_name_from(
                 out = Some(RenderedName {
                     canonical_name: payload.spelling,
                     aliases: Vec::new(),
-                    attributes: payload.attributes,
+                    attributes: Vec::new(),
                     mention_count: 1,
                     first_recorded_at_unix_nanos: m.recorded_at_unix_nanos,
                     last_recorded_at_unix_nanos: m.recorded_at_unix_nanos,
@@ -546,7 +554,10 @@ pub fn rendered_name_from(
             }
         }
     }
-    out
+    out.map(|name| RenderedName {
+        attributes: latest_attributes.map_or_else(Vec::new, |(_, attributes)| attributes),
+        ..name
+    })
 }
 
 /// What a read renders this entity's name as: the earliest surviving
@@ -640,7 +651,7 @@ pub fn entity_identity_get(
     Ok(t.get(&id.to_bytes())?.map(|g| g.value()))
 }
 
-/// Fetch an entity by id, rendered by its earliest surviving mention.
+/// Fetch an entity by id, rendering its name and attributes from readable mentions.
 /// Returns `None` if the row doesn't exist; returns an **unnamed**
 /// entity if the row exists and no mention is readable.
 ///
@@ -690,9 +701,8 @@ pub fn entity_get_resolved(
 /// - `A → B` (get A): `[A]`.
 /// - `A → B → C` (get A): `[A, B]`.
 ///
-/// A merge is a redirect, not a rewrite: the survivor is rendered by the
-/// earliest surviving mention of **itself or of anything merged into
-/// it**, so a merge moves no ciphertext and needs no subject's key.
+/// A merge is a redirect, not a rewrite: the survivor renders from its
+/// own mentions and the mentions of entities merged into it.
 ///
 /// # Errors
 /// [`EntityOpError::MergeRedirectCycle`] if the chain exceeds
@@ -1023,7 +1033,7 @@ fn registered_type_ids(rtxn: &ReadTransaction) -> Result<Vec<u32>, EntityOpError
 }
 
 /// List every entity of a given `(scope, type)`, in ascending EntityId
-/// order, each rendered by its earliest surviving mention.
+/// order, rendering each entity from its readable mentions.
 ///
 /// Range-scans the [`ENTITY_BY_TYPE_TABLE`] index over the contiguous
 /// `(namespace, space, type)` prefix and point-gets each primary row —
@@ -2124,6 +2134,95 @@ mod tests {
         .unwrap();
         wtxn.commit().unwrap();
         id
+    }
+
+    fn put_with_attribute_update(
+        db: &MetadataDb,
+        keys: &dyn EntityKeys,
+        update_subject: SubjectId,
+        update_attributes: &[u8],
+    ) -> EntityId {
+        let id = EntityId::new();
+        let wtxn = db.write_txn().unwrap();
+        let create = MentionWrite {
+            subject: Some(FIXTURE_SUBJECT),
+            session: SessionId::DEFAULT,
+            memory_id: MemoryId::from_raw(0),
+            recorded_at_unix_nanos: NOW,
+            payload: MentionPayload {
+                spelling: "Priya Patel".into(),
+                attributes: b"A".to_vec(),
+            },
+        };
+        let update = MentionWrite {
+            subject: Some(update_subject),
+            recorded_at_unix_nanos: NOW + 1,
+            payload: MentionPayload {
+                spelling: "P. Patel".into(),
+                attributes: update_attributes.to_vec(),
+            },
+            ..create
+        };
+        entity_put(
+            &wtxn,
+            keys,
+            test_scope(),
+            id,
+            EntityType::PERSON_ID,
+            &create,
+        )
+        .unwrap();
+        entity_mention_record(&wtxn, keys, id, &update).unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    #[test]
+    fn latest_nonempty_attributes_keep_the_original_name() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let keys = db.entity_keys().unwrap();
+        let id = put_with_attribute_update(&db, keys, FIXTURE_SUBJECT, b"B");
+
+        let name = entity_rendered_name(&db.read_txn().unwrap(), keys, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(name.canonical_name, "Priya Patel");
+        assert_eq!(name.aliases, ["P. Patel"]);
+        assert_eq!(name.attributes.as_slice(), b"B");
+    }
+
+    #[test]
+    fn empty_attributes_leave_the_previous_attributes_in_place() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let keys = db.entity_keys().unwrap();
+        let id = put_with_attribute_update(&db, keys, FIXTURE_SUBJECT, b"");
+
+        let name = entity_rendered_name(&db.read_txn().unwrap(), keys, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(name.attributes.as_slice(), b"A");
+    }
+
+    #[test]
+    fn erased_latest_attribute_carrier_falls_back_to_the_readable_carrier() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let mut keys = fixture_entity_keys();
+        let update_subject = SubjectId::from_bytes([0xB2; 16]);
+        keys.admit_subject(update_subject, [0x22; 32]);
+        let id = put_with_attribute_update(&db, &keys, update_subject, b"B");
+        let rtxn = db.read_txn().unwrap();
+        let before = entity_rendered_name(&rtxn, &keys, id).unwrap().unwrap();
+        assert_eq!(before.attributes.as_slice(), b"B");
+
+        assert!(keys.destroy_subject(update_subject));
+
+        let after = entity_rendered_name(&rtxn, &keys, id).unwrap().unwrap();
+        assert_eq!(after.canonical_name, "Priya Patel");
+        assert_eq!(after.attributes.as_slice(), b"A");
+        assert_eq!(after.mention_count, 1);
     }
 
     #[test]

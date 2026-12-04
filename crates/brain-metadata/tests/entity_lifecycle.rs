@@ -30,11 +30,13 @@ use brain_metadata::entity::lifecycle::{
     entity_collect_orphaned, entity_erase_subject_phase1, entity_forget_grace_expire,
     entity_forget_memory, entity_forget_revert, try_collect, Collected,
 };
+use brain_metadata::tables::entity_mention::MentionPayload;
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{
-    entity_get, entity_identity_get, entity_lookup_by_name_tag, entity_mentions, entity_put,
-    entity_recoverable_name, entity_rendered_name, entity_resolve_or_create, statement_create,
-    statement_get, InMemoryEntityKeys, MentionWrite, MetadataDb, RowScope, SubjectId,
+    entity_get, entity_identity_get, entity_lookup_by_name_tag, entity_mention_record,
+    entity_mentions, entity_put, entity_recoverable_name, entity_rendered_name,
+    entity_resolve_or_create, statement_create, statement_get, InMemoryEntityKeys, MentionWrite,
+    MetadataDb, RowScope, SubjectId,
 };
 use smallvec::SmallVec;
 
@@ -113,6 +115,42 @@ fn mention(subject: SubjectId, memory: u128, at: u64, spelling: &str) -> Mention
 
 fn person() -> EntityTypeId {
     EntityType::PERSON_ID
+}
+
+#[test]
+fn entity_get_returns_updated_attributes_and_the_original_name() {
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let create = MentionWrite {
+        subject: Some(alice()),
+        session: SessionId::DEFAULT,
+        memory_id: MemoryId::from_raw(0),
+        recorded_at_unix_nanos: NOW,
+        payload: MentionPayload {
+            spelling: "Priya Patel".into(),
+            attributes: b"A".to_vec(),
+        },
+    };
+    let update = MentionWrite {
+        recorded_at_unix_nanos: NOW + SEC,
+        payload: MentionPayload {
+            spelling: "P. Patel".into(),
+            attributes: b"B".to_vec(),
+        },
+        ..create
+    };
+    let wtxn = db.write_txn().unwrap();
+    entity_put(&wtxn, keys.as_ref(), scope(), id, person(), &create).unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    entity_mention_record(&wtxn, keys.as_ref(), id, &update).unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    let entity = entity_get(&rtxn, keys.as_ref(), id).unwrap().unwrap();
+    assert_eq!(entity.canonical_name.as_deref(), Some("Priya Patel"));
+    assert_eq!(entity.attributes.as_bytes(), b"B");
 }
 
 // ---------------------------------------------------------------------------
