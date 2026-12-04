@@ -877,7 +877,7 @@ Audit entries live in shard metadata, so retention is bounded by a worker
 rather than by a log-rotation policy. The `audit_log_sweeper` worker runs daily
 and hard-deletes rows past its retention window — **90 days by default**
 (`crates/brain-workers/src/workers/audit_log_sweeper.rs:22`,
-`crates/brain-workers/src/config.rs:183`). It sweeps the extraction audit with
+`crates/brain-workers/src/workers/audit_log_sweeper.rs:35`). It sweeps the extraction audit with
 all three of its indexes, and the entity-resolution audit. There is no
 `[audit]` config section; the sweeper is configured like any other worker.
 
