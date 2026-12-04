@@ -1,0 +1,919 @@
+//! Descriptor-pinned generation evidence and no-replace directory publication.
+//!
+//! The caller holds the provisioning or Active lifecycle lease and runs this
+//! blocking I/O off the reactor. These handles confer no placement, key or
+//! engine authority. Operator-controlled directory ancestry must remain owned;
+//! in-place writes by another holder of the same inode are outside this proof.
+//! Staging initialization must close its writer and durably flush nested frame
+//! contents before publication; this adapter syncs direct members and directories.
+
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File, Metadata};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+use crate::{SpaceCatalogError, SpaceGenerationPaths, SpaceIdentity, SpacePublicationRecord};
+
+const MAX_COMPONENTS: usize = 80;
+const MAX_MEMBERS: usize = 5;
+
+#[derive(Debug, thiserror::Error)]
+pub enum GenerationIoError {
+    #[error("generation I/O: {0}")]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Publication(#[from] SpaceCatalogError),
+    #[error("generation member is missing")]
+    Missing,
+    #[error("generation member is not a safe directory or single-link regular file")]
+    UnsafeMember,
+    #[error("generation has unexpected or too many direct members")]
+    Membership,
+    #[error("generation records are empty")]
+    EmptyRecords,
+    #[error("generation file evidence has a zero inode")]
+    InvalidFileIdentity,
+    #[error("generation file identity changed")]
+    Changed,
+    #[error("new records descriptor belongs to a different staging locator")]
+    StageLocatorMismatch,
+    #[error("staged and final generation conflict")]
+    Conflict,
+    #[error("rename succeeded but publication needs reconciliation: {0}")]
+    PublishedUncertain(#[source] Box<GenerationIoError>),
+}
+
+/// Filesystem-local evidence; relocation requires a newly admitted binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GenerationFileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl GenerationFileIdentity {
+    pub fn new(device: u64, inode: u64) -> Result<Self, GenerationIoError> {
+        if inode == 0 {
+            return Err(GenerationIoError::InvalidFileIdentity);
+        }
+        Ok(Self { device, inode })
+    }
+
+    #[must_use]
+    pub fn device(self) -> u64 {
+        self.device
+    }
+
+    #[must_use]
+    pub fn inode(self) -> u64 {
+        self.inode
+    }
+
+    fn of(metadata: &Metadata) -> Result<Self, GenerationIoError> {
+        Self::new(metadata.dev(), metadata.ino())
+    }
+}
+
+#[derive(Debug)]
+struct Directory(File);
+
+impl Directory {
+    fn open_path(path: &Path) -> Result<Self, GenerationIoError> {
+        if !path.is_absolute() || path.components().count() > MAX_COMPONENTS {
+            return Err(GenerationIoError::UnsafeMember);
+        }
+        let mut directory = Self(File::open("/")?);
+        for component in path.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) => directory = directory.child(name)?,
+                _ => return Err(GenerationIoError::UnsafeMember),
+            }
+        }
+        Ok(directory)
+    }
+
+    fn child(&self, name: &OsStr) -> Result<Self, GenerationIoError> {
+        Ok(Self(open_at(&self.0, name, true)?))
+    }
+
+    fn optional_child(&self, name: &OsStr) -> Result<Option<Self>, GenerationIoError> {
+        match self.child(name) {
+            Ok(child) => Ok(Some(child)),
+            Err(GenerationIoError::Missing) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn create_child(&self, name: &OsStr, exclusive: bool) -> Result<Self, GenerationIoError> {
+        let encoded = c_name(name)?;
+        // SAFETY: the live directory descriptor and single-component C string
+        // remain valid; mkdirat receives a fixed private permission mode.
+        let result = unsafe { libc::mkdirat(self.0.as_raw_fd(), encoded.as_ptr(), 0o700) };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EEXIST) {
+                return Err(error.into());
+            }
+            if exclusive {
+                return Err(GenerationIoError::Conflict);
+            }
+            return self.child(name);
+        }
+        let child = self.child(name)?;
+        child.sync()?;
+        self.sync()?;
+        Ok(child)
+    }
+
+    fn anchor(&self) -> PathBuf {
+        descriptor_path(&self.0)
+    }
+
+    fn sync(&self) -> Result<(), GenerationIoError> {
+        self.0.sync_all().map_err(Into::into)
+    }
+
+    fn identity(&self) -> Result<GenerationFileIdentity, GenerationIoError> {
+        GenerationFileIdentity::of(&self.0.metadata()?)
+    }
+}
+
+fn c_name(name: &OsStr) -> Result<CString, GenerationIoError> {
+    if name.is_empty() || name.as_bytes().contains(&b'/') || name == "." || name == ".." {
+        return Err(GenerationIoError::UnsafeMember);
+    }
+    CString::new(name.as_bytes()).map_err(|_| GenerationIoError::UnsafeMember)
+}
+
+fn open_at(parent: &File, name: &OsStr, directory: bool) -> Result<File, GenerationIoError> {
+    let name = c_name(name)?;
+    let flags = libc::O_RDONLY
+        | libc::O_CLOEXEC
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | if directory { libc::O_DIRECTORY } else { 0 };
+    // SAFETY: parent is an owned live descriptor; name is one NUL-terminated
+    // component. No create flag or variadic mode is used and no memory is written.
+    let descriptor = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if descriptor < 0 {
+        let error = io::Error::last_os_error();
+        return Err(match error.raw_os_error() {
+            Some(libc::ENOENT) => GenerationIoError::Missing,
+            Some(libc::ELOOP | libc::ENOTDIR) => GenerationIoError::UnsafeMember,
+            _ => error.into(),
+        });
+    }
+    // SAFETY: successful openat returned a new descriptor owned only here.
+    Ok(unsafe { File::from_raw_fd(descriptor) })
+}
+
+fn descriptor_path(file: &File) -> PathBuf {
+    Path::new("/proc/self/fd").join(file.as_raw_fd().to_string())
+}
+
+fn create_new_file(parent: &Directory, name: &OsStr) -> Result<File, GenerationIoError> {
+    let name = c_name(name)?;
+    let flags = libc::O_RDWR
+        | libc::O_CLOEXEC
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_CREAT
+        | libc::O_EXCL;
+    // SAFETY: the borrowed directory and NUL-terminated single component are
+    // live. O_CREAT is paired with an explicit mode, and O_EXCL forbids reuse.
+    let descriptor = unsafe { libc::openat(parent.0.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+    if descriptor < 0 {
+        let error = io::Error::last_os_error();
+        return Err(if error.raw_os_error() == Some(libc::EEXIST) {
+            GenerationIoError::Conflict
+        } else {
+            error.into()
+        });
+    }
+    // SAFETY: the successful syscall transfers this new descriptor solely here.
+    Ok(unsafe { File::from_raw_fd(descriptor) })
+}
+
+/// Descriptor adapter used by the private staging owner, not a placement lease.
+#[derive(Debug)]
+pub struct ExclusiveStageDirectory {
+    paths: SpaceGenerationPaths,
+    directory: Directory,
+    parents: Parents,
+    records: File,
+    records_identity: GenerationFileIdentity,
+}
+
+impl ExclusiveStageDirectory {
+    pub fn create(paths: &SpaceGenerationPaths) -> Result<(Self, File), GenerationIoError> {
+        let stage_parent = paths
+            .staged_root()
+            .parent()
+            .ok_or(GenerationIoError::UnsafeMember)?;
+        let space_root = stage_parent
+            .parent()
+            .ok_or(GenerationIoError::UnsafeMember)?;
+        let spaces_root = space_root.parent().ok_or(GenerationIoError::UnsafeMember)?;
+        if spaces_root.parent() != Some(paths.namespace_root()) {
+            return Err(GenerationIoError::UnsafeMember);
+        }
+        // Namespace admission is mandatory; creation begins strictly below it.
+        let namespace = Directory::open_path(paths.namespace_root())?;
+        let spaces = namespace.create_child(member_name(spaces_root)?, false)?;
+        let space = spaces.create_child(member_name(space_root)?, false)?;
+        let final_parent = space.create_child(
+            member_name(
+                paths
+                    .root()
+                    .parent()
+                    .ok_or(GenerationIoError::UnsafeMember)?,
+            )?,
+            false,
+        )?;
+        if final_parent
+            .optional_child(member_name(paths.root())?)?
+            .is_some()
+        {
+            return Err(GenerationIoError::Conflict);
+        }
+        let stage_parent = space.create_child(member_name(stage_parent)?, false)?;
+        let directory = stage_parent.create_child(member_name(paths.staged_root())?, true)?;
+        let records = create_new_file(&directory, member_name(&paths.records())?)?;
+        regular(&records)?;
+        records.sync_all()?;
+        // A separate open-file description must not prolong the engine's lock.
+        let records_pin = open_at(&directory.0, member_name(&paths.records())?, false)?;
+        let records_identity = GenerationFileIdentity::of(&regular(&records)?)?;
+        if GenerationFileIdentity::of(&regular(&records_pin)?)? != records_identity {
+            return Err(GenerationIoError::Changed);
+        }
+        directory.create_child(member_name(&paths.vectors())?, true)?;
+        let mut publication =
+            create_new_file(&directory, member_name(&paths.publication_record())?)?;
+        let bytes = SpacePublicationRecord::new(paths.identity()).to_bytes()?;
+        publication.write_all(&bytes)?;
+        publication.sync_all()?;
+        directory.sync()?;
+        let parents = Parents {
+            stage: stage_parent,
+            final_dir: final_parent,
+        };
+        parents.sync()?;
+        let owner = Self {
+            paths: paths.clone(),
+            directory,
+            parents,
+            records: records_pin,
+            records_identity,
+        };
+        owner.verify_new(&records)?;
+        Ok((owner, records))
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> SpaceIdentity {
+        self.paths.identity()
+    }
+
+    #[must_use]
+    pub fn paths(&self) -> &SpaceGenerationPaths {
+        &self.paths
+    }
+
+    #[must_use]
+    pub fn file_identity(&self) -> GenerationFileIdentity {
+        self.records_identity
+    }
+
+    fn check_current(&self) -> Result<(), GenerationIoError> {
+        let current = Parents::open(&self.paths)?;
+        if current.stage.identity()? != self.parents.stage.identity()?
+            || current.final_dir.identity()? != self.parents.final_dir.identity()?
+        {
+            return Err(GenerationIoError::Changed);
+        }
+        if current
+            .final_dir
+            .optional_child(member_name(self.paths.root())?)?
+            .is_some()
+        {
+            return Err(GenerationIoError::Conflict);
+        }
+        let stage = current
+            .stage
+            .child(member_name(self.paths.staged_root())?)?;
+        if stage.identity()? != self.directory.identity()? {
+            return Err(GenerationIoError::Changed);
+        }
+        let records = open_at(&stage.0, member_name(&self.paths.records())?, false)?;
+        if GenerationFileIdentity::of(&regular(&records)?)? != self.records_identity {
+            return Err(GenerationIoError::Changed);
+        }
+        Ok(())
+    }
+
+    pub fn verify_new(&self, records: &File) -> Result<(), GenerationIoError> {
+        self.check_current()?;
+        let metadata = regular(records)?;
+        if GenerationFileIdentity::of(&metadata)? != self.records_identity {
+            return Err(GenerationIoError::Changed);
+        }
+        if metadata.len() != 0 || regular(&self.records)?.len() != 0 {
+            return Err(GenerationIoError::Changed);
+        }
+        inspect_members(&self.paths, &self.directory, false)?;
+        let mut entries = fs::read_dir(self.directory.anchor())?;
+        // A fresh stage has exactly manifest, records and vectors, with no extras.
+        if entries.nth(3).is_some() {
+            return Err(GenerationIoError::Membership);
+        }
+        let publication = open_at(
+            &self.directory.0,
+            member_name(&self.paths.publication_record())?,
+            false,
+        )?;
+        regular(&publication)?;
+        SpacePublicationRecord::from_reader(publication, self.identity())?;
+        Ok(())
+    }
+
+    /// The initializing engine must be closed before this durability boundary.
+    pub fn sync_and_pin(self) -> Result<PinnedSpaceGeneration, GenerationIoError> {
+        self.check_current()?;
+        self.records.sync_all()?;
+        let pin =
+            PinnedSpaceGeneration::pin(&self.paths, self.directory, Some(self.records_identity))?;
+        pin.sync(&self.paths)?;
+        self.parents.sync()?;
+        Ok(pin)
+    }
+}
+
+fn regular(file: &File) -> Result<Metadata, GenerationIoError> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(GenerationIoError::UnsafeMember);
+    }
+    Ok(metadata)
+}
+
+fn member_name(path: &Path) -> Result<&OsStr, GenerationIoError> {
+    path.file_name().ok_or(GenerationIoError::UnsafeMember)
+}
+
+/// Pins the scope manifest, generation directory and exact records inode.
+/// Keep this owner alive throughout any existing-only engine open through its
+/// descriptor path, and retain the independent Active/key/lifecycle authority.
+#[derive(Debug)]
+pub struct PinnedSpaceGeneration {
+    identity: SpaceIdentity,
+    directory: Directory,
+    publication: File,
+    records: File,
+    file_identity: GenerationFileIdentity,
+}
+
+impl PinnedSpaceGeneration {
+    pub fn open_staged(paths: &SpaceGenerationPaths) -> Result<Self, GenerationIoError> {
+        let parents = Parents::open(paths)?;
+        let (stage, final_dir) = parents.locations(paths)?;
+        match (stage, final_dir) {
+            (Some(stage), None) => Self::pin(paths, stage, None),
+            (None, None) | (None, Some(_)) => Err(GenerationIoError::Missing),
+            (Some(_), Some(_)) => Err(GenerationIoError::Conflict),
+        }
+    }
+
+    pub fn open_published(
+        paths: &SpaceGenerationPaths,
+        expected: GenerationFileIdentity,
+    ) -> Result<Self, GenerationIoError> {
+        let parents = Parents::open(paths)?;
+        let (stage, final_dir) = parents.locations(paths)?;
+        match (stage, final_dir) {
+            (None, Some(final_dir)) => Self::pin(paths, final_dir, Some(expected)),
+            (Some(_), Some(_)) => Err(GenerationIoError::Conflict),
+            _ => Err(GenerationIoError::Missing),
+        }
+    }
+
+    fn pin(
+        paths: &SpaceGenerationPaths,
+        directory: Directory,
+        expected: Option<GenerationFileIdentity>,
+    ) -> Result<Self, GenerationIoError> {
+        inspect_members(paths, &directory, false)?;
+        let publication = open_at(
+            &directory.0,
+            member_name(&paths.publication_record())?,
+            false,
+        )?;
+        regular(&publication)?;
+        SpacePublicationRecord::from_reader(&publication, paths.identity())?;
+        let records = open_at(&directory.0, member_name(&paths.records())?, false)?;
+        let metadata = regular(&records)?;
+        if metadata.len() == 0 {
+            return Err(GenerationIoError::EmptyRecords);
+        }
+        let file_identity = GenerationFileIdentity::of(&metadata)?;
+        if expected.is_some_and(|expected| expected != file_identity) {
+            return Err(GenerationIoError::Changed);
+        }
+        inspect_members(paths, &directory, false)?;
+        Ok(Self {
+            identity: paths.identity(),
+            directory,
+            publication,
+            records,
+            file_identity,
+        })
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+
+    #[must_use]
+    pub fn file_identity(&self) -> GenerationFileIdentity {
+        self.file_identity
+    }
+
+    #[must_use]
+    pub fn records_file(&self) -> &File {
+        &self.records
+    }
+
+    /// This kernel descriptor path is usable only while this pin is alive.
+    #[must_use]
+    pub fn records_path(&self) -> PathBuf {
+        descriptor_path(&self.records)
+    }
+
+    fn sync(&self, paths: &SpaceGenerationPaths) -> Result<(), GenerationIoError> {
+        self.records.sync_all()?;
+        self.publication.sync_all()?;
+        inspect_members(paths, &self.directory, true)?;
+        self.directory.sync()
+    }
+}
+
+fn inspect_members(
+    paths: &SpaceGenerationPaths,
+    directory: &Directory,
+    sync: bool,
+) -> Result<(), GenerationIoError> {
+    let publication = paths.publication_record();
+    let records = paths.records();
+    let tip = paths.tip();
+    let vectors = paths.vectors();
+    let derived = paths.derived();
+    let mut required = [false; 3];
+    // /proc/self/fd resolves the held directory descriptor, never an input path.
+    for (count, entry) in fs::read_dir(directory.anchor())?.enumerate() {
+        if count >= MAX_MEMBERS {
+            return Err(GenerationIoError::Membership);
+        }
+        let name = entry?.file_name();
+        let is_directory = if name == member_name(&vectors)? {
+            required[2] = true;
+            true
+        } else if name == member_name(&derived)? {
+            true
+        } else if name == member_name(&publication)? {
+            required[0] = true;
+            false
+        } else if name == member_name(&records)? {
+            required[1] = true;
+            false
+        } else if name == member_name(&tip)? {
+            false
+        } else {
+            return Err(GenerationIoError::Membership);
+        };
+        let file = open_at(&directory.0, &name, is_directory)?;
+        if !is_directory {
+            regular(&file)?;
+        }
+        if sync {
+            file.sync_all()?;
+        }
+    }
+    if required.iter().all(|found| *found) {
+        Ok(())
+    } else {
+        Err(GenerationIoError::Missing)
+    }
+}
+
+#[derive(Debug)]
+struct Parents {
+    stage: Directory,
+    final_dir: Directory,
+}
+
+impl Parents {
+    fn open(paths: &SpaceGenerationPaths) -> Result<Self, GenerationIoError> {
+        Ok(Self {
+            stage: Directory::open_path(
+                paths
+                    .staged_root()
+                    .parent()
+                    .ok_or(GenerationIoError::UnsafeMember)?,
+            )?,
+            final_dir: Directory::open_path(
+                paths
+                    .root()
+                    .parent()
+                    .ok_or(GenerationIoError::UnsafeMember)?,
+            )?,
+        })
+    }
+
+    fn locations(
+        &self,
+        paths: &SpaceGenerationPaths,
+    ) -> Result<(Option<Directory>, Option<Directory>), GenerationIoError> {
+        Ok((
+            self.stage
+                .optional_child(member_name(paths.staged_root())?)?,
+            self.final_dir.optional_child(member_name(paths.root())?)?,
+        ))
+    }
+
+    fn sync(&self) -> Result<(), GenerationIoError> {
+        self.stage.sync()?;
+        self.final_dir.sync()
+    }
+}
+
+#[derive(Debug)]
+pub enum GenerationPublication {
+    Published(PinnedSpaceGeneration),
+    AlreadyPublished(PinnedSpaceGeneration),
+}
+
+/// Publish only the prepared inode under exclusive generation lifecycle authority.
+/// Existing destinations are never replaced; errors never remove either artifact.
+pub fn publish_space_generation(
+    paths: &SpaceGenerationPaths,
+    expected: GenerationFileIdentity,
+) -> Result<GenerationPublication, GenerationIoError> {
+    let parents = Parents::open(paths)?;
+    let (stage, final_dir) = parents.locations(paths)?;
+    let stage = match (stage, final_dir) {
+        (Some(_), Some(_)) => return Err(GenerationIoError::Conflict),
+        (None, None) => return Err(GenerationIoError::Missing),
+        (None, Some(final_dir)) => {
+            let pin = PinnedSpaceGeneration::pin(paths, final_dir, Some(expected))?;
+            pin.sync(paths)?;
+            parents.sync()?;
+            return Ok(GenerationPublication::AlreadyPublished(pin));
+        }
+        (Some(stage), None) => PinnedSpaceGeneration::pin(paths, stage, Some(expected))?,
+    };
+    stage.sync(paths)?;
+    parents.sync()?;
+    let current = parents.stage.child(member_name(paths.staged_root())?)?;
+    if current.identity()? != stage.directory.identity()? {
+        return Err(GenerationIoError::Changed);
+    }
+    let checked = PinnedSpaceGeneration::pin(paths, current, Some(expected))?;
+    if GenerationFileIdentity::of(&checked.publication.metadata()?)?
+        != GenerationFileIdentity::of(&stage.publication.metadata()?)?
+    {
+        return Err(GenerationIoError::Changed);
+    }
+    rename_no_replace(
+        &parents.stage,
+        member_name(paths.staged_root())?,
+        &parents.final_dir,
+        member_name(paths.root())?,
+    )?;
+    let finish = || {
+        let final_dir = parents.final_dir.child(member_name(paths.root())?)?;
+        if final_dir.identity()? != stage.directory.identity()? {
+            return Err(GenerationIoError::Changed);
+        }
+        let pin = PinnedSpaceGeneration::pin(paths, final_dir, Some(expected))?;
+        if GenerationFileIdentity::of(&pin.publication.metadata()?)?
+            != GenerationFileIdentity::of(&stage.publication.metadata()?)?
+        {
+            return Err(GenerationIoError::Changed);
+        }
+        pin.sync(paths)?;
+        parents.sync()?;
+        Ok(GenerationPublication::Published(pin))
+    };
+    finish().map_err(|cause| GenerationIoError::PublishedUncertain(Box::new(cause)))
+}
+
+fn rename_no_replace(
+    source: &Directory,
+    source_name: &OsStr,
+    destination: &Directory,
+    destination_name: &OsStr,
+) -> Result<(), GenerationIoError> {
+    let source_name = c_name(source_name)?;
+    let destination_name = c_name(destination_name)?;
+    // SAFETY: both directory descriptors and single-component C strings live
+    // through the syscall. RENAME_NOREPLACE cannot overwrite an existing name.
+    let result = unsafe {
+        libc::renameat2(
+            source.0.as_raw_fd(),
+            source_name.as_ptr(),
+            destination.0.as_raw_fd(),
+            destination_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if matches!(error.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY)) {
+        Err(GenerationIoError::Conflict)
+    } else {
+        Err(error.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NamespacePaths, NamespaceUuid};
+    use brain_core::SpaceId;
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use uuid::Uuid;
+
+    fn paths(root: &Path, namespace: u8, generation: u8) -> SpaceGenerationPaths {
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::from_bytes([namespace; 16]),
+            SpaceId(Uuid::from_bytes([2; 16])),
+            Uuid::from_bytes([generation; 16]),
+        )
+        .unwrap();
+        SpaceGenerationPaths::new(
+            root,
+            &NamespacePaths::at(root, identity.namespace()),
+            identity,
+        )
+        .unwrap()
+    }
+
+    fn staged(paths: &SpaceGenerationPaths) -> GenerationFileIdentity {
+        fs::create_dir_all(paths.staged_vectors()).unwrap();
+        fs::create_dir_all(paths.root().parent().unwrap()).unwrap();
+        fs::write(paths.staged_records(), b"original prepared records").unwrap();
+        fs::write(
+            paths.staged_publication_record(),
+            SpacePublicationRecord::new(paths.identity())
+                .to_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        PinnedSpaceGeneration::open_staged(paths)
+            .unwrap()
+            .file_identity()
+    }
+
+    fn bytes(file: &File) -> Vec<u8> {
+        let mut result = Vec::new();
+        File::open(descriptor_path(file))
+            .unwrap()
+            .read_to_end(&mut result)
+            .unwrap();
+        result
+    }
+
+    #[test]
+    fn staged_publication_pins_the_same_file_and_reopens_the_final_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path(), 1, 3);
+        let expected = staged(&paths);
+        let pin = match publish_space_generation(&paths, expected).unwrap() {
+            GenerationPublication::Published(pin) => pin,
+            _ => panic!("fresh stage"),
+        };
+        assert_eq!(pin.identity(), paths.identity());
+        assert_eq!(pin.file_identity(), expected);
+        assert_eq!(bytes(pin.records_file()), b"original prepared records");
+        assert!(!paths.staged_root().exists());
+        let final_pin = PinnedSpaceGeneration::open_published(&paths, expected).unwrap();
+        assert_eq!(final_pin.file_identity(), expected);
+        assert_eq!(
+            fs::read(final_pin.records_path()).unwrap(),
+            b"original prepared records"
+        );
+        assert!(matches!(
+            publish_space_generation(&paths, expected).unwrap(),
+            GenerationPublication::AlreadyPublished(_)
+        ));
+    }
+
+    #[test]
+    fn interrupted_rename_is_verified_final_and_neither_location_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let projected = paths(dir.path(), 1, 3);
+        let expected = staged(&projected);
+        fs::rename(projected.staged_root(), projected.root()).unwrap();
+        assert!(matches!(
+            publish_space_generation(&projected, expected).unwrap(),
+            GenerationPublication::AlreadyPublished(_)
+        ));
+        let absent = paths(dir.path(), 1, 4);
+        assert!(matches!(
+            publish_space_generation(&absent, expected),
+            Err(GenerationIoError::Missing)
+        ));
+    }
+
+    #[test]
+    fn both_locations_conflict_without_modifying_either_or_a_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = paths(dir.path(), 1, 3);
+        let sibling = paths(dir.path(), 4, 3);
+        let expected = staged(&one);
+        staged(&sibling);
+        fs::create_dir(one.root()).unwrap();
+        fs::write(one.root().join("foreign"), b"destination bytes").unwrap();
+        assert!(matches!(
+            publish_space_generation(&one, expected),
+            Err(GenerationIoError::Conflict)
+        ));
+        assert_eq!(
+            fs::read(one.root().join("foreign")).unwrap(),
+            b"destination bytes"
+        );
+        assert_eq!(
+            fs::read(one.staged_records()).unwrap(),
+            b"original prepared records"
+        );
+        assert_eq!(
+            fs::read(sibling.staged_records()).unwrap(),
+            b"original prepared records"
+        );
+    }
+
+    #[test]
+    fn no_replace_syscall_refuses_even_an_empty_concurrent_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("source")).unwrap();
+        fs::create_dir(dir.path().join("destination")).unwrap();
+        fs::write(dir.path().join("source/retained"), b"source bytes").unwrap();
+        let parent = Directory::open_path(dir.path()).unwrap();
+        assert!(matches!(
+            rename_no_replace(
+                &parent,
+                OsStr::new("source"),
+                &parent,
+                OsStr::new("destination")
+            ),
+            Err(GenerationIoError::Conflict)
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("source/retained")).unwrap(),
+            b"source bytes"
+        );
+        assert!(dir.path().join("destination").is_dir());
+    }
+
+    #[test]
+    fn record_replacement_before_publication_or_final_open_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path(), 1, 3);
+        let expected = staged(&paths);
+        let retained = dir.path().join("retained");
+        fs::rename(paths.staged_records(), &retained).unwrap();
+        fs::write(paths.staged_records(), b"replacement bytes").unwrap();
+        assert!(matches!(
+            publish_space_generation(&paths, expected),
+            Err(GenerationIoError::Changed)
+        ));
+        assert!(!paths.root().exists());
+        assert_eq!(fs::read(&retained).unwrap(), b"original prepared records");
+        assert_eq!(
+            fs::read(paths.staged_records()).unwrap(),
+            b"replacement bytes"
+        );
+        fs::rename(paths.staged_root(), paths.root()).unwrap();
+        assert!(matches!(
+            PinnedSpaceGeneration::open_published(&paths, expected),
+            Err(GenerationIoError::Changed)
+        ));
+        assert_eq!(fs::read(paths.records()).unwrap(), b"replacement bytes");
+    }
+
+    #[test]
+    fn descriptor_handoff_stays_on_the_opened_inode_after_path_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path(), 1, 3);
+        let expected = staged(&paths);
+        publish_space_generation(&paths, expected).unwrap();
+        let pin = PinnedSpaceGeneration::open_published(&paths, expected).unwrap();
+        fs::rename(paths.records(), dir.path().join("retained")).unwrap();
+        fs::write(paths.records(), b"foreign replacement").unwrap();
+        assert_eq!(
+            fs::read(pin.records_path()).unwrap(),
+            b"original prepared records"
+        );
+        assert_eq!(bytes(pin.records_file()), b"original prepared records");
+        assert_eq!(fs::read(paths.records()).unwrap(), b"foreign replacement");
+        assert!(matches!(
+            PinnedSpaceGeneration::open_published(&paths, expected),
+            Err(GenerationIoError::Changed)
+        ));
+    }
+
+    #[test]
+    fn missing_empty_or_linked_records_refuse_without_initializing() {
+        for kind in ["missing", "empty", "symlink", "hardlink", "directory"] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = paths(dir.path(), 1, 3);
+            let expected = staged(&paths);
+            match kind {
+                "hardlink" => {
+                    fs::hard_link(paths.staged_records(), dir.path().join("alias")).unwrap()
+                }
+                "empty" => fs::write(paths.staged_records(), b"").unwrap(),
+                _ => {
+                    fs::remove_file(paths.staged_records()).unwrap();
+                    if kind == "symlink" {
+                        let outside = dir.path().join("outside");
+                        fs::write(&outside, b"outside bytes").unwrap();
+                        symlink(outside, paths.staged_records()).unwrap();
+                    } else if kind == "directory" {
+                        fs::create_dir(paths.staged_records()).unwrap();
+                    }
+                }
+            }
+            assert!(
+                publish_space_generation(&paths, expected).is_err(),
+                "{kind}"
+            );
+            assert!(!paths.root().exists());
+            assert!(paths.staged_root().exists());
+            if kind == "missing" {
+                assert!(!paths.staged_records().exists());
+            }
+            if kind == "symlink" {
+                assert_eq!(
+                    fs::read(dir.path().join("outside")).unwrap(),
+                    b"outside bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_manifest_and_unsafe_ancestry_refuse_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = paths(dir.path(), 1, 3);
+        let expected = staged(&one);
+        let foreign = paths(dir.path(), 4, 3);
+        let bytes = SpacePublicationRecord::new(foreign.identity())
+            .to_bytes()
+            .unwrap();
+        fs::write(one.staged_publication_record(), &bytes).unwrap();
+        assert!(matches!(
+            publish_space_generation(&one, expected),
+            Err(GenerationIoError::Publication(
+                SpaceCatalogError::OwnerMismatch
+            ))
+        ));
+        assert_eq!(fs::read(one.staged_publication_record()).unwrap(), bytes);
+        assert!(!one.root().exists());
+        let original = one.namespace_root();
+        let moved = original.with_extension("retained");
+        fs::rename(original, &moved).unwrap();
+        symlink(&moved, original).unwrap();
+        assert!(matches!(
+            publish_space_generation(&one, expected),
+            Err(GenerationIoError::UnsafeMember)
+        ));
+    }
+
+    #[test]
+    fn unexpected_members_and_linked_or_oversized_manifest_are_preserved() {
+        for kind in ["extra", "linked", "oversized"] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = paths(dir.path(), 1, 3);
+            let expected = staged(&paths);
+            match kind {
+                "extra" => fs::write(paths.staged_root().join("foreign"), b"retained").unwrap(),
+                "linked" => {
+                    fs::hard_link(paths.staged_publication_record(), dir.path().join("alias"))
+                        .unwrap()
+                }
+                _ => fs::write(paths.staged_publication_record(), vec![b' '; 1025]).unwrap(),
+            }
+            assert!(publish_space_generation(&paths, expected).is_err());
+            assert!(!paths.root().exists());
+            assert!(paths.staged_publication_record().exists());
+        }
+    }
+}

@@ -54,16 +54,25 @@ pub mod layout;
 pub mod namespace_catalog;
 pub mod recovery;
 pub mod reflink;
+mod space_catalog;
+mod space_generation_io;
+mod space_stage;
 pub mod wal;
 
 pub use layout::{
     ensure_dirs, ensure_namespace_dirs_at, wal_segment_stats, NamespacePaths, ShardPaths,
-    NAMESPACE_CATALOG_FILE, NS_DIR,
+    SpaceGenerationPaths, SpaceIdentity, SpaceLayoutError, NAMESPACE_CATALOG_FILE, NS_DIR,
 };
 pub use namespace_catalog::{
     load_catalog, NamespaceCatalog, NamespaceCatalogEntry, NamespaceCatalogError, NamespaceUuid,
 };
 pub use reflink::reflink_or_copy;
+pub use space_catalog::{SpaceCatalogError, SpacePublication, SpacePublicationRecord};
+pub use space_generation_io::{
+    publish_space_generation, GenerationFileIdentity, GenerationIoError, GenerationPublication,
+    PinnedSpaceGeneration,
+};
+pub use space_stage::{NewSpaceRecords, NewSpaceStage, SpaceStage};
 
 /// Slot size in bytes: one vector at the width this build addresses,
 /// followed by the slot's metadata block.
