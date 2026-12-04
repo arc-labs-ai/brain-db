@@ -7,6 +7,7 @@ use brain_metadata::entity::ops::{
 use brain_metadata::statement::statement_get;
 use brain_metadata::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
 use brain_metadata::{EntityKeys, RowScope};
+use redb::ReadableTable;
 
 use crate::plan::common::SessionScope;
 

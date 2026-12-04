@@ -60,6 +60,7 @@
 //! admits every session; the anchor is admitted whatever its session and is
 //! never emitted.
 //!
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -574,20 +575,21 @@ fn node_admitted(
             let entities = rtxn.open_table(ENTITIES_TABLE).map_err(|err| {
                 GraphError::IndexUnavailable(format!("open entities table: {err}"))
             })?;
-            Ok(entities
+            let admitted = entities
                 .get(&e.to_bytes())
                 .map_err(|err| GraphError::IndexUnavailable(format!("entities.get: {err}")))?
                 .map(|g| {
                     let m = g.value();
                     scope.admits(m.namespace_id, &m.space_id_bytes, mode)
                 })
-                .unwrap_or(false))
+                .unwrap_or(false);
+            Ok(admitted)
         }
         NodeRef::Memory(m) => {
             let memories = rtxn.open_table(MEMORIES_TABLE).map_err(|err| {
                 GraphError::IndexUnavailable(format!("open memories table: {err}"))
             })?;
-            Ok(memories
+            let admitted = memories
                 .get(&m.to_be_bytes())
                 .map_err(|err| GraphError::IndexUnavailable(format!("memories.get: {err}")))?
                 .map(|g| {
@@ -595,7 +597,8 @@ fn node_admitted(
                     scope.admits(r.namespace_id, &r.space_id_bytes, mode)
                         && config.admits_session(r.session_id)
                 })
-                .unwrap_or(false))
+                .unwrap_or(false);
+            Ok(admitted)
         }
     }
 }

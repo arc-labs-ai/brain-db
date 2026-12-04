@@ -74,6 +74,7 @@
 
 use brain_core::MemoryId;
 use brain_crypto::SealedSecret;
+use redb::ReadableTable;
 use zeroize::Zeroizing;
 
 use super::entity_mention::{
@@ -470,7 +471,6 @@ pub fn keying_in_write(
     scope: RowScope,
     id: MemoryId,
 ) -> Result<MemoryKeying, MemoryPayloadError> {
-    use redb::ReadableTable;
     let t = wtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| storage("open MEMORIES", &e))?;
@@ -499,7 +499,6 @@ pub fn keying_of_row_in_write(
     wtxn: &redb::WriteTransaction,
     id: MemoryId,
 ) -> Result<MemoryKeying, MemoryPayloadError> {
-    use redb::ReadableTable;
     let t = wtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| storage("open MEMORIES", &e))?;

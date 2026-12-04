@@ -8,6 +8,7 @@
 //! side). An `arena: Arc<Arena>` field may be added later if a caller
 //! needs raw arena access — current executors don't.
 
+use redb::ReadableTable;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::rc::Rc;
@@ -790,14 +791,12 @@ impl ExecutorContext {
         let Ok(table) = rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE) else {
             return false;
         };
-        match table.get(&id.to_be_bytes()) {
-            Ok(Some(guard)) => {
-                let row = guard.value();
-                row.namespace_id == self.caller_namespace.raw()
-                    && row.space_id_bytes == <[u8; 16]>::from(self.caller_space)
-            }
-            _ => false,
-        }
+        let Ok(Some(guard)) = table.get(&id.to_be_bytes()) else {
+            return false;
+        };
+        let row = guard.value();
+        row.namespace_id == self.caller_namespace.raw()
+            && row.space_id_bytes == <[u8; 16]>::from(self.caller_space)
     }
 }
 

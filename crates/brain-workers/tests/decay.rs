@@ -7,6 +7,7 @@
 //! cap, the sub-threshold skip (no write for negligible change), and
 //! cursor advance/wrap so every row is eventually visited.
 
+use redb::ReadableTable;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;

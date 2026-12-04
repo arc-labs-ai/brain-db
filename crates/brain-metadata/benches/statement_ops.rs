@@ -29,6 +29,7 @@ use brain_metadata::tables::predicate::PREDICATES_TABLE;
 use brain_metadata::DeclScope;
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
+use redb::ReadableTable;
 
 fn bench_scope() -> RowScope {
     RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])

@@ -382,6 +382,7 @@ mod tests {
     use crate::tables::fresh_db;
     use brain_core::MemoryId;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     #[test]
     fn extraction_round_trip() {

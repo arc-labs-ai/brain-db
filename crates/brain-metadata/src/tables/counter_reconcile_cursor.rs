@@ -10,7 +10,7 @@
 //! a new walk. The end of a walk removes the row.
 
 use brain_core::MemoryId;
-use redb::{ReadTransaction, TableDefinition, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 pub const COUNTER_RECONCILE_CURSOR_TABLE: TableDefinition<'static, (), &'static [u8]> =
     TableDefinition::new("counter_reconcile_cursor");
@@ -20,11 +20,12 @@ const FORMAT_VERSION: u8 = 1;
 /// Read the last completed memory. A missing or malformed checkpoint starts a new walk.
 pub fn read(rtxn: &ReadTransaction) -> Result<Option<MemoryId>, redb::Error> {
     let table = rtxn.open_table(COUNTER_RECONCILE_CURSOR_TABLE)?;
-    Ok(table.get(&())?.and_then(|row| {
+    let cursor = table.get(&())?.and_then(|row| {
         let (&version, bytes) = row.value().split_first()?;
         let bytes = bytes.try_into().ok()?;
         (version == FORMAT_VERSION).then(|| MemoryId::from_be_bytes(bytes))
-    }))
+    });
+    Ok(cursor)
 }
 
 /// Checkpoint a completed chunk in its repair transaction. End of walk clears the checkpoint.

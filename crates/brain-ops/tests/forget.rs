@@ -7,6 +7,7 @@
 //! Pre-populates the index via ENCODE through the dispatcher so we
 //! have real memories to forget.
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use tracing::Instrument;

@@ -163,7 +163,8 @@ pub fn api_key_lookup_by_hash(
     key_hash: &[u8; 32],
 ) -> Result<Option<ApiKeyRow>, ApiKeyError> {
     let table = rtxn.open_table(API_KEYS_TABLE)?;
-    Ok(table.get(key_hash)?.map(|g| g.value()))
+    let row = table.get(key_hash)?.map(|g| g.value());
+    Ok(row)
 }
 
 /// Mark a key revoked. Idempotent — calling twice is a no-op. Returns

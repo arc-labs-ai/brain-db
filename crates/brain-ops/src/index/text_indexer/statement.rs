@@ -5,6 +5,7 @@
 //! index. An op is routed to the namespace it names, so a statement's
 //! lexical document is only ever written to its own tenant's index.
 
+use redb::ReadableTable;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

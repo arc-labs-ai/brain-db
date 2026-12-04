@@ -25,6 +25,7 @@ use brain_metadata::tables::contradiction::{
 use brain_metadata::tables::statement::{
     cell_index_bounds, StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_TABLE,
 };
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;

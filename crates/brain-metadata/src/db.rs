@@ -262,7 +262,7 @@ impl MetadataDb {
     /// # Errors
     /// Any redb compaction failure. The store is unchanged when it fails.
     pub fn compact(&mut self) -> Result<bool, MetadataDbError> {
-        Ok(self.db.compact()?)
+        Ok(self.db.compact(redb::CompactionMode::Balanced)?)
     }
 
     /// Attach the retrieval-aid cache that sits beside this store.

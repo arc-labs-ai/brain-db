@@ -715,6 +715,7 @@ mod tests {
     use crate::tables::fresh_db;
     use brain_core::Relation;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     /// Fixed test scope: system namespace + a stable test space.
     fn test_scope() -> RowScope {

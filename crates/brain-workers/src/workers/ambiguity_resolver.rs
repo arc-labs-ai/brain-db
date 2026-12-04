@@ -38,6 +38,7 @@
 //!   `merged_into = Some(_)`), so the worker logs and falls through to
 //!   stamping the status only.
 
+use redb::ReadableTable;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -650,6 +651,7 @@ fn now_unix_nanos() -> u64 {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    use redb::ReadableTable;
     use std::rc::Rc;
     fn __ts() -> brain_metadata::RowScope {
         brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])

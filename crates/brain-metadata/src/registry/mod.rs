@@ -482,8 +482,10 @@ pub fn space_get(
     space_id: [u8; 16],
 ) -> Result<Option<SpaceMetadata>, RegistryError> {
     let t = rtxn.open_table(SPACES_TABLE)?;
-    Ok(t.get(&space_key(namespace_id, space_id))?
-        .map(|g| g.value()))
+    let row = t
+        .get(&space_key(namespace_id, space_id))?
+        .map(|g| g.value());
+    Ok(row)
 }
 
 /// List a namespace's spaces via a single range scan over the namespace
@@ -637,8 +639,10 @@ pub fn session_get(
     session_id: u64,
 ) -> Result<Option<SessionMetadata>, RegistryError> {
     let t = rtxn.open_table(SESSIONS_TABLE)?;
-    Ok(t.get(&session_key(namespace_id, space_id, session_id))?
-        .map(|g| g.value()))
+    let row = t
+        .get(&session_key(namespace_id, space_id, session_id))?
+        .map(|g| g.value());
+    Ok(row)
 }
 
 /// List one `(namespace, space)`'s sessions newest-first via a reverse range

@@ -1055,6 +1055,7 @@ mod tests {
     use crate::tables::fresh_db;
     use brain_core::{EntityId, MemoryId, SessionId};
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     fn sample_evidence_entry(byte: u8, confidence_milli: u16) -> EvidenceEntry {
         EvidenceEntry {

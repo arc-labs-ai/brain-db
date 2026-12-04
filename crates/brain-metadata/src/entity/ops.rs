@@ -592,7 +592,8 @@ pub fn entity_identity_get(
     id: EntityId,
 ) -> Result<Option<EntityMetadata>, EntityOpError> {
     let t = rtxn.open_table(ENTITIES_TABLE)?;
-    Ok(t.get(&id.to_bytes())?.map(|g| g.value()))
+    let row = t.get(&id.to_bytes())?.map(|g| g.value());
+    Ok(row)
 }
 
 /// Fetch an entity by id, rendered by its earliest surviving mention.

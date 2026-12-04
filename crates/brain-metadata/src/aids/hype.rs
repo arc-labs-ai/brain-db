@@ -209,8 +209,10 @@ pub fn hype_generation_get(
     memory_id: MemoryId,
 ) -> Result<Option<HypeGeneration>, HypeOpError> {
     let t = rtxn.inner().open_table(HYPE_GENERATION_TABLE)?;
-    Ok(t.get(&memory_id.to_be_bytes())?
-        .map(|g| HypeGeneration::from_bytes(&g.value())))
+    let generation = t
+        .get(&memory_id.to_be_bytes())?
+        .map(|g| HypeGeneration::from_bytes(&g.value()));
+    Ok(generation)
 }
 
 /// Record what produced `memory_id`'s current HyPE questions.

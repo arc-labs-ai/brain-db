@@ -1449,6 +1449,7 @@ impl MetadataDb {
 mod tests {
     use crate::tables::scope::DeclScope;
     use brain_core::{Entity, EntityId, EntityType};
+    use redb::ReadableTable;
     use tempfile::TempDir;
 
     use super::{entity_rejection_is_replayable, EntityOpError, MetadataSinkError};

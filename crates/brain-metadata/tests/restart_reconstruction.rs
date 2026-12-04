@@ -1718,7 +1718,8 @@ fn a_replayed_memorys_extraction_queue_entry_is_readable_after_restart() {
     let queued = |db: &MetadataDb| -> bool {
         let rtxn = db.read_txn().expect("read txn");
         let t = rtxn.open_table(EXTRACTION_QUEUE_TABLE).expect("queue");
-        t.get(&id.to_be_bytes()).expect("get").is_some()
+        let hit = t.get(&id.to_be_bytes()).expect("get");
+        hit.is_some()
     };
 
     let db = env.open();

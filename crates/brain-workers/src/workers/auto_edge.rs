@@ -42,6 +42,7 @@
 //! drain produces zero edges instead of pointing into a tombstoned
 //! source.
 
+use redb::ReadableTable;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;

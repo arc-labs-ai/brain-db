@@ -821,7 +821,8 @@ mod tests {
     fn read_session(metadata: &MetadataDb, key: [u8; 28]) -> SessionMetadata {
         let txn = metadata.read_txn().unwrap();
         let table = txn.open_table(SESSIONS_TABLE).unwrap();
-        table.get(key).unwrap().unwrap().value()
+        let guard = table.get(key).unwrap().unwrap();
+        guard.value()
     }
 
     #[test]

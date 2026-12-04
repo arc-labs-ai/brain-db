@@ -16,6 +16,7 @@ use brain_core::MemoryId;
 use brain_metadata::tables::memory::{
     space_timeline_prefix_space, MEMORIES_BY_SPACE_TIMELINE_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
+use redb::ReadableTable;
 
 /// Map a writer error to an `OpError`.
 pub(super) fn writer_err(e: brain_planner::WriterError) -> OpError {
@@ -57,7 +58,7 @@ pub(super) async fn tombstone_space_memories(
             .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
             .map_err(|e| OpError::Internal(format!("open timeline: {e}")))?;
         for entry in t
-            .range::<&[u8]>((&start[..])..=(&end[..]))
+            .range((&start[..])..=(&end[..]))
             .map_err(|e| OpError::Internal(format!("timeline range: {e}")))?
         {
             let (k, _) = entry.map_err(|e| OpError::Internal(format!("timeline row: {e}")))?;

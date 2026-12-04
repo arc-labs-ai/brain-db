@@ -12,6 +12,7 @@
 //! the buffer, return a preview response. Writes happen at TXN_COMMIT.
 
 use crate::clock::now_unix_nanos;
+use redb::ReadableTable;
 use std::time::{Duration, Instant};
 
 use brain_core::{MemoryId, MemoryKind, Salience, SessionId};

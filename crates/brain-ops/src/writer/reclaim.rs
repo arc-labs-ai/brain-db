@@ -1,5 +1,6 @@
 //! WAL-first grace-expiry reclamation and exclusion against Restore/Forget.
 
+use redb::ReadableTable;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -158,6 +159,7 @@ mod tests {
     use brain_core::{MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
     use brain_metadata::{tables::memory::MemoryMetadata, MetadataDb};
     use brain_storage::recovery::MetadataSink;
+    use redb::ReadableTable;
     use std::sync::Arc;
     use std::time::Duration;
 

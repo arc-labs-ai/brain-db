@@ -15,6 +15,7 @@
 //!    edge-weight and salience).
 //! 4. **Truncate** to `scoring.top_n` and return.
 
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
