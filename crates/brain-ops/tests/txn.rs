@@ -128,9 +128,9 @@ fn build_fixture_with_index(shared: SharedHnsw, hnsw_writer: Writer) -> Fixture 
         metadata.clone(),
         tempdir.path(),
     );
-    let mut ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
     let clock = TestClock::new();
-    ctx.txn_store = Arc::new(brain_ops::TxnStore::with_clock(clock.clone()));
+    let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path())
+        .with_txn_store(Arc::new(brain_ops::TxnStore::with_clock(clock.clone())));
     Fixture {
         ctx,
         _tempdir: tempdir,

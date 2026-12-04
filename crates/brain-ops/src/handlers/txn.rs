@@ -291,7 +291,10 @@ const MAX_TXN_ENTRIES: usize = 4096;
 
 /// A bounded transaction store with monotonic idle and replay deadlines.
 /// Terminal responses are retained for 30 seconds, or until evicted to admit
-/// a new transaction at capacity. Operations on an evicted ID return `TxnNotFound`.
+/// a new transaction at capacity. Operations that require an existing
+/// transaction (in-transaction reads and writes, TXN_COMMIT, TXN_ABORT) return
+/// `TxnNotFound` for an evicted ID; TXN_BEGIN with that ID admits a new
+/// transaction.
 pub struct TxnStore {
     entries: Mutex<TxnEntries>,
     clock: Arc<dyn TxnClock>,
@@ -383,7 +386,7 @@ mod entries {
             id: TxnId,
             connection_id: [u8; 16],
             now: Instant,
-            started_at_unix_nanos: u64,
+            started_at_unix_nanos: impl FnOnce() -> u64,
             timeout_seconds: u32,
             delegated: impl FnOnce() -> Option<DelegatedIdentity>,
         ) -> Result<Admission, OpError> {
@@ -399,6 +402,7 @@ mod entries {
             } else {
                 None
             };
+            let started_at_unix_nanos = started_at_unix_nanos();
             let entry = TxnEntry::begin(
                 now,
                 started_at_unix_nanos,
@@ -719,7 +723,7 @@ impl TxnStore {
                 txn_id,
                 connection_id,
                 now,
-                self.clock.unix_nanos(),
+                || self.clock.unix_nanos(),
                 timeout_seconds,
                 delegated,
             )
@@ -1141,6 +1145,7 @@ mod tests {
     struct TestClock {
         now: Mutex<Instant>,
         unix: std::sync::atomic::AtomicU64,
+        unix_reads: std::sync::atomic::AtomicU64,
     }
 
     impl TestClock {
@@ -1148,7 +1153,12 @@ mod tests {
             Arc::new(Self {
                 now: Mutex::new(Instant::now()),
                 unix: std::sync::atomic::AtomicU64::new(1_000_000_000_000),
+                unix_reads: std::sync::atomic::AtomicU64::new(0),
             })
+        }
+
+        fn unix_reads(&self) -> u64 {
+            self.unix_reads.load(std::sync::atomic::Ordering::Relaxed)
         }
 
         fn advance(&self, by: Duration) {
@@ -1165,14 +1175,16 @@ mod tests {
             *self.now.lock()
         }
         fn unix_nanos(&self) -> u64 {
+            self.unix_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.unix.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
 
     fn clock_context() -> (tempfile::TempDir, OpsContext, Arc<TestClock>) {
-        let (dir, mut ctx) = txn_test_context();
         let clock = TestClock::new();
-        ctx.txn_store = Arc::new(TxnStore::with_clock(clock.clone()));
+        let (dir, ctx) = txn_test_context();
+        let ctx = ctx.with_txn_store(Arc::new(TxnStore::with_clock(clock.clone())));
         (dir, ctx, clock)
     }
 
@@ -1852,6 +1864,49 @@ mod tests {
                 store.entries.lock().sizes(),
                 (MAX_TXN_ENTRIES, MAX_TXN_ENTRIES, 0)
             );
+        });
+    }
+
+    #[test]
+    fn txn_begin_samples_unix_time_only_on_admission() {
+        run_in_glommio(|| async {
+            let (_dir, ctx, clock) = clock_context();
+            let store = &*ctx.txn_store;
+            let first_id = [0; 16];
+            let fresh_id = [255; 16];
+            let begin = |txn_id| TxnBeginRequest {
+                timeout_seconds: MAX_TIMEOUT_SECONDS,
+                ..test_begin_request(txn_id)
+            };
+
+            clock.set_unix(7_000);
+            assert_eq!(clock.unix_reads(), 0);
+            let first = handle_txn_begin(begin(first_id), [0; 16], &ctx)
+                .await
+                .unwrap();
+            assert_eq!(first.started_at_unix_nanos, 7_000);
+            assert_eq!(clock.unix_reads(), 1);
+
+            clock.set_unix(9_000);
+            let replay = handle_txn_begin(begin(first_id), [0; 16], &ctx)
+                .await
+                .unwrap();
+            assert_eq!(replay.started_at_unix_nanos, 7_000);
+            assert_eq!(clock.unix_reads(), 1);
+
+            for i in 1..MAX_TXN_ENTRIES {
+                handle_txn_begin(begin((i as u128).to_be_bytes()), [0; 16], &ctx)
+                    .await
+                    .unwrap();
+            }
+            let reads = clock.unix_reads();
+            assert_eq!(reads, MAX_TXN_ENTRIES as u64);
+            let Err(error) = handle_txn_begin(begin(fresh_id), [0; 16], &ctx).await else {
+                panic!("all-live store must reject fresh BEGIN");
+            };
+            assert!(matches!(error, OpError::TxnStoreFull));
+            assert_eq!(clock.unix_reads(), reads);
+            assert!(store.entries.lock().get(&fresh_id).is_none());
         });
     }
 }
