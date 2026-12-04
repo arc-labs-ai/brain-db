@@ -1,6 +1,13 @@
 //! Shared query-string parsers for admin handlers: `?shard=N`
 //! (required and optional forms), `?key=…` and `?value=…`.
 
+use std::ops::Range;
+
+use brain_http::body::ResponseBody;
+use http::{Response, StatusCode};
+
+use super::util::error_response;
+
 /// Parse `?shard=N` from a URI query string. Returns `0` when the
 /// query is empty or has no `shard=` parameter, for handlers that
 /// always target a specific shard (snapshot, rebuild, debug-snapshot).
@@ -19,8 +26,7 @@ pub fn shard_required(query: &str) -> Result<usize, String> {
 }
 
 /// Parse `?shard=N` returning `None` when the query is empty or has
-/// no `shard=` parameter. Used by handlers that filter optionally
-/// (worker list).
+/// no `shard=` parameter.
 pub fn shard_optional(query: &str) -> Result<Option<usize>, String> {
     if query.is_empty() {
         return Ok(None);
@@ -34,6 +40,27 @@ pub fn shard_optional(query: &str) -> Result<Option<usize>, String> {
         }
     }
     Ok(None)
+}
+
+#[derive(Debug)]
+pub struct ShardOutOfRange;
+
+impl ShardOutOfRange {
+    pub fn into_response(self) -> Response<ResponseBody> {
+        error_response(StatusCode::NOT_FOUND, "shard out of range\n")
+    }
+}
+
+/// Select one loaded shard or every shard when the filter is absent.
+pub fn shard_range(
+    filter: Option<usize>,
+    shard_count: usize,
+) -> Result<Range<usize>, ShardOutOfRange> {
+    match filter {
+        Some(id) if id >= shard_count => Err(ShardOutOfRange),
+        Some(id) => Ok(id..id + 1),
+        None => Ok(0..shard_count),
+    }
 }
 
 /// Parse `?key=dotted.path` returning `None` if absent or empty.
@@ -108,6 +135,19 @@ mod tests {
     #[test]
     fn shard_optional_rejects_garbage() {
         assert!(shard_optional("shard=abc").is_err());
+    }
+
+    #[test]
+    fn selects_only_existing_shards() {
+        let select = |query| shard_range(shard_optional(query).unwrap(), 4);
+
+        assert_eq!(select("").unwrap(), 0..4);
+        assert_eq!(select("shard=0").unwrap(), 0..1);
+        assert_eq!(select("shard=3").unwrap(), 3..4);
+        for query in ["shard=4", "shard=99"] {
+            let failure = select(query).unwrap_err();
+            assert_eq!(failure.into_response().status(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[test]

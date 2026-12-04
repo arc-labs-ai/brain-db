@@ -1,5 +1,9 @@
 //! `GET /v1/schema/review[?shard=N]` — the predicate review queue.
 //!
+//! `?shard=<n>` selects one shard and must be below the loaded shard count.
+//! An out-of-range index returns `404` with detail `shard out of range`.
+//! Without the selector, the route queries every shard.
+//!
 //! The names this deployment's corpus COINED that no schema declared.
 //! Brain's predicate vocabulary is open: a coined predicate is interned on
 //! demand (`SchemaOrigin::ImplicitFromWrite`) and its statement is
@@ -37,16 +41,16 @@ pub async fn review(
         Ok(s) => s,
         Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
+    let shard_indices = match query::shard_range(shard_filter, state.shards.len()) {
+        Ok(indices) => indices,
+        Err(failure) => return Ok(failure.into_response()),
+    };
 
     let mut entries: Vec<(usize, String, u64)> = Vec::new();
     let mut shard_errors: Vec<String> = Vec::new();
     let mut attempted: usize = 0;
-    for (idx, shard) in state.shards.iter().enumerate() {
-        if let Some(want) = shard_filter {
-            if idx != want {
-                continue;
-            }
-        }
+    for idx in shard_indices {
+        let shard = &state.shards[idx];
         attempted += 1;
         match shard.predicate_review().await {
             Ok(queue) => entries.extend(queue.into_iter().map(|(q, n)| (idx, q, n))),
