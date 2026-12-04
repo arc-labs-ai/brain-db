@@ -55,7 +55,7 @@ pub async fn set(
     .await
     {
         Ok(key) => key,
-        Err(response) => return Ok(response),
+        Err(failure) => return Ok(failure.into_response()),
     };
 
     let body = serde_json::json!({

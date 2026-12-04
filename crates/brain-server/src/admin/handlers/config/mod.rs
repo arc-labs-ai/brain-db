@@ -28,6 +28,25 @@ pub use set::set;
 
 const EDIT_START_TIMEOUT: Duration = Duration::from_secs(1);
 
+enum EditFailure {
+    Refused(LiveConfigError),
+    NotReady,
+    Failed,
+}
+
+impl EditFailure {
+    fn into_response(self) -> Response<ResponseBody> {
+        match self {
+            Self::Refused(error) => edit_error(error),
+            Self::NotReady => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "config edit worker did not become ready in time",
+            ),
+            Self::Failed => error_response(StatusCode::INTERNAL_SERVER_ERROR, "config edit failed"),
+        }
+    }
+}
+
 /// Walk a serialized config tree by dotted path. Used by
 /// `GET /v1/config?key=...` to scope the response to a subtree.
 fn walk<'a>(root: &'a serde_json::Value, dotted: &str) -> Option<&'a serde_json::Value> {
@@ -41,8 +60,8 @@ fn walk<'a>(root: &'a serde_json::Value, dotted: &str) -> Option<&'a serde_json:
 async fn run_edit<T: Send + 'static>(
     live: &Arc<LiveConfig>,
     apply: impl FnOnce(LiveConfigEdit) -> Result<T, LiveConfigError> + Send + 'static,
-) -> Result<T, Response<ResponseBody>> {
-    let edit = live.try_edit().map_err(edit_error)?;
+) -> Result<T, EditFailure> {
+    let edit = live.try_edit().map_err(EditFailure::Refused)?;
     let deadline = Instant::now() + EDIT_START_TIMEOUT;
     let (ready, worker_ready) = oneshot::channel();
     let (authorize, request_authorization) = oneshot::channel();
@@ -57,18 +76,12 @@ async fn run_edit<T: Send + 'static>(
         matches!(timeout_at(deadline, worker_ready).await, Ok(Ok(()))) && Instant::now() < deadline;
     if !ready_in_time || authorize.send(()).is_err() {
         worker.abort();
-        return Err(error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "config edit worker did not become ready in time",
-        ));
+        return Err(EditFailure::NotReady);
     }
 
     match worker.await {
-        Ok(Some(result)) => result.map_err(edit_error),
-        Ok(None) | Err(_) => Err(error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "config edit failed",
-        )),
+        Ok(Some(result)) => result.map_err(EditFailure::Refused),
+        Ok(None) | Err(_) => Err(EditFailure::Failed),
     }
 }
 
@@ -88,6 +101,25 @@ fn edit_error(error: LiveConfigError) -> Response<ResponseBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_failure_preserves_response_status() {
+        let cases = [
+            (
+                EditFailure::Refused(LiveConfigError::Busy),
+                StatusCode::CONFLICT,
+            ),
+            (
+                EditFailure::Refused(LiveConfigError::InvalidValue("monitoring.logging.level")),
+                StatusCode::BAD_REQUEST,
+            ),
+            (EditFailure::NotReady, StatusCode::SERVICE_UNAVAILABLE),
+            (EditFailure::Failed, StatusCode::INTERNAL_SERVER_ERROR),
+        ];
+        for (failure, status) in cases {
+            assert_eq!(failure.into_response().status(), status);
+        }
+    }
 
     #[test]
     fn walk_steps_segments() {

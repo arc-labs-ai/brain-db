@@ -196,6 +196,9 @@ struct EndpointBody {
     trains_on_prompts: bool,
 }
 
+const HOLD_SET_BY_MAX_BYTES: usize = 256;
+const HOLD_REASON_MAX_BYTES: usize = 4096;
+
 #[derive(Debug, Deserialize)]
 struct HoldBody {
     namespace: String,
@@ -204,6 +207,34 @@ struct HoldBody {
     subject_hex: Option<String>,
     set_by: String,
     reason: String,
+}
+
+impl HoldBody {
+    fn parse(body: &[u8]) -> Result<Self, String> {
+        let parsed: Self = serde_json::from_slice(body).map_err(|_| {
+            "invalid JSON body: expected namespace, space_hex, optional subject_hex, \
+             set_by and reason\n"
+                .to_owned()
+        })?;
+        if parsed.set_by.len() > HOLD_SET_BY_MAX_BYTES {
+            return Err(format!(
+                "set_by must be at most {HOLD_SET_BY_MAX_BYTES} bytes\n"
+            ));
+        }
+        if parsed.reason.len() > HOLD_REASON_MAX_BYTES {
+            return Err(format!(
+                "reason must be at most {HOLD_REASON_MAX_BYTES} bytes\n"
+            ));
+        }
+        if parsed.set_by.is_empty() || parsed.reason.is_empty() {
+            return Err(
+                "a hold with no setter or no obligation records neither of the two things §8 \
+                 requires of it\n"
+                    .into(),
+            );
+        }
+        Ok(parsed)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -508,10 +539,7 @@ pub async fn holds_list(
             })
             .unwrap_or_else(|_| "{}".into()),
         )),
-        Err(e) => Ok(error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("{e}\n"),
-        )),
+        Err(e) => Ok(map_hold_error(e)),
     }
 }
 
@@ -536,10 +564,10 @@ pub async fn hold_set(
         Ok(b) => b,
         Err(e) => return Ok(map_body_error(e)),
     };
-    let parsed: HoldBody = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid JSON body: expected namespace, space_hex, optional subject_hex, set_by and reason\n")) };
-    if parsed.set_by.is_empty() || parsed.reason.is_empty() {
-        return Ok(error_response(StatusCode::BAD_REQUEST, "a hold with no setter or no obligation records neither of the two things §8 requires of it\n"));
-    }
+    let parsed = match HoldBody::parse(&body) {
+        Ok(parsed) => parsed,
+        Err(message) => return Ok(error_response(StatusCode::BAD_REQUEST, &message)),
+    };
     let space = match parse_16(&parsed.space_hex) {
         Ok(v) if v != [0; 16] => v,
         _ => {
@@ -585,10 +613,7 @@ pub async fn hold_set(
             })
             .unwrap(),
         )),
-        Err(e) => Ok(error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("{e}\n"),
-        )),
+        Err(e) => Ok(map_hold_error(e)),
     }
 }
 
@@ -640,10 +665,16 @@ pub async fn hold_release(
             StatusCode::OK,
             serde_json::to_string(&HoldReleaseReply { released }).unwrap(),
         )),
-        Err(e) => Ok(error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("{e}\n"),
-        )),
+        Err(e) => Ok(map_hold_error(e)),
+    }
+}
+
+fn map_hold_error(error: EraseError) -> Response<ResponseBody> {
+    match error {
+        EraseError::UnknownNamespace => {
+            error_response(StatusCode::NOT_FOUND, "unknown namespace\n")
+        }
+        error => error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error}\n")),
     }
 }
 
@@ -738,6 +769,58 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hold_body_json(set_by: &str, reason: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "namespace": "example",
+            "space_hex": hex32(&[1; 16]),
+            "set_by": set_by,
+            "reason": reason,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn hold_set_by_accepts_256_bytes_and_rejects_257() {
+        let at_cap = "é".repeat(128);
+        assert!(HoldBody::parse(&hold_body_json(&at_cap, "litigation")).is_ok());
+        let over_cap = format!("{at_cap}x");
+        let error = HoldBody::parse(&hold_body_json(&over_cap, "litigation")).unwrap_err();
+        assert_eq!(error, "set_by must be at most 256 bytes\n");
+    }
+
+    #[test]
+    fn hold_reason_accepts_4096_bytes_and_rejects_4097() {
+        let at_cap = "é".repeat(2048);
+        assert!(HoldBody::parse(&hold_body_json("operator", &at_cap)).is_ok());
+        let over_cap = format!("{at_cap}x");
+        let error = HoldBody::parse(&hold_body_json("operator", &over_cap)).unwrap_err();
+        assert_eq!(error, "reason must be at most 4096 bytes\n");
+    }
+
+    #[test]
+    fn hold_body_rejects_invalid_json_and_empty_fields() {
+        assert!(HoldBody::parse(b"{").is_err());
+        assert!(HoldBody::parse(&hold_body_json("", "litigation")).is_err());
+        assert!(HoldBody::parse(&hold_body_json("operator", "")).is_err());
+    }
+
+    #[test]
+    fn hold_errors_map_unknown_namespace_to_404_and_failed_to_500() {
+        assert_eq!(
+            map_hold_error(EraseError::UnknownNamespace).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            map_hold_error(EraseError::Failed {
+                stage: "store",
+                detail: "write failed".into(),
+            })
+            .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
     #[test]
     fn a_hold_view_names_the_scope_the_setter_and_the_instant() {
         let h = LegalHold {

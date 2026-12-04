@@ -17,6 +17,7 @@
 //! list. `500` only when every attempted shard errored.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::sync::Arc;
 
 use brain_http::body::ResponseBody;
@@ -37,16 +38,16 @@ pub async fn review(
         Ok(s) => s,
         Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
+    let shard_indices = match shard_indices(shard_filter, state.shards.len()) {
+        Ok(indices) => indices,
+        Err(status) => return Ok(error_response(status, "shard out of range\n")),
+    };
 
     let mut entries: Vec<(usize, String, u64)> = Vec::new();
     let mut shard_errors: Vec<String> = Vec::new();
     let mut attempted: usize = 0;
-    for (idx, shard) in state.shards.iter().enumerate() {
-        if let Some(want) = shard_filter {
-            if idx != want {
-                continue;
-            }
-        }
+    for idx in shard_indices {
+        let shard = &state.shards[idx];
         attempted += 1;
         match shard.predicate_review().await {
             Ok(queue) => entries.extend(queue.into_iter().map(|(q, n)| (idx, q, n))),
@@ -75,6 +76,14 @@ pub async fn review(
         StatusCode::MULTI_STATUS
     };
     Ok(json_response(status, body_json(&entries, &shard_errors)))
+}
+
+fn shard_indices(filter: Option<usize>, shard_count: usize) -> Result<Range<usize>, StatusCode> {
+    match filter {
+        Some(id) if id >= shard_count => Err(StatusCode::NOT_FOUND),
+        Some(id) => Ok(id..id + 1),
+        None => Ok(0..shard_count),
+    }
 }
 
 /// Render the response: a `"candidates"` array and — only on a partial
@@ -133,7 +142,17 @@ fn json_string(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::body_json;
+    use super::{body_json, query, shard_indices, StatusCode};
+
+    #[test]
+    fn selects_only_existing_shards() {
+        let select = |query_str| shard_indices(query::shard_optional(query_str).unwrap(), 4);
+
+        assert_eq!(select("shard=99"), Err(StatusCode::NOT_FOUND));
+        assert_eq!(select("shard=4"), Err(StatusCode::NOT_FOUND));
+        assert_eq!(select("shard=3"), Ok(3..4));
+        assert_eq!(select(""), Ok(0..4));
+    }
 
     #[test]
     fn clean_fanout_has_no_errors_key() {

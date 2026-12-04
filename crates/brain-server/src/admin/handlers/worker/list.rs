@@ -9,6 +9,7 @@
 //! shard errored; a clean fan-out stays `200 OK` with no `errors` key.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::sync::Arc;
 
 use brain_http::body::ResponseBody;
@@ -30,16 +31,16 @@ pub async fn list(
         Ok(s) => s,
         Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
+    let shard_indices = match shard_indices(shard_filter, state.shards.len()) {
+        Ok(indices) => indices,
+        Err(status) => return Ok(error_response(status, "shard out of range\n")),
+    };
 
     let mut workers: Vec<String> = Vec::new();
     let mut shard_errors: Vec<String> = Vec::new();
     let mut attempted: usize = 0;
-    for (idx, shard) in state.shards.iter().enumerate() {
-        if let Some(want) = shard_filter {
-            if idx != want {
-                continue;
-            }
-        }
+    for idx in shard_indices {
+        let shard = &state.shards[idx];
         attempted += 1;
         match shard.scheduler_snapshot().await {
             Ok(mut snaps) => {
@@ -75,6 +76,14 @@ pub async fn list(
     };
     let body = workers_body_json(&workers, &shard_errors);
     Ok(json_response(status, body))
+}
+
+fn shard_indices(filter: Option<usize>, shard_count: usize) -> Result<Range<usize>, StatusCode> {
+    match filter {
+        Some(id) if id >= shard_count => Err(StatusCode::NOT_FOUND),
+        Some(id) => Ok(id..id + 1),
+        None => Ok(0..shard_count),
+    }
 }
 
 /// Render one worker snapshot as a JSON object. `name` is a controlled
@@ -148,6 +157,16 @@ fn json_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_only_existing_shards() {
+        let select = |query_str| shard_indices(query::shard_optional(query_str).unwrap(), 4);
+
+        assert_eq!(select("shard=99"), Err(StatusCode::NOT_FOUND));
+        assert_eq!(select("shard=4"), Err(StatusCode::NOT_FOUND));
+        assert_eq!(select("shard=3"), Ok(3..4));
+        assert_eq!(select(""), Ok(0..4));
+    }
 
     fn sample_snapshot() -> MetricsSnapshot {
         MetricsSnapshot {

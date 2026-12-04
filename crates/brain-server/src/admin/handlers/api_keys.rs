@@ -24,6 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_http::body::{read_to_bytes, ResponseBody, MAX_BODY_BYTES};
 use brain_metadata::api_keys::bits;
+use brain_metadata::namespace::validate_namespace_name;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::{Body, Incoming};
@@ -32,6 +33,9 @@ use serde::{Deserialize, Serialize};
 use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 use crate::auth::hex32;
+
+const API_KEY_SPACE_MAX_BYTES: usize = 256;
+const API_KEY_MAY_ACT_MAX_ENTRIES: usize = 256;
 
 /// JSON body of `POST /v1/api-keys`.
 #[derive(Debug, Deserialize)]
@@ -65,6 +69,32 @@ struct MintBody {
     /// enumerate the namespaces they may act for.
     #[serde(default)]
     service_principal: bool,
+}
+
+impl MintBody {
+    fn parse(body: &[u8]) -> Result<Self, String> {
+        let parsed: Self =
+            serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}\n"))?;
+        validate_namespace_name(&parsed.namespace).map_err(|e| format!("{e}\n"))?;
+        if parsed
+            .space
+            .as_ref()
+            .is_some_and(|space| space.len() > API_KEY_SPACE_MAX_BYTES)
+        {
+            return Err(format!("space exceeds {API_KEY_SPACE_MAX_BYTES} bytes\n"));
+        }
+        if parsed.may_act.len() > API_KEY_MAY_ACT_MAX_ENTRIES {
+            return Err(format!(
+                "may_act exceeds {API_KEY_MAY_ACT_MAX_ENTRIES} entries\n"
+            ));
+        }
+        for (index, entry) in parsed.may_act.iter().enumerate() {
+            if entry != "*" {
+                validate_namespace_name(entry).map_err(|e| format!("may_act[{index}]: {e}\n"))?;
+            }
+        }
+        Ok(parsed)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,24 +191,10 @@ async fn mint(
         Ok(b) => b,
         Err(e) => return Ok(map_body_error(e)),
     };
-    let parsed: MintBody = match serde_json::from_slice(&body) {
+    let parsed = match MintBody::parse(&body) {
         Ok(b) => b,
-        Err(e) => {
-            return Ok(error_response(
-                StatusCode::BAD_REQUEST,
-                &format!("invalid JSON body: {e}\n"),
-            ))
-        }
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
     };
-    // A namespace name rides in request headers and act_as selectors, so a
-    // name those surfaces cannot carry is refused here, where the operator
-    // can act, rather than at the tenant's first call.
-    if let Err(refused) = brain_metadata::namespace::validate_namespace_name(&parsed.namespace) {
-        return Ok(error_response(
-            StatusCode::BAD_REQUEST,
-            &format!("{refused}\n"),
-        ));
-    }
     let org_id = match parsed.org_id_hex.as_deref() {
         Some(s) => match parse_16(s) {
             Ok(b) => b,
@@ -430,6 +446,48 @@ mod tests {
     use std::task::{Context, Poll};
 
     use hyper::body::{Frame, SizeHint};
+
+    #[test]
+    fn mint_space_limit_is_measured_in_bytes() {
+        let space = format!("{}a\0", "é".repeat(127));
+        let mut body = serde_json::json!({
+            "namespace": "acme",
+            "permissions": ["RECALL"],
+            "space": &space,
+        });
+        assert!(MintBody::parse(body.to_string().as_bytes()).is_ok());
+
+        body["space"] = format!("{space}a").into();
+        let err = MintBody::parse(body.to_string().as_bytes()).unwrap_err();
+        assert_eq!(err, "space exceeds 256 bytes\n");
+    }
+
+    #[test]
+    fn mint_may_act_limit_is_measured_in_entries() {
+        let mut body = serde_json::json!({
+            "namespace": "acme",
+            "permissions": ["ACT_AS"],
+            "space": "support",
+            "may_act": vec!["acme"; 256],
+        });
+        assert!(MintBody::parse(body.to_string().as_bytes()).is_ok());
+
+        body["may_act"] = serde_json::json!(vec!["acme"; 257]);
+        let err = MintBody::parse(body.to_string().as_bytes()).unwrap_err();
+        assert_eq!(err, "may_act exceeds 256 entries\n");
+    }
+
+    #[test]
+    fn mint_may_act_rejects_an_invalid_namespace_at_its_index() {
+        let body = serde_json::json!({
+            "namespace": "acme",
+            "permissions": ["ACT_AS"],
+            "space": "support",
+            "may_act": ["acme", "invalid.name"],
+        });
+        let err = MintBody::parse(body.to_string().as_bytes()).unwrap_err();
+        assert!(err.starts_with("may_act[1]: "), "{err}");
+    }
 
     /// A body that lies about being enormous but yields no data. Proves the
     /// bounded reader rejects on the size-hint cheap path — before buffering

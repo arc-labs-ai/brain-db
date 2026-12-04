@@ -25,7 +25,7 @@ pub async fn reload(
     let boot = state.config.clone();
     let report = match run_edit(live, move |edit| edit.reload(&boot)).await {
         Ok(report) => report,
-        Err(response) => return Ok(response),
+        Err(failure) => return Ok(failure.into_response()),
     };
     let body = serde_json::json!({
         "status": if report.is_unchanged() { "unchanged" } else { "reloaded" },
