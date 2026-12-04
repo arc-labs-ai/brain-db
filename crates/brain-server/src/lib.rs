@@ -478,9 +478,11 @@ mod linux_main {
     use std::time::Instant;
 
     use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
+    use brain_workers::LiveWorkerIntervalPublisher;
 
-    use super::config::Config;
+    use super::config::{Config, LiveConfig};
     use crate::bootstrap::signals::{self, BootPhase, BootProgress};
+    use crate::bootstrap::{DependencyActivation, DependencyError, PendingDependencies};
     use crate::connection::{ConnectionLimits, ConnectionListener, Topology};
     use crate::routing::RoutingTable;
     use crate::shard::{spawn_shard, ShardDeps, ShardHandle, ShardJoiner, ShardSpawnConfig};
@@ -490,15 +492,37 @@ mod linux_main {
     pub struct BoundEmbedder {
         /// What every shard embeds through.
         pub dispatcher: Arc<dyn brain_embed::Dispatcher>,
-        /// The space the arena is bound to, measured from the endpoint's own
-        /// rows and recorded in the data directory. Every shard and every
-        /// tenant embedding credential is held to it.
-        pub identity: brain_llm::VectorSpaceIdentity,
+        vector_space: ActiveVectorSpace,
     }
 
-    /// Errors surfaced by [`build_dispatcher`]. Hand-rolled `Display`
-    /// rather than `thiserror` because `main.rs` is a binary and the
-    /// error never crosses a library boundary.
+    impl BoundEmbedder {
+        fn identity(&self) -> &brain_llm::VectorSpaceIdentity {
+            self.vector_space.identity()
+        }
+    }
+
+    /// The bound vector space and its verification status for this boot.
+    enum ActiveVectorSpace {
+        Verified(brain_llm::VectorSpaceIdentity),
+        RecordedUnverified(brain_llm::VectorSpaceIdentity),
+    }
+
+    impl ActiveVectorSpace {
+        fn identity(&self) -> &brain_llm::VectorSpaceIdentity {
+            match self {
+                Self::Verified(identity) | Self::RecordedUnverified(identity) => identity,
+            }
+        }
+
+        fn verification(&self) -> &'static str {
+            match self {
+                Self::Verified(_) => "verified",
+                Self::RecordedUnverified(_) => "recorded_unverified",
+            }
+        }
+    }
+
+    /// Errors surfaced by [`build_dispatcher`].
     #[derive(Debug)]
     pub enum EmbedderInitError {
         /// The hosted embedder's key could not be read from the source the
@@ -518,6 +542,8 @@ mod linux_main {
         /// No boot has bound a vector space and this one measured none.
         VectorSpaceUnmeasured(String),
     }
+
+    impl std::error::Error for EmbedderInitError {}
 
     impl std::fmt::Display for EmbedderInitError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -617,7 +643,7 @@ mod linux_main {
         let probe_started = std::time::Instant::now();
         let verdict = brain_llm::probe_endpoint(&provider, transport.as_ref()).await;
         let probe_ms = probe_started.elapsed().as_millis() as u64;
-        let identity = match verdict {
+        let vector_space = match verdict {
             brain_llm::KeyCheck::Ok(caps) => {
                 let identity = match &recorded {
                     Some(bound_space) => {
@@ -651,7 +677,7 @@ mod linux_main {
                         measured
                     }
                 };
-                identity
+                ActiveVectorSpace::Verified(identity)
             }
             brain_llm::KeyCheck::Inconclusive(detail) => {
                 let Some(bound_space) = recorded else {
@@ -666,7 +692,7 @@ mod linux_main {
                     "the embedding endpoint could not be verified at startup; this deployment \
                      keeps the vector space it is bound to and the first write will find out",
                 );
-                bound_space.identity
+                ActiveVectorSpace::RecordedUnverified(bound_space.identity)
             }
             brain_llm::KeyCheck::Rejected(detail) => {
                 return Err(EmbedderInitError::ProbeRefused(detail))
@@ -678,16 +704,18 @@ mod linux_main {
             base_url = %endpoint.base_url(),
             model = %endpoint.model(),
             dimensions = endpoint.dimensions(),
-            vector_space = %identity,
+            vector_space = %vector_space.identity(),
+            verification = vector_space.verification(),
             first_boot,
             probe_ms,
             billed = true,
             "embedder ready",
         );
-        let api = brain_llm::ApiDispatcher::with_transport(provider, transport, &identity);
+        let api =
+            brain_llm::ApiDispatcher::with_transport(provider, transport, vector_space.identity());
         Ok(BoundEmbedder {
             dispatcher: Arc::new(brain_embed::CachingDispatcher::new(api, cache_bytes)),
-            identity,
+            vector_space,
         })
     }
 
@@ -698,6 +726,18 @@ mod linux_main {
         config_path: std::path::PathBuf,
         boot_started: std::time::Instant,
     ) -> ExitCode {
+        let live_config = match LiveConfig::new(config_path, &cfg, log_handle.clone()) {
+            Ok(controller) => Arc::new(controller),
+            Err(error) => {
+                tracing::error!(%error, "invalid live configuration");
+                return ExitCode::FAILURE;
+            }
+        };
+        let recent_errors = log_handle.recent_errors();
+        if let Err(error) = recent_errors.configure(cfg.storage.shards()) {
+            tracing::error!(%error, "failed to initialize shard error histories");
+            return ExitCode::FAILURE;
+        }
         // Every client request is framed, decrypted and dispatched on this
         // runtime, so it is the one tier on the path of all traffic and the
         // first the resolved table spends the cores the shard executors left
@@ -728,64 +768,58 @@ mod linux_main {
         let tuning = cfg.extractors.classifier.clone();
         let embedder_config = cfg.embedder.clone();
         let data_dir = cfg.storage.data_dir.clone();
-        let models = runtime.block_on(async {
-            let classifier = tokio::task::spawn_blocking(move || load_classifier(&tuning));
-            let embedder = tokio::spawn(async move {
-                build_dispatcher(&embedder_config, &data_dir, embed_cache).await
-            });
-            tokio::select! {
-                biased;
-                () = shutdown.requested() => None,
-                models = async { tokio::join!(embedder, classifier) } => Some(models),
-            }
-        });
-        let Some((embedder, classifier)) = models.filter(|_| !shutdown.is_requested()) else {
-            // A stop request ends the boot without waiting for either model load.
-            runtime.shutdown_background();
-            log_stopped(shutdown.started_at(), progress.current());
-            return ExitCode::SUCCESS;
-        };
-        let embedder = match embedder {
-            Ok(Ok(embedder)) => Some(embedder),
-            Ok(Err(e)) => {
-                eprintln!("error: failed to initialise embedder: {e}");
-                eprintln!(
-                    "brain-server embeds through one OpenAI-compatible endpoint, declared \
-                     in `[embedder]`:"
-                );
-                eprintln!("  kind     = \"openai\"");
-                eprintln!("  base_url = \"https://api.openai.com/v1\"");
-                eprintln!("  model    = \"text-embedding-3-small\"");
-                eprintln!("  key_env  = \"BRAIN_EMBED_OPENAI_KEY\"   # or key_file");
-                None
-            }
-            Err(error) => {
-                tracing::error!(
-                    error = %error,
-                    failure = "embedder load task failed",
-                    "refusing to start"
-                );
-                return ExitCode::FAILURE;
+        let pending = PendingDependencies::start(
+            runtime.handle(),
+            async move { build_dispatcher(&embedder_config, &data_dir, embed_cache).await },
+            move || load_classifier(&tuning),
+        );
+        let tls = match build_tls(&cfg) {
+            Ok(config) => config,
+            Err(rc) => {
+                drop(pending);
+                runtime.shutdown_background();
+                return rc;
             }
         };
 
-        let classifier = match classifier {
-            Ok(Ok(classifier)) => classifier,
-            Ok(Err(error)) => {
-                tracing::error!(error = %error, "refusing to start");
+        let models = runtime.block_on(pending.resolve(shutdown.signal()));
+        let (embedder, classifier) = match models {
+            DependencyActivation::Ready {
+                embedder,
+                classifier,
+            } if !shutdown.is_requested() => (embedder, classifier),
+            DependencyActivation::Ready { .. } | DependencyActivation::Cancelled => {
+                runtime.shutdown_background();
+                log_stopped(shutdown.started_at(), progress.current());
+                return ExitCode::SUCCESS;
+            }
+            DependencyActivation::Failed(error) => {
+                match error {
+                    DependencyError::Embedder(error) => {
+                        eprintln!("error: failed to initialise embedder: {error}");
+                        eprintln!(
+                            "brain-server embeds through one OpenAI-compatible endpoint, declared \
+                             in `[embedder]`:"
+                        );
+                        eprintln!("  kind     = \"openai\"");
+                        eprintln!("  base_url = \"https://api.openai.com/v1\"");
+                        eprintln!("  model    = \"text-embedding-3-small\"");
+                        eprintln!("  key_env  = \"BRAIN_EMBED_OPENAI_KEY\"   # or key_file");
+                    }
+                    DependencyError::Classifier(error) => {
+                        tracing::error!(dependency = "classifier", error = %error, "refusing to start");
+                    }
+                    DependencyError::Task { dependency, source } => {
+                        tracing::error!(
+                            error = %source,
+                            failure = dependency.task_failure(),
+                            "refusing to start"
+                        );
+                    }
+                }
+                runtime.shutdown_background();
                 return ExitCode::FAILURE;
             }
-            Err(error) => {
-                tracing::error!(
-                    error = %error,
-                    failure = "classifier load task failed",
-                    "refusing to start"
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-        let Some(embedder) = embedder else {
-            return ExitCode::FAILURE;
         };
 
         // The key that opens tenant provider credentials. Loaded, and every
@@ -852,6 +886,7 @@ mod linux_main {
             &credentials,
             key_sources.clone(),
             classifier,
+            live_config.worker_intervals(),
         ) {
             Ok(pair) => pair,
             Err(rc) => return rc,
@@ -945,15 +980,9 @@ mod linux_main {
             // Tokio runtime — its OTLP batch processor spawns a background
             // task here. Held for the whole serving block so buffered spans
             // flush when it drops at shutdown.
-            let _otel_provider =
-                log_handle.attach_otel(&cfg.monitoring.logging, &cfg.monitoring.tracing);
+            let _otel_provider = log_handle.attach_otel(&cfg.monitoring.tracing);
 
             let signal = shutdown.signal();
-
-            let tls = match build_tls(&cfg) {
-                Ok(t) => t,
-                Err(rc) => return (rc, None),
-            };
 
             let connection_metrics = Arc::new(crate::connection::ConnectionMetrics::default());
 
@@ -973,10 +1002,8 @@ mod linux_main {
                     topology.auth_store.clone(),
                     key_sources.clone(),
                 )
-                .with_reload(config_path, {
-                    let h = log_handle.clone();
-                    Arc::new(move |level: &str| h.set_level(level))
-                }),
+                .with_recent_errors(recent_errors)
+                .with_live_config(live_config),
             );
 
             let public = crate::admin::AdminServer::public(
@@ -1203,9 +1230,28 @@ mod linux_main {
         }
     }
 
+    #[derive(Debug, thiserror::Error)]
+    pub enum ClassifierLoadError {
+        #[error(
+            "classifier (NER) model not found at {expected}. Brain requires a GLiNER2.5 bundle \
+             with {required}. Set [extractors.classifier] model_path or install the bundle \
+             with .devcontainer/bootstrap-model.sh --only ner. The container ships the model at \
+             /opt/brain/models/{bundle}.",
+            required = brain_extractors::NER_MODEL_REQUIRED_FILES.join(", "),
+            bundle = brain_extractors::NER_MODEL_DIR_NAME,
+        )]
+        Undiscovered { expected: String },
+        #[error("classifier model load failed at {path}: {source}")]
+        Load {
+            path: std::path::PathBuf,
+            #[source]
+            source: brain_extractors::ExtractorError,
+        },
+    }
+
     fn load_classifier(
         tuning: &crate::config::ClassifierExtractorConfig,
-    ) -> Result<crate::shard::ShardClassifier, String> {
+    ) -> Result<crate::shard::ShardClassifier, ClassifierLoadError> {
         let mut config = match tuning.model_path.as_deref() {
             Some(path) if !path.is_empty() => {
                 brain_extractors::ClassifierConfig::with_model_path(std::path::PathBuf::from(path))
@@ -1218,24 +1264,15 @@ mod linux_main {
             let expected = brain_extractors::default_xdg_model_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<unknown: set HOME or XDG_DATA_HOME>".to_string());
-            return Err(format!(
-                "classifier (NER) model not found. Brain requires it: the \
-                 classifier tier of the extractor pipeline is mandatory, and \
-                 running without it silently degrades every write. Looked at \
-                 {expected} and found no model. Set \
-                 [extractors.classifier] model_path, or install the model \
-                 there with .devcontainer/bootstrap-model.sh ner. The \
-                 published container image ships it at \
-                 /opt/brain/models/gliner-small-v2.1."
-            ));
+            return Err(ClassifierLoadError::Undiscovered { expected });
         }
 
         BootMemory::record("before_classifier_model");
-        let model = brain_extractors::GlinerClassifier::load(&config).map_err(|e| {
-            format!(
-                "classifier model load failed at {}: {e}",
-                config.model_path().display()
-            )
+        let model = brain_extractors::GlinerClassifier::load(&config).map_err(|source| {
+            ClassifierLoadError::Load {
+                path: config.model_path().to_path_buf(),
+                source,
+            }
         })?;
         BootMemory::record("classifier_model_ready");
         Ok(crate::shard::ShardClassifier::new(config, Arc::new(model)))
@@ -1248,22 +1285,25 @@ mod linux_main {
         credentials: &Arc<crate::shard::credential_resolver::ShardCredentials>,
         key_sources: Option<Arc<crate::shard::keys::KeystoreKeySources>>,
         classifier: crate::shard::ShardClassifier,
+        worker_intervals: LiveWorkerIntervalPublisher,
     ) -> Result<(Vec<ShardHandle>, Vec<ShardJoiner>), ExitCode> {
         let shard_count = cfg.storage.shards();
         let deps = ShardDeps::new(
             embedder.dispatcher.clone(),
             summarizer.clone(),
-            Some(embedder.identity.clone()),
+            Some(embedder.identity().clone()),
             Some(credentials.clone()),
             key_sources.map(|sources| {
                 sources as Arc<dyn brain_planner::executor::context::NamespaceKeySources>
             }),
             classifier,
         );
-        let spawn_cfg = ShardSpawnConfig::from_config(cfg, deps).map_err(|error| {
-            tracing::error!(error = %error, "invalid shard spawn configuration");
-            ExitCode::FAILURE
-        })?;
+        let spawn_cfg = ShardSpawnConfig::from_config(cfg, deps)
+            .map_err(|error| {
+                tracing::error!(error = %error, "invalid shard spawn configuration");
+                ExitCode::FAILURE
+            })?
+            .with_live_worker_intervals(worker_intervals);
         let configs = vec![spawn_cfg; shard_count];
 
         std::thread::scope(|scope| {
@@ -1604,8 +1644,8 @@ mod linux_main {
                 ),
             );
             assert_eq!(
-                built.identity,
-                measured_identity(brain_embed::VECTOR_DIM, 0),
+                built.identity(),
+                &measured_identity(brain_embed::VECTOR_DIM, 0),
                 "the bound identity reaches every shard",
             );
         }
@@ -1726,7 +1766,8 @@ mod linux_main {
                 first.dispatcher.fingerprint(),
                 "an unverifiable boot keeps the arena's own space",
             );
-            assert_eq!(later.identity, first.identity);
+            assert_eq!(later.identity(), first.identity());
+            assert_eq!(later.vector_space.verification(), "recorded_unverified");
         }
 
         /// A 30x reaches the dispatcher as a status, because the transport does
@@ -1814,7 +1855,7 @@ mod linux_main {
                 bound.identity,
                 measured_identity(brain_embed::VECTOR_DIM, 0)
             );
-            assert_eq!(built.identity, bound.identity);
+            assert_eq!(built.identity(), &bound.identity);
         }
 
         /// The change this scheme exists for. A self-hosted endpoint serving
@@ -1846,7 +1887,7 @@ mod linux_main {
                 later.dispatcher.fingerprint(),
                 first.dispatcher.fingerprint(),
             );
-            assert_eq!(later.identity, first.identity);
+            assert_eq!(later.identity(), first.identity());
         }
 
         /// An endpoint answering another model's rows refuses the boot, and

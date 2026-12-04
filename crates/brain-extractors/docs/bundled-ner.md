@@ -1,110 +1,57 @@
-# Setting up the bundled NER model
+# Bundled GLiNER2.5 Multi
 
-The classifier extractor's built-in `brain.gliner` is wired to
-[GLiNER v2.1](https://huggingface.co/urchade/gliner_small-v2.1), a
-zero-shot named-entity recognizer. The model is loaded at runtime
-from an operator-provided directory and emits spans tagged with the
-**active schema's entity-type qnames** — labels are passed per
-inference call, not baked into the weights.
+The built-in `brain:gliner` extractor uses `fastino/gliner2.5-multi-v1` at
+revision `7b005274e82da37dcf1f5fd9d6a2ef413c6a004c`. The image installs it at
+`/opt/brain/models/gliner2.5-multi-v1`. Brain validates the bundle during
+startup and refuses readiness if it cannot load. The default acceptance
+threshold is 0.75. [Pinned Fastino checkpoint](https://huggingface.co/fastino/gliner2.5-multi-v1/tree/7b005274e82da37dcf1f5fd9d6a2ef413c6a004c)
 
-The published container image **does** bundle the model (see the `model`
-stage in `Dockerfile`); `config/docker.toml` points the classifier at
-`/opt/brain/models/gliner-small-v2.1`. Outside the image the substrate
-neither bundles nor auto-downloads it: use `.devcontainer/bootstrap-model.sh`.
+## Install or verify the model
 
-## Why GLiNER
-
-- **Zero-shot.** The label set is the snapshot of the schema's
-  entity types at shard startup (`brain:Person`, `brain:Organization`,
-  ...). No per-schema retraining; no OntoNotes relabel layer.
-- **Schema-driven.** When a deployment adds a new entity type via
-  `SCHEMA_UPLOAD`, the classifier picks it up on the next shard
-  startup. The label list is plumbed through `MaterializeDeps`.
-- **Compact.** ~340 MB fp16 vs ~430 MB f32 for the OntoNotes BERT
-  it replaces. DeBERTa-v3-small backbone (hidden = 768, 6 encoder
-  layers).
-
-## Layout the substrate expects
-
-```
-<classifier model_path>/      # [extractors.classifier] model_path, else XDG default
-├── pytorch_model.bin     # GLiNER pickle weights (~611 MiB, fp32)
-├── tokenizer.json        # DeBERTa-v3 SPM tokenizer (vanilla; [ENT] added at load)
-├── spm.model             # SentencePiece source
-├── config.json           # DeBERTa-v3-small backbone config
-└── gliner_config.json    # max_width / max_len / hidden_size
-```
-
-The `<<ENT>>` marker token is required — it's the per-label pool
-position the head reads from when computing label embeddings, and
-`<<SEP>>` separates the label block from the text.
-
-Both must be present **in `tokenizer.json` on disk**. The loader resolves
-them with `token_to_id` and fails with `MissingToken` if either is absent
-(`classifier/gliner/mod.rs:631`); it does not add them. `<<ENT>>` must be
-id 128001 and `<<SEP>>` id 128002. `bootstrap-model.sh`'s
-`patch_gliner_tokenizer` writes them, and the image's `model` stage applies
-the identical patch.
-
-## Download script
-
-The reference path is `.devcontainer/bootstrap-model.sh`. It's a pure
-download — no torch, no conversion, no Python at runtime:
+Run from the Brain DB repository root.
 
 ```bash
-# GLiNER's own files.
-curl -L -o pytorch_model.bin \
-    https://huggingface.co/urchade/gliner_small-v2.1/resolve/main/pytorch_model.bin
-curl -L -o gliner_config.json \
-    https://huggingface.co/urchade/gliner_small-v2.1/resolve/main/gliner_config.json
-
-# DeBERTa-v3-small companion files (tokenizer / backbone config / SPM).
-# From onnx-community, NOT microsoft: the upstream repo ships only
-# spm.model + tokenizer_config.json, and the `tokenizers` crate needs a
-# JSON tokenizer. microsoft/deberta-v3-small/tokenizer.json is a 404.
-curl -L -o tokenizer.json \
-    https://huggingface.co/onnx-community/deberta-v3-small/resolve/main/tokenizer.json
-curl -L -o config.json \
-    https://huggingface.co/onnx-community/deberta-v3-small/resolve/main/config.json
-curl -L -o spm.model \
-    https://huggingface.co/onnx-community/deberta-v3-small/resolve/main/spm.model
-
-# Then patch <<ENT>>/<<SEP>> into tokenizer.json — see above; the model
-# cannot load without them.
+./.devcontainer/bootstrap-model.sh --only ner
+./.devcontainer/bootstrap-model.sh --only ner --verify
 ```
 
-## Security posture
+The installer verifies SHA-256 for the downloaded assets. It packs the encoder
+weights as F16, preserves the F32 task heads and verifies the packed output
+hash before publishing. Packing uses the Python standard library. The
+classifier runs natively in the server process.
 
-The pickle is loaded by candle's `PthTensors` (zip-archived
-`torch.save` format). Brain treats the model directory as
-read-only at runtime — the substrate never writes back into it.
+The default directory is `$XDG_DATA_HOME/brain/models/gliner2.5-multi-v1`,
+using `$HOME/.local/share` when `XDG_DATA_HOME` is unset. Set
+`BRAIN_NER_MODEL_PATH` to choose another installation directory. To use that
+directory at runtime, set `[extractors.classifier] model_path` or
+`BRAIN__EXTRACTORS__CLASSIFIER__MODEL_PATH`.
 
-## Fingerprinting
+```text
+gliner2.5-multi-v1/
+├── model.safetensors
+├── config.json
+├── encoder_config/
+│   └── config.json
+├── tokenizer.json
+└── tokenizer_config.json
+```
 
-The substrate fingerprints `pytorch_model.bin` with BLAKE3 and
-truncates to 16 bytes. The fingerprint hex is the
-`ClassifierModel::version` value reported in the
-`extractor_audit` row's `model_metadata` blob and on the
-`EXTRACTOR_LIST` wire response, so operators can verify the
-production weights match what they intended to deploy.
-
-A model swap that changes the pickle blob produces a new
-fingerprint — downstream statements get a fresh
-`extractor_version` stamping and the stale-extraction detector
-flags older outputs.
+The packed `model.safetensors` is 594,387,300 bytes. The native loader requires
+the weights, both model config files and `tokenizer.json`. The installer
+retains the official `tokenizer_config.json` alongside them. The startup
+fingerprint is derived with BLAKE3 from the four files consumed by the
+classifier and logged with the loaded bundle path.
 
 ## Smoke test
 
-Run the `#[ignore]`'d smoke test in `classifier::tests` to confirm
-end-to-end inference:
+On Linux, point the focused real-model test at an installed bundle.
 
 ```bash
-BRAIN_NER_MODEL_PATH=~/.local/share/brain/models/gliner-small-v2.1 \
-    cargo test -p brain-extractors --lib \
-        classifier::tests::real_inference -- --ignored --nocapture
+BRAIN_NER_MODEL_PATH="${XDG_DATA_HOME:-$HOME/.local/share}/brain/models/gliner2.5-multi-v1" \
+    cargo test --locked -p brain-extractors --lib -- \
+    classifier::model::boundary::tests::installed_model_batches_exact_unicode_and_empty_rows --ignored
 ```
 
-Expected output: at least one `brain:Person` span over `"Alice
-met Bob in Paris."` and at least one `brain:Place` span over
-`"Paris"`. GLiNER emits the qnames passed in verbatim — there is
-no OntoNotes label-mapping layer.
+The test checks that batch rows stay aligned and that predicted byte ranges
+select their exact text in Unicode source input. See [Inference bounds](gliner.md#inference-bounds)
+for long text and schema label handling.

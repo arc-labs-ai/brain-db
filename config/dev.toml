@@ -463,10 +463,10 @@ max_summary_chars = 4096
 # your own to keep it off Brain's disk:
 #   BRAIN__LLM__CREDENTIALS__KEK=<64 hex chars>
 #
-# model is the id extraction falls back to when a registered credential does
-# not name one.
-# model = "gpt-4o-mini"
-#   BRAIN__LLM__MODEL=gpt-4o-mini
+# Provider requests use the model stored on the namespace credential.
+# Set the model when registering the credential with LLM_CREDENTIAL_PUT.
+# model = "gpt-6-luna"
+#   BRAIN__LLM__MODEL=gpt-6-luna
 
 [rerank]
 # Off by default: rerank only reorders already-retrieved candidates and

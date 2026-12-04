@@ -17,7 +17,7 @@
 //!   (`EntityMention` / `StatementMention` / `RelationMention`).
 //! - [`pattern`] — Tier 1: regex-driven extraction, plus the native
 //!   temporal-expressions extractor.
-//! - [`classifier`] — Tier 2: GLiNER zero-shot NER.
+//! - [`classifier`] — Tier 2: native GLiNER2.5 zero-shot NER.
 //! - [`llm`] — Tier 3: Anthropic / OpenAI LLM extraction with schema
 //!   validation, one retry, and an idempotency cache.
 //! - [`resolver`] — entity-resolution gauntlet (exact, alias, cross-type
@@ -54,7 +54,7 @@ pub mod supersede_source;
 pub use classifier::{
     default_xdg_model_dir, ClassifiedBatch, ClassifiedBatchFuture, ClassifiedSpan,
     ClassifierConfig, ClassifierExtractor, ClassifierModel, ClassifierOffload, GlinerClassifier,
-    GlinerSpan, NER_MODEL_DIR_NAME, NER_MODEL_REQUIRED_FILES,
+    NER_MODEL_DIR_NAME, NER_MODEL_REQUIRED_FILES,
 };
 pub use enricher_hook::{run_pipeline_enrichers, EnricherHook, EnricherHookOutcome};
 pub use framework::{

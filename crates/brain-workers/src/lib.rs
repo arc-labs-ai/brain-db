@@ -42,7 +42,9 @@ pub use config::{WorkerConfig, WorkerKind};
 pub use context::WorkerContext;
 pub use error::WorkerError;
 pub use metrics::{MetricsSnapshot, WorkerMetrics};
-pub use scheduler::{WorkerHandle, WorkerScheduler};
+pub use scheduler::{
+    LiveWorkerIntervalPublisher, LiveWorkerIntervals, WorkerHandle, WorkerScheduler,
+};
 pub use summarizer::{DisabledSummarizer, Summarizer, SummarizerError};
 pub use worker::{drive_batch, Worker};
 

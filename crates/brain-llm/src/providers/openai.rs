@@ -9,13 +9,13 @@
 //!
 //! ```json
 //! {
-//!   "model": "gpt-4o-mini",
+//!   "model": "gpt-6-luna",
 //!   "messages": [
 //!     {"role": "system",  "content": "..."},   // optional
 //!     {"role": "user",    "content": "..."}
 //!   ],
 //!   "max_completion_tokens": 1024,
-//!   "temperature": 0.7,                        // omitted when zero
+//!   "reasoning_effort": "none",                 // GPT-6 Luna only
 //!   "response_format": {                       // optional
 //!     "type": "json_schema",
 //!     "json_schema": {
@@ -32,7 +32,7 @@
 //! ```json
 //! {
 //!   "id": "chatcmpl-...",
-//!   "model": "gpt-4o-mini-2024-07-18",       // requested id + snapshot
+//!   "model": "gpt-6-luna",
 //!   "choices": [
 //!     {
 //!       "index": 0,
@@ -314,6 +314,8 @@ struct OpenAIRequestBody {
     messages: Vec<OpenAIMessage>,
     #[serde(skip_serializing_if = "is_zero_f32")]
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     max_completion_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<OpenAIResponseFormat>,
@@ -422,6 +424,7 @@ impl From<&LlmRequest> for OpenAIRequestBody {
             model: req.model.clone(),
             messages,
             temperature: req.temperature,
+            reasoning_effort: (req.model == "gpt-6-luna").then_some("none"),
             max_completion_tokens: req.max_tokens,
             response_format,
         }
@@ -464,6 +467,8 @@ struct OpenAIUsage {
 struct OpenAIPromptTokensDetails {
     #[serde(default)]
     cached_tokens: u64,
+    #[serde(default)]
+    cache_write_tokens: u64,
 }
 
 /// `relaxed` names what the model refused, so this reply was not produced
@@ -510,10 +515,16 @@ fn decode_openai_response(
         .prompt_tokens_details
         .cached_tokens
         .min(payload.usage.prompt_tokens);
-    let live_in = payload.usage.prompt_tokens - cached;
+    let uncached = payload.usage.prompt_tokens - cached;
+    let written = payload
+        .usage
+        .prompt_tokens_details
+        .cache_write_tokens
+        .min(uncached);
+    let live_in = uncached - written;
     let cost_micro_usd = match ModelPricing::for_model(&model) {
         Some(pricing) => {
-            pricing.cost_micro_usd(live_in, payload.usage.completion_tokens, 0, cached)
+            pricing.cost_micro_usd(live_in, payload.usage.completion_tokens, written, cached)
         }
         // Zero with a warning is deliberate: an invented rate silently corrupts every downstream total.
         None => {
@@ -525,10 +536,9 @@ fn decode_openai_response(
         content,
         tokens_in: live_in,
         tokens_out: payload.usage.completion_tokens,
-        // OpenAI reports cached input inside prompt_tokens; subtract it so
-        // tokens_in remains the live-input count while cached tokens are billed
-        // at the provider's cached-input rate.
-        cache_creation_input_tokens: 0,
+        // The prompt total includes cache reads and writes. Each class is
+        // billed separately from live input.
+        cache_creation_input_tokens: written,
         cache_read_input_tokens: cached,
         cost_micro_usd,
         model_version: payload.model,
@@ -613,6 +623,7 @@ mod tests {
         assert!(json.contains("\"max_completion_tokens\":1024"));
         assert!(json.contains("\"role\":\"user\""));
         assert!(!json.contains("\"temperature\"")); // 0.0 skipped
+        assert!(!json.contains("\"reasoning_effort\""));
         assert!(!json.contains("\"response_format\"")); // None skipped
     }
 
@@ -670,6 +681,26 @@ mod tests {
         assert!(json.contains("\"type\":\"json_schema\""));
         assert!(json.contains("\"strict\":true"));
         assert!(json.contains("\"name\":\"brain_extractor_output\""));
+    }
+
+    #[test]
+    fn gpt_6_requests_keep_the_model_schema_and_completion_budget() {
+        let schema = serde_json::json!({"type": "object", "additionalProperties": false});
+        for (model, effort) in [("gpt-6-luna", Some("none")), ("gpt-6.2-sol", None)] {
+            let mut req = LlmRequest::new(model, "x");
+            req.max_tokens = 128;
+            req.response_schema = Some(schema.clone());
+            let json = serde_json::to_value(OpenAIRequestBody::from(&req)).unwrap();
+            assert_eq!(json["model"], model);
+            assert_eq!(json["max_completion_tokens"], 128);
+            assert_eq!(
+                json.get("reasoning_effort"),
+                effort.map(serde_json::Value::from).as_ref()
+            );
+            assert_eq!(json["response_format"]["type"], "json_schema");
+            assert_eq!(json["response_format"]["json_schema"]["strict"], true);
+            assert_eq!(json["response_format"]["json_schema"]["schema"], schema);
+        }
     }
 
     #[test]
@@ -938,7 +969,10 @@ mod tests {
             usage: OpenAIUsage {
                 prompt_tokens: 1000,
                 completion_tokens: 0,
-                prompt_tokens_details: OpenAIPromptTokensDetails { cached_tokens: 800 },
+                prompt_tokens_details: OpenAIPromptTokensDetails {
+                    cached_tokens: 800,
+                    ..Default::default()
+                },
             },
         };
         let resp =
@@ -947,6 +981,27 @@ mod tests {
         assert_eq!(resp.tokens_in, 200);
         assert_eq!(resp.cache_read_input_tokens, 800);
         assert_eq!(resp.cost_micro_usd, 160); // (200*400 + 800*100) nano / 1000 = 160 micro-USD.
+    }
+
+    #[test]
+    fn luna_prices_openai_cache_writes_separately_from_live_input() {
+        let payload = serde_json::from_value(serde_json::json!({
+            "model": "gpt-6-luna",
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 2000,
+                "completion_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 500, "cache_write_tokens": 1000}
+            }
+        }))
+        .unwrap();
+        let response =
+            decode_openai_response_at_defaults(payload, &LlmRequest::new("gpt-6-luna", "x"))
+                .unwrap();
+        assert_eq!(response.tokens_in, 500);
+        assert_eq!(response.cache_read_input_tokens, 500);
+        assert_eq!(response.cache_creation_input_tokens, 1000);
+        assert_eq!(response.cost_micro_usd, 230);
     }
 
     #[test]

@@ -68,17 +68,12 @@ impl LlmDeps {
         self,
         classifier_model: Option<Arc<dyn ClassifierModel>>,
         entity_type_qnames: Arc<Vec<String>>,
+        classifier_offload: Arc<GlommioClassifierOffload>,
     ) -> MaterializeDeps {
         MaterializeDeps {
             classifier_model,
             entity_type_qnames,
-            // A shard runs its workers on the same thread that answers its
-            // requests, and the classifier's forward pass is 3.82 s of
-            // uninterruptible CPU work per micro-batch. Left on that thread it
-            // stalls every request on the shard for its full length — two
-            // writes at 3.93 s and 3.86 s against a 1.80 ms median, one per
-            // one-second tick — so the pass goes to glommio's blocking pool.
-            classifier_offload: Some(Arc::new(GlommioClassifierOffload)),
+            classifier_offload: Some(classifier_offload),
             credential_resolver: self.resolver,
             llm_cache: self.cache,
             llm_max_tokens: self.max_tokens,
@@ -238,16 +233,17 @@ mod tests {
             disambiguator: None,
         };
         let labels = Arc::new(vec!["brain:Person".to_string()]);
-        let materialize = deps.into_materialize_deps(None, labels.clone());
+        let offload = Arc::new(GlommioClassifierOffload::default());
+        let materialize = deps.into_materialize_deps(None, labels.clone(), offload.clone());
         assert!(materialize.credential_resolver.is_none());
         assert!(materialize.llm_cache.is_some());
         assert!(materialize.classifier_model.is_none());
         assert_eq!(materialize.entity_type_qnames.as_slice(), labels.as_slice());
-        assert!(
-            materialize.classifier_offload.is_some(),
-            "a shard must never leave the forward pass on the thread that \
-             serves its requests",
-        );
+        let expected: Arc<dyn brain_extractors::ClassifierOffload> = offload;
+        assert!(Arc::ptr_eq(
+            materialize.classifier_offload.as_ref().unwrap(),
+            &expected,
+        ));
     }
 
     /// Documents the constraint that drove the spawn_shard fix:
@@ -297,20 +293,21 @@ mod tests {
         drop(llm_deps);
 
         let labels = Arc::new(vec!["brain:Person".to_string()]);
+        let offload = Arc::new(GlommioClassifierOffload::default());
         let deps_a = LlmDeps {
             max_tokens: None,
             resolver: None,
             cache: Some(Arc::clone(&cache_arc)),
             disambiguator: None,
         }
-        .into_materialize_deps(None, labels.clone());
+        .into_materialize_deps(None, labels.clone(), offload.clone());
         let deps_b = LlmDeps {
             max_tokens: None,
             resolver: None,
             cache: Some(Arc::clone(&cache_arc)),
             disambiguator: None,
         }
-        .into_materialize_deps(None, labels.clone());
+        .into_materialize_deps(None, labels.clone(), offload);
 
         // Both deps point at the same redb file via Arc::clone
         // — no second `LlmCacheDb::open` was performed.

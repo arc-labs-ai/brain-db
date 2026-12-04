@@ -188,13 +188,12 @@ key_env    = "BRAIN_EMBED_OPENAI_KEY"
 # one: HyPE and extraction both need it, so storing the memory would leave it
 # ungrounded. See config/dev.toml's [llm] block for the full explanation.
 
-# The one [llm] field an operator may set is the model id extraction falls
-# back to when a registered credential does not name one. Unset by default,
-# in which case the credential's own model decides.
+# Provider requests use the model stored on the namespace credential.
+# Set the model when registering the credential with LLM_CREDENTIAL_PUT.
 # [llm]
-# model = "gpt-4o-mini"
+# model = "gpt-6-luna"
 #
-#   -e BRAIN__LLM__MODEL=gpt-4o-mini
+#   -e BRAIN__LLM__MODEL=gpt-6-luna
 
 [admin]
 # Required operator secret for every /v1/* admin HTTP request.
@@ -405,14 +404,14 @@ backend = "disabled"
 # home and lands on a path nothing mounts — the classifier tier then loads
 # nothing and extraction quietly drops a whole tier.
 #
-# Point this at your own directory to use a different GLiNER build; it must
-# contain pytorch_model.bin, gliner_config.json, tokenizer.json, config.json.
-model_path = "/opt/brain/models/gliner-small-v2.1"
+# GLiNER2.5 Multi uses model.safetensors with an F16 encoder and F32 heads,
+# alongside tokenizer.json, config.json, and encoder_config/config.json.
+model_path = "/opt/brain/models/gliner2.5-multi-v1"
 
 # GLiNER post-sigmoid acceptance floor for a candidate span. Lower admits
 # more spans and more noise; the LLM tier and the resolver gauntlet are what
 # a loose floor then has to be filtered by.
-# threshold = 0.5
+# threshold = 0.75
 
 # Entity-resolution gauntlet. Tier-3 cosine floor for matching a mention
 # against an existing entity's aliases: below it the mention opens a new

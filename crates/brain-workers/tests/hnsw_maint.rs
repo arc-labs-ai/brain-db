@@ -182,6 +182,8 @@ async fn capture_rebuild(
     Map<String, Value>,
 ) {
     let events = Arc::new(Mutex::new(Vec::new()));
+    // Keep callsite interest independent of untraced parallel test threads.
+    let _inert_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _subscriber = tracing::subscriber::set_default(RebuildEventsCollector(events.clone()));
     let outcome = brain_workers::rebuild_memory_index(index, source).await;
     let mut events = events.lock().unwrap();

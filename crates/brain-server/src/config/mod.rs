@@ -9,10 +9,13 @@
 //! Env overrides follow the `BRAIN__SECTION__FIELD=value` pattern
 //! (double underscore separates nesting). The binary never reads a `.env` file.
 //!
-//! Exactly one key takes effect on a running server:
-//! `monitoring.logging.level`, through `POST /v1/config` or
-//! `POST /v1/config/reload`. Every other key is captured at boot, and
-//! `POST /v1/config` answers `501` for it.
+//! The admin controller can update the logging level and format and the
+//! statistics and embedder-cache eviction cadences on a running server.
+
+#[cfg(target_os = "linux")]
+mod live;
+#[cfg(target_os = "linux")]
+pub use live::{LiveConfig, LiveConfigEdit, LiveConfigError, ReloadReport};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -77,7 +80,7 @@ mod worker_defaults {
     pub const FRAME_RECLAIM_ENABLED: bool = true;
     pub const FRAME_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
     pub const FRAME_RECLAIM_BATCH_SIZE: usize = 16;
-    pub const GLINER_THRESHOLD: f32 = 0.5;
+    pub const GLINER_THRESHOLD: f32 = 0.75;
     pub const EMBED_RESOLVE_THRESHOLD: f32 = 0.78;
     pub const TEXT_INDEX_COMMIT_MS: u64 = 1000;
     pub const TEXT_INDEX_COMMIT_N: usize = 256;
@@ -852,8 +855,7 @@ pub struct ClassifierExtractorConfig {
     /// XDG-cascade auto-discovery the bootstrap script writes to.
     #[serde(default)]
     pub model_path: Option<String>,
-    /// Post-sigmoid acceptance threshold. Defaults to 0.5; tune up for
-    /// noisy domains, down for short / unusual surface forms.
+    /// Post-sigmoid acceptance threshold. Defaults to 0.75.
     #[serde(default = "default_classifier_threshold")]
     pub threshold: f32,
 }

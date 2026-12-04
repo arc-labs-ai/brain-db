@@ -56,11 +56,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Uniform `501 Not Implemented` problem. Returned by `POST`/`DELETE /v1/shards*`,
-/// and `POST /v1/config` for any key other than `monitoring.logging.level`.
+/// `501 Not Implemented` problem for a direct config override of a key fixed
+/// at boot.
 ///
-/// `deferred_to` names the phase that delivers the feature; it travels as
-/// an extension member next to `detail`.
+/// The `deferred_to` extension reports `restart-required` alongside `detail`.
 pub fn not_implemented(deferred_to: &str, detail: &str) -> Response<ResponseBody> {
     problem_with(
         StatusCode::NOT_IMPLEMENTED,

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 
 use brain_core::ExtractorId;
@@ -451,6 +452,13 @@ pub enum ExtractorError {
 
     #[error("classifier model not found: {id:?}")]
     ModelNotFound { id: String },
+
+    #[error("classifier model fingerprint mismatch at {path}: expected {expected}, got {actual}")]
+    ModelIdentityMismatch {
+        path: PathBuf,
+        expected: &'static str,
+        actual: String,
+    },
 
     #[error("feature extraction failed: {reason}")]
     FeatureExtractionFailed { reason: String },

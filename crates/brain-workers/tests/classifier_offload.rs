@@ -112,7 +112,7 @@ fn drive_one_batch(model: Arc<ThreadRecordingModel>, offload_wired: bool) -> (Th
     let deps = MaterializeDeps {
         classifier_model: Some(model.clone()),
         classifier_offload: if offload_wired {
-            Some(Arc::new(GlommioClassifierOffload))
+            Some(Arc::new(GlommioClassifierOffload::default()))
         } else {
             None
         },

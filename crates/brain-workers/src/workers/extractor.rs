@@ -1869,7 +1869,7 @@ async fn drain_batch_in_store(
     (decisions, hype)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HypeSettlement {
     Settled,
     Deferred,
@@ -1878,6 +1878,31 @@ enum HypeSettlement {
 }
 
 const HYPE_TIMEOUT_REASON: &str = "HyPE cycle deadline expired";
+
+/// Keep the per-memory futures concurrent and the settlements in input order.
+async fn settle_hype_items(
+    items: impl ExactSizeIterator<Item = impl Future<Output = HypeSettlement>>,
+) -> Vec<HypeSettlement> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
+    let mut settlements = vec![None; items.len()];
+    let mut completions: FuturesUnordered<_> = items
+        .enumerate()
+        .map(|(index, item)| async move { (index, item.await) })
+        .collect();
+
+    while let Some((index, settlement)) = completions.next().await {
+        settlements[index] = Some(settlement);
+        // A succession of ready futures can each commit and index on the
+        // shard. Yield from the drain itself so foreground tasks get a turn.
+        futures_lite::future::yield_now().await;
+    }
+
+    settlements
+        .into_iter()
+        .map(|settlement| settlement.expect("every HyPE future settles once"))
+        .collect()
+}
 
 /// Write-time HyPE generation over a whole batch. HyPE is a core,
 /// always-on recall feature, INDEPENDENT of typed-graph extraction: it
@@ -1917,11 +1942,8 @@ async fn run_hype_pass(
         &hype_row_facts,
     );
 
-    // Per-memory HyPE generation is independent: fan the LLM
-    // calls out concurrently so a whole micro-batch costs ~one round-trip
-    // instead of N serial ones. Every future runs on this single glommio task
-    // and interleaves only at await points — the network round-trips overlap
-    // while redb reads and HNSW index inserts stay serialized (single-writer
+    // Network waits overlap while redb and HNSW work still runs on the
+    // shard. Consume one completion at a time to keep the shard responsive.
     let futs =
         items
             .iter()
@@ -2033,7 +2055,7 @@ async fn run_hype_pass(
                 publish_hype_completed(ctx, *memory_id, scope.space(), outcome).await;
                 HypeSettlement::Settled
             });
-    futures_util::future::join_all(futs).await
+    settle_hype_items(futs).await
 }
 
 /// One memory's text for the HyPE refresh sweep, opened under the row's own
@@ -14692,6 +14714,50 @@ define kind audit_entry {
             assert_eq!(metrics.hype_deadline_timeouts_total, u64::from(limit) + 1);
             assert_eq!(client.calls.load(Ordering::Relaxed), u64::from(limit) + 1);
         });
+    }
+
+    #[test]
+    fn hype_fairness_yields_between_ready_items_and_preserves_input_order() {
+        use std::cell::RefCell;
+
+        let expected = [
+            HypeSettlement::Settled,
+            HypeSettlement::TimedOut,
+            HypeSettlement::Deferred,
+        ];
+        let progress = RefCell::new(Vec::new());
+        let (allow_first, first_ready) = flume::bounded(1);
+        let items = expected.into_iter().enumerate().map(|(index, settlement)| {
+            let progress = &progress;
+            let first_ready = &first_ready;
+            async move {
+                if index == 0 {
+                    first_ready.recv_async().await.unwrap();
+                }
+                progress.borrow_mut().push(index);
+                settlement
+            }
+        });
+
+        let actual = block_on(async {
+            let mut background = std::pin::pin!(settle_hype_items(items));
+            assert!(futures_lite::future::poll_once(background.as_mut())
+                .await
+                .is_none());
+            // One ready item has finished while the first input is still
+            // blocked. The other ready item must give this foreground poll a turn.
+            assert_eq!(progress.borrow().len(), 1);
+            assert_ne!(progress.borrow()[0], 0);
+            let foreground = async {
+                progress.borrow_mut().push(3);
+                allow_first.try_send(()).unwrap();
+            };
+            foreground.await;
+            background.await
+        });
+        assert_eq!(actual, expected);
+        assert_eq!(progress.borrow()[1], 3);
+        assert_eq!(progress.borrow().len(), 4);
     }
 
     #[test]

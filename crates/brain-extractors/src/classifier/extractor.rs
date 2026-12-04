@@ -158,41 +158,9 @@ impl ClassifierExtractor {
         }
     }
 
-    /// The effective label set for a dispatch: the worker's per-cycle schema
-    /// snapshot (so a runtime `SCHEMA_UPLOAD`'s new entity types take effect on
-    /// the next batch) when present, else the labels baked in at construction.
-    ///
-    /// Narrowed to the model's [`ClassifierModel::max_labels`] when the set
-    /// carries more. The model refuses an over-long label set outright, which
-    /// loses the classifier tier for every memory in the batch, so this tier
-    /// asks for no more than the model accepts and degrades instead of
-    /// failing. The labels kept are the leading `max_labels` of the set in its
-    /// own order — entity-type id order, so the earliest-declared types — and
-    /// two dispatches over one schema therefore classify against the same
-    /// labels.
-    ///
-    /// Stopgap. The principled fix is to chunk the set into groups of at most
-    /// `max_labels` and union the spans each group returns: GLiNER's training
-    /// default `max_types` is 25, so one call carrying past ~25-30 labels is
-    /// outside the model's training distribution, and raising the cap trades a
-    /// loud failure for silent quality loss.
+    /// The worker's schema snapshot takes precedence over the startup labels.
     fn effective_labels<'a>(&'a self, ctx: &'a ExtractionContext<'a>) -> &'a [String] {
-        let labels = ctx.entity_type_labels.unwrap_or(&self.target_labels);
-        let Some(model) = self.model.as_ref() else {
-            return labels;
-        };
-        let max_labels = model.max_labels();
-        if labels.len() <= max_labels {
-            return labels;
-        }
-        tracing::warn!(
-            target: "brain_extractors::classifier",
-            labels = labels.len(),
-            max_labels,
-            dropped = labels.len() - max_labels,
-            "entity-type label set exceeds the classifier's per-call label cap; classifying against the leading max_labels labels only"
-        );
-        &labels[..max_labels]
+        ctx.entity_type_labels.unwrap_or(&self.target_labels)
     }
 
     /// Project a vector of GLiNER spans for one memory into the
@@ -310,9 +278,7 @@ fn is_non_referential_span(text: &str) -> bool {
 ///   the original mention is returned unchanged (the common single-name
 ///   path allocates nothing extra beyond the one-element Vec).
 ///
-/// Char offsets are best-effort: each part is located in the original
-/// span text and offset from the span start; a miss falls back to the
-/// whole span range.
+/// Each name keeps its own UTF-8 byte range within the source text.
 fn split_person_conjunction(m: EntityMention) -> Vec<EntityMention> {
     // First-colon split (`namespace:name`), consistent with every other qname
     // parse site; `name` is colon-free so this equals the last segment.
@@ -333,21 +299,17 @@ fn split_person_conjunction(m: EntityMention) -> Vec<EntityMention> {
     if parts.len() < 2 {
         return vec![m];
     }
+    let mention_address = m.text.as_ptr().addr();
     parts
         .into_iter()
         .map(|name| {
-            let (start, end) = match m.text.find(name) {
-                Some(byte_off) => {
-                    let start = m.start + m.text[..byte_off].chars().count();
-                    (start, start + name.chars().count())
-                }
-                None => (m.start, m.end),
-            };
+            // Each trimmed name is a slice of the original mention text.
+            let start = m.start + (name.as_ptr().addr() - mention_address);
             EntityMention {
                 entity_type_qname: m.entity_type_qname.clone(),
                 text: name.to_string(),
                 start,
-                end,
+                end: start + name.len(),
                 confidence: m.confidence,
                 extractor_id: m.extractor_id,
                 extractor_version: m.extractor_version,
@@ -575,7 +537,7 @@ mod conjunction_tests {
             entity_type_qname: qname.to_string(),
             text: text.to_string(),
             start: 0,
-            end: text.chars().count(),
+            end: text.len(),
             confidence: 0.9,
             extractor_id: 2,
             extractor_version: 1,
@@ -637,5 +599,21 @@ mod conjunction_tests {
         let out = split_person_conjunction(mention("brain:Person", "Alice and Carol"));
         assert_eq!((out[0].start, out[0].end), (0, 5)); // "Alice"
         assert_eq!((out[1].start, out[1].end), (10, 15)); // "Carol"
+    }
+
+    #[test]
+    fn offsets_track_each_occurrence_in_utf8_source() {
+        let source = "🙂 Met Élodie, 林, and Élodie.";
+        let mut input = mention("brain:Person", "Élodie, 林, and Élodie");
+        input.start = "🙂 Met ".len();
+        input.end += input.start;
+
+        let out = split_person_conjunction(input);
+
+        assert_eq!(out.len(), 3);
+        for (split, range) in out.iter().zip([9..16, 18..21, 27..34]) {
+            assert_eq!(split.start..split.end, range);
+            assert_eq!(source.get(range), Some(split.text.as_str()));
+        }
     }
 }

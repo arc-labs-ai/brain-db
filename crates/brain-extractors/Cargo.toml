@@ -31,12 +31,9 @@ regex = { workspace = true }
 # Temporal-expressions extractor does civil-date math (calendar
 # month/year shifts, weekday resolution) via the `time` crate.
 time = { workspace = true }
-# Classifier extractor loads operator-provided BERT NER weights
-# via candle (the same crate set as brain-embed).
+# The local GLiNER2.5 boundary classifier shares Candle with brain-embed.
 candle-core.workspace = true
-candle-nn.workspace = true
-candle-transformers.workspace = true
-tokenizers.workspace = true
+gliner-rs = { version = "=0.3.1", default-features = false }
 # LLM extractor depends on the transport clients + cache.
 brain-llm = { path = "../brain-llm" }
 # Validate the LLM response against the operator-declared

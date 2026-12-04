@@ -264,15 +264,14 @@ fn per_cycle_ctx_labels_override_construction_labels() {
 }
 
 #[test]
-fn ctx_labels_past_max_labels_are_truncated_not_rejected() {
-    // The LLM tier mints a new entity type for nearly anything it names, so a
-    // workspace's per-cycle snapshot outgrows the model's per-call label cap.
-    // A call carrying more labels than the cap is refused outright, which
-    // loses the classifier tier for every memory in the batch; the extractor
-    // narrows the set to the cap instead and classifies against its leading
-    // labels. Truncation is a prefix of the set in its own order, so repeated
-    // dispatches over one schema see the same labels.
-    let model = Arc::new(LabelCaptureModel::new(Vec::new()));
+fn every_schema_label_is_forwarded_and_later_mentions_are_projected() {
+    let model = Arc::new(LabelCaptureModel::new(vec![ClassifiedSpan {
+        label: "T69".into(),
+        text: "Alice".into(),
+        char_start: 0,
+        char_end: 5,
+        confidence: 0.97,
+    }]));
     let ext = ClassifierExtractor::new(
         ExtractorId::from(1),
         "brain:gliner".into(),
@@ -283,51 +282,26 @@ fn ctx_labels_past_max_labels_are_truncated_not_rejected() {
         default_labels(),
     );
     let reg = ExtractorRegistry::new();
-    // 30 labels against a cap of 25.
-    let cycle_labels: Vec<String> = (0..30).map(|i| format!("brain:T{i:02}")).collect();
-    let cap = model.max_labels();
-    assert_eq!(cap, 25);
-    assert!(cycle_labels.len() > cap);
+    let cycle_labels: Vec<String> = (0..70).map(|i| format!("brain:T{i:02}")).collect();
     let cycle_ctx = ExtractionContext {
-        memory_namespaces: None,
-        declared_entity_types: None,
-        candidate_predicates: None,
-        declared_kinds: None,
         entity_type_labels: Some(&cycle_labels),
-        llm_cache: None,
-        schema_version: 1,
-        now_unix_nanos: 0,
-        registry: &reg,
-        prior_tier_items: None,
-        extractor_context: None,
+        ..ctx(&reg)
     };
-    let first = futures_lite::future::block_on(ext.run(&cycle_ctx, &memory("text")));
-    let second = futures_lite::future::block_on(ext.run(&cycle_ctx, &memory("text")));
-    // The over-long set degrades the tier, it does not fail it.
-    assert_eq!(
-        first.status,
-        crate::framework::extractor::ExtractionStatus::Success,
-        "reason={}",
-        first.status_reason
-    );
-    assert_eq!(
-        second.status,
-        crate::framework::extractor::ExtractionStatus::Success,
-        "reason={}",
-        second.status_reason
-    );
-    let seen = model.seen.lock();
-    assert_eq!(seen.len(), 2);
-    let want: Vec<String> = cycle_labels
+    let first = futures_lite::future::block_on(ext.run(&cycle_ctx, &memory("Alice")));
+    let rows = [memory("Alice"), memory("Alice again")];
+    let batch = futures_lite::future::block_on(ext.run_batch(&cycle_ctx, &rows));
+    assert_eq!(batch.len(), 2);
+    for result in std::iter::once(first).chain(batch) {
+        assert!(
+            matches!(result.items.as_slice(), [ExtractedItem::EntityMention(mention)]
+            if mention.entity_type_qname == "brain:T69" && mention.text == "Alice")
+        );
+    }
+    let labels: Vec<_> = cycle_labels
         .iter()
-        .take(cap)
-        .map(|q| simple_label(q).to_string())
+        .map(|label| simple_label(label).to_string())
         .collect();
-    assert_eq!(seen[0].len(), cap);
-    assert_eq!(seen[0], want);
-    // Deterministic: the second dispatch over the same set truncated to the
-    // same labels.
-    assert_eq!(seen[1], seen[0]);
+    assert_eq!(*model.seen.lock(), [labels.clone(), labels.clone(), labels]);
 }
 
 #[test]
@@ -530,7 +504,10 @@ fn env_pair(k: &str, v: &str) -> (String, String) {
 fn write_fake_gliner_dir(dir: &std::path::Path) {
     std::fs::create_dir_all(dir).expect("mkdir model dir");
     for f in NER_MODEL_REQUIRED_FILES {
-        std::fs::write(dir.join(f), b"x").expect("write stub file");
+        let path = dir.join(f);
+        std::fs::create_dir_all(path.parent().expect("model file parent"))
+            .expect("mkdir model file parent");
+        std::fs::write(path, b"x").expect("write stub file");
     }
 }
 
@@ -602,7 +579,7 @@ fn default_xdg_model_dir_prefers_xdg_data_home() {
     let dir = default_xdg_model_dir_with(&env).expect("env supplies both");
     assert_eq!(
         dir,
-        PathBuf::from("/srv/data/brain/models/gliner-small-v2.1")
+        PathBuf::from("/srv/data/brain/models/gliner2.5-multi-v1")
     );
 }
 
@@ -612,7 +589,7 @@ fn default_xdg_model_dir_falls_back_to_home_local_share() {
     let dir = default_xdg_model_dir_with(&env).expect("HOME is set");
     assert_eq!(
         dir,
-        PathBuf::from("/home/dev/.local/share/brain/models/gliner-small-v2.1")
+        PathBuf::from("/home/dev/.local/share/brain/models/gliner2.5-multi-v1")
     );
 }
 
@@ -625,26 +602,33 @@ fn default_xdg_model_dir_falls_back_to_home_local_share() {
 #[test]
 #[ignore = "requires BRAIN_NER_MODEL_PATH and an operator-provided GLiNER model"]
 fn real_inference_returns_brain_qnames_for_alice() {
-    let path = match std::env::var("BRAIN_NER_MODEL_PATH") {
-        Ok(p) => p,
-        Err(_) => {
-            eprintln!("BRAIN_NER_MODEL_PATH unset — skipping");
-            return;
-        }
-    };
-    let cfg = ClassifierConfig::with_model_path(path.into());
-    let model = GlinerClassifier::load(&cfg).expect("load");
-    let labels = ["brain:Person", "brain:Place"];
-    let spans = model
-        .predict("Alice met Bob in Paris.", &labels)
-        .expect("predict");
-    // GLiNER emits the qnames we passed in verbatim.
-    assert!(spans
+    let path = std::env::var_os("BRAIN_NER_MODEL_PATH").expect("installed GLiNER2.5 model path");
+    let model = Arc::new(
+        GlinerClassifier::load(&ClassifierConfig::with_model_path(path.into())).expect("load"),
+    );
+    let qualified = Arc::new(vec!["brain:Person".into(), "brain:Place".into()]);
+    let ext = ClassifierExtractor::new(
+        ExtractorId::from(1),
+        "brain:gliner".into(),
+        entity_target(),
+        1,
+        DEFAULT_GLINER_THRESHOLD,
+        model,
+        qualified,
+    );
+    let reg = ExtractorRegistry::new();
+    let result =
+        futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Alice met Bob in Paris.")));
+    assert!(result
+        .items
         .iter()
-        .any(|s| s.label == "brain:Person" && s.text.contains("Alice")));
-    assert!(spans
+        .any(|item| matches!(item, ExtractedItem::EntityMention(mention)
+        if mention.entity_type_qname == "brain:Person" && mention.text == "Alice")));
+    assert!(result
+        .items
         .iter()
-        .any(|s| s.label == "brain:Place" && s.text.contains("Paris")));
+        .any(|item| matches!(item, ExtractedItem::EntityMention(mention)
+        if mention.entity_type_qname == "brain:Place" && mention.text == "Paris")));
 }
 
 #[test]

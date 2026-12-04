@@ -25,6 +25,7 @@ use futures_lite::FutureExt;
 use futures_util::future::{join_all, FutureExt as UtilFutureExt};
 use glommio::timer::sleep;
 use glommio::{Latency, Shares, Task, TaskQueueHandle};
+use tokio::sync::watch;
 use tracing::{debug, error, info, warn, Instrument};
 
 use crate::config::{WorkerConfig, WorkerKind};
@@ -35,6 +36,98 @@ use crate::worker::{NotifiedWork, Worker};
 
 const NOTIFIED_RETRY_DELAY: Duration = Duration::from_secs(1);
 const SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_secs(5);
+// Long waits use steps that fit Glommio's io_uring timeout.
+const MAX_OPTIONAL_SLEEP: Duration = Duration::from_secs(86_400);
+
+/// Cadences that can change while the scheduler is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveWorkerIntervals {
+    embedder_cache_eviction: Duration,
+}
+
+impl LiveWorkerIntervals {
+    /// Accepts positive intervals that can be scheduled on the monotonic clock.
+    #[must_use]
+    pub fn new(embedder_cache_eviction: Duration) -> Option<Self> {
+        if embedder_cache_eviction.is_zero()
+            || Instant::now()
+                .checked_add(embedder_cache_eviction)
+                .is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            embedder_cache_eviction,
+        })
+    }
+
+    #[must_use]
+    pub fn embedder_cache_eviction(self) -> Duration {
+        self.embedder_cache_eviction
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VersionedInterval {
+    duration: Duration,
+    // Tracks cadence changes even when the watched duration returns to its prior value.
+    revision: u64,
+}
+
+impl VersionedInterval {
+    fn new(duration: Duration) -> Self {
+        Self {
+            duration,
+            revision: 0,
+        }
+    }
+
+    fn update(&mut self, duration: Duration) -> bool {
+        if self.duration == duration {
+            return false;
+        }
+        self.duration = duration;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+}
+
+struct IntervalSnapshot {
+    embedder_cache_eviction: VersionedInterval,
+}
+
+/// Shares a single cadence snapshot with the subscribed shard schedulers.
+#[derive(Clone)]
+pub struct LiveWorkerIntervalPublisher {
+    sender: watch::Sender<IntervalSnapshot>,
+}
+
+impl LiveWorkerIntervalPublisher {
+    #[must_use]
+    pub fn new(initial: LiveWorkerIntervals) -> Self {
+        let (sender, _) = watch::channel(IntervalSnapshot {
+            embedder_cache_eviction: VersionedInterval::new(initial.embedder_cache_eviction()),
+        });
+        Self { sender }
+    }
+
+    #[must_use]
+    pub fn current(&self) -> LiveWorkerIntervals {
+        let snapshot = self.sender.borrow();
+        LiveWorkerIntervals {
+            embedder_cache_eviction: snapshot.embedder_cache_eviction.duration,
+        }
+    }
+
+    /// Publishes the cadence and wakes subscribers only when it differs.
+    pub fn publish(&self, intervals: LiveWorkerIntervals) {
+        self.sender.send_if_modified(|current| {
+            current
+                .embedder_cache_eviction
+                .update(intervals.embedder_cache_eviction())
+        });
+    }
+}
 
 /// Per-worker control surface.
 ///
@@ -156,6 +249,7 @@ impl ShutdownSummary {
 pub struct WorkerScheduler {
     handles: HashMap<&'static str, WorkerHandle>,
     shutdown: Arc<AtomicBool>,
+    live_intervals: Option<watch::Receiver<IntervalSnapshot>>,
     /// The task queue every worker runs in, created on first `register`.
     ///
     /// Derivation runs here rather than in the executor's default queue, which
@@ -201,7 +295,17 @@ impl WorkerScheduler {
         Self {
             handles: HashMap::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
+            live_intervals: None,
             background: None,
+        }
+    }
+
+    /// Opt this scheduler into live cache eviction cadences.
+    #[must_use]
+    pub fn with_live_intervals(publisher: &LiveWorkerIntervalPublisher) -> Self {
+        Self {
+            live_intervals: Some(publisher.sender.subscribe()),
+            ..Self::new()
         }
     }
 
@@ -245,6 +349,12 @@ impl WorkerScheduler {
         };
         let queue = self.background_queue();
         let cycle_in_flight = Rc::new(Cell::new(false));
+        let live_interval = self.live_intervals.as_ref().and_then(|intervals| {
+            LiveInterval::for_worker(kind).map(|interval| IntervalSubscription {
+                intervals: intervals.clone(),
+                interval,
+            })
+        });
         let task = glommio::spawn_local_into(
             worker_loop(
                 worker.clone(),
@@ -252,6 +362,7 @@ impl WorkerScheduler {
                 metrics.clone(),
                 controls.clone(),
                 cycle_in_flight.clone(),
+                live_interval,
             )
             .in_current_span(),
             queue,
@@ -457,6 +568,106 @@ enum CycleWake {
     Notified,
 }
 
+#[derive(Clone, Copy)]
+enum LiveInterval {
+    EmbedderCacheEviction,
+}
+
+impl LiveInterval {
+    fn for_worker(kind: WorkerKind) -> Option<Self> {
+        match kind {
+            WorkerKind::EmbedderCacheEvict => Some(Self::EmbedderCacheEviction),
+            _ => None,
+        }
+    }
+
+    fn read(self, intervals: &IntervalSnapshot) -> VersionedInterval {
+        match self {
+            Self::EmbedderCacheEviction => intervals.embedder_cache_eviction,
+        }
+    }
+}
+
+struct IntervalSubscription {
+    intervals: watch::Receiver<IntervalSnapshot>,
+    interval: LiveInterval,
+}
+
+impl IntervalSubscription {
+    fn read(&mut self) -> VersionedInterval {
+        self.interval.read(&self.intervals.borrow_and_update())
+    }
+}
+
+struct OptionalTimer {
+    interval: VersionedInterval,
+    deadline: Option<Instant>,
+    subscription: Option<IntervalSubscription>,
+}
+
+impl OptionalTimer {
+    fn new(interval: Duration, mut subscription: Option<IntervalSubscription>) -> Self {
+        let interval = subscription.as_mut().map_or_else(
+            || VersionedInterval::new(interval),
+            IntervalSubscription::read,
+        );
+        Self {
+            interval,
+            deadline: Instant::now().checked_add(interval.duration),
+            subscription,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.deadline = Instant::now().checked_add(self.interval.duration);
+    }
+
+    async fn wait(&mut self) {
+        enum Wake {
+            Tick,
+            Updated(VersionedInterval),
+            Closed,
+        }
+
+        loop {
+            let deadline = self.deadline;
+            let timer = async move {
+                if let Some(at) = deadline {
+                    loop {
+                        let remaining = at.saturating_duration_since(Instant::now());
+                        sleep(remaining.min(MAX_OPTIONAL_SLEEP)).await;
+                        if remaining <= MAX_OPTIONAL_SLEEP {
+                            break;
+                        }
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+                Wake::Tick
+            };
+            let Some(subscription) = self.subscription.as_mut() else {
+                timer.await;
+                return;
+            };
+            let change = async {
+                match subscription.intervals.changed().await {
+                    Ok(()) => Wake::Updated(subscription.read()),
+                    Err(_) => Wake::Closed,
+                }
+            };
+            match change.or(timer).await {
+                Wake::Tick => return,
+                Wake::Updated(interval) if interval.revision != self.interval.revision => {
+                    self.interval = interval;
+                    self.reset();
+                }
+                Wake::Updated(_) => {}
+                Wake::Closed => self.subscription = None,
+            }
+        }
+    }
+}
+
 /// Runs optional cycles at `cfg.interval` or on a `run_now` wake while the
 /// worker is enabled and unpaused. Workers with `skip_first_tick` wait one
 /// interval for their first scheduled tick. Other workers tick immediately.
@@ -476,13 +687,14 @@ async fn worker_loop(
     metrics: Arc<WorkerMetrics>,
     controls: Arc<WorkerControls>,
     cycle_in_flight: Rc<Cell<bool>>,
+    live_interval: Option<IntervalSubscription>,
 ) {
     let name = worker.name();
     let cfg = worker.config();
     let notifications = worker.work_notification();
     let mut retry_at: Option<Instant> = None;
     let mut first_tick = !worker.skip_first_tick();
-    let mut optional_at = Instant::now() + cfg.interval;
+    let mut optional_timer = OptionalTimer::new(cfg.interval, live_interval);
     loop {
         if ctx.is_shutdown() {
             break;
@@ -490,12 +702,11 @@ async fn worker_loop(
         let wake = if std::mem::take(&mut first_tick) {
             CycleWake::Optional
         } else {
-            let optional_deadline = optional_at;
             let retry_deadline = retry_at;
             let notifications = notifications.as_ref();
             let wake_rx = &controls.wake_rx;
-            let optional = async move {
-                sleep(optional_deadline.saturating_duration_since(Instant::now())).await;
+            let optional = async {
+                optional_timer.wait().await;
                 CycleWake::Optional
             };
             let run_now = async move {
@@ -630,7 +841,7 @@ async fn worker_loop(
             }
         }
         if !mandatory {
-            optional_at = Instant::now() + cfg.interval;
+            optional_timer.reset();
         }
     }
     debug!(worker = name, "loop exiting");
@@ -684,6 +895,230 @@ mod tests {
         fn fingerprint(&self) -> [u8; 16] {
             [0; 16]
         }
+    }
+
+    struct IntervalProbeWorker {
+        kind: WorkerKind,
+        optional: flume::Sender<Instant>,
+        notifications: flume::Receiver<()>,
+        notified: flume::Sender<Instant>,
+        should_retry: Cell<bool>,
+    }
+
+    impl Worker for IntervalProbeWorker {
+        fn name(&self) -> &'static str {
+            self.kind.name()
+        }
+
+        fn kind(&self) -> WorkerKind {
+            self.kind
+        }
+
+        fn config(&self) -> WorkerConfig {
+            let mut config = WorkerConfig::defaults_for(self.kind);
+            config.enabled = true;
+            config.interval = Duration::from_secs(60);
+            config
+        }
+
+        fn skip_first_tick(&self) -> bool {
+            true
+        }
+
+        fn work_notification(&self) -> Option<flume::Receiver<()>> {
+            Some(self.notifications.clone())
+        }
+
+        fn run_cycle<'a>(
+            &'a self,
+            _ctx: &'a WorkerContext,
+        ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + 'a>> {
+            Box::pin(async {
+                let _ = self.optional.try_send(Instant::now());
+                Ok(0)
+            })
+        }
+
+        fn run_notified_work<'a>(
+            &'a self,
+            _ctx: &'a WorkerContext,
+        ) -> Pin<Box<dyn Future<Output = Result<NotifiedWork, WorkerError>> + 'a>> {
+            Box::pin(async {
+                let _ = self.notified.try_send(Instant::now());
+                if self.should_retry.replace(false) {
+                    return Ok(NotifiedWork::Retry);
+                }
+                Ok(NotifiedWork::Complete(0))
+            })
+        }
+    }
+
+    async fn probe_cycle(rx: &flume::Receiver<Instant>) -> Instant {
+        async { rx.recv_async().await.unwrap() }
+            .or(async {
+                sleep(Duration::from_secs(3)).await;
+                panic!("worker did not run before the test deadline")
+            })
+            .await
+    }
+
+    #[test]
+    fn live_worker_intervals_reschedule_selected_workers_without_forcing_cycles() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let root = tempfile::tempdir().unwrap();
+                let fixture =
+                    crate::test_support::shard_fixture(root.path(), Arc::new(UnusedDispatcher));
+                let ops = Rc::new(brain_ops::test_support::ops_context_for_tests(
+                    fixture.executor,
+                    root.path(),
+                ));
+                let long = Duration::from_secs(60);
+                let short = Duration::from_millis(80);
+                let initial = LiveWorkerIntervals::new(long).unwrap();
+                let publisher = LiveWorkerIntervalPublisher::new(initial);
+                let mut scheduler = WorkerScheduler::with_live_intervals(&publisher);
+                let (cache, cache_ticks) = flume::bounded(2);
+                let (fixed, fixed_ticks) = flume::bounded(2);
+                let (notify, notifications) = flume::bounded(1);
+                let (notified, mandatory_ticks) = flume::bounded(2);
+                scheduler
+                    .register(
+                        Rc::new(IntervalProbeWorker {
+                            kind: WorkerKind::EmbedderCacheEvict,
+                            optional: cache,
+                            notifications: flume::bounded(1).1,
+                            notified: flume::bounded(1).0,
+                            should_retry: Cell::new(false),
+                        }),
+                        ops.clone(),
+                    )
+                    .unwrap();
+                scheduler
+                    .register(
+                        Rc::new(IntervalProbeWorker {
+                            kind: WorkerKind::FrameReclaim,
+                            optional: fixed,
+                            notifications,
+                            notified,
+                            should_retry: Cell::new(true),
+                        }),
+                        ops,
+                    )
+                    .unwrap();
+                let fixed_name = WorkerKind::FrameReclaim.name();
+                assert!(scheduler.pause(fixed_name));
+                sleep(Duration::from_millis(10)).await;
+
+                let published_at = Instant::now();
+                let changed = LiveWorkerIntervals::new(short).unwrap();
+                publisher.publish(changed);
+                assert_eq!(publisher.current(), changed);
+                let first = probe_cycle(&cache_ticks).await;
+                assert!(first.duration_since(published_at) >= short);
+                assert!(fixed_ticks.is_empty());
+
+                notify.try_send(()).unwrap();
+                let notified_at = probe_cycle(&mandatory_ticks).await;
+                publisher.publish(LiveWorkerIntervals::new(short).unwrap());
+                drop(publisher);
+                let next = probe_cycle(&cache_ticks).await;
+                assert!(next.duration_since(first) >= short);
+                let retried_at = probe_cycle(&mandatory_ticks).await;
+                assert!(retried_at.duration_since(notified_at) >= NOTIFIED_RETRY_DELAY);
+                assert!(fixed_ticks.is_empty());
+
+                assert!(scheduler.resume(fixed_name));
+                probe_cycle(&fixed_ticks).await;
+                assert!(scheduler.run_now(fixed_name));
+                probe_cycle(&fixed_ticks).await;
+                assert!(scheduler.shutdown().await.unwrap());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn live_worker_intervals_ignore_unchanged_values_and_keep_deadline_after_close() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let interval = Duration::from_secs(60);
+                assert!(LiveWorkerIntervals::new(Duration::ZERO).is_none());
+                assert!(LiveWorkerIntervals::new(Duration::MAX).is_none());
+                let initial = LiveWorkerIntervals::new(interval).unwrap();
+                let publisher = LiveWorkerIntervalPublisher::new(initial);
+                let mut timer = OptionalTimer::new(
+                    interval,
+                    Some(IntervalSubscription {
+                        intervals: publisher.sender.subscribe(),
+                        interval: LiveInterval::EmbedderCacheEviction,
+                    }),
+                );
+                let deadline = timer.deadline;
+                publisher.publish(initial);
+                assert!(!timer
+                    .subscription
+                    .as_ref()
+                    .unwrap()
+                    .intervals
+                    .has_changed()
+                    .unwrap());
+                publisher.publish(initial);
+                assert!(futures_lite::future::poll_once(timer.wait())
+                    .await
+                    .is_none());
+                assert_eq!(timer.deadline, deadline);
+                drop(publisher);
+                assert!(futures_lite::future::poll_once(timer.wait())
+                    .await
+                    .is_none());
+                assert!(timer.subscription.is_none());
+                assert_eq!(timer.deadline, deadline);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn live_worker_intervals_reset_deadline_after_coalesced_changes() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let interval = Duration::from_secs(60);
+                let initial = LiveWorkerIntervals::new(interval).unwrap();
+                let publisher = LiveWorkerIntervalPublisher::new(initial);
+                let mut cache = OptionalTimer::new(
+                    interval,
+                    Some(IntervalSubscription {
+                        intervals: publisher.sender.subscribe(),
+                        interval: LiveInterval::EmbedderCacheEviction,
+                    }),
+                );
+                let mut fixed = OptionalTimer::new(interval, None);
+                let prior_deadline = Some(Instant::now() + interval / 2);
+                cache.deadline = prior_deadline;
+                fixed.deadline = prior_deadline;
+
+                publisher.publish(LiveWorkerIntervals::new(interval * 2).unwrap());
+                publisher.publish(initial);
+                assert_eq!(publisher.current(), initial);
+
+                let before_observation = Instant::now();
+                assert!(futures_lite::future::poll_once(cache.wait())
+                    .await
+                    .is_none());
+                assert_eq!(cache.interval.duration, interval);
+                assert!(cache.deadline.unwrap() >= before_observation + interval);
+
+                assert!(futures_lite::future::poll_once(fixed.wait())
+                    .await
+                    .is_none());
+                assert_eq!(fixed.deadline, prior_deadline);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     struct CancelledWorker {

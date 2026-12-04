@@ -5,9 +5,8 @@
 //! - [`build_public`] — `/healthz`, `/readyz`, `/metrics`. Safe to
 //!   expose to load balancers and Prometheus scrapers. Bound to
 //!   `metrics_addr`.
-//! - [`build_admin`] — all 31 `/v1/*` route registrations.
-//!   Operationally sensitive (audit log, snapshots, worker control,
-//!   config). Bound to `admin_addr` — loopback in the shipped config.
+//! - [`build_admin`] — authenticated `/v1/*` operator routes.
+//!   The shipped config binds `admin_addr` to loopback.
 //! - [`build_unified`] — both of the above on one router. Test-only.
 //!
 //! `with_state` and `with_state_prefix` hide the `Arc::clone`
@@ -35,8 +34,7 @@ pub fn build_public(state: Arc<AdminState>) -> Router<Incoming> {
     with_state(r, Method::GET, "/metrics", state, metrics::handle)
 }
 
-/// All 31 `/v1/*` admin route registrations over 24 distinct path
-/// patterns. Bind to loopback or front with mTLS.
+/// Build the authenticated `/v1/*` operator router.
 pub fn build_admin(state: Arc<AdminState>) -> Router<Incoming> {
     let r = Router::new();
     attach_v1_routes(r, state)
@@ -237,14 +235,6 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
 
     // ──────── /v1/shards ───────────────────────────────────────────────
     let r = with_state(r, Method::GET, "/v1/shards", state.clone(), shard::list);
-    let r = with_state(r, Method::POST, "/v1/shards", state.clone(), shard::create);
-    let r = with_state_prefix(
-        r,
-        Method::DELETE,
-        "/v1/shards/",
-        state.clone(),
-        shard::delete,
-    );
 
     // ──────── /v1/erasure — §9a's subject erasure ──────────────────────
     // Hold, then phase 1, then the receipt. A legal hold refuses the whole

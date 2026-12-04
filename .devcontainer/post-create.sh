@@ -30,16 +30,15 @@ just check-skills
 # ---------------------------------------------------------------------------
 # Required model bootstrap.
 #
-# brain-server requires the GLiNER zero-shot NER classifier on disk.
-# Bootstrap downloads GLiNER and the reranker; the reranker is required
+# brain-server requires the GLiNER2.5 Multi classifier on disk.
+# Bootstrap installs the classifier and the reranker. The reranker is required
 # when enabled. The embedding endpoint requires BRAIN_EMBED_OPENAI_KEY
 # before starting the server.
 #
-# Pure download: brain loads the GLiNER pickle directly via candle's
-# PthTensors, so there's no torch / safetensors conversion to run.
-# Only curl is required.
+# The installer verifies the pinned GLiNER assets and packs the encoder
+# weights as F16 using Python's standard library.
 #
-# Idempotent: the script skips files that already exist. For persistent
+# The script reuses verified bundles. For persistent
 # model storage across container rebuilds, mount a volume at
 # /root/.local/share/brain/models in devcontainer.json.
 #
@@ -51,7 +50,7 @@ if [[ "${BRAIN_SKIP_MODEL_BOOTSTRAP:-0}" == "1" ]]; then
   echo "==> Skipping model bootstrap (BRAIN_SKIP_MODEL_BOOTSTRAP=1)"
 else
   echo
-  echo "==> Bootstrapping models (urchade/gliner_small-v2.1 + BAAI/bge-reranker-base)"
+  echo "==> Bootstrapping models (fastino/gliner2.5-multi-v1 + BAAI/bge-reranker-base)"
   echo "    set BRAIN_SKIP_MODEL_BOOTSTRAP=1 to opt out of this step"
   if ! ./.devcontainer/bootstrap-model.sh; then
     echo
@@ -71,7 +70,7 @@ Container ready. Useful commands:
   cargo run --bin brain-server -- --config config/dev.toml
 
 Models live at:
-  /root/.local/share/brain/models/{gliner-small-v2.1,bge-reranker-base}/
+  /root/.local/share/brain/models/{gliner2.5-multi-v1,bge-reranker-base}/
 
 See README.md "Development environment" for the full reference.
 EOF

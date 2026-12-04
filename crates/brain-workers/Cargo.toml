@@ -34,6 +34,8 @@ futures-lite.workspace = true
 futures-util.workspace = true
 # Per-worker run-now wakeup channel (Glommio-compatible).
 flume.workspace = true
+# Watch channel for the shared live cadence snapshot.
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 brain-embed = { path = "../brain-embed" }

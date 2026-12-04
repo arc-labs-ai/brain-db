@@ -115,10 +115,10 @@ use brain_workers::{rebuild_memory_index, RebuildOutcome, RebuildSource};
 use brain_workers::{
     AccessBoostWorker, AutoEdgeKnobs, AutoEdgeWorker, CacheEvictionWorker, ConsolidationWorker,
     CounterReconcileWorker, DecayWorker, DisabledCacheEvictionSource, DisabledSummarizer,
-    EdgeScrubWorker, ExtractorKnobs, ExtractorWorker, HnswMaintenanceWorker,
-    IdempotencyCleanupWorker, LlmCacheSweeper, MetricsSnapshot, SlotReclamationWorker,
-    SnapshotWorker, SpaceGraphWarmWorker, Summarizer, WalRetentionWorker, Worker, WorkerConfig,
-    WorkerKind, WorkerScheduler,
+    EdgeScrubWorker, ExtractorKnobs, ExtractorWorker, GlommioClassifierOffload,
+    HnswMaintenanceWorker, IdempotencyCleanupWorker, LiveWorkerIntervalPublisher, LlmCacheSweeper,
+    MetricsSnapshot, SlotReclamationWorker, SnapshotWorker, SpaceGraphWarmWorker, Summarizer,
+    WalRetentionWorker, Worker, WorkerConfig, WorkerKind, WorkerScheduler,
 };
 
 use self::adapters::{
@@ -258,10 +258,8 @@ pub(crate) enum ShardRequest {
         reply_tx: Sender<StorageStatsSnapshot>,
     },
     /// Measure the durable extraction (derivation) backlog from the
-    /// shard's metadata redb. Used by the admin `/metrics` path and the
-    /// debug snapshot. `None` means the read failed — callers emit
-    /// nothing rather than a zero, because a fabricated "no backlog"
-    /// is the exact blindness this metric exists to remove.
+    /// shard's namespace stores. Used by metrics and the debug snapshot.
+    /// A sample includes whether it covers the whole namespace catalog.
     ExtractionBacklog {
         reply_tx: Sender<Option<ExtractionBacklogSnapshot>>,
     },
@@ -431,12 +429,27 @@ pub struct StorageStatsSnapshot {
 /// margin, so this pair — how much work is owed and how stale the
 /// oldest of it is — is what tells an operator a workspace is degrading
 /// while every request still returns 200.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtractionBacklogSnapshot {
-    /// Memories durably queued for extraction. Exact.
+    /// Memories durably queued in the stores measured.
     pub depth: u64,
-    /// Seconds the oldest queued memory has waited. Zero when empty.
+    /// Seconds the oldest scanned memory has waited. Zero when empty.
     pub oldest_age_secs: u64,
+    coverage: BacklogCoverage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BacklogCoverage {
+    Complete,
+    Partial,
+}
+
+impl ExtractionBacklogSnapshot {
+    /// Whether all cataloged namespaces and every open store were measured.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.coverage == BacklogCoverage::Complete
+    }
 }
 
 /// Owned snapshot descriptor surfaced through `ShardHandle`. Mirrors
@@ -558,13 +571,11 @@ pub struct ShardSpawnConfig {
     index_params: IndexParams,
     /// Maximum number of occupied or reserved slots in the memory index's pending tier.
     pending_capacity: PendingCapacity,
-    /// Maintenance-worker cadences from `[workers]`, resolved against the
+    /// Startup maintenance cadences from `[workers]`, resolved against the
     /// built-in table and paired with the kind each one governs.
-    ///
-    /// Applied before registration because that is the only moment that
-    /// matters: the scheduler reads a worker's config once and sleeps on that
-    /// interval for the life of the process.
     maintenance_worker_configs: [(WorkerKind, WorkerConfig); 11],
+    /// Process-wide updates to supported maintenance cadences.
+    live_worker_intervals: Option<LiveWorkerIntervalPublisher>,
     /// Defaults to [`DisabledSummarizer`], which makes consolidation a no-op.
     /// [`Self::from_config`] takes the process-wide summarizer from [`ShardDeps`].
     summarizer: Arc<dyn Summarizer>,
@@ -1046,6 +1057,7 @@ impl ShardSpawnConfig {
             pending_capacity: PendingCapacity::default(),
             maintenance_worker_configs: crate::config::WorkersConfig::default()
                 .maintenance_worker_configs(),
+            live_worker_intervals: None,
             summarizer: Arc::new(DisabledSummarizer),
             auto_edge: AutoEdgeSpawnConfig::default(),
             extractor: ExtractorSpawnConfig::default(),
@@ -1108,6 +1120,7 @@ impl ShardSpawnConfig {
             index_params: cfg.hnsw.index_params(),
             pending_capacity,
             maintenance_worker_configs: cfg.workers.maintenance_worker_configs(),
+            live_worker_intervals: None,
             summarizer: deps.summarizer,
             auto_edge: AutoEdgeSpawnConfig {
                 enabled: cfg.workers.auto_edge.enabled,
@@ -1228,6 +1241,13 @@ impl ShardSpawnConfig {
             embedding_identity: deps.embedding_identity,
             key_sources: deps.key_sources,
         })
+    }
+
+    /// Subscribe the shard scheduler to the process's live worker cadences.
+    #[must_use]
+    pub fn with_live_worker_intervals(mut self, publisher: LiveWorkerIntervalPublisher) -> Self {
+        self.live_worker_intervals = Some(publisher);
+        self
     }
 
     fn validate_pending_capacity(
@@ -1499,6 +1519,7 @@ pub struct ShardHandle {
     hype_cleanup: Arc<brain_ops::handlers::HypeCleanup>,
     shard_id: ShardId,
     tx: Sender<ShardRequest>,
+    dispatch_permits: Receiver<()>,
     /// Cross-shard event-feed. The shard's
     /// `fanout_task` drains `OpsContext::events` (brain-ops's
     /// in-process broadcast bus) and publishes each envelope through
@@ -1573,6 +1594,7 @@ impl ShardHandle {
             hype_cleanup: Arc::default(),
             shard_id,
             tx,
+            dispatch_permits: flume::bounded(0).1,
             events: events_rx,
             wal_dir: std::path::PathBuf::new(),
             shard_uuid: [0u8; 16],
@@ -1674,6 +1696,15 @@ impl ShardHandle {
     #[must_use]
     pub fn queue_depth(&self) -> usize {
         self.tx.len()
+    }
+
+    /// Number of admitted detached dispatches holding a permit.
+    #[must_use]
+    pub fn active_tasks(&self) -> usize {
+        self.dispatch_permits
+            .capacity()
+            .expect("dispatch permit channel is bounded")
+            - self.dispatch_permits.len()
     }
 
     /// Read-only handle to the AutoEdgeWorker metric
@@ -1982,8 +2013,8 @@ impl ShardHandle {
     /// that asks for it, inside the shard executor where the metadata
     /// read txn lives; nothing on the write path pays for it.
     ///
-    /// `Ok(None)` means the metadata read failed. The caller emits an
-    /// absent series, never a zero.
+    /// `Ok(None)` means the backlog is unknown. A successful measurement
+    /// includes catalog coverage and can report a known empty shard.
     pub async fn extraction_backlog(
         &self,
     ) -> Result<Option<ExtractionBacklogSnapshot>, ShardError> {
@@ -2422,6 +2453,7 @@ struct Shard {
     ops: Rc<OpsContext>,
     /// Per-shard worker scheduler. `Option` so shutdown can `.take()`.
     scheduler: Option<WorkerScheduler>,
+    classifier_offload: Arc<GlommioClassifierOffload>,
     /// Snapshot source for the admin HTTP routes.
     /// Cloned from the same `Arc` the `SnapshotWorker` holds.
     snapshot_source: Rc<dyn SnapshotSource>,
@@ -2566,6 +2598,51 @@ fn extraction_pending_work(stores: &brain_planner::executor::context::NamespaceS
         depth = depth.saturating_add(count);
     }
     depth
+}
+
+/// Measure open namespace queues against the catalog as of collection.
+/// Depth sums across measured stores and age is their oldest scanned entry.
+fn extraction_backlog(stores: &NamespaceStores) -> Option<ExtractionBacklogSnapshot> {
+    let catalog = stores.catalog().snapshot();
+    let open = stores.sweep_namespaces();
+    let open_count = open.len();
+    let now = brain_ops::clock::now_unix_nanos();
+    let mut measured = 0;
+    let mut measured_catalog = 0;
+    let mut depth = 0u64;
+    let mut oldest_age_secs = 0u64;
+    for (namespace, store) in open {
+        let Ok(rtxn) = store.read_txn().inspect_err(|error| {
+            warn!(namespace = namespace.raw(), %error, "extraction backlog read_txn failed");
+        }) else {
+            continue;
+        };
+        let Ok(backlog) = brain_metadata::extraction_queue_backlog(
+            &rtxn,
+            brain_metadata::EXTRACTION_BACKLOG_SCAN_CAP,
+        )
+        .inspect_err(|error| {
+            warn!(namespace = namespace.raw(), %error, "extraction backlog read failed");
+        }) else {
+            continue;
+        };
+        measured += 1;
+        measured_catalog += usize::from(catalog.contains_key(&namespace));
+        depth += backlog.depth;
+        oldest_age_secs = oldest_age_secs.max(backlog.oldest_age_secs(now));
+    }
+    let coverage = if measured == open_count && measured_catalog == catalog.len() {
+        BacklogCoverage::Complete
+    } else if measured > 0 {
+        BacklogCoverage::Partial
+    } else {
+        return None;
+    };
+    Some(ExtractionBacklogSnapshot {
+        depth,
+        oldest_age_secs,
+        coverage,
+    })
 }
 
 impl Shard {
@@ -2917,49 +2994,6 @@ impl Shard {
             arena_slots_used,
             arena_slots_free,
         }
-    }
-
-    /// Measure the durable extraction queue for `/metrics` and the debug
-    /// snapshot. The queue table is the authoritative record of derivation
-    /// work owed; the extractor's flume channel is only a wakeup hint and
-    /// its length says nothing about how far behind the shard is.
-    ///
-    /// Runs on the shard's own core at scrape cadence over a bounded row
-    /// window, so a deep queue cannot turn the scrape into a long stall.
-    /// Returns `None` if the metadata read fails — a failed measurement
-    /// must read as "unknown", not as "no backlog".
-    fn extraction_backlog(&self) -> Option<ExtractionBacklogSnapshot> {
-        // Folded over every store: depth sums, and the oldest age is the
-        // maximum. `None` is reserved for "no store could be measured", so a
-        // reachable-but-empty queue still reports a real zero — the
-        // distinction this function's contract rests on.
-        let now = brain_ops::clock::now_unix_nanos();
-        let mut measured = false;
-        let mut depth = 0u64;
-        let mut oldest_age_secs = 0u64;
-        for store in self.ops.executor.stores.sweep_targets() {
-            let Ok(rtxn) = store.read_txn().inspect_err(|e| {
-                warn!(error = %e, "extraction backlog read_txn failed");
-            }) else {
-                continue;
-            };
-            let Ok(backlog) = brain_metadata::extraction_queue_backlog(
-                &rtxn,
-                brain_metadata::EXTRACTION_BACKLOG_SCAN_CAP,
-            )
-            .inspect_err(|e| {
-                warn!(error = %e, "extraction backlog read failed");
-            }) else {
-                continue;
-            };
-            measured = true;
-            depth += backlog.depth;
-            oldest_age_secs = oldest_age_secs.max(backlog.oldest_age_secs(now));
-        }
-        measured.then_some(ExtractionBacklogSnapshot {
-            depth,
-            oldest_age_secs,
-        })
     }
 
     /// Publish a memory graph built from durable vectors and captured pending mutations.
@@ -4179,7 +4213,8 @@ pub fn spawn_shard(
     // defaulted to none, that `spawn_shards` never set, and that no
     // configuration key fed, so no deployment could ask for a pinned shard.
     let placement = Placement::Unbound;
-    let max_in_flight = requests_in_flight_for(&cfg);
+    let (permit_tx, permit_rx) = dispatch_permit_channel(requests_in_flight_for(&cfg));
+    let dispatch_permits = permit_rx.clone();
     let wal_config = cfg.wal_config;
     let summarizer = cfg.summarizer;
     let total_shards_for_ops = cfg.total_shards;
@@ -4199,6 +4234,7 @@ pub fn spawn_shard(
     let classifier = cfg.classifier;
     let index_spawn_cfg = cfg.index;
     let maintenance_worker_configs = cfg.maintenance_worker_configs;
+    let live_worker_intervals = cfg.live_worker_intervals;
 
     // ---- Cross-encoder (rerank) capability gate ----------------------------
     //
@@ -4629,6 +4665,7 @@ pub fn spawn_shard(
                 config: classifier_config,
                 model: classifier_model,
             } = classifier;
+            let classifier_offload = Arc::new(GlommioClassifierOffload::default());
             if classifier_model.is_none() {
                 tracing::info!(
                     target: "brain_server::shard",
@@ -4660,8 +4697,11 @@ pub fn spawn_shard(
                 );
                 drop(rtxn);
 
-                let materialize_deps =
-                    llm_deps.into_materialize_deps(classifier_model, entity_type_qnames);
+                let materialize_deps = llm_deps.into_materialize_deps(
+                    classifier_model,
+                    entity_type_qnames,
+                    classifier_offload.clone(),
+                );
                 // Stash a clone for the worker's live rebuild path; the
                 // build below only borrows it.
                 extractor_rebuild_deps = materialize_deps.clone();
@@ -5200,7 +5240,9 @@ pub fn spawn_shard(
                 Arc::new(DisabledCacheEvictionSource);
 
             // Spawn the per-shard scheduler + register all background workers.
-            let mut scheduler = WorkerScheduler::new();
+            let mut scheduler = live_worker_intervals
+                .as_ref()
+                .map_or_else(WorkerScheduler::new, WorkerScheduler::with_live_intervals);
             register_phase8_workers(
                 &mut scheduler,
                 ops.clone(),
@@ -5677,6 +5719,7 @@ pub fn spawn_shard(
                 wal: wal_cell,
                 ops,
                 scheduler: Some(scheduler),
+                classifier_offload,
                 snapshot_source,
                 rebuild_source: rebuild_source_for_shard,
                 hnsw_shared,
@@ -5699,7 +5742,7 @@ pub fn spawn_shard(
             let opener = glommio::spawn_local(
                 open_namespace_backlog(stores, Rc::clone(&opener_stop)).in_current_span(),
             );
-            shard_main_loop(shard, rx, max_in_flight, (opener_stop, opener)).await;
+            shard_main_loop(shard, rx, (permit_tx, permit_rx), (opener_stop, opener)).await;
         };
         run.instrument(executor_span)
     };
@@ -5723,6 +5766,7 @@ pub fn spawn_shard(
         hype_cleanup,
         shard_id,
         tx,
+        dispatch_permits,
         events: events_rx,
         wal_dir: wal_dir.clone(),
         shard_uuid,
@@ -5780,6 +5824,15 @@ pub fn requests_in_flight_for(cfg: &ShardSpawnConfig) -> usize {
     brain_core::bounds::requests_per_shard_for(cfg.wal_config.group_commit.max_batch_bytes)
 }
 
+fn dispatch_permit_channel(capacity: usize) -> (Sender<()>, Receiver<()>) {
+    let (tx, rx) = flume::bounded(capacity);
+    for _ in 0..capacity {
+        tx.try_send(())
+            .expect("permit channel just created with this capacity");
+    }
+    (tx, rx)
+}
+
 /// Admit one request and detach it onto this shard's local executor. The
 /// permit is held until the supplied future has completely finished.
 async fn admit_and_spawn<F, Fut>(permit_rx: Receiver<()>, permit_tx: Sender<()>, future_factory: F)
@@ -5798,15 +5851,12 @@ where
 async fn shard_main_loop(
     mut shard: Shard,
     rx: Receiver<ShardRequest>,
-    max_in_flight: usize,
+    (permit_tx, permit_rx): (Sender<()>, Receiver<()>),
     namespace_opener: (Rc<Cell<bool>>, glommio::Task<()>),
 ) {
-    let (permit_tx, permit_rx) = flume::bounded::<()>(max_in_flight);
-    for _ in 0..max_in_flight {
-        permit_tx
-            .send(())
-            .expect("permit channel just created with this capacity");
-    }
+    let max_in_flight = permit_rx
+        .capacity()
+        .expect("dispatch permit channel is bounded");
     let worker_status = worker_status::WorkerStatus::new();
     debug!(max_in_flight, "shard executor entering main loop");
     while let Ok(req) = rx.recv_async().await {
@@ -5921,7 +5971,7 @@ async fn shard_main_loop(
                 }
             }
             ShardRequest::ExtractionBacklog { reply_tx } => {
-                let backlog = shard.extraction_backlog();
+                let backlog = extraction_backlog(&shard.ops.executor.stores);
                 if reply_tx.send_async(backlog).await.is_err() {
                     warn!("ExtractionBacklog reply dropped (caller gone)");
                 }
@@ -6227,10 +6277,12 @@ async fn shard_main_loop(
         let _ = permit_rx.recv_async().await;
     }
 
-    // Clean shutdown: drain worker scheduler → final snapshot → WAL
+    // Clean shutdown: drain worker scheduler and classifier → final snapshot → WAL
     // committer → arena msync. Order matters:
     //   - Workers drain first so in-flight WAL appends complete and the
     //     background snapshot worker can't race with the final snapshot.
+    //   - Classifier passes can outlive a worker cycle and still need the
+    //     reactor to collect their responses.
     //   - Final snapshot runs while the WAL is still alive (it writes
     //     CHECKPOINT_BEGIN/END records) and bounds the next start's
     //     replay tail to "nothing since just now."
@@ -6247,6 +6299,7 @@ async fn shard_main_loop(
         },
         None => true,
     };
+    shard.classifier_offload.drain().await;
     // Final snapshot, only if there's something to snapshot. Mirrors the
     // worker's empty-HNSW guard: a shard that never received an encode
     // has no semantic state worth checkpointing, and writing
@@ -7174,6 +7227,65 @@ mod tests {
         assert_eq!(extraction_pending_work(&stores), 1);
     }
 
+    #[test]
+    fn extraction_backlog_coverage_known_empty_catalog_has_zero_depth_and_age() {
+        let (directory, metadata) = catalog_fixture();
+        let catalog = brain_storage::NamespaceCatalog::reconcile(directory.path(), &[]).unwrap();
+        let stores = NamespaceStores::from_catalog(metadata, catalog);
+
+        let backlog = extraction_backlog(&stores).expect("empty catalog is measurable");
+        assert!(backlog.is_complete());
+        assert_eq!(backlog.depth, 0);
+        assert_eq!(backlog.oldest_age_secs, 0);
+    }
+
+    #[test]
+    fn extraction_backlog_coverage_requires_success_for_every_cataloged_store() {
+        use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
+
+        let (directory, metadata) = catalog_fixture();
+        let ready_id = brain_core::NamespaceId::from(intern_ns(&metadata, "queue-ready"));
+        let late_id = brain_core::NamespaceId::from(intern_ns(&metadata, "queue-late"));
+        let stores = activate_namespace_stores(0, directory.path(), metadata).unwrap();
+        assert!(extraction_backlog(&stores).is_none());
+
+        for &namespace in stores.catalog().snapshot().keys() {
+            if namespace != late_id {
+                stores.get(namespace).unwrap();
+            }
+        }
+        let ready = stores.get(ready_id).unwrap();
+        let write = ready.write_txn().unwrap();
+        brain_metadata::extraction_queue_enqueue(&write, MemoryId::from(1u128), 1).unwrap();
+        write.commit().unwrap();
+
+        let unopened = extraction_backlog(&stores).expect("some queues were measured");
+        assert!(!unopened.is_complete());
+        assert_eq!(unopened.depth, 1);
+
+        let late = stores.get(late_id).unwrap();
+        let complete = extraction_backlog(&stores).expect("every queue was measured");
+        assert!(complete.is_complete());
+        assert_eq!(complete.depth, 1);
+        assert!(complete.oldest_age_secs > 0);
+
+        let write = late.write_txn().unwrap();
+        write.delete_table(EXTRACTION_QUEUE_TABLE).unwrap();
+        write.commit().unwrap();
+        let failed = extraction_backlog(&stores).expect("healthy queues still yield an aggregate");
+        assert!(!failed.is_complete());
+        assert_eq!(failed.depth, 1);
+
+        for (namespace, store) in stores.sweep_namespaces() {
+            if namespace != late_id {
+                let write = store.write_txn().unwrap();
+                write.delete_table(EXTRACTION_QUEUE_TABLE).unwrap();
+                write.commit().unwrap();
+            }
+        }
+        assert!(extraction_backlog(&stores).is_none());
+    }
+
     fn write_snapshot_manifest(dir: &Path, id: u64, memory_graph_present: bool) {
         std::fs::create_dir(dir).unwrap();
         snapshot_manifest::SnapshotManifest::new(
@@ -7909,31 +8021,40 @@ mod tests {
     #[test]
     fn bounded_dispatch_spawns_two_requests_in_flight() {
         glommio::LocalExecutor::default().run(async {
-            let (permit_tx, permit_rx) = flume::bounded(2);
-            permit_tx.send(()).expect("seed permit");
-            permit_tx.send(()).expect("seed permit");
-            let gate = Rendezvous::new(2);
-            let (done_tx, done_rx) = flume::bounded(2);
+            let (permit_tx, permit_rx) = dispatch_permit_channel(2);
+            let (request_tx, _request_rx) = flume::bounded(1);
+            let handle = ShardHandle {
+                dispatch_permits: permit_rx.clone(),
+                ..ShardHandle::new_for_test(0, request_tx)
+            };
+            let (started_tx, started_rx) = flume::bounded(2);
+            let (release_tx, release_rx) = flume::bounded(2);
 
-            let first = glommio::spawn_local({
-                let gate = gate.clone();
-                let done_tx = done_tx.clone();
-                admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || async move {
-                    let overlapped = gate.wait().await;
-                    let _ = done_tx.send_async(overlapped).await;
-                })
-            });
-            let second = glommio::spawn_local({
-                let gate = gate.clone();
-                admit_and_spawn(permit_rx, permit_tx, move || async move {
-                    let overlapped = gate.wait().await;
-                    let _ = done_tx.send_async(overlapped).await;
-                })
-            });
-            first.await;
-            second.await;
-            assert!(done_rx.recv_async().await.expect("first result"));
-            assert!(done_rx.recv_async().await.expect("second result"));
+            assert_eq!(handle.active_tasks(), 0);
+            glommio::timer::timeout(std::time::Duration::from_secs(2), async {
+                for _ in 0..2 {
+                    let started_tx = started_tx.clone();
+                    let release_rx = release_rx.clone();
+                    admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || async move {
+                        started_tx.try_send(()).expect("record dispatch start");
+                        release_rx.recv_async().await.expect("release dispatch");
+                    })
+                    .await;
+                }
+                for _ in 0..2 {
+                    started_rx.recv_async().await.expect("dispatch started");
+                }
+                assert_eq!(handle.active_tasks(), 2);
+                for _ in 0..2 {
+                    release_tx.try_send(()).expect("release dispatch");
+                }
+                while handle.active_tasks() != 0 {
+                    glommio::timer::Timer::new(std::time::Duration::from_millis(1)).await;
+                }
+                Ok::<(), glommio::GlommioError<()>>(())
+            })
+            .await
+            .expect("both detached dispatches start and return their permits");
         });
     }
 

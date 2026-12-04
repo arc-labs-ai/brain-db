@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use brain_server::admin;
+use brain_server::bootstrap::{RecentErrorLayer, RecentErrors};
 use brain_server::config;
 use brain_server::metrics;
 use brain_server::network::auth;
@@ -90,6 +91,13 @@ impl Bringup {
 /// Admin-only bringup. No shards spawned; the worker-counter test
 /// uses `start_admin_with_shards` instead.
 async fn start_admin_only() -> Bringup {
+    start_admin_with_config(config::Config::for_tests(), None).await
+}
+
+async fn start_admin_with_config(
+    config: config::Config,
+    live: Option<Arc<config::LiveConfig>>,
+) -> Bringup {
     let (trigger, signal) = ShutdownSignal::channel();
     let connections = Arc::new(ConnectionMetrics::default());
     let auth_store = {
@@ -99,15 +107,18 @@ async fn start_admin_only() -> Bringup {
         std::mem::forget(tmp);
         store
     };
-    let state = Arc::new(AdminState::new(
+    let mut state = AdminState::new(
         Arc::new(Vec::new()),
         connections,
-        Arc::new(config::Config::for_tests()),
+        Arc::new(config),
         Arc::new(metrics::request::RequestMetrics::new()),
         auth_store,
         None,
-    ));
-    let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), state, signal);
+    );
+    if let Some(live) = live {
+        state = state.with_live_config(live);
+    }
+    let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), Arc::new(state), signal);
     let bound = admin.bind().await.expect("bind admin");
     let admin_addr = bound.local_addr();
     let admin_handle = tokio::spawn(async move { bound.serve().await });
@@ -134,6 +145,14 @@ async fn start_admin_with_shards(n_shards: usize) -> Bringup {
 async fn start_admin_with_shard_config(
     n_shards: usize,
     configure: impl Fn(ShardSpawnConfig) -> ShardSpawnConfig,
+) -> Bringup {
+    start_admin_with_diagnostics(n_shards, configure, None).await
+}
+
+async fn start_admin_with_diagnostics(
+    n_shards: usize,
+    configure: impl Fn(ShardSpawnConfig) -> ShardSpawnConfig,
+    recent_errors: Option<Arc<RecentErrors>>,
 ) -> Bringup {
     let data_dir = TempDir::new().expect("tmp");
     let mut handles = Vec::with_capacity(n_shards);
@@ -183,15 +202,18 @@ async fn start_admin_with_shard_config(
     let conn_addr = bound_listener.local_addr();
     let listener_handle = tokio::spawn(async move { bound_listener.serve().await });
 
-    let state = Arc::new(AdminState::new(
+    let mut state = AdminState::new(
         shards,
         connections,
         Arc::new(config::Config::for_tests()),
         request_metrics,
         __auth_store.clone(),
         None,
-    ));
-    let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), state, signal);
+    );
+    if let Some(history) = recent_errors {
+        state = state.with_recent_errors(history);
+    }
+    let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), Arc::new(state), signal);
     let bound_admin = admin.bind().await.expect("bind admin");
     let admin_addr = bound_admin.local_addr();
     let admin_handle = tokio::spawn(async move { bound_admin.serve().await });
@@ -249,12 +271,7 @@ async fn http_post_authed(addr: SocketAddr, path: &str) -> (u16, String) {
 
 /// Single-shot authenticated request with an empty body.
 async fn http_send(addr: SocketAddr, method: &str, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {ADMIN_TOKEN}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).await.expect("send");
-    stream.flush().await.expect("flush");
+    let mut stream = open_authed_request(addr, method, path).await;
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.expect("read");
     let response = String::from_utf8_lossy(&buf).into_owned();
@@ -269,6 +286,16 @@ async fn http_send(addr: SocketAddr, method: &str, path: &str) -> (u16, String) 
         .map(|(_, b)| b.to_owned())
         .unwrap_or_default();
     (code, body)
+}
+
+async fn open_authed_request(addr: SocketAddr, method: &str, path: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {ADMIN_TOKEN}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("send");
+    stream.flush().await.expect("flush");
+    stream
 }
 
 /// Unauthenticated request; returns the whole raw response, lower-cased,
@@ -844,7 +871,7 @@ async fn errors_are_rfc9457_problems_with_required_headers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_get_returns_json() {
+async fn admin_live_config_get_returns_json_without_controller() {
     // (a) GET /v1/config works: returns the loaded config as JSON.
     let server = start_admin_only().await;
     let (code, body) = http_get_authed(server.admin_addr, "/v1/config").await;
@@ -908,7 +935,7 @@ async fn bounds_get_requires_the_operator_secret() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_reload_unavailable_without_path() {
+async fn admin_live_config_reload_unavailable_without_path() {
     // The test harness constructs AdminState without a config file path
     // (Config::for_tests has no file behind it), so reload reports
     // unavailable rather than acting on a non-existent file.
@@ -923,7 +950,7 @@ async fn config_reload_unavailable_without_path() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_set_boot_fixed_key_returns_501() {
+async fn admin_live_config_set_boot_fixed_key_returns_501() {
     // A boot-fixed key returns an honest 501 naming the key, not a no-op
     // success that pretends to apply a change nothing reads.
     let server = start_admin_only().await;
@@ -941,7 +968,7 @@ async fn config_set_boot_fixed_key_returns_501() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_set_missing_key_returns_400() {
+async fn admin_live_config_set_missing_key_returns_400() {
     let server = start_admin_only().await;
     let (code, body) = http_post_authed(server.admin_addr, "/v1/config").await;
     assert_eq!(code, 400, "missing key should 400; body:\n{body}");
@@ -949,7 +976,7 @@ async fn config_set_missing_key_returns_400() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_set_level_missing_value_returns_400() {
+async fn admin_live_config_set_level_missing_value_returns_400() {
     let server = start_admin_only().await;
     let (code, body) =
         http_post_authed(server.admin_addr, "/v1/config?key=monitoring.logging.level").await;
@@ -958,7 +985,7 @@ async fn config_set_level_missing_value_returns_400() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_set_level_unavailable_without_handle() {
+async fn admin_live_config_set_level_unavailable_without_controller() {
     // The level key is runtime-settable, but the harness wires no logging
     // handle, so the endpoint reports the capability unavailable rather
     // than 200-ing a change it cannot apply.
@@ -969,6 +996,247 @@ async fn config_set_level_unavailable_without_handle() {
     )
     .await;
     assert_eq!(code, 503, "set level w/o handle should 503; body:\n{body}");
+    server.stop().await;
+}
+
+fn live_config_test_logging() -> brain_server::bootstrap::logging::LoggingHandle {
+    use brain_server::bootstrap::logging::{init_pre_config, LoggingHandle};
+    use std::sync::OnceLock;
+
+    static LOGGING: OnceLock<LoggingHandle> = OnceLock::new();
+    LOGGING.get_or_init(init_pre_config).clone()
+}
+
+#[test]
+fn admin_live_config_recovers_after_blocking_pool_saturation() {
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
+    use tokio::time::{sleep, timeout};
+
+    const READ: &str = "/v1/config?key=workers.embedder_cache_eviction_interval_sec";
+
+    async fn occupy_blocking_worker() -> (mpsc::Sender<()>, JoinHandle<()>) {
+        let (occupied, pool_occupied) = oneshot::channel();
+        let (release, wait_for_release) = mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            occupied.send(()).expect("pool saturation observer");
+            let _ = wait_for_release.recv_timeout(Duration::from_secs(10));
+        });
+        pool_occupied.await.expect("blocking worker occupied");
+        (release, blocker)
+    }
+
+    async fn wait_for_edit_slot(live: &Arc<config::LiveConfig>, available: bool) {
+        while live.try_edit().is_ok() != available {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn read_eviction(addr: SocketAddr) -> u64 {
+        let (status, body) = http_get_authed(addr, READ).await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime with one blocking worker");
+    runtime.block_on(async {
+        let mut boot = config::Config::for_tests();
+        boot.workers.embedder_cache_eviction_interval_sec = Some(11);
+        let live = Arc::new(
+            config::LiveConfig::new("unused.toml".into(), &boot, live_config_test_logging())
+                .unwrap(),
+        );
+        let server = start_admin_with_config(boot, Some(live.clone())).await;
+        let addr = server.admin_addr;
+        let (release, blocker) = occupy_blocking_worker().await;
+
+        let (status, body) = timeout(
+            Duration::from_secs(4),
+            http_post_authed(addr, &format!("{READ}&value=19")),
+        )
+        .await
+        .expect("queued edit returned within the start budget");
+        assert_eq!(status, 503, "{body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            problem["detail"],
+            "config edit worker did not become ready in time"
+        );
+        assert_eq!(read_eviction(addr).await, 11);
+
+        drop(release);
+        blocker.await.unwrap();
+        timeout(Duration::from_secs(2), wait_for_edit_slot(&live, true))
+            .await
+            .expect("timed-out edit released its slot");
+        assert_eq!(read_eviction(addr).await, 11);
+
+        let (release, blocker) = occupy_blocking_worker().await;
+        timeout(Duration::from_millis(800), async {
+            let mut stream = open_authed_request(addr, "POST", &format!("{READ}&value=23")).await;
+            wait_for_edit_slot(&live, false).await;
+            stream.shutdown().await.expect("disconnect pending request");
+            let mut byte = [0];
+            assert_eq!(
+                stream.read(&mut byte).await.unwrap(),
+                0,
+                "peer closed while queued"
+            );
+        })
+        .await
+        .expect("pending request disconnected before the start deadline");
+
+        drop(release);
+        blocker.await.unwrap();
+        timeout(Duration::from_secs(2), wait_for_edit_slot(&live, true))
+            .await
+            .expect("disconnected edit released its slot");
+        assert_eq!(read_eviction(addr).await, 11);
+
+        let (status, body) = http_post_authed(addr, &format!("{READ}&value=29")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(read_eviction(addr).await, 29);
+        server.stop().await;
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_live_config_round_trips_effective_values_and_reload() {
+    use serde_json::{json, Value};
+
+    const LEVEL: &str = "monitoring.logging.level";
+    const FORMAT: &str = "monitoring.logging.format";
+    const EVICTION: &str = "workers.embedder_cache_eviction_interval_sec";
+    const RELOAD: &str = "/v1/config/reload";
+
+    fn file_config(ef_search: usize) -> String {
+        format!(
+            r#"
+[server]
+listen_addr = "127.0.0.1:0"
+metrics_addr = "127.0.0.1:0"
+admin_addr = "127.0.0.1:0"
+[storage]
+data_dir = "data"
+shard_count = 1
+[shard]
+arena_capacity_bytes = "1MiB"
+wal_segment_size_bytes = "1MiB"
+[hnsw]
+m = 16
+ef_search = {ef_search}
+ef_construction = 64
+[embedder]
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+model = "text-embedding-3-small"
+[monitoring.logging]
+level = "info"
+format = "compact"
+[workers]
+embedder_cache_eviction_interval_sec = 13
+[admin]
+token = "{ADMIN_TOKEN}"
+"#
+        )
+    }
+
+    async fn get_config(addr: SocketAddr, key: Option<&str>) -> Value {
+        let path = key.map_or_else(
+            || "/v1/config".to_owned(),
+            |key| format!("/v1/config?key={key}"),
+        );
+        let (status, body) = http_get_authed(addr, &path).await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    async fn set_config(addr: SocketAddr, key: &str, value: &str) -> (u16, String) {
+        http_post_authed(addr, &format!("/v1/config?key={key}&value={value}")).await
+    }
+
+    let data = TempDir::new().expect("config fixture directory");
+    let file = data.path().join("fixture.toml");
+    let original_file = file_config(64);
+    std::fs::write(&file, &original_file).unwrap();
+    let (boot, _) = config::Config::load_with_env(&file, &Default::default()).unwrap();
+
+    let logging = live_config_test_logging();
+    logging.reconfigure(&boot.monitoring.logging);
+    let live = Arc::new(config::LiveConfig::new(file.clone(), &boot, logging).unwrap());
+    let server = start_admin_with_config(boot.clone(), Some(live.clone())).await;
+    let addr = server.admin_addr;
+    let original = get_config(addr, None).await;
+    assert_eq!(
+        get_config(addr, Some("admin.token")).await,
+        "***redacted***"
+    );
+
+    let permit = live.try_edit().unwrap();
+    assert_eq!(set_config(addr, LEVEL, "warn").await.0, 409);
+    assert_eq!(http_post_authed(addr, RELOAD).await.0, 409);
+    assert_eq!(get_config(addr, Some(LEVEL)).await, "info");
+    drop(permit);
+
+    for (key, query_value, expected) in [
+        (LEVEL, "debug", json!("debug")),
+        (FORMAT, "json", json!("json")),
+        (EVICTION, "23", json!(23)),
+    ] {
+        let (status, body) = set_config(addr, key, query_value).await;
+        assert_eq!(status, 200, "{body}");
+        let result: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(result["status"], "applied");
+        assert_eq!(result["key"], key);
+        assert_eq!(get_config(addr, Some(key)).await, expected);
+    }
+    let updated = get_config(addr, None).await;
+    assert_eq!(updated["monitoring"]["logging"]["format"], "json");
+    assert_eq!(
+        updated["workers"]["embedder_cache_eviction_interval_sec"],
+        23
+    );
+
+    for (key, value) in [
+        (LEVEL, "fixture=invalid-level-marker"),
+        (FORMAT, "invalid-format-marker"),
+        (EVICTION, "0"),
+        (EVICTION, "-1"),
+    ] {
+        let (status, body) = set_config(addr, key, value).await;
+        assert_eq!(status, 400, "{body}");
+        let problem: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(problem["detail"], format!("invalid value for {key}"));
+    }
+    assert_eq!(set_config(addr, "hnsw.ef_search", "80").await.0, 501);
+    std::fs::write(&file, "monitoring = \"invalid-file-marker\"").unwrap();
+    let (status, body) = http_post_authed(addr, RELOAD).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(!body.contains("invalid-file-marker"), "{body}");
+    assert_eq!(get_config(addr, None).await, updated);
+
+    std::fs::write(&file, file_config(boot.hnsw.ef_search + 1)).unwrap();
+    let (status, body) = http_post_authed(addr, RELOAD).await;
+    assert_eq!(status, 200, "{body}");
+    let report: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["status"], "reloaded");
+    assert_eq!(report["reloaded"], json!([FORMAT, LEVEL, EVICTION]));
+    assert_eq!(report["requires_restart"], json!(["hnsw.ef_search"]));
+    assert_eq!(get_config(addr, None).await, original);
+
+    std::fs::write(&file, original_file).unwrap();
+    let (status, body) = http_post_authed(addr, RELOAD).await;
+    assert_eq!(status, 200, "{body}");
+    let report: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["status"], "unchanged");
+    assert_eq!(report["reloaded"], json!([]));
+    assert_eq!(report["requires_restart"], json!([]));
     server.stop().await;
 }
 
@@ -1828,6 +2096,153 @@ async fn encode_into(shard: &ShardHandle, caller: RequestCaller, text: &str) {
         WireResponseBody::Encode(_) => {}
         other => panic!("expected Encode response, got {other:?}"),
     }
+}
+
+fn record_debug_snapshot_error(history: Arc<RecentErrors>, shard_id: u64) {
+    use tracing::callsite::{DefaultCallsite, Identifier};
+    use tracing::field::FieldSet;
+    use tracing::metadata::Kind;
+    use tracing::{Level, Metadata, Span};
+    use tracing_subscriber::prelude::*;
+
+    // Reproduce the executor's shard metadata within this integration crate.
+    static CALLSITE: DefaultCallsite = DefaultCallsite::new(&METADATA);
+    static METADATA: Metadata<'static> = Metadata::new(
+        "shard",
+        "brain_server::shard",
+        Level::INFO,
+        None,
+        None,
+        Some("brain_server::shard"),
+        FieldSet::new(&["shard_id"], Identifier(&CALLSITE)),
+        Kind::SPAN,
+    );
+
+    let subscriber = tracing_subscriber::registry().with(RecentErrorLayer::new(history));
+    tracing::subscriber::with_default(subscriber, || {
+        CALLSITE.register();
+        Span::new(
+            &METADATA,
+            &METADATA.fields().value_set_all(&[Some(&shard_id)]),
+        )
+        .in_scope(|| {
+            tracing::error!(
+                target: "debug_snapshot_fixture",
+                payload = "dynamic diagnostic payload",
+                "dynamic diagnostic message"
+            );
+        });
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_debug_snapshot_reports_complete_shard_diagnostics() {
+    let recent_errors = Arc::new(RecentErrors::default());
+    recent_errors.configure(2).unwrap();
+    record_debug_snapshot_error(recent_errors.clone(), 1);
+    let server = start_admin_with_diagnostics(
+        2,
+        ShardSpawnConfig::with_fixture_extractor_drain_disabled,
+        Some(recent_errors),
+    )
+    .await;
+
+    let shard0 = "/v1/diagnostics/debug-snapshot?shard=0";
+    let shard1 = "/v1/diagnostics/debug-snapshot?shard=1";
+    assert_eq!(http_get(server.admin_addr, shard0).await.0, 401);
+
+    let caller = full_caller(brain_core::SpaceId::new(), "debug-snapshot-ns");
+    encode_into(&server.handles[1], caller, "Pending derivation").await;
+
+    let (status, body) = http_get_authed(server.admin_addr, shard0).await;
+    assert_eq!(status, 200, "{body}");
+    let empty: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(empty["shard"], 0);
+    assert_eq!(empty["partial"], false);
+    assert_eq!(empty["derivation_queue"]["depth"], 0);
+    assert_eq!(empty["recent_errors"], serde_json::json!([]));
+
+    let (status, body) = http_get_authed(server.admin_addr, shard1).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("dynamic diagnostic"), "{body}");
+    let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(snapshot["shard"], 1);
+    assert_eq!(snapshot["partial"], false);
+    assert!(snapshot.get("deferred").is_none());
+    assert!(snapshot["captured_at_unix"].as_u64().unwrap() > 0);
+    assert_eq!(snapshot["active_tasks"], 0);
+    assert_eq!(snapshot["pending_requests"], 0);
+    assert_eq!(snapshot["derivation_queue"]["depth"], 1);
+    assert!(snapshot["derivation_queue"]["oldest_age_seconds"].is_u64());
+    assert!(snapshot["in_memory_state_summary"]["arena"]["capacity_bytes"].is_u64());
+    assert!(snapshot["workers"]
+        .as_array()
+        .is_some_and(|workers| !workers.is_empty()));
+
+    let errors = snapshot["recent_errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    let error = errors[0].as_object().unwrap();
+    assert_eq!(error.len(), 4);
+    assert_eq!(error["target"], "debug_snapshot_fixture");
+    assert_eq!(error["module_path"], module_path!());
+    assert!(error["line"].as_u64().unwrap() > 0);
+    assert!(error["timestamp_unix_ms"].as_u64().unwrap() > 0);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_debug_snapshot_reports_missing_error_history_as_partial() {
+    let server =
+        start_admin_with_shard_config(1, ShardSpawnConfig::with_fixture_extractor_drain_disabled)
+            .await;
+    let caller = full_caller(brain_core::SpaceId::new(), "partial-debug-snapshot-ns");
+    encode_into(&server.handles[0], caller, "Pending derivation").await;
+    let (status, body) =
+        http_get_authed(server.admin_addr, "/v1/diagnostics/debug-snapshot?shard=0").await;
+    assert_eq!(status, 200, "{body}");
+    let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(snapshot["partial"], true);
+    assert_eq!(
+        snapshot.get("recent_errors"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(snapshot["active_tasks"], 0);
+    assert_eq!(snapshot["pending_requests"], 0);
+    assert_eq!(snapshot["derivation_queue"]["depth"], 1);
+    assert!(snapshot["in_memory_state_summary"].is_object());
+    assert!(snapshot["workers"].is_array());
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_shard_routes_are_read_only() {
+    let server = start_admin_with_shards(1).await;
+    let addr = server.admin_addr;
+    let path = "/v1/shards";
+
+    let (code, headers, body) = http_request(addr, "POST", path).await;
+    assert_eq!(code, 405, "{body}");
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("allow: GET")),
+        "{headers}"
+    );
+
+    let (code, body) = http_send(addr, "DELETE", "/v1/shards/0").await;
+    assert_eq!(code, 404, "{body}");
+
+    assert_eq!(http_get(addr, path).await.0, 401);
+    let (code, body) = http_get_authed(addr, path).await;
+    assert_eq!(code, 200, "{body}");
+    let catalog: serde_json::Value = serde_json::from_str(&body).expect("shard catalog JSON");
+    assert_eq!(
+        catalog,
+        serde_json::json!({"shards": [{"index": 0, "shard_id": 0}]})
+    );
+
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

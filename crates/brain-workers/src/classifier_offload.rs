@@ -23,6 +23,7 @@
 use std::sync::Arc;
 
 use brain_extractors::{ClassifiedBatchFuture, ClassifierModel, ClassifierOffload, ExtractorError};
+use parking_lot::Mutex;
 use tracing::Instrument;
 
 /// Runs the classifier's batched forward pass on glommio's blocking pool,
@@ -30,8 +31,29 @@ use tracing::Instrument;
 ///
 /// Must be called from a task on a glommio executor — which is where the
 /// extractor worker that drives the tier runs.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GlommioClassifierOffload;
+#[derive(Debug)]
+pub struct GlommioClassifierOffload {
+    admission: Mutex<Option<flume::Sender<()>>>,
+    active: flume::Receiver<()>,
+}
+
+impl Default for GlommioClassifierOffload {
+    fn default() -> Self {
+        let (admission, active) = flume::bounded(0);
+        Self {
+            admission: Mutex::new(Some(admission)),
+            active,
+        }
+    }
+}
+
+impl GlommioClassifierOffload {
+    /// Close admission and wait for the reactor to collect every admitted result.
+    pub async fn drain(&self) {
+        drop(self.admission.lock().take());
+        let _ = self.active.recv_async().await;
+    }
+}
 
 impl ClassifierOffload for GlommioClassifierOffload {
     fn predict_batch(
@@ -40,6 +62,11 @@ impl ClassifierOffload for GlommioClassifierOffload {
         texts: Vec<String>,
         labels: Vec<String>,
     ) -> ClassifiedBatchFuture {
+        let Some(lease) = self.admission.lock().as_ref().cloned() else {
+            return Box::pin(std::future::ready(Err(ExtractorError::InferenceFailed {
+                reason: "classifier offload is draining".into(),
+            })));
+        };
         let (tx, rx) = flume::bounded(1);
         let classify = async move {
             let classified = glommio::executor()
@@ -53,6 +80,7 @@ impl ClassifierOffload for GlommioClassifierOffload {
                 })
                 .await;
             let _ = tx.send_async(classified).await;
+            drop(lease);
         };
         glommio::spawn_local(classify.in_current_span()).detach();
 
@@ -63,5 +91,87 @@ impl ClassifierOffload for GlommioClassifierOffload {
                 })
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use brain_extractors::ClassifiedSpan;
+    use futures_lite::future::poll_once;
+
+    use super::*;
+
+    struct BlockedClassifier {
+        entered: flume::Sender<()>,
+        release: flume::Receiver<()>,
+    }
+
+    impl ClassifierModel for BlockedClassifier {
+        fn predict(
+            &self,
+            _text: &str,
+            _labels: &[&str],
+        ) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
+            let _ = self.entered.try_send(());
+            let _ = self.release.recv();
+            Ok(Vec::new())
+        }
+
+        fn version(&self) -> &str {
+            "blocked-test-classifier"
+        }
+    }
+
+    #[test]
+    fn drain_waits_for_cancelled_prediction_and_refuses_new_work() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let offload = GlommioClassifierOffload::default();
+                let (entered, running) = flume::bounded(1);
+                let (release, blocked) = flume::bounded(0);
+                let model: Arc<dyn ClassifierModel> = Arc::new(BlockedClassifier {
+                    entered,
+                    release: blocked,
+                });
+                let budget = Duration::from_secs(5);
+                let predict = || {
+                    offload.predict_batch(
+                        model.clone(),
+                        vec!["Alice".into()],
+                        vec!["Person".into()],
+                    )
+                };
+
+                let prediction = predict();
+                glommio::timer::timeout(budget, async { Ok(running.recv_async().await.unwrap()) })
+                    .await
+                    .expect("the prediction must enter the blocking pool");
+                drop(prediction);
+
+                let mut drain = Box::pin(offload.drain());
+                let drain_waited = poll_once(&mut drain).await.is_none();
+                let rejected = poll_once(predict()).await;
+                drop(release);
+                if drain_waited {
+                    glommio::timer::timeout(budget, async {
+                        drain.await;
+                        Ok(())
+                    })
+                    .await
+                    .expect("drain must finish once the blocked prediction completes");
+                }
+                assert!(drain_waited, "drain returned with an active prediction");
+                assert_eq!(
+                    rejected,
+                    Some(Err(ExtractorError::InferenceFailed {
+                        reason: "classifier offload is draining".into(),
+                    })),
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

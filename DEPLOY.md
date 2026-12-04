@@ -174,29 +174,25 @@ which is one more reason the two fingerprints must never mix. A memory beyond
 Opt-in rerank requests return `CapabilityNotEnabled`, and
 the `GET_CAPABILITIES` wire op reports `rerank: false`. Retrieval fuses with RRF.
 
-The GLiNER NER model (`gliner-small-v2.1`) also ships in the image, at
-`/opt/brain/models/gliner-small-v2.1`. It is the classifier tier of the
-extractor pipeline — the tier that fixes entity span boundaries — and it is
-**required**: like the embedder, Brain refuses to start without it.
+### Local named-entity recognition
 
-A Brain that starts is a Brain that extracts at full strength: starting with the
-tier unloaded would mean extracting more weakly on every write while still
-reporting healthy, with nothing but one boot log line to distinguish the two.
-The embedder fails stop for the same reason.
+The image includes GLiNER2.5 Multi at `/opt/brain/models/gliner2.5-multi-v1`.
+Its `model.safetensors` checkpoint stores the encoder in F16 and the task
+heads in F32. Brain loads the classifier once at startup and refuses readiness
+if the configured bundle is missing or invalid. The default acceptance threshold
+is 0.75.
 
-Together the two models account for roughly 720 MB of the image. To point the
-classifier at your own GLiNER build, override the config field:
+To use a verified GLiNER2.5 boundary bundle from another directory, mount it
+and set the classifier path.
 
 ```bash
 -v /path/to/my-gliner:/models/my-gliner \
 -e BRAIN__EXTRACTORS__CLASSIFIER__MODEL_PATH=/models/my-gliner
 ```
 
-That directory needs `pytorch_model.bin`, `gliner_config.json`,
-`tokenizer.json` and `config.json`, and its `tokenizer.json` must carry
-`<<ENT>>` at id 128001 and `<<SEP>>` at 128002 — the loader resolves those by
-name and refuses to load without them. See
-[`crates/brain-extractors/docs/bundled-ner.md`](crates/brain-extractors/docs/bundled-ner.md).
+The directory needs `model.safetensors`, `tokenizer.json`, `config.json`
+and `encoder_config/config.json`. Use the model bootstrap script to download
+and verify the pinned bundle. [Bundled NER setup](crates/brain-extractors/docs/bundled-ner.md)
 
 ## Recommended — `docker compose`
 
@@ -274,6 +270,41 @@ Each server process accepts one profile at a time. Overlapping requests return
 HTTP `409`. The endpoint returns HTTP `503` when Linux perf sampling is
 unavailable, including when host or container policy denies access.
 [Linux perf permissions](https://docs.kernel.org/admin-guide/perf-security.html).
+
+### Shard debug snapshot
+
+`GET /v1/diagnostics/debug-snapshot?shard=0` returns a snapshot for a
+zero-based shard index. The `active_tasks` field counts admitted detached
+dispatches holding a permit on that shard. The `recent_errors` field lists up
+to 32 of the latest shard-scoped `ERROR` callsites in recording order. Each
+entry contains only a Unix timestamp in milliseconds and static callsite
+metadata (`target`, `module_path`, and `line`). An unavailable source is
+`null` and sets `partial` to `true`.
+
+### Live configuration
+
+`GET /v1/config` returns the effective configuration with secrets redacted.
+Use `GET /v1/config?key=<dotted.path>` to read a single value or subtree.
+`POST /v1/config?key=<dotted.path>&value=<value>` applies an in-memory
+override for one of these keys.
+
+| Key | Accepted value |
+|---|---|
+| `monitoring.logging.level` | An `EnvFilter` directive string such as `info,brain_server=debug`. |
+| `monitoring.logging.format` | `compact` or `json`. |
+| `workers.embedder_cache_eviction_interval_sec` | Positive whole seconds for the embedder cache eviction worker. |
+
+A cadence change reschedules the worker's next optional run on every shard.
+Settings fixed at boot return HTTP `501` on direct set.
+
+`POST /v1/config/reload` rereads the startup file using the normal
+[configuration precedence](#configuration-precedence) and reapplies its live
+values, replacing in-memory overrides. The `reloaded` array lists live keys
+whose effective values changed. The `requires_restart` array lists changed
+settings that take effect on restart. Invalid input returns HTTP `400` before
+applying changes. Concurrent edits return HTTP `409`. If the blocking worker
+misses its start deadline, the request returns HTTP `503` without applying the
+edit.
 
 ### Health probes
 
@@ -389,7 +420,7 @@ startup with an error naming the environment variable.
 | Env var | Effect |
 |---|---|
 | `BRAIN__LLM__CREDENTIALS__KEK` | 64 hex characters that seal stored credentials. If unset or empty, Brain uses a key file in the data directory. |
-| `BRAIN__LLM__MODEL` | Fallback model when a registered credential names none. `.env.example` sets `gpt-4o-mini`. |
+| `BRAIN__LLM__MODEL` | Sample server model setting. `.env.example` sets `gpt-6-luna`. The namespace credential determines which model Brain calls. |
 | `BRAIN__ADMIN__TOKEN` | Required operator admin secret. |
 | `BRAIN__STORAGE__SHARD_COUNT` | Number of shards. Each shard pins one core. |
 | `BRAIN__SHARD__ARENA_CAPACITY_BYTES` | Per-shard vector arena capacity, for example `4GiB`. |

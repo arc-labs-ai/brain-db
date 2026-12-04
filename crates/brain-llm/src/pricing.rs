@@ -59,8 +59,8 @@ pub struct ModelPricing {
     /// Generated output tokens.
     pub output_nano_usd_per_token: u64,
     /// Tokens billed at the cache-WRITE price — Anthropic's 5-minute ephemeral
-    /// breakpoint. Equal to the input rate on a provider that does not bill
-    /// cache writes separately, which is how OpenAI's rows are filled.
+    /// breakpoint or OpenAI's standard 30-minute write. Equal to the input rate
+    /// for models without a separate write charge.
     pub cache_write_nano_usd_per_token: u64,
     /// Tokens served from a server-side cache. Materially cheaper than the live
     /// input rate on both providers — a tenth of it on Anthropic, a quarter on
@@ -240,6 +240,25 @@ const RATES: &[(&str, ModelPricing)] = &[
             cache_read_nano_usd_per_token: 1_250,
         },
     ),
+    // Standard rates for input up to 272K tokens, with default cache retention.
+    (
+        "gpt-6-luna",
+        ModelPricing {
+            input_nano_usd_per_token: 100,
+            output_nano_usd_per_token: 500,
+            cache_write_nano_usd_per_token: 125,
+            cache_read_nano_usd_per_token: 10,
+        },
+    ),
+    (
+        "gpt-6.2-sol",
+        ModelPricing {
+            input_nano_usd_per_token: 2_000,
+            output_nano_usd_per_token: 10_000,
+            cache_write_nano_usd_per_token: 2_500,
+            cache_read_nano_usd_per_token: 100,
+        },
+    ),
 ];
 
 impl ModelPricing {
@@ -282,9 +301,8 @@ impl ModelPricing {
     /// The response does not exist yet, so the figure comes from the request
     /// itself: [`LlmRequest::approx_input_tokens`] for the input side and
     /// `max_tokens` for the output, which is the most the provider can bill for
-    /// generation. Every input token is priced at the live input rate, so a call
-    /// whose prompt is served from cache costs less than this — the estimate is
-    /// an upper bound and never reads low.
+    /// generation. The estimate uses the live input rate. The billed cost uses
+    /// the actual input, cache-read, and cache-write counts.
     ///
     /// Distinct from [`ModelPricing::cost_micro_usd`], which prices the usage a
     /// provider reported after the fact. Both read the same rate row, so an
@@ -346,6 +364,29 @@ mod tests {
             ModelPricing::for_model("gpt-4o-mini-2024-07-18"),
             ModelPricing::for_model("gpt-4o-mini"),
         );
+    }
+
+    #[test]
+    fn gpt_6_standard_rates_cover_all_four_token_classes() {
+        for (model, rates, estimate) in [
+            ("gpt-6-luna", [100, 10, 125, 500], 150),
+            ("gpt-6.2-sol", [2_000, 100, 2_500, 10_000], 3_000),
+        ] {
+            let pricing = ModelPricing::for_model(model).unwrap();
+            assert_eq!(
+                [
+                    pricing.cost_micro_usd(1_000, 0, 0, 0),
+                    pricing.cost_micro_usd(0, 0, 0, 1_000),
+                    pricing.cost_micro_usd(0, 0, 1_000, 0),
+                    pricing.cost_micro_usd(0, 1_000, 0, 0),
+                ],
+                rates,
+                "{model}",
+            );
+            let mut request = LlmRequest::new(model, "x".repeat(4_000));
+            request.max_tokens = 100;
+            assert_eq!(pricing.estimate_request_micro_usd(&request), estimate);
+        }
     }
 
     /// The table is ordered longest-prefix-first, so a model never picks up a

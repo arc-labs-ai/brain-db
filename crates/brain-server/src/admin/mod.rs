@@ -39,16 +39,17 @@ mod util;
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use brain_core::ShardId;
 use brain_http::server::{BoundServer, HttpServer, ShutdownHandle};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 
 use crate::auth::AuthStore;
-use crate::config::Config;
+use crate::bootstrap::{RecentError, RecentErrors};
+use crate::config::{Config, LiveConfig};
 use crate::connection::{ConnectionMetrics, ShutdownSignal};
 use crate::metrics::format::{BuildInfo, Snapshot as MetricsSnapshot};
 use crate::metrics::request::RequestMetrics;
@@ -75,28 +76,17 @@ pub struct AdminState {
     pub shards: Arc<Vec<ShardHandle>>,
     profile_slot: Arc<Semaphore>,
     profile_worker_slot: Arc<Semaphore>,
+    recent_errors: Option<Arc<RecentErrors>>,
     pub connections: Arc<ConnectionMetrics>,
-    /// Read-only view of the loaded config, surfaced
-    /// by `GET /v1/config`.
+    /// Resolved startup configuration.
     pub config: Arc<Config>,
+    live_config: Option<Arc<LiveConfig>>,
     /// Per-op request counters / histograms / in-flight gauges.
     /// Same instance shared with `Topology::request_metrics`.
     pub request_metrics: Arc<RequestMetrics>,
     /// Scope-bound API key store. Mint / revoke / list endpoints
     /// read and write through this handle.
     pub auth_store: Arc<AuthStore>,
-    /// Path to the config file this server booted from. `Some` in
-    /// production (wired from the `--config` arg); `None` in the test
-    /// harness, which constructs [`Config::for_tests`] with no file
-    /// behind it. `POST /v1/config/reload` needs this to re-read the
-    /// file; without it the endpoint reports that reload is unavailable.
-    pub config_path: Option<PathBuf>,
-    /// Applies a new log level to the live tracing subscriber, returning
-    /// whether the reload took effect. Wraps the logging reload handle so
-    /// `admin` stays decoupled from the tracing internals (and test crates
-    /// that mount only `admin` need not mount `logging`). `Some` in
-    /// production; `None` in the test harness.
-    pub apply_log_level: Option<ApplyLogLevel>,
     /// Drives §9a's subject erasure and §8's legal holds against the shard
     /// that owns the row store and the keystore.
     ///
@@ -106,11 +96,6 @@ pub struct AdminState {
     /// here degrades to a soft answer.
     pub subject_eraser: Option<Arc<dyn handlers::erasure::SubjectEraser>>,
 }
-
-/// Callback that applies a log level to the running subscriber. `Send +
-/// Sync` because [`AdminState`] is shared across the Tokio connection
-/// layer and the admin server.
-pub type ApplyLogLevel = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl AdminState {
     pub fn new(
@@ -136,12 +121,12 @@ impl AdminState {
             shards,
             profile_slot: Arc::new(Semaphore::new(1)),
             profile_worker_slot: Arc::new(Semaphore::new(1)),
+            recent_errors: None,
             connections,
             config,
+            live_config: None,
             request_metrics,
             auth_store,
-            config_path: None,
-            apply_log_level: None,
             subject_eraser: None,
         }
         .with_subject_eraser(eraser)
@@ -155,17 +140,29 @@ impl AdminState {
         self.profile_worker_slot.clone().try_acquire_owned().ok()
     }
 
-    /// Wire the live-config-reload dependencies: the path the config was
-    /// loaded from and a callback that applies a log level to the running
-    /// subscriber. Production calls this immediately after [`Self::new`];
-    /// the test harness leaves both unset, so `POST /v1/config/reload`
-    /// reports reload unavailable there rather than acting on a
-    /// non-existent file.
+    /// Attach the process's shard error histories.
     #[must_use]
-    pub fn with_reload(mut self, config_path: PathBuf, apply_log_level: ApplyLogLevel) -> Self {
-        self.config_path = Some(config_path);
-        self.apply_log_level = Some(apply_log_level);
+    pub fn with_recent_errors(mut self, recent_errors: Arc<RecentErrors>) -> Self {
+        self.recent_errors = Some(recent_errors);
         self
+    }
+
+    /// Return the recorded errors for a shard when its history is available.
+    #[must_use]
+    pub fn recent_errors(&self, shard_id: ShardId) -> Option<Vec<RecentError>> {
+        self.recent_errors.as_ref()?.snapshot(shard_id)
+    }
+
+    /// Attach the live configuration shared by both listeners.
+    #[must_use]
+    pub fn with_live_config(mut self, live_config: Arc<LiveConfig>) -> Self {
+        self.live_config = Some(live_config);
+        self
+    }
+
+    #[must_use]
+    pub fn live_config(&self) -> Option<&Arc<LiveConfig>> {
+        self.live_config.as_ref()
     }
 
     /// Wire the driver §9a's erasure and §8's holds run against.

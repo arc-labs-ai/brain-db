@@ -40,11 +40,9 @@ namespace brain
 
 # --- Entity types -------------------------------------------------
 #
-# The six built-in nouns are passed verbatim (as `brain:<Name>`) to
-# the zero-shot GLiNER classifier as its label set, so the classifier
-# tracks the active schema's vocabulary without any per-schema
-# retraining. Optional attributes are advisory hints the extractors /
-# user code can populate but never required by the substrate.
+# The six built-in types seed the active classifier label set. The classifier
+# encodes their names and maps each prediction back to its schema qname.
+# Optional attributes are advisory hints for extractors and user code.
 
 define entity_type Person {
     attributes {
@@ -217,16 +215,16 @@ define extractor entity_mentions {
 define extractor gliner {
     kind: classifier
     target: entity_or_statement
-    model: "gliner-small-v2.1"
+    model: "gliner2.5-multi-v1"
     feature_extraction: builtin
-    confidence_threshold: 0.5
+    confidence_threshold: 0.75
     trigger: on encode
 }
 
 define extractor llm_predicate {
     kind: llm
     target: entity_or_statement
-    model: "gpt-4o-mini"
+    model: "gpt-6-luna"
     prompt: """You extract durable, factual knowledge from one memory at a time as clean subject–predicate–object triples for a memory database. Extract only genuine, lasting facts, preferences, and relationships about the entities — NOT conversational filler, greetings, reactions, or in-the-moment feelings.
 
 ENTITY TYPES ARE OPEN, exactly as predicates are. These are the types this database already knows — REUSE one whenever it genuinely fits, so entities of the same sort converge on one type instead of fragmenting across synonyms:

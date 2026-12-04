@@ -37,7 +37,7 @@ pub fn shard_optional(query: &str) -> Result<Option<usize>, String> {
 }
 
 /// Parse `?key=dotted.path` returning `None` if absent or empty.
-/// Used by the config-get handler.
+/// Used by the config read and set handlers.
 pub fn config_key(query: &str) -> Option<&str> {
     if query.is_empty() {
         return None;
@@ -54,11 +54,9 @@ pub fn config_key(query: &str) -> Option<&str> {
 }
 
 /// Parse `?value=…` returning `None` if absent or empty. Used by the
-/// config-set handler for the new value of a runtime-settable key.
-/// Everything after `value=` up to the next `&` is returned verbatim
-/// (no URL-decoding) — the one settable knob,
-/// `monitoring.logging.level`, never contains `&`, and an `EnvFilter`
-/// directive's `=` and `,` are safe.
+/// config-set handler for live overrides. Returns the raw query substring
+/// after `value=` up to the next `&`, including `=` and `,` in `EnvFilter`
+/// directives.
 pub fn config_value(query: &str) -> Option<&str> {
     if query.is_empty() {
         return None;
