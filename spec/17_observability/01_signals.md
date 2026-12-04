@@ -365,15 +365,16 @@ brain_worker_pending_work{shard=, worker=}      # last-observed estimate of outs
 ```
 
 The `worker` label is the worker's registry name, a fixed snake_case set
-declared alongside the worker kinds (`crates/brain-workers/src/config.rs:96-135`)
+declared by `WorkerKind::name` in `crates/brain-workers/src/config.rs`
 — `decay`, `access_boost`, `consolidation`, `hnsw_maintenance`,
 `idempotency_cleanup`, `slot_reclamation`, `wal_retention`, `edge_scrub`,
-`counter_reconcile`, `statistics`, `embedder_cache_evict`, `snapshot`,
-`backfill`, `forget_cascade`, `schema_migration`, `supersession_sweeper`,
-`statement_reclaim`, `predicate_gc`, `audit_log_sweeper`, `llm_cache_sweeper`,
-`stale_extraction_detector`, `entity_gc`, `auto_edge`, `extractor`,
-`temporal_edge`, `causal_edge`, `statement_embed`, `confidence_sweep`,
-`ambiguity_resolver`. The name is the full word: `hnsw_maintenance`, not an
+`counter_reconcile`, `embedder_cache_evict`, `snapshot`, `backfill`,
+`forget_cascade`, `schema_migration`, `supersession_sweeper`,
+`statement_reclaim`, `frame_reclaim`, `predicate_gc`, `audit_log_sweeper`,
+`llm_cache_sweeper`, `stale_extraction_detector`, `entity_gc`,
+`entity_collect`, `auto_edge`, `extractor`, `temporal_edge`, `causal_edge`,
+`statement_embed`, `confidence_sweep`, `ambiguity_resolver`,
+`space_graph_warm`, `residency`. The name is the full word: `hnsw_maintenance`, not an
 abbreviation of it.
 
 A worker contributes rows only on shards where it is registered, so a selector

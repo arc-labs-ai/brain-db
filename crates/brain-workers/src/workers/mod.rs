@@ -45,7 +45,6 @@ pub mod space_graph_warm;
 pub mod stale_extraction_detector;
 pub mod statement_embed;
 pub mod statement_reclaim;
-pub mod statistics;
 pub mod supersession_sweeper;
 pub mod temporal_edge;
 pub mod wal_retention;

@@ -21,8 +21,8 @@ use brain_workers::{
     AccessBoostWorker, CacheEvictionWorker, ConsolidationWorker, CounterReconcileWorker,
     DecayWorker, DisabledCacheEvictionSource, DisabledRebuildSource, DisabledSnapshotSource,
     DisabledSummarizer, DisabledWalRetentionSource, EdgeScrubWorker, HnswMaintenanceWorker,
-    IdempotencyCleanupWorker, SlotReclamationWorker, SnapshotWorker, StatisticsUpdateWorker,
-    WalRetentionWorker, WorkerConfig, WorkerScheduler,
+    IdempotencyCleanupWorker, SlotReclamationWorker, SnapshotWorker, WalRetentionWorker,
+    WorkerConfig, WorkerScheduler,
 };
 
 // ---------------------------------------------------------------------------
@@ -236,12 +236,6 @@ fn register_all_workers(sched: &mut WorkerScheduler, ctx: Rc<OpsContext>) {
     sched
         .register(
             Rc::new(CounterReconcileWorker::new().with_config(fast_worker_cfg())),
-            ctx.clone(),
-        )
-        .unwrap();
-    sched
-        .register(
-            Rc::new(StatisticsUpdateWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();

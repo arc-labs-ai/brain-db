@@ -27,7 +27,6 @@ pub enum WorkerKind {
     WalRetention,
     EdgeScrub,
     CounterReconcile,
-    Statistics,
     EmbedderCacheEvict,
     Snapshot,
     // Typed-graph workers.
@@ -148,7 +147,6 @@ impl WorkerKind {
             Self::WalRetention => "wal_retention",
             Self::EdgeScrub => "edge_scrub",
             Self::CounterReconcile => "counter_reconcile",
-            Self::Statistics => "statistics",
             Self::EmbedderCacheEvict => "embedder_cache_evict",
             Self::Snapshot => "snapshot",
             Self::Backfill => "backfill",
@@ -206,7 +204,6 @@ impl WorkerConfig {
             WorkerKind::WalRetention => (true, Duration::from_secs(60), 100, 2_000),
             WorkerKind::EdgeScrub => (true, Duration::from_secs(1800), 5_000, 5_000),
             WorkerKind::CounterReconcile => (true, Duration::from_secs(3600), 43_000, 30_000),
-            WorkerKind::Statistics => (true, Duration::from_secs(300), 1, 5_000),
             WorkerKind::EmbedderCacheEvict => (true, Duration::from_secs(60), 5_000, 2_000),
             // On by default: an hourly snapshot bounds the next restart's
             // WAL replay. `do_snapshot_cycle` skips empty-HNSW shards to

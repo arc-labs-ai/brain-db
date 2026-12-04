@@ -146,9 +146,11 @@ Some operations are best-effort:
 
 - Salience updates (decay, access boosts) are batched and applied eventually.
 - Edge counts (denormalized) may temporarily drift from actual counts.
-- Statistics (memory_count, etc.) are updated periodically.
 
 These don't affect correctness — exact counts are recomputable. They affect what an agent observes if it reads them between updates.
+
+Planner shard statistics are not on this list: no worker collects them, and the planner runs on the all-zero
+`ShardStats::default()` ([cost estimation §10](../12_query_optimizer/03_cost_estimation.md#10-statistics-maintenance)).
 
 ## 12. The error model
 

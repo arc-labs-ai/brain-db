@@ -389,7 +389,7 @@ Client vectors are **not** auto-normalized, where an endpoint's rows are. The as
 A vector opened from its sealed redb row is used as it stands. The arena stores no vectors; slot CRCs are not part of vector reads. Nothing here re-embeds it:
 
 - **On the search path**, by design — a norm check per candidate would cost more than the distance computation it guards.
-- **In the background**, because no worker does it. None of the 29 `WorkerKind` variants scans arena slots or vectors; `EdgeScrub` walks the edge tables, not the arena. A slot's `metadata_crc32c` is written on every slot write and verified by nothing on a running server.
+- **In the background**, because no worker does it. No `WorkerKind` variant scans arena slots or vectors; `EdgeScrub` walks the edge tables, not the arena. A slot's `metadata_crc32c` is written on every slot write and verified by nothing on a running server.
 
 The consequence is stated plainly in [`../08_storage/07_failure_modes.md`](../08_storage/07_failure_modes.md) §5: a bit flip in a stored vector is not detected.
 

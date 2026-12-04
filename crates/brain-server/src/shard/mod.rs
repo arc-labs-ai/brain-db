@@ -117,8 +117,8 @@ use brain_workers::{
     CounterReconcileWorker, DecayWorker, DisabledCacheEvictionSource, DisabledSummarizer,
     EdgeScrubWorker, ExtractorKnobs, ExtractorWorker, HnswMaintenanceWorker,
     IdempotencyCleanupWorker, LlmCacheSweeper, MetricsSnapshot, SlotReclamationWorker,
-    SnapshotWorker, SpaceGraphWarmWorker, StatisticsUpdateWorker, Summarizer, WalRetentionWorker,
-    Worker, WorkerConfig, WorkerKind, WorkerScheduler,
+    SnapshotWorker, SpaceGraphWarmWorker, Summarizer, WalRetentionWorker, Worker, WorkerConfig,
+    WorkerKind, WorkerScheduler,
 };
 
 use self::adapters::{
@@ -564,7 +564,7 @@ pub struct ShardSpawnConfig {
     /// Applied before registration because that is the only moment that
     /// matters: the scheduler reads a worker's config once and sleeps on that
     /// interval for the life of the process.
-    maintenance_worker_configs: [(WorkerKind, WorkerConfig); 12],
+    maintenance_worker_configs: [(WorkerKind, WorkerConfig); 11],
     /// Defaults to [`DisabledSummarizer`], which makes consolidation a no-op.
     /// [`Self::from_config`] takes the process-wide summarizer from [`ShardDeps`].
     summarizer: Arc<dyn Summarizer>,
@@ -3342,10 +3342,10 @@ async fn await_ack(ack_rx: &flume::Receiver<()>, label: &str, phase: &str) -> Re
     }
 }
 
-/// Register the thirteen maintenance workers against `scheduler`,
+/// Register the twelve maintenance workers against `scheduler`,
 /// plugging in real adapters for `RebuildSource`, `WalRetentionSource`
 /// and `SnapshotSource`. `CacheEvictionSource` is always the disabled
-/// one. Twelve of the thirteen take their cadence from `[workers]`;
+/// one. Eleven of the twelve take their cadence from `[workers]`;
 /// `access_boost` has no cadence key and keeps its built-in tick.
 ///
 /// The shard's other workers — backfill, the extractor, statement
@@ -3358,7 +3358,7 @@ async fn await_ack(ack_rx: &flume::Receiver<()>, label: &str, phase: &str) -> Re
 fn register_phase8_workers(
     scheduler: &mut WorkerScheduler,
     ops: Rc<OpsContext>,
-    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 12],
+    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 11],
     rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>>,
     wal_retention_source: Arc<dyn WalRetentionSource>,
     snapshot_source: Rc<dyn SnapshotSource>,
@@ -3395,7 +3395,6 @@ fn register_phase8_workers(
     register_tuned!(IdempotencyCleanupWorker::new());
     register_tuned!(EdgeScrubWorker::new());
     register_tuned!(SlotReclamationWorker::new());
-    register_tuned!(StatisticsUpdateWorker::new());
     register_tuned!(CounterReconcileWorker::new());
     register_tuned!(CacheEvictionWorker::new(cache_eviction_source));
     register_tuned!(WalRetentionWorker::new(wal_retention_source));

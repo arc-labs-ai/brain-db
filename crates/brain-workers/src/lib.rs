@@ -51,8 +51,8 @@ pub use worker::{drive_batch, Worker};
 pub use workers::{
     access_boost, ambiguity_resolver, auto_edge, cache_evict, causal_edge, confidence_sweep,
     consolidation, counter_reconcile, decay, edge_scrub, extractor, hnsw_maint,
-    idempotency_cleanup, slot_reclaim, snapshot, space_graph_warm, statement_embed, statistics,
-    temporal_edge, wal_retention,
+    idempotency_cleanup, slot_reclaim, snapshot, space_graph_warm, statement_embed, temporal_edge,
+    wal_retention,
 };
 
 pub use workers::ambiguity_resolver::{AmbiguityResolverConfig, AmbiguityResolverWorker};
@@ -111,7 +111,6 @@ pub use workers::snapshot::{
 };
 pub use workers::space_graph_warm::SpaceGraphWarmWorker;
 pub use workers::statement_embed::{StatementEmbedKnobs, StatementEmbedWorker};
-pub use workers::statistics::{StatisticsUpdateWorker, Stats};
 pub use workers::temporal_edge::{
     TemporalEdgeKnobs, TemporalEdgeWorker, DEFAULT_CROSS_SESSION,
     DEFAULT_TEMPORAL_EDGE_TOPICAL_THRESHOLD, DEFAULT_WEIGHT_MIN, DEFAULT_WINDOW_SECONDS,

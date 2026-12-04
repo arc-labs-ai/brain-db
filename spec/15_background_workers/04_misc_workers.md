@@ -79,74 +79,28 @@ Per memory the work is two edge-table scans. At the default batch of one row per
 
 ---
 
-## 3. Statistics Update Worker
-
-Refreshes the per-shard statistics that operators monitor.
-
-### 3.1 The stats
-
-The `Stats` struct carries nine values plus a `computed_at_unix_nanos` stamp. **Five are filled; four are always `None`:**
-
-| Field | Filled? | Source |
-|---|---|---|
-| `memory_count` | yes | `MEMORIES_TABLE` scan |
-| `tombstone_count` | yes | same scan |
-| `tombstone_ratio` | yes | `tombstone_count / SharedHnsw::len()`, `0.0` when empty |
-| `oldest_memory_age_nanos` | yes | same scan |
-| `newest_memory_age_nanos` | yes | same scan |
-| `arena_used_bytes` | **no** | needs an arena handle on `OpsContext` |
-| `arena_capacity_bytes` | **no** | same |
-| `wal_size_bytes` | **no** | needs a WAL handle |
-| `metadata_size_bytes` | **no** | `OpsContext` does not hold the metadata file path |
-
-Histograms of salience, edge degree and age are admin-tooling concerns and are not here.
-
-Filling the four `None` fields is a design goal, not shipped.
-
-### 3.2 The cycle
-
-Every 5 minutes (`[workers] statistics_update_interval_sec`):
-
-1. Scan `MEMORIES_TABLE` for the counts and the age range.
-2. Read `SharedHnsw` for the tombstone ratio's denominator.
-3. Write the result into a per-shard `Arc<RwLock<Stats>>`.
-
-No filesystem sizes are read, because the four file-size fields are unfilled (§3.1).
-
-**Nothing reads the cache.** `StatisticsUpdateWorker::cache_handle` exists so the shard can hand a clone to a stats handler, and the shard does not call it — the worker is registered with `StatisticsUpdateWorker::new()` and the scheduler keeps the only reference. The cache is refreshed every five minutes and read by no surface.
-
-The counts an operator can actually see come from elsewhere: `brain_hnsw_node_count`, `brain_hnsw_tombstone_count` and `brain_hnsw_tombstone_ratio` are emitted from the index directly, not from this cache. Wiring the cache to a handler is a design goal, not shipped.
-
-### 3.3 The cost
-
-A cycle is one full `MEMORIES_TABLE` scan and one index read; `max_runtime` is 5 s. No figure has been measured.
-
-The cache can be up to a cadence stale by construction, which would be fine for monitoring — were anything reading it.
-
----
-
-## 4. Embedder Cache Eviction
+## 3. Embedder Cache Eviction
 
 Age-prunes the embedder's cue cache (recall queries with cached embeddings).
 
-**The worker is a no-op in every deployment today.** Read §4.4 before relying on anything here.
+**The worker is a no-op in every deployment today.** Read §3.4 before relying on anything here.
 
-### 4.1 The cache
+### 3.1 The cache
 
 The cue cache (described in [07.03 Caching](../07_embedding/03_caching.md)) maps `(text, model_fp) → vector`. It is an LRU on `brain_embed::CachingDispatcher`, bounded by entry count: `[embedder] cache_size`, 10 000 in `config/dev.toml`, validated ≥ 1 at boot.
 
-### 4.2 What the worker adds
+### 3.2 What the worker adds
 
 The LRU already evicts by size on each access. This worker is the **age**-based prune on top of it: entries older than `DEFAULT_CACHE_MAX_AGE` (7 days) are removed whether or not the cache is near its size bound, so a long-lived entry nobody uses does not hold a slot.
 
-### 4.3 The cycle
+### 3.3 The cycle
 
 Every 60 seconds (`[workers] embedder_cache_eviction_interval_sec`) — not hourly:
 
 1. Call `prune_older_than(max_age)` on the injected `CacheEvictionSource`.
 2. Report the number of entries pruned.
 
-### 4.4 The source is disabled
+### 3.4 The source is disabled
 
 The worker is wired to `DisabledCacheEvictionSource`, whose `prune_older_than` returns `Disabled`. **Nothing is pruned, on any deployment.**
 
@@ -158,19 +112,19 @@ This is the same pluggable-seam shape as the WAL-retention and snapshot workers,
 
 ---
 
-## 5. There is no cluster worker
+## 4. There is no cluster worker
 
 Brain is a single-node server. Clustering, replication and failover are **not shipped and not planned** — see [01.05 Hardware and Targets](../01_architecture/05_hardware_and_targets.md).
 
-There is therefore no heartbeat worker, no node-failure detector, no rebalancer and no cluster-wide stats collector, and no `WorkerKind` variant reserved for one. Every one of the 29 workers is per-shard.
+There is therefore no heartbeat worker, no node-failure detector, no rebalancer and no cluster-wide stats collector, and no `WorkerKind` variant reserved for one. Every one of the 32 workers is per-shard.
 
 ---
 
-## 6. Snapshot Worker
+## 5. Snapshot Worker
 
 **On by default, hourly.** An hourly snapshot bounds the WAL replay the next restart has to do, which is why it is not opt-in.
 
-### 6.1 The cycle
+### 5.1 The cycle
 
 Every hour (`[workers] snapshot_interval_sec`, default 3 600):
 
@@ -179,13 +133,13 @@ Every hour (`[workers] snapshot_interval_sec`, default 3 600):
 
 A shard whose HNSW is empty is skipped, so an idle shard does not write redundant `CHECKPOINT` records every hour.
 
-### 6.2 What a snapshot contains
+### 5.2 What a snapshot contains
 
 Partial, and the gap matters for restore expectations: `ShardSnapshotSource` persists **the memory HNSW graph** (`SharedHnsw::save_snapshot`), which is what gives a fast index cold-start. Full-shard orchestration — the arena plus metadata-redb plus WAL-tail reflink bundle, its `manifest.json`, and the checkpoint-then-copy sequencing — is **not wired**. A snapshot is an index accelerator, not a backup.
 
 Deployments that want real backups use external tooling against the data directory. That remains the recommendation.
 
-### 6.3 Configuration
+### 5.3 Configuration
 
 One key, and it sets the cadence:
 
@@ -200,9 +154,9 @@ An operator who wants snapshots off pauses the worker: `POST /v1/workers/snapsho
 
 ---
 
-## 7. The "all workers" list
+## 6. The "all workers" list
 
-These twelve are the **substrate maintenance** family — the workers registered by this chapter's files. They are not the whole roster: `WorkerKind` has 29 variants, and the other seventeen are in [`00_purpose.md`](00_purpose.md) and [`06_typed_graph_workers.md`](06_typed_graph_workers.md).
+Twelve of the 32 `WorkerKind` variants belong to the **substrate maintenance** family. The other twenty are in [`00_purpose.md`](00_purpose.md) and [`06_typed_graph_workers.md`](06_typed_graph_workers.md).
 
 Each row's key is the one `[workers]` cadence key that governs it. There is no `[workers.<name>]` section for any of them, and no `enabled` key for any of them:
 
@@ -212,24 +166,24 @@ Each row's key is the one `[workers]` cadence key that governs it. There is no `
 | Access boost | `access_boost` | **none** | 10 s, a property of the build |
 | Consolidation | `consolidation` | `consolidation_interval_sec` | 300 |
 | HNSW maintenance | `hnsw_maintenance` | `hnsw_maintenance_interval_sec` | 300 |
+| Space graph warming | `space_graph_warm` | `space_graph_warm_interval_sec` | 30 |
 | Idempotency cleanup | `idempotency_cleanup` | `idempotency_cleanup_interval_sec` | 3 600 |
 | Slot reclamation | `slot_reclamation` | `slot_reclamation_interval_sec` | 600 |
 | WAL retention | `wal_retention` | `wal_retention_interval_sec` | 60 |
 | Edge scrub | `edge_scrub` | `edge_scrub_interval_sec` | 1 800 |
 | Counter reconciliation | `counter_reconcile` | `counter_reconciliation_interval_sec` | 3 600 |
-| Statistics | `statistics` | `statistics_update_interval_sec` | 300 |
 | Embedder cache eviction | `embedder_cache_evict` | `embedder_cache_eviction_interval_sec` | 60 |
 | Snapshot | `snapshot` | `snapshot_interval_sec` | 3 600 |
 
-Twelve workers, eleven cadence keys: `access_boost` has none. The registry name is also the `worker=` metric label and the `{name}` in `POST /v1/workers/{name}/{stop|start|run-now}`, and it is **not** always the key's prefix — `counter_reconcile` against `counter_reconciliation_interval_sec`, `statistics` against `statistics_update_interval_sec`, `embedder_cache_evict` against `embedder_cache_eviction_interval_sec`.
+Eleven of the twelve workers have cadence keys. The registry name is also the `worker=` metric label and the `{name}` in `POST /v1/workers/{name}/{stop|start|run-now}`. The keys for `counter_reconcile` and `embedder_cache_evict` are `counter_reconciliation_interval_sec` and `embedder_cache_eviction_interval_sec`, respectively.
 
-All run per-shard. No server-global or cluster worker exists (§5).
+All run per-shard. No server-global or cluster worker exists (§4).
 
-Four of the twelve do nothing useful in a default deployment, each for its own reason, and each is called out where it is specified: consolidation (no summarizer backend), embedder cache eviction (disabled source, §4.4), statistics (nothing reads its cache, §3.2), and HNSW maintenance's recall branches (no recall estimation).
+In a default deployment, consolidation has no summarizer backend, embedder cache eviction uses a disabled source (§3.4), and the recall branches of HNSW maintenance lack recall estimates.
 
 ---
 
-## 8. The "should you add a worker?" question
+## 7. The "should you add a worker?" question
 
 When considering a new worker, ask:
 

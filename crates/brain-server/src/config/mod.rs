@@ -937,7 +937,6 @@ pub struct WorkersConfig {
     pub wal_retention_interval_sec: Option<u64>,
     pub edge_scrub_interval_sec: Option<u64>,
     pub counter_reconciliation_interval_sec: Option<u64>,
-    pub statistics_update_interval_sec: Option<u64>,
     pub embedder_cache_eviction_interval_sec: Option<u64>,
     pub snapshot_interval_sec: Option<u64>,
     /// Substrate auto-derived `SimilarTo` edges. Defaults
@@ -1010,10 +1009,10 @@ impl WorkersConfig {
     /// without a compile error.
     ///
     /// `access_boost` is deliberately absent. It is a registered maintenance
-    /// worker with no cadence key — thirteen workers, twelve keys — and its
+    /// worker with no cadence key — twelve workers, eleven keys — and its
     /// tick is a property of the build.
     #[must_use]
-    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 12] {
+    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 11] {
         let resolve = |kind: WorkerKind, declared: Option<u64>| {
             let mut cfg = WorkerConfig::defaults_for(kind);
             if let Some(secs) = declared {
@@ -1046,7 +1045,6 @@ impl WorkersConfig {
                 WorkerKind::CounterReconcile,
                 self.counter_reconciliation_interval_sec,
             ),
-            resolve(WorkerKind::Statistics, self.statistics_update_interval_sec),
             resolve(
                 WorkerKind::EmbedderCacheEvict,
                 self.embedder_cache_eviction_interval_sec,
@@ -2162,7 +2160,6 @@ fn coercion_reference() -> toml::Value {
     w.wal_retention_interval_sec = Some(1);
     w.edge_scrub_interval_sec = Some(1);
     w.counter_reconciliation_interval_sec = Some(1);
-    w.statistics_update_interval_sec = Some(1);
     w.embedder_cache_eviction_interval_sec = Some(1);
     w.snapshot_interval_sec = Some(1);
     w.extractor.batch_size = Some(1);
@@ -2511,10 +2508,6 @@ impl Config {
                 w.counter_reconciliation_interval_sec,
             ),
             (
-                "workers.statistics_update_interval_sec",
-                w.statistics_update_interval_sec,
-            ),
-            (
                 "workers.embedder_cache_eviction_interval_sec",
                 w.embedder_cache_eviction_interval_sec,
             ),
@@ -2859,7 +2852,6 @@ mod tests {
             wal_retention_interval_sec: Some(1_006),
             edge_scrub_interval_sec: Some(1_007),
             counter_reconciliation_interval_sec: Some(1_008),
-            statistics_update_interval_sec: Some(1_009),
             embedder_cache_eviction_interval_sec: Some(1_010),
             snapshot_interval_sec: Some(1_011),
             ..WorkersConfig::default()
@@ -2875,7 +2867,6 @@ mod tests {
             wal_retention_interval_sec,
             edge_scrub_interval_sec,
             counter_reconciliation_interval_sec,
-            statistics_update_interval_sec,
             embedder_cache_eviction_interval_sec,
             snapshot_interval_sec,
             auto_edge: _,
@@ -2938,11 +2929,6 @@ mod tests {
                 "workers.counter_reconciliation_interval_sec",
                 WorkerKind::CounterReconcile,
                 counter_reconciliation_interval_sec,
-            ),
-            (
-                "workers.statistics_update_interval_sec",
-                WorkerKind::Statistics,
-                statistics_update_interval_sec,
             ),
             (
                 "workers.embedder_cache_eviction_interval_sec",
@@ -3023,7 +3009,7 @@ mod tests {
         }
 
         // `access_boost` is a registered maintenance worker with no cadence
-        // key — thirteen workers, twelve keys. It must not appear here, or
+        // key — twelve workers, eleven keys. It must not appear here, or
         // registration would claim a cadence no config declares.
         assert!(
             !resolved

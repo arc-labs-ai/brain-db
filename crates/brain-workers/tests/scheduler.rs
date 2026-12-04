@@ -765,7 +765,6 @@ fn default_cadence_table_is_pinned() {
             Duration::from_secs(3600),
             true,
         ),
-        (WorkerKind::Statistics, Duration::from_secs(300), true),
         (
             WorkerKind::EmbedderCacheEvict,
             Duration::from_secs(60),

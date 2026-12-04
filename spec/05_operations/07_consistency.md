@@ -188,10 +188,12 @@ on the write path, before the ack (§1). What does propagate behind the request:
 - **The lexical index entry**, on the group commit of §3. This is the one that affects whether a read returns a fresh memory.
 - **Salience updates.** Decay and access boosts are the `Decay` and `AccessBoost` workers' business, applied on their own cycle. A `MemoryResult` carries both `salience` and `salience_initial`, so a reader can see how much decay has been applied rather than guess whether a cycle has run.
 - **Denormalised counters.** `edges_out_count` / `edges_in_count` can drift from the edge tables after a crash; the `CounterReconcile` worker brings them back.
-- **Statistics.** The `Statistics` worker's cadence is `[workers] statistics_update_interval_sec`.
 
 None of these affect correctness — each is recomputable — and none of them is
 something a read can wait for.
+
+Planner shard statistics are not on this list: no worker collects them, and the planner runs on the all-zero
+`ShardStats::default()` ([cost estimation §10](../12_query_optimizer/03_cost_estimation.md#10-statistics-maintenance)).
 
 ## 16. What "eventual" is bounded by
 

@@ -164,7 +164,6 @@ snapshot_interval_sec = 3600
 edge_scrub_interval_sec = 1800
 wal_retention_interval_sec = 60
 consolidation_interval_sec = 300
-statistics_update_interval_sec = 300
 hnsw_maintenance_interval_sec = 300
 slot_reclamation_interval_sec = 600
 idempotency_cleanup_interval_sec = 3600

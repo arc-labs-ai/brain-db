@@ -1,6 +1,6 @@
 # 15. Background Workers
 
-> **TL;DR.** Per-shard async tasks that maintain state outside the request path. `WorkerKind` has **exactly 29** variants in four families: substrate maintenance (decay, access boost, consolidation, HNSW maintenance, idempotency cleanup, slot reclamation, WAL retention, edge scrub, counter reconciliation, statistics, embedder-cache eviction, snapshot — twelve), **write derivation** (auto-edge, temporal-edge, extractor, causal-edge — four), typed-graph maintenance (statement embed, forget cascade, schema migration, supersession sweeper, confidence sweep, ambiguity resolver, entity GC, predicate GC, statement reclaim, stale-extraction detector — ten), and operator-triggered plus housekeeping (backfill, audit-log sweeper, LLM-cache sweeper — three). HyPE is not one of the 29: it rides inside the extractor worker's cycle. Three ship off by default — entity GC, predicate GC and statement reclaim. Bounded queues that drop on overflow and record it, cooperative yielding, idempotent on restart. Workers run in a task queue of their own with a minority share of the shard's executor, so they are scheduled behind request work.
+> **TL;DR.** Per-shard async tasks that maintain state outside the request path. `WorkerKind` has **exactly 32** variants in four families: substrate maintenance (decay, access boost, consolidation, HNSW maintenance, space graph warming, idempotency cleanup, slot reclamation, WAL retention, edge scrub, counter reconciliation, embedder-cache eviction, snapshot — twelve), **write derivation** (auto-edge, temporal-edge, extractor, causal-edge — four), typed-graph maintenance (statement embed, forget cascade, schema migration, supersession sweeper, confidence sweep, ambiguity resolver, entity GC, entity collection, predicate GC, statement reclaim, stale-extraction detector — eleven), and operator-triggered plus housekeeping (backfill, audit-log sweeper, LLM-cache sweeper, frame reclamation, residency — five). HyPE runs inside the extractor worker's cycle. Entity GC, predicate GC, statement reclaim, the supersession sweeper and residency are off by default. Bounded queues that drop on overflow and record it, cooperative yielding, idempotent on restart. Workers run in a task queue of their own with a minority share of the shard's executor, so they are scheduled behind request work.
 >
 > **No worker removes a memory.** Nothing in the engine evicts: decay only lowers a salience number and clamps at a floor, and consolidation only skips rows already tombstoned. Removal is always explicit — `forget` tombstones, slot reclamation retires the slot after the grace window, and slot ids are retired rather than recycled.
 
@@ -28,12 +28,12 @@ Brain's background work — the periodic tasks that maintain state, decay, conso
 | Access boost | applies salience boost from recent accesses |
 | Consolidation | clusters recent Episodic memories in one `(namespace, space, session)` and encodes each cluster's summary as a Consolidated memory. **A no-op in the shipped image** — see below |
 | HNSW maintenance | folds the pending buffer into the main graph; rebuilds when tombstone ratio degrades it |
+| Space graph warming | builds requested per-space HNSW graphs |
 | Idempotency cleanup | prunes expired idempotency records |
 | Slot reclamation | retires a tombstoned memory's slot after the grace window: deletes the metadata row, its adjacent edges, its text and its write-artifact bundle, and records the slot's next version so the id is never reissued |
 | WAL retention | deletes WAL segments older than the checkpoint |
 | Edge scrub | removes orphan edges |
 | Counter reconciliation | recomputes the denormalized space / session counts from authoritative data |
-| Statistics | refreshes per-shard stats |
 | Embedder cache eviction | age-prunes the embedder's cue cache. The cache seam is wired to a disabled source, so the worker ticks and prunes nothing |
 | Snapshot | hourly snapshot of the memory HNSW graph, which bounds the next restart's WAL replay. On by default |
 
@@ -56,15 +56,16 @@ Brain's background work — the periodic tasks that maintain state, decay, conso
 | Statement embed | drains the statement embed queue into the statement HNSW — without it that corpus stays empty and statement retrieval degenerates to BM25 + graph |
 | FORGET cascade | tears down a tombstoned memory's backing graph rows |
 | Schema migration | re-validates and migrates rows after a schema change |
-| Supersession sweeper | settles supersession chains |
+| Supersession sweeper *(off by default)* | settles supersession chains |
 | Confidence sweep | re-aggregates stored statement confidence (noisy-OR with kind decay) so aged evidence stops over-ranking |
 | Ambiguity resolver | re-checks `[0.7, 0.78)`-band merge proposals as the entity index grows; promotes, rejects, or expires them |
 | Entity GC *(off by default)* | tombstones entities past their grace window that nothing live references |
+| Entity collection | collects expired archived entity data and runs the erasure collection pass |
 | Predicate GC *(off by default)* | reclaims coined (`ImplicitFromWrite`) predicates no live statement references |
 | Statement reclaim *(off by default)* | physically deletes retracted statement rows after the grace window |
 | Stale-extraction detector | flags extractions left incomplete |
 
-**Operator-triggered and housekeeping:** backfill (§"Backfill runs"), audit-log sweeper, LLM-cache sweeper.
+**Operator-triggered and housekeeping:** backfill (§"Backfill runs"), audit-log sweeper, LLM-cache sweeper, frame reclamation, residency *(off by default)*.
 
 There are no separate "entity resolver" or "tantivy indexer" workers: resolution happens inside the extractor's own pipeline, and text indexing is a dispatcher on the write path rather than a scheduled worker.
 
@@ -221,7 +222,7 @@ Workers are documented across these files:
 - [Worker architecture: registry, scheduling, config surface](01_worker_architecture.md)
 - [Memory maintenance: decay, access boost, consolidation, HNSW maintenance](02_memory_maintenance.md)
 - [Substrate sweepers: idempotency cleanup, slot reclamation, WAL retention](03_substrate_sweepers.md)
-- [Misc workers: edge scrub, counter reconciliation, statistics, embedder cache, snapshot](04_misc_workers.md)
+- [Misc workers: edge scrub, counter reconciliation, embedder cache, snapshot](04_misc_workers.md)
 - [Typed-graph workers: extractor pipeline, text indexers, the periodic sweepers, the state-carrying workers, entity GC](06_typed_graph_workers.md)
 - [Worker failure modes](05_failure_modes.md)
 
