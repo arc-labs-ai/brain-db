@@ -32,7 +32,9 @@ pub enum PredicateOpError {
     Table(#[from] redb::TableError),
 
     #[error("invalid predicate identifier: {reason}")]
-    InvalidIdentifier { reason: &'static str },
+    InvalidIdentifier {
+        reason: std::borrow::Cow<'static, str>,
+    },
 
     #[error("predicate {qname:?} already exists with id {existing_id:?} but constraints differ")]
     AlreadyExists {
@@ -151,16 +153,13 @@ fn row_matches_constraints(
 // Identifier validation.
 // ---------------------------------------------------------------------------
 
-/// Max length for `namespace`.
-pub const NAMESPACE_MAX_LEN: usize = 32;
 /// Max length for `name`.
 pub const NAME_MAX_LEN: usize = 64;
 
-/// Validate a namespace segment of a predicate qname. Conservative
-/// grammar: `[a-z][a-z0-9_]*`, ASCII only, no leading digit, no `:`
-/// (qname separator). Empty is rejected.
 fn validate_namespace(s: &str) -> Result<(), PredicateOpError> {
-    validate_identifier(s, NAMESPACE_MAX_LEN, "namespace")
+    brain_core::validate_namespace_name(s).map_err(|err| PredicateOpError::InvalidIdentifier {
+        reason: err.to_string().into(),
+    })
 }
 
 /// Validate a name segment of a predicate qname.
@@ -177,12 +176,12 @@ fn validate_namespace(s: &str) -> Result<(), PredicateOpError> {
 fn validate_name(s: &str) -> Result<(), PredicateOpError> {
     if s.is_empty() {
         return Err(PredicateOpError::InvalidIdentifier {
-            reason: "name must not be empty",
+            reason: "name must not be empty".into(),
         });
     }
     if s.chars().count() > NAME_MAX_LEN {
         return Err(PredicateOpError::InvalidIdentifier {
-            reason: "name exceeds 64 characters",
+            reason: "name exceeds 64 characters".into(),
         });
     }
     let mut saw_alnum = false;
@@ -192,7 +191,7 @@ fn validate_name(s: &str) -> Result<(), PredicateOpError> {
         // storage, logging, and embedding-phrase derivation.
         if c == ':' || c.is_whitespace() || c.is_control() {
             return Err(PredicateOpError::InvalidIdentifier {
-                reason: "name must not contain ':', whitespace, or control characters",
+                reason: "name must not contain ':', whitespace, or control characters".into(),
             });
         }
         let is_alnum = c.is_alphanumeric();
@@ -203,63 +202,22 @@ fn validate_name(s: &str) -> Result<(), PredicateOpError> {
         // relation; require the name to start with an actual letter/digit.
         if first && !is_alnum {
             return Err(PredicateOpError::InvalidIdentifier {
-                reason: "name must start with a letter or digit",
+                reason: "name must start with a letter or digit".into(),
             });
         }
         // Body: letters/digits of any script, plus the two connectors a
         // coined relation legitimately uses.
         if !is_alnum && c != '_' && c != '-' {
             return Err(PredicateOpError::InvalidIdentifier {
-                reason: "name may contain only letters, digits, '_', or '-'",
+                reason: "name may contain only letters, digits, '_', or '-'".into(),
             });
         }
         first = false;
     }
     if !saw_alnum {
         return Err(PredicateOpError::InvalidIdentifier {
-            reason: "name must contain at least one letter or digit",
+            reason: "name must contain at least one letter or digit".into(),
         });
-    }
-    Ok(())
-}
-
-fn validate_identifier(s: &str, max: usize, label: &'static str) -> Result<(), PredicateOpError> {
-    if s.is_empty() {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace must not be empty",
-                _ => "name must not be empty",
-            },
-        });
-    }
-    if s.len() > max {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace exceeds 32 chars",
-                _ => "name exceeds 64 chars",
-            },
-        });
-    }
-    let mut chars = s.chars();
-    let first = chars.next().expect("non-empty checked above");
-    if !first.is_ascii_lowercase() {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace must start with [a-z]",
-                _ => "name must start with [a-z]",
-            },
-        });
-    }
-    for c in std::iter::once(first).chain(chars) {
-        let ok = c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
-        if !ok {
-            return Err(PredicateOpError::InvalidIdentifier {
-                reason: match label {
-                    "namespace" => "namespace must match [a-z][a-z0-9_]*",
-                    _ => "name must match [a-z][a-z0-9_]*",
-                },
-            });
-        }
     }
     Ok(())
 }
@@ -1274,12 +1232,12 @@ pub fn predicate_alias_qname(
         match row {
             None => {
                 return Err(PredicateOpError::InvalidIdentifier {
-                    reason: "alias target predicate does not exist",
+                    reason: "alias target predicate does not exist".into(),
                 })
             }
             Some(row) if row.origin().is_schema_declared() => {
                 return Err(PredicateOpError::InvalidIdentifier {
-                    reason: "cannot alias onto a schema-declared predicate",
+                    reason: "cannot alias onto a schema-declared predicate".into(),
                 })
             }
             Some(_) => {}
@@ -1697,6 +1655,52 @@ mod tests {
         let id = predicate_intern_or_get(&wtxn, DeclScope::space(ns, space), name, 0, T0).unwrap();
         wtxn.commit().unwrap();
         id
+    }
+
+    #[test]
+    fn intern_obeys_namespace_name_rule() {
+        let (_dir, db) = open_db();
+        let wtxn = db.begin_write().unwrap();
+        let err = predicate_intern(
+            &wtxn,
+            DeclScope::base("Acme"),
+            "is_a",
+            None,
+            ObjectConstraint::ANY,
+            1,
+            "",
+            false,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PredicateOpError::InvalidIdentifier { .. }));
+        let id = predicate_intern(
+            &wtxn,
+            DeclScope::base("acme-co"),
+            "is_a",
+            None,
+            ObjectConstraint::ANY,
+            1,
+            "",
+            false,
+            0,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        assert_eq!(id.raw(), 1);
+
+        let rtxn = db.begin_read().unwrap();
+        let invalid_scope = DeclScope::base("Acme");
+        assert!(
+            scope_get_rtxn(&rtxn, &qname("Acme", "is_a"), invalid_scope.space_id())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            predicate_lookup_by_qname(&rtxn, DeclScope::base("acme-co"), "is_a")
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// A space that declares its own meaning for a name the tenant also

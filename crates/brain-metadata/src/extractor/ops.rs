@@ -21,7 +21,9 @@ pub enum ExtractorOpError {
     Table(#[from] redb::TableError),
 
     #[error("invalid extractor identifier: {reason}")]
-    InvalidIdentifier { reason: &'static str },
+    InvalidIdentifier {
+        reason: std::borrow::Cow<'static, str>,
+    },
 
     #[error(
         "extractor {qname:?} already exists with id {existing_id:?} but kind / definition differ"
@@ -444,7 +446,6 @@ pub fn extractor_drop_declared(
 // Helpers.
 // ---------------------------------------------------------------------------
 
-pub const NAMESPACE_MAX_LEN: usize = 32;
 pub const NAME_MAX_LEN: usize = 64;
 
 fn qname(namespace: &str, name: &str) -> String {
@@ -452,23 +453,15 @@ fn qname(namespace: &str, name: &str) -> String {
 }
 
 fn validate_namespace(s: &str) -> Result<(), ExtractorOpError> {
-    if s.is_empty() {
-        return Err(ExtractorOpError::InvalidIdentifier {
-            reason: "namespace must be non-empty",
-        });
-    }
-    if s.len() > NAMESPACE_MAX_LEN {
-        return Err(ExtractorOpError::InvalidIdentifier {
-            reason: "namespace exceeds 32-char limit",
-        });
-    }
-    Ok(())
+    brain_core::validate_namespace_name(s).map_err(|err| ExtractorOpError::InvalidIdentifier {
+        reason: err.to_string().into(),
+    })
 }
 
 fn validate_name(s: &str) -> Result<(), ExtractorOpError> {
     if s.is_empty() {
         return Err(ExtractorOpError::InvalidIdentifier {
-            reason: "name must be non-empty",
+            reason: "name must be non-empty".into(),
         });
     }
     // Code points, not bytes — matches the predicate/relation-type name
@@ -476,7 +469,7 @@ fn validate_name(s: &str) -> Result<(), ExtractorOpError> {
     // limit. 64 code points is ≤ 256 bytes, within the wire identifier bound.
     if s.chars().count() > NAME_MAX_LEN {
         return Err(ExtractorOpError::InvalidIdentifier {
-            reason: "name exceeds 64-char limit",
+            reason: "name exceeds 64-char limit".into(),
         });
     }
     Ok(())
@@ -514,6 +507,30 @@ mod tests {
             blob.to_vec(),
             0,
         )
+    }
+
+    #[test]
+    fn intern_obeys_namespace_name_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let wtxn = db.begin_write().unwrap();
+        let err = intern_pattern(&wtxn, "Acme", "p1", b"blob").unwrap_err();
+        assert!(matches!(err, ExtractorOpError::InvalidIdentifier { .. }));
+        let id = intern_pattern(&wtxn, "acme-co", "p1", b"blob").unwrap();
+        wtxn.commit().unwrap();
+        assert_eq!(id.raw(), 1);
+
+        let rtxn = db.begin_read().unwrap();
+        assert!(
+            extractor_lookup_by_qname(&rtxn, DeclScope::base("Acme"), "p1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            extractor_lookup_by_qname(&rtxn, DeclScope::base("acme-co"), "p1")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

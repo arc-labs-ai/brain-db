@@ -1,19 +1,10 @@
-//! Edge-case coverage for the relation-type identifier validator
-//! plus the implicit-write cardinality default. Mirrors
-//! `predicate_edge_cases.rs` for the relation-type side.
+//! Relation-type identifier validation and implicit cardinality defaults.
 //!
-//! Resolutions in force:
-//! - Validator stays ASCII-only `[a-z][a-z0-9_]*` (unicode REJECTED).
-//! - `NAME_MAX_LEN = 64` (64 accepted, 65 rejected).
-//! - Special chars rejected.
-//! - Implicit `relation_type_intern_or_get` MUST default cardinality
-//!   to `ManyToMany` so schemaless writes never trip the
-//!   auto-supersession / CardinalityViolation path.
+//! Namespaces match `[a-z0-9][a-z0-9_-]*` and contain at most 64 bytes.
 
-use brain_core::Cardinality;
+use brain_core::{Cardinality, NAMESPACE_NAME_MAX_LEN};
 use brain_metadata::relation::types::{
-    relation_type_intern_or_get, relation_type_lookup_by_qname, RelationTypeOpError,
-    NAMESPACE_MAX_LEN, NAME_MAX_LEN,
+    relation_type_intern_or_get, relation_type_lookup_by_qname, RelationTypeOpError, NAME_MAX_LEN,
 };
 use brain_metadata::DeclScope;
 use redb::ReadableDatabase;
@@ -59,14 +50,14 @@ fn name_one_over_max_len_is_rejected() {
 
 #[test]
 fn namespace_at_max_len_is_accepted() {
-    assert_eq!(NAMESPACE_MAX_LEN, 32);
+    assert_eq!(NAMESPACE_NAME_MAX_LEN, 64);
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
 
-    let ns: String = "a".repeat(NAMESPACE_MAX_LEN);
+    let ns: String = "a".repeat(NAMESPACE_NAME_MAX_LEN);
     let id = relation_type_intern_or_get(&wtxn, DeclScope::base(&ns), "x", 0, 0)
-        .expect("32-char namespace accepted");
+        .expect("maximum-length namespace accepted");
     wtxn.commit().unwrap();
     assert_eq!(id.raw(), 1);
 }
@@ -77,7 +68,7 @@ fn namespace_one_over_max_len_is_rejected() {
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
 
-    let ns: String = "a".repeat(NAMESPACE_MAX_LEN + 1);
+    let ns: String = "a".repeat(NAMESPACE_NAME_MAX_LEN + 1);
     let err = relation_type_intern_or_get(&wtxn, DeclScope::base(&ns), "x", 0, 0).unwrap_err();
     assert_invalid(err);
 }
@@ -186,12 +177,12 @@ fn uppercase_first_char_is_rejected() {
 }
 
 #[test]
-fn leading_digit_is_rejected() {
+fn leading_digit_namespace_is_accepted_and_name_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let err = relation_type_intern_or_get(&wtxn, DeclScope::base("9acme"), "x", 0, 0).unwrap_err();
-    assert_invalid(err);
+    relation_type_intern_or_get(&wtxn, DeclScope::base("1acme"), "x", 0, 0)
+        .expect("digit-leading namespace is accepted");
     let err =
         relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "9reports", 0, 0).unwrap_err();
     assert_invalid(err);

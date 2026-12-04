@@ -66,7 +66,9 @@ pub enum RelationTypeOpError {
     Table(#[from] redb::TableError),
 
     #[error("invalid relation-type identifier: {reason}")]
-    InvalidIdentifier { reason: &'static str },
+    InvalidIdentifier {
+        reason: std::borrow::Cow<'static, str>,
+    },
 
     #[error(
         "relation type {qname:?} already exists with id {existing_id:?} but constraints differ"
@@ -81,60 +83,41 @@ pub enum RelationTypeOpError {
 // Identifier validation.
 // ---------------------------------------------------------------------------
 
-pub const NAMESPACE_MAX_LEN: usize = 32;
 pub const NAME_MAX_LEN: usize = 64;
 
 fn validate_namespace(s: &str) -> Result<(), RelationTypeOpError> {
-    validate_identifier(s, NAMESPACE_MAX_LEN, "namespace")
+    brain_core::validate_namespace_name(s).map_err(|err| RelationTypeOpError::InvalidIdentifier {
+        reason: err.to_string().into(),
+    })
 }
 
 fn validate_name(s: &str) -> Result<(), RelationTypeOpError> {
-    validate_identifier(s, NAME_MAX_LEN, "name")
-}
-
-fn validate_identifier(
-    s: &str,
-    max: usize,
-    label: &'static str,
-) -> Result<(), RelationTypeOpError> {
     if s.is_empty() {
         return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace must not be empty",
-                _ => "name must not be empty",
-            },
+            reason: "name must not be empty".into(),
         });
     }
     // Bounded by Unicode code points, not bytes, so a multibyte name
     // (作用于, wirkt_gegen) isn't clipped far below the stated char limit —
     // matching the predicate-name validator. 64 code points is ≤ 256 bytes,
     // so it stays within the wire identifier bound.
-    if s.chars().count() > max {
+    if s.chars().count() > NAME_MAX_LEN {
         return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace exceeds 32 chars",
-                _ => "name exceeds 64 chars",
-            },
+            reason: "name exceeds 64 chars".into(),
         });
     }
     let mut chars = s.chars();
     let first = chars.next().expect("non-empty checked above");
     if !first.is_ascii_lowercase() {
         return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace must start with [a-z]",
-                _ => "name must start with [a-z]",
-            },
+            reason: "name must start with [a-z]".into(),
         });
     }
     for c in std::iter::once(first).chain(chars) {
         let ok = c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
         if !ok {
             return Err(RelationTypeOpError::InvalidIdentifier {
-                reason: match label {
-                    "namespace" => "namespace must match [a-z][a-z0-9_]*",
-                    _ => "name must match [a-z][a-z0-9_]*",
-                },
+                reason: "name must match [a-z][a-z0-9_]*".into(),
             });
         }
     }
@@ -945,6 +928,56 @@ mod tests {
         let got = scope_get_exact_wtxn(&wtxn, qname(ns, name).as_str(), space).unwrap();
         wtxn.commit().unwrap();
         got
+    }
+
+    #[test]
+    fn intern_obeys_namespace_name_rule() {
+        let (_dir, db) = open_db();
+        let wtxn = db.begin_write().unwrap();
+        let err = relation_type_intern(
+            &wtxn,
+            DeclScope::base("Acme"),
+            "related_to",
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RelationTypeOpError::InvalidIdentifier { .. }));
+        let id = relation_type_intern(
+            &wtxn,
+            DeclScope::base("acme-co"),
+            "related_to",
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            0,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        assert_eq!(id.raw(), 1);
+
+        let rtxn = db.begin_read().unwrap();
+        let invalid_scope = DeclScope::base("Acme");
+        assert!(scope_get_rtxn(
+            &rtxn,
+            &qname("Acme", "related_to"),
+            invalid_scope.space_id()
+        )
+        .unwrap()
+        .is_none());
+        assert!(
+            relation_type_lookup_by_qname(&rtxn, DeclScope::base("acme-co"), "related_to")
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Without this preservation probe, replacing an unchanged relation type

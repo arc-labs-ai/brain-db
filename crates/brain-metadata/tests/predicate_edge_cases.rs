@@ -1,20 +1,10 @@
-//! Edge-case coverage for the predicate identifier validator.
+//! Predicate identifier validation.
 //!
-//! The schema-strictness work added more user-reachable code paths
-//! that take a `(namespace, name)` qname and validate it before any
-//! storage access. The validator's contract is intentionally narrow
-//! — ASCII-only `[a-z][a-z0-9_]*`, namespace ≤ 32 chars, name ≤ 64.
-//! These cases lock that contract down by example so a well-meaning
-//! refactor cannot silently relax the grammar.
-//!
-//! Resolutions in force:
-//! - Validator stays ASCII-only `[a-z][a-z0-9_]*` (unicode REJECTED).
-//! - `NAME_MAX_LEN = 64` (64 accepted, 65 rejected).
-//! - Special chars rejected.
+//! Namespaces match `[a-z0-9][a-z0-9_-]*` and contain at most 64 bytes.
 
+use brain_core::NAMESPACE_NAME_MAX_LEN;
 use brain_metadata::schema::predicate::{
-    predicate_intern_or_get, predicate_lookup_by_qname, PredicateOpError, NAMESPACE_MAX_LEN,
-    NAME_MAX_LEN,
+    predicate_intern_or_get, predicate_lookup_by_qname, PredicateOpError, NAME_MAX_LEN,
 };
 use brain_metadata::DeclScope;
 use redb::ReadableDatabase;
@@ -69,14 +59,14 @@ fn name_one_over_max_len_is_rejected() {
 
 #[test]
 fn namespace_at_max_len_is_accepted() {
-    assert_eq!(NAMESPACE_MAX_LEN, 32);
+    assert_eq!(NAMESPACE_NAME_MAX_LEN, 64);
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
 
-    let ns: String = "a".repeat(NAMESPACE_MAX_LEN);
+    let ns: String = "a".repeat(NAMESPACE_NAME_MAX_LEN);
     let id = predicate_intern_or_get(&wtxn, DeclScope::base(&ns), "x", 0, 0)
-        .expect("32-char namespace accepted");
+        .expect("maximum-length namespace accepted");
     wtxn.commit().unwrap();
     assert_eq!(id.raw(), 1);
 }
@@ -87,7 +77,7 @@ fn namespace_one_over_max_len_is_rejected() {
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
 
-    let ns: String = "a".repeat(NAMESPACE_MAX_LEN + 1);
+    let ns: String = "a".repeat(NAMESPACE_NAME_MAX_LEN + 1);
     let err = predicate_intern_or_get(&wtxn, DeclScope::base(&ns), "x", 0, 0).unwrap_err();
     assert_invalid(err);
 }
@@ -220,13 +210,12 @@ fn uppercase_first_char_namespace_rejected_name_accepted() {
 }
 
 #[test]
-fn leading_digit_namespace_rejected_name_accepted() {
+fn leading_digit_namespace_and_name_are_accepted() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    // Namespace must not start with a digit.
-    let err = predicate_intern_or_get(&wtxn, DeclScope::base("1acme"), "x", 0, 0).unwrap_err();
-    assert_invalid(err);
+    predicate_intern_or_get(&wtxn, DeclScope::base("1acme"), "x", 0, 0)
+        .expect("digit-leading namespace is accepted");
     // A digit-leading name (`5ht2a_agonist`) is a real relation surface.
     predicate_intern_or_get(&wtxn, DeclScope::base("acme"), "1loves", 0, 0)
         .expect("digit-leading name is accepted");
@@ -234,9 +223,6 @@ fn leading_digit_namespace_rejected_name_accepted() {
 
 #[test]
 fn leading_underscore_is_rejected() {
-    // `[a-z]` is the first-char rule — underscore-prefixed names
-    // (reserved for internal-only tables in `schema.rs`) must be
-    // unreachable from the user-facing intern path.
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
