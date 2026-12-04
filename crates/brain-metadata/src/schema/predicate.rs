@@ -515,12 +515,9 @@ pub fn predicate_lookup_by_qname(
     Ok(row.as_ref().map(PredicateDefinition::to_predicate))
 }
 
-/// The predicate ids `space` resolves that version `version` declares.
-///
-/// Membership is judged over what the scope RESOLVES, not over every row in
-/// the namespace. A base row and a sibling space's overlay can both record
-/// the same declaring version, so filtering by version alone would admit
-/// another space's vocabulary into this one's strict check.
+/// The schema-declared predicates resolved by the scope.
+/// Local declarations are active through the requested version. A space
+/// inherits its base declarations independently of the space's version.
 ///
 /// # Errors
 /// `InvalidIdentifier` for a malformed namespace, and redb storage failures.
@@ -534,7 +531,7 @@ pub fn predicates_active_for_schema(
     let resolved = resolved_predicate_ids(rtxn, space)?;
     let t = rtxn.open_table(PREDICATES_TABLE)?;
     let mut out = HashSet::new();
-    for id in resolved.into_values() {
+    for (id, declaring_space) in resolved.into_values() {
         let Some(row) = t.get(&id)?.map(|g| g.value()) else {
             continue;
         };
@@ -542,7 +539,7 @@ pub fn predicates_active_for_schema(
             continue;
         }
         if let SchemaOrigin::SchemaDeclared { version: v_decl } = row.origin() {
-            if v_decl == version {
+            if declaring_space != space || v_decl <= version {
                 out.insert(PredicateId::from(row.predicate_id));
             }
         }
@@ -550,16 +547,16 @@ pub fn predicates_active_for_schema(
     Ok(out)
 }
 
-/// Every qname `space` resolves, mapped to the id it resolves to.
+/// Every qname `space` resolves, mapped to its id and declaring space.
 ///
 /// The namespace base fills each qname's slot and the space's own overlay
 /// replaces it, which is the narrowest-wins resolution [`space_chain`] states.
 fn resolved_predicate_ids(
     rtxn: &ReadTransaction,
     space: [u8; 16],
-) -> Result<HashMap<String, u32>, PredicateOpError> {
+) -> Result<HashMap<String, (u32, [u8; 16])>, PredicateOpError> {
     let idx = rtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-    let mut out: HashMap<String, u32> = HashMap::new();
+    let mut out: HashMap<String, (u32, [u8; 16])> = HashMap::new();
     for sp in [SPACE_BASE, space] {
         for entry in idx.range((sp, "")..)? {
             let (k, v) = entry?;
@@ -567,7 +564,7 @@ fn resolved_predicate_ids(
             if ksp != sp {
                 break;
             }
-            out.insert(qname.to_string(), v.value());
+            out.insert(qname.to_string(), (v.value(), sp));
         }
     }
     Ok(out)
@@ -2539,6 +2536,69 @@ mod tests {
     }
 
     #[test]
+    fn predicates_remain_active_after_later_declarations() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        let first = intern_at(&db, SPACE_BASE, "acme", "first");
+        let wtxn = db.begin_write().unwrap();
+        let declare = |name, version| {
+            predicate_intern(&wtxn, scope, name, None, 0, version, "", false, T0).unwrap()
+        };
+        let second = declare("second", 2);
+        let third = declare("third", 3);
+        wtxn.commit().unwrap();
+        let overlay = intern_at(&db, SPACE_A, "acme", "overlay");
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(
+            predicates_active_for_schema(&rtxn, scope, 2).unwrap(),
+            HashSet::from([first, second]),
+        );
+        let overlay_scope = DeclScope::space("acme", SPACE_A);
+        let inherited = HashSet::from([first, second, third, overlay]);
+        assert_eq!(
+            predicates_active_for_schema(&rtxn, overlay_scope, 1).unwrap(),
+            inherited,
+        );
+    }
+
+    #[test]
+    fn single_drop_removes_predicate_from_active_schema() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        let id = intern_at(&db, SPACE_BASE, "acme", "retired");
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            predicate_drop_one(&wtxn, scope, "retired").unwrap(),
+            Some(id)
+        );
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert!(predicates_active_for_schema(&rtxn, scope, 2)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn replace_removes_predicate_from_active_schema() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        intern_at(&db, SPACE_BASE, "acme", "retired");
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            predicate_drop_schema_declared(&wtxn, scope, &[]).unwrap(),
+            1
+        );
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert!(predicates_active_for_schema(&rtxn, scope, 2)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn predicates_active_for_schema_excludes_implicit_rows() {
         let (_dir, db) = open_db();
         let wtxn = db.begin_write().unwrap();
@@ -2565,8 +2625,8 @@ mod tests {
         assert!(active.contains(&declared));
         assert!(!active.contains(&implicit));
 
-        let active_v3 = predicates_active_for_schema(&rtxn, DeclScope::base("acme"), 3).unwrap();
-        assert!(active_v3.is_empty(), "no rows for unknown schema version");
+        let active_v1 = predicates_active_for_schema(&rtxn, DeclScope::base("acme"), 1).unwrap();
+        assert!(active_v1.is_empty(), "the declaration starts at version 2");
     }
 
     #[test]

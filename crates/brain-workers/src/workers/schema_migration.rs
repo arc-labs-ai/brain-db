@@ -846,30 +846,20 @@ mod tests {
 
     #[test]
     fn mixed_pass_reports_both_flagged_and_cleared_counts() {
-        // A single sweep that both flags some rows and clears others must
-        // report each direction faithfully — not the net. Set up 5 rows
-        // that gain the flag and 3 that lose it in one pass; expect
-        // (flagged=5, cleared=3), not the net (2, 0).
+        // The first sweep flags three rows with implicit predicates.
+        // The second sweep clears those rows after declaration and flags
+        // five rows with implicit predicates, counting each direction separately.
         let fx = build_fixture();
         let subject = put_subject(&fx.metadata, SpaceId::default());
 
-        // "Clear" group: 3 predicates. "Flag" group: 5 predicates.
         let clear_preds = ["cx1", "cx2", "cx3"];
         let flag_preds = ["fy1", "fy2", "fy3", "fy4", "fy5"];
         let mut clear_sids = Vec::new();
-        let mut flag_sids = Vec::new();
         for p in clear_preds {
             let (sid, _) = write_statement(&fx.metadata, subject, "acme", p);
             clear_sids.push(sid);
         }
-        for p in flag_preds {
-            let (sid, _) = write_statement(&fx.metadata, subject, "acme", p);
-            flag_sids.push(sid);
-        }
-
-        // v1 declares only the flag-group predicates. Sweep flags the 3
-        // clear-group rows; the flag-group rows stay clear.
-        let v1 = upload_schema(&fx.metadata, &schema_with_predicates("acme", &flag_preds));
+        let v1 = upload_schema(&fx.metadata, &schema_with_predicates("acme", &["anchor"]));
         fx.tx
             .send(SchemaFlagSweepJob {
                 namespace: "acme".into(),
@@ -881,14 +871,14 @@ mod tests {
         for sid in &clear_sids {
             assert!(statement_has_outside_flag(&fx.metadata, *sid));
         }
-        for sid in &flag_sids {
-            assert!(!statement_has_outside_flag(&fx.metadata, *sid));
+        let mut flag_sids = Vec::new();
+        for p in flag_preds {
+            let (sid, _) = write_statement(&fx.metadata, subject, "acme", p);
+            assert!(!statement_has_outside_flag(&fx.metadata, sid));
+            flag_sids.push(sid);
         }
         let snap_v1 = fx.worker.metrics().snapshot();
 
-        // v2 declares only the clear-group predicates. The single sweep
-        // now clears the 3 clear-group rows AND flags the 5 flag-group
-        // rows — a mixed pass.
         let v2 = upload_schema(&fx.metadata, &schema_with_predicates("acme", &clear_preds));
         fx.tx
             .send(SchemaFlagSweepJob {
@@ -916,6 +906,40 @@ mod tests {
             cleared_delta, 3,
             "mixed pass must report 3 rows cleared, not 0",
         );
+    }
+
+    #[test]
+    fn merge_sweep_keeps_predicates_from_both_uploads_active() {
+        let fx = build_fixture();
+        let subject = put_subject(&fx.metadata, SpaceId::default());
+        let earlier = ["fy1", "fy2", "fy3", "fy4", "fy5"];
+        let later = ["cx1", "cx2", "cx3"];
+
+        let v1 = upload_schema(&fx.metadata, &schema_with_predicates("acme", &earlier));
+        assert_eq!(v1, 1);
+        let v2 = upload_schema(&fx.metadata, &schema_with_predicates("acme", &later));
+        assert_eq!(v2, 2);
+        let statements: Vec<_> = earlier
+            .into_iter()
+            .chain(later)
+            .map(|name| (name, write_statement(&fx.metadata, subject, "acme", name).0))
+            .collect();
+
+        fx.tx
+            .send(SchemaFlagSweepJob {
+                namespace: "acme".into(),
+                new_version: v2,
+                enqueued_at_unix_nanos: NOW + 1,
+            })
+            .unwrap();
+        assert_eq!(drive_once(&fx.worker, &fx.ctx), 1);
+        for (predicate, sid) in statements {
+            assert!(
+                !statement_has_outside_flag(&fx.metadata, sid),
+                "{predicate} must stay active after the merge sweep",
+            );
+        }
+        assert_eq!(fx.worker.metrics().snapshot().rows_flagged_total, 0);
     }
 
     #[test]

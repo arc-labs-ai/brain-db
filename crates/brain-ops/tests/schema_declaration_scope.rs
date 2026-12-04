@@ -38,7 +38,11 @@ use brain_ops::{dispatch, OpError, OpsContext, RequestCaller};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::{ActAs, SchemaScope, SchemaUploadRequest};
+use brain_protocol::{
+    schema_drop_target, ActAs, EntityCreateRequest, EvidenceRefWire, RelationCreateRequest,
+    SchemaDropRequest, SchemaScope, SchemaUploadRequest, StatementCreateRequest, StatementKindWire,
+    StatementObjectWire, StatementValueWire,
+};
 
 struct NopDispatcher;
 
@@ -97,7 +101,7 @@ fn caller_in(space: &str) -> RequestCaller {
         [0x6A; 16],
         brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         NS.into(),
-        bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
+        bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD | bits::SCHEMA_ADMIN,
     )
     .with_space_string(space.into())
 }
@@ -136,7 +140,7 @@ async fn upload(
 /// so this is the question a reader asks, not a scope-exact probe.
 /// Two stores: the name→id registry is shard-level, the declared types are
 /// the tenant's own. A single handle answers one of the two questions.
-fn resolves_in(ctx: &OpsContext, space: [u8; 16], name: &str) -> bool {
+fn resolved_entity_type_id(ctx: &OpsContext, space: [u8; 16], name: &str) -> Option<u32> {
     let ns = {
         let rtxn = ctx.executor.stores.shared().read_txn().unwrap();
         brain_metadata::namespace::namespace_lookup_by_name(&rtxn, NS)
@@ -151,7 +155,11 @@ fn resolves_in(ctx: &OpsContext, space: [u8; 16], name: &str) -> bool {
         name,
     )
     .unwrap()
-    .is_some()
+    .map(|row| row.entity_type_id)
+}
+
+fn resolves_in(ctx: &OpsContext, space: [u8; 16], name: &str) -> bool {
+    resolved_entity_type_id(ctx, space, name).is_some()
 }
 
 fn space_bytes(selector: &str) -> [u8; 16] {
@@ -283,3 +291,154 @@ fn a_base_declaration_and_a_space_overlay_coexist_at_their_own_scopes() {
 // tenant namespace at all. It is covered against the handler directly, in
 // `brain_ops::handlers::schema`'s
 // `space_scope_without_an_effective_space_is_refused`.
+
+const STRICT_SPACE: &str = "gateway:strict";
+
+async fn upload_strict_deltas(ctx: &OpsContext, first_doc: &str) {
+    for (rid, doc, version) in [(10, first_doc, 1), (11, OVERLAY_DOC, 2)] {
+        assert_eq!(
+            upload(
+                ctx,
+                caller_in(STRICT_SPACE),
+                STRICT_SPACE,
+                doc,
+                SchemaScope::Namespace,
+                rid
+            )
+            .await
+            .unwrap(),
+            version,
+        );
+    }
+}
+
+async fn create_invoice(ctx: &OpsContext, name: &str, rid: u8) -> [u8; 16] {
+    let entity_type_id =
+        resolved_entity_type_id(ctx, space_bytes(STRICT_SPACE), "Invoice").unwrap();
+    let outcome = dispatch(
+        RequestBody::EntityCreate(EntityCreateRequest {
+            entity_type_id,
+            canonical_name: name.into(),
+            aliases: Vec::new(),
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            request_id: [rid; 16],
+            act_as: None,
+        }),
+        caller_in(STRICT_SPACE),
+        ctx,
+    )
+    .await
+    .expect("create invoice");
+    match single_body(outcome) {
+        ResponseBody::EntityCreate(response) => response.entity_id,
+        other => panic!("expected EntityCreate, got {other:?}"),
+    }
+}
+
+#[test]
+fn strict_statement_create_accepts_a_predicate_from_an_earlier_upload() {
+    run_in_glommio(|| async {
+        let (_dir, ctx, _metadata) = build_ctx();
+        upload_strict_deltas(
+            &ctx,
+            "namespace acme\n\
+             define entity_type Invoice { attributes {} }\n\
+             define predicate label { kind: Fact object: Value<text> }\n",
+        )
+        .await;
+        let subject = create_invoice(&ctx, "invoice-a", 12).await;
+        let create = |rid| {
+            dispatch(
+                RequestBody::StatementCreate(StatementCreateRequest {
+                    kind: StatementKindWire::Fact,
+                    subject,
+                    predicate: "acme:label".into(),
+                    object: StatementObjectWire::Value(StatementValueWire::Text("open".into())),
+                    confidence: 0.95,
+                    evidence: EvidenceRefWire::Inline(Vec::new()),
+                    extractor_id: 0,
+                    valid_from_unix_nanos: 0,
+                    valid_to_unix_nanos: 0,
+                    event_at_unix_nanos: 0,
+                    schema_version: 0,
+                    session_id: 0,
+                    request_id: [rid; 16],
+                    act_as: None,
+                }),
+                caller_in(STRICT_SPACE),
+                &ctx,
+            )
+        };
+
+        let response = create(13).await.expect("write with v1 predicate at v2");
+        assert!(matches!(
+            single_body(response),
+            ResponseBody::StatementCreate(_)
+        ));
+
+        let outcome = dispatch(
+            RequestBody::SchemaDrop(SchemaDropRequest {
+                namespace: NS.into(),
+                target_kind: schema_drop_target::PREDICATE,
+                target_name: "label".into(),
+                force: true,
+                request_id: [14; 16],
+                act_as: None,
+                scope: SchemaScope::Namespace,
+            }),
+            caller_in(STRICT_SPACE),
+            &ctx,
+        )
+        .await
+        .expect("drop predicate");
+        assert!(matches!(
+            single_body(outcome),
+            ResponseBody::SchemaDrop(response) if response.dropped && response.schema_version == 3
+        ));
+        assert!(matches!(
+            create(15).await,
+            Err(OpError::PredicateNotInSchema { predicate, version: 3, .. }) if predicate == "acme:label"
+        ));
+    })
+}
+
+#[test]
+fn strict_relation_create_accepts_a_type_from_an_earlier_upload() {
+    run_in_glommio(|| async {
+        let (_dir, ctx, _metadata) = build_ctx();
+        upload_strict_deltas(
+            &ctx,
+            "namespace acme\n\
+             define entity_type Invoice { attributes {} }\n\
+             define relation_type references { from: Invoice to: Invoice cardinality: many-to-many }\n",
+        )
+        .await;
+        let from = create_invoice(&ctx, "invoice-a", 12).await;
+        let to = create_invoice(&ctx, "invoice-b", 13).await;
+        let outcome = dispatch(
+            RequestBody::RelationCreate(RelationCreateRequest {
+                relation_type: "acme:references".into(),
+                from_entity: from,
+                to_entity: to,
+                properties_blob: Vec::new(),
+                evidence: EvidenceRefWire::Inline(Vec::new()),
+                extractor_id: 0,
+                confidence: 0.95,
+                valid_from_unix_nanos: 0,
+                valid_to_unix_nanos: 0,
+                session_id: 0,
+                request_id: [14; 16],
+                act_as: None,
+            }),
+            caller_in(STRICT_SPACE),
+            &ctx,
+        )
+        .await
+        .expect("write with v1 relation type at v2");
+        assert!(matches!(
+            single_body(outcome),
+            ResponseBody::RelationCreate(_)
+        ));
+    })
+}
