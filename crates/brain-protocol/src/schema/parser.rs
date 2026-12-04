@@ -293,11 +293,11 @@ pub fn parse_schema(input: &str) -> Result<Schema, ParseError> {
 // ---------------------------------------------------------------------------
 
 fn parse_namespace_decl(pair: Pair<'_, Rule>) -> String {
-    let ident = pair
+    let name = pair
         .into_inner()
         .next()
-        .expect("namespace_decl always has an identifier child");
-    ident.as_str().to_string()
+        .expect("namespace_decl always has a namespace_name child");
+    name.as_str().to_string()
 }
 
 fn parse_entity_type_def(pair: Pair<'_, Rule>) -> Result<EntityTypeDef, ParseError> {
@@ -1678,7 +1678,7 @@ mod tests {
 
     #[test]
     fn syntax_error_carries_line_col() {
-        let err = parse_schema("namespace 123\n").unwrap_err();
+        let err = parse_schema("namespace -x\n").unwrap_err();
         match err {
             ParseError::Syntax { line, col, .. } => {
                 assert!(line >= 1);

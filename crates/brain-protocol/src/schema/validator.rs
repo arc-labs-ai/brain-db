@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 
+use brain_core::{validate_namespace_name, NAMESPACE_NAME_MAX_LEN};
+
 use crate::schema::ast::{
     AttrType, AttributeDecl, CardinalityAst, ExtractorDef, ExtractorField, ExtractorKindAst,
     ExtractorTarget, KindDef, LiteralValue, ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema,
@@ -75,7 +77,6 @@ pub enum ValidationErrorCode {
 // ---------------------------------------------------------------------------
 
 const RESERVED_NAMESPACE: &str = "brain";
-const NAMESPACE_MAX_LEN: usize = 32;
 const ATTRIBUTE_NAME_MAX_LEN: usize = 64;
 /// Upper bound on a declared type name (entity_type / predicate /
 /// relation_type / extractor). These names are interned as redb keys, so
@@ -227,12 +228,11 @@ fn check_namespace(schema: &Schema, errors: &mut ValidationErrors, mode: Validat
         });
         return;
     }
-    if !is_lower_snake_ident(&schema.namespace) || schema.namespace.len() > NAMESPACE_MAX_LEN {
+    if validate_namespace_name(&schema.namespace).is_err() {
         errors.push(ValidationError {
             code: ValidationErrorCode::NamespaceInvalidIdentifier,
             message: format!(
-                "namespace {:?} must match `[a-z][a-z0-9_]*` and be ≤{NAMESPACE_MAX_LEN} chars",
-                schema.namespace
+                "namespace must match `[a-z0-9][a-z0-9_-]*` and be at most {NAMESPACE_NAME_MAX_LEN} bytes"
             ),
             source_span: None,
         });

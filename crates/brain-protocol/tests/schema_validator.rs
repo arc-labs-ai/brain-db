@@ -39,9 +39,45 @@ fn missing_namespace_fails() {
 
 #[test]
 fn reserved_brain_namespace_fails() {
-    let mut s = s_with_items(vec![person_entity()]);
-    s.namespace = "brain".into();
-    assert_has_code(&s, ValidationErrorCode::NamespaceInvalidIdentifier);
+    let schema = parse_schema("namespace brain\n").expect("parse reserved namespace");
+    let errors = validate(&schema).expect_err("reserved namespace must be refused");
+    assert!(errors.iter().any(|error| {
+        error.code == ValidationErrorCode::NamespaceInvalidIdentifier
+            && error.message.contains("reserved")
+    }));
+}
+
+#[test]
+fn registry_namespace_names_parse_and_validate() {
+    let max_length = "a".repeat(64);
+    for name in ["acme-co", "1acme", max_length.as_str()] {
+        let schema =
+            parse_schema(&format!("namespace {name}\nuse {name}.Person\n")).expect("parse schema");
+        let validated = validate(&schema).expect("validate registry namespace name");
+        assert_eq!(validated.as_schema().namespace, name);
+    }
+}
+
+#[test]
+fn oversized_namespace_name_fails_validation() {
+    let name = "a".repeat(65);
+    let schema = parse_schema(&format!("namespace {name}\n")).expect("parse oversized namespace");
+    assert_has_code(&schema, ValidationErrorCode::NamespaceInvalidIdentifier);
+}
+
+#[test]
+fn invalid_namespace_characters_fail_parsing_and_ast_validation() {
+    for name in ["Acme", "-x"] {
+        assert!(parse_schema(&format!("namespace {name}\n")).is_err());
+        assert!(parse_schema(&format!("namespace acme\nuse {name}.Person\n")).is_err());
+
+        let schema = Schema {
+            namespace: name.into(),
+            ..Schema::default()
+        };
+        assert_has_code(&schema, ValidationErrorCode::NamespaceInvalidIdentifier);
+    }
+    assert!(parse_schema("namespace acme\nuse acme.1Person\n").is_err());
 }
 
 #[test]
