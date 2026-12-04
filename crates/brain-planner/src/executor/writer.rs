@@ -125,6 +125,30 @@ pub enum EdgeOutcome {
     TargetMissing,
 }
 
+/// A write refused by a domain rule. Details are safe to return to callers
+/// and must omit key IDs.
+#[derive(Debug, Error)]
+pub enum WriteRefusal {
+    /// The requested merge or unmerge conflicts with entity merge state.
+    #[error("{0}")]
+    EntityMergeConflict(String),
+    /// The entity's type does not satisfy the operation.
+    #[error("{0}")]
+    EntityTypeMismatch(String),
+    /// An entity of the same type already holds the name.
+    #[error("{0}")]
+    NameTaken(String),
+    /// The statement object does not satisfy the predicate's object type.
+    #[error("{0}")]
+    StatementObjectTypeMismatch(String),
+    /// The statement contradicts an existing assertion.
+    #[error("{0}")]
+    StatementContradictsExisting(String),
+    /// The requested change is incompatible with committed state.
+    #[error("{0}")]
+    StateConflict(String),
+}
+
 #[derive(Debug, Error)]
 pub enum WriterError {
     /// The write referenced a row that does not exist. `what` names the
@@ -133,16 +157,12 @@ pub enum WriterError {
     /// pick the precise not-found error code.
     #[error("{what} not found: {detail}")]
     NotFound { what: &'static str, detail: String },
-    /// The request conflicts with committed state and cannot succeed on a
-    /// retry. Two causes reach here: a duplicate `request_id` carrying a
-    /// different `request_hash` (client bug or RequestId reuse), and a write
-    /// refused by a uniqueness invariant such as a duplicate canonical name.
-    ///
-    /// The display is deliberately neutral: hard-coding "idempotency
-    /// conflict" here would label every canonical-name collision as an
-    /// idempotency problem. Each call site names its own cause.
+    /// The request ID was already used with a different request hash.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// The write was rejected by a domain rule.
+    #[error(transparent)]
+    Refused(WriteRefusal),
     /// The write asks for something the engine refuses on its own terms: a
     /// relation type the active schema does not declare, an endpoint whose
     /// entity type the relation type forbids, or a supersede whose type or

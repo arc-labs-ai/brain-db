@@ -948,9 +948,10 @@ pub(crate) async fn run_op_dispatch(
     // `brain.space_id` is the EFFECTIVE identity (the target under act_as).
     // Under delegation we also record the acting connection principal —
     // per RFC 8693 the acting party is never erased from the audit trail.
+    let opcode = op.req.opcode();
     let request_span = tracing::info_span!(
         "client.request",
-        brain.operation = ?op.req.opcode(),
+        brain.operation = ?opcode,
         brain.space_id = %caller.space_id.0,
         brain.shard = op.target_shard,
         brain.stream_id = stream_id,
@@ -1062,7 +1063,7 @@ pub(crate) async fn run_op_dispatch(
             ErrorCode::ShardUnavailable,
             "shard is no longer accepting requests",
         )],
-        Err(DispatchError::Op(e)) => vec![error_frame_from_op_error(stream_id, &e)],
+        Err(DispatchError::Op(e)) => vec![error_frame_from_op_error(opcode, stream_id, &e)],
     }
 }
 
@@ -1116,7 +1117,9 @@ async fn run_namespace_recall(
                     "a shard is no longer accepting requests (namespace recall)",
                 )];
             }
-            Ok(Err(DispatchError::Op(e))) => return vec![error_frame_from_op_error(stream_id, &e)],
+            Ok(Err(DispatchError::Op(e))) => {
+                return vec![error_frame_from_op_error(Opcode::RecallReq, stream_id, &e)];
+            }
             Err(join_err) => {
                 return vec![error_frame(
                     stream_id,
@@ -1158,7 +1161,9 @@ async fn run_namespace_recall(
             ErrorCode::ShardUnavailable,
             "coordinator shard is no longer accepting requests",
         )],
-        Err(DispatchError::Op(e)) => vec![error_frame_from_op_error(stream_id, &e)],
+        Err(DispatchError::Op(e)) => {
+            vec![error_frame_from_op_error(Opcode::RecallReq, stream_id, &e)]
+        }
     }
 }
 
@@ -1485,37 +1490,48 @@ fn error_details_for(e: &OpError) -> Option<ErrorDetails> {
     }
 }
 
-fn error_frame_from_op_error(stream_id: u32, e: &OpError) -> Frame {
-    let (code, retry_after_ms) = match e.error_code() {
-        brain_ops::error::ErrorCode::InvalidRequest => (ErrorCode::InvalidArgument, None),
-        brain_ops::error::ErrorCode::NotFound => (ErrorCode::MemoryNotFound, None),
-        brain_ops::error::ErrorCode::EntityNotFound => (ErrorCode::EntityNotFound, None),
-        brain_ops::error::ErrorCode::StatementNotFound => (ErrorCode::StatementNotFound, None),
-        brain_ops::error::ErrorCode::QuotaExceeded => (ErrorCode::RateLimited, None),
-        brain_ops::error::ErrorCode::Unauthorized => (ErrorCode::PermissionDenied, None),
-        brain_ops::error::ErrorCode::Conflict => (ErrorCode::IdempotencyConflict, None),
-        brain_ops::error::ErrorCode::TxnExpired => (ErrorCode::TransactionTimeout, None),
-        brain_ops::error::ErrorCode::TxnNotFound => (ErrorCode::TxnNotFound, None),
-        brain_ops::error::ErrorCode::TransactionTooLarge => (ErrorCode::TransactionTooLarge, None),
-        brain_ops::error::ErrorCode::PredicateNotInSchema => {
-            (ErrorCode::PredicateNotInSchema, None)
-        }
-        brain_ops::error::ErrorCode::RelationTypeNotInSchema => {
-            (ErrorCode::RelationTypeNotInSchema, None)
-        }
-        brain_ops::error::ErrorCode::CardinalityViolation => {
-            (ErrorCode::CardinalityViolation, None)
-        }
-        brain_ops::error::ErrorCode::LlmCredentialMissing => {
-            (ErrorCode::LlmCredentialMissing, None)
-        }
-        brain_ops::error::ErrorCode::Overloaded => (ErrorCode::Overloaded, Some(1000u32)),
-        brain_ops::error::ErrorCode::ShardStorageFaulted => (ErrorCode::ShardStorageFaulted, None),
-        brain_ops::error::ErrorCode::PermanentFault => (ErrorCode::UnrecoverableInternal, None),
-        brain_ops::error::ErrorCode::InternalError => (ErrorCode::Internal, None),
+fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Frame {
+    use brain_ops::error::ErrorCode as OpCode;
+
+    let op_code = e.error_code();
+    let (code, retry_after_ms) = match op_code {
+        OpCode::InvalidRequest | OpCode::NotFound => (ErrorCode::InvalidArgument, None),
+        OpCode::MemoryNotFound => (ErrorCode::MemoryNotFound, None),
+        OpCode::EntityNotFound => (ErrorCode::EntityNotFound, None),
+        OpCode::StatementNotFound => (ErrorCode::StatementNotFound, None),
+        OpCode::SubscriptionNotFound => (ErrorCode::SubscriptionNotFound, None),
+        OpCode::EntityMergeConflict => (ErrorCode::EntityMergeConflict, None),
+        OpCode::EntityTypeMismatch => (ErrorCode::EntityTypeMismatch, None),
+        OpCode::StatementObjectTypeMismatch => (ErrorCode::StatementObjectTypeMismatch, None),
+        OpCode::StatementContradictsExisting => (ErrorCode::StatementContradictsExisting, None),
+        OpCode::StateConflict => (ErrorCode::TransactionConflict, None),
+        OpCode::QuotaExceeded => (ErrorCode::RateLimited, None),
+        OpCode::Unauthorized => (ErrorCode::PermissionDenied, None),
+        OpCode::Conflict => (ErrorCode::IdempotencyConflict, None),
+        OpCode::TxnExpired => (ErrorCode::TransactionTimeout, None),
+        OpCode::TxnNotFound => (ErrorCode::TxnNotFound, None),
+        OpCode::TransactionTooLarge => (ErrorCode::TransactionTooLarge, None),
+        OpCode::PredicateNotInSchema => (ErrorCode::PredicateNotInSchema, None),
+        OpCode::RelationTypeNotInSchema => (ErrorCode::RelationTypeNotInSchema, None),
+        OpCode::CardinalityViolation => (ErrorCode::CardinalityViolation, None),
+        OpCode::LlmCredentialMissing => (ErrorCode::LlmCredentialMissing, None),
+        OpCode::Overloaded => (ErrorCode::Overloaded, Some(1000)),
+        OpCode::ShardStorageFaulted => (ErrorCode::ShardStorageFaulted, None),
+        OpCode::PermanentFault => (ErrorCode::UnrecoverableInternal, None),
+        OpCode::InternalError => (ErrorCode::Internal, None),
     };
+    let wire_code = ErrorCodeWire::from(code) as u16;
+    if matches!(op_code, OpCode::InternalError | OpCode::PermanentFault) {
+        tracing::warn!(
+            opcode = %format_args!("{:#06x}", opcode.as_u16()),
+            stream_id,
+            code = wire_code,
+            error = %e,
+            "operation failed"
+        );
+    }
     let body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(code) as u16,
+        code: wire_code,
         category: ErrorCategoryWire::from(code.category()) as u8,
         message: e.to_string(),
         details: error_details_for(e),
@@ -2940,8 +2956,9 @@ mod tests {
     fn txn_route_begin_store_full_matches_overloaded_wire_frame() {
         use brain_ops::error::OpError;
 
-        let refused = error_frame_from_op_error(7, &OpError::TxnStoreFull);
+        let refused = error_frame_from_op_error(Opcode::TxnBegin, 7, &OpError::TxnStoreFull);
         let overloaded = error_frame_from_op_error(
+            Opcode::TxnBegin,
             7,
             &OpError::Overloaded("transaction store capacity reached".into()),
         );
@@ -3305,11 +3322,198 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn all_ops_error_codes_reach_the_wire() {
+        use brain_planner::executor::writer::WriteRefusal;
+
+        let missing = |what| OpError::NotFound {
+            what,
+            detail: "missing row".into(),
+        };
+        let cases = [
+            (
+                OpError::InvalidRequest("bad field".into()),
+                ErrorCodeWire::InvalidArgument,
+            ),
+            (missing("relation"), ErrorCodeWire::InvalidArgument),
+            (missing("memory"), ErrorCodeWire::MemoryNotFound),
+            (missing("entity"), ErrorCodeWire::EntityNotFound),
+            (missing("statement"), ErrorCodeWire::StatementNotFound),
+            (missing("subscription"), ErrorCodeWire::SubscriptionNotFound),
+            (
+                OpError::Refused(WriteRefusal::EntityMergeConflict("merged".into())),
+                ErrorCodeWire::EntityMergeConflict,
+            ),
+            (
+                OpError::Refused(WriteRefusal::EntityTypeMismatch("different types".into())),
+                ErrorCodeWire::EntityTypeMismatch,
+            ),
+            (
+                OpError::Refused(WriteRefusal::StatementObjectTypeMismatch(
+                    "wrong type".into(),
+                )),
+                ErrorCodeWire::StatementObjectTypeMismatch,
+            ),
+            (
+                OpError::Refused(WriteRefusal::StatementContradictsExisting(
+                    "contested".into(),
+                )),
+                ErrorCodeWire::StatementContradictsExisting,
+            ),
+            (
+                OpError::Refused(WriteRefusal::NameTaken("duplicate name".into())),
+                ErrorCodeWire::TransactionConflict,
+            ),
+            (
+                OpError::QuotaExceeded("limit".into()),
+                ErrorCodeWire::RateLimited,
+            ),
+            (
+                OpError::Unauthorized("denied".into()),
+                ErrorCodeWire::PermissionDenied,
+            ),
+            (
+                OpError::Conflict("different request body for request id".into()),
+                ErrorCodeWire::IdempotencyConflict,
+            ),
+            (OpError::TxnExpired, ErrorCodeWire::TransactionTimeout),
+            (OpError::TxnNotFound, ErrorCodeWire::TxnNotFound),
+            (
+                OpError::TransactionTooLarge { ops: 2, cap: 1 },
+                ErrorCodeWire::TransactionTooLarge,
+            ),
+            (
+                OpError::PredicateNotInSchema {
+                    predicate: "acme:x".into(),
+                    namespace: "acme".into(),
+                    version: 1,
+                },
+                ErrorCodeWire::PredicateNotInSchema,
+            ),
+            (
+                OpError::RelationTypeNotInSchema {
+                    type_name: "acme:knows".into(),
+                    namespace: "acme".into(),
+                    version: 1,
+                },
+                ErrorCodeWire::RelationTypeNotInSchema,
+            ),
+            (
+                OpError::CardinalityViolation {
+                    relation_type: "acme:knows".into(),
+                    kind: "OneToOne",
+                    existing: 2,
+                    limit: 1,
+                },
+                ErrorCodeWire::CardinalityViolation,
+            ),
+            (
+                OpError::LlmCredentialMissing {
+                    namespace: "acme".into(),
+                    detail: "no credential".into(),
+                },
+                ErrorCodeWire::LlmCredentialMissing,
+            ),
+            (OpError::TxnStoreFull, ErrorCodeWire::Overloaded),
+            (
+                OpError::ShardStorageFaulted {
+                    detail: "WAL fault".into(),
+                },
+                ErrorCodeWire::ShardStorageFaulted,
+            ),
+            (
+                OpError::PermanentFault("corrupt row".into()),
+                ErrorCodeWire::UnrecoverableInternal,
+            ),
+            (
+                OpError::Internal("read failed".into()),
+                ErrorCodeWire::Internal,
+            ),
+        ];
+
+        for (op_error, expected) in cases {
+            let frame = error_frame_from_op_error(Opcode::TxnCommit, 7, &op_error);
+            assert_eq!(frame.header.stream_id_u32(), 7);
+            let ResponseBody::Error(error) =
+                ResponseBody::decode(Opcode::Error, &frame.payload).unwrap()
+            else {
+                panic!("expected an error response");
+            };
+            assert_eq!(error.code, expected as u16, "{op_error}");
+            assert_eq!(error.message, op_error.to_string());
+            if expected == ErrorCodeWire::TransactionConflict {
+                assert_eq!(error.category, ErrorCategoryWire::Conflict as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn op_faults_emit_one_warn_each_with_request_context() {
+        use std::io::{self, Write};
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .finish();
+
+        let faults = [
+            (
+                OpError::Internal("read failed".into()),
+                ErrorCodeWire::Internal,
+            ),
+            (
+                OpError::PermanentFault("corrupt row".into()),
+                ErrorCodeWire::UnrecoverableInternal,
+            ),
+        ];
+        tracing::subscriber::with_default(subscriber, || {
+            for (fault, _) in &faults {
+                let _frame = error_frame_from_op_error(Opcode::TxnCommit, 7, fault);
+            }
+            let _frame = error_frame_from_op_error(Opcode::TxnCommit, 7, &OpError::TxnNotFound);
+        });
+
+        let bytes = log.0.lock().unwrap();
+        let events: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(events.len(), faults.len());
+        for (event, (fault, expected)) in events.iter().zip(&faults) {
+            assert_eq!(event["level"], "WARN");
+            let fields = &event["fields"];
+            assert_eq!(fields["opcode"], "0x0041");
+            assert_eq!(fields["stream_id"], 7);
+            assert_eq!(fields["code"], *expected as u16);
+            assert_eq!(fields["error"], fault.to_string());
+        }
+    }
+
     /// A corrupt row has no useful retry delay: the wire category must tell
     /// clients and HTTP proxies to stop immediately.
     #[test]
     fn permanent_fault_error_frame_is_operator_intervention() {
         let frame = error_frame_from_op_error(
+            Opcode::RecallReq,
             7,
             &brain_ops::error::OpError::PermanentFault("chain dangling at 7".into()),
         );
