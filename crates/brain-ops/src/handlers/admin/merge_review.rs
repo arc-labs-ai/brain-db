@@ -17,6 +17,7 @@ use brain_core::MergeId;
 use brain_metadata::entity::merge::{MergeActor, DEFAULT_MERGE_GRACE_NANOS};
 use brain_metadata::entity::review::{list_proposals_by_status_in_scope, proposal_get};
 use brain_metadata::tables::merge_review_queue::{proposal_status, MergeReviewProposal};
+use brain_planner::ExecError;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
@@ -104,8 +105,6 @@ pub async fn handle_admin_approve_merge(
     request_id: brain_core::RequestId,
     ctx: &OpsContext,
 ) -> Result<ApproveMergeAck, OpError> {
-    // Cheap pre-check so operators see "not found" instead of a generic
-    // submit failure when the id is bogus.
     {
         let rtxn = ctx
             .executor
@@ -149,7 +148,7 @@ pub async fn handle_admin_approve_merge(
     let ack = real_writer
         .submit(write)
         .await
-        .map_err(|e| OpError::Internal(format!("submit: {e}")))?;
+        .map_err(ExecError::WriterFailed)?;
     match ack.single_phase() {
         PhaseAck::MergeProposalApproved {
             proposal_id: pid,
@@ -211,7 +210,7 @@ pub async fn handle_admin_reject_merge(
     let ack = real_writer
         .submit(write)
         .await
-        .map_err(|e| OpError::Internal(format!("submit: {e}")))?;
+        .map_err(ExecError::WriterFailed)?;
     match ack.single_phase() {
         PhaseAck::MergeProposalRejected { .. } => Ok(()),
         other => Err(OpError::PermanentFault(format!(
@@ -239,4 +238,29 @@ fn hash_reject_merge_request(proposal_id: MergeId) -> [u8; 32] {
     h.update(b"admin_reject_merge:");
     h.update(&proposal_id.to_bytes());
     *h.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::entity::entity_handler_test_context;
+    use crate::test_support::run_in_glommio;
+
+    #[test]
+    fn approve_unknown_proposal_returns_proposal_not_found() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = entity_handler_test_context(dir.path());
+            let result =
+                handle_admin_approve_merge(MergeId::new(), brain_core::RequestId::new(), &ctx)
+                    .await;
+            assert!(matches!(
+                result,
+                Err(OpError::NotFound {
+                    what: "merge_proposal",
+                    ..
+                })
+            ));
+        });
+    }
 }

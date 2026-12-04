@@ -31,6 +31,7 @@ use brain_metadata::entity::trigram::{
     candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
 };
 use brain_metadata::tables::entity_mention::{EntityKeys, SubjectId};
+use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::WriterError;
 use brain_protocol::envelope::response::EventType;
 use brain_protocol::{
@@ -149,6 +150,23 @@ fn mention_subject(ctx: &OpsContext) -> Result<Option<SubjectId>, OpError> {
     })
 }
 
+fn require_entity_type(ctx: &OpsContext, entity_type: EntityTypeId) -> Result<(), OpError> {
+    let rtxn = ctx
+        .executor
+        .tenant_store()?
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    if !brain_metadata::entity_type_exists_rtxn(&rtxn, entity_type)
+        .map_err(|e| OpError::Internal(format!("entity_type_exists: {e}")))?
+    {
+        return Err(OpError::Refused(WriteRefusal::EntityTypeMismatch(format!(
+            "unknown entity_type_id {}",
+            entity_type.raw()
+        ))));
+    }
+    Ok(())
+}
+
 fn validate_entity_create_request(req: &EntityCreateRequest) -> Result<(), OpError> {
     check_entity_name("canonical_name", &req.canonical_name)?;
     refuse_alias_list(&req.aliases)?;
@@ -228,25 +246,7 @@ pub async fn handle_entity_create(
     validate_entity_create_request(&req)?;
 
     let entity_type = EntityTypeId(req.entity_type_id);
-    // An id no registry row answers to is a bad argument, not an engine
-    // fault. Left to the writer it surfaces as `writer internal error` and
-    // reaches the caller as a 502, which reads as "the database broke"
-    // rather than "that type does not exist".
-    {
-        let rtxn = ctx
-            .executor
-            .tenant_store()?
-            .read_txn()
-            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        if !brain_metadata::entity_type_exists_rtxn(&rtxn, entity_type)
-            .map_err(|e| OpError::Internal(format!("entity_type_exists: {e}")))?
-        {
-            return Err(OpError::InvalidRequest(format!(
-                "unknown entity_type_id {}",
-                req.entity_type_id
-            )));
-        }
-    }
+    require_entity_type(ctx, entity_type)?;
     let now = now_unix_nanos();
     // Pre-allocate the id here so the request hash + cached replay both
     // see the same value across retries. (Replays still hit the writer's
@@ -609,6 +609,14 @@ pub async fn handle_entity_merge(
     ctx: &OpsContext,
 ) -> Result<EntityMergeResponse, OpError> {
     check_byte_len("reason", req.reason.len(), REASON_MESSAGE_MAX_BYTES)?;
+    if !(0.0..=1.0).contains(&req.confidence) {
+        return Err(OpError::InvalidField {
+            field: "confidence".into(),
+            expected: Some("0..=1".into()),
+            actual: Some(req.confidence.to_string()),
+            reason: "confidence must be a finite number in [0, 1]".into(),
+        });
+    }
     let survivor = EntityId::from(req.survivor);
     let merged = EntityId::from(req.merged);
     let now = now_unix_nanos();
@@ -1171,6 +1179,10 @@ pub async fn handle_entity_resolve(
         });
     }
 
+    if req.allow_create {
+        require_entity_type(ctx, type_id)?;
+    }
+
     // No match at tiers 1+2. Tier 3 (embedding HNSW tie-break) resolves when
     // the candidate embedding lands a unique entity above threshold; multiple
     // in-band hits are Ambiguous. Skipped when no entity vector index is wired
@@ -1185,7 +1197,7 @@ pub async fn handle_entity_resolve(
     // on a clean no-match and returns `Created`. The wire's `allow_create=false`
     // lets a caller opt out of creation, in which case we report `NotFound`.
     if req.allow_create {
-        let created = create_fallback_entity(ctx, &req).await?;
+        let created = create_fallback_entity(ctx, &req, type_id).await?;
         return Ok(EntityResolveResponse {
             outcome: ResolutionOutcomeWire::Created,
             tier: 5,
@@ -1211,10 +1223,10 @@ pub async fn handle_entity_resolve(
 async fn create_fallback_entity(
     ctx: &OpsContext,
     req: &EntityResolveRequest,
+    entity_type: EntityTypeId,
 ) -> Result<EntityId, OpError> {
     let now = now_unix_nanos();
     let id = EntityId::new();
-    let entity_type = EntityTypeId(req.entity_type_hint);
 
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
@@ -1450,12 +1462,107 @@ pub async fn handle_entity_type_list(
 }
 
 #[cfg(test)]
+pub fn entity_handler_test_context(root: &std::path::Path) -> OpsContext {
+    struct UnusedEmbedder;
+
+    impl brain_embed::Dispatcher for UnusedEmbedder {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            unreachable!("these handlers must refuse before embedding")
+        }
+
+        fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            unreachable!("these handlers must refuse before embedding")
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    crate::test_support::keyed_ops_context_for_tests(Arc::new(UnusedEmbedder), root).ctx
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use brain_core::{EntityType, MemoryId, NamespaceId, SessionId};
     use brain_metadata::entity::ops::{entity_mention_record, entity_put, MentionWrite};
     use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
     use brain_metadata::{MetadataDb, RowScope};
+
+    use crate::test_support::run_in_glommio;
+
+    #[test]
+    fn resolve_create_refuses_unknown_type_before_submit() {
+        struct UnusedEntityIndex;
+
+        impl EntityVectorIndex for UnusedEntityIndex {
+            fn search(&self, _: &[f32], _: usize) -> Vec<(EntityId, f32)> {
+                unreachable!("unknown types must be refused before vector search")
+            }
+
+            fn insert(&self, _: EntityId, _: &[f32]) {
+                unreachable!("unknown types must be refused before indexing")
+            }
+        }
+
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = entity_handler_test_context(dir.path())
+                .with_entity_vector_index(Arc::new(UnusedEntityIndex));
+            let req = EntityResolveRequest {
+                candidate_name: "Unknown candidate".into(),
+                resolution_context: String::new(),
+                entity_type_hint: u32::MAX,
+                allow_create: true,
+                request_id: RequestId::new().into(),
+                act_as: None,
+            };
+            let err = handle_entity_resolve(req, &ctx).await.unwrap_err();
+            assert!(matches!(
+                err,
+                OpError::Refused(WriteRefusal::EntityTypeMismatch(_))
+            ));
+            assert_no_submits(&ctx);
+        });
+    }
+
+    #[test]
+    fn merge_refuses_invalid_confidence_before_submit() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = entity_handler_test_context(dir.path());
+            for confidence in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 7.0] {
+                let req = EntityMergeRequest {
+                    survivor: EntityId::new().to_bytes(),
+                    merged: EntityId::new().to_bytes(),
+                    confidence,
+                    reason: String::new(),
+                    request_id: RequestId::new().into(),
+                    act_as: None,
+                };
+                let err = handle_entity_merge(req, &ctx).await.unwrap_err();
+                assert!(matches!(
+                    err,
+                    OpError::InvalidField { field, expected: Some(range), .. }
+                        if field == "confidence" && range == "0..=1"
+                ));
+            }
+            assert_no_submits(&ctx);
+        });
+    }
+
+    fn assert_no_submits(ctx: &OpsContext) {
+        let metrics = real_writer_handle(ctx).unwrap().writer_metrics().snapshot();
+        assert!(metrics.by_phase.is_empty());
+        assert_eq!(metrics.idempotency_hit, 0);
+        assert_eq!(metrics.idempotency_miss, 0);
+        assert_eq!(metrics.idempotency_conflict, 0);
+    }
 
     /// A name at the cap is accepted; one byte past it is refused as a
     /// client-actionable error. The bound matches the one `ENTITY_RESOLVE`
