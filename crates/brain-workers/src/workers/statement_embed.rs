@@ -40,7 +40,7 @@
 //! HNSW is dropped from the queue with no re-embed. A crash between
 //! HNSW insert and queue delete just costs an idempotent re-embed on
 //! restart.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -48,6 +48,7 @@ use std::time::Instant;
 
 use brain_core::StatementId;
 use brain_core::{Slot, Statement, StatementKind, StatementObject, SubjectRef};
+use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
 use brain_index::statement_hnsw::StatementHnswIndex;
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::aids::question::{statement_question_has_vectors, statement_question_put};
@@ -61,7 +62,7 @@ use brain_metadata::tables::statement::STATEMENTS_TABLE;
 use brain_ops::StatementEmbedMetrics;
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::SharedMetadataDb;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -103,6 +104,137 @@ impl Default for StatementEmbedKnobs {
     }
 }
 
+const MAX_EMBED_ATTEMPTS: u8 = 5;
+const MAX_RETRY_ENTRIES: usize = 4096;
+
+#[derive(Default)]
+struct RetryRows {
+    rows: BTreeMap<StatementId, RetryRow>,
+    oldest: BTreeSet<(u64, StatementId)>,
+    next_age: u64,
+}
+
+struct RetryRow {
+    age: u64,
+    attempts: u8,
+    phase: RetryPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryPhase {
+    Batched,
+    Isolated,
+    Retired,
+}
+
+impl RetryRows {
+    fn entry(&mut self, id: StatementId) -> &mut RetryRow {
+        if self.rows.len() == MAX_RETRY_ENTRIES && !self.rows.contains_key(&id) {
+            let (_, oldest) = self.oldest.pop_first().expect("retry rows have ages");
+            self.rows.remove(&oldest);
+        }
+        self.rows.entry(id).or_insert_with(|| {
+            let age = self.next_age;
+            self.oldest.insert((age, id));
+            self.next_age += 1;
+            RetryRow {
+                age,
+                attempts: 0,
+                phase: RetryPhase::Batched,
+            }
+        })
+    }
+
+    fn remove(&mut self, id: StatementId) {
+        if let Some(row) = self.rows.remove(&id) {
+            self.oldest.remove(&(row.age, id));
+        }
+    }
+
+    fn phase(&self, id: StatementId) -> RetryPhase {
+        self.rows
+            .get(&id)
+            .map_or(RetryPhase::Batched, |row| row.phase)
+    }
+
+    fn attempt_exhausted(&mut self, id: StatementId) -> bool {
+        let row = self.entry(id);
+        row.attempts = row.attempts.saturating_add(1);
+        if row.attempts >= MAX_EMBED_ATTEMPTS {
+            row.phase = RetryPhase::Retired;
+        }
+        row.phase == RetryPhase::Retired
+    }
+}
+
+struct EmbedTick {
+    started: Instant,
+    failures: EmbedFailures,
+}
+
+#[derive(Default)]
+struct EmbedFailures {
+    failed: usize,
+    rejected_batches: usize,
+    poisoned: usize,
+    exhausted: usize,
+    diagnostic: Option<(&'static str, Option<u16>)>,
+}
+
+impl EmbedFailures {
+    fn record(&mut self, error: &EmbedError, rows: usize) {
+        self.failed += rows;
+        let diagnostic = match error {
+            EmbedError::ProviderError {
+                provider, status, ..
+            } => (*provider, Some(*status)),
+            EmbedError::ProviderAuth { provider }
+            | EmbedError::ProviderTimeout { provider }
+            | EmbedError::ProviderRateLimit { provider, .. }
+            | EmbedError::ProviderTransport { provider, .. }
+            | EmbedError::ProviderDecode { provider, .. }
+            | EmbedError::ProviderRowCountMismatch { provider, .. }
+            | EmbedError::ProviderRuntimeUnavailable { provider } => (*provider, None),
+            _ => ("unknown", None),
+        };
+        if self.diagnostic.is_none_or(|(_, status)| status.is_none()) {
+            self.diagnostic = Some(diagnostic);
+        }
+    }
+
+    fn log(&self) {
+        if self.failed != 0 || self.rejected_batches != 0 {
+            let (provider, status) = self.diagnostic.unwrap_or(("unknown", None));
+            tracing::warn!(
+                target: "brain_workers::statement_embed",
+                failed = self.failed,
+                rejected_batches = self.rejected_batches,
+                poisoned = self.poisoned,
+                exhausted = self.exhausted,
+                provider,
+                status,
+                "statement embedding failures",
+            );
+        }
+    }
+}
+
+async fn embed_checked(
+    embedder: &Arc<dyn Dispatcher>,
+    texts: Vec<String>,
+) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
+    let expected = texts.len();
+    let vectors = brain_ops::embedding::embed_batch_reactor_safe(embedder, texts).await?;
+    if vectors.len() != expected {
+        return Err(EmbedError::ProviderRowCountMismatch {
+            provider: "unknown",
+            expected,
+            got: vectors.len(),
+        });
+    }
+    Ok(vectors)
+}
+
 pub struct StatementEmbedWorker {
     config: WorkerConfig,
     knobs: StatementEmbedKnobs,
@@ -115,6 +247,7 @@ pub struct StatementEmbedWorker {
     stores: NamespaceStores,
     statement_hnsw: Arc<RwLock<StatementHnswIndex>>,
     metrics: Option<Arc<StatementEmbedMetrics>>,
+    retries: Mutex<RetryRows>,
     /// Optional per-statement question-bridge index. When wired (the shard
     /// constructs it only when the bridge capability is enabled), each
     /// eligible statement also gets a few templated questions embedded into
@@ -136,6 +269,7 @@ impl StatementEmbedWorker {
             stores,
             statement_hnsw,
             metrics: None,
+            retries: Mutex::default(),
             question_bridge: None,
         }
     }
@@ -174,9 +308,22 @@ impl StatementEmbedWorker {
         if let Some(m) = &self.metrics {
             m.inc_cycles();
         }
+        let mut tick = EmbedTick {
+            started,
+            failures: EmbedFailures::default(),
+        };
+        let result = self.sweep(ctx, &mut tick).await;
+        tick.failures.log();
+        if let Some(m) = &self.metrics {
+            m.observe_batch_duration(started.elapsed().as_secs_f64());
+        }
+        result
+    }
+
+    async fn sweep(&self, ctx: &WorkerContext, tick: &mut EmbedTick) -> Result<usize, WorkerError> {
         let mut total = 0usize;
         for (namespace_id, metadata) in self.stores.sweep_namespaces() {
-            if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
+            if self.out_of_budget(ctx, tick.started) {
                 break;
             }
             let namespace = {
@@ -196,13 +343,7 @@ impl StatementEmbedWorker {
                 );
                 continue;
             };
-            total = total.saturating_add(
-                self.drain_store(&metadata, &namespace, ctx, started)
-                    .await?,
-            );
-        }
-        if let Some(m) = &self.metrics {
-            m.observe_batch_duration(started.elapsed().as_secs_f64());
+            total = total.saturating_add(self.drain_store(&metadata, &namespace, ctx, tick).await?);
         }
         Ok(total)
     }
@@ -213,7 +354,7 @@ impl StatementEmbedWorker {
         metadata: &SharedMetadataDb,
         namespace: &str,
         ctx: &WorkerContext,
-        started: Instant,
+        tick: &mut EmbedTick,
     ) -> Result<usize, WorkerError> {
         // 1. Snapshot the queue head.
         let pending: Vec<StatementId> = {
@@ -248,6 +389,10 @@ impl StatementEmbedWorker {
             for id in &pending {
                 if ctx.is_shutdown() {
                     break;
+                }
+                if self.retries.lock().phase(*id) == RetryPhase::Retired {
+                    to_drop.push(*id);
+                    continue;
                 }
                 if hnsw.contains(*id) {
                     already_in_hnsw.push(*id);
@@ -317,43 +462,65 @@ impl StatementEmbedWorker {
 
         // 3. Embed in chunks of `batch_size` and insert into HNSW.
         let mut embedded: Vec<StatementId> = Vec::with_capacity(pending.len());
-        let chunk = self.knobs.batch_size.max(1);
+        let mut retry_drops = Vec::new();
+        let mut blocked_spaces = BTreeSet::new();
+        let chunk = self.knobs.batch_size.clamp(1, MAX_RETRY_ENTRIES);
         'spaces: for (space, rows) in to_embed {
             let embedder =
                 brain_ops::handlers::embed_credential::embedder_for(&ctx.ops, namespace, space);
-            for slice in rows.chunks(chunk) {
-                if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
+            let mut offset = 0;
+            while offset < rows.len() {
+                if self.out_of_budget(ctx, tick.started) {
                     break 'spaces;
                 }
-                let texts: Vec<String> = slice.iter().map(|(_, t)| t.clone()).collect();
-                let vectors =
-                    match brain_ops::embedding::embed_batch_reactor_safe(&embedder, texts).await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            if let Some(m) = &self.metrics {
-                                m.inc_embed_errors();
-                            }
-                            tracing::warn!(
-                                target: "brain_workers::statement_embed",
-                                batch = slice.len(),
-                                error = %e,
-                                "embedder batch failed; leaving rows in queue for next tick",
-                            );
-                            continue;
+                let end = {
+                    let retries = self.retries.lock();
+                    let width = rows[offset..]
+                        .iter()
+                        .take(chunk)
+                        .take_while(|(id, _)| retries.phase(*id) == RetryPhase::Batched)
+                        .count()
+                        .max(1);
+                    offset + width
+                };
+                let slice = &rows[offset..end];
+                let texts = slice.iter().map(|(_, text)| text.clone()).collect();
+                let vectors = match embed_checked(&embedder, texts).await {
+                    Ok(vectors) => vectors,
+                    Err(error) if error.is_permanent() && slice.len() > 1 => {
+                        tick.failures.rejected_batches += 1;
+                        tick.failures.record(&error, 0);
+                        let mut retries = self.retries.lock();
+                        for (id, _) in slice {
+                            retries.entry(*id).phase = RetryPhase::Isolated;
                         }
-                    };
-                if vectors.len() != slice.len() {
-                    if let Some(m) = &self.metrics {
-                        m.inc_embed_errors();
+                        continue;
                     }
-                    tracing::warn!(
-                        target: "brain_workers::statement_embed",
-                        expected = slice.len(),
-                        actual = vectors.len(),
-                        "embedder returned wrong vector count; skipping batch",
-                    );
-                    continue;
-                }
+                    Err(error) if error.is_permanent() => {
+                        self.record_failure(&mut tick.failures, &error, 1);
+                        let id = slice[0].0;
+                        self.retries.lock().entry(id).phase = RetryPhase::Retired;
+                        retry_drops.push(id);
+                        tick.failures.poisoned += 1;
+                        offset = end;
+                        continue;
+                    }
+                    Err(error) => {
+                        self.record_failure(&mut tick.failures, &error, slice.len());
+                        let mut retries = self.retries.lock();
+                        if !matches!(error, EmbedError::ProviderAuth { .. }) {
+                            for (id, _) in slice {
+                                if retries.attempt_exhausted(*id) {
+                                    retry_drops.push(*id);
+                                    tick.failures.exhausted += 1;
+                                }
+                            }
+                        }
+                        blocked_spaces.insert(space);
+                        break;
+                    }
+                };
+                offset = end;
                 let mut hnsw = self.statement_hnsw.write();
                 for ((id, _), vec) in slice.iter().zip(vectors) {
                     if hnsw.contains(*id) {
@@ -376,27 +543,35 @@ impl StatementEmbedWorker {
             }
         }
 
-        // 4. Per-statement question bridge (best-effort, only when wired).
-        //    Generates a few templated questions per eligible statement and
-        //    embeds them into the question-bridge pool, idempotent on the
-        //    statement's own stored question vectors. A failure here never
-        //    fails the tick — the bridge is read-time enrichment, not the
-        //    durable statement embed, so a failed bridge still drains the
-        //    queue. Runs before the drain because the queue row is the only
-        //    trigger for bridge generation: a statement the budget stopped
-        //    short of keeps its row and is bridged on a later tick.
-        let mut bridge_deferred: Vec<StatementId> = Vec::new();
+        {
+            let mut retries = self.retries.lock();
+            for &id in &embedded {
+                retries.remove(id);
+            }
+        }
+
+        // Only indexed rows can wait on question-bridge generation.
+        let mut bridge_deferred = Vec::new();
         if self.question_bridge.is_some() {
+            let bridge_pending: Vec<_> = embedded.iter().chain(&already_in_hnsw).copied().collect();
             match self
-                .embed_question_bridge(metadata, namespace, &pending, ctx, started)
+                .embed_question_bridge(
+                    metadata,
+                    namespace,
+                    &bridge_pending,
+                    ctx,
+                    blocked_spaces,
+                    tick,
+                )
                 .await
             {
                 Ok(deferred) => bridge_deferred = deferred,
                 Err(e) => {
+                    bridge_deferred = bridge_pending;
                     tracing::warn!(
                         target: "brain_workers::statement_embed",
                         error = %e,
-                        "question-bridge generation failed this tick; will retry on next ingest",
+                        "question-bridge storage failed; retaining indexed rows",
                     );
                 }
             }
@@ -411,6 +586,7 @@ impl StatementEmbedWorker {
         removable.extend_from_slice(&already_in_hnsw);
         removable.retain(|id| !bridge_deferred.contains(id));
         removable.extend_from_slice(&to_drop);
+        removable.extend_from_slice(&retry_drops);
         if !removable.is_empty() {
             let wtxn = metadata
                 .write_txn()
@@ -419,14 +595,31 @@ impl StatementEmbedWorker {
                 .map_err(|e| WorkerError::Internal(format!("queue remove: {e}")))?;
             wtxn.commit()
                 .map_err(|e| WorkerError::Internal(format!("queue commit: {e}")))?;
+            let mut retries = self.retries.lock();
+            for id in removable {
+                retries.remove(id);
+            }
         }
 
         if let Some(m) = &self.metrics {
             m.add_rows_embedded(embedded.len() as u64);
-            m.add_rows_skipped((already_in_hnsw.len() + to_drop.len()) as u64);
+            m.add_rows_skipped((already_in_hnsw.len() + to_drop.len() + retry_drops.len()) as u64);
         }
 
         Ok(embedded.len() + already_in_hnsw.len() + to_drop.len())
+    }
+
+    fn out_of_budget(&self, ctx: &WorkerContext, started: Instant) -> bool {
+        ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime
+    }
+
+    fn record_failure(&self, failures: &mut EmbedFailures, error: &EmbedError, rows: usize) {
+        failures.record(error, rows);
+        if let Some(metrics) = &self.metrics {
+            for _ in 0..rows {
+                metrics.inc_embed_errors();
+            }
+        }
     }
 
     /// Generate + embed + persist templated questions for the eligible
@@ -441,16 +634,16 @@ impl StatementEmbedWorker {
     /// templated from the statement's own row, so re-deriving them needs the
     /// embedder and neither an LLM nor a network.
     ///
-    /// Returns the statements it did not reach, because the cycle hit
-    /// `max_runtime` or a shutdown. Those rows must keep their queue entries:
-    /// the queue is the only trigger for bridge generation.
+    /// Returns statements whose bridge generation must resume on a later tick.
+    /// Those statements keep their queue entries.
     async fn embed_question_bridge(
         &self,
         metadata: &SharedMetadataDb,
         namespace: &str,
         pending: &[StatementId],
         ctx: &WorkerContext,
-        started: Instant,
+        mut blocked_spaces: BTreeSet<[u8; 16]>,
+        tick: &mut EmbedTick,
     ) -> Result<Vec<StatementId>, WorkerError> {
         let Some(bridge) = self.question_bridge.as_ref() else {
             return Ok(Vec::new());
@@ -479,7 +672,7 @@ impl StatementEmbedWorker {
                 None => None,
             };
             for (i, &id) in pending.iter().enumerate() {
-                if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
+                if self.out_of_budget(ctx, tick.started) {
                     deferred.extend_from_slice(&pending[i..]);
                     break;
                 }
@@ -517,36 +710,44 @@ impl StatementEmbedWorker {
         // credential, then inserts + persists. `u8` index caps a statement at 256 questions;
         // we generate a handful, so the cast is safe.
         for (i, (id, space, questions)) in to_generate.iter().enumerate() {
-            if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
+            if self.out_of_budget(ctx, tick.started) {
                 deferred.extend(to_generate[i..].iter().map(|(id, _, _)| *id));
                 break;
             }
+            if blocked_spaces.contains(space) {
+                deferred.push(*id);
+                continue;
+            }
             let embedder =
                 brain_ops::handlers::embed_credential::embedder_for(&ctx.ops, namespace, *space);
-            let owned: Vec<String> = questions.iter().map(|(_, q)| q.clone()).collect();
-            let want = owned.len();
-            let vectors =
-                match brain_ops::embedding::embed_batch_reactor_safe(&embedder, owned).await {
-                    Ok(v) if v.len() == want => v,
-                    Ok(_) => continue,
-                    Err(e) => {
-                        tracing::debug!(
-                            target: "brain_workers::statement_embed",
-                            statement_id = ?id,
-                            error = %e,
-                            "question-bridge embed failed for statement; skipping",
-                        );
-                        continue;
+            let owned = questions.iter().map(|(_, q)| q.clone()).collect();
+            let vectors = match embed_checked(&embedder, owned).await {
+                Ok(vectors) => vectors,
+                Err(error) => {
+                    self.record_failure(&mut tick.failures, &error, 1);
+                    let permanent = error.is_permanent();
+                    tracing::debug!(
+                        target: "brain_workers::statement_embed",
+                        statement_id = %uuid::Uuid::from_bytes(id.to_bytes()),
+                        permanent,
+                        "question-bridge embedding failed",
+                    );
+                    if permanent {
+                        self.retries.lock().entry(*id).phase = RetryPhase::Retired;
+                        tick.failures.poisoned += 1;
+                    } else {
+                        blocked_spaces.insert(*space);
+                        if !matches!(error, EmbedError::ProviderAuth { .. })
+                            && self.retries.lock().attempt_exhausted(*id)
+                        {
+                            tick.failures.exhausted += 1;
+                        } else {
+                            deferred.push(*id);
+                        }
                     }
-                };
-            {
-                let mut idx = bridge.write();
-                // Insert each question under the slot it leaves unbound, so a
-                // read-time hit knows exactly which slot to project.
-                for ((slot, _q), v) in questions.iter().zip(&vectors) {
-                    idx.insert(*id, *slot, v);
+                    continue;
                 }
-            }
+            };
             if let Some(cache) = aids {
                 let wtxn = cache
                     .write_txn()
@@ -561,6 +762,14 @@ impl StatementEmbedWorker {
                 }
                 wtxn.commit()
                     .map_err(|e| WorkerError::Internal(format!("question commit: {e}")))?;
+            }
+            {
+                let mut idx = bridge.write();
+                // Insert each question under the slot it leaves unbound, so a
+                // read-time hit knows exactly which slot to project.
+                for ((slot, _q), v) in questions.iter().zip(&vectors) {
+                    idx.insert(*id, *slot, v);
+                }
             }
         }
         Ok(deferred)
@@ -764,7 +973,7 @@ mod tests {
     use brain_core::{
         EntityId, ExtractorId, MemoryId, PredicateId, SessionId, StatementKind, StatementValue,
     };
-    use brain_embed::{Dispatcher, EmbedBatchFuture, EmbedError, EmbedFuture, VECTOR_DIM};
+    use brain_embed::{EmbedBatchFuture, EmbedFuture};
     use brain_index::statement_hnsw::StatementHnswParams;
 
     use brain_metadata::schema::predicate::predicate_intern_or_get;
@@ -896,26 +1105,33 @@ mod tests {
         }
     }
 
-    /// Dispatcher whose `embed_batch` always errors. Lets tests assert
-    /// that a failed embed leaves queue rows for the next tick.
-    struct FailingDispatcher;
+    struct FaultDispatcher {
+        calls: AtomicUsize,
+        fault: fn(&[&str]) -> Option<EmbedError>,
+    }
 
-    impl Dispatcher for FailingDispatcher {
-        fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
-            Box::pin(async {
-                Err(EmbedError::ProviderTransport {
-                    provider: "failing",
-                    detail: "synthetic failure".into(),
-                })
+    impl FaultDispatcher {
+        fn new(fault: fn(&[&str]) -> Option<EmbedError>) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                fault,
+            }
+        }
+    }
+
+    impl Dispatcher for FaultDispatcher {
+        fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                (self.fault)(&[text]).map_or_else(|| Ok(one_hot(text)), Err)
             })
         }
 
-        fn embed_batch<'a>(&'a self, _texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
-            Box::pin(async {
-                Err(EmbedError::ProviderTransport {
-                    provider: "failing",
-                    detail: "synthetic failure".into(),
-                })
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                (self.fault)(texts)
+                    .map_or_else(|| Ok(texts.iter().map(|t| one_hot(t)).collect()), Err)
             })
         }
 
@@ -1810,8 +2026,16 @@ mod tests {
         let started = Instant::now() - worker.config.max_runtime;
 
         // A missing statement has no bridge work, even after the cycle budget expires.
-        let processed =
-            on_shard(worker.drain_store(&fx.metadata, "test", &fx.worker_ctx, started)).unwrap();
+        let processed = on_shard(worker.drain_store(
+            &fx.metadata,
+            "test",
+            &fx.worker_ctx,
+            &mut EmbedTick {
+                started,
+                failures: EmbedFailures::default(),
+            },
+        ))
+        .unwrap();
         assert_eq!(processed, 1);
         assert_eq!(queue_len(&fx.metadata), 0);
         assert!(!fx.hnsw.read().contains(missing));
@@ -1932,24 +2156,136 @@ mod tests {
     }
 
     #[test]
-    fn embedder_failure_leaves_queue_for_next_tick() {
-        let fx = fixture_with_dispatcher(Arc::new(FailingDispatcher));
-        seed_statement(&fx.metadata, 0);
-        seed_statement(&fx.metadata, 1);
-        assert_eq!(queue_len(&fx.metadata), 2);
-
+    fn tick_isolates_one_poison_row_in_a_full_batch() {
+        let dispatcher = Arc::new(FaultDispatcher::new(|texts| {
+            texts
+                .iter()
+                .any(|text| text.contains("p_31"))
+                .then(|| EmbedError::ProviderError {
+                    provider: "test",
+                    status: 400,
+                    message: "synthetic rejection".into(),
+                })
+        }));
+        let fx = fixture_with_dispatcher(dispatcher.clone());
+        let ids: Vec<_> = (0..32).map(|n| seed_statement(&fx.metadata, n)).collect();
         let metrics = Arc::new(StatementEmbedMetrics::new());
         let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
             .with_metrics(metrics.clone());
-        let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
-        assert_eq!(processed, 0, "no rows embedded");
-        assert_eq!(queue_len(&fx.metadata), 2, "queue preserved");
-        let s = metrics.snapshot();
-        assert!(
-            s.embed_errors_total >= 1,
-            "embed_errors_total = {}",
-            s.embed_errors_total
-        );
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 31);
+        assert_eq!(queue_len(&fx.metadata), 0);
+        let index = fx.hnsw.read();
+        assert_eq!(index.len(), 31);
+        assert!(ids[..31].iter().all(|id| index.contains(*id)));
+        assert!(!index.contains(ids[31]));
+        assert_eq!(dispatcher.calls.load(Ordering::Relaxed), 33);
+        assert_eq!(metrics.snapshot().embed_errors_total, 1);
+    }
+
+    #[test]
+    fn timeout_stops_the_space_and_retires_the_row_on_the_fifth_attempt() {
+        for total in [1, 8] {
+            let dispatcher = Arc::new(FaultDispatcher::new(|_| {
+                Some(EmbedError::ProviderTimeout { provider: "test" })
+            }));
+            let fx = fixture_with_dispatcher(dispatcher.clone());
+            for n in 0..total {
+                seed_statement(&fx.metadata, n);
+            }
+            let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone()).with_knobs(
+                StatementEmbedKnobs {
+                    batch_size: 1,
+                    ..Default::default()
+                },
+            );
+
+            for attempt in 1..=5 {
+                assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 0);
+                assert_eq!(dispatcher.calls.load(Ordering::Relaxed), attempt);
+                let remaining = if attempt == 5 { total - 1 } else { total };
+                assert_eq!(queue_len(&fx.metadata), u64::from(remaining));
+            }
+            assert_eq!(fx.hnsw.read().len(), 0);
+        }
+    }
+
+    #[test]
+    fn credential_failure_never_consumes_the_row_retry_budget() {
+        let dispatcher = Arc::new(FaultDispatcher::new(|_| {
+            Some(EmbedError::ProviderAuth { provider: "test" })
+        }));
+        let fx = fixture_with_dispatcher(dispatcher.clone());
+        for n in 0..2 {
+            seed_statement(&fx.metadata, n);
+        }
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_knobs(StatementEmbedKnobs {
+                batch_size: 1,
+                ..Default::default()
+            })
+            .with_question_bridge(question_bridge());
+        for attempt in 1..=6 {
+            assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 0);
+            assert_eq!(dispatcher.calls.load(Ordering::Relaxed), attempt);
+            assert_eq!(queue_len(&fx.metadata), 2);
+        }
+        assert!(worker.retries.lock().rows.is_empty());
+    }
+
+    #[test]
+    fn permanent_bridge_failure_retires_the_trigger_but_keeps_the_statement_vector() {
+        let dispatcher = Arc::new(FaultDispatcher::new(|texts| {
+            (texts.len() > 1).then(|| EmbedError::ProviderDecode {
+                provider: "test",
+                detail: "synthetic failure".into(),
+            })
+        }));
+        let fx = fixture_with_dispatcher(dispatcher.clone());
+        let id = seed_statement(&fx.metadata, 0);
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_question_bridge(question_bridge());
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 1);
+        assert!(fx.hnsw.read().contains(id));
+        assert_eq!(queue_len(&fx.metadata), 0);
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 0);
+        assert_eq!(dispatcher.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn transient_bridge_failure_retries_only_the_questions() {
+        let dispatcher = Arc::new(FaultDispatcher::new(|texts| {
+            (texts.len() > 1).then_some(EmbedError::ProviderTimeout { provider: "test" })
+        }));
+        let fx = fixture_with_dispatcher(dispatcher.clone());
+        let id = seed_statement(&fx.metadata, 0);
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_question_bridge(question_bridge());
+
+        for attempt in 1..=5 {
+            on_shard(worker.tick(&fx.worker_ctx)).unwrap();
+            assert!(fx.hnsw.read().contains(id));
+            assert_eq!(dispatcher.calls.load(Ordering::Relaxed), 1 + attempt);
+            assert_eq!(queue_len(&fx.metadata), if attempt < 5 { 1 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn retry_bookkeeping_caps_both_indexes_and_evicts_the_oldest_entry() {
+        for seen in [MAX_RETRY_ENTRIES + 1, 2 * MAX_RETRY_ENTRIES] {
+            let mut retries = RetryRows::default();
+            for i in 0..seen {
+                let id = StatementId::from_uuid(uuid::Uuid::from_u128(i as u128));
+                assert!(!retries.attempt_exhausted(id));
+            }
+            assert_eq!(retries.rows.len(), MAX_RETRY_ENTRIES);
+            assert_eq!(retries.oldest.len(), MAX_RETRY_ENTRIES);
+            assert_eq!(
+                retries.oldest.first().unwrap().0,
+                (seen - MAX_RETRY_ENTRIES) as u64
+            );
+        }
     }
 
     #[test]
