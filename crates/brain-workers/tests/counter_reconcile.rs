@@ -48,8 +48,10 @@ struct Fixture {
 }
 
 fn build_fixture() -> Fixture {
-    let tempdir = tempfile::tempdir().unwrap();
+    open_fixture(tempfile::tempdir().unwrap())
+}
 
+fn open_fixture(tempdir: tempfile::TempDir) -> Fixture {
     let fx = brain_workers::test_support::shard_fixture(
         tempdir.path(),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
@@ -290,6 +292,32 @@ fn cursor_advances_across_cycles() {
         for slot in 1..=12u64 {
             assert_eq!(read_counts(&fix.metadata, make_id(slot)), (0, 0));
         }
+    });
+}
+
+#[test]
+fn edge_cursor_survives_store_reopen() {
+    glommio_run(|| async {
+        let (dir, first, second) = {
+            let fix = build_fixture();
+            let first = seed_memory_with_counts(&fix.metadata, 1, 0, 0);
+            let second = seed_memory_with_counts(&fix.metadata, 2, 7, 7);
+            let worker = CounterReconcileWorker::new().with_config(batchy_config(1));
+            assert_eq!(run_one(&worker, Rc::clone(&fix.ctx)).await.unwrap(), 0);
+            assert_eq!(read_counts(&fix.metadata, second), (7, 7));
+
+            seed_memory_with_counts(&fix.metadata, 1, 9, 9);
+            (fix._tempdir, first, second)
+        };
+
+        let fix = open_fixture(dir);
+        let worker = CounterReconcileWorker::new().with_config(batchy_config(1));
+        assert_eq!(run_one(&worker, Rc::clone(&fix.ctx)).await.unwrap(), 1);
+        assert_eq!(read_counts(&fix.metadata, first), (9, 9));
+        assert_eq!(read_counts(&fix.metadata, second), (0, 0));
+
+        assert_eq!(run_one(&worker, Rc::clone(&fix.ctx)).await.unwrap(), 1);
+        assert_eq!(read_counts(&fix.metadata, first), (0, 0));
     });
 }
 

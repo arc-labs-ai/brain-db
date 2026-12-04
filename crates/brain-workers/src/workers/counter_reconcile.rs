@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{MemoryId, NamespaceId};
+use brain_metadata::tables::counter_reconcile_cursor;
 use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
 use brain_metadata::tables::session::{session_key, SessionMetadata, SESSIONS_TABLE};
@@ -33,7 +34,7 @@ use crate::worker::Worker;
 
 pub struct CounterReconcileWorker {
     config: WorkerConfig,
-    cursors: Mutex<HashMap<NamespaceId, StoreCursor>>,
+    registry_cursors: Mutex<HashMap<NamespaceId, RegistryCursor>>,
 }
 
 impl CounterReconcileWorker {
@@ -41,7 +42,7 @@ impl CounterReconcileWorker {
     pub fn new() -> Self {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::CounterReconcile),
-            cursors: Mutex::new(HashMap::new()),
+            registry_cursors: Mutex::new(HashMap::new()),
         }
     }
 
@@ -80,6 +81,14 @@ async fn do_reconcile_cycle(
     worker: &CounterReconcileWorker,
     ctx: &WorkerContext,
 ) -> Result<usize, WorkerError> {
+    reconcile_until_shutdown(worker, ctx, || ctx.is_shutdown()).await
+}
+
+async fn reconcile_until_shutdown(
+    worker: &CounterReconcileWorker,
+    ctx: &WorkerContext,
+    is_shutdown: impl Fn() -> bool,
+) -> Result<usize, WorkerError> {
     let cfg = worker.config.clone();
     if cfg.batch_size == 0 {
         return Ok(0);
@@ -88,54 +97,55 @@ async fn do_reconcile_cycle(
     let stores = ctx.ops.executor.stores.sweep_namespaces();
     {
         let open: HashSet<_> = stores.iter().map(|(id, _)| *id).collect();
-        worker.cursors.lock().retain(|id, _| open.contains(id));
+        worker
+            .registry_cursors
+            .lock()
+            .retain(|id, _| open.contains(id));
     }
 
     for (namespace_id, metadata) in stores {
+        if is_shutdown() {
+            break;
+        }
         let span =
             tracing::info_span!("counter_reconcile_store", namespace_id = namespace_id.raw());
         let fixed = async {
             let started = Instant::now();
             let deadline = started + cfg.max_runtime;
-            let mut cursor = worker
-                .cursors
-                .lock()
-                .get(&namespace_id)
-                .copied()
-                .unwrap_or_default();
+            let mut registry_cursor = worker.registry_cursors.lock().get(&namespace_id).copied();
             let mut summary = StoreReconcile::default();
 
-            loop {
+            while !is_shutdown() {
                 let store = Arc::clone(&metadata);
-                let edge_cursor = cursor.edge;
                 let remaining = cfg.batch_size - summary.scanned;
                 let span = Span::current();
-                let snapshot = glommio::executor()
+                let (edge_cursor, snapshot) = glommio::executor()
                     .spawn_blocking(move || {
                         span.in_scope(|| {
                             let rtxn = store
                                 .read_txn()
                                 .map_err(|e| WorkerError::Ops(format!("reconcile rtxn: {e}")))?;
-                            collect_mismatches(&rtxn, edge_cursor, remaining, deadline)
+                            let cursor = counter_reconcile_cursor::read(&rtxn)
+                                .map_err(|e| WorkerError::Ops(format!("read edge cursor: {e}")))?;
+                            let snapshot = collect_mismatches(&rtxn, cursor, remaining, deadline)?;
+                            Ok::<_, WorkerError>((cursor, snapshot))
                         })
                     })
                     .await?;
-                if !snapshot.mismatches.is_empty() {
+                if edge_cursor != snapshot.next || !snapshot.mismatches.is_empty() {
                     let wtxn = metadata
                         .write_txn()
                         .map_err(|e| WorkerError::Ops(format!("reconcile wtxn: {e}")))?;
                     let fixed = apply_edge_repairs(&wtxn, &snapshot)?;
-                    if fixed > 0 {
-                        wtxn.commit()
-                            .map_err(|e| WorkerError::Ops(format!("reconcile commit: {e}")))?;
-                    }
+                    counter_reconcile_cursor::write(&wtxn, snapshot.next)
+                        .map_err(|e| WorkerError::Ops(format!("write edge cursor: {e}")))?;
+                    wtxn.commit()
+                        .map_err(|e| WorkerError::Ops(format!("reconcile commit: {e}")))?;
                     summary.fixed += fixed;
                 }
                 summary.scanned += snapshot.scanned;
                 summary.mismatched += snapshot.mismatches.len();
-                cursor.edge = snapshot.next;
-                worker.set_cursor(namespace_id, cursor);
-                if cursor.edge.is_none()
+                if snapshot.next.is_none()
                     || summary.scanned >= cfg.batch_size
                     || Instant::now() >= deadline
                 {
@@ -144,9 +154,8 @@ async fn do_reconcile_cycle(
             }
 
             let mut registry_plan_with_queue = Duration::ZERO;
-            loop {
+            while !is_shutdown() {
                 let store = Arc::clone(&metadata);
-                let registry_cursor = cursor.registry;
                 let span = Span::current();
                 let registry_started = Instant::now();
                 let registry = glommio::executor()
@@ -155,33 +164,28 @@ async fn do_reconcile_cycle(
                     })
                     .await?;
                 registry_plan_with_queue += registry_started.elapsed();
-                if !registry.space_mismatches.is_empty() || !registry.session_mismatches.is_empty()
-                {
-                    let wtxn = metadata
-                        .write_txn()
-                        .map_err(|e| WorkerError::Ops(format!("registry repair wtxn: {e}")))?;
-                    let (spaces_fixed, sessions_fixed) = apply_registry_repairs(&wtxn, &registry)?;
-                    if (spaces_fixed, sessions_fixed) != (0, 0) {
-                        wtxn.commit().map_err(|e| {
-                            WorkerError::Ops(format!("registry repair commit: {e}"))
-                        })?;
-                    }
-                    summary.spaces_fixed += spaces_fixed;
-                    summary.sessions_fixed += sessions_fixed;
-                }
+                let applied = commit_registry_repairs(&metadata, &registry, &is_shutdown).await?;
+                summary.spaces_fixed += applied.spaces_fixed;
+                summary.sessions_fixed += applied.sessions_fixed;
                 summary.spaces_checked += registry.spaces_checked;
                 summary.space_memory_mismatched += registry.space_memory_mismatches;
                 summary.space_tombstone_mismatched += registry.space_tombstone_mismatches;
                 summary.sessions_checked += registry.sessions_checked;
                 summary.session_memory_mismatched += registry.session_memory_mismatches;
-                cursor.registry = registry.next;
-                worker.set_cursor(namespace_id, cursor);
-                if cursor.registry.is_none() || Instant::now() >= deadline {
+                if !applied.complete {
+                    break;
+                }
+                registry_cursor = registry.next;
+                worker.set_registry_cursor(namespace_id, registry_cursor);
+                if registry_cursor.is_none() {
+                    summary.registry_complete = true;
+                    break;
+                }
+                if Instant::now() >= deadline {
                     break;
                 }
             }
 
-            summary.registry_complete = cursor.registry.is_none();
             summary.registry_plan_with_queue_ms = registry_plan_with_queue.as_millis() as u64;
             summary.cycle_ms = started.elapsed().as_millis() as u64;
             summary.log();
@@ -245,11 +249,7 @@ impl StoreReconcile {
                 )
             };
         }
-        if !self.registry_complete
-            || self.fixed > 0
-            || self.spaces_fixed > 0
-            || self.sessions_fixed > 0
-        {
+        if self.fixed > 0 || self.spaces_fixed > 0 || self.sessions_fixed > 0 {
             emit!(Level::WARN);
         } else {
             emit!(Level::DEBUG);
@@ -257,22 +257,19 @@ impl StoreReconcile {
     }
 }
 
-// Bound rows staged for any one repair transaction.
+/// Maximum rows staged in one repair transaction.
 const REPAIR_BATCH_LIMIT: usize = 256;
 
-#[derive(Clone, Copy, Default)]
-struct StoreCursor {
-    edge: Option<MemoryId>,
-    registry: Option<RegistryCursor>,
-}
+/// Maximum sessions counted by one registry plan in one snapshot.
+const SESSION_RECOUNT_LIMIT: usize = 4_096;
 
 impl CounterReconcileWorker {
-    fn set_cursor(&self, namespace: NamespaceId, cursor: StoreCursor) {
-        let mut cursors = self.cursors.lock();
-        if cursor.edge.is_none() && cursor.registry.is_none() {
-            cursors.remove(&namespace);
-        } else {
+    fn set_registry_cursor(&self, namespace: NamespaceId, cursor: Option<RegistryCursor>) {
+        let mut cursors = self.registry_cursors.lock();
+        if let Some(cursor) = cursor {
             cursors.insert(namespace, cursor);
+        } else {
+            cursors.remove(&namespace);
         }
     }
 }
@@ -392,11 +389,14 @@ enum RegistryCursor {
     StartSessions,
 }
 
+type SpaceRepair = ([u8; 20], SpaceMetadata, SpaceCounts);
+type SessionRepair = ([u8; 28], SessionMetadata, u32);
+
 #[derive(Default)]
 struct RegistryPlan {
     next: Option<RegistryCursor>,
-    space_mismatches: Vec<([u8; 20], SpaceMetadata, SpaceCounts)>,
-    session_mismatches: Vec<([u8; 28], SessionMetadata, u32)>,
+    space_mismatches: Vec<SpaceRepair>,
+    session_mismatches: Vec<SessionRepair>,
     spaces_checked: usize,
     space_memory_mismatches: usize,
     space_tombstone_mismatches: usize,
@@ -405,9 +405,8 @@ struct RegistryPlan {
 }
 
 impl RegistryPlan {
-    fn at_limit(&self, deadline: Instant) -> bool {
-        let checked = self.spaces_checked + self.sessions_checked;
-        checked >= REPAIR_BATCH_LIMIT || (checked > 0 && Instant::now() >= deadline)
+    fn deadline_reached(&self, deadline: Instant) -> bool {
+        (self.spaces_checked > 0 || self.sessions_checked > 0) && Instant::now() >= deadline
     }
 }
 
@@ -463,7 +462,7 @@ fn plan_registry_repairs(
             .range((lower, Unbounded))
             .map_err(|e| WorkerError::Ops(format!("SPACES range: {e}")))?
         {
-            if plan.at_limit(deadline) {
+            if plan.spaces_checked >= REPAIR_BATCH_LIMIT || plan.deadline_reached(deadline) {
                 return Ok(plan);
             }
             let (key, row) = entry.map_err(|e| WorkerError::Ops(format!("space row: {e}")))?;
@@ -503,14 +502,14 @@ fn plan_registry_repairs(
         .peekable();
     let mut batch = Vec::new();
     while let Some(entry) = sessions.next() {
-        if plan.at_limit(deadline) {
+        if plan.sessions_checked >= SESSION_RECOUNT_LIMIT || plan.deadline_reached(deadline) {
             return Ok(plan);
         }
         let (key, row) = entry.map_err(|e| WorkerError::Ops(format!("session row: {e}")))?;
         let key = key.value();
         let scope: [u8; 20] = key[..20].try_into().unwrap();
         batch.push((key, row.value(), 0_u32));
-        let remaining = REPAIR_BATCH_LIMIT - plan.spaces_checked - plan.sessions_checked;
+        let remaining = SESSION_RECOUNT_LIMIT - plan.sessions_checked;
         while batch.len() < remaining && Instant::now() < deadline {
             let Some(Ok((key, _))) = sessions.peek() else {
                 break;
@@ -547,17 +546,67 @@ fn plan_registry_repairs(
     Ok(plan)
 }
 
+struct RegistryApplied {
+    spaces_fixed: usize,
+    sessions_fixed: usize,
+    complete: bool,
+}
+
+/// Applies the plan in transactions of at most `REPAIR_BATCH_LIMIT` rows.
+/// Gives the reactor a chance to yield between transactions and stops before the
+/// next transaction on shutdown.
+async fn commit_registry_repairs(
+    metadata: &SharedMetadataDb,
+    plan: &RegistryPlan,
+    is_shutdown: &impl Fn() -> bool,
+) -> Result<RegistryApplied, WorkerError> {
+    let mut spaces = plan.space_mismatches.as_slice();
+    let mut sessions = plan.session_mismatches.as_slice();
+    let mut applied = RegistryApplied {
+        spaces_fixed: 0,
+        sessions_fixed: 0,
+        complete: false,
+    };
+    let mut transactions = 0;
+    while !spaces.is_empty() || !sessions.is_empty() {
+        if transactions > 0 {
+            glommio::executor().yield_if_needed().await;
+            if is_shutdown() {
+                return Ok(applied);
+            }
+        }
+        let session_count = sessions.len().min(REPAIR_BATCH_LIMIT - spaces.len());
+        let (batch, remaining) = sessions.split_at(session_count);
+        let wtxn = metadata
+            .write_txn()
+            .map_err(|e| WorkerError::Ops(format!("registry repair wtxn: {e}")))?;
+        let fixed = apply_registry_repairs(&wtxn, spaces, batch)?;
+        if fixed != (0, 0) {
+            wtxn.commit()
+                .map_err(|e| WorkerError::Ops(format!("registry repair commit: {e}")))?;
+        }
+        applied.spaces_fixed += fixed.0;
+        applied.sessions_fixed += fixed.1;
+        transactions += 1;
+        spaces = &[];
+        sessions = remaining;
+    }
+    applied.complete = true;
+    Ok(applied)
+}
+
 fn apply_registry_repairs(
     wtxn: &redb::WriteTransaction,
-    plan: &RegistryPlan,
+    space_repairs: &[SpaceRepair],
+    session_repairs: &[SessionRepair],
 ) -> Result<(usize, usize), WorkerError> {
     let mut spaces_fixed = 0;
     let mut sessions_fixed = 0;
-    if !plan.space_mismatches.is_empty() {
+    if !space_repairs.is_empty() {
         let mut spaces = wtxn
             .open_table(SPACES_TABLE)
             .map_err(|e| WorkerError::Ops(format!("open SPACES: {e:?}")))?;
-        for (key, snapshot_row, counts) in &plan.space_mismatches {
+        for (key, snapshot_row, counts) in space_repairs {
             let row = spaces
                 .get(*key)
                 .map_err(|e| WorkerError::Ops(format!("space get: {e:?}")))?
@@ -574,11 +623,11 @@ fn apply_registry_repairs(
             spaces_fixed += 1;
         }
     }
-    if !plan.session_mismatches.is_empty() {
+    if !session_repairs.is_empty() {
         let mut sessions = wtxn
             .open_table(SESSIONS_TABLE)
             .map_err(|e| WorkerError::Ops(format!("open SESSIONS: {e}")))?;
-        for (key, snapshot_row, count) in &plan.session_mismatches {
+        for (key, snapshot_row, count) in session_repairs {
             let row = sessions
                 .get(*key)
                 .map_err(|e| WorkerError::Ops(format!("session get: {e}")))?
@@ -1023,37 +1072,41 @@ mod tests {
 
     #[test]
     fn registry_repair_skips_a_row_changed_since_the_snapshot() {
-        let fx = fixture();
-        let namespace = NamespaceId::SYSTEM;
-        let space = SpaceId::default();
-        seed_space(&fx.metadata, namespace, space, 99, 99);
-        seed_space_memory(&fx.metadata, 100, namespace, space, true, SessionId(1));
-        seed_space_memory(&fx.metadata, 101, namespace, space, true, SessionId(2));
-        let mut session = SessionMetadata::new(42, None);
-        session.memory_count = 99;
-        let [changed, unchanged] = [1, 2].map(|id| session_key(namespace.raw(), space.into(), id));
-        write_session(&fx.metadata, changed, &session);
-        write_session(&fx.metadata, unchanged, &session);
+        glommio_run(|| async {
+            let fx = fixture();
+            let namespace = NamespaceId::SYSTEM;
+            let space = SpaceId::default();
+            seed_space(&fx.metadata, namespace, space, 99, 99);
+            seed_space_memory(&fx.metadata, 100, namespace, space, true, SessionId(1));
+            seed_space_memory(&fx.metadata, 101, namespace, space, true, SessionId(2));
+            let mut session = SessionMetadata::new(42, None);
+            session.memory_count = 99;
+            let [changed, unchanged] =
+                [1, 2].map(|id| session_key(namespace.raw(), space.into(), id));
+            write_session(&fx.metadata, changed, &session);
+            write_session(&fx.metadata, unchanged, &session);
 
-        let worker = CounterReconcileWorker::new();
-        let plan = plan_registry_repairs(
-            &fx.metadata,
-            None,
-            Instant::now() + worker.config.max_runtime,
-        )
-        .unwrap();
-        assert!(plan.next.is_none());
-        assert_eq!(plan.session_memory_mismatches, 2);
-        session.title = Some("updated session".into());
-        write_session(&fx.metadata, changed, &session);
+            let worker = CounterReconcileWorker::new();
+            let plan = plan_registry_repairs(
+                &fx.metadata,
+                None,
+                Instant::now() + worker.config.max_runtime,
+            )
+            .unwrap();
+            assert!(plan.next.is_none());
+            assert_eq!(plan.session_memory_mismatches, 2);
+            session.title = Some("updated session".into());
+            write_session(&fx.metadata, changed, &session);
 
-        let wtxn = fx.metadata.write_txn().unwrap();
-        assert_eq!(apply_registry_repairs(&wtxn, &plan).unwrap(), (1, 1));
-        wtxn.commit().unwrap();
-        assert_eq!(read_session(&fx.metadata, changed), session);
-        assert_eq!(read_session(&fx.metadata, unchanged).memory_count, 1);
-        let space = read_space(&fx.metadata, namespace, space);
-        assert_eq!((space.memory_count, space.tombstone_count), (2, 0));
+            let applied = commit_registry_repairs(&fx.metadata, &plan, &|| false)
+                .await
+                .unwrap();
+            assert_eq!((applied.spaces_fixed, applied.sessions_fixed), (1, 1));
+            assert_eq!(read_session(&fx.metadata, changed), session);
+            assert_eq!(read_session(&fx.metadata, unchanged).memory_count, 1);
+            let space = read_space(&fx.metadata, namespace, space);
+            assert_eq!((space.memory_count, space.tombstone_count), (2, 0));
+        });
     }
 
     #[test]
@@ -1157,9 +1210,9 @@ mod tests {
             });
 
             assert_eq!(do_reconcile_cycle(&worker, &fx.ctx).await.unwrap(), 2);
-            for (namespace, store, [first, second]) in &stores_and_ids {
-                assert_eq!(worker.cursors.lock()[namespace].edge, Some(*first));
+            for (_, store, [first, second]) in &stores_and_ids {
                 let txn = store.read_txn().unwrap();
+                assert_eq!(counter_reconcile_cursor::read(&txn).unwrap(), Some(*first));
                 let table = txn.open_table(MEMORIES_TABLE).unwrap();
                 assert_eq!(
                     table
@@ -1181,9 +1234,9 @@ mod tests {
                 );
             }
             assert_eq!(do_reconcile_cycle(&worker, &fx.ctx).await.unwrap(), 2);
-            for (namespace, store, [_, second]) in &stores_and_ids {
-                assert!(!worker.cursors.lock().contains_key(namespace));
+            for (_, store, [_, second]) in &stores_and_ids {
                 let txn = store.read_txn().unwrap();
+                assert_eq!(counter_reconcile_cursor::read(&txn).unwrap(), None);
                 let table = txn.open_table(MEMORIES_TABLE).unwrap();
                 assert_eq!(
                     table
@@ -1308,11 +1361,7 @@ mod tests {
 
             for cycle in 0..4 {
                 assert_eq!(do_reconcile_cycle(&worker, &fx.ctx).await.unwrap(), 1);
-                let registry_pending = worker
-                    .cursors
-                    .lock()
-                    .values()
-                    .any(|cursor| cursor.registry.is_some());
+                let registry_pending = !worker.registry_cursors.lock().is_empty();
                 assert_eq!(registry_pending, cycle < 3);
             }
             for space in spaces {
@@ -1325,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_repairs_multiple_chunks_in_one_cycle() {
+    fn one_session_recount_plan_is_applied_across_multiple_transactions() {
         glommio_run(|| async {
             let fx = fixture();
             let namespace = NamespaceId::SYSTEM;
@@ -1344,15 +1393,131 @@ mod tests {
             }
             txn.commit().unwrap();
 
-            let worker = CounterReconcileWorker::new();
+            let mut config = WorkerConfig::defaults_for(WorkerKind::CounterReconcile);
+            config.max_runtime = Duration::from_secs(60);
+            let plan = plan_registry_repairs(
+                &fx.metadata,
+                Some(RegistryCursor::StartSessions),
+                Instant::now() + config.max_runtime,
+            )
+            .unwrap();
+            assert_eq!(plan.sessions_checked, 300);
+            assert_eq!(plan.session_mismatches.len(), 300);
+            assert!(plan.next.is_none());
+
+            let worker = CounterReconcileWorker::new().with_config(config);
             assert_eq!(do_reconcile_cycle(&worker, &fx.ctx).await.unwrap(), 300);
-            assert!(worker.cursors.lock().is_empty());
+            assert!(worker.registry_cursors.lock().is_empty());
             let txn = fx.metadata.read_txn().unwrap();
             let table = txn.open_table(SESSIONS_TABLE).unwrap();
             for (index, key) in keys.enumerate() {
                 let row = table.get(key).unwrap().unwrap().value();
                 assert_eq!(row.memory_count, u32::from(index == 299));
             }
+        });
+    }
+
+    #[test]
+    fn shutdown_between_registry_transactions_keeps_registry_cursor() {
+        glommio_run(|| async {
+            let fx = fixture();
+            let namespace = NamespaceId::SYSTEM;
+            let space = SpaceId::default();
+            seed_space(&fx.metadata, namespace, space, 1, 0);
+            seed_space_memory(&fx.metadata, 100, namespace, space, true, SessionId(300));
+            let keys = (1..=300).map(|id| session_key(namespace.raw(), space.into(), id));
+            let mut session = SessionMetadata::new(42, None);
+            session.memory_count = 99;
+            let txn = fx.metadata.write_txn().unwrap();
+            {
+                let mut table = txn.open_table(SESSIONS_TABLE).unwrap();
+                for key in keys.clone() {
+                    table.insert(key, session.clone()).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+
+            let mut config = WorkerConfig::defaults_for(WorkerKind::CounterReconcile);
+            config.max_runtime = Duration::from_secs(60);
+            let worker = CounterReconcileWorker::new().with_config(config);
+            worker.set_registry_cursor(namespace, Some(RegistryCursor::StartSessions));
+            let first = keys.clone().next().unwrap();
+            let fixed = reconcile_until_shutdown(&worker, &fx.ctx, || {
+                if read_session(&fx.metadata, first).memory_count == 0 {
+                    fx.ctx
+                        .shutdown
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                fx.ctx.is_shutdown()
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(fixed, REPAIR_BATCH_LIMIT);
+            assert!(matches!(
+                worker.registry_cursors.lock().get(&namespace),
+                Some(RegistryCursor::StartSessions)
+            ));
+            for (index, key) in keys.clone().enumerate() {
+                let expected = if index < REPAIR_BATCH_LIMIT { 0 } else { 99 };
+                assert_eq!(read_session(&fx.metadata, key).memory_count, expected);
+            }
+
+            fx.ctx
+                .shutdown
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(do_reconcile_cycle(&worker, &fx.ctx).await.unwrap(), 44);
+            for (index, key) in keys.enumerate() {
+                assert_eq!(
+                    read_session(&fx.metadata, key).memory_count,
+                    u32::from(index == 299)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn shutdown_at_edge_chunk_boundary_preserves_progress() {
+        glommio_run(|| async {
+            let fx = fixture();
+            let namespace = NamespaceId::SYSTEM;
+            let space = SpaceId::default();
+            seed_space(&fx.metadata, namespace, space, 99, 0);
+            let ids: Vec<_> = (1..=257)
+                .map(|slot| seed_drifting_memory(&fx.metadata, slot, namespace))
+                .collect();
+            let mut config = WorkerConfig::defaults_for(WorkerKind::CounterReconcile);
+            config.batch_size = ids.len();
+            config.max_runtime = Duration::from_secs(60);
+            let worker = CounterReconcileWorker::new().with_config(config);
+
+            let checks = std::cell::Cell::new(0);
+            let fixed = reconcile_until_shutdown(&worker, &fx.ctx, || {
+                let check = checks.get();
+                checks.set(check + 1);
+                if check == 2 {
+                    fx.ctx
+                        .shutdown
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                fx.ctx.is_shutdown()
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(fixed, REPAIR_BATCH_LIMIT);
+            assert_eq!(read_space(&fx.metadata, namespace, space).memory_count, 99);
+            let txn = fx.metadata.read_txn().unwrap();
+            assert_eq!(
+                counter_reconcile_cursor::read(&txn).unwrap(),
+                Some(ids[REPAIR_BATCH_LIMIT - 1])
+            );
+            drop(txn);
+
+            fx.ctx
+                .shutdown
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(do_reconcile_cycle(&worker, &fx.ctx).await.unwrap(), 2);
         });
     }
 
@@ -1369,7 +1534,7 @@ mod tests {
                 do_reconcile_cycle(&worker, &fx.ctx).await.unwrap(),
                 ids.len()
             );
-            assert!(worker.cursors.lock().is_empty());
+            assert!(worker.registry_cursors.lock().is_empty());
             let txn = fx.metadata.read_txn().unwrap();
             let table = txn.open_table(MEMORIES_TABLE).unwrap();
             for id in ids {

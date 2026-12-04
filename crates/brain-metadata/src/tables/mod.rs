@@ -13,6 +13,7 @@ pub mod api_keys;
 pub mod audit;
 pub mod checkpoint;
 pub mod contradiction;
+pub mod counter_reconcile_cursor;
 pub mod edge;
 pub mod entity;
 pub mod entity_mention;
@@ -133,6 +134,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     };
     use checkpoint::CHECKPOINTS_TABLE;
     use contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
+    use counter_reconcile_cursor::COUNTER_RECONCILE_CURSOR_TABLE;
     use edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
     use entity::{
         ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
@@ -266,6 +268,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)?;
     let _ = wtxn.open_table(TEXTS_TABLE)?;
     let _ = wtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
+    let _ = wtxn.open_table(COUNTER_RECONCILE_CURSOR_TABLE)?;
     Ok(())
 }
 
