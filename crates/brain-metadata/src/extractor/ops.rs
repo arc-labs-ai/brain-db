@@ -108,12 +108,18 @@ fn scope_remove_entry(
 // Writes.
 // ---------------------------------------------------------------------------
 
+fn definition_matches(row: &ExtractorDefinition, kind: ExtractorKind, blob: &[u8]) -> bool {
+    row.kind == kind.as_u8() && row.definition_blob.as_slice() == blob
+}
+
 /// Intern (or look up) an extractor in one space.
 ///
 /// `SPACE_BASE` declares it tenant-wide; any other space declares an
 /// override that only that space resolves. Idempotency is judged against
 /// that one space's row, not an inherited one — otherwise a space could
 /// never adopt its own rule for a name the tenant already defines.
+/// An identical definition retains its id and advances its stored version
+/// when declared at a newer version.
 ///
 /// # Errors
 /// `InvalidIdentifier` for a malformed namespace/name, `AlreadyExists` when
@@ -138,17 +144,19 @@ pub fn extractor_intern(
     // Idempotency probe, this space only.
     let existing_id: Option<u32> = scope_get_exact_wtxn(wtxn, q.as_str(), space)?;
     if let Some(id_raw) = existing_id {
-        let row = {
-            let t = wtxn.open_table(EXTRACTORS_TABLE)?;
-            let guard = t.get(&id_raw)?;
-            guard
-                .map(|g| g.value())
-                .expect("qname index points to a missing row — file is corrupt")
-        };
-        let same = row.kind == kind.as_u8()
-            && row.schema_version == schema_version
-            && row.definition_blob == definition_blob;
-        if same {
+        let mut t = wtxn.open_table(EXTRACTORS_TABLE)?;
+        let row = t
+            .get(&id_raw)?
+            .map(|g| g.value())
+            .expect("qname index points to a missing row — file is corrupt");
+        if definition_matches(&row, kind, &definition_blob) {
+            if row.schema_version < schema_version {
+                let restamped = ExtractorDefinition {
+                    schema_version,
+                    ..row
+                };
+                t.insert(&id_raw, &restamped)?;
+            }
             return Ok(ExtractorId::from(id_raw));
         }
         return Err(ExtractorOpError::AlreadyExists {
@@ -226,11 +234,9 @@ fn extractor_next_id(wtxn: &WriteTransaction) -> Result<u32, ExtractorOpError> {
     Ok(next)
 }
 
-/// Replace a SYSTEM-namespace extractor's stored definition in place when
-/// it differs from `definition_blob` (same id). A no-op when the row is
-/// absent (the normal intern registers it) or already identical. Refuses any
-/// namespace but the reserved system one: user extractors keep the strict
-/// refuse-on-divergence rule of [`extractor_intern`].
+/// Update a SYSTEM-namespace extractor's definition and version in place,
+/// preserving its id. A missing row or an exact match is a no-op.
+/// Only the reserved system namespace accepts updates through this function.
 ///
 /// # Errors
 /// [`ExtractorOpError::Storage`]-class failures from redb, or
@@ -258,10 +264,7 @@ pub fn extractor_replace_system_definition(
     let Some(mut row) = current else {
         return Ok(false);
     };
-    if row.kind == kind.as_u8()
-        && row.schema_version == schema_version
-        && row.definition_blob == definition_blob
-    {
+    if definition_matches(&row, kind, &definition_blob) && row.schema_version == schema_version {
         return Ok(false);
     }
     row.kind = kind.as_u8();
@@ -535,12 +538,46 @@ mod tests {
     }
 
     #[test]
+    fn intern_restamps_identical_definition_at_newer_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let wtxn = db.begin_write().unwrap();
+        let id = intern_pattern(&wtxn, "acme", "p1", b"x").unwrap();
+        let restamped_id = extractor_intern(
+            &wtxn,
+            DeclScope::base("acme"),
+            "p1",
+            ExtractorKind::Pattern,
+            2,
+            b"x".to_vec(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(restamped_id, id);
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let row = extractor_get(&rtxn, id).unwrap().unwrap();
+        assert_eq!(row.schema_version, 2);
+        assert_eq!(row.created_at_unix_nanos, 0);
+    }
+
+    #[test]
     fn intern_rejects_diverging_definition() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
         let wtxn = db.begin_write().unwrap();
         let id1 = intern_pattern(&wtxn, "acme", "p1", b"x").unwrap();
-        let err = intern_pattern(&wtxn, "acme", "p1", b"different").unwrap_err();
+        let err = extractor_intern(
+            &wtxn,
+            DeclScope::base("acme"),
+            "p1",
+            ExtractorKind::Pattern,
+            2,
+            b"different".to_vec(),
+            1,
+        )
+        .unwrap_err();
         match err {
             ExtractorOpError::AlreadyExists {
                 qname: q,
@@ -552,6 +589,60 @@ mod tests {
             other => panic!("expected AlreadyExists, got {other:?}"),
         }
         wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let row = extractor_get(&rtxn, id1).unwrap().unwrap();
+        assert_eq!(row.schema_version, 1);
+        assert_eq!(row.definition_blob, b"x");
+    }
+
+    #[test]
+    fn schema_replace_restamps_extractor_when_predicate_is_dropped() {
+        use crate::schema::store::{active_schema_ast, schema_upload_with_mode, SourceMode};
+        use brain_protocol::schema::{parse_schema, validate, SchemaItem};
+
+        let narrowed_source = r#"
+            namespace acme
+            define entity_type Person { attributes {} }
+            define extractor person_mentions {
+                kind: pattern
+                target: entity Person
+                patterns [ /\b([A-Z][a-z]+)\b/ ]
+                confidence: 0.7
+            }
+        "#;
+        let original_source = format!(
+            "{narrowed_source}\ndefine predicate prefers {{ kind: Preference object: Value<text> }}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let scope = DeclScope::base("acme");
+        let upload = |source: &str, mode: SourceMode| {
+            let validated = validate(&parse_schema(source).unwrap()).unwrap();
+            let wtxn = db.begin_write().unwrap();
+            let version = schema_upload_with_mode(&wtxn, &validated, SPACE_BASE, 0, mode).unwrap();
+            wtxn.commit().unwrap();
+
+            let rtxn = db.begin_read().unwrap();
+            let extractor = extractor_lookup_by_qname(&rtxn, scope, "person_mentions")
+                .unwrap()
+                .unwrap();
+            assert_eq!(extractor.schema_version, version);
+            (version, extractor.id())
+        };
+        let (version, extractor_id) = upload(&original_source, SourceMode::Merge);
+        assert_eq!(version, 1);
+        assert_eq!(
+            upload(narrowed_source, SourceMode::Replace),
+            (2, extractor_id)
+        );
+
+        let rtxn = db.begin_read().unwrap();
+        let active = active_schema_ast(&rtxn, scope).unwrap().unwrap();
+        assert!(!active
+            .items
+            .iter()
+            .any(|item| matches!(item, SchemaItem::Predicate(_))));
     }
 
     #[test]
