@@ -252,6 +252,25 @@ impl FileReplica {
         Ok(Self { dir })
     }
 
+    /// Open a present replica directory without creating or restoring it.
+    /// The caller retains custody of the directory for this owner's lifetime.
+    ///
+    /// # Errors
+    /// [`ReplicaError::Unavailable`] when the path is absent, is not a
+    /// directory, or cannot be read.
+    pub fn open_existing(dir: impl Into<PathBuf>) -> Result<Self, ReplicaError> {
+        let dir = dir.into();
+        let metadata = fs::symlink_metadata(&dir).map_err(|error| unavailable(&dir, &error))?;
+        if !metadata.is_dir() {
+            return Err(unavailable(
+                &dir,
+                &std::io::Error::other("replica path is not a directory"),
+            ));
+        }
+        fs::read_dir(&dir).map_err(|error| unavailable(&dir, &error))?;
+        Ok(Self { dir })
+    }
+
     /// Path of the record at `seq`. Zero-padded so a directory listing is in
     /// chain order.
     #[must_use]

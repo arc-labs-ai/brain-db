@@ -12,6 +12,8 @@
 )]
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod active_space_selection;
 pub mod aids;
 pub mod api_keys;
 pub mod attribution;
@@ -49,6 +51,10 @@ pub mod test_support;
 // Item-level re-exports surface frequently-used functions and types at the
 // crate root so callers can import them directly instead of walking the
 // per-domain directories on every import.
+#[cfg(target_os = "linux")]
+pub use active_space_selection::{
+    select_active_space, ActiveSpaceSelectionError, SelectedActiveSpace,
+};
 pub use aids::hype::{
     hype_generation_get, hype_generation_is_current, hype_generation_put, hype_has_vectors,
     hype_iter_all_vectors, hype_vector_put, hype_vectors_delete_memory, HypeGeneration,

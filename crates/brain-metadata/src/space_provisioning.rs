@@ -215,6 +215,28 @@ impl<'a, R: WriteOnceReplica> SpacePublicationContinuation<'a, R> {
         }))
     }
 
+    /// Bind an already verified publication receipt to its complete current
+    /// Active intent under this uninterrupted provisioning authority. This
+    /// produces only a control disposition; the resident still verifies data.
+    pub fn active_after_publication(
+        &self,
+        receipt: SpaceCreateReceipt,
+    ) -> Result<ActiveSpaceProvision, SpacePublicationError> {
+        let expected = CreatePlacement::new(
+            receipt.identity(),
+            receipt.request_id(),
+            receipt.request_digest(),
+            receipt.created_at_unix_nanos(),
+        );
+        let current = self.current(expected)?;
+        let SpaceProvisionOutcome::Active(active) =
+            Self::active(current, ActiveSpaceRequest::OriginalRequest)?
+        else {
+            unreachable!("active constructor returns an Active disposition")
+        };
+        Ok(active)
+    }
+
     /// Completes only the exact current pending intent. Any uncertain boundary
     /// returns no receipt. Files are never removed/replaced as recovery policy.
     /// The caller retains one uninterrupted exclusive provisioning/key authority

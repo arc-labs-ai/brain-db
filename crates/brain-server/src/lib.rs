@@ -24,6 +24,18 @@ pub mod network;
 pub mod residency;
 #[cfg(target_os = "linux")]
 pub mod shard;
+#[cfg(target_os = "linux")]
+mod space_create;
+#[cfg(target_os = "linux")]
+pub use space_create::{SpaceCreateError, SpaceCreateOwner, SpaceCreateResources};
+#[cfg(target_os = "linux")]
+mod space_create_queue;
+#[cfg(target_os = "linux")]
+pub use space_create_queue::{
+    space_create_queue, RefusedSpaceCreateJob, SpaceCreateInputError, SpaceCreateJob,
+    SpaceCreateObservation, SpaceCreateReceiver, SpaceCreateResultError, SpaceCreateSubmitError,
+    SpaceCreateSubmitter,
+};
 pub mod storage_layout;
 
 // Crate-root aliases. Each module lives in a thematic sub-module
