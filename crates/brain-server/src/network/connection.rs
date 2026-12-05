@@ -38,6 +38,7 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn, Instrument as _};
@@ -50,8 +51,9 @@ use crate::dispatch::{
 };
 use crate::shard::ShardHandle;
 use crate::subscribe::{
-    build_cancel_stream_ack_frame, build_unsubscribe_response_frame, ShardEventHub,
-    SubscriptionRegistry,
+    build_cancel_stream_ack_frame, build_unsubscribe_response_frame,
+    empty_subscription_event_frame, ShardEventHub, SubscriptionRegistry, SubscriptionSetup,
+    SubscriptionSlot,
 };
 
 // Declared as a child module here (rather than a sibling under `network`) so the
@@ -754,6 +756,9 @@ where
         limits.max_concurrent_requests.max(1) as usize
     ));
 
+    // Dropping the setup task set aborts in-flight work on connection exit.
+    let mut subscribe_setups = JoinSet::<()>::new();
+
     // The receiver loop owns the routing table. The sender stays alive for
     // the connection lifetime so the outcome receiver never sees closure.
     let (txn_outcome_tx, txn_outcome_rx) = flume::unbounded::<TxnRouteOutcome>();
@@ -762,6 +767,7 @@ where
     // caller needs for the disconnect-time txn sweep.
     macro_rules! exit {
         ($result:expr) => {{
+            subscriptions.close();
             return ($result, state.connection_id, state.opened_txn);
         }};
     }
@@ -823,6 +829,11 @@ where
                         outcome = txn_outcome_rx.recv_async() => {
                             if let Ok(outcome) = outcome {
                                 state.txn_shards.apply_outcome(outcome);
+                            }
+                        }
+                        Some(result) = subscribe_setups.join_next(), if !subscribe_setups.is_empty() => {
+                            if let Err(error) = result {
+                                warn!(panicked = error.is_panic(), "subscription setup task failed");
                             }
                         }
                         result = &mut read_frame => break result,
@@ -958,13 +969,52 @@ where
                                 );
                             }
                             Action::Subscribe(start) => {
-                                handle_subscribe_start(
-                                    start,
-                                    &subscriptions,
-                                    &frame_tx,
-                                    topology,
-                                )
-                                .await;
+                                let stream_id = start.stream_id;
+                                let admission = op_limiter.clone().try_acquire_owned()
+                                    .map_err(|_| crate::subscribe::OpError::StreamLimitExceeded)
+                                    .and_then(|permit| {
+                                        subscriptions.reserve(stream_id).map(|slot| (permit, slot))
+                                    });
+                                match admission {
+                                    Ok((permit, slot)) => {
+                                        let subscriptions = subscriptions.clone();
+                                        let tx = frame_tx.clone();
+                                        let shards = topology.shards.clone();
+                                        let mut cancel = slot.cancellation();
+                                        subscribe_setups.spawn(async move {
+                                            let reply = tokio::select! {
+                                                biased;
+                                                result = cancel.wait_for(|cancelled| *cancelled) => {
+                                                    result.ok().map(|_| empty_subscription_event_frame(stream_id))
+                                                }
+                                                result = handle_subscribe_start(
+                                                    start, slot, &subscriptions, &tx, &shards,
+                                                ) => match result {
+                                                    Ok(SubscriptionSetup::Started | SubscriptionSetup::Closed) => None,
+                                                    Ok(SubscriptionSetup::Cancelled) => {
+                                                        Some(empty_subscription_event_frame(stream_id))
+                                                    }
+                                                    Err(frame) => Some(frame),
+                                                },
+                                            };
+                                            if let Some(frame) = reply {
+                                                let _ = tx.send_async(OutgoingFrame {
+                                                    bytes: frame.encode(),
+                                                    close_after: false,
+                                                }).await;
+                                            }
+                                            drop(permit);
+                                        }.in_current_span());
+                                    }
+                                    Err(error) => {
+                                        if frame_tx.send_async(OutgoingFrame {
+                                            bytes: error.to_error_frame(stream_id).encode(),
+                                            close_after: false,
+                                        }).await.is_err() {
+                                            exit!(Ok(()));
+                                        }
+                                    }
+                                }
                             }
                             Action::CancelSubscribe(c) => {
                                 handle_cancel_subscribe(
@@ -1077,10 +1127,11 @@ fn close_error_fallback_frame(code: ErrorCode, category: ErrorCategory) -> Frame
 
 async fn handle_subscribe_start(
     start: SubscribeStart,
-    subscriptions: &Arc<SubscriptionRegistry>,
+    slot: SubscriptionSlot,
+    subscriptions: &SubscriptionRegistry,
     frame_tx: &flume::Sender<OutgoingFrame>,
-    topology: &Topology,
-) {
+    shards: &[ShardHandle],
+) -> Result<SubscriptionSetup, Frame> {
     let SubscribeStart {
         stream_id,
         req,
@@ -1089,98 +1140,42 @@ async fn handle_subscribe_start(
         namespace,
     } = start;
 
-    // Resolve the `similar_to` reference vector ONCE, here at
-    // registration — a single boundary-safe round-trip to the owning
-    // shard. The per-event filter then runs entirely network-side; it
-    // never reaches back into shard state. A missing / tombstoned /
-    // out-of-space reference is rejected with `InvalidRequest` rather
-    // than silently degrading to an all-pass filter.
-    let similarity_reference = match req.filter.similar_to {
-        Some(sim) => {
-            let Some(shard) = topology.shards.get(target_shard as usize) else {
-                let frame = error_frame(
+    let similarity_reference = if let Some(sim) = req.filter.similar_to {
+        let unavailable = || {
+            error_frame(
+                stream_id,
+                ErrorCode::ShardUnavailable,
+                "subscribe: target shard unavailable while resolving the similarity reference vector",
+            )
+        };
+        let shard = shards.get(target_shard as usize).ok_or_else(unavailable)?;
+        let reference_id = brain_core::MemoryId::from(sim.reference_memory_id);
+        let vector = shard
+            .get_memory_vector(&namespace, space, reference_id)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(|| {
+                error_frame(
                     stream_id,
-                    ErrorCode::ShardUnavailable,
-                    "subscribe: target shard unavailable",
-                );
-                let _ = frame_tx
-                    .send_async(OutgoingFrame {
-                        bytes: frame.encode(),
-                        close_after: false,
-                    })
-                    .await;
-                return;
-            };
-            let reference_id = brain_core::MemoryId::from(sim.reference_memory_id);
-            match shard
-                .get_memory_vector(&namespace, space, reference_id)
-                .await
-            {
-                Ok(Some(v)) => Some(v),
-                // A shard-unreachable error is a transient infrastructure
-                // fault, not a client input error — surface it as
-                // ShardUnavailable (retriable) so a client doesn't treat
-                // its valid reference id as permanently bad. Only a
-                // resolved-to-None (Ok(None)) is a genuine bad reference.
-                Err(_) => {
-                    let frame = error_frame(
-                        stream_id,
-                        ErrorCode::ShardUnavailable,
-                        "subscribe: target shard unavailable while resolving \
-                         the similarity reference vector",
-                    );
-                    let _ = frame_tx
-                        .send_async(OutgoingFrame {
-                            bytes: frame.encode(),
-                            close_after: false,
-                        })
-                        .await;
-                    return;
-                }
-                Ok(None) => {
-                    let frame = error_frame(
-                        stream_id,
-                        ErrorCode::InvalidArgument,
-                        "subscribe: filter.similar_to.reference_memory_id does not \
-                         resolve to a live memory in this space",
-                    );
-                    let _ = frame_tx
-                        .send_async(OutgoingFrame {
-                            bytes: frame.encode(),
-                            close_after: false,
-                        })
-                        .await;
-                    return;
-                }
-            }
-        }
-        None => None,
+                    ErrorCode::InvalidArgument,
+                    "subscribe: filter.similar_to.reference_memory_id does not resolve to a live memory in this space",
+                )
+            })?;
+        Some(vector)
+    } else {
+        None
     };
 
-    match subscriptions.start(
-        stream_id,
-        target_shard,
-        &req,
-        frame_tx.clone(),
-        similarity_reference,
-    ) {
-        Ok(_) => {
-            // Subscription established. Per-sub task is running; it
-            // will start emitting SUBSCRIBE_EVENT frames as events
-            // arrive. We don't send a synchronous opener frame
-            // (the wire protocol doesn't require one); the client
-            // observes the first event when it lands.
-        }
-        Err(e) => {
-            let frame = e.to_error_frame(stream_id);
-            let _ = frame_tx
-                .send_async(OutgoingFrame {
-                    bytes: frame.encode(),
-                    close_after: false,
-                })
-                .await;
-        }
-    }
+    subscriptions
+        .start(
+            slot,
+            target_shard,
+            &req,
+            frame_tx.clone(),
+            similarity_reference,
+        )
+        .await
+        .map_err(|error| error.to_error_frame(stream_id))
 }
 
 async fn handle_cancel_subscribe(
