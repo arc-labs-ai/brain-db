@@ -470,6 +470,37 @@ impl PinnedSpaceGeneration {
         })
     }
 
+    /// Open the private generation's lexical projection with its own file
+    /// description. The caller holds exclusive projection admission.
+    pub fn open_recall_postings(&self) -> Result<File, GenerationIoError> {
+        let derived = self
+            .directory
+            .create_child(OsStr::new(crate::layout::SPACE_DERIVED_DIR), false)?;
+        let name = OsStr::new("recall-postings.redb");
+        let file = match open_at(&derived.0, name, false) {
+            Ok(file) => {
+                regular(&file)?;
+                let reopened = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(descriptor_path(&file))?;
+                if GenerationFileIdentity::of(&regular(&reopened)?)?
+                    != GenerationFileIdentity::of(&file.metadata()?)?
+                {
+                    return Err(GenerationIoError::Changed);
+                }
+                reopened
+            }
+            Err(GenerationIoError::Missing) => {
+                let file = create_new_file(&derived, name)?;
+                derived.sync()?;
+                file
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(file)
+    }
+
     fn sync(&self, paths: &SpaceGenerationPaths) -> Result<(), GenerationIoError> {
         self.records.sync_all()?;
         self.publication.sync_all()?;

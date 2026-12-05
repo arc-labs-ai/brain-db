@@ -599,7 +599,9 @@ fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
 
         let resident = fixture.open(&published);
         let operation = resident.try_acquire(published.paths.identity()).unwrap();
-        let query = SpaceMemoryQuery::new("known term", None, NonZeroUsize::MIN, 0.0, false);
+        let vector = [0.25; brain_core::VECTOR_DIM];
+        let semantic = (resource == "row").then_some(([0; 16], &vector));
+        let query = SpaceMemoryQuery::new("known term", semantic, NonZeroUsize::MIN, 0.0, false);
         let result = operation.search_memories(
             query,
             |_| true,
@@ -612,6 +614,89 @@ fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
             Err(ResidentSpaceRecordsError::SearchBudget { resource: actual, .. }) if actual == resource
         ));
     }
+}
+
+#[test]
+fn generation_postings_survive_reopen_and_refresh_when_source_changes() {
+    use brain_planner::executor::SpaceMemoryQuery;
+    use std::cell::Cell;
+    use std::num::NonZeroUsize;
+
+    let fixture = Fixture::new();
+    let space = fixture.publish(2);
+    let (db, pin) = fixture.pin(&space).open_clean_pinned(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    {
+        let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
+        for slot in 1..=4097 {
+            let id = MemoryId::pack(LOCAL_NAMESPACE, slot, 1);
+            let mut row = resident_memory_row(&space, id, 20);
+            row.text_size = 0;
+            table.insert(id.to_be_bytes(), &row).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    drop(db);
+    drop(pin);
+
+    let first = MemoryId::pack(LOCAL_NAMESPACE, 4098, 1);
+    let other = MemoryId::pack(LOCAL_NAMESPACE, 4099, 1);
+    let key = || brain_metadata::InMemoryEntityKeys::new([8; 32]);
+    put_generation_content(
+        &fixture,
+        &space,
+        &key(),
+        first,
+        None,
+        Some("orchard apple"),
+        None,
+    );
+    put_generation_content(
+        &fixture,
+        &space,
+        &key(),
+        other,
+        None,
+        Some("ocean pearl"),
+        None,
+    );
+    let search = |expected, requested_keys| {
+        let resident = fixture.open(&space);
+        let op = resident.try_acquire(space.paths.identity()).unwrap();
+        let calls = Cell::new(0);
+        let query =
+            SpaceMemoryQuery::new("orchard", None, NonZeroUsize::new(4).unwrap(), 0.0, false);
+        let hits = op
+            .search_memories(
+                query,
+                |_| true,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(key())
+                },
+            )
+            .unwrap();
+        let ids: Vec<_> = hits
+            .into_iter()
+            .map(|hit| hit.into_parts().0.memory_id())
+            .collect();
+        assert_eq!(ids, expected);
+        assert_eq!(calls.get(), requested_keys);
+    };
+    search(vec![first], 2);
+    search(vec![first], 1);
+    let added = MemoryId::pack(LOCAL_NAMESPACE, 4100, 1);
+    put_generation_content(
+        &fixture,
+        &space,
+        &key(),
+        added,
+        None,
+        Some("orchard pear"),
+        None,
+    );
+    search(vec![first, added], 2);
+    search(vec![first, added], 1);
 }
 
 #[test]
