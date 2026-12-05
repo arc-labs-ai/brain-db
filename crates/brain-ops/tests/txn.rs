@@ -1865,3 +1865,122 @@ fn txn_forget_counts_buffered_inline_edges() {
         assert_eq!(response.edges_removed, 1);
     })
 }
+
+#[test]
+fn txn_forget_edge_count_follows_commit_phase_order() {
+    use brain_core::{EdgeKindRef, NodeRef};
+    use brain_metadata::tables::edge::{zero_disambiguator, EdgeKey, EDGES_TABLE};
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+
+    run_in_glommio(|| async {
+        for (case, kind, seed, expect_forget) in [
+            ("reverse unlink", EdgeKindWire::SimilarTo, false, Some(0)),
+            ("reverse relink", EdgeKindWire::SimilarTo, true, Some(0)),
+            (
+                "reverse relink without forget",
+                EdgeKindWire::SimilarTo,
+                true,
+                None,
+            ),
+            ("directed relink", EdgeKindWire::Caused, true, Some(0)),
+            (
+                "link without unlink",
+                EdgeKindWire::SimilarTo,
+                false,
+                Some(2),
+            ),
+            (
+                "unlink before first link",
+                EdgeKindWire::SimilarTo,
+                false,
+                Some(0),
+            ),
+        ] {
+            let fix = build_fixture();
+            let a = encode(&fix, [1; 16], "edge source", None).await;
+            let b = encode(&fix, [2; 16], "edge target", None).await;
+            let txn = [3; 16];
+            let caller = brain_ops::RequestCaller::for_tests;
+            let send = |body| dispatch(body, caller(), &fix.ctx);
+            let link =
+                |from, to, id, txn| RequestBody::Link(link_req(from, to, kind, 1.0, [id; 16], txn));
+            let unlink =
+                |from, to, id| RequestBody::Unlink(unlink_req(from, to, kind, [id; 16], Some(txn)));
+
+            if seed {
+                send(link(a, b, 4, None)).await.unwrap();
+            }
+            begin(&fix, txn, 60).await;
+            match case {
+                "reverse unlink" => {
+                    send(link(a, b, 5, Some(txn))).await.unwrap();
+                    assert!(unwrap_unlink(send(unlink(b, a, 6)).await.unwrap()).removed);
+                }
+                "link without unlink" => {
+                    send(link(a, b, 5, Some(txn))).await.unwrap();
+                }
+                _ => {
+                    assert_eq!(
+                        unwrap_unlink(send(unlink(a, b, 6)).await.unwrap()).removed,
+                        seed,
+                        "{case}"
+                    );
+                    let (from, to) = if brain_core::EdgeKind::from(kind).is_symmetric() {
+                        (b, a)
+                    } else {
+                        (a, b)
+                    };
+                    send(link(from, to, 5, Some(txn))).await.unwrap();
+                }
+            }
+
+            if let Some(count) = expect_forget {
+                let first = dispatch_forget(&fix, forget_req(a, [7; 16], Some(txn)))
+                    .await
+                    .unwrap();
+                assert!(!first.was_already_forgotten, "{case}");
+                assert_eq!(first.edges_removed, count, "{case}");
+                let retry = dispatch_forget(&fix, forget_req(a, [7; 16], Some(txn)))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    ResponseBody::Forget(first).encode(),
+                    ResponseBody::Forget(retry).encode(),
+                    "{case}"
+                );
+            }
+            commit(&fix, txn).await;
+
+            let store = brain_ops::test_support::store_of_memory(&fix.ctx, a.into());
+            let rtxn = store.read_txn().unwrap();
+            let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+            assert_eq!(
+                memories
+                    .get(brain_core::MemoryId::from(a).to_be_bytes())
+                    .unwrap()
+                    .unwrap()
+                    .value()
+                    .is_active(),
+                expect_forget.is_none(),
+                "{case}"
+            );
+            let edges = rtxn.open_table(EDGES_TABLE).unwrap();
+            for (from, to) in [(a, b), (b, a)] {
+                let key = EdgeKey {
+                    from: NodeRef::Memory(from.into()),
+                    kind: EdgeKindRef::Builtin(kind.into()),
+                    to: NodeRef::Memory(to.into()),
+                    disambiguator: zero_disambiguator(),
+                }
+                .encode();
+                // Soft Forget tombstones the memory at commit. Physical edge cleanup
+                // runs as a separate job.
+                assert_eq!(
+                    edges.get(key.as_slice()).unwrap().is_some(),
+                    expect_forget == Some(2),
+                    "{case}: {from} -> {to}"
+                );
+            }
+        }
+    })
+}

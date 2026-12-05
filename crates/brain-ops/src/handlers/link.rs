@@ -199,8 +199,8 @@ pub async fn handle_unlink(
     // guard is, so an edge the caller does not own reports `removed: false`
     // — the answer an absent edge gets — and the flag is never an existence
     // oracle over another tenant's graph.
-    let removed =
-        caller_owns_endpoints(ctx, source, target)? && peek_edge_exists(ctx, source, target, kind)?;
+    let removed = committed_endpoint_ownership(ctx, source, target)? == [true, true]
+        && peek_edge_exists(ctx, source, target, kind)?;
 
     let phase = Phase::Unlink {
         from: NodeRef::Memory(source),
@@ -221,17 +221,17 @@ pub async fn handle_unlink(
     })
 }
 
-/// `true` when the caller's `(namespace, space)` owns the memory rows behind
-/// both edge endpoints. An endpoint that is missing, or owned by another
+/// Whether the caller's `(namespace, space)` owns each committed endpoint.
+/// An endpoint that is missing, or owned by another
 /// tenant, answers `false` — the same answer, so a caller learns nothing
 /// about ids outside its own scope. UNLINK uses this to decide whether the
 /// edge is its to report on at all; the apply layer re-asks inside the write
 /// txn as the authoritative guard.
-fn caller_owns_endpoints(
+fn committed_endpoint_ownership(
     ctx: &OpsContext,
     source: MemoryId,
     target: MemoryId,
-) -> Result<bool, OpError> {
+) -> Result<[bool; 2], OpError> {
     let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
@@ -250,7 +250,7 @@ fn caller_owns_endpoints(
             .map(|g| g.value())
             .is_some_and(|m| caller.owns(m.namespace_id, m.space_id_bytes))
     };
-    Ok(owned(source) && owned(target))
+    Ok([owned(source), owned(target)])
 }
 
 /// Read EDGES_TABLE for the (source, kind, target) tuple. Returns
@@ -395,32 +395,13 @@ async fn handle_link_in_txn(
         }
         .encode();
         let committed_has = table.get(key.as_slice()).ok().flatten().is_some();
-        let key_triple = (source, kind, target);
-        let pending_has = ctx
-            .txn_store
+        ctx.txn_store
             .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-                Ok(buf
-                    .links
-                    .iter()
-                    .any(|l| (l.source, l.kind, l.target) == key_triple)
-                    || buf.encodes.iter().any(|e| {
-                        e.memory_id == source
-                            && e.edges
-                                .iter()
-                                .any(|edge| edge.target == target && edge.kind == kind)
-                    }))
-            })
-            .unwrap_or(false);
-        // Also consider pending unlinks — if the canonical triple is
-        // queued for removal, the next LINK is treated as a fresh
-        // create (not an overwrite) unless the unlink is removed.
-        let pending_unlinked = ctx
-            .txn_store
-            .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-                Ok(buf.unlinked_edges.contains(&key_triple))
-            })
-            .unwrap_or(false);
-        (committed_has || pending_has) && !pending_unlinked
+                Ok(
+                    (committed_has || buf.has_pending_edge(source, kind, target))
+                        && !buf.edge_is_unlinked(source, kind, target),
+                )
+            })?
     };
 
     let created_at = now_unix_nanos();
@@ -437,8 +418,6 @@ async fn handle_link_in_txn(
     ctx.txn_store
         .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
             buf.links.push(buffered);
-            // If this LINK undoes a pending UNLINK, drop the unlink mark.
-            buf.unlinked_edges.remove(&(source, kind, target));
             buf.request_hashes.insert(req.request_id, request_hash);
             buf.request_id_cache.insert(
                 req.request_id,
@@ -528,8 +507,11 @@ async fn handle_unlink_in_txn(
     // already queued for unlink. A committed edge counts only when the
     // caller owns both endpoints, so the preview answers for a foreign
     // edge exactly as it answers for an absent one.
-    let key_triple = (source, kind, target);
-    let committed_has = caller_owns_endpoints(ctx, source, target)? && {
+    // When the caller owns both endpoints through committed memories or buffered ENCODEs,
+    // UNLINK marks the edge identity even if the edge is absent, so Forget excludes a later
+    // LINK of that identity from its removal count and the transaction lens hides it.
+    let ownership = committed_endpoint_ownership(ctx, source, target)?;
+    let committed_has = ownership == [true, true] && {
         let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
@@ -547,28 +529,6 @@ async fn handle_unlink_in_txn(
         .encode();
         table.get(key.as_slice()).ok().flatten().is_some()
     };
-    let pending_has = ctx
-        .txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            Ok(buf
-                .links
-                .iter()
-                .any(|l| (l.source, l.kind, l.target) == key_triple)
-                || buf.encodes.iter().any(|e| {
-                    e.memory_id == source
-                        && e.edges
-                            .iter()
-                            .any(|edge| edge.target == target && edge.kind == kind)
-                }))
-        })?;
-    let already_unlinked = ctx
-        .txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            Ok(buf.unlinked_edges.contains(&key_triple))
-        })?;
-
-    let removed = (committed_has || pending_has) && !already_unlinked;
-
     let created_at = now_unix_nanos();
     let buffered = BufferedUnlink {
         source,
@@ -579,11 +539,18 @@ async fn handle_unlink_in_txn(
         created_at_unix_nanos: created_at,
         space_id: ctx.executor.caller_space,
     };
-    ctx.txn_store
+    let removed = ctx
+        .txn_store
         .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
+            let removed = (committed_has || buf.has_pending_edge(source, kind, target))
+                && !buf.edge_is_unlinked(source, kind, target);
+            let owns_endpoints = [source, target]
+                .into_iter()
+                .zip(ownership)
+                .all(|(id, owned)| owned || buf.encodes_memory_in(id, ctx.executor.caller_space));
             buf.unlinks.push(buffered);
-            if removed {
-                buf.unlinked_edges.insert(key_triple);
+            if owns_endpoints {
+                buf.mark_edge_unlinked(source, kind, target);
             }
             buf.request_hashes.insert(req.request_id, request_hash);
             buf.request_id_cache.insert(
@@ -595,7 +562,7 @@ async fn handle_unlink_in_txn(
                     removed,
                 },
             );
-            Ok(())
+            Ok(removed)
         })?;
 
     Ok(UnlinkResponse {

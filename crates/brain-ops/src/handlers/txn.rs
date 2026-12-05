@@ -249,7 +249,7 @@ pub struct TxnBuffer {
     pub unlinks: Vec<BufferedUnlink>,
     /// For RECALL/PLAN/REASON lensing.
     pub tombstoned: HashSet<MemoryId>,
-    /// Edges the txn has unlinked (canonical triple).
+    /// Edge rows scheduled for unlink, including symmetric mirrors.
     pub unlinked_edges: HashSet<(MemoryId, EdgeKind, MemoryId)>,
     /// For intra-txn replay.
     pub request_id_cache: HashMap<[u8; 16], BufferedReplay>,
@@ -338,9 +338,45 @@ impl TxnBuffer {
         edges
     }
 
+    /// Checks whether a buffered LINK or an inline ENCODE edge matches either orientation
+    /// for a symmetric kind or the exact (source, kind, target) triple for a directed kind.
+    pub fn has_pending_edge(&self, source: MemoryId, kind: EdgeKind, target: MemoryId) -> bool {
+        let matches = |from, edge_kind, to| {
+            edge_kind == kind
+                && ((from == source && to == target)
+                    || (kind.is_symmetric() && from == target && to == source))
+        };
+        self.links
+            .iter()
+            .any(|link| matches(link.source, link.kind, link.target))
+            || self.encodes.iter().any(|encode| {
+                encode
+                    .edges
+                    .iter()
+                    .any(|edge| matches(encode.memory_id, edge.kind, edge.target))
+            })
+    }
+
+    /// Marks both orientations for a symmetric kind or the exact (source, kind, target)
+    /// triple for a directed kind. The mark survives later LINKs because commit applies
+    /// every UNLINK after every LINK.
+    pub fn mark_edge_unlinked(&mut self, source: MemoryId, kind: EdgeKind, target: MemoryId) {
+        self.unlinked_edges.insert((source, kind, target));
+        if kind.is_symmetric() {
+            self.unlinked_edges.insert((target, kind, source));
+        }
+    }
+
     pub fn edge_is_unlinked(&self, source: MemoryId, kind: EdgeKind, target: MemoryId) -> bool {
         self.unlinked_edges.contains(&(source, kind, target))
             || (kind.is_symmetric() && self.unlinked_edges.contains(&(target, kind, source)))
+    }
+
+    /// Checks whether this transaction has buffered an ENCODE for the memory in the given space.
+    pub fn encodes_memory_in(&self, id: MemoryId, space: brain_core::SpaceId) -> bool {
+        self.encodes
+            .iter()
+            .any(|encode| encode.memory_id == id && encode.space_id == space)
     }
 
     /// Reject a buffer mutation that would push past the per-transaction
