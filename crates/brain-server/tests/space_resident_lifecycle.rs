@@ -4,13 +4,16 @@ use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+use brain_core::{
+    MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId, TrustTier, MAX_SLOT_INDEX,
+};
 use brain_crypto::{
     generate_kek, GenerationKeystore, KeyRing, Keystore, KeystoreError, LogSigner, MemoryReplica,
 };
 use brain_metadata::{
     select_active_space,
     tables::memory::{flags as memory_flags, MemoryMetadata, MEMORIES_TABLE},
+    tables::slot_version::{retire_slot, SlotVersionError, SLOT_VERSIONS_TABLE},
     tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE},
     ActiveSpaceProvision, ActiveSpaceSelectionError, GenerationKeyError, GenerationKeyScope,
     GenerationKeySnapshot, GenerationKeyState, GenerationRootKeys, MemoryPayloadError, MetadataDb,
@@ -29,6 +32,11 @@ use brain_protocol::{SpaceCreateRequest, SpaceCreateResponse};
 use brain_server::{
     space_create_queue, SpaceCreateError, SpaceCreateInputError, SpaceCreateJob, SpaceCreateOwner,
     SpaceCreateResources, SpaceCreateResultError, SpaceCreateSubmitError,
+};
+use brain_storage::recovery::MetadataSinkError;
+use brain_storage::wal::{
+    payload::{EncodePayload, SpaceEncodePayload},
+    Lsn,
 };
 use brain_storage::{
     publish_space_generation, GenerationIoError, NamespaceCatalog, NewSpaceStage,
@@ -147,7 +155,7 @@ impl Fixture {
         }
     }
 
-    fn publish(&self, number: u8) -> Published {
+    fn publish_fresh(&self, number: u8) -> Published {
         let namespace = self
             .catalog
             .lookup(NamespaceId::from(LOCAL_NAMESPACE))
@@ -197,10 +205,23 @@ impl Fixture {
         drop(staged);
         drop(publish_space_generation(&paths, file).unwrap());
         let active = placements.activate(prepared).unwrap();
+        let expected = SpaceMetadata::new(
+            u64::from(number),
+            format!("fixture-{number}"),
+            Some(vec![number; 17]),
+        );
+        Published {
+            paths,
+            active,
+            expected,
+        }
+    }
+
+    fn publish(&self, number: u8) -> Published {
+        let mut published = self.publish_fresh(number);
+        let identity = published.paths.identity();
         // Real serving changes after the original registration and publication.
-        let pin =
-            PublishedSpaceRecords::pin(&paths, active, self.snapshot(identity, false)).unwrap();
-        let db = pin.open_clean(cache()).unwrap();
+        let db = self.pin(&published).open_clean(cache()).unwrap();
         let mut expected = SpaceMetadata::new(
             u64::from(number),
             format!("updated-{number}"),
@@ -229,11 +250,8 @@ impl Fixture {
         }
         txn.commit().unwrap();
         drop(db);
-        Published {
-            paths,
-            active,
-            expected,
-        }
+        published.expected = expected;
+        published
     }
 
     fn pin(&self, published: &Published) -> PublishedSpaceRecords {
@@ -496,6 +514,95 @@ fn populate_resident_memories(
     drop(db);
 }
 
+#[test]
+fn resident_memory_allocation_checks_occupancy_in_the_exact_sibling() {
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let sibling = fixture.publish_fresh(4);
+    let occupied = MemoryId::pack(LOCAL_NAMESPACE, MAX_SLOT_INDEX, 7);
+    let row = resident_memory_row(&published, occupied, 13);
+    populate_resident_memories(&fixture, &published, &[(occupied, row.clone())]);
+
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(published.paths.identity()).unwrap();
+    let sibling_resident = fixture.open(&sibling);
+    let sibling_operation = sibling_resident
+        .try_acquire(sibling.paths.identity())
+        .unwrap();
+    assert!(matches!(
+        operation.memory_id_for_slot(MAX_SLOT_INDEX),
+        Err(ResidentSpaceRecordsError::SlotVersion(SlotVersionError::SlotOccupied {
+            namespace: LOCAL_NAMESPACE,
+            slot: MAX_SLOT_INDEX,
+            occupant,
+        })) if occupant == occupied.to_be_bytes()
+    ));
+    let sibling_candidate = sibling_operation
+        .memory_id_for_slot(MAX_SLOT_INDEX)
+        .unwrap();
+    assert_eq!(
+        sibling_candidate,
+        MemoryId::pack(LOCAL_NAMESPACE, MAX_SLOT_INDEX, 1)
+    );
+    assert_eq!(
+        operation
+            .memory_get(occupied)
+            .unwrap()
+            .unwrap()
+            .embedding_model_fp,
+        row.embedding_model_fp
+    );
+    assert!(sibling_operation
+        .memory_get(sibling_candidate)
+        .unwrap()
+        .is_none());
+    for owner in [&operation, &sibling_operation] {
+        assert_eq!(owner.encode_receipt(RESIDENT_ENCODE_REQUEST).unwrap(), None);
+    }
+}
+
+#[test]
+fn resident_memory_allocation_checks_width_and_retired_and_invalid_versions() {
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let retired = 11;
+    let invalid_version = 12;
+    {
+        let db = fixture.pin(&published).open_clean(cache()).unwrap();
+        let txn = db.write_txn().unwrap();
+        {
+            let mut versions = txn.open_table(SLOT_VERSIONS_TABLE).unwrap();
+            assert_eq!(retire_slot(&mut versions, retired, 6).unwrap(), 7);
+            versions.insert(invalid_version, 0).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(published.paths.identity()).unwrap();
+    let first = operation.memory_id_for_slot(0).unwrap();
+    let next = operation.memory_id_for_slot(retired).unwrap();
+    assert_eq!(first, MemoryId::pack(LOCAL_NAMESPACE, 0, 1));
+    assert_eq!(next, MemoryId::pack(LOCAL_NAMESPACE, retired, 7));
+    assert_eq!(next.reserved(), 0);
+    assert_eq!(operation.memory_id_for_slot(retired).unwrap(), next);
+    let oversized = MAX_SLOT_INDEX + 1;
+    assert!(matches!(
+        operation.memory_id_for_slot(oversized),
+        Err(ResidentSpaceRecordsError::SlotOutOfRange { slot }) if slot == oversized
+    ));
+    assert!(matches!(
+        operation.memory_id_for_slot(invalid_version),
+        Err(ResidentSpaceRecordsError::ZeroSlotVersion { slot }) if slot == invalid_version
+    ));
+    assert!(operation.memory_get(first).unwrap().is_none());
+    assert!(operation.memory_get(next).unwrap().is_none());
+    assert_eq!(
+        operation.encode_receipt(RESIDENT_ENCODE_REQUEST).unwrap(),
+        None
+    );
+}
+
 fn generation_payload_keys(
     fixture: &Fixture,
     published: &Published,
@@ -525,6 +632,203 @@ fn generation_payload_keys(
         keys.mint_subject(subject).unwrap();
     }
     keys
+}
+
+const RESIDENT_ENCODE_REQUEST: RequestId = RequestId(Uuid::from_bytes([41; 16]));
+const RESIDENT_ENCODE_VECTOR: [f32; brain_core::VECTOR_DIM] = [0.25; brain_core::VECTOR_DIM];
+
+fn resident_encode_payload(
+    identity: SpaceIdentity,
+    memory_id: MemoryId,
+    keys: &dyn SubjectDataKeys,
+    text: &str,
+    request_hash: [u8; 32],
+) -> SpaceEncodePayload {
+    let space_id = identity.space();
+    let namespace_id = memory_id.namespace();
+    let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
+        Some(keys),
+        brain_metadata::RowScope::new(namespace_id, space_id),
+        memory_id,
+        None,
+        text,
+        &RESIDENT_ENCODE_VECTOR,
+    )
+    .unwrap();
+    SpaceEncodePayload::new(
+        identity,
+        RESIDENT_ENCODE_REQUEST,
+        EncodePayload {
+            memory_id,
+            request_id: RequestId::from([42; 16]),
+            space_id,
+            namespace_id,
+            session_id: SessionId(2),
+            kind: MemoryKind::Episodic,
+            salience_initial: 0.5,
+            embedding_model_fp: [6; 16],
+            sealed_text: sealed.sealed_text,
+            text_len: sealed.text_len,
+            sealed_vector: sealed.sealed_vector,
+            vector_dims: sealed.vector_dims,
+            edges: Vec::new(),
+            request_hash,
+            response_payload: Vec::new(),
+            deduplicate: false,
+            content_hash: None,
+            occurred_at_unix_nanos: Some(200),
+            created_at_unix_nanos: 300,
+            subject: None,
+            tier: TrustTier::Observed as u8,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn resident_encode_commits_exact_row_and_reopens_original_receipt() {
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let sibling = fixture.publish_fresh(4);
+    let identity = published.paths.identity();
+    let sibling_identity = sibling.paths.identity();
+    let memory = MemoryId::pack(LOCAL_NAMESPACE, 0, 1);
+    let keys = generation_payload_keys(&fixture, &published, "source-payload", true, None);
+    let sibling_keys = generation_payload_keys(&fixture, &sibling, "sibling-payload", true, None);
+    let payload = resident_encode_payload(identity, memory, &keys, "original café", [20; 32]);
+    let sibling_payload =
+        resident_encode_payload(sibling_identity, memory, &sibling_keys, "sibling", [21; 32]);
+
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    assert_eq!(
+        operation.encode_receipt(RESIDENT_ENCODE_REQUEST).unwrap(),
+        None
+    );
+    let receipt = operation
+        .commit_encode(published.active, Lsn(11), &payload, &keys)
+        .unwrap();
+    assert_eq!(receipt.identity(), identity);
+    assert_eq!(receipt.namespace(), memory.namespace());
+    assert_eq!(receipt.memory_id(), memory);
+    assert_eq!(receipt.request_id(), RESIDENT_ENCODE_REQUEST);
+    assert_eq!(receipt.request_digest(), &[20; 32]);
+    assert_eq!(receipt.operation_time_unix_nanos(), 300);
+    assert_eq!(receipt.lsn(), Lsn(11));
+    assert_eq!(
+        operation.encode_receipt(RESIDENT_ENCODE_REQUEST).unwrap(),
+        Some(receipt)
+    );
+    let (row, text, vector) = operation
+        .memory_content_get(memory, &keys)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.encoded_at_lsn, 11);
+    assert_eq!(text.as_deref(), Some("original café"));
+    assert_eq!(vector, Some(RESIDENT_ENCODE_VECTOR));
+
+    let sibling_resident = fixture.open(&sibling);
+    let sibling_operation = sibling_resident.try_acquire(sibling_identity).unwrap();
+    assert_eq!(
+        sibling_operation
+            .encode_receipt(RESIDENT_ENCODE_REQUEST)
+            .unwrap(),
+        None
+    );
+    assert!(sibling_operation.memory_get(memory).unwrap().is_none());
+    let sibling_receipt = sibling_operation
+        .commit_encode(sibling.active, Lsn(12), &sibling_payload, &sibling_keys)
+        .unwrap();
+    assert_ne!(sibling_receipt, receipt);
+    assert_eq!(
+        operation.encode_receipt(RESIDENT_ENCODE_REQUEST).unwrap(),
+        Some(receipt)
+    );
+
+    drop(operation);
+    assert!(resident.begin_close().try_close().is_ok());
+    let reopened = fixture.open(&published);
+    let operation = reopened.try_acquire(identity).unwrap();
+    assert_eq!(
+        operation.encode_receipt(RESIDENT_ENCODE_REQUEST).unwrap(),
+        Some(receipt)
+    );
+    assert_eq!(
+        operation
+            .commit_encode(published.active, Lsn(11), &payload, &keys)
+            .unwrap(),
+        receipt
+    );
+    let conflicting = resident_encode_payload(identity, memory, &keys, "other text", [22; 32]);
+    assert!(matches!(
+        operation.commit_encode(published.active, Lsn(11), &conflicting, &keys),
+        Err(ResidentSpaceRecordsError::EncodeCommit(
+            MetadataSinkError::Corruption(_)
+        )),
+    ));
+    assert_eq!(
+        operation.encode_receipt(RESIDENT_ENCODE_REQUEST).unwrap(),
+        Some(receipt)
+    );
+    assert_eq!(operation.registry_read().unwrap().unwrap().memory_count, 1);
+    assert_eq!(
+        sibling_operation
+            .encode_receipt(RESIDENT_ENCODE_REQUEST)
+            .unwrap(),
+        Some(sibling_receipt)
+    );
+    assert_eq!(
+        sibling_operation
+            .registry_read()
+            .unwrap()
+            .unwrap()
+            .memory_count,
+        1
+    );
+}
+
+#[test]
+fn resident_encode_refuses_foreign_generation_namespace_and_placement() {
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let sibling = fixture.publish_fresh(4);
+    let identity = published.paths.identity();
+    let older = SpaceIdentity::new(
+        identity.namespace(),
+        identity.space(),
+        Uuid::from_bytes([51; 16]),
+    )
+    .unwrap();
+    let keys = generation_payload_keys(&fixture, &published, "refusal-payload", true, None);
+    let memory = MemoryId::pack(LOCAL_NAMESPACE, 0, 1);
+    let foreign_memory = MemoryId::pack(LOCAL_NAMESPACE + 1, 0, 1);
+    let older_payload = resident_encode_payload(older, memory, &keys, "other generation", [20; 32]);
+    let wrong_namespace =
+        resident_encode_payload(identity, foreign_memory, &keys, "other namespace", [21; 32]);
+    let payload = resident_encode_payload(identity, memory, &keys, "exact generation", [22; 32]);
+
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    for (active, rejected) in [
+        (published.active, &older_payload),
+        (published.active, &wrong_namespace),
+        (sibling.active, &payload),
+    ] {
+        assert!(matches!(
+            operation.commit_encode(active, Lsn(11), rejected, &keys),
+            Err(ResidentSpaceRecordsError::EncodeCommit(
+                MetadataSinkError::ScopeMismatch(_)
+            )),
+        ));
+        assert_eq!(
+            operation.encode_receipt(RESIDENT_ENCODE_REQUEST).unwrap(),
+            None
+        );
+        assert!(operation.memory_get(memory).unwrap().is_none());
+        assert!(operation.memory_get(foreign_memory).unwrap().is_none());
+        assert_eq!(operation.registry_read().unwrap().unwrap().memory_count, 0);
+    }
+    assert_eq!(fs::read_dir(published.paths.vectors()).unwrap().count(), 0);
 }
 
 fn put_generation_content(

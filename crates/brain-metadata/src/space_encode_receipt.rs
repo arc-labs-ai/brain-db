@@ -1,8 +1,10 @@
-//! Durable success facts for a native memory insert, stored with its memory row.
+//! Immutable native ENCODE outcomes bound to one exact generation and request.
 
+use std::num::NonZeroU64;
 use std::ops::Range;
 
-use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId};
+use brain_storage::wal::payload::{SpaceEncodeEffects, SpaceEncodePayload};
 use brain_storage::{wal::Lsn, NamespaceUuid, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
@@ -16,12 +18,20 @@ const LOCAL_NAMESPACE: Range<usize> = 52..56;
 const REQUEST_ID: Range<usize> = 56..72;
 const DIGEST: Range<usize> = 72..104;
 const OPERATION_TIME: Range<usize> = 104..112;
-const LSN: Range<usize> = 112..120;
+const SOURCE_LSN: Range<usize> = 112..120;
 const MEMORY_ID: Range<usize> = 120..136;
-const ENCODED_LENGTH: usize = MEMORY_ID.end;
+const SESSION: Range<usize> = 136..144;
+const KIND: usize = 144;
+const SALIENCE: Range<usize> = 145..149;
+const MODEL: Range<usize> = 149..165;
+const EFFECTS: Range<usize> = 165..167;
+const OUTCOME: usize = EFFECTS.end;
+const ENCODED_LENGTH: usize = OUTCOME + 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceEncodeReceiptError {
+    #[error("space ENCODE insert receipts require no inline edges or opaque response")]
+    UnsupportedReplyBody,
     #[error("space ENCODE receipts require a user namespace")]
     SystemNamespace,
     #[error("space ENCODE receipt memory belongs to another local namespace")]
@@ -44,10 +54,206 @@ pub enum SpaceEncodeReceiptError {
     Table(#[from] redb::TableError),
     #[error("space ENCODE receipt storage: {0}")]
     Storage(#[from] redb::StorageError),
+    #[error("content-hit transaction: {0}")]
+    Transaction(#[from] redb::TransactionError),
+    #[error("content-hit durability: {0}")]
+    Durability(#[from] redb::SetDurabilityError),
+    #[error("content-hit commit requires reconciliation: {0}")]
+    Commit(#[from] redb::CommitError),
+    #[error("content-hit owner admission: {0}")]
+    Owner(#[from] brain_storage::recovery::MetadataSinkError),
+    #[error("content-hit dedup key: {0}")]
+    DedupKey(#[from] crate::tables::fingerprint::DedupKeyError),
+    #[error("content-hit index and authoritative memory disagree")]
+    InvalidDedupEvidence,
 }
 
-/// Immutable success facts. The caller commits them together with the memory
-/// row and acknowledges only after that transaction succeeds.
+/// An authenticated query against one selected physical generation.
+#[derive(Clone, Copy, Debug)]
+pub struct ContentHitRequest {
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request_id: RequestId,
+    request_digest: [u8; 32],
+    content_hash: [u8; 32],
+    session_id: SessionId,
+    subject: Option<crate::tables::memory::MemorySubject>,
+}
+
+impl ContentHitRequest {
+    pub fn new(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        request_id: RequestId,
+        request_digest: [u8; 32],
+        content_hash: [u8; 32],
+        session_id: SessionId,
+        subject: Option<crate::tables::memory::MemorySubject>,
+    ) -> Result<Self, SpaceEncodeReceiptError> {
+        if namespace.is_system() {
+            return Err(SpaceEncodeReceiptError::SystemNamespace);
+        }
+        if request_digest == [0; 32] {
+            return Err(SpaceEncodeReceiptError::MissingRequestDigest);
+        }
+        Ok(Self {
+            identity,
+            namespace,
+            request_id,
+            request_digest,
+            content_hash,
+            session_id,
+            subject,
+        })
+    }
+    pub fn require_owner(
+        &self,
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+    ) -> Result<(), SpaceEncodeReceiptError> {
+        if self.identity != identity || self.namespace != namespace {
+            return Err(SpaceEncodeReceiptError::WrongOwner);
+        }
+        Ok(())
+    }
+}
+
+/// The transaction owner commits only a newly inserted request binding.
+pub enum ContentHitBinding {
+    Existing(SpaceEncodeReceipt),
+    Inserted(SpaceEncodeReceipt),
+    Miss,
+}
+
+/// Resolve the content and bind its original acknowledgment in this transaction.
+pub fn bind_content_hit_in_txn(
+    txn: &WriteTransaction,
+    request: &ContentHitRequest,
+    has_active_schema: bool,
+    keys: Option<&dyn crate::tables::entity_mention::SubjectDataKeys>,
+) -> Result<ContentHitBinding, SpaceEncodeReceiptError> {
+    use crate::tables::{fingerprint as fp, memory::MEMORIES_TABLE};
+    let key: [u8; 16] = request.request_id.into();
+    let stored = {
+        let table = txn.open_table(RECEIPTS)?;
+        let value = table.get(&key)?;
+        value
+            .map(|value| {
+                check_stored_receipt(
+                    value.value(),
+                    request.identity,
+                    request.namespace,
+                    request.request_id,
+                )
+            })
+            .transpose()?
+    };
+    if let Some(receipt) = stored {
+        if receipt.request_digest != request.request_digest {
+            return Err(SpaceEncodeReceiptError::Conflict);
+        }
+        return Ok(ContentHitBinding::Existing(receipt));
+    }
+    let subject = request.subject.map(|subject| subject.subject());
+    let fingerprints = txn.open_table(fp::FINGERPRINTS_TABLE)?;
+    let mac = match fp::dedup_mac_in_write(
+        txn,
+        keys,
+        request.namespace.raw(),
+        request.identity.space(),
+        subject,
+    )? {
+        Some(mac) => mac,
+        None => {
+            let (low, high) = fp::partition_bounds(request.identity.space(), subject);
+            if fingerprints
+                .range(low..=high)?
+                .next()
+                .transpose()?
+                .is_some()
+            {
+                return Err(SpaceEncodeReceiptError::InvalidDedupEvidence);
+            }
+            return Ok(ContentHitBinding::Miss);
+        }
+    };
+    let digest = mac.digest(&request.content_hash);
+    let lookup = fp::fingerprint_key(request.identity.space(), subject, &digest);
+    let Some(entry) = fingerprints.get(&lookup)? else {
+        return Ok(ContentHitBinding::Miss);
+    };
+    let memory_id = entry.value().memory_id();
+    let memories = txn.open_table(MEMORIES_TABLE)?;
+    let row = memories
+        .get(memory_id.to_be_bytes())?
+        .ok_or(SpaceEncodeReceiptError::InvalidDedupEvidence)?
+        .value();
+    if memory_id.namespace() != request.namespace
+        || memory_id.version() == 0
+        || memory_id.reserved() != 0
+        || row.memory_id_bytes != memory_id.to_be_bytes()
+        || row.namespace_id != request.namespace.raw()
+        || row.space_id_bytes != *request.identity.space().0.as_bytes()
+        || row.subject_bytes != subject.map(|subject| subject.to_bytes())
+        || row.slot_id != memory_id.slot()
+        || row.slot_version != memory_id.version()
+        || !row.is_active()
+        || row.content_hash != Some(digest)
+        || row.encoded_at_lsn == 0
+    {
+        return Err(SpaceEncodeReceiptError::InvalidDedupEvidence);
+    }
+    let receipt = SpaceEncodeReceipt {
+        identity: request.identity,
+        namespace: request.namespace,
+        request_id: request.request_id,
+        request_digest: request.request_digest,
+        operation_time_unix_nanos: 0,
+        outcome: ReceiptOutcome::content_hit(Lsn(row.encoded_at_lsn), has_active_schema)?,
+        memory_id,
+        session_id: request.session_id,
+        kind: MemoryKind::Episodic,
+        salience_bits: 0.5f32.to_bits(),
+        embedding_model_fp: row.embedding_model_fp,
+    }
+    .checked()?;
+    insert_space_encode_receipt(txn, request.identity, request.namespace, &receipt)?;
+    Ok(ContentHitBinding::Inserted(receipt))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReceiptOutcome {
+    Insert {
+        lsn: NonZeroU64,
+        effects: SpaceEncodeEffects,
+    },
+    ContentHit {
+        source_lsn: NonZeroU64,
+        has_active_schema: bool,
+    },
+}
+
+impl ReceiptOutcome {
+    fn insert(lsn: Lsn, effects: SpaceEncodeEffects) -> Result<Self, SpaceEncodeReceiptError> {
+        let lsn = NonZeroU64::new(lsn.raw()).ok_or(SpaceEncodeReceiptError::MissingLsn)?;
+        Ok(Self::Insert { lsn, effects })
+    }
+    fn content_hit(
+        source_lsn: Lsn,
+        has_active_schema: bool,
+    ) -> Result<Self, SpaceEncodeReceiptError> {
+        let source_lsn =
+            NonZeroU64::new(source_lsn.raw()).ok_or(SpaceEncodeReceiptError::MissingLsn)?;
+        Ok(Self::ContentHit {
+            source_lsn,
+            has_active_schema,
+        })
+    }
+}
+
+/// Immutable success facts in the exact generation's request table.
+/// Insert outcomes commit with their memory. Content hits bind already committed
+/// data. Either outcome is acknowledged only after its transaction is durable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SpaceEncodeReceipt {
     identity: SpaceIdentity,
@@ -55,46 +261,107 @@ pub struct SpaceEncodeReceipt {
     request_id: RequestId,
     request_digest: [u8; 32],
     operation_time_unix_nanos: u64,
-    lsn: Lsn,
+    outcome: ReceiptOutcome,
     memory_id: MemoryId,
+    session_id: SessionId,
+    kind: MemoryKind,
+    salience_bits: u32,
+    embedding_model_fp: [u8; 16],
 }
 
 impl SpaceEncodeReceipt {
-    pub fn new(
-        identity: SpaceIdentity,
+    pub fn from_payload(
         namespace: NamespaceId,
-        request_id: RequestId,
-        request_digest: [u8; 32],
-        operation_time_unix_nanos: u64,
         lsn: Lsn,
-        memory_id: MemoryId,
+        record: &SpaceEncodePayload,
     ) -> Result<Self, SpaceEncodeReceiptError> {
-        use SpaceEncodeReceiptError as Error;
+        let body = record
+            .body_for(record.identity(), namespace)
+            .map_err(|_| SpaceEncodeReceiptError::WrongOwner)?;
+        if !body.edges.is_empty() || !body.response_payload.is_empty() {
+            return Err(SpaceEncodeReceiptError::UnsupportedReplyBody);
+        }
+        Self {
+            identity: record.identity(),
+            namespace,
+            request_id: record.native_request_id(),
+            request_digest: body.request_hash,
+            operation_time_unix_nanos: body.created_at_unix_nanos,
+            outcome: ReceiptOutcome::insert(lsn, record.effects())?,
+            memory_id: body.memory_id,
+            session_id: body.session_id,
+            kind: body.kind,
+            salience_bits: body.salience_initial.to_bits(),
+            embedding_model_fp: body.embedding_model_fp,
+        }
+        .checked()
+    }
 
-        if namespace.is_system() {
+    fn checked(self) -> Result<Self, SpaceEncodeReceiptError> {
+        use SpaceEncodeReceiptError as Error;
+        if self.namespace.is_system() {
             return Err(Error::SystemNamespace);
         }
-        if memory_id.version() == 0 || memory_id.reserved() != 0 {
+        if self.memory_id.version() == 0 || self.memory_id.reserved() != 0 {
             return Err(Error::InvalidMemoryId);
         }
-        if memory_id.namespace() != namespace {
+        if self.memory_id.namespace() != self.namespace {
             return Err(Error::MemoryNamespaceMismatch);
         }
-        if request_digest == [0; 32] {
+        if self.request_digest == [0; 32] {
             return Err(Error::MissingRequestDigest);
         }
-        if lsn == Lsn::ZERO {
-            return Err(Error::MissingLsn);
+        let salience = f32::from_bits(self.salience_bits);
+        if !salience.is_finite() || !(0.0..=1.0).contains(&salience) {
+            return Err(Error::InvalidEncoding);
         }
-        Ok(Self {
-            identity,
-            namespace,
-            request_id,
-            request_digest,
-            operation_time_unix_nanos,
-            lsn,
-            memory_id,
-        })
+        if self.was_deduplicated()
+            && (self.operation_time_unix_nanos != 0
+                || self.kind != MemoryKind::Episodic
+                || self.salience_bits != 0.5f32.to_bits())
+        {
+            return Err(Error::InvalidEncoding);
+        }
+        Ok(self)
+    }
+
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+    pub const fn kind(&self) -> MemoryKind {
+        self.kind
+    }
+    pub fn salience(&self) -> f32 {
+        f32::from_bits(self.salience_bits)
+    }
+    pub const fn embedding_model_fp(&self) -> [u8; 16] {
+        self.embedding_model_fp
+    }
+    pub const fn was_deduplicated(&self) -> bool {
+        matches!(self.outcome, ReceiptOutcome::ContentHit { .. })
+    }
+    pub const fn has_active_schema(&self) -> bool {
+        match self.outcome {
+            ReceiptOutcome::Insert { effects, .. } => effects.has_active_schema(),
+            ReceiptOutcome::ContentHit {
+                has_active_schema, ..
+            } => has_active_schema,
+        }
+    }
+    pub fn queued_stages(
+        &self,
+    ) -> impl Iterator<Item = brain_storage::wal::payload::SpaceEncodeStage> {
+        let effects = match self.outcome {
+            ReceiptOutcome::Insert { effects, .. } => Some(effects),
+            ReceiptOutcome::ContentHit { .. } => None,
+        };
+        effects.into_iter().flat_map(|effects| effects.stages())
+    }
+    pub const fn source_lsn(&self) -> Lsn {
+        match self.outcome {
+            ReceiptOutcome::Insert { lsn, .. } => Lsn(lsn.get()),
+            ReceiptOutcome::ContentHit { source_lsn, .. } => Lsn(source_lsn.get()),
+        }
     }
 
     #[must_use]
@@ -124,7 +391,10 @@ impl SpaceEncodeReceipt {
 
     #[must_use]
     pub const fn lsn(&self) -> Lsn {
-        self.lsn
+        match self.outcome {
+            ReceiptOutcome::Insert { lsn, .. } => Lsn(lsn.get()),
+            ReceiptOutcome::ContentHit { .. } => Lsn::ZERO,
+        }
     }
 
     #[must_use]
@@ -153,8 +423,24 @@ impl SpaceEncodeReceipt {
         bytes[REQUEST_ID].copy_from_slice(self.request_id.0.as_bytes());
         bytes[DIGEST].copy_from_slice(&self.request_digest);
         bytes[OPERATION_TIME].copy_from_slice(&self.operation_time_unix_nanos.to_le_bytes());
-        bytes[LSN].copy_from_slice(&self.lsn.raw().to_le_bytes());
+        bytes[SOURCE_LSN].copy_from_slice(&self.source_lsn().raw().to_le_bytes());
         bytes[MEMORY_ID].copy_from_slice(&self.memory_id.to_be_bytes());
+        bytes[SESSION].copy_from_slice(&self.session_id.raw().to_le_bytes());
+        bytes[KIND] = self.kind as u8;
+        bytes[SALIENCE].copy_from_slice(&self.salience_bits.to_le_bytes());
+        bytes[MODEL].copy_from_slice(&self.embedding_model_fp);
+        match self.outcome {
+            ReceiptOutcome::Insert { effects, .. } => {
+                bytes[OUTCOME] = 0;
+                bytes[EFFECTS].copy_from_slice(&effects.encoded());
+            }
+            ReceiptOutcome::ContentHit {
+                has_active_schema, ..
+            } => {
+                bytes[OUTCOME] = 1;
+                bytes[EFFECTS].copy_from_slice(&[has_active_schema as u8, 0]);
+            }
+        }
         bytes
     }
 
@@ -170,15 +456,41 @@ impl SpaceEncodeReceipt {
             SpaceId::from(field(bytes, GENERATION)).0,
         )
         .map_err(|_| Error::InvalidEncoding)?;
-        Self::new(
+        Self {
             identity,
-            NamespaceId::from(u32::from_le_bytes(field(bytes, LOCAL_NAMESPACE))),
-            RequestId::from(field(bytes, REQUEST_ID)),
-            field(bytes, DIGEST),
-            u64::from_le_bytes(field(bytes, OPERATION_TIME)),
-            Lsn(u64::from_le_bytes(field(bytes, LSN))),
-            MemoryId::from_be_bytes(field(bytes, MEMORY_ID)),
-        )
+            namespace: NamespaceId::from(u32::from_le_bytes(field(bytes, LOCAL_NAMESPACE))),
+            request_id: RequestId::from(field(bytes, REQUEST_ID)),
+            request_digest: field(bytes, DIGEST),
+            operation_time_unix_nanos: u64::from_le_bytes(field(bytes, OPERATION_TIME)),
+            outcome: match bytes[OUTCOME] {
+                0 => ReceiptOutcome::insert(
+                    Lsn(u64::from_le_bytes(field(bytes, SOURCE_LSN))),
+                    SpaceEncodeEffects::from_encoded(
+                        bytes[EFFECTS.start],
+                        bytes[EFFECTS.start + 1],
+                    )
+                    .map_err(|_| Error::InvalidEncoding)?,
+                )?,
+                1 if bytes[EFFECTS.start] <= 1 && bytes[EFFECTS.start + 1] == 0 => {
+                    ReceiptOutcome::content_hit(
+                        Lsn(u64::from_le_bytes(field(bytes, SOURCE_LSN))),
+                        bytes[EFFECTS.start] == 1,
+                    )?
+                }
+                _ => return Err(Error::InvalidEncoding),
+            },
+            memory_id: MemoryId::from_be_bytes(field(bytes, MEMORY_ID)),
+            session_id: SessionId::from(u64::from_le_bytes(field(bytes, SESSION))),
+            kind: match bytes[KIND] {
+                0 => MemoryKind::Episodic,
+                1 => MemoryKind::Semantic,
+                2 => MemoryKind::Consolidated,
+                _ => return Err(Error::InvalidEncoding),
+            },
+            salience_bits: u32::from_le_bytes(field(bytes, SALIENCE)),
+            embedding_model_fp: field(bytes, MODEL),
+        }
+        .checked()
     }
 }
 
@@ -270,15 +582,21 @@ mod tests {
     }
 
     fn receipt(identity: SpaceIdentity, slot: u64, lsn: u64) -> SpaceEncodeReceipt {
-        SpaceEncodeReceipt::new(
+        SpaceEncodeReceipt {
             identity,
-            NamespaceId::from(17),
-            RequestId::from([39; 16]),
-            [22; 32],
-            4_248,
-            Lsn(lsn),
-            MemoryId::pack(17, slot, 1),
-        )
+            namespace: NamespaceId::from(17),
+            request_id: RequestId::from([39; 16]),
+            request_digest: [22; 32],
+            operation_time_unix_nanos: 4_248,
+            outcome: ReceiptOutcome::insert(Lsn(lsn), SpaceEncodeEffects::extraction(true))
+                .unwrap(),
+            memory_id: MemoryId::pack(17, slot, 1),
+            session_id: SessionId::from(91),
+            kind: MemoryKind::Episodic,
+            salience_bits: 0.5f32.to_bits(),
+            embedding_model_fp: [7; 16],
+        }
+        .checked()
         .unwrap()
     }
 
@@ -303,6 +621,164 @@ mod tests {
             Inserted,
         );
         txn.commit().unwrap();
+    }
+
+    fn content_receipt(original: SpaceEncodeReceipt) -> SpaceEncodeReceipt {
+        SpaceEncodeReceipt {
+            outcome: ReceiptOutcome::content_hit(
+                original.source_lsn(),
+                original.has_active_schema(),
+            )
+            .unwrap(),
+            operation_time_unix_nanos: 0,
+            ..original
+        }
+        .checked()
+        .unwrap()
+    }
+
+    #[test]
+    fn space_encode_receipt_content_hit_roundtrip_and_cross_outcome_conflict() {
+        let insert = receipt(identity(1, 2, 3), 5, 123);
+        let hit = content_receipt(insert);
+        assert_eq!(hit.lsn(), Lsn::ZERO);
+        assert_eq!(hit.source_lsn(), insert.lsn());
+        assert!(hit.was_deduplicated());
+        assert!(hit.queued_stages().next().is_none());
+        assert_eq!(SpaceEncodeReceipt::decode(&hit.encode()).unwrap(), hit);
+        for (first, other) in [(insert, hit), (hit, insert)] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("records.redb");
+            let db = Database::create(&path).unwrap();
+            persist(&db, &first);
+            let txn = db.begin_write().unwrap();
+            assert!(matches!(
+                insert_space_encode_receipt(&txn, first.identity(), first.namespace(), &other),
+                Err(Error::Conflict)
+            ));
+            txn.commit().unwrap();
+            drop(db);
+            let db = Database::open(path).unwrap();
+            assert_eq!(lookup(&db, first).unwrap(), Some(first));
+        }
+    }
+
+    #[test]
+    fn space_encode_receipt_outcome_encoding_refuses_impossible_states() {
+        let insert = receipt(identity(1, 2, 3), 5, 123);
+        let hit = content_receipt(insert);
+        for original in [insert, hit] {
+            let mut bytes = original.encode();
+            bytes[OUTCOME] = 2;
+            assert!(SpaceEncodeReceipt::decode(&bytes).is_err());
+            let mut bytes = original.encode();
+            bytes[SOURCE_LSN].fill(0);
+            assert!(SpaceEncodeReceipt::decode(&bytes).is_err());
+            assert!(SpaceEncodeReceipt::decode(&original.encode()[..167]).is_err());
+        }
+        let mut bytes = hit.encode();
+        bytes[EFFECTS.start + 1] = 12;
+        assert!(SpaceEncodeReceipt::decode(&bytes).is_err());
+        let mut bytes = insert.encode();
+        bytes[EFFECTS.start + 1] = 0;
+        assert!(SpaceEncodeReceipt::decode(&bytes).is_err());
+        for (offset, value) in [(EFFECTS.start, 2), (KIND, 1), (OPERATION_TIME.start, 1)] {
+            let mut bytes = hit.encode();
+            bytes[offset] = value;
+            assert!(SpaceEncodeReceipt::decode(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn space_encode_receipt_restores_reply_facts_from_wal() {
+        use brain_storage::wal::payload::{EncodePayload, SpaceEncodeStage};
+        let expected = receipt(identity(1, 2, 3), 5, 123);
+        let body = EncodePayload {
+            memory_id: expected.memory_id(),
+            request_id: RequestId::from([9; 16]),
+            space_id: expected.identity().space(),
+            namespace_id: expected.namespace(),
+            session_id: expected.session_id(),
+            kind: expected.kind(),
+            salience_initial: expected.salience(),
+            embedding_model_fp: expected.embedding_model_fp(),
+            sealed_text: vec![1; 48],
+            text_len: 5,
+            sealed_vector: vec![],
+            vector_dims: 0,
+            edges: vec![],
+            request_hash: *expected.request_digest(),
+            response_payload: vec![],
+            deduplicate: false,
+            content_hash: None,
+            occurred_at_unix_nanos: None,
+            created_at_unix_nanos: expected.operation_time_unix_nanos(),
+            subject: None,
+            tier: 1,
+        };
+        let invalid = SpaceEncodePayload::new(
+            expected.identity(),
+            expected.request_id(),
+            EncodePayload {
+                response_payload: vec![1],
+                ..body.clone()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            SpaceEncodeReceipt::from_payload(expected.namespace(), expected.lsn(), &invalid),
+            Err(Error::UnsupportedReplyBody)
+        ));
+        let payload = SpaceEncodePayload::new(expected.identity(), expected.request_id(), body)
+            .unwrap()
+            .with_effects(SpaceEncodeEffects::extraction(expected.has_active_schema()));
+        let decoded = SpaceEncodePayload::decode(&payload.encode_to_bytes()).unwrap();
+        let restored =
+            SpaceEncodeReceipt::from_payload(expected.namespace(), expected.lsn(), &decoded)
+                .unwrap();
+        assert_eq!(restored, expected);
+        assert_eq!(
+            restored.queued_stages().collect::<Vec<_>>(),
+            [SpaceEncodeStage::Extractor, SpaceEncodeStage::Hype]
+        );
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("records.redb");
+        let db = Database::create(&path).unwrap();
+        persist(&db, &restored);
+        drop(db);
+        let db = Database::open(path).unwrap();
+        let txn = db.begin_write().unwrap();
+        assert_eq!(
+            insert_space_encode_receipt(&txn, restored.identity(), restored.namespace(), &restored)
+                .unwrap(),
+            ExactRepeat
+        );
+        txn.commit().unwrap();
+        assert_eq!(lookup(&db, expected).unwrap(), Some(expected));
+    }
+
+    #[test]
+    fn space_encode_receipt_rejects_malformed_reply_facts() {
+        let original = receipt(identity(1, 2, 3), 5, 123);
+        for (offset, value) in [
+            (KIND, 255),
+            (EFFECTS.start, 2),
+            (EFFECTS.start + 1, 0),
+            (EFFECTS.start + 1, 4),
+            (EFFECTS.start + 1, 8),
+            (EFFECTS.start + 1, 13),
+            (EFFECTS.start + 1, 16),
+        ] {
+            let mut bytes = original.encode();
+            bytes[offset] = value;
+            assert!(SpaceEncodeReceipt::decode(&bytes).is_err());
+        }
+        for salience in [f32::NAN, f32::INFINITY, -1.0, 2.0] {
+            let mut bytes = original.encode();
+            bytes[SALIENCE].copy_from_slice(&salience.to_bits().to_le_bytes());
+            assert!(SpaceEncodeReceipt::decode(&bytes).is_err());
+        }
+        assert!(SpaceEncodeReceipt::decode(&original.encode()[..136]).is_err());
     }
 
     #[test]
@@ -346,11 +822,36 @@ mod tests {
                 ..original
             },
             SpaceEncodeReceipt {
-                lsn: Lsn(125),
+                outcome: ReceiptOutcome::insert(Lsn(125), SpaceEncodeEffects::extraction(true))
+                    .unwrap(),
                 ..original
             },
             SpaceEncodeReceipt {
                 operation_time_unix_nanos: 4_249,
+                ..original
+            },
+            SpaceEncodeReceipt {
+                session_id: SessionId::from(92),
+                ..original
+            },
+            SpaceEncodeReceipt {
+                kind: MemoryKind::Semantic,
+                ..original
+            },
+            SpaceEncodeReceipt {
+                salience_bits: 0.6f32.to_bits(),
+                ..original
+            },
+            SpaceEncodeReceipt {
+                embedding_model_fp: [8; 16],
+                ..original
+            },
+            SpaceEncodeReceipt {
+                outcome: ReceiptOutcome::insert(
+                    original.lsn(),
+                    SpaceEncodeEffects::extraction(false),
+                )
+                .unwrap(),
                 ..original
             },
         ] {
@@ -511,15 +1012,14 @@ mod tests {
     fn invalid_committed_facts_are_refused() {
         let original = receipt(identity(1, 2, 3), 5, 123);
         let build = |namespace, digest, lsn, memory_id| {
-            SpaceEncodeReceipt::new(
-                original.identity(),
+            SpaceEncodeReceipt {
                 namespace,
-                original.request_id(),
-                digest,
-                4_248,
-                lsn,
+                request_digest: digest,
+                outcome: ReceiptOutcome::insert(lsn, SpaceEncodeEffects::extraction(true))?,
                 memory_id,
-            )
+                ..original
+            }
+            .checked()
         };
         let namespace = original.namespace();
         let digest = *original.request_digest();

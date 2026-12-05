@@ -1,0 +1,457 @@
+//! One durable exact-generation repair intent in the shard metadata store.
+
+use std::ops::Range;
+
+use brain_core::{NamespaceId, SpaceId};
+use brain_storage::{wal::Lsn, NamespaceUuid, ShardPaths, SpaceIdentity};
+use redb::{Durability, ReadableTable, TableDefinition};
+use uuid::Uuid;
+
+use crate::{MetadataDb, PlacementState, RecordsEvidence, SpacePlacement};
+
+const PENDING_REPAIR: TableDefinition<(), &[u8]> = TableDefinition::new("__space_repair_intent");
+const TAG: [u8; 4] = *b"BSRP";
+const SHARD: Range<usize> = 4..20;
+const LOCAL_NAMESPACE: Range<usize> = 20..24;
+const NAMESPACE: Range<usize> = 24..40;
+const SPACE: Range<usize> = 40..56;
+const GENERATION: Range<usize> = 56..72;
+const BINDING: Range<usize> = 72..88;
+const DEVICE: Range<usize> = 88..96;
+const INODE: Range<usize> = 96..104;
+const RESOLVED_THROUGH: Range<usize> = 104..112;
+const ATTEMPT: Range<usize> = 112..128;
+const ROW_LENGTH: usize = ATTEMPT.end;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpaceRepairJournalError {
+    #[error("repair intents belong to the shard metadata store")]
+    WrongStore,
+    #[error("repair intents require a nonzero shard UUID")]
+    InvalidShard,
+    #[error("repair intent requires an active generation in a user namespace")]
+    InvalidTarget,
+    #[error("stored space repair intent is malformed")]
+    MalformedIntent,
+    #[error("space repair intent belongs to another shard")]
+    WrongShard,
+    #[error("another exact generation has an unresolved repair intent")]
+    Occupied,
+    #[error("space repair intent changed before completion")]
+    IntentChanged,
+    #[error("space repair transaction: {0}")]
+    Transaction(#[from] redb::TransactionError),
+    #[error("space repair durability: {0}")]
+    Durability(#[from] redb::SetDurabilityError),
+    #[error("space repair table: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("space repair storage: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("space repair journal commit requires reconciliation: {0}")]
+    Commit(#[from] redb::CommitError),
+}
+
+/// Persisted control evidence for one Active file. Opening the file requires
+/// the caller's separate descriptor pin and live custody proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpaceRepairTarget {
+    namespace: NamespaceId,
+    identity: SpaceIdentity,
+    evidence: RecordsEvidence,
+}
+
+impl SpaceRepairTarget {
+    pub fn from_active(
+        namespace: NamespaceId,
+        placement: SpacePlacement,
+    ) -> Result<Self, SpaceRepairJournalError> {
+        let PlacementState::Active(evidence) = placement.state() else {
+            return Err(SpaceRepairJournalError::InvalidTarget);
+        };
+        if namespace.is_system() {
+            return Err(SpaceRepairJournalError::InvalidTarget);
+        }
+        Ok(Self {
+            namespace,
+            identity: placement.intent().identity(),
+            evidence,
+        })
+    }
+
+    pub fn namespace(self) -> NamespaceId {
+        self.namespace
+    }
+
+    pub fn identity(self) -> SpaceIdentity {
+        self.identity
+    }
+}
+
+/// An immutable repair attempt. A retry must retain its original WAL bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpaceRepairIntent {
+    shard: [u8; 16],
+    target: SpaceRepairTarget,
+    resolved_through: Lsn,
+    attempt: Uuid,
+}
+
+impl SpaceRepairIntent {
+    pub fn target(self) -> SpaceRepairTarget {
+        self.target
+    }
+
+    pub fn resolved_through(self) -> Lsn {
+        self.resolved_through
+    }
+
+    fn encode(self) -> [u8; ROW_LENGTH] {
+        let mut row = [0; ROW_LENGTH];
+        row[..4].copy_from_slice(&TAG);
+        row[SHARD].copy_from_slice(&self.shard);
+        row[LOCAL_NAMESPACE].copy_from_slice(&self.target.namespace.raw().to_be_bytes());
+        row[NAMESPACE].copy_from_slice(self.target.identity.namespace().as_bytes());
+        row[SPACE].copy_from_slice(self.target.identity.space().0.as_bytes());
+        row[GENERATION].copy_from_slice(self.target.identity.generation().as_bytes());
+        row[BINDING].copy_from_slice(&self.target.evidence.key_binding());
+        row[DEVICE].copy_from_slice(&self.target.evidence.device().to_be_bytes());
+        row[INODE].copy_from_slice(&self.target.evidence.inode().to_be_bytes());
+        row[RESOLVED_THROUGH].copy_from_slice(&self.resolved_through.raw().to_be_bytes());
+        row[ATTEMPT].copy_from_slice(self.attempt.as_bytes());
+        row
+    }
+
+    fn decode(row: &[u8]) -> Result<Self, SpaceRepairJournalError> {
+        use SpaceRepairJournalError::MalformedIntent;
+        let row: &[u8; ROW_LENGTH] = row.try_into().map_err(|_| MalformedIntent)?;
+        if row[..4] != TAG {
+            return Err(MalformedIntent);
+        }
+        let shard = field(row, SHARD);
+        let namespace = NamespaceId::from(u32::from_be_bytes(field(row, LOCAL_NAMESPACE)));
+        let attempt = Uuid::from_bytes(field(row, ATTEMPT));
+        if shard == [0; 16] || namespace.is_system() || attempt.is_nil() {
+            return Err(MalformedIntent);
+        }
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::from_bytes(field(row, NAMESPACE)),
+            SpaceId::from(field(row, SPACE)),
+            Uuid::from_bytes(field(row, GENERATION)),
+        )
+        .map_err(|_| MalformedIntent)?;
+        let evidence = RecordsEvidence::new(
+            field(row, BINDING),
+            u64::from_be_bytes(field(row, DEVICE)),
+            u64::from_be_bytes(field(row, INODE)),
+        )
+        .map_err(|_| MalformedIntent)?;
+        Ok(Self {
+            shard,
+            target: SpaceRepairTarget {
+                namespace,
+                identity,
+                evidence,
+            },
+            resolved_through: Lsn(u64::from_be_bytes(field(row, RESOLVED_THROUGH))),
+            attempt,
+        })
+    }
+}
+
+fn field<const N: usize>(row: &[u8; ROW_LENGTH], range: Range<usize>) -> [u8; N] {
+    row[range]
+        .try_into()
+        .expect("fixed repair intent field width")
+}
+
+/// Holds the shard-level singleton backing the serving owner's repair admission.
+pub struct SpaceRepairJournal<'db> {
+    db: &'db MetadataDb,
+    shard: [u8; 16],
+}
+
+impl<'db> SpaceRepairJournal<'db> {
+    pub fn new(
+        db: &'db MetadataDb,
+        paths: &ShardPaths,
+        shard: [u8; 16],
+    ) -> Result<Self, SpaceRepairJournalError> {
+        if db.path() != paths.metadata_db() {
+            return Err(SpaceRepairJournalError::WrongStore);
+        }
+        if shard == [0; 16] {
+            return Err(SpaceRepairJournalError::InvalidShard);
+        }
+        Ok(Self { db, shard })
+    }
+
+    pub fn pending(&self) -> Result<Option<SpaceRepairIntent>, SpaceRepairJournalError> {
+        let txn = self.db.read_txn()?;
+        let table = match txn.open_table(PENDING_REPAIR) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let stored = table.get(())?;
+        stored.map(|stored| self.decode(stored.value())).transpose()
+    }
+
+    /// Seal the original bound before attempting a writable repair.
+    pub fn begin(
+        &self,
+        target: SpaceRepairTarget,
+        resolved_through: Lsn,
+    ) -> Result<SpaceRepairIntent, SpaceRepairJournalError> {
+        let mut txn = self.db.write_txn()?;
+        txn.set_durability(Durability::Immediate)?;
+        let intent = {
+            let mut table = txn.open_table(PENDING_REPAIR)?;
+            if let Some(stored) = table.get(())? {
+                let pending = self.decode(stored.value())?;
+                return if pending.target == target {
+                    Ok(pending)
+                } else {
+                    Err(SpaceRepairJournalError::Occupied)
+                };
+            }
+            let intent = SpaceRepairIntent {
+                shard: self.shard,
+                target,
+                resolved_through,
+                attempt: Uuid::now_v7(),
+            };
+            table.insert((), intent.encode().as_slice())?;
+            intent
+        };
+        txn.commit()?;
+        Ok(intent)
+    }
+
+    /// Clear precisely the attempt whose engine and WAL bound the owner verified.
+    pub fn complete(&self, verified: SpaceRepairIntent) -> Result<(), SpaceRepairJournalError> {
+        self.require_shard(verified)?;
+        let mut txn = self.db.write_txn()?;
+        txn.set_durability(Durability::Immediate)?;
+        {
+            let mut table = txn.open_table(PENDING_REPAIR)?;
+            let pending = table
+                .get(())?
+                .map(|stored| self.decode(stored.value()))
+                .transpose()?;
+            if pending != Some(verified) {
+                return Err(SpaceRepairJournalError::IntentChanged);
+            }
+            table.remove(())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<SpaceRepairIntent, SpaceRepairJournalError> {
+        let intent = SpaceRepairIntent::decode(bytes)?;
+        self.require_shard(intent)?;
+        Ok(intent)
+    }
+
+    fn require_shard(&self, intent: SpaceRepairIntent) -> Result<(), SpaceRepairJournalError> {
+        if intent.shard != self.shard {
+            return Err(SpaceRepairJournalError::WrongShard);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::Barrier;
+
+    use super::*;
+    use crate::{CreatePlacement, ReservePlacement, SpacePlacements};
+
+    const SHARD_ID: [u8; 16] = [4; 16];
+    const NAMESPACE_ID: NamespaceId = NamespaceId(7);
+
+    fn fixture() -> (tempfile::TempDir, ShardPaths, MetadataDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ShardPaths::at(dir.path());
+        let db = MetadataDb::open(paths.metadata_db()).unwrap();
+        (dir, paths, db)
+    }
+
+    fn active(number: u8) -> SpacePlacement {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("placement.redb")).unwrap();
+        let namespace = NamespaceUuid::from_bytes([1; 16]);
+        let placements = SpacePlacements::new(db.db(), namespace, NonZeroU64::MIN).unwrap();
+        placements.initialize().unwrap();
+        let identity = SpaceIdentity::new(
+            namespace,
+            SpaceId::from([number; 16]),
+            Uuid::from_bytes([number + 1; 16]),
+        )
+        .unwrap();
+        let intent = CreatePlacement::new(identity, [number; 16], [number; 32], 1);
+        let ReservePlacement::Reserved(_) = placements.reserve(intent).unwrap() else {
+            panic!("new fixture placement");
+        };
+        let evidence = RecordsEvidence::new([number; 16], 1, u64::from(number)).unwrap();
+        let initializing = placements.attest_initializing(intent, evidence).unwrap();
+        let prepared = placements.prepare(initializing.intent(), evidence).unwrap();
+        placements.activate(prepared).unwrap()
+    }
+
+    fn target(number: u8) -> SpaceRepairTarget {
+        SpaceRepairTarget::from_active(NAMESPACE_ID, active(number)).unwrap()
+    }
+
+    #[test]
+    fn space_repair_journal_reopens_original_bound_and_refuses_other_owners() {
+        let (_dir, paths, db) = fixture();
+        let repair_target = target(2);
+        let original = SpaceRepairJournal::new(&db, &paths, SHARD_ID)
+            .unwrap()
+            .begin(repair_target, Lsn(12))
+            .unwrap();
+        drop(db);
+
+        let db = MetadataDb::open(paths.metadata_db()).unwrap();
+        let journal = SpaceRepairJournal::new(&db, &paths, SHARD_ID).unwrap();
+        assert_eq!(journal.pending().unwrap(), Some(original));
+        for ceiling in [Lsn::ZERO, Lsn(100)] {
+            assert_eq!(journal.begin(repair_target, ceiling).unwrap(), original);
+        }
+        assert_eq!(original.target().namespace(), NAMESPACE_ID);
+        assert_eq!(original.target().identity(), repair_target.identity());
+        assert_eq!(original.resolved_through(), Lsn(12));
+        let foreign_namespace = SpaceRepairTarget::from_active(NamespaceId(8), active(2)).unwrap();
+        let foreign_file = SpaceRepairTarget {
+            evidence: RecordsEvidence::new(repair_target.evidence.key_binding(), 2, 2).unwrap(),
+            ..repair_target
+        };
+        let foreign_binding = SpaceRepairTarget {
+            evidence: RecordsEvidence::new([9; 16], 1, 2).unwrap(),
+            ..repair_target
+        };
+        for other in [target(3), foreign_namespace, foreign_file, foreign_binding] {
+            assert!(matches!(
+                journal.begin(other, Lsn(100)),
+                Err(SpaceRepairJournalError::Occupied)
+            ));
+        }
+        assert_eq!(journal.pending().unwrap(), Some(original));
+    }
+
+    #[test]
+    fn space_repair_journal_completion_cannot_clear_a_new_attempt() {
+        let (_dir, paths, db) = fixture();
+        let journal = SpaceRepairJournal::new(&db, &paths, SHARD_ID).unwrap();
+        let repair_target = target(2);
+        let first = journal.begin(repair_target, Lsn::ZERO).unwrap();
+        journal.complete(first).unwrap();
+        assert!(matches!(
+            journal.complete(first),
+            Err(SpaceRepairJournalError::IntentChanged)
+        ));
+        assert_eq!(journal.pending().unwrap(), None);
+
+        let second = journal.begin(repair_target, Lsn::ZERO).unwrap();
+        assert_ne!(first, second);
+        assert!(matches!(
+            journal.complete(first),
+            Err(SpaceRepairJournalError::IntentChanged)
+        ));
+        assert_eq!(journal.pending().unwrap(), Some(second));
+        journal.complete(second).unwrap();
+        drop(db);
+        let db = MetadataDb::open(paths.metadata_db()).unwrap();
+        let journal = SpaceRepairJournal::new(&db, &paths, SHARD_ID).unwrap();
+        assert_eq!(journal.pending().unwrap(), None);
+    }
+
+    #[test]
+    fn space_repair_journal_refuses_foreign_or_malformed_state() {
+        let (_dir, paths, db) = fixture();
+        let journal = SpaceRepairJournal::new(&db, &paths, SHARD_ID).unwrap();
+        assert_eq!(journal.pending().unwrap(), None);
+        let txn = db.read_txn().unwrap();
+        assert!(matches!(
+            txn.open_table(PENDING_REPAIR),
+            Err(redb::TableError::TableDoesNotExist(_))
+        ));
+        drop(txn);
+        let wrong_paths = ShardPaths::at(&paths.metadata_db().with_extension("foreign"));
+        assert!(matches!(
+            SpaceRepairJournal::new(&db, &wrong_paths, SHARD_ID),
+            Err(SpaceRepairJournalError::WrongStore)
+        ));
+        let repair_target = target(2);
+        let original = journal.begin(repair_target, Lsn(3)).unwrap();
+        let wrong_shard = SpaceRepairJournal::new(&db, &paths, [5; 16]).unwrap();
+        assert!(matches!(
+            wrong_shard.pending(),
+            Err(SpaceRepairJournalError::WrongShard)
+        ));
+        assert!(matches!(
+            wrong_shard.complete(original),
+            Err(SpaceRepairJournalError::WrongShard)
+        ));
+
+        let mut malformed = original.encode();
+        malformed[INODE].fill(0);
+        let txn = db.write_txn().unwrap();
+        txn.open_table(PENDING_REPAIR)
+            .unwrap()
+            .insert((), malformed.as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        assert!(matches!(
+            journal.pending(),
+            Err(SpaceRepairJournalError::MalformedIntent)
+        ));
+        assert!(matches!(
+            journal.begin(repair_target, Lsn(10)),
+            Err(SpaceRepairJournalError::MalformedIntent)
+        ));
+        assert!(matches!(
+            journal.complete(original),
+            Err(SpaceRepairJournalError::MalformedIntent)
+        ));
+        let txn = db.read_txn().unwrap();
+        assert_eq!(
+            txn.open_table(PENDING_REPAIR)
+                .unwrap()
+                .get(())
+                .unwrap()
+                .unwrap()
+                .value(),
+            malformed
+        );
+    }
+
+    #[test]
+    fn space_repair_journal_serializes_competing_targets_in_one_slot() {
+        let (_dir, paths, db) = fixture();
+        let journal = SpaceRepairJournal::new(&db, &paths, SHARD_ID).unwrap();
+        let one = target(2);
+        let two = target(3);
+        let barrier = Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                journal.begin(one, Lsn(2))
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                journal.begin(two, Lsn(7))
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let winner = match (first, second) {
+            (Ok(intent), Err(SpaceRepairJournalError::Occupied))
+            | (Err(SpaceRepairJournalError::Occupied), Ok(intent)) => intent,
+            other => panic!("expected one repair owner: {other:?}"),
+        };
+        assert_eq!(journal.pending().unwrap(), Some(winner));
+    }
+}

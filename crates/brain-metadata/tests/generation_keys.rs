@@ -5,9 +5,10 @@ use brain_crypto::{
     generate_kek, Confirmation, GenerationBindingId, GenerationKeystore, KeyRing, Keystore,
     KeystoreError, LogSigner, MemoryReplica, ReplicaError, SignedRecord, WriteOnceReplica,
 };
+use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
 use brain_metadata::{
-    GenerationKeyError, GenerationKeyScope, GenerationKeySnapshot, GenerationKeyState,
-    GenerationRootKeys,
+    GenerationCredentialRoute, GenerationKeyError, GenerationKeyScope, GenerationKeySnapshot,
+    GenerationKeyState, GenerationRootKeys,
 };
 use brain_storage::{NamespaceUuid, SpaceIdentity};
 use std::fs;
@@ -88,7 +89,7 @@ fn one_checked_physical_owner_has_one_exact_canonical_name() {
     assert_eq!(scope.names().namespace(), id.namespace().to_string());
     assert_eq!(
         scope.names().space(),
-        format!("space-v2/{}/{}", id.space().0, id.generation())
+        format!("space/{}/{}", id.space().0, id.generation())
     );
     for other in [identity(4, 2, 3), identity(1, 4, 3), identity(1, 2, 4)] {
         assert_ne!(
@@ -96,6 +97,65 @@ fn one_checked_physical_owner_has_one_exact_canonical_name() {
             GenerationKeyScope::new(other).unwrap().names()
         );
     }
+}
+
+#[test]
+fn space_credential_key_opens_only_the_installed_route_from_existing_exact_custody() {
+    let fixture = Fixture::new();
+    let identity = identity(1, 2, 3);
+    let mut custody = fixture.create();
+    let root = mint(&mut custody, &fixture.ring, identity);
+    let cold = fs::read(fixture.path()).unwrap();
+    let mut owner = GenerationRootKeys::new(identity, &mut custody, &fixture.ring).unwrap();
+    assert!(owner.open_space_credential_key(root.binding()).is_err());
+    assert_eq!(fs::read(fixture.path()).unwrap(), cold);
+
+    let route = |purpose, kind, provider, endpoint, model| {
+        GenerationCredentialRoute::new(purpose, kind, provider, endpoint, model)
+    };
+    let chat = CredentialPurpose::Chat;
+    let kind = ProviderKind::OpenAi;
+    let provider = "fixture";
+    let endpoint = "https://fixture.invalid/api";
+    let model = "fixture-model";
+    let exact = route(chat, kind, provider, endpoint, model);
+    let key = owner.admit_space_credential_key(root.binding()).unwrap();
+    assert_eq!(key.identity(), identity);
+    let sealed = key.seal(exact, b"synthetic-provider-key").unwrap();
+    drop(key);
+    drop(custody);
+
+    let mut custody = fixture.reopen();
+    let before = fs::read(fixture.path()).unwrap();
+    let owner = GenerationRootKeys::new(identity, &mut custody, &fixture.ring).unwrap();
+    let reopened = owner.open_space_credential_key(root.binding()).unwrap();
+    assert_eq!(
+        &*reopened.open(exact, &sealed).unwrap(),
+        b"synthetic-provider-key",
+    );
+    for changed in [
+        route(
+            CredentialPurpose::Embedding,
+            kind,
+            provider,
+            endpoint,
+            model,
+        ),
+        route(chat, ProviderKind::Anthropic, provider, endpoint, model),
+        route(chat, kind, "other-fixture", endpoint, model),
+        route(chat, kind, provider, "https://other.invalid/api", model),
+        route(chat, kind, provider, endpoint, "other-model"),
+    ] {
+        assert!(matches!(
+            reopened.open(changed, &sealed),
+            Err(GenerationKeyError::Credential(
+                brain_crypto::CryptoError::OpenFailed
+            ))
+        ));
+    }
+    let foreign = GenerationBindingId::from_bytes([17; 16]).unwrap();
+    assert!(owner.open_space_credential_key(foreign).is_err());
+    assert_eq!(fs::read(fixture.path()).unwrap(), before);
 }
 
 #[test]

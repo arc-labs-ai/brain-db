@@ -158,17 +158,6 @@ pub fn run() -> ExitCode {
     );
 
     tracing::info!(
-        version = VERSION,
-        commit = GIT_COMMIT,
-        listen = %cfg.server.listen_addr,
-        metrics = %cfg.server.metrics_addr,
-        admin = %cfg.server.admin_addr,
-        shards = cfg.storage.shards(),
-        data_dir = %cfg.storage.data_dir.display(),
-        "brain-server starting"
-    );
-
-    tracing::info!(
         rerank = cfg.rerank.enabled,
         hype_questions = cfg.extractors.hype.num_questions.max(1),
         "retrieval configured"
@@ -201,27 +190,36 @@ pub fn run() -> ExitCode {
     // on a host with a different number of cores. A pinned count that
     // disagrees with the record is refused rather than served wrongly: ids
     // route by shard, so the alternative is quietly unreachable memories.
+    #[cfg(target_os = "linux")]
     let mut cfg = cfg;
-    match crate::storage_layout::resolve(
+    #[cfg(target_os = "linux")]
+    let admitted_layout = match crate::storage_layout::admit_space_layout(
         &cfg.storage.data_dir,
         cfg.storage.shard_count,
         crate::config::shards_for_this_machine,
     ) {
-        Ok(resolved) => {
-            if cfg.storage.shard_count.is_none() {
-                tracing::info!(
-                    shards = resolved,
-                    "storage.shard_count was not set; sized to this machine"
-                );
-            }
+        Ok(admitted) => {
+            let resolved = admitted.shard_count();
             cfg.storage.shard_count = Some(resolved);
+            admitted
         }
         Err(e) => {
             tracing::error!(error = %e, "refusing to start");
             return ExitCode::FAILURE;
         }
-    }
+    };
     let cfg = cfg;
+
+    tracing::info!(
+        version = VERSION,
+        commit = GIT_COMMIT,
+        listen = %cfg.server.listen_addr,
+        metrics = %cfg.server.metrics_addr,
+        admin = %cfg.server.admin_addr,
+        shards = cfg.storage.shards(),
+        data_dir = %cfg.storage.data_dir.display(),
+        "brain-server starting"
+    );
 
     // Settle how wide a single in-process model's forward pass may fan out,
     // now that the shard count is known and before any model loads or any
@@ -372,6 +370,10 @@ pub fn run() -> ExitCode {
 
     #[cfg(target_os = "linux")]
     {
+        if let Err(error) = admitted_layout.check_root() {
+            tracing::error!(error = %error, "storage root changed before runtime admission");
+            return ExitCode::FAILURE;
+        }
         // Probe the embedding endpoint once at process startup and bind the
         // arena to the vector space it answered in. The same
         // CachingDispatcher Arc is cloned into each shard executor, so one

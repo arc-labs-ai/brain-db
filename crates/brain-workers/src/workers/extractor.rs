@@ -8287,12 +8287,15 @@ mod tests {
                 &self,
                 namespace: &str,
                 space: [u8; 16],
-            ) -> Option<Arc<dyn Dispatcher>> {
+            ) -> Result<
+                Option<Arc<dyn Dispatcher>>,
+                brain_ops::embed_credential::TenantEmbedderResolutionError,
+            > {
                 self.asked
                     .lock()
                     .expect("asked log")
                     .push((namespace.to_string(), space));
-                (namespace == self.serves).then(|| self.embedder.clone())
+                Ok((namespace == self.serves).then(|| self.embedder.clone()))
             }
         }
 
@@ -13518,12 +13521,15 @@ mod tests {
                 &self,
                 namespace: &str,
                 space: [u8; 16],
-            ) -> Option<Arc<dyn Dispatcher>> {
+            ) -> Result<
+                Option<Arc<dyn Dispatcher>>,
+                brain_ops::embed_credential::TenantEmbedderResolutionError,
+            > {
                 self.asked
                     .lock()
                     .expect("asked log")
                     .push((namespace.to_string(), space));
-                (namespace == self.serves).then(|| self.embedder.clone())
+                Ok((namespace == self.serves).then(|| self.embedder.clone()))
             }
         }
 

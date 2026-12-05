@@ -768,6 +768,42 @@ fn first_request(fixture: &Fixture, number: u8, id: [u8; 16], at: u64) -> Staged
     .unwrap()
 }
 
+#[test]
+fn publication_reuses_shared_control_with_an_existing_observer() {
+    let (fixture, owners) = Fixture::new();
+    let Owners {
+        control,
+        mut custody,
+    } = owners;
+    let shared = Arc::new(control);
+    let observer = Arc::clone(&shared);
+    let request = first_request(&fixture, 3, [44; 16], 400);
+    let space = SpaceId::from([3; 16]);
+    let outcome = SpacePublicationContinuation::new(
+        shared.as_ref(),
+        &fixture.catalog,
+        NamespaceId::from(LOCAL),
+        &mut custody,
+        &fixture.ring,
+        cache(),
+        pending_limit(),
+    )
+    .unwrap()
+    .provision_first(request)
+    .unwrap();
+    let SpaceProvisionOutcome::Published(receipt) = outcome else {
+        panic!("fresh publication should complete");
+    };
+    assert_eq!(receipt.identity().space(), space);
+    let placement = SpacePlacements::new(observer.db(), fixture.namespace.uuid(), pending_limit())
+        .unwrap()
+        .lookup(space)
+        .unwrap()
+        .unwrap();
+    assert_eq!(placement.intent().identity(), receipt.identity());
+    assert!(matches!(placement.state(), PlacementState::Active(_)));
+}
+
 fn first(
     fixture: &Fixture,
     owners: &mut Owners,
@@ -1066,7 +1102,7 @@ fn active_dispositions_carry_immutable_original_control_data_without_receipt_or_
     assert_eq!(original.placement(), active);
     assert_eq!(
         original.request(),
-        brain_metadata::ActiveSpaceRequest::OriginalRequest
+        brain_metadata::ActiveSpaceRequest::ReplayedRequest
     );
     assert_eq!(original.placement().intent().created_at_unix_nanos(), 200);
     let new_request = StagedSpaceRegistration::new(

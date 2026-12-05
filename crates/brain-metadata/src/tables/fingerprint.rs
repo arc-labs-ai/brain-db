@@ -398,6 +398,21 @@ pub fn dedup_mac(
         .transpose()
 }
 
+/// Open an existing partition key in the transaction binding a content hit.
+/// Missing keys return None. Present keys that cannot be opened refuse the
+/// lookup. This operation never mints or replaces key material.
+pub fn dedup_mac_in_write(
+    wtxn: &redb::WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    namespace_id: u32,
+    space_id: SpaceId,
+    subject: Option<SubjectId>,
+) -> Result<Option<DedupMac>, DedupKeyError> {
+    stored_key_in_write(wtxn, space_id, subject)?
+        .map(|stored| open_mac(&stored, keys, namespace_id, space_id, subject))
+        .transpose()
+}
+
 /// The MAC key a partition's digests are computed under, minting one on the
 /// partition's first indexed write.
 ///
@@ -500,7 +515,7 @@ mod tests {
     use super::*;
     use crate::tables::entity_mention::InMemoryEntityKeys;
     use brain_core::ShardId;
-    use redb::ReadableDatabase;
+    use redb::{ReadableDatabase, ReadableTableMetadata};
     use tempfile::TempDir;
     use uuid::Uuid;
 
@@ -531,6 +546,84 @@ mod tests {
         k.mint_subject(subject(1)).expect("mint alice");
         k.mint_subject(subject(2)).expect("mint bob");
         k
+    }
+
+    #[test]
+    fn dedup_mac_in_write_does_not_mint_absent_keys() {
+        let (_dir, db) = fresh_db();
+        let keys = keys();
+        let txn = db.begin_write().unwrap();
+        for partition in [None, Some(subject(1))] {
+            assert!(
+                dedup_mac_in_write(&txn, Some(&keys), NS, space(1), partition)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            txn.open_table(DEDUP_MAC_KEYS_TABLE).unwrap().len().unwrap(),
+            0
+        );
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn dedup_mac_in_write_reuses_existing_keys_without_changing_partitions() {
+        for partition in [None, Some(subject(1))] {
+            let (_dir, db) = fresh_db();
+            let keys = keys();
+            let hash = content_hash("existing transaction-bound content");
+            let txn = db.begin_write().unwrap();
+            let expected = ensure_dedup_mac(&txn, Some(&keys), NS, space(1), partition)
+                .unwrap()
+                .digest(&hash);
+            let before = stored_key_in_write(&txn, space(1), partition).unwrap();
+            for _ in 0..2 {
+                let actual = dedup_mac_in_write(&txn, Some(&keys), NS, space(1), partition)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(actual.digest(&hash), expected);
+            }
+            assert!(
+                dedup_mac_in_write(&txn, Some(&keys), NS, space(2), partition)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(stored_key_in_write(&txn, space(1), partition).unwrap() == before);
+            assert_eq!(
+                txn.open_table(DEDUP_MAC_KEYS_TABLE).unwrap().len().unwrap(),
+                1
+            );
+            txn.commit().unwrap();
+            let read = db.begin_read().unwrap();
+            assert_eq!(
+                dedup_mac(&read, Some(&keys), NS, space(1), partition)
+                    .unwrap()
+                    .unwrap()
+                    .digest(&hash),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn dedup_mac_in_write_refuses_destroyed_subject_without_replacing_key() {
+        let (_dir, db) = fresh_db();
+        let mut keys = keys();
+        let txn = db.begin_write().unwrap();
+        ensure_dedup_mac(&txn, Some(&keys), NS, space(1), Some(subject(1))).unwrap();
+        let before = stored_key_in_write(&txn, space(1), Some(subject(1))).unwrap();
+        keys.destroy_subject(subject(1));
+        assert!(matches!(
+            dedup_mac_in_write(&txn, Some(&keys), NS, space(1), Some(subject(1))),
+            Err(DedupKeyError::NoSubjectKey)
+        ));
+        assert!(stored_key_in_write(&txn, space(1), Some(subject(1))).unwrap() == before);
+        assert_eq!(
+            txn.open_table(DEDUP_MAC_KEYS_TABLE).unwrap().len().unwrap(),
+            1
+        );
+        txn.commit().unwrap();
     }
 
     #[test]

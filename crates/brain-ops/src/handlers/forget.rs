@@ -180,9 +180,7 @@ async fn handle_forget_in_txn(
     let plan = plan_forget_inner(&req, &ctx.planner_ctx)?;
     let _ = plan;
 
-    let _ = ctx
-        .txn_store
-        .validate_active(txn_id, ctx.caller_connection_id)?;
+    let _ = ctx.validate_transaction_active(txn_id)?;
 
     let memory_id = MemoryId::from(req.memory_id);
     let request_hash = hash_forget_request(&ForgetOp {
@@ -193,25 +191,23 @@ async fn handle_forget_in_txn(
     });
 
     // Replay check.
-    let cached = ctx
-        .txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            if let Some(prior_hash) = buf.request_hashes.get(&req.request_id) {
-                if prior_hash != &request_hash {
-                    return Err(OpError::Conflict(
-                        "forget in-txn request_id replay with different params".into(),
-                    ));
-                }
-                if let Some(BufferedReplay::Forget {
-                    memory_id: cached_mid,
-                    outcome,
-                }) = buf.request_id_cache.get(&req.request_id)
-                {
-                    return Ok(Some((*cached_mid, *outcome)));
-                }
+    let cached = ctx.with_transaction_buffer(txn_id, |buf| {
+        if let Some(prior_hash) = buf.request_hashes.get(&req.request_id) {
+            if prior_hash != &request_hash {
+                return Err(OpError::Conflict(
+                    "forget in-txn request_id replay with different params".into(),
+                ));
             }
-            Ok(None)
-        })?;
+            if let Some(BufferedReplay::Forget {
+                memory_id: cached_mid,
+                outcome,
+            }) = buf.request_id_cache.get(&req.request_id)
+            {
+                return Ok(Some((*cached_mid, *outcome)));
+            }
+        }
+        Ok(None)
+    })?;
     if let Some((cached_mid, outcome)) = cached {
         return Ok(ForgetResponse {
             memory_id: cached_mid.raw(),
@@ -225,10 +221,7 @@ async fn handle_forget_in_txn(
 
     // Reject the 1001st op now — replay-cache hits still replay, but
     // a fresh FORGET against a full buffer fails fast.
-    ctx.txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            buf.check_capacity_for_push()
-        })?;
+    ctx.with_transaction_buffer(txn_id, |buf| buf.check_capacity_for_push())?;
 
     // Decide the outcome at preview time: look up the memory in
     // committed state OR pending in-buffer.
@@ -257,13 +250,11 @@ async fn handle_forget_in_txn(
                 })
         };
 
-        let (pending, tombstoned) =
-            ctx.txn_store
-                .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-                    let pending = buf.encodes.iter().any(|e| e.memory_id == memory_id);
-                    let tombstoned = buf.tombstoned.contains(&memory_id);
-                    Ok((pending, tombstoned))
-                })?;
+        let (pending, tombstoned) = ctx.with_transaction_buffer(txn_id, |buf| {
+            let pending = buf.encodes.iter().any(|e| e.memory_id == memory_id);
+            let tombstoned = buf.tombstoned.contains(&memory_id);
+            Ok((pending, tombstoned))
+        })?;
 
         if tombstoned {
             ForgetOutcome::AlreadyTombstoned
@@ -282,19 +273,18 @@ async fn handle_forget_in_txn(
         created_at_unix_nanos: now_unix_nanos(),
         space_id: ctx.executor.caller_space,
     };
-    ctx.txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            buf.forgets.push(buffered);
-            if matches!(outcome, ForgetOutcome::Tombstoned) {
-                buf.tombstoned.insert(memory_id);
-            }
-            buf.request_hashes.insert(req.request_id, request_hash);
-            buf.request_id_cache.insert(
-                req.request_id,
-                BufferedReplay::Forget { memory_id, outcome },
-            );
-            Ok(())
-        })?;
+    ctx.with_transaction_buffer(txn_id, |buf| {
+        buf.push_forget(buffered)?;
+        if matches!(outcome, ForgetOutcome::Tombstoned) {
+            buf.tombstoned.insert(memory_id);
+        }
+        buf.request_hashes.insert(req.request_id, request_hash);
+        buf.request_id_cache.insert(
+            req.request_id,
+            BufferedReplay::Forget { memory_id, outcome },
+        );
+        Ok(())
+    })?;
 
     Ok(ForgetResponse {
         memory_id: req.memory_id,

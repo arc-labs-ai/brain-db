@@ -1159,12 +1159,19 @@ mod tests {
     }
 
     impl brain_ops::embed_credential::TenantEmbedderResolver for TenantEmbedderDouble {
-        fn embedder_for(&self, namespace: &str, space: [u8; 16]) -> Option<Arc<dyn Dispatcher>> {
+        fn embedder_for(
+            &self,
+            namespace: &str,
+            space: [u8; 16],
+        ) -> Result<
+            Option<Arc<dyn Dispatcher>>,
+            brain_ops::embed_credential::TenantEmbedderResolutionError,
+        > {
             self.asked
                 .lock()
                 .expect("asked log")
                 .push((namespace.to_string(), space));
-            (namespace == self.serves).then(|| self.embedder.clone())
+            Ok((namespace == self.serves).then(|| self.embedder.clone()))
         }
     }
 

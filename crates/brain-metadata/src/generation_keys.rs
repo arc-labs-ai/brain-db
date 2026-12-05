@@ -5,14 +5,15 @@
 use std::fmt::Write as _;
 
 use brain_crypto::{
-    GenerationBindingId, GenerationInputError, GenerationKeyNames, GenerationKeystore,
-    GenerationProbe, GenerationRootProof, KeyId, KeyRing, KeystoreError, SealedSecret, Tombstone,
-    WriteOnceReplica,
+    Binding, CryptoError, GenerationBindingId, GenerationInputError, GenerationKeyNames,
+    GenerationKeystore, GenerationProbe, GenerationRootProof, KeyId, KeyRing, KeystoreError,
+    SealedSecret, Tombstone, WriteOnceReplica,
 };
 use brain_storage::SpaceIdentity;
 use zeroize::Zeroizing;
 
 use crate::tables::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys, SubjectId};
+use crate::tables::llm_credential::{CredentialPurpose, ProviderKind};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GenerationKeyError {
@@ -22,6 +23,8 @@ pub enum GenerationKeyError {
     Custody(#[from] KeystoreError),
     #[error("authenticated generation key proof has a different owner")]
     ScopeMismatch,
+    #[error("space provider credential: {0}")]
+    Credential(#[from] CryptoError),
 }
 
 /// The sole physical-owner to canonical custody-name conversion.
@@ -34,7 +37,7 @@ pub struct GenerationKeyScope {
 impl GenerationKeyScope {
     pub fn new(identity: SpaceIdentity) -> Result<Self, GenerationKeyError> {
         let namespace = identity.namespace().to_string();
-        let space = format!("space-v2/{}/{}", identity.space().0, identity.generation());
+        let space = format!("space/{}/{}", identity.space().0, identity.generation());
         Ok(Self {
             identity,
             names: GenerationKeyNames::new(&namespace, &space)?,
@@ -175,26 +178,64 @@ impl<'a, R: WriteOnceReplica> GenerationRootKeys<'a, R> {
         )
     }
 
+    /// Admit the durable payload key before sealing a live write.
+    pub fn admit_payload_key(
+        &mut self,
+        binding: GenerationBindingId,
+        subject: Option<SubjectId>,
+    ) -> Result<GenerationPayloadKey, GenerationKeyError> {
+        let name = payload_subject_name(subject);
+        let ring = self.custody.admit_payload_ring(
+            self.ring,
+            self.scope.names(),
+            binding,
+            name.as_deref(),
+        )?;
+        Ok(GenerationPayloadKey { subject, ring })
+    }
+
     /// Load only the existing payload key named by this admitted record.
     pub fn replay_payload_key(
         &self,
         binding: GenerationBindingId,
         subject: Option<SubjectId>,
-    ) -> Result<ReplayPayloadKey, GenerationKeyError> {
-        let subject_name = subject.map(|subject| {
-            let mut name = String::with_capacity(32);
-            for byte in subject.to_bytes() {
-                let _ = write!(name, "{byte:02x}");
-            }
-            name
-        });
+    ) -> Result<GenerationPayloadKey, GenerationKeyError> {
+        let subject_name = payload_subject_name(subject);
         let ring = self.custody.payload_ring(
             self.ring,
             self.scope.names(),
             binding,
             subject_name.as_deref(),
         )?;
-        Ok(ReplayPayloadKey { subject, ring })
+        Ok(GenerationPayloadKey { subject, ring })
+    }
+
+    /// Admit the space-wide key under the exact live root for registration.
+    pub fn admit_space_credential_key(
+        &mut self,
+        binding: GenerationBindingId,
+    ) -> Result<GenerationCredentialKey, GenerationKeyError> {
+        let ring = self
+            .custody
+            .admit_payload_ring(self.ring, self.scope.names(), binding, None)?;
+        Ok(GenerationCredentialKey {
+            identity: self.scope.identity(),
+            ring,
+        })
+    }
+
+    /// Open only the existing space-wide key under the exact live root.
+    pub fn open_space_credential_key(
+        &self,
+        binding: GenerationBindingId,
+    ) -> Result<GenerationCredentialKey, GenerationKeyError> {
+        let ring = self
+            .custody
+            .payload_ring(self.ring, self.scope.names(), binding, None)?;
+        Ok(GenerationCredentialKey {
+            identity: self.scope.identity(),
+            ring,
+        })
     }
 
     fn project(&self, proof: GenerationProbe) -> Result<GenerationKeyState, GenerationKeyError> {
@@ -213,13 +254,110 @@ impl<'a, R: WriteOnceReplica> GenerationRootKeys<'a, R> {
     }
 }
 
-/// The replay owner's key for a single admitted record.
-pub struct ReplayPayloadKey {
+/// Canonical provider routing fields authenticated with a space credential.
+#[derive(Clone, Copy)]
+pub struct GenerationCredentialRoute<'a> {
+    purpose: CredentialPurpose,
+    kind: ProviderKind,
+    provider: &'a str,
+    base_url: &'a str,
+    model: &'a str,
+}
+
+impl<'a> GenerationCredentialRoute<'a> {
+    #[must_use]
+    pub const fn new(
+        purpose: CredentialPurpose,
+        kind: ProviderKind,
+        provider: &'a str,
+        base_url: &'a str,
+        model: &'a str,
+    ) -> Self {
+        Self {
+            purpose,
+            kind,
+            provider,
+            base_url,
+            model,
+        }
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        let mut digest = blake3::Hasher::new();
+        digest.update(b"brain.space-provider-route\0");
+        for field in [self.kind.as_str(), self.provider, self.base_url, self.model] {
+            digest.update(&(field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        *digest.finalize().as_bytes()
+    }
+}
+
+/// The exact generation's space-wide key projected onto the credential domain.
+/// The owner's counted lease and current custody must remain held while used.
+pub struct GenerationCredentialKey {
+    identity: SpaceIdentity,
+    ring: KeyRing,
+}
+
+impl GenerationCredentialKey {
+    #[must_use]
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+
+    pub fn seal(
+        &self,
+        route: GenerationCredentialRoute<'_>,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, GenerationKeyError> {
+        self.with_binding(route, |binding| self.ring.seal(plaintext, binding))
+    }
+
+    pub fn open(
+        &self,
+        route: GenerationCredentialRoute<'_>,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, GenerationKeyError> {
+        self.with_binding(route, |binding| self.ring.open(sealed, binding))
+    }
+
+    fn with_binding<T>(
+        &self,
+        route: GenerationCredentialRoute<'_>,
+        apply: impl FnOnce(Binding<'_>) -> Result<T, CryptoError>,
+    ) -> Result<T, GenerationKeyError> {
+        let namespace = self.identity.namespace();
+        let space = self.identity.space();
+        let generation = self.identity.generation();
+        let route_digest = route.digest();
+        Ok(apply(Binding::space_credential(
+            namespace.as_bytes(),
+            space.0.as_bytes(),
+            generation.as_bytes(),
+            &route_digest,
+            route.purpose.as_str(),
+        ))?)
+    }
+}
+
+fn payload_subject_name(subject: Option<SubjectId>) -> Option<String> {
+    subject.map(|subject| {
+        let mut name = String::with_capacity(32);
+        for byte in subject.to_bytes() {
+            let _ = write!(name, "{byte:02x}");
+        }
+        name
+    })
+}
+
+/// The generation owner's key for one admitted live or replayed record.
+pub struct GenerationPayloadKey {
     subject: Option<SubjectId>,
     ring: KeyRing,
 }
 
-impl SubjectDataKeys for ReplayPayloadKey {
+impl SubjectDataKeys for GenerationPayloadKey {
     fn holds_subject(&self, subject: SubjectId) -> bool {
         self.subject == Some(subject)
     }

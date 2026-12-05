@@ -46,7 +46,7 @@ pub struct GenerationKeyNames {
 impl GenerationKeyNames {
     pub fn new(namespace: &str, space: &str) -> Result<Self, GenerationInputError> {
         let owner = space
-            .strip_prefix("space-v2/")
+            .strip_prefix("space/")
             .and_then(|value| value.split_once('/'));
         if !canonical_uuid(namespace)
             || !owner.is_some_and(|(space, generation)| {
@@ -146,6 +146,20 @@ impl<R: WriteOnceReplica> GenerationKeystore<R> {
             .unwrap_generation_payload(ring, names, binding, subject)?;
         Ok(KeyRing::new(0, &material)?)
     }
+    /// Admit a durable payload key after authenticating this exact root binding.
+    pub fn admit_payload_ring(
+        &mut self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+        subject: Option<&str>,
+    ) -> Result<KeyRing, KeystoreError> {
+        let material = self
+            .owner
+            .admit_generation_payload(ring, names, binding, subject)?;
+        Ok(KeyRing::new(0, &material)?)
+    }
+
     pub fn rotate_root(
         &mut self,
         ring: &KeyRing,
@@ -181,7 +195,7 @@ mod tests {
     const GEN: &str = "33333333-3333-3333-3333-333333333333";
 
     fn names(namespace: &str, generation: &str) -> GenerationKeyNames {
-        GenerationKeyNames::new(namespace, &format!("space-v2/{SPACE}/{generation}")).unwrap()
+        GenerationKeyNames::new(namespace, &format!("space/{SPACE}/{generation}")).unwrap()
     }
     struct Fixture {
         dir: tempfile::TempDir,
@@ -217,6 +231,124 @@ mod tests {
             )
         }
     }
+    #[test]
+    fn generation_payload_admission_reuses_keys_across_reopen_and_isolates_subjects() {
+        let f = Fixture::new();
+        let target = names(NS, GEN);
+        let sibling = names(NS, "66666666-6666-6666-6666-666666666666");
+        let mut owner = f.create();
+        let proof = owner.mint_root(&f.ring, &target).unwrap();
+        let other = owner.mint_root(&f.ring, &sibling).unwrap();
+        let binding = crate::Binding::row(NS, "memory", "text");
+        for subject in [None, Some("subject-a")] {
+            assert!(owner
+                .payload_ring(&f.ring, &target, proof.binding(), subject)
+                .is_err());
+            let first = owner
+                .admit_payload_ring(&f.ring, &target, proof.binding(), subject)
+                .unwrap();
+            let sealed = first.seal(b"payload", binding).unwrap();
+            let repeat = owner
+                .admit_payload_ring(&f.ring, &target, proof.binding(), subject)
+                .unwrap();
+            assert_eq!(
+                repeat.open(&sealed, binding).unwrap().as_slice(),
+                b"payload"
+            );
+            let foreign = owner
+                .admit_payload_ring(&f.ring, &sibling, other.binding(), subject)
+                .unwrap();
+            assert!(foreign.open(&sealed, binding).is_err());
+            let different_subject = owner
+                .admit_payload_ring(&f.ring, &target, proof.binding(), Some("subject-b"))
+                .unwrap();
+            assert!(different_subject.open(&sealed, binding).is_err());
+            drop(owner);
+            owner = f.reopen().unwrap();
+            let reopened = owner
+                .payload_ring(&f.ring, &target, proof.binding(), subject)
+                .unwrap();
+            assert_eq!(
+                reopened.open(&sealed, binding).unwrap().as_slice(),
+                b"payload"
+            );
+        }
+    }
+
+    #[test]
+    fn generation_payload_admission_refuses_foreign_missing_and_destroyed_roots_without_writes() {
+        let f = Fixture::new();
+        let target = names(NS, GEN);
+        let missing = names(NS, "66666666-6666-6666-6666-666666666666");
+        let mut owner = f.create();
+        let proof = owner.mint_root(&f.ring, &target).unwrap();
+        let before = fs::read(f.path()).unwrap();
+        assert!(owner
+            .admit_payload_ring(
+                &f.ring,
+                &target,
+                GenerationBindingId::from_bytes([7; 16]).unwrap(),
+                None
+            )
+            .is_err());
+        assert!(owner
+            .admit_payload_ring(&f.ring, &missing, proof.binding(), None)
+            .is_err());
+        assert_eq!(fs::read(f.path()).unwrap(), before);
+        owner.destroy_root(&f.signer, &target, 1).unwrap();
+        let before = fs::read(f.path()).unwrap();
+        assert!(owner
+            .admit_payload_ring(&f.ring, &target, proof.binding(), None)
+            .is_err());
+        assert_eq!(fs::read(f.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn generation_payload_admission_preserves_subject_tombstone() {
+        let f = Fixture::new();
+        let target = names(NS, GEN);
+        let mut owner = f.create();
+        let proof = owner.mint_root(&f.ring, &target).unwrap();
+        owner
+            .admit_payload_ring(&f.ring, &target, proof.binding(), Some("subject"))
+            .unwrap();
+        drop(owner);
+        let mut custody = Keystore::open_existing_generation(
+            &f.path(),
+            Arc::clone(&f.replica),
+            f.signer.verifier(),
+        )
+        .unwrap();
+        let key = KeyId::subject_data_key(target.namespace(), target.space(), "subject");
+        custody.destroy_data_key(&f.signer, key, 1).unwrap();
+        drop(custody);
+        let mut owner = f.reopen().unwrap();
+        let before = fs::read(f.path()).unwrap();
+        assert!(matches!(
+            owner.admit_payload_ring(&f.ring, &target, proof.binding(), Some("subject")),
+            Err(KeystoreError::KeyDestroyed { .. })
+        ));
+        assert_eq!(fs::read(f.path()).unwrap(), before);
+        owner
+            .admit_payload_ring(&f.ring, &target, proof.binding(), None)
+            .unwrap();
+    }
+
+    #[test]
+    fn generation_payload_admission_refuses_unreconciled_custody() {
+        let f = Fixture::new();
+        let target = names(NS, GEN);
+        let mut owner = f.create();
+        let proof = owner.mint_root(&f.ring, &target).unwrap();
+        fs::write(f.path().with_extension("tmp"), b"uncertain").unwrap();
+        let before = fs::read(f.path()).unwrap();
+        assert!(matches!(
+            owner.admit_payload_ring(&f.ring, &target, proof.binding(), None),
+            Err(KeystoreError::GenerationUnreconciled)
+        ));
+        assert_eq!(fs::read(f.path()).unwrap(), before);
+    }
+
     fn live(probe: GenerationProbe) -> GenerationRootProof {
         match probe {
             GenerationProbe::Live(proof) => proof,
@@ -237,15 +369,13 @@ mod tests {
             "00000000-0000-0000-0000-000000000000",
             "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA",
         ] {
-            assert!(
-                GenerationKeyNames::new(namespace, &format!("space-v2/{SPACE}/{GEN}")).is_err()
-            );
+            assert!(GenerationKeyNames::new(namespace, &format!("space/{SPACE}/{GEN}")).is_err());
         }
         for space in [
             SPACE.to_owned(),
-            format!("space-v2/{SPACE}/{GEN}/extra"),
-            format!("space-v2/{SPACE}/00000000-0000-0000-0000-000000000000"),
-            "space-v2/../foreign".into(),
+            format!("space/{SPACE}/{GEN}/extra"),
+            format!("space/{SPACE}/00000000-0000-0000-0000-000000000000"),
+            "space/../foreign".into(),
         ] {
             assert!(GenerationKeyNames::new(NS, &space).is_err());
         }

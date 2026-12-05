@@ -14,9 +14,9 @@
 //! `Value<text>`).
 //!
 //! Tenant isolation is structural: every entry point takes exactly one
-//! namespace and only ever reads that namespace's schema row. The system
-//! `brain` namespace is never reported here — its vocabulary is the shared
-//! open-vocab pool the extractor already targets.
+//! namespace and only ever reads that namespace's schema row. Chained user
+//! vocabulary readers exclude the system `brain` namespace. The exact
+//! document reader projects any explicitly selected declaration scope.
 
 use brain_protocol::schema::{
     AttrType, CardinalityAst, EntityTypeDef, ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema,
@@ -272,6 +272,44 @@ fn decode_row(namespace: &str, row: &SchemaVersionRow) -> Option<DeclaredVocabul
             None
         }
     }
+}
+
+/// A failure to establish the document declared at one exact scope.
+#[derive(Debug, thiserror::Error)]
+pub enum ExactSchemaReadError {
+    #[error(transparent)]
+    Store(#[from] SchemaStoreError),
+    #[error("active schema version {version} has no document at its scope")]
+    MissingDocument { version: u32 },
+    #[error("active schema document does not match its namespace and version")]
+    DocumentIdentityMismatch,
+    #[error("active schema document cannot be decoded")]
+    Decode(#[source] serde_json::Error),
+    #[error("active schema AST does not match its namespace")]
+    AstNamespaceMismatch,
+}
+
+/// Read only the document declared at `scope` in the supplied snapshot.
+/// A present empty declaration remains `Some`; only an absent active pointer
+/// returns `None`. Namespace inheritance requires a separate scoped read.
+pub fn declared_vocabulary_exact(
+    rtxn: &ReadTransaction,
+    scope: DeclScope<'_>,
+) -> Result<Option<DeclaredVocabulary>, ExactSchemaReadError> {
+    let Some(version) = super::store::schema_active_exact(rtxn, scope)? else {
+        return Ok(None);
+    };
+    let row = super::store::schema_get(rtxn, scope, version)?
+        .ok_or(ExactSchemaReadError::MissingDocument { version })?;
+    if version == 0 || row.version != version || row.namespace != scope.namespace() {
+        return Err(ExactSchemaReadError::DocumentIdentityMismatch);
+    }
+    let schema: Schema =
+        serde_json::from_slice(&row.source).map_err(ExactSchemaReadError::Decode)?;
+    if schema.namespace != scope.namespace() {
+        return Err(ExactSchemaReadError::AstNamespaceMismatch);
+    }
+    Ok(Some(DeclaredVocabulary::from_schema(&schema, version)))
 }
 
 /// The vocabulary one scope declares, resolved narrowest-first: the space's
@@ -576,6 +614,155 @@ define relation_type clones {
     cardinality: many-to-one
 }
 "#;
+
+    fn exact_document_row() -> SchemaVersionRow {
+        SchemaVersionRow {
+            namespace: "acme".into(),
+            version: 1,
+            uploaded_at_unix_nanos: NOW,
+            source: serde_json::to_vec(&Schema {
+                namespace: "acme".into(),
+                items: Vec::new(),
+                source: None,
+            })
+            .unwrap(),
+            source_text: None,
+            validator_version: crate::tables::schema_version::VALIDATOR_VERSION,
+        }
+    }
+
+    fn store_exact_document(db: &redb::Database, space: [u8; 16], row: &SchemaVersionRow) {
+        let txn = db.begin_write().unwrap();
+        txn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)
+            .unwrap()
+            .insert(&("acme", space), &1)
+            .unwrap();
+        txn.open_table(SCHEMA_VERSIONS_TABLE)
+            .unwrap()
+            .insert(&("acme", space, 1), row)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn exact_schema_document_distinguishes_absent_empty_and_other_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        upload(&db, ACME);
+        let space = [0x11; 16];
+        let sibling = [0x22; 16];
+        store_exact_document(&db, sibling, &exact_document_row());
+        let before = db.begin_read().unwrap();
+        assert!(
+            declared_vocabulary_exact(&before, DeclScope::space("acme", space))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!declared_vocabulary_exact(&before, DeclScope::base("acme"))
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        store_exact_document(&db, space, &exact_document_row());
+        // The supplied snapshot remains authoritative after a concurrent upload.
+        assert!(
+            declared_vocabulary_exact(&before, DeclScope::space("acme", space))
+                .unwrap()
+                .is_none()
+        );
+        let after = db.begin_read().unwrap();
+        let empty = declared_vocabulary_exact(&after, DeclScope::space("acme", space))
+            .unwrap()
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.version, 1);
+        assert!(
+            declared_vocabulary_exact(&after, DeclScope::space("foreign", space))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn exact_schema_document_refuses_corrupt_active_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        upload(&db, ACME);
+        let space = [0x11; 16];
+        let scope = DeclScope::space("acme", space);
+        let txn = db.begin_write().unwrap();
+        txn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)
+            .unwrap()
+            .insert(&("acme", space), &1)
+            .unwrap();
+        txn.commit().unwrap();
+        assert!(matches!(
+            declared_vocabulary_exact(&db.begin_read().unwrap(), scope),
+            Err(ExactSchemaReadError::MissingDocument { version: 1 })
+        ));
+        let mut wrong_namespace = exact_document_row();
+        wrong_namespace.namespace = "foreign".into();
+        let mut wrong_version = exact_document_row();
+        wrong_version.version = 2;
+        for invalid in [wrong_namespace, wrong_version] {
+            store_exact_document(&db, space, &invalid);
+            assert!(matches!(
+                declared_vocabulary_exact(&db.begin_read().unwrap(), scope),
+                Err(ExactSchemaReadError::DocumentIdentityMismatch)
+            ));
+        }
+        let mut invalid = exact_document_row();
+        invalid.source = b"invalid JSON".to_vec();
+        store_exact_document(&db, space, &invalid);
+        assert!(matches!(
+            declared_vocabulary_exact(&db.begin_read().unwrap(), scope),
+            Err(ExactSchemaReadError::Decode(_))
+        ));
+        invalid.source = serde_json::to_vec(&Schema {
+            namespace: "foreign".into(),
+            items: Vec::new(),
+            source: None,
+        })
+        .unwrap();
+        store_exact_document(&db, space, &invalid);
+        assert!(matches!(
+            declared_vocabulary_exact(&db.begin_read().unwrap(), scope),
+            Err(ExactSchemaReadError::AstNamespaceMismatch)
+        ));
+    }
+
+    #[test]
+    fn exact_schema_document_preserves_table_read_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = redb::Database::create(dir.path().join("missing-tables.redb")).unwrap();
+        assert!(matches!(
+            declared_vocabulary_exact(&db.begin_read().unwrap(), DeclScope::base("acme")),
+            Err(ExactSchemaReadError::Store(SchemaStoreError::Table(_)))
+        ));
+    }
+
+    #[test]
+    fn exact_schema_document_reads_the_seeded_system_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        crate::system_schema::seed_system_schema(&db).unwrap();
+        let txn = db.begin_read().unwrap();
+        let system = declared_vocabulary_exact(&txn, DeclScope::base(SYSTEM_SCHEMA_NAMESPACE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(system.namespace, SYSTEM_SCHEMA_NAMESPACE);
+        assert!(!system.is_empty());
+        assert!(
+            declared_vocabulary(&txn, DeclScope::base(SYSTEM_SCHEMA_NAMESPACE))
+                .unwrap()
+                .is_none()
+        );
+        assert!(declared_vocabulary_exact(
+            &txn,
+            DeclScope::space(SYSTEM_SCHEMA_NAMESPACE, [0x11; 16])
+        )
+        .unwrap()
+        .is_none());
+    }
 
     #[test]
     fn declared_vocabulary_reads_active_schema_sorted() {

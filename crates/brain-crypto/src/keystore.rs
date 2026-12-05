@@ -1193,6 +1193,45 @@ impl<R: WriteOnceReplica> Keystore<R> {
         self.wrapped_material(ring, namespace, key_id)
     }
 
+    /// Admit one stored random payload key beneath the authenticated live root.
+    pub fn admit_generation_payload(
+        &mut self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+        subject: Option<&str>,
+    ) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
+        match self.probe_generation_root(ring, names, Some(binding))? {
+            GenerationProbe::Live(_) => {}
+            GenerationProbe::Absent => {
+                return Err(KeystoreError::UnknownSpaceKey {
+                    key_id: KeyId::space_key(names.namespace(), names.space()),
+                })
+            }
+            GenerationProbe::Destroyed(tombstone) => {
+                return Err(KeystoreError::KeyDestroyed {
+                    key_id: KeyId::space_key(names.namespace(), names.space()),
+                    seq: tombstone.seq,
+                })
+            }
+        }
+        match self.unwrap_generation_payload(ring, names, binding, subject) {
+            Ok(material) => Ok(material),
+            Err(KeystoreError::UnknownDataKey { key_id }) => {
+                let material = generate_data_key()?;
+                self.wrap_data_key(
+                    ring,
+                    names.namespace(),
+                    names.space(),
+                    key_id,
+                    material.as_ref(),
+                )?;
+                self.unwrap_generation_payload(ring, names, binding, subject)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Open a directly wrapped payload key under the admitted generation root.
     pub fn unwrap_generation_payload(
         &self,

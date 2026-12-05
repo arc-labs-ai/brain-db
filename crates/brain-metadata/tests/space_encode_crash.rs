@@ -18,27 +18,31 @@ use std::{
 use brain_core::{
     MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId, TrustTier, VECTOR_DIM,
 };
-use brain_crypto::{GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+use brain_crypto::{GenerationKeystore, KeyRing, LogSigner, LogVerifier, MemoryReplica};
 use brain_metadata::{
+    extraction_queue_drain,
     memory_frames::read_generation_memory_frame,
     read_space_encode_receipt,
     recovery::memory::seal_encode_payloads,
     tables::{
         entity_mention::{InMemoryEntityKeys, KEY_LEN},
+        fingerprint::{content_hash, FingerprintEntry, DEDUP_MAC_KEYS_TABLE, FINGERPRINTS_TABLE},
         memory::{MemoryMetadata, MEMORIES_TABLE},
+        memory_payload::MemoryPayload,
+        next_lsn::NEXT_LSN_TABLE,
         vector_pointer::{memory_vector_pointer_get, VectorPointer},
     },
-    GenerationKeyState, GenerationRootKeys, MetadataDb, PublishedSpaceRecords, RecordsEvidence,
-    ReservePlacement, RowScope, SpaceEncodeReceipt, SpacePlacement, SpacePlacements,
-    SpacePublicationContinuation, StagedSpaceRegistration, TextReader,
+    ContentHitRequest, GenerationKeyState, GenerationRootKeys, MetadataDb, PublishedSpaceRecords,
+    RecordsEvidence, ReservePlacement, RowScope, SpaceEncodeReceipt, SpaceEncodeReceiptError,
+    SpacePlacement, SpacePlacements, SpacePublicationContinuation, SpaceRecordsError,
+    StagedGeneration, StagedSpaceRegistration, TextReader,
 };
 use brain_storage::{
     recovery::MetadataSinkError,
     wal::{EncodePayload, Lsn, SpaceEncodePayload, Wal, WalReader, WalRecord, WalRecordKind},
     NamespaceCatalog, NamespacePaths, NewSpaceStage, SpaceGenerationPaths, SpaceIdentity,
 };
-use redb::{ReadableDatabase, ReadableTable};
-use tempfile::TempDir;
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use uuid::Uuid;
 
 const CHILD_ROOT: &str = "BRAIN_TEST_SPACE_ENCODE_CRASH_ROOT";
@@ -51,16 +55,17 @@ const SOCKET: &str = "append.sock";
 const SIBLING: &str = "sibling.encode";
 const INTERRUPTED: &str = "interrupted.encode";
 const CONTINUE: u8 = 1;
+const SIGKILL: i32 = 9;
 
-struct AppendChild(Child);
+struct CrashChild(Child);
 
-impl AppendChild {
-    fn spawn(root: &Path) -> Self {
+impl CrashChild {
+    fn spawn(root: &Path, child_test: &str) -> Self {
         Self(
             Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "append_child",
+                    child_test,
                     "--ignored",
                     "--nocapture",
                     "--test-threads=1",
@@ -81,13 +86,13 @@ impl AppendChild {
                     return stream;
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                Err(err) => panic!("accept owned append child: {err}"),
+                Err(err) => panic!("accept owned crash child: {err}"),
             }
             assert!(
                 self.0.try_wait().unwrap().is_none(),
-                "append child exited before connecting",
+                "crash child exited before connecting",
             );
-            assert!(Instant::now() < limit, "append child did not connect");
+            assert!(Instant::now() < limit, "crash child did not connect");
             thread::sleep(POLL_INTERVAL);
         }
     }
@@ -99,13 +104,13 @@ impl AppendChild {
             if let Some(status) = self.0.try_wait().unwrap() {
                 return status;
             }
-            assert!(Instant::now() < limit, "killed append child was not reaped");
+            assert!(Instant::now() < limit, "killed crash child was not reaped");
             thread::sleep(POLL_INTERVAL);
         }
     }
 }
 
-impl Drop for AppendChild {
+impl Drop for CrashChild {
     fn drop(&mut self) {
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
             let _ = self.0.kill();
@@ -116,7 +121,7 @@ impl Drop for AppendChild {
 
 fn read_ack(stream: &mut UnixStream) -> Lsn {
     let mut bytes = [0; 8];
-    stream.read_exact(&mut bytes).expect("durable append ACK");
+    stream.read_exact(&mut bytes).expect("durable child ACK");
     Lsn(u64::from_le_bytes(bytes))
 }
 
@@ -167,7 +172,7 @@ fn append_then_stop(
     let listener = UnixListener::bind(root.join(SOCKET)).unwrap();
     listener.set_nonblocking(true).unwrap();
 
-    let mut child = AppendChild::spawn(root);
+    let mut child = CrashChild::spawn(root, "append_child");
     let mut stream = child.connect(&listener);
     let sibling_lsn = read_ack(&mut stream);
     assert_eq!(sibling_lsn, Lsn(1));
@@ -175,7 +180,6 @@ fn append_then_stop(
     stream.write_all(&[CONTINUE]).unwrap();
     let interrupted_lsn = read_ack(&mut stream);
     assert_eq!(interrupted_lsn, Lsn(2));
-    const SIGKILL: i32 = 9;
     assert_eq!(child.kill_and_reap().signal(), Some(SIGKILL));
     let recovered = reopen_wal(root, sibling, interrupted);
     assert_eq!(interrupted_lsn, recovered.0);
@@ -202,7 +206,12 @@ fn reopen_wal(
     (second.lsn, recovered)
 }
 
-fn fixture_payload(owner: &OwnedSpace, text: &str, vector: &[f32]) -> SpaceEncodePayload {
+fn fixture_payload(
+    owner: &OwnedSpace,
+    text: &str,
+    vector: &[f32],
+    deduplicate: bool,
+) -> SpaceEncodePayload {
     let identity = owner.paths.identity();
     let keys = owner.payload_keys();
     // Both generation-local rows use the same packed ID and native request ID.
@@ -250,8 +259,8 @@ fn fixture_payload(owner: &OwnedSpace, text: &str, vector: &[f32]) -> SpaceEncod
             edges: Vec::new(),
             request_hash: *digest.finalize().as_bytes(),
             response_payload: Vec::new(),
-            deduplicate: false,
-            content_hash: None,
+            deduplicate,
+            content_hash: deduplicate.then(|| content_hash(text)),
             occurred_at_unix_nanos: Some(77),
             created_at_unix_nanos: 111,
             subject: None,
@@ -273,7 +282,6 @@ fn pending_limit() -> NonZeroU64 {
 }
 
 struct Fixture {
-    root: TempDir,
     catalog: Arc<NamespaceCatalog>,
     namespace: NamespacePaths,
     control: MetadataDb,
@@ -293,28 +301,33 @@ impl OwnedSpace {
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+    fn new(root: &Path, verifier: LogVerifier) -> Self {
+        let fixture = Self::load(root, |path| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            GenerationKeystore::create(path, Arc::new(MemoryReplica::new()), verifier).unwrap()
+        });
+        fixture.placements().initialize().unwrap();
+        fixture
+    }
+
+    fn reopen(root: &Path, verifier: LogVerifier) -> Self {
+        Self::load(root, |path| {
+            GenerationKeystore::open_existing(path, Arc::new(MemoryReplica::new()), verifier)
+                .unwrap()
+        })
+    }
+
+    fn load(
+        root: &Path,
+        open_custody: impl FnOnce(&Path) -> GenerationKeystore<Arc<MemoryReplica>>,
+    ) -> Self {
         let catalog =
-            NamespaceCatalog::reconcile(root.path(), &[(LOCAL.raw(), "crash-fixture".into())])
-                .unwrap();
+            NamespaceCatalog::reconcile(root, &[(LOCAL.raw(), "crash-fixture".into())]).unwrap();
         let namespace = catalog.lookup(LOCAL).unwrap();
-        fs::create_dir_all(namespace.root()).unwrap();
+        let custody = open_custody(&namespace.root().join("fixture-generation-custody"));
         let control = MetadataDb::open(namespace.metadata_db()).unwrap();
-        SpacePlacements::new(control.db(), namespace.uuid(), pending_limit())
-            .unwrap()
-            .initialize()
-            .unwrap();
-        let signer = LogSigner::generate().unwrap();
-        let custody = GenerationKeystore::create(
-            &namespace.root().join("fixture-generation-custody"),
-            Arc::new(MemoryReplica::new()),
-            signer.verifier(),
-        )
-        .unwrap();
         let ring = KeyRing::new(1, &[7; brain_crypto::KEK_LEN]).unwrap();
         Self {
-            root,
             catalog,
             namespace,
             control,
@@ -334,7 +347,8 @@ impl Fixture {
             Uuid::from_bytes([number + 1; 16]),
         )
         .unwrap();
-        let paths = SpaceGenerationPaths::new(self.root.path(), &self.namespace, identity).unwrap();
+        let paths = SpaceGenerationPaths::new(self.catalog.shard_root(), &self.namespace, identity)
+            .unwrap();
         let request = StagedSpaceRegistration::new(
             identity.namespace(),
             identity.space(),
@@ -364,10 +378,7 @@ impl Fixture {
             .unwrap();
         request
             .initialize(
-                &paths,
-                records,
-                snapshot,
-                attested,
+                StagedGeneration::new(&paths, records, snapshot, attested).unwrap(),
                 LOCAL,
                 &self.catalog,
                 cache(),
@@ -393,7 +404,25 @@ impl Fixture {
         }
     }
 
-    fn open(&mut self, owner: &OwnedSpace) -> OpenedSpace {
+    fn published(&self, number: u8) -> OwnedSpace {
+        let placement = self
+            .placements()
+            .lookup(SpaceId::from([number; 16]))
+            .unwrap()
+            .unwrap();
+        let paths = SpaceGenerationPaths::new(
+            self.catalog.shard_root(),
+            &self.namespace,
+            placement.intent().identity(),
+        )
+        .unwrap();
+        OwnedSpace {
+            paths,
+            fixture_key: number,
+        }
+    }
+
+    fn pin(&mut self, owner: &OwnedSpace) -> (PublishedSpaceRecords, SpacePlacement) {
         let identity = owner.paths.identity();
         let placement = self.placements().lookup(identity.space()).unwrap().unwrap();
         let GenerationKeyState::Live(snapshot) =
@@ -404,12 +433,14 @@ impl Fixture {
         else {
             panic!("owned generation key must still be live");
         };
-        let (mut db, pin) = PublishedSpaceRecords::pin(&owner.paths, placement, snapshot)
-            .unwrap()
-            .open_clean_pinned(cache())
-            .unwrap();
-        db.set_entity_keys(Arc::new(owner.payload_keys()));
-        OpenedSpace { db, pin, placement }
+        let pin = PublishedSpaceRecords::pin(&owner.paths, placement, snapshot).unwrap();
+        (pin, placement)
+    }
+
+    fn open(&mut self, owner: &OwnedSpace) -> OpenedSpace {
+        let (pin, placement) = self.pin(owner);
+        let (db, pin) = pin.open_clean_pinned(cache()).unwrap();
+        OpenedSpace::with_keys(db, pin, placement, owner)
     }
 }
 
@@ -423,13 +454,28 @@ struct OpenedSpace {
 struct DurableMemory {
     receipt: SpaceEncodeReceipt,
     row: MemoryMetadata,
+    memory_count: u64,
     text: Vec<u8>,
     vector: [f32; VECTOR_DIM],
     pointer: VectorPointer,
     frame_files: Vec<(std::ffi::OsString, [u8; 32])>,
+    fingerprints: Vec<([u8; 64], FingerprintEntry)>,
+    macs: Vec<([u8; 32], MemoryPayload)>,
+    extraction_queue: Vec<(MemoryId, u64)>,
+    next_lsn: u64,
 }
 
 impl OpenedSpace {
+    fn with_keys(
+        mut db: MetadataDb,
+        pin: PublishedSpaceRecords,
+        placement: SpacePlacement,
+        owner: &OwnedSpace,
+    ) -> Self {
+        db.set_entity_keys(Arc::new(owner.payload_keys()));
+        Self { db, pin, placement }
+    }
+
     fn commit(&self, lsn: Lsn, payload: &SpaceEncodePayload) -> SpaceEncodeReceipt {
         self.pin
             .commit_space_encode(&self.db, LOCAL, self.placement, lsn, payload)
@@ -456,13 +502,9 @@ impl OpenedSpace {
         let receipt = read_space_encode_receipt(&txn, identity, LOCAL, NATIVE_REQUEST)
             .unwrap()
             .unwrap();
-        let row = txn
-            .open_table(MEMORIES_TABLE)
-            .unwrap()
-            .get(MEMORY.to_be_bytes())
-            .unwrap()
-            .unwrap()
-            .value();
+        let memories = txn.open_table(MEMORIES_TABLE).unwrap();
+        let memory_count = memories.len().unwrap();
+        let row = memories.get(MEMORY.to_be_bytes()).unwrap().unwrap().value();
         let text = TextReader::open(
             &txn,
             self.db.subject_keys(),
@@ -494,13 +536,46 @@ impl OpenedSpace {
             })
             .collect::<Vec<_>>();
         frame_files.sort_unstable();
+        let fingerprints = txn
+            .open_table(FINGERPRINTS_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value(), value.value())
+            })
+            .collect();
+        let macs = txn
+            .open_table(DEDUP_MAC_KEYS_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value(), value.value())
+            })
+            .collect();
+        let extraction_queue = extraction_queue_drain(&txn, 10).unwrap();
+        let next_lsn = txn
+            .open_table(NEXT_LSN_TABLE)
+            .unwrap()
+            .get(())
+            .unwrap()
+            .unwrap()
+            .value();
         DurableMemory {
             receipt,
             row,
+            memory_count,
             text,
             vector,
             pointer,
             frame_files,
+            fingerprints,
+            macs,
+            extraction_queue,
+            next_lsn,
         }
     }
 }
@@ -549,7 +624,8 @@ fn expected_memory(
 
 #[test]
 fn durable_space_encode_survives_kill_before_commit() {
-    let mut fixture = Fixture::new();
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new(root.path(), LogSigner::generate().unwrap().verifier());
     let sibling = fixture.publish(4);
     let interrupted = fixture.publish(7);
     let sibling_text = "the sibling committed before the interruption";
@@ -558,17 +634,15 @@ fn durable_space_encode_survives_kill_before_commit() {
     sibling_vector[0] = 1.0;
     let mut interrupted_vector = [0.0; VECTOR_DIM];
     interrupted_vector[1] = 1.0;
-    let sibling_payload = fixture_payload(&sibling, sibling_text, &sibling_vector);
-    let interrupted_payload = fixture_payload(&interrupted, interrupted_text, &interrupted_vector);
+    let sibling_payload = fixture_payload(&sibling, sibling_text, &sibling_vector, false);
+    let interrupted_payload =
+        fixture_payload(&interrupted, interrupted_text, &interrupted_vector, false);
     fixture.open(&interrupted).assert_empty();
 
     let sibling_db = fixture.open(&sibling);
     let mut sibling_before_kill = None;
-    let (lsn, recovered) = append_then_stop(
-        fixture.root.path(),
-        &sibling_payload,
-        &interrupted_payload,
-        |lsn| {
+    let (lsn, recovered) =
+        append_then_stop(root.path(), &sibling_payload, &interrupted_payload, |lsn| {
             let receipt = sibling_db.commit(lsn, &sibling_payload);
             let state = sibling_db.snapshot(&sibling);
             expected_memory(
@@ -581,8 +655,7 @@ fn durable_space_encode_survives_kill_before_commit() {
                 &sibling_vector,
             );
             sibling_before_kill = Some(state);
-        },
-    );
+        });
     drop(sibling_db);
     let sibling_before_kill = sibling_before_kill.unwrap();
     assert_eq!(recovered.native_request_id(), NATIVE_REQUEST);
@@ -628,8 +701,7 @@ fn durable_space_encode_survives_kill_before_commit() {
     drop(owner);
 
     let owner = fixture.open(&interrupted);
-    let (replay_lsn, recovered) =
-        reopen_wal(fixture.root.path(), &sibling_payload, &interrupted_payload);
+    let (replay_lsn, recovered) = reopen_wal(root.path(), &sibling_payload, &interrupted_payload);
     assert_eq!(replay_lsn, lsn);
     assert_eq!(owner.snapshot(&interrupted), recovered_state);
     assert_eq!(owner.commit(lsn, &recovered), receipt);
@@ -638,4 +710,201 @@ fn durable_space_encode_survives_kill_before_commit() {
         fixture.open(&sibling).snapshot(&sibling),
         sibling_before_kill
     );
+}
+
+const HIT_SOCKET: &str = "hit.sock";
+const HIT_VERIFIER: &str = "fixture-verifier";
+const HIT_TARGET: u8 = 7;
+const HIT_TEXT: &str = "content bound before the receipt owner is killed";
+const HIT_REQUEST: RequestId = RequestId(Uuid::from_bytes([0x83; 16]));
+const HIT_SESSION: SessionId = SessionId(9);
+
+fn hit_request(owner: &OwnedSpace, text: &str) -> ContentHitRequest {
+    ContentHitRequest::new(
+        owner.paths.identity(),
+        LOCAL,
+        HIT_REQUEST,
+        *blake3::hash(text.as_bytes()).as_bytes(),
+        content_hash(text),
+        HIT_SESSION,
+        None,
+    )
+    .unwrap()
+}
+
+fn bind_hit(
+    opened: &OpenedSpace,
+    request: &ContentHitRequest,
+    schema: bool,
+) -> Result<Option<SpaceEncodeReceipt>, SpaceEncodeReceiptError> {
+    opened.pin.commit_content_hit_with_keys(
+        &opened.db,
+        LOCAL,
+        opened.placement,
+        request,
+        schema,
+        opened.db.subject_keys(),
+    )
+}
+
+#[test]
+#[ignore = "run only as the owned crash-fixture child"]
+fn bind_content_hit_child() {
+    let root = PathBuf::from(std::env::var_os(CHILD_ROOT).expect("owned fixture path"));
+    let mut stream = UnixStream::connect(root.join(HIT_SOCKET)).unwrap();
+    stream.set_read_timeout(Some(CHILD_HOLD_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(CHILD_HOLD_TIMEOUT)).unwrap();
+    let verifier = LogVerifier::from_bytes(&fs::read(root.join(HIT_VERIFIER)).unwrap()).unwrap();
+    let mut fixture = Fixture::reopen(&root, verifier);
+    let target = fixture.published(HIT_TARGET);
+    let opened = fixture.open(&target);
+    drop(fixture);
+
+    let receipt = bind_hit(&opened, &hit_request(&target, HIT_TEXT), true)
+        .unwrap()
+        .unwrap();
+    assert!(receipt.was_deduplicated());
+    stream
+        .write_all(&receipt.source_lsn().raw().to_le_bytes())
+        .unwrap();
+    let outcome = stream.read_exact(&mut [0]);
+    drop(opened);
+    panic!("content-hit child left the crash boundary: {outcome:?}");
+}
+
+fn seed_wal(root: &Path, sibling: &SpaceEncodePayload, target: &SpaceEncodePayload) {
+    let wal_path = root.join("wal");
+    let records = vec![sibling.wal_record(), target.wal_record()];
+    glommio::LocalExecutorBuilder::default()
+        .name("crash-fixture-seed")
+        .spawn(move || async move {
+            let wal = Wal::create(wal_path, SHARD).await.unwrap();
+            assert_eq!(wal.append_many(records).await.unwrap(), [Lsn(1), Lsn(2)]);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn stored_hit(opened: &OpenedSpace) -> SpaceEncodeReceipt {
+    let txn = opened.db.read_txn().unwrap();
+    read_space_encode_receipt(&txn, opened.pin.identity(), LOCAL, HIT_REQUEST)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn content_hit_crash_survives_kill_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let verifier = LogSigner::generate().unwrap().verifier();
+    fs::write(root.path().join(HIT_VERIFIER), verifier.as_bytes()).unwrap();
+    let mut fixture = Fixture::new(root.path(), verifier);
+    let sibling = fixture.publish(4);
+    let target = fixture.publish(HIT_TARGET);
+    let sibling_text = "a sibling retains its independent content-hit receipt";
+    let mut sibling_vector = [0.0; VECTOR_DIM];
+    sibling_vector[0] = 1.0;
+    let mut target_vector = [0.0; VECTOR_DIM];
+    target_vector[1] = 1.0;
+    let sibling_payload = fixture_payload(&sibling, sibling_text, &sibling_vector, true);
+    let target_payload = fixture_payload(&target, HIT_TEXT, &target_vector, true);
+    seed_wal(root.path(), &sibling_payload, &target_payload);
+
+    let sibling_request = hit_request(&sibling, sibling_text);
+    let sibling_db = fixture.open(&sibling);
+    sibling_db.commit(Lsn(1), &sibling_payload);
+    let sibling_before = sibling_db.snapshot(&sibling);
+    let sibling_receipt = bind_hit(&sibling_db, &sibling_request, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sibling_db.snapshot(&sibling), sibling_before);
+    drop(sibling_db);
+
+    let target_db = fixture.open(&target);
+    target_db.commit(Lsn(2), &target_payload);
+    let target_before = target_db.snapshot(&target);
+    assert_eq!(target_before.memory_count, 1);
+    assert_eq!(target_before.fingerprints.len(), 1);
+    assert_eq!(target_before.extraction_queue.len(), 1);
+    drop(target_db);
+    drop(fixture);
+
+    let listener = UnixListener::bind(root.path().join(HIT_SOCKET)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = CrashChild::spawn(root.path(), "bind_content_hit_child");
+    let mut stream = child.connect(&listener);
+    assert_eq!(read_ack(&mut stream), Lsn(2));
+    assert_eq!(child.kill_and_reap().signal(), Some(SIGKILL));
+
+    let mut fixture = Fixture::reopen(root.path(), verifier);
+    let (pin, _) = fixture.pin(&target);
+    assert!(matches!(
+        pin.open_clean_pinned(cache()),
+        Err(SpaceRecordsError::RepairRequired)
+    ));
+    let (pin, placement) = fixture.pin(&target);
+    let (db, pin) = pin.open_for_replay(cache()).unwrap();
+    let recovered = OpenedSpace::with_keys(db, pin, placement, &target);
+    let receipt = stored_hit(&recovered);
+    assert_eq!(receipt.identity(), target.paths.identity());
+    assert_eq!(receipt.request_id(), sibling_receipt.request_id());
+    assert_eq!(receipt.memory_id(), sibling_receipt.memory_id());
+    assert_eq!(receipt.namespace(), sibling_receipt.namespace());
+    assert_eq!(
+        receipt.request_digest(),
+        blake3::hash(HIT_TEXT.as_bytes()).as_bytes()
+    );
+    assert_eq!(receipt.source_lsn(), Lsn(2));
+    assert_eq!(sibling_receipt.source_lsn(), Lsn(1));
+    assert_eq!(receipt.lsn(), Lsn::ZERO);
+    assert_eq!(receipt.session_id(), HIT_SESSION);
+    assert_eq!(receipt.operation_time_unix_nanos(), 0);
+    assert_eq!(
+        receipt.embedding_model_fp(),
+        target_before.receipt.embedding_model_fp()
+    );
+    assert!(receipt.was_deduplicated());
+    assert!(receipt.has_active_schema());
+    assert!(receipt.queued_stages().next().is_none());
+    assert_eq!(recovered.snapshot(&target), target_before);
+    reopen_wal(root.path(), &sibling_payload, &target_payload);
+
+    let txn = recovered.db.write_txn().unwrap();
+    txn.open_table(MEMORIES_TABLE)
+        .unwrap()
+        .insert(
+            MEMORY.to_be_bytes(),
+            target_before.row.with_encoded_at_lsn(20),
+        )
+        .unwrap();
+    txn.commit().unwrap();
+    drop(recovered);
+
+    let request = hit_request(&target, HIT_TEXT);
+    let reopened = fixture.open(&target);
+    assert_eq!(bind_hit(&reopened, &request, false).unwrap(), Some(receipt));
+    let txn = reopened.db.write_txn().unwrap();
+    txn.open_table(MEMORIES_TABLE)
+        .unwrap()
+        .remove(MEMORY.to_be_bytes())
+        .unwrap();
+    txn.commit().unwrap();
+    drop(reopened);
+
+    let reopened = fixture.open(&target);
+    let conflict = hit_request(&target, "same request with different content");
+    assert!(matches!(
+        bind_hit(&reopened, &conflict, false),
+        Err(SpaceEncodeReceiptError::Conflict)
+    ));
+    assert_eq!(bind_hit(&reopened, &request, false).unwrap(), Some(receipt));
+    assert_eq!(stored_hit(&reopened), receipt);
+    let sibling_db = fixture.open(&sibling);
+    assert_eq!(sibling_db.snapshot(&sibling), sibling_before);
+    assert_eq!(stored_hit(&sibling_db), sibling_receipt);
+    assert_eq!(
+        bind_hit(&sibling_db, &sibling_request, true).unwrap(),
+        Some(sibling_receipt)
+    );
+    reopen_wal(root.path(), &sibling_payload, &target_payload);
 }

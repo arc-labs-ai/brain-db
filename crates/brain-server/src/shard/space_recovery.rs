@@ -7,14 +7,116 @@ use std::sync::Arc;
 use brain_core::{NamespaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    select_active_space, GenerationRootKeys, MetadataDb, PlacementState, PublishedSpaceRecords,
-    SpacePlacement,
+    read_space_encode_receipt, select_active_space, tables::memory::MEMORIES_TABLE,
+    GenerationRootKeys, MetadataDb, PlacementState, PublishedSpaceRecords, SpaceEncodeReceipt,
+    SpacePlacement, SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError,
+    SpaceRepairTarget,
 };
 use brain_planner::executor::context::NamespaceStores;
-use brain_storage::recovery::MetadataSinkError;
-use brain_storage::wal::{payload::SpaceEncodePayload, record::Lsn};
+use brain_planner::executor::ResidentSpaceRecords;
+use brain_storage::arena::{ArenaFile, SlotAllocator};
+use brain_storage::recovery::{
+    recover, MetadataSink, MetadataSinkError, RecoveryError, RecoveryReport,
+};
+use brain_storage::wal::{
+    payload::{SpaceEncodePayload, SpaceTransactionOperationPayload, SpaceTransactionPayload},
+    record::Lsn,
+    WalReader,
+};
+use brain_storage::{NamespaceCatalog, ShardPaths};
+use redb::ReadableTable;
 
 use super::keys::{KeystoreKeySources, NamespaceGenerationCustody};
+use super::{ShardError, ShardRecoverySinks};
+
+/// Startup proof bound to the exact catalog and shared metadata owner used by replay.
+pub struct ReconciledSpaceWal {
+    catalog: Arc<NamespaceCatalog>,
+    shared: Arc<MetadataDb>,
+    paths: ShardPaths,
+    shard_uuid: [u8; 16],
+    through: Lsn,
+}
+
+impl ReconciledSpaceWal {
+    pub fn reconcile(
+        arena: &mut ArenaFile,
+        paths: ShardPaths,
+        shard_uuid: [u8; 16],
+        stores: &NamespaceStores,
+        custody: Option<Arc<KeystoreKeySources>>,
+    ) -> Result<(Option<RecoveryReport>, SlotAllocator, Self), ShardError> {
+        let shared = stores.shared();
+        let pending = SpaceRepairJournal::new(shared, &paths, shard_uuid)?.pending()?;
+        let wal_dir = paths.wal_dir();
+        let durable = MetadataSink::durable_lsn(shared.as_ref());
+        let (report, allocator) = if super::wal_segments_present(&wal_dir)? {
+            if let Some(intent) = pending.filter(|intent| intent.resolved_through().raw() > durable)
+            {
+                let mut reader =
+                    WalReader::open(&wal_dir, shard_uuid).map_err(RecoveryError::from)?;
+                let mut found = durable;
+                for record in &mut reader {
+                    found = record.map_err(RecoveryError::from)?.lsn.raw();
+                    if found >= intent.resolved_through().raw() {
+                        break;
+                    }
+                }
+                require_repair_prefix(Some(intent), Lsn(found))?;
+            }
+            let sinks =
+                ShardRecoverySinks::new(stores.clone()).with_space_custody(custody, pending);
+            let (report, allocator) = recover(arena, &wal_dir, shard_uuid, &sinks)?;
+            (Some(report), allocator)
+        } else {
+            if durable != 0 {
+                return Err(RecoveryError::MissingWalAfterCheckpoint {
+                    durable_lsn: durable,
+                }
+                .into());
+            }
+            (None, SlotAllocator::rebuild_from_arena(arena))
+        };
+        let through = Lsn(report.as_ref().map_or(0, |report| report.next_lsn - 1));
+        require_repair_prefix(pending, through)?;
+        let proof = Self {
+            catalog: Arc::clone(stores.catalog()),
+            shared: Arc::clone(shared),
+            paths,
+            shard_uuid,
+            through,
+        };
+        Ok((report, allocator, proof))
+    }
+
+    pub fn through(&self) -> Lsn {
+        self.through
+    }
+
+    pub fn journal<'a>(
+        &self,
+        stores: &'a NamespaceStores,
+    ) -> Result<SpaceRepairJournal<'a>, SpaceRepairJournalError> {
+        if !Arc::ptr_eq(&self.catalog, stores.catalog())
+            || !Arc::ptr_eq(&self.shared, stores.shared())
+        {
+            return Err(SpaceRepairJournalError::WrongStore);
+        }
+        SpaceRepairJournal::new(stores.shared(), &self.paths, self.shard_uuid)
+    }
+}
+
+fn require_repair_prefix(pending: Option<SpaceRepairIntent>, found: Lsn) -> Result<(), ShardError> {
+    if let Some(intent) = pending {
+        if found.raw() < intent.resolved_through().raw() {
+            return Err(ShardError::SpaceRepairPrefix {
+                required: intent.resolved_through().raw(),
+                found: found.raw(),
+            });
+        }
+    }
+    Ok(())
+}
 
 /// The startup replay driver is synchronous and visits records in LSN order.
 /// Retain one generation engine, closing it before admitting another one.
@@ -22,6 +124,7 @@ pub struct SpaceRecovery {
     custody: Arc<KeystoreKeySources>,
     current: RefCell<Option<ReplayGeneration>>,
     cache_bytes: NonZeroUsize,
+    pending_repair: Option<SpaceRepairIntent>,
 }
 
 struct ReplayGeneration {
@@ -31,15 +134,20 @@ struct ReplayGeneration {
     placement: SpacePlacement,
     namespace: NamespaceId,
     binding: GenerationBindingId,
+    verify_through: Option<Lsn>,
 }
 
 impl SpaceRecovery {
-    pub fn new(custody: Arc<KeystoreKeySources>) -> Self {
+    pub fn new(
+        custody: Arc<KeystoreKeySources>,
+        pending_repair: Option<SpaceRepairIntent>,
+    ) -> Self {
         Self {
             custody,
             current: RefCell::new(None),
             cache_bytes: NonZeroUsize::new(brain_metadata::page_cache::metadata_bytes())
                 .unwrap_or(NonZeroUsize::MIN),
+            pending_repair,
         }
     }
 
@@ -49,18 +157,75 @@ impl SpaceRecovery {
         lsn: Lsn,
         record: &SpaceEncodePayload,
     ) -> Result<(), MetadataSinkError> {
+        let identity = record.identity();
+        let namespace = record.local_namespace();
+        record.body_for(identity, namespace).map_err(scope)?;
+        self.ensure_owner(stores, identity, namespace, lsn)?;
         let mut current = self.current.borrow_mut();
-        if let Some(owner) = current.as_mut() {
-            if owner.pin.identity() == record.identity()
-                && owner.namespace == record.local_namespace()
-            {
-                return owner.apply(lsn, record);
+        current
+            .as_mut()
+            .expect("ensure_owner installs the exact generation")
+            .apply(lsn, record)
+    }
+
+    pub fn apply_transaction(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        transaction: &SpaceTransactionPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let identity = transaction.identity();
+        let namespace = transaction.local_namespace();
+        let mut expected_subject = None;
+        for member in transaction.members() {
+            let SpaceTransactionOperationPayload::Encode(record) = member.payload() else {
+                continue;
+            };
+            let body = record.body_for(identity, namespace).map_err(scope)?;
+            match expected_subject {
+                Some(expected) if expected != body.subject => {
+                    return Err(scope("transaction ENCODE subjects do not match"));
+                }
+                None => expected_subject = Some(body.subject),
+                _ => {}
             }
+        }
+        self.ensure_owner(stores, identity, namespace, lsn)?;
+        let mut current = self.current.borrow_mut();
+        current
+            .as_mut()
+            .expect("ensure_owner installs the exact generation")
+            .apply_transaction(lsn, transaction)
+    }
+
+    fn ensure_owner(
+        &self,
+        stores: &NamespaceStores,
+        identity: brain_storage::SpaceIdentity,
+        namespace: NamespaceId,
+        lsn: Lsn,
+    ) -> Result<(), MetadataSinkError> {
+        let mut current = self.current.borrow_mut();
+        if current
+            .as_ref()
+            .is_some_and(|owner| owner.pin.identity() == identity && owner.namespace == namespace)
+        {
+            return Ok(());
         }
         drop(current.take());
 
-        let identity = record.identity();
-        let namespace = record.local_namespace();
+        let pending = self.pending_repair.filter(|intent| {
+            let target = intent.target();
+            target.identity().space() == identity.space()
+                && (target.namespace() == namespace
+                    || target.identity().namespace() == identity.namespace())
+        });
+        if let Some(intent) = pending {
+            if intent.target().identity() != identity || lsn.raw() > intent.resolved_through().raw()
+            {
+                return Err(scope("WAL conflicts with a pending exact space repair"));
+            }
+        }
         if namespace.is_system() {
             return Err(scope("the system namespace cannot own a space ENCODE"));
         }
@@ -102,32 +267,44 @@ impl SpaceRecovery {
             return Err(scope("WAL space placement is not active"));
         };
         let binding = GenerationBindingId::from_bytes(active.key_binding()).map_err(scope)?;
-        let body = record.body_for(identity, namespace).map_err(scope)?;
-        let keys = GenerationRootKeys::new(identity, keystore, ring)
-            .and_then(|keys| {
-                keys.replay_payload_key(binding, body.subject.map(SubjectId::from_bytes))
-            })
-            .map_err(scope)?;
+        if let Some(intent) = pending {
+            if SpaceRepairTarget::from_active(namespace, placement).map_err(scope)?
+                != intent.target()
+            {
+                return Err(scope("WAL space placement differs from its pending repair"));
+            }
+        }
         let (db, pin) = selected
             .pin()
             .map_err(scope)?
             .open_for_replay(self.cache_bytes)
             .map_err(unavailable)?;
-        pin.commit_space_encode_with_keys(&db, namespace, placement, lsn, record, &keys)?;
-        *current = Some(ReplayGeneration {
+        let verify_through = pending.map(SpaceRepairIntent::resolved_through);
+        if let Some(through) = verify_through {
+            ResidentSpaceRecords::require_engine_resolved_through(&db, through).map_err(scope)?;
+        }
+        let owner = ReplayGeneration {
             db,
             pin,
             custody,
             placement,
             namespace,
             binding,
-        });
+            verify_through,
+        };
+        *current = Some(owner);
         Ok(())
     }
 }
 
 impl ReplayGeneration {
     fn apply(&mut self, lsn: Lsn, record: &SpaceEncodePayload) -> Result<(), MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+            return self.verify_committed(lsn, record);
+        }
         let identity = self.pin.identity();
         let body = record.body_for(identity, self.namespace).map_err(scope)?;
         let (keystore, ring) = self.custody.parts_mut();
@@ -146,6 +323,106 @@ impl ReplayGeneration {
         )?;
         Ok(())
     }
+
+    fn apply_transaction(
+        &mut self,
+        lsn: Lsn,
+        transaction: &SpaceTransactionPayload,
+    ) -> Result<(), MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+            for member in transaction.members() {
+                if let SpaceTransactionOperationPayload::Encode(record) = member.payload() {
+                    self.verify_committed(lsn, record)?;
+                }
+            }
+            return Ok(());
+        }
+        let encode_subject = transaction.members().iter().find_map(|member| {
+            if let SpaceTransactionOperationPayload::Encode(record) = member.payload() {
+                Some(record)
+            } else {
+                None
+            }
+        });
+        let keys = if let Some(record) = encode_subject {
+            let body = record
+                .body_for(self.pin.identity(), self.namespace)
+                .map_err(scope)?;
+            let (keystore, ring) = self.custody.parts_mut();
+            Some(
+                GenerationRootKeys::new(self.pin.identity(), keystore, ring)
+                    .and_then(|keys| {
+                        keys.replay_payload_key(
+                            self.binding,
+                            body.subject.map(SubjectId::from_bytes),
+                        )
+                    })
+                    .map_err(scope)?,
+            )
+        } else {
+            None
+        };
+        match keys.as_ref() {
+            Some(keys) => self.pin.commit_space_transaction_with_keys(
+                &self.db,
+                self.namespace,
+                self.placement,
+                lsn,
+                transaction,
+                keys,
+            )?,
+            None => self.pin.commit_space_transaction_without_keys(
+                &self.db,
+                self.namespace,
+                self.placement,
+                lsn,
+                transaction,
+            )?,
+        };
+        Ok(())
+    }
+
+    fn verify_committed(
+        &self,
+        lsn: Lsn,
+        record: &SpaceEncodePayload,
+    ) -> Result<(), MetadataSinkError> {
+        let identity = self.pin.identity();
+        let body = record.body_for(identity, self.namespace).map_err(scope)?;
+        let expected =
+            SpaceEncodeReceipt::from_payload(self.namespace, lsn, record).map_err(scope)?;
+        let txn = self.db.read_txn().map_err(unavailable)?;
+        let receipt =
+            read_space_encode_receipt(&txn, identity, self.namespace, record.native_request_id())
+                .map_err(unavailable)?;
+        let rows = txn.open_table(MEMORIES_TABLE).map_err(unavailable)?;
+        let memory_id = body.memory_id.to_be_bytes();
+        let row = rows
+            .get(memory_id)
+            .map_err(unavailable)?
+            .map(|row| row.value());
+        let row_matches = row.is_some_and(|row| {
+            row.memory_id_bytes == memory_id
+                && row.namespace_id == self.namespace.raw()
+                && row.space_id_bytes == <[u8; 16]>::from(identity.space())
+                && row.slot_id == body.memory_id.slot()
+                && row.slot_version == body.memory_id.version()
+                && row.encoded_at_lsn == lsn.raw()
+                && row.created_at_unix_nanos == body.created_at_unix_nanos
+                && row.occurred_at_unix_nanos == body.occurred_at_unix_nanos
+                && row.subject_bytes == body.subject
+                && row.embedding_model_fp == body.embedding_model_fp
+        });
+        if receipt != Some(expected) || !row_matches {
+            return Err(scope(
+                "pending repair requires exact committed ENCODE evidence",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn scope(error: impl std::fmt::Display) -> MetadataSinkError {
@@ -158,11 +435,21 @@ fn unavailable(error: impl std::fmt::Display) -> MetadataSinkError {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Read, Write as _};
+    use std::os::unix::{
+        net::{UnixListener, UnixStream},
+        process::ExitStatusExt,
+    };
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
     use brain_core::{MemoryId, MemoryKind, RequestId, Salience, SessionId, SpaceId, TrustTier};
     use brain_crypto::{FileReplica, KeyId, Keystore};
     use brain_metadata::{
-        GenerationKeyScope, RowScope, SpacePlacements, SpaceProvisionOutcome,
-        SpacePublicationContinuation, StagedSpaceRegistration, TextReader,
+        tables::fingerprint::content_hash, ContentHitRequest, GenerationKeyScope,
+        GenerationPayloadKey, RowScope, SpacePlacements, SpaceProvisionOutcome,
+        SpacePublicationContinuation, SpaceRecordsError, StagedSpaceRegistration, TextReader,
     };
     use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
     use brain_ops::{DispatchOutcome, OpError, RequestCaller};
@@ -170,7 +457,9 @@ mod tests {
     use brain_protocol::ops::memory::{RecallRequest, RecallScopeWire};
     use brain_protocol::MemoryInspectRequest;
     use brain_storage::recovery::{MetadataSink, RecoveryError};
-    use brain_storage::wal::{Wal, WalRecord};
+    use brain_storage::wal::{
+        CheckpointBeginPayload, CheckpointEndPayload, Wal, WalPayload, WalRecord,
+    };
     use brain_storage::{NamespaceCatalog, NamespacePaths, ShardPaths, SpaceIdentity};
     use redb::ReadableTable;
 
@@ -197,12 +486,7 @@ mod tests {
             let shard_root = root.path().join("0");
             brain_storage::ensure_dirs(&shard_root).unwrap();
             let layout = ShardPaths::at(&shard_root);
-            let config = crate::config::KeystoreConfig {
-                dir: Some(root.path().join("deployment-keys")),
-                replica_dir: Some(root.path().join("replica")),
-                signing_seed: None,
-            };
-            let custody = Arc::new(super::super::keys::open(&config, root.path(), None).unwrap());
+            let custody = Arc::new(fixture_custody(root.path()));
             let shared = Arc::new(MetadataDb::open(layout.metadata_db()).unwrap());
             let write = shared.write_txn().unwrap();
             let namespace =
@@ -229,6 +513,15 @@ mod tests {
         }
 
         fn payload(&self, number: u8, text: &str) -> SpaceEncodePayload {
+            self.payload_with_dedup(number, text, false)
+        }
+
+        fn payload_with_dedup(
+            &self,
+            number: u8,
+            text: &str,
+            deduplicate: bool,
+        ) -> SpaceEncodePayload {
             let space = SpaceId::from([number; 16]);
             let request = RequestId::from([4; 16]);
             let memory = self.memory();
@@ -333,8 +626,8 @@ mod tests {
                     occurred_at_unix_nanos: None,
                     arena_slot: memory.slot(),
                     embedding_model_fp: MODEL,
-                    content_hash: None,
-                    deduplicate: false,
+                    content_hash: deduplicate.then(|| content_hash(text)),
+                    deduplicate,
                 },
             )
             .with_namespace(self.namespace)
@@ -367,6 +660,15 @@ mod tests {
                 .with_key_sources(self.custody.clone())
                 .with_generation_custody(Some(self.custody.clone()))
         }
+    }
+
+    fn fixture_custody(root: &Path) -> KeystoreKeySources {
+        let config = crate::config::KeystoreConfig {
+            dir: Some(root.join("deployment-keys")),
+            replica_dir: Some(root.join("replica")),
+            signing_seed: None,
+        };
+        super::super::keys::open(&config, root, None).unwrap()
     }
 
     #[test]
@@ -619,5 +921,510 @@ mod tests {
             .unwrap()
             .unwrap();
         result.expect("native reads must finish").unwrap().unwrap();
+    }
+
+    const DIRTY_CHILD_ROOT: &str = "BRAIN_TEST_DIRTY_SPACE_ROOT";
+    const DIRTY_CHILD_NAMESPACE: &str = "BRAIN_TEST_DIRTY_SPACE_NAMESPACE";
+    const DIRTY_CHILD_BIND: &str = "BRAIN_TEST_DIRTY_SPACE_BIND";
+    const DIRTY_SOCKET: &str = "dirty-space.sock";
+    const DIRTY_TARGET: u8 = 3;
+    const DIRTY_SIBLING: u8 = 7;
+    const DIRTY_TEXT: &str = "the checkpointed target retains its content";
+    const SIBLING_TEXT: &str = "the equal-ID sibling retains distinct content";
+    const HIT_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([8; 16]));
+    const HIT_DIGEST: [u8; 32] = [9; 32];
+    const CHILD_TIMEOUT: Duration = Duration::from_secs(15);
+    const SIGKILL: i32 = 9;
+
+    fn checkpoint_records() -> [WalRecord; 2] {
+        let begin = WalPayload::CheckpointBegin(CheckpointBeginPayload {
+            checkpoint_id: 1,
+            started_at_unix_nanos: 20,
+        });
+        let end = WalPayload::CheckpointEnd(CheckpointEndPayload {
+            checkpoint_id: 1,
+            durable_lsn: 2,
+            arena_capacity: crate::shard::DEFAULT_INITIAL_CAPACITY_SLOTS,
+        });
+        [
+            WalRecord::from_typed(Lsn::ZERO, 0, 20, 0, &begin),
+            WalRecord::from_typed(Lsn::ZERO, 0, 21, 0, &end),
+        ]
+    }
+
+    fn select_fixture_generation(
+        root: &Path,
+        namespace: NamespaceId,
+        number: u8,
+    ) -> (PublishedSpaceRecords, SpacePlacement, GenerationPayloadKey) {
+        let catalog =
+            NamespaceCatalog::reconcile(&root.join("0"), &[(namespace.raw(), "replay".into())])
+                .unwrap();
+        let paths = catalog.lookup(namespace).unwrap();
+        let control = MetadataDb::open(paths.metadata_db()).unwrap();
+        let custody = fixture_custody(root);
+        let mut generation = custody.open_generation_custody_existing(&paths).unwrap();
+        let (keystore, ring) = generation.parts_mut();
+        let selected = select_active_space(
+            &control,
+            &catalog,
+            namespace,
+            SpaceId::from([number; 16]),
+            keystore,
+            ring,
+            LIMIT,
+        )
+        .unwrap();
+        let placement = selected.placement();
+        let PlacementState::Active(evidence) = placement.state() else {
+            panic!("published fixture must have active placement");
+        };
+        let binding = GenerationBindingId::from_bytes(evidence.key_binding()).unwrap();
+        let keys = GenerationRootKeys::new(placement.intent().identity(), keystore, ring)
+            .unwrap()
+            .replay_payload_key(binding, None)
+            .unwrap();
+        (selected.pin().unwrap(), placement, keys)
+    }
+
+    #[test]
+    #[ignore = "run only as the owned dirty-space fixture child"]
+    fn open_dirty_space_child() {
+        let root = PathBuf::from(std::env::var_os(DIRTY_CHILD_ROOT).expect("owned fixture root"));
+        let namespace = NamespaceId::from(
+            std::env::var(DIRTY_CHILD_NAMESPACE)
+                .unwrap()
+                .parse::<u32>()
+                .unwrap(),
+        );
+        let mut stream = UnixStream::connect(root.join(DIRTY_SOCKET)).unwrap();
+        stream.set_read_timeout(Some(CHILD_TIMEOUT * 3)).unwrap();
+        stream.set_write_timeout(Some(CHILD_TIMEOUT)).unwrap();
+        let (pin, placement, keys) = select_fixture_generation(&root, namespace, DIRTY_TARGET);
+        let (db, pin) = pin.open_clean_pinned(CACHE).unwrap();
+        let source = if std::env::var_os(DIRTY_CHILD_BIND).is_some_and(|bind| bind == "yes") {
+            let request = ContentHitRequest::new(
+                pin.identity(),
+                namespace,
+                HIT_REQUEST,
+                HIT_DIGEST,
+                content_hash(DIRTY_TEXT),
+                SessionId(5),
+                None,
+            )
+            .unwrap();
+            let receipt = pin
+                .commit_content_hit_with_keys(
+                    &db,
+                    namespace,
+                    placement,
+                    &request,
+                    true,
+                    Some(&keys),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(receipt.was_deduplicated());
+            receipt.source_lsn()
+        } else {
+            Lsn::ZERO
+        };
+        stream.write_all(&source.raw().to_le_bytes()).unwrap();
+        let outcome = stream.read_exact(&mut [0]);
+        drop(db);
+        panic!("dirty-space child left the crash boundary: {outcome:?}");
+    }
+
+    struct DirtySpaceChild(Child);
+
+    impl Drop for DirtySpaceChild {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn kill_with_open_records(fixture: &Fixture, receipt_source: Option<Lsn>) {
+        let listener = UnixListener::bind(fixture.root.path().join(DIRTY_SOCKET)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut child = DirtySpaceChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shard::space_recovery::tests::open_dirty_space_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(DIRTY_CHILD_ROOT, fixture.root.path())
+                .env(DIRTY_CHILD_NAMESPACE, fixture.namespace.raw().to_string())
+                .env(
+                    DIRTY_CHILD_BIND,
+                    if receipt_source.is_some() {
+                        "yes"
+                    } else {
+                        "no"
+                    },
+                )
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("accept dirty-space child: {error}"),
+            }
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "dirty-space child exited before connecting"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "dirty-space child did not connect"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        stream.set_read_timeout(Some(CHILD_TIMEOUT)).unwrap();
+        let mut source_lsn = [0; 8];
+        stream
+            .read_exact(&mut source_lsn)
+            .expect("open child records acknowledgment");
+        assert_eq!(
+            Lsn(u64::from_le_bytes(source_lsn)),
+            receipt_source.unwrap_or(Lsn::ZERO)
+        );
+        child.0.kill().unwrap();
+        assert_eq!(child.0.wait().unwrap().signal(), Some(SIGKILL));
+    }
+
+    async fn checkpointed_space_reads(fixture: &Fixture, stage: &str) {
+        let (handle, joiner) = spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder)))
+            .unwrap_or_else(|error| panic!("{stage}: normal shard startup failed: {error}"));
+        let memory_id = fixture.memory().raw();
+        let mut reads = tokio::spawn(async move {
+            for (number, text, lsn) in [
+                (DIRTY_SIBLING, SIBLING_TEXT, 2),
+                (DIRTY_TARGET, DIRTY_TEXT, 1),
+            ] {
+                let caller = RequestCaller::from_scope(
+                    SpaceId::from([number; 16]),
+                    [0; 16],
+                    [0; 16],
+                    "replay".into(),
+                    brain_metadata::api_keys::bits::RECALL,
+                );
+                let inspect = handle
+                    .dispatch_op(
+                        RequestBody::MemoryInspect(MemoryInspectRequest {
+                            memory_id,
+                            act_as: None,
+                        }),
+                        caller.clone(),
+                        tracing::Span::none(),
+                    )
+                    .await
+                    .map_err(|error| format!("MEMORY_INSPECT space {number}: {error:?}"))?;
+                let DispatchOutcome::Single(ResponseBody::MemoryInspect(inspect)) = inspect else {
+                    panic!("expected scoped inspection");
+                };
+                assert_eq!(inspect.text, text);
+                let recalled = handle
+                    .dispatch_op(
+                        RequestBody::Recall(cue("checkpoint")),
+                        caller,
+                        tracing::Span::none(),
+                    )
+                    .await
+                    .map_err(|error| format!("RECALL space {number}: {error:?}"))?;
+                let DispatchOutcome::Single(ResponseBody::Recall(recalled)) = recalled else {
+                    panic!("expected scoped recall");
+                };
+                let [hit] = recalled.memories.as_slice() else {
+                    panic!("expected exactly one scoped result")
+                };
+                assert_eq!(
+                    (hit.memory_id, hit.space_id, hit.lsn),
+                    (memory_id, [number; 16], lsn)
+                );
+                assert_eq!(hit.text, text);
+            }
+            Ok::<(), String>(())
+        });
+        let result = tokio::time::timeout(Duration::from_secs(10), &mut reads).await;
+        if result.is_err() {
+            reads.abort();
+            let _ = reads.await;
+        }
+        tokio::task::spawn_blocking(move || joiner.join())
+            .await
+            .unwrap()
+            .unwrap();
+        result
+            .unwrap_or_else(|_| panic!("{stage}: scoped reads must finish"))
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{stage}: {error}"));
+    }
+
+    #[tokio::test]
+    async fn checkpointed_dirty_space_recovers_on_normal_restart() {
+        let fixture = Fixture::new();
+        let target = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let sibling = fixture.payload(DIRTY_SIBLING, SIBLING_TEXT);
+        let mut wal = vec![target.wal_record(), sibling.wal_record()];
+        wal.extend(checkpoint_records());
+        fixture.write_wal(wal);
+        checkpointed_space_reads(&fixture, "first boot with WAL replay").await;
+        let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
+        assert_eq!(MetadataSink::durable_lsn(&shared), 2);
+        drop(shared);
+
+        kill_with_open_records(&fixture, Some(Lsn(1)));
+        let (pin, _, _) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        assert!(matches!(
+            pin.open_clean_pinned(CACHE),
+            Err(SpaceRecordsError::RepairRequired)
+        ));
+
+        for stage in [
+            "first restart after SIGKILL",
+            "second restart after SIGKILL",
+        ] {
+            checkpointed_space_reads(&fixture, stage).await;
+            let (pin, _, _) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+            let (db, pin) = pin.open_clean_pinned(CACHE).unwrap();
+            let txn = db.read_txn().unwrap();
+            let receipt = brain_metadata::read_space_encode_receipt(
+                &txn,
+                pin.identity(),
+                fixture.namespace,
+                HIT_REQUEST,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(receipt.was_deduplicated());
+            assert!(receipt.has_active_schema());
+            assert_eq!(receipt.source_lsn(), Lsn(1));
+            assert_eq!(receipt.lsn(), Lsn::ZERO);
+            assert_eq!(receipt.request_digest(), &HIT_DIGEST);
+            assert_eq!(receipt.memory_id(), fixture.memory());
+            assert_eq!(receipt.session_id(), SessionId(5));
+        }
+    }
+
+    fn pending_intent(fixture: &Fixture) -> Option<SpaceRepairIntent> {
+        let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
+        SpaceRepairJournal::new(&shared, &fixture.layout, SHARD)
+            .unwrap()
+            .pending()
+            .unwrap()
+    }
+
+    fn record_intent(fixture: &Fixture, through: Lsn) -> SpaceRepairIntent {
+        let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
+        let (_, placement, _) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let target = SpaceRepairTarget::from_active(fixture.namespace, placement).unwrap();
+        SpaceRepairJournal::new(&shared, &fixture.layout, SHARD)
+            .unwrap()
+            .begin(target, through)
+            .unwrap()
+    }
+
+    fn fixture_caller(number: u8) -> RequestCaller {
+        RequestCaller::from_scope(
+            SpaceId::from([number; 16]),
+            [0; 16],
+            [0; 16],
+            "replay".into(),
+            brain_metadata::api_keys::bits::RECALL,
+        )
+    }
+
+    #[tokio::test]
+    async fn checkpointed_dirty_space_repairs_an_empty_generation_without_wal() {
+        let fixture = Fixture::new();
+        fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+        assert!(!super::super::wal_segments_present(&fixture.layout.wal_dir()).unwrap());
+        kill_with_open_records(&fixture, None);
+        let (handle, joiner) =
+            spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))).unwrap();
+        let result = handle
+            .dispatch_op(
+                RequestBody::Recall(cue("empty")),
+                fixture_caller(DIRTY_TARGET),
+                tracing::Span::none(),
+            )
+            .await;
+        drop(handle);
+        tokio::task::spawn_blocking(move || joiner.join())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(result.unwrap(), DispatchOutcome::Single(ResponseBody::Recall(frame)) if frame.memories.is_empty())
+        );
+        assert_eq!(pending_intent(&fixture), None);
+    }
+
+    async fn refuse_dirty_target(fixture: &Fixture, expected: &str) {
+        let (handle, joiner) =
+            spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))).unwrap();
+        let target = RequestBody::MemoryInspect(MemoryInspectRequest {
+            memory_id: fixture.memory().raw(),
+            act_as: None,
+        });
+        let first = handle
+            .dispatch_op(
+                target.clone(),
+                fixture_caller(DIRTY_TARGET),
+                tracing::Span::none(),
+            )
+            .await;
+        let retry = handle
+            .dispatch_op(target, fixture_caller(DIRTY_TARGET), tracing::Span::none())
+            .await;
+        drop(handle);
+        tokio::task::spawn_blocking(move || joiner.join())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&first, Err(DispatchError::Op(OpError::NamespaceStorageUnavailable { detail })) if detail.contains(expected)),
+            "{first:?}"
+        );
+        assert!(matches!(
+            retry,
+            Err(DispatchError::Op(OpError::PermanentFault(_)))
+        ));
+    }
+
+    fn append_unrelated_wal(fixture: &Fixture, record: WalRecord) {
+        use brain_storage::recovery::WalTail;
+        use brain_storage::wal::{WalConfig, WAL_SEGMENT_HEADER_LEN};
+        let dir = fixture.layout.wal_dir();
+        let mut reader = WalReader::open(&dir, SHARD).unwrap();
+        for record in &mut reader {
+            record.unwrap();
+        }
+        let next = reader.next_expected_lsn();
+        let tail = WalTail {
+            segment_seq: reader
+                .last_record_segment_seq()
+                .unwrap_or_else(|| reader.active_segment_seq().unwrap()),
+            offset: reader
+                .last_record_end_offset()
+                .unwrap_or(WAL_SEGMENT_HEADER_LEN) as u64,
+        };
+        drop(reader);
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                let wal = Wal::open_existing(dir, SHARD, next, tail, WalConfig::default())
+                    .await
+                    .unwrap();
+                assert_eq!(wal.append(record).await.unwrap(), Lsn(next));
+                wal.shutdown().await.unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn seed_fixture_target(
+        fixture: &Fixture,
+        payload: &SpaceEncodePayload,
+    ) -> (MetadataDb, PublishedSpaceRecords) {
+        let (pin, placement, keys) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, pin) = pin.open_clean_pinned(CACHE).unwrap();
+        pin.commit_space_encode_with_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(1),
+            payload,
+            &keys,
+        )
+        .unwrap();
+        (db, pin)
+    }
+
+    #[tokio::test]
+    async fn checkpointed_dirty_space_keeps_original_bound_across_restart() {
+        let fixture = Fixture::new();
+        let target = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+        let sibling = fixture.payload(DIRTY_SIBLING, SIBLING_TEXT);
+        drop(seed_fixture_target(&fixture, &target));
+        kill_with_open_records(&fixture, None);
+        refuse_dirty_target(&fixture, "exceeds reconciled WAL LSN 0").await;
+        let original = pending_intent(&fixture).unwrap();
+        assert_eq!(original.resolved_through(), Lsn::ZERO);
+        let (pin, _, _) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        drop(pin.open_clean_pinned(CACHE).unwrap());
+
+        append_unrelated_wal(&fixture, sibling.wal_record());
+        refuse_dirty_target(&fixture, "exceeds reconciled WAL LSN 0").await;
+        assert_eq!(pending_intent(&fixture), Some(original));
+    }
+
+    #[tokio::test]
+    async fn checkpointed_dirty_space_refuses_missing_cursor_with_populated_rows() {
+        let fixture = Fixture::new();
+        let target = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+        let sibling = fixture.payload(DIRTY_SIBLING, SIBLING_TEXT);
+        let (db, pin) = seed_fixture_target(&fixture, &target);
+        let txn = db.write_txn().unwrap();
+        txn.open_table(brain_metadata::tables::next_lsn::NEXT_LSN_TABLE)
+            .unwrap()
+            .remove(())
+            .unwrap();
+        txn.commit().unwrap();
+        drop(db);
+        drop(pin);
+        fixture.write_wal(vec![sibling.wal_record()]);
+        kill_with_open_records(&fixture, None);
+        refuse_dirty_target(&fixture, "invalid scoped WAL cursor").await;
+        assert_eq!(pending_intent(&fixture).unwrap().resolved_through(), Lsn(1));
+    }
+
+    #[tokio::test]
+    async fn checkpointed_dirty_space_verifies_uncheckpointed_receipt_under_saved_intent() {
+        let fixture = Fixture::new();
+        let target = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let sibling = fixture.payload(DIRTY_SIBLING, SIBLING_TEXT);
+        drop(seed_fixture_target(&fixture, &target));
+        fixture.write_wal(vec![target.wal_record(), sibling.wal_record()]);
+        record_intent(&fixture, Lsn(1));
+        kill_with_open_records(&fixture, Some(Lsn(1)));
+        checkpointed_space_reads(&fixture, "restart with an uncheckpointed repaired receipt").await;
+        assert_eq!(pending_intent(&fixture), None);
+    }
+
+    #[test]
+    fn checkpointed_dirty_space_refuses_a_shorter_boot_prefix() {
+        let fixture = Fixture::new();
+        fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+        let original = record_intent(&fixture, Lsn(2));
+        kill_with_open_records(&fixture, None);
+        assert!(matches!(
+            spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))),
+            Err(ShardError::SpaceRepairPrefix {
+                required: 2,
+                found: 0
+            })
+        ));
+        assert_eq!(pending_intent(&fixture), Some(original));
+        let (pin, _, _) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        assert!(matches!(
+            pin.open_clean_pinned(CACHE),
+            Err(SpaceRecordsError::RepairRequired)
+        ));
     }
 }

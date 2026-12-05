@@ -30,6 +30,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use brain_embed::Dispatcher;
+use brain_metadata::llm_credential::LlmCredentialError;
 use brain_protocol::ops::llm_credential::VerifyOutcome;
 
 /// One entry in the operator's embedding-provider registry.
@@ -107,6 +108,34 @@ pub enum EmbedBilling {
     Operator,
 }
 
+/// Why tenant embedder resolution failed. Each cause omits credential and
+/// endpoint material so it can be reported at the operation boundary.
+#[derive(thiserror::Error)]
+pub enum TenantEmbedderResolutionError {
+    #[error("embedding credential lookup failed")]
+    CredentialLookup(#[source] LlmCredentialError),
+    #[error("embedding credential could not be opened")]
+    CredentialOpen(#[source] LlmCredentialError),
+    #[error("embedding credential changed during resolution")]
+    CredentialChanged,
+    #[error("embedding credential is invalid")]
+    InvalidCredential(#[source] std::str::Utf8Error),
+    #[error("embedding provider dialect is unsupported")]
+    UnsupportedProvider,
+    #[error("embedding endpoint is invalid: {0}")]
+    InvalidEndpoint(&'static str),
+    #[error("embedding transport is unavailable")]
+    TransportUnavailable,
+    #[error("embedding dispatcher could not be built")]
+    DispatcherBuild,
+}
+
+impl fmt::Debug for TenantEmbedderResolutionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 /// Resolves the embedder a tenant's writes and reads should run through.
 ///
 /// Returns a whole dispatcher rather than a key, exactly as the chat tier's
@@ -120,8 +149,13 @@ pub enum EmbedBilling {
 /// catches an implementation that breaks the promise.
 pub trait TenantEmbedderResolver: Send + Sync + fmt::Debug {
     /// The embedder for `namespace` in `space`, or `None` when the tenant has
-    /// registered no embedding credential.
-    fn embedder_for(&self, namespace: &str, space: [u8; 16]) -> Option<Arc<dyn Dispatcher>>;
+    /// registered no embedding credential. Lookup and construction failures
+    /// are returned to the caller.
+    fn embedder_for(
+        &self,
+        namespace: &str,
+        space: [u8; 16],
+    ) -> Result<Option<Arc<dyn Dispatcher>>, TenantEmbedderResolutionError>;
 }
 
 /// Future returned by [`EmbedKeyProbe::probe`].

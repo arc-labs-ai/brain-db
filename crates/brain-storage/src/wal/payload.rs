@@ -39,6 +39,12 @@ use crate::{NamespaceUuid, SpaceIdentity, SpaceLayoutError};
 
 use super::record::MAX_PAYLOAD;
 
+mod space_transaction;
+pub use space_transaction::{
+    SpaceTransactionOperation, SpaceTransactionOperationPayload, SpaceTransactionPayload,
+    SpaceTransactionPayloadError,
+};
+
 /// Opaque 16-byte fingerprint of an embedding model.
 pub type EmbeddingModelFp = [u8; 16];
 
@@ -136,17 +142,84 @@ pub struct EncodePayload {
 // The marker's first 16 bytes cannot be a valid unscoped MemoryId. Its
 // reserved bytes at offsets 14–15 would be nonzero.
 const SPACE_ENCODE_MARKER: &[u8] = b"space-native-encode\0";
-const SPACE_ENCODE_HEADER_BYTES: usize = SPACE_ENCODE_MARKER.len() + 4 * 16;
+const SPACE_ENCODE_HEADER_BYTES: usize = SPACE_ENCODE_MARKER.len() + 4 * 16 + 2;
+
+/// Durable background work promised by one exact ENCODE acknowledgment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SpaceEncodeStage {
+    AutoEdge = 0,
+    TemporalEdge = 1,
+    Extractor = 2,
+    Hype = 3,
+}
+
+/// Original schema observation and the bounded stages queued by this write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpaceEncodeEffects {
+    has_active_schema: bool,
+    stages: u8,
+}
+
+impl SpaceEncodeEffects {
+    /// Every exact insert commits one durable extraction and HyPE obligation.
+    pub const fn extraction(has_active_schema: bool) -> Self {
+        Self {
+            has_active_schema,
+            stages: 0x0c,
+        }
+    }
+    pub fn new(
+        has_active_schema: bool,
+        stages: impl IntoIterator<Item = SpaceEncodeStage>,
+    ) -> Result<Self, SpaceEncodePayloadError> {
+        let mut mask = 0u8;
+        for stage in stages {
+            let bit = 1 << stage as u8;
+            if mask & bit != 0 {
+                return Err(SpaceEncodePayloadError::InvalidEffects);
+            }
+            mask |= bit;
+        }
+        Self::from_encoded(has_active_schema as u8, mask)
+    }
+    pub fn from_encoded(schema: u8, stages: u8) -> Result<Self, SpaceEncodePayloadError> {
+        if schema > 1 || stages != Self::extraction(false).stages {
+            return Err(SpaceEncodePayloadError::InvalidEffects);
+        }
+        Ok(Self {
+            has_active_schema: schema == 1,
+            stages,
+        })
+    }
+    pub const fn encoded(self) -> [u8; 2] {
+        [self.has_active_schema as u8, self.stages]
+    }
+    pub const fn has_active_schema(self) -> bool {
+        self.has_active_schema
+    }
+    pub fn stages(self) -> impl Iterator<Item = SpaceEncodeStage> {
+        [
+            SpaceEncodeStage::AutoEdge,
+            SpaceEncodeStage::TemporalEdge,
+            SpaceEncodeStage::Extractor,
+            SpaceEncodeStage::Hype,
+        ]
+        .into_iter()
+        .filter(move |stage| self.stages & (1 << *stage as u8) != 0)
+    }
+}
 
 /// A sealed ENCODE body owned by one physical space generation.
 ///
 /// The packed memory namespace and the body space are row consistency fields.
 /// The header stores the original native request ID. The body's request ID
 /// carries the writer's durable correlation key. Response bytes remain opaque.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SpaceEncodePayload {
     identity: SpaceIdentity,
     native_request_id: RequestId,
+    effects: SpaceEncodeEffects,
     body: EncodePayload,
     encoded_len: usize,
 }
@@ -169,6 +242,9 @@ impl SpaceEncodePayload {
         if body.request_hash == [0; 32] {
             return Err(SpaceEncodePayloadError::MissingRequestDigest);
         }
+        if !body.salience_initial.is_finite() || !(0.0..=1.0).contains(&body.salience_initial) {
+            return Err(SpaceEncodePayloadError::InvalidSalience);
+        }
         let encoded_len = space_encode_len(&body)?;
         validate_encode_seals(&body.sealed_text, &body.sealed_vector, body.vector_dims)?;
         if body.subject == Some([0; 16]) {
@@ -180,9 +256,18 @@ impl SpaceEncodePayload {
         Ok(Self {
             identity,
             native_request_id,
+            effects: SpaceEncodeEffects::extraction(false),
             body,
             encoded_len,
         })
+    }
+
+    pub fn with_effects(mut self, effects: SpaceEncodeEffects) -> Self {
+        self.effects = effects;
+        self
+    }
+    pub const fn effects(&self) -> SpaceEncodeEffects {
+        self.effects
     }
 
     /// The full physical lookup key for locating a replay owner.
@@ -243,6 +328,7 @@ impl SpaceEncodePayload {
         put_uuid_bytes(&mut out, self.identity.space().into());
         out.extend_from_slice(self.identity.generation().as_bytes());
         put_uuid_bytes(&mut out, self.native_request_id.into());
+        out.extend_from_slice(&self.effects.encoded());
         encode_encode(&self.body, &mut out);
         debug_assert_eq!(out.len(), self.encoded_len);
         out
@@ -262,16 +348,21 @@ impl SpaceEncodePayload {
             uuid::Uuid::from_bytes(reader.array16()?),
         )?;
         let native_request_id = reader.array16()?.into();
+        let effects = SpaceEncodeEffects::from_encoded(reader.u8()?, reader.u8()?)?;
         let body = decode_encode(&mut reader)?;
         if !reader.is_at_end() {
             return Err(WalPayloadError::TrailingBytes(reader.remaining()).into());
         }
-        Self::new(identity, native_request_id, body)
+        Ok(Self::new(identity, native_request_id, body)?.with_effects(effects))
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceEncodePayloadError {
+    #[error("space ENCODE requires exactly extraction and HyPE stages and a boolean schema flag")]
+    InvalidEffects,
+    #[error("space ENCODE salience must be finite and within [0, 1]")]
+    InvalidSalience,
     #[error("missing space ENCODE identity")]
     MissingIdentity,
     #[error("invalid space ENCODE identity: {0}")]
@@ -809,6 +900,7 @@ impl WalPayload {
         let payload = match kind {
             WalRecordKind::Encode => Self::Encode(decode_encode(&mut r)?),
             WalRecordKind::SpaceEncode => return Err(WalPayloadError::ExactSpaceDispatch),
+            WalRecordKind::SpaceTransaction => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::Forget => Self::Forget(decode_forget(&mut r)?),
             WalRecordKind::Link => Self::Link(decode_link(&mut r)?),
             WalRecordKind::Unlink => Self::Unlink(decode_unlink(&mut r)?),
@@ -913,7 +1005,7 @@ impl WalPayload {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WalPayloadError {
-    #[error("space ENCODE requires exact-generation recovery")]
+    #[error("space generation record requires exact-generation recovery")]
     ExactSpaceDispatch,
 
     #[error("payload underrun: needed {needed} more byte(s), had {had}")]
@@ -1088,6 +1180,13 @@ impl<'a> Reader<'a> {
     fn array16(&mut self) -> Result<[u8; 16], WalPayloadError> {
         let b = self.take(16)?;
         let mut arr = [0u8; 16];
+        arr.copy_from_slice(b);
+        Ok(arr)
+    }
+
+    fn array32(&mut self) -> Result<[u8; 32], WalPayloadError> {
+        let b = self.take(32)?;
+        let mut arr = [0u8; 32];
         arr.copy_from_slice(b);
         Ok(arr)
     }
@@ -3339,6 +3438,75 @@ mod tests {
         )
         .unwrap();
         (identity, body)
+    }
+
+    #[test]
+    fn space_encode_wal_effects_are_bounded_canonical_and_strict() {
+        use SpaceEncodeStage::*;
+        let effects = SpaceEncodeEffects::new(true, [Hype, Extractor]).unwrap();
+        assert_eq!(effects.stages().collect::<Vec<_>>(), [Extractor, Hype]);
+        assert!(SpaceEncodeEffects::new(false, [Hype, Hype]).is_err());
+        for invalid in [
+            vec![],
+            vec![Extractor],
+            vec![Hype],
+            vec![Extractor, Hype, AutoEdge],
+            vec![Extractor, Hype, TemporalEdge],
+        ] {
+            assert!(SpaceEncodeEffects::new(false, invalid).is_err());
+        }
+        let (identity, body) = space_encode_fixture();
+        let payload = SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body)
+            .unwrap()
+            .with_effects(effects);
+        let bytes = payload.encode_to_bytes();
+        assert_eq!(SpaceEncodePayload::decode(&bytes).unwrap(), payload);
+        for (schema, stages) in [
+            (2, 12),
+            (0, 0),
+            (0, 4),
+            (0, 8),
+            (0, 13),
+            (1, 14),
+            (1, 15),
+            (0, 16),
+            (1, 255),
+        ] {
+            let mut invalid = bytes.clone();
+            invalid[SPACE_ENCODE_HEADER_BYTES - 2] = schema;
+            invalid[SPACE_ENCODE_HEADER_BYTES - 1] = stages;
+            assert!(matches!(
+                SpaceEncodePayload::decode(&invalid),
+                Err(SpaceEncodePayloadError::InvalidEffects)
+            ));
+        }
+        assert_eq!(SpaceEncodeEffects::extraction(false).encoded(), [0, 12]);
+    }
+
+    #[test]
+    fn space_encode_wal_salience_is_finite_and_bounded() {
+        for salience in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 1.1] {
+            let (identity, mut body) = space_encode_fixture();
+            body.salience_initial = salience;
+            assert!(matches!(
+                SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body),
+                Err(SpaceEncodePayloadError::InvalidSalience)
+            ));
+        }
+        for salience in [0.0, -0.0, 0.5, 1.0] {
+            let (identity, mut body) = space_encode_fixture();
+            body.salience_initial = salience;
+            let record = SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body).unwrap();
+            let decoded = SpaceEncodePayload::decode(&record.encode_to_bytes()).unwrap();
+            assert_eq!(
+                decoded
+                    .body_for(identity, decoded.local_namespace())
+                    .unwrap()
+                    .salience_initial
+                    .to_bits(),
+                salience.to_bits()
+            );
+        }
     }
 
     #[test]

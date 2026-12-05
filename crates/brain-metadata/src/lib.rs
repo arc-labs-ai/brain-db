@@ -42,6 +42,8 @@ pub mod schema;
 pub mod space;
 mod space_encode_receipt;
 mod space_placement;
+mod space_repair_journal;
+mod space_txn_receipt;
 pub mod statement;
 pub mod storage_version;
 pub mod system_schema;
@@ -135,8 +137,9 @@ pub use extractor::ops::{
 pub use frame_crypto::{FrameCrypto, FrameCryptoError, FRAME_PAYLOAD_PURPOSE};
 pub use frames::{reclaim_memory_frames, FrameRefusal, ReclaimError, ReclaimReport};
 pub use generation_keys::{
-    GenerationKeyDestruction, GenerationKeyError, GenerationKeyScope, GenerationKeySnapshot,
-    GenerationKeyState, GenerationRootKeys,
+    GenerationCredentialKey, GenerationCredentialRoute, GenerationKeyDestruction,
+    GenerationKeyError, GenerationKeyScope, GenerationKeySnapshot, GenerationKeyState,
+    GenerationPayloadKey, GenerationRootKeys,
 };
 pub use llm_cache::scoped::{
     drop_row as llm_cache_drop_row, drop_space as llm_cache_drop_space,
@@ -214,12 +217,19 @@ pub use schema::store::{
 pub use space::purge::{space_purge, SpacePurgeError, SpacePurgeReport};
 pub use space::{space_set_activity, SpaceOpError};
 pub use space_encode_receipt::{
-    insert_space_encode_receipt, read_space_encode_receipt, SpaceEncodeReceipt,
+    insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
     SpaceEncodeReceiptError, SpaceEncodeReceiptInsert,
 };
 pub use space_placement::{
     CreatePlacement, PlacementCorruption, PlacementError, PlacementState, RecordsEvidence,
     ReservePlacement, SpacePlacement, SpacePlacementPage, SpacePlacements,
+};
+pub use space_repair_journal::{
+    SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget,
+};
+pub use space_txn_receipt::{
+    insert_space_txn_receipt, read_space_txn_receipt, SpaceTxnReceipt, SpaceTxnReceiptError,
+    SpaceTxnReceiptInsert, MAX_SPACE_TXN_RECEIPTS,
 };
 pub use statement::{
     allocate_evidence_overflow, evidence_overflow_load, evidence_overflow_put,

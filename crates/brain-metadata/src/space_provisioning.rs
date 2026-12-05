@@ -60,6 +60,8 @@ pub enum SpacePublicationError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActiveSpaceRequest {
     OriginalRequest,
+    /// An identical request whose Active publication completed previously.
+    ReplayedRequest,
     ExistingSpace,
 }
 
@@ -90,9 +92,9 @@ pub enum SpaceProvisionOutcome {
     Active(ActiveSpaceProvision),
 }
 
-/// Borrows the sole already-admitted control/custody owners for this blocking
-/// continuation. Mutable borrows prevent caller reuse during the operation;
-/// lifecycle exclusivity against other file actors remains a caller obligation.
+/// Borrows the already-admitted control engine and exclusive custody for this
+/// blocking continuation. The caller holds lifecycle admission against other
+/// file actors throughout the operation.
 /// Construction performs no file open or initialization. Production admission
 /// and queue/budget ownership remain later wiring responsibilities.
 pub struct SpacePublicationContinuation<'a, R: WriteOnceReplica> {
@@ -107,7 +109,7 @@ pub struct SpacePublicationContinuation<'a, R: WriteOnceReplica> {
 
 impl<'a, R: WriteOnceReplica> SpacePublicationContinuation<'a, R> {
     pub fn new(
-        control: &'a mut MetadataDb,
+        control: &'a MetadataDb,
         catalog: &'a NamespaceCatalog,
         namespace: NamespaceId,
         custody: &'a mut GenerationKeystore<R>,
@@ -192,7 +194,7 @@ impl<'a, R: WriteOnceReplica> SpacePublicationContinuation<'a, R> {
                     self.complete_pending(existing.intent())?,
                 )),
                 PlacementState::Active(_) => {
-                    Self::active(existing, ActiveSpaceRequest::OriginalRequest)
+                    Self::active(existing, ActiveSpaceRequest::ReplayedRequest)
                 }
             },
             ReservePlacement::Pending(existing) => Ok(SpaceProvisionOutcome::Pending(existing)),

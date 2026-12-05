@@ -444,7 +444,7 @@ pub struct StorageConfig {
     /// are treated differently on an existing data directory: a pinned count
     /// that disagrees with what the directory holds is an error, while an
     /// unpinned one simply yields to the record. `main` overwrites this with
-    /// the resolved value once `storage_layout::resolve` has decided, so
+    /// the resolved value once `storage_layout::admit_space_layout` has decided, so
     /// everything downstream reads one agreed number.
     #[serde(default)]
     pub shard_count: Option<usize>,
@@ -470,7 +470,7 @@ pub fn shards_for_this_machine() -> usize {
 impl StorageConfig {
     /// The shard count to use — the operator's, or one sized to this machine.
     ///
-    /// Only meaningful before `storage_layout::resolve` has run; afterwards
+    /// Only meaningful before `storage_layout::admit_space_layout` has run; afterwards
     /// `shard_count` is `Some` and this just unwraps it.
     #[must_use]
     pub fn shards(&self) -> usize {

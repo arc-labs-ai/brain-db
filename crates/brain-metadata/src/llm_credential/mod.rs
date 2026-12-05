@@ -40,11 +40,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use brain_crypto::{Binding, CryptoError, KeyRing};
 use brain_storage::{NamespacePaths, NamespaceUuid};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
     WriteTransaction,
@@ -1079,6 +1079,98 @@ mod tests {
         }
     }
 
+    #[test]
+    fn credential_store_open_serializes_first_access_only_within_one_namespace() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let deployment = Deployment::new();
+        let access = deployment.access(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap());
+        let uuid = deployment.dirs().paths_for(NS).unwrap().uuid();
+        let wait = Duration::from_secs(5);
+
+        std::thread::scope(|scope| {
+            let access = &access;
+            let (opening_tx, opening_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let first = scope.spawn(move || {
+                access.store_for_with(NS, |paths| {
+                    opening_tx.send(()).unwrap();
+                    release_rx.recv_timeout(wait * 3).unwrap();
+                    LlmCredentialAccess::open_store(paths)
+                })
+            });
+            opening_rx.recv_timeout(wait).unwrap();
+
+            let second = scope.spawn(move || access.store_for(NS));
+            let (other_tx, other_rx) = mpsc::channel();
+            let independent = scope.spawn(move || {
+                other_tx
+                    .send(access.resolve(OTHER_NS, SPACE_BASE, CredentialPurpose::Embedding))
+                    .unwrap();
+            });
+            let other_result = other_rx.recv_timeout(wait);
+
+            // The map, owner and second requester must all hold this exact
+            // entry before the first opener is allowed to reach the filesystem.
+            let deadline = Instant::now() + wait;
+            let shared_cold_entry = loop {
+                let holders = access
+                    .stores
+                    .try_read()
+                    .and_then(|stores| stores.get(&uuid).map(Arc::strong_count));
+                if holders == Some(3) {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            release_tx.send(()).unwrap();
+
+            assert!(other_result.unwrap().unwrap().is_none());
+            independent.join().unwrap();
+            assert!(shared_cold_entry);
+            let first = first.join().unwrap().unwrap();
+            let second = second.join().unwrap().unwrap();
+            assert!(Arc::ptr_eq(&first, &second));
+            let read = second.read();
+            let txn = read.read_txn().unwrap();
+            assert!(
+                llm_credential_resolve(&txn, NS, SPACE_BASE, CredentialPurpose::Embedding)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn credential_store_open_retries_after_a_real_open_failure() {
+        let deployment = Deployment::new();
+        let access = deployment.access(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap());
+        let paths = deployment.dirs().paths_for(NS).unwrap();
+        let occupied = LlmCredentialAccess::open_store(&paths).unwrap();
+
+        assert!(matches!(
+            access.resolve(NS, SPACE_BASE, CredentialPurpose::Embedding),
+            Err(LlmCredentialError::Open {
+                source: redb::DatabaseError::DatabaseAlreadyOpen,
+                ..
+            })
+        ));
+        drop(occupied);
+        assert!(access
+            .resolve(NS, SPACE_BASE, CredentialPurpose::Embedding)
+            .unwrap()
+            .is_none());
+        let opened = access.store_for(NS).unwrap();
+        let warm = access
+            .store_for_with(NS, |_| panic!("warm lookup called the initializer"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&opened, &warm));
+    }
+
     fn chat_key(api_key: &str) -> CredentialWrite<'_> {
         CredentialWrite {
             purpose: CHAT,
@@ -1338,22 +1430,48 @@ impl NamespaceDirectory for ShardNamespaceDirectory {
 /// alone: a store without its key ring holds credentials it cannot serve, and
 /// a key ring without a store has nothing to open.
 ///
-/// A store is opened the first time its namespace is asked for and held
-/// afterwards, so a namespace that has never registered a credential costs
-/// nothing and a namespace that has costs one open.
+/// A store is opened on first access and retained afterwards. Concurrent
+/// first requests share one initialization per namespace address.
 ///
 /// The facade also owns transaction handling, so a caller registering or
 /// revoking a credential does not open one and cannot forget to commit.
 pub struct LlmCredentialAccess {
     ring: Arc<KeyRing>,
     dirs: Arc<dyn NamespaceDirectory>,
-    open: RwLock<HashMap<NamespaceUuid, Arc<RwLock<LlmCredentialDb>>>>,
+    stores: RwLock<HashMap<NamespaceUuid, Arc<CredentialStoreEntry>>>,
+}
+
+#[derive(Default)]
+struct CredentialStoreEntry {
+    opened: OnceLock<Arc<RwLock<LlmCredentialDb>>>,
+    open_lock: Mutex<()>,
+}
+
+impl CredentialStoreEntry {
+    fn get(&self) -> Option<Arc<RwLock<LlmCredentialDb>>> {
+        self.opened.get().cloned()
+    }
+
+    fn get_or_open(
+        &self,
+        open: impl FnOnce() -> Result<LlmCredentialDb, LlmCredentialError>,
+    ) -> Result<Arc<RwLock<LlmCredentialDb>>, LlmCredentialError> {
+        let _opening = self.open_lock.lock();
+        if let Some(handle) = self.get() {
+            return Ok(handle);
+        }
+        let db = open()?;
+        Ok(self
+            .opened
+            .get_or_init(|| Arc::new(RwLock::new(db)))
+            .clone())
+    }
 }
 
 impl std::fmt::Debug for LlmCredentialAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LlmCredentialAccess")
-            .field("open_namespaces", &self.open.read().len())
+            .field("cached_namespaces", &self.stores.read().len())
             .finish_non_exhaustive()
     }
 }
@@ -1364,7 +1482,7 @@ impl LlmCredentialAccess {
         Self {
             ring,
             dirs,
-            open: RwLock::new(HashMap::new()),
+            stores: RwLock::new(HashMap::new()),
         }
     }
 
@@ -1376,20 +1494,35 @@ impl LlmCredentialAccess {
         &self,
         namespace: &str,
     ) -> Result<Arc<RwLock<LlmCredentialDb>>, LlmCredentialError> {
+        self.store_for_with(namespace, Self::open_store)
+    }
+
+    fn store_for_with(
+        &self,
+        namespace: &str,
+        open: impl FnOnce(&NamespacePaths) -> Result<LlmCredentialDb, LlmCredentialError>,
+    ) -> Result<Arc<RwLock<LlmCredentialDb>>, LlmCredentialError> {
         let paths = self.dirs.paths_for(namespace).map_err(|e| match e {
             NamespaceDirectoryError::Unknown(name) => LlmCredentialError::UnknownNamespace(name),
             NamespaceDirectoryError::Unavailable(detail) => LlmCredentialError::Directory(detail),
         })?;
         let uuid = paths.uuid();
-        if let Some(found) = self.open.read().get(&uuid) {
-            return Ok(Arc::clone(found));
-        }
-        brain_storage::ensure_namespace_dirs_at(&paths)
+        let cached = {
+            let stores = self.stores.read();
+            let entry = stores.get(&uuid);
+            if let Some(handle) = entry.and_then(|entry| entry.get()) {
+                return Ok(handle);
+            }
+            entry.cloned()
+        };
+        let entry = cached.unwrap_or_else(|| self.stores.write().entry(uuid).or_default().clone());
+        entry.get_or_open(|| open(&paths))
+    }
+
+    fn open_store(paths: &NamespacePaths) -> Result<LlmCredentialDb, LlmCredentialError> {
+        brain_storage::ensure_namespace_dirs_at(paths)
             .map_err(|e| LlmCredentialError::Directory(e.to_string()))?;
-        let db = LlmCredentialDb::open(paths.llm_credentials_db())?;
-        let handle = Arc::new(RwLock::new(db));
-        let mut map = self.open.write();
-        Ok(Arc::clone(map.entry(uuid).or_insert(handle)))
+        LlmCredentialDb::open(paths.llm_credentials_db())
     }
 
     /// Register or replace the credential at exactly `scope`.

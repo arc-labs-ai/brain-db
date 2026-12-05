@@ -36,7 +36,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use brain_core::{EntityId, MemoryId, NamespaceId, SpaceId};
+use brain_core::{EntityId, MemoryId, NamespaceId, SlotIndex, SpaceId};
 use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_index::hype_hnsw::HypeHnswIndex;
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
@@ -925,10 +925,9 @@ impl RealWriterHandle {
         Ok(())
     }
 
-    /// Hand out the next arena slot, reserving a fresh run when this writer's
-    /// run is spent. The slot is above every slot the store has assigned under
-    /// any tenant, so it holds no live memory.
-    fn take_arena_slot(&self) -> Result<u64, WriterError> {
+    /// Hand out the next shard memory slot from a persisted run. A refill
+    /// can perform blocking I/O, so the caller owns the blocking lane.
+    pub fn reserve_memory_slot(&self) -> Result<SlotIndex, WriterError> {
         {
             let mut run = self.slots.lock();
             if run.next < run.end {
@@ -1371,7 +1370,7 @@ impl WriterHandle for RealWriterHandle {
         namespace: NamespaceId,
     ) -> Pin<Box<dyn Future<Output = Result<MemoryId, WriterError>> + 'a>> {
         Box::pin(async move {
-            let slot = self.take_arena_slot()?;
+            let slot = self.reserve_memory_slot()?;
             // The version a slot's next occupant carries is read from the store
             // that holds `namespace`'s rows, because that is the one store a
             // retirement can commit in: it commits in the same transaction that

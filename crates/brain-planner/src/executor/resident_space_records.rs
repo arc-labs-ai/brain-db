@@ -8,20 +8,29 @@ pub use search::SpaceMemoryQuery;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use brain_core::{MemoryId, NamespaceId, VECTOR_DIM};
+use brain_core::{MemoryId, NamespaceId, RequestId, SlotIndex, MAX_SLOT_INDEX, VECTOR_DIM};
 use brain_metadata::{
+    read_space_encode_receipt,
     registry::{self, RegistryError},
     tables::edge::{list_memory_edges_from, list_memory_edges_to, EdgeOpError, MemoryEdgePage},
     tables::memory::{MemoryMetadata, MEMORIES_TABLE},
+    tables::next_lsn::NEXT_LSN_TABLE,
+    tables::slot_version::{version_for_next_occupant, SlotVersionError},
     tables::space::SpaceMetadata,
-    ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, GenerationKeyError,
-    MemoryPayloadError, MetadataDb, MetadataDbError, PublishedSpaceRecords, RowScope,
-    SpaceRecordsError, SpaceRegistrationError, SubjectDataKeys, SubjectId, TextReader,
+    ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, ContentHitRequest,
+    GenerationKeyError, MemoryPayloadError, MetadataDb, MetadataDbError, PublishedSpaceRecords,
+    RowScope, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpacePlacement, SpaceRecordsError,
+    SpaceRegistrationError, SubjectDataKeys, SubjectId, TextReader,
+};
+use brain_storage::recovery::MetadataSinkError;
+use brain_storage::wal::{
+    payload::{SpaceEncodePayload, SpaceTransactionPayload},
+    Lsn,
 };
 use brain_storage::{
     GenerationFileIdentity, NamespaceCatalog, SpaceGenerationPaths, SpaceIdentity,
 };
-use redb::ReadableTable;
+use redb::{ReadableTable, ReadableTableMetadata};
 
 use super::{SpaceUseDrain, SpaceUseGate, SpaceUsePermit, SpaceUsePermitError};
 
@@ -29,6 +38,10 @@ use super::{SpaceUseDrain, SpaceUseGate, SpaceUsePermit, SpaceUsePermitError};
 pub enum ResidentSpaceRecordsError {
     #[error("local namespace locator does not match the published generation")]
     NamespaceLocatorMismatch,
+    #[error("space records have an invalid scoped WAL cursor")]
+    InvalidWalCursor,
+    #[error("space records source LSN {source_lsn} exceeds reconciled WAL LSN {through}")]
+    OutsideReconciledWal { source_lsn: u64, through: u64 },
     #[error(transparent)]
     Records(#[from] SpaceRecordsError),
     #[error(transparent)]
@@ -39,6 +52,18 @@ pub enum ResidentSpaceRecordsError {
     Registry(#[from] RegistryError),
     #[error(transparent)]
     Registration(#[from] SpaceRegistrationError),
+    #[error(transparent)]
+    EncodeReceipt(#[from] SpaceEncodeReceiptError),
+    #[error(transparent)]
+    EncodeCommit(#[from] MetadataSinkError),
+    #[error(transparent)]
+    Schema(#[from] brain_metadata::schema::declared::ExactSchemaReadError),
+    #[error("slot {slot} is outside the 48-bit memory identifier range")]
+    SlotOutOfRange { slot: SlotIndex },
+    #[error("slot {slot} has a zero version in the resident records")]
+    ZeroSlotVersion { slot: SlotIndex },
+    #[error(transparent)]
+    SlotVersion(#[from] SlotVersionError),
     #[error("memory batch of {requested} exceeds the configured budget {budget}")]
     MemoryBatchLimit {
         requested: usize,
@@ -114,6 +139,33 @@ impl ResidentSpaceRecords {
         cache_bytes: NonZeroUsize,
         operation_capacity: usize,
     ) -> Result<Self, ResidentSpaceRecordsError> {
+        Self::open_with(published, namespace, catalog, operation_capacity, |pin| {
+            pin.open_clean_pinned(cache_bytes)
+        })
+    }
+
+    /// The owner has persisted the attested repair intent before this writable open.
+    pub fn open_after_wal_reconciliation(
+        published: PublishedSpaceRecords,
+        namespace: NamespaceId,
+        catalog: &NamespaceCatalog,
+        cache_bytes: NonZeroUsize,
+        operation_capacity: usize,
+    ) -> Result<Self, ResidentSpaceRecordsError> {
+        Self::open_with(published, namespace, catalog, operation_capacity, |pin| {
+            pin.open_for_replay(cache_bytes)
+        })
+    }
+
+    fn open_with(
+        published: PublishedSpaceRecords,
+        namespace: NamespaceId,
+        catalog: &NamespaceCatalog,
+        operation_capacity: usize,
+        open: impl FnOnce(
+            PublishedSpaceRecords,
+        ) -> Result<(MetadataDb, PublishedSpaceRecords), SpaceRecordsError>,
+    ) -> Result<Self, ResidentSpaceRecordsError> {
         let identity = published.identity();
         let locator_matches = catalog.lookup(namespace).is_some_and(|namespace_paths| {
             SpaceGenerationPaths::new(catalog.shard_root(), &namespace_paths, identity)
@@ -123,11 +175,39 @@ impl ResidentSpaceRecords {
             return Err(ResidentSpaceRecordsError::NamespaceLocatorMismatch);
         }
         let gate = SpaceUseGate::new(identity, operation_capacity)?;
-        let (db, pin) = published.open_clean_pinned(cache_bytes)?;
+        let (db, pin) = open(published)?;
         Ok(Self {
             records: Arc::new(Records { db, pin, namespace }),
             gate,
         })
+    }
+
+    pub fn require_resolved_through(&self, through: Lsn) -> Result<(), ResidentSpaceRecordsError> {
+        Self::require_engine_resolved_through(&self.records.db, through)
+    }
+
+    /// Check the scoped insert frontier under the already-open exact engine.
+    pub fn require_engine_resolved_through(
+        db: &MetadataDb,
+        through: Lsn,
+    ) -> Result<(), ResidentSpaceRecordsError> {
+        let txn = db.read_txn().map_err(MetadataDbError::from)?;
+        let cursor = txn
+            .open_table(NEXT_LSN_TABLE)?
+            .get(())?
+            .map(|value| value.value());
+        let source_lsn = match cursor {
+            Some(next) if next > 1 => next - 1,
+            None if txn.open_table(MEMORIES_TABLE)?.is_empty()? => 0,
+            _ => return Err(ResidentSpaceRecordsError::InvalidWalCursor),
+        };
+        if source_lsn > through.raw() {
+            return Err(ResidentSpaceRecordsError::OutsideReconciledWal {
+                source_lsn,
+                through: through.raw(),
+            });
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -164,6 +244,135 @@ pub struct ResidentSpaceUse {
 }
 
 impl ResidentSpaceUse {
+    /// Resolve the identifier for an already reserved shard slot against
+    /// this generation's occupancy and version. This check writes no state.
+    pub fn memory_id_for_slot(
+        &self,
+        slot: SlotIndex,
+    ) -> Result<MemoryId, ResidentSpaceRecordsError> {
+        if slot > MAX_SLOT_INDEX {
+            return Err(ResidentSpaceRecordsError::SlotOutOfRange { slot });
+        }
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        let namespace = self.records.namespace;
+        let version = version_for_next_occupant(&txn, namespace, slot)?;
+        if version == 0 {
+            return Err(ResidentSpaceRecordsError::ZeroSlotVersion { slot });
+        }
+        Ok(MemoryId::pack(namespace.raw(), slot, version))
+    }
+
+    /// Look up the request in this generation's receipt table.
+    pub fn encode_receipt(
+        &self,
+        request_id: RequestId,
+    ) -> Result<Option<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        Ok(read_space_encode_receipt(
+            &txn,
+            self.identity(),
+            self.records.namespace,
+            request_id,
+        )?)
+    }
+
+    /// A scoped empty declaration takes precedence over namespace inheritance.
+    pub fn declared_schema(
+        &self,
+        namespace_name: &str,
+    ) -> Result<Option<bool>, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        Ok(brain_metadata::schema::declared::declared_vocabulary_exact(
+            &txn,
+            brain_metadata::DeclScope::space(namespace_name, self.identity().space().into()),
+        )?
+        .map(|schema| !schema.is_empty()))
+    }
+
+    /// Observe one stored MAC slot without loading or creating key material.
+    pub fn content_hit_mac_present(
+        &self,
+        subject: Option<SubjectId>,
+    ) -> Result<bool, ResidentSpaceRecordsError> {
+        use brain_metadata::tables::fingerprint::{dedup_mac_key_row, DEDUP_MAC_KEYS_TABLE};
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        let table = match txn.open_table(DEDUP_MAC_KEYS_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let present = table
+            .get(&dedup_mac_key_row(self.identity().space(), subject))?
+            .is_some();
+        Ok(present)
+    }
+
+    /// Bind a content hit while the generation's counted use and custody remain held.
+    pub fn commit_content_hit(
+        &self,
+        active: SpacePlacement,
+        request: &ContentHitRequest,
+        has_active_schema: bool,
+        keys: Option<&dyn SubjectDataKeys>,
+    ) -> Result<Option<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
+        Ok(self.records.pin.commit_content_hit_with_keys(
+            &self.records.db,
+            self.records.namespace,
+            active,
+            request,
+            has_active_schema,
+            keys,
+        )?)
+    }
+
+    /// Apply a synced ENCODE using the held generation engine and descriptor.
+    /// The caller retains lifecycle and exact key custody through the commit.
+    pub fn commit_encode(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        payload: &SpaceEncodePayload,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<SpaceEncodeReceipt, ResidentSpaceRecordsError> {
+        Ok(self.records.pin.commit_space_encode_with_keys(
+            &self.records.db,
+            self.records.namespace,
+            active,
+            lsn,
+            payload,
+            keys,
+        )?)
+    }
+
+    /// Apply a synced exact-generation ENCODE group atomically in the held
+    /// generation records database.
+    pub fn commit_transaction(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        transaction: &SpaceTransactionPayload,
+        keys: Option<&dyn SubjectDataKeys>,
+    ) -> Result<Vec<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
+        let receipts = match keys {
+            Some(keys) => self.records.pin.commit_space_transaction_with_keys(
+                &self.records.db,
+                self.records.namespace,
+                active,
+                lsn,
+                transaction,
+                keys,
+            )?,
+            None => self.records.pin.commit_space_transaction_without_keys(
+                &self.records.db,
+                self.records.namespace,
+                active,
+                lsn,
+                transaction,
+            )?,
+        };
+        Ok(receipts)
+    }
+
     /// Return owned active metadata, text and vector under this same counted
     /// generation and one snapshot. Keys must be this owner's live scoped
     /// source; no namespace-store key or path fallback is attempted.
@@ -355,7 +564,7 @@ impl ResidentSpaceUse {
         )?;
         let created = match active.request() {
             ActiveSpaceRequest::OriginalRequest => receipt.created(),
-            ActiveSpaceRequest::ExistingSpace => false,
+            ActiveSpaceRequest::ReplayedRequest | ActiveSpaceRequest::ExistingSpace => false,
         };
         Ok((created, row))
     }

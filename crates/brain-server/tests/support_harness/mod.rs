@@ -190,7 +190,30 @@ pub async fn start_with_real_keystore(data_dir: &Path) -> Server {
             .expect("the deployment's key material opens"),
     );
     start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
-        ShardSpawnConfig::new(dd, stub_dispatcher()).with_key_sources(sources.clone())
+        ShardSpawnConfig::new(dd, stub_dispatcher())
+            .with_key_sources(sources.clone())
+            .with_generation_custody(Some(sources.clone()))
+    })
+    .await
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+pub async fn start_with_real_keystore_paused_after_sync(data_dir: &Path, marker: &Path) -> Server {
+    let keystore_cfg = brain_server::config::KeystoreConfig {
+        dir: Some(data_dir.join("keystore")),
+        replica_dir: Some(data_dir.join("destruction-log")),
+        signing_seed: None,
+    };
+    let sources = Arc::new(
+        brain_server::shard::keys::open(&keystore_cfg, data_dir, None)
+            .expect("the deployment's key material opens"),
+    );
+    let marker = marker.to_path_buf();
+    start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
+        ShardSpawnConfig::new(dd, stub_dispatcher())
+            .with_key_sources(sources.clone())
+            .with_generation_custody(Some(sources.clone()))
+            .with_wal_sync_marker(marker.clone())
     })
     .await
 }

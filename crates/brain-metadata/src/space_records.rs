@@ -313,9 +313,16 @@ mod space_encode_commit {
     use std::num::NonZeroU64;
     use std::sync::Arc;
 
-    use brain_core::{MemoryId, MemoryKind, RequestId, SessionId, SpaceId, VECTOR_DIM};
+    use brain_core::{
+        EdgeKind, EdgeKindRef, EdgeOrigin, MemoryId, MemoryKind, NodeRef, RequestId, SessionId,
+        SpaceId, TxnId, VECTOR_DIM,
+    };
     use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
-    use brain_storage::wal::payload::{EncodePayload, SpaceEncodePayload};
+    use brain_storage::wal::payload::{
+        EncodePayload, ForgetMode, ForgetPayload, ForgetReason, LinkPayload, SpaceEncodeEffects,
+        SpaceEncodePayload, SpaceEncodePayloadError, SpaceEncodeStage, SpaceTransactionOperation,
+        SpaceTransactionPayload, UnlinkPayload,
+    };
     use brain_storage::wal::Lsn;
     use brain_storage::NamespaceCatalog;
 
@@ -333,12 +340,15 @@ mod space_encode_commit {
     const TEXT: &str = "owned café";
     const LSN: Lsn = Lsn(41);
     const CREATED: u64 = 217;
+    const CACHE: NonZeroUsize = NonZeroUsize::new(1024 * 1024).unwrap();
 
     struct Fixture {
         db: MetadataDb,
         pin: PublishedSpaceRecords,
         active: SpacePlacement,
         paths: SpaceGenerationPaths,
+        custody: GenerationKeystore<Arc<MemoryReplica>>,
+        ring: KeyRing,
         _root: tempfile::TempDir,
     }
 
@@ -364,7 +374,6 @@ mod space_encode_commit {
                 signer.verifier(),
             )
             .unwrap();
-            let cache = NonZeroUsize::new(1024 * 1024).unwrap();
             let active = {
                 let mut continuation = SpacePublicationContinuation::new(
                     &mut control,
@@ -372,7 +381,7 @@ mod space_encode_commit {
                     NAMESPACE,
                     &mut custody,
                     &ring,
-                    cache,
+                    CACHE,
                     limit,
                 )
                 .unwrap();
@@ -397,44 +406,85 @@ mod space_encode_commit {
             };
             let identity = active.intent().identity();
             let paths = SpaceGenerationPaths::new(root.path(), &namespace_paths, identity).unwrap();
+            let (db, pin) = Self::open(&paths, active, &mut custody, &ring);
+            Self {
+                db,
+                pin,
+                active,
+                paths,
+                custody,
+                ring,
+                _root: root,
+            }
+        }
+
+        fn open(
+            paths: &SpaceGenerationPaths,
+            active: SpacePlacement,
+            custody: &mut GenerationKeystore<Arc<MemoryReplica>>,
+            ring: &KeyRing,
+        ) -> (MetadataDb, PublishedSpaceRecords) {
+            let identity = active.intent().identity();
             let GenerationKeyState::Live(snapshot) =
-                GenerationRootKeys::new(identity, &mut custody, &ring)
+                GenerationRootKeys::new(identity, custody, ring)
                     .unwrap()
                     .lookup_existing()
                     .unwrap()
             else {
                 panic!("fresh fixture did not retain the generation root key");
             };
-            let (db, pin) = PublishedSpaceRecords::pin(&paths, active, snapshot)
+            let (db, pin) = PublishedSpaceRecords::pin(paths, active, snapshot)
                 .unwrap()
-                .open_clean_pinned(cache)
+                .open_clean_pinned(CACHE)
                 .unwrap();
             assert!(pin.read_active_creation(&db, NAMESPACE, active).is_ok());
             let db = db.with_entity_keys(Arc::new(InMemoryEntityKeys::new([9; 32])));
+            (db, pin)
+        }
+
+        fn reopen(self) -> Self {
+            let Self {
+                db,
+                pin,
+                active,
+                paths,
+                mut custody,
+                ring,
+                _root,
+            } = self;
+            drop(db);
+            drop(pin);
+            let (db, pin) = Self::open(&paths, active, &mut custody, &ring);
             Self {
                 db,
                 pin,
                 active,
                 paths,
-                _root: root,
+                custody,
+                ring,
+                _root,
             }
         }
 
         fn body(&self) -> EncodePayload {
+            self.body_at(0, 11, TEXT)
+        }
+
+        fn body_at(&self, slot: u64, request_byte: u8, text: &str) -> EncodePayload {
             let space = self.pin.identity().space();
-            let id = MemoryId::pack(NAMESPACE.raw(), 0, 1);
+            let id = MemoryId::pack(NAMESPACE.raw(), slot, 1);
             let sealed = seal_encode_payloads(
                 self.db.subject_keys(),
                 RowScope::new(NAMESPACE, space),
                 id,
                 None,
-                TEXT,
+                text,
                 &[0.25; VECTOR_DIM],
             )
             .unwrap();
             EncodePayload {
                 memory_id: id,
-                request_id: RequestId::from([11; 16]),
+                request_id: RequestId::from([request_byte; 16]),
                 space_id: space,
                 namespace_id: NAMESPACE,
                 session_id: SessionId(3),
@@ -451,7 +501,7 @@ mod space_encode_commit {
                 deduplicate: false,
                 content_hash: None,
                 occurred_at_unix_nanos: Some(193),
-                created_at_unix_nanos: CREATED,
+                created_at_unix_nanos: CREATED + slot,
                 subject: None,
                 tier: 2,
             }
@@ -464,6 +514,22 @@ mod space_encode_commit {
             let record = SpaceEncodePayload::new(self.pin.identity(), request(), body).unwrap();
             self.pin
                 .commit_space_encode(&self.db, NAMESPACE, self.active, LSN, &record)
+        }
+
+        fn commit_transaction(
+            &self,
+            lsn: Lsn,
+            transaction: &SpaceTransactionPayload,
+        ) -> Result<Vec<crate::SpaceEncodeReceipt>, MetadataSinkError> {
+            let keys = self.db.subject_keys().unwrap();
+            self.pin.commit_space_transaction_with_keys(
+                &self.db,
+                NAMESPACE,
+                self.active,
+                lsn,
+                transaction,
+                keys,
+            )
         }
 
         fn assert_absent(&self, id: MemoryId) {
@@ -482,11 +548,434 @@ mod space_encode_commit {
             assert!(crate::memory_vector_pointer_get(&txn, id)
                 .unwrap()
                 .is_none());
+            assert_eq!(crate::extraction_queue_len(&txn).unwrap(), 0);
         }
     }
 
     fn request() -> RequestId {
         RequestId::from([10; 16])
+    }
+
+    fn content_hit_fixture() -> (Fixture, EncodePayload) {
+        let fixture = Fixture::new();
+        let mut body = fixture.body();
+        body.deduplicate = true;
+        body.content_hash = Some(*blake3::hash(TEXT.as_bytes()).as_bytes());
+        fixture.commit(body.clone()).unwrap();
+        (fixture, body)
+    }
+
+    fn content_request(
+        fixture: &Fixture,
+        request_byte: u8,
+        digest_byte: u8,
+        hash: [u8; 32],
+    ) -> crate::ContentHitRequest {
+        crate::ContentHitRequest::new(
+            fixture.pin.identity(),
+            NAMESPACE,
+            RequestId::from([request_byte; 16]),
+            [digest_byte; 32],
+            hash,
+            SessionId(99),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn bind_hit(
+        fixture: &Fixture,
+        request: &crate::ContentHitRequest,
+        schema: bool,
+    ) -> Result<Option<crate::SpaceEncodeReceipt>, crate::SpaceEncodeReceiptError> {
+        fixture.pin.commit_content_hit_with_keys(
+            &fixture.db,
+            NAMESPACE,
+            fixture.active,
+            request,
+            schema,
+            fixture.db.subject_keys(),
+        )
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct ContentDataSnapshot {
+        rows: Vec<([u8; 16], crate::tables::memory::MemoryMetadata)>,
+        fingerprints: Vec<([u8; 64], crate::tables::fingerprint::FingerprintEntry)>,
+        macs: Vec<([u8; 32], crate::tables::memory_payload::MemoryPayload)>,
+        queue: Vec<(MemoryId, u64)>,
+        next_lsn: u64,
+        frame: Vec<u8>,
+    }
+
+    fn content_snapshot(fixture: &Fixture, id: MemoryId) -> ContentDataSnapshot {
+        let txn = fixture.db.read_txn().unwrap();
+        let rows = txn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value(), value.value())
+            })
+            .collect();
+        let fingerprints = txn
+            .open_table(crate::tables::fingerprint::FINGERPRINTS_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value(), value.value())
+            })
+            .collect();
+        let macs = txn
+            .open_table(crate::tables::fingerprint::DEDUP_MAC_KEYS_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value(), value.value())
+            })
+            .collect();
+        let queue = crate::extraction_queue_drain(&txn, 10).unwrap();
+        let next_lsn = txn
+            .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+            .unwrap()
+            .get(())
+            .unwrap()
+            .unwrap()
+            .value();
+        let pointer = crate::memory_vector_pointer_get(&txn, id).unwrap().unwrap();
+        let frame = fs::read(
+            fixture
+                .pin
+                .generation()
+                .frame_paths()
+                .unwrap()
+                .vector_segment(pointer.segment),
+        )
+        .unwrap();
+        ContentDataSnapshot {
+            rows,
+            fingerprints,
+            macs,
+            queue,
+            next_lsn,
+            frame,
+        }
+    }
+
+    #[test]
+    fn content_hit_binding_existing_key_option_preserves_receipt_first_and_empty_miss() {
+        let fixture = Fixture::new();
+        let request = content_request(&fixture, 30, 31, [5; 32]);
+        assert!(fixture
+            .pin
+            .commit_content_hit_with_keys(
+                &fixture.db,
+                NAMESPACE,
+                fixture.active,
+                &request,
+                false,
+                None
+            )
+            .unwrap()
+            .is_none());
+        let (fixture, body) = content_hit_fixture();
+        let request = content_request(&fixture, 30, 31, body.content_hash.unwrap());
+        let before = content_snapshot(&fixture, body.memory_id);
+        assert!(matches!(
+            fixture.pin.commit_content_hit_with_keys(
+                &fixture.db,
+                NAMESPACE,
+                fixture.active,
+                &request,
+                false,
+                None
+            ),
+            Err(crate::SpaceEncodeReceiptError::DedupKey(_))
+        ));
+        assert_eq!(content_snapshot(&fixture, body.memory_id), before);
+        let receipt = bind_hit(&fixture, &request, true).unwrap().unwrap();
+        assert_eq!(
+            fixture
+                .pin
+                .commit_content_hit_with_keys(
+                    &fixture.db,
+                    NAMESPACE,
+                    fixture.active,
+                    &request,
+                    false,
+                    None
+                )
+                .unwrap(),
+            Some(receipt)
+        );
+        assert_eq!(content_snapshot(&fixture, body.memory_id), before);
+    }
+
+    #[test]
+    fn content_hit_binding_keeps_data_unchanged_and_survives_source_deletion() {
+        let (fixture, body) = content_hit_fixture();
+        let before = content_snapshot(&fixture, body.memory_id);
+        let request = content_request(&fixture, 30, 31, body.content_hash.unwrap());
+        let receipt = bind_hit(&fixture, &request, true).unwrap().unwrap();
+        assert!(receipt.was_deduplicated());
+        assert_eq!(receipt.lsn(), Lsn::ZERO);
+        assert_eq!(receipt.source_lsn(), LSN);
+        assert_eq!(receipt.session_id(), SessionId(99));
+        assert_eq!(receipt.salience(), 0.5);
+        assert_eq!(receipt.operation_time_unix_nanos(), 0);
+        assert!(receipt.has_active_schema());
+        assert!(receipt.queued_stages().next().is_none());
+        assert_eq!(content_snapshot(&fixture, body.memory_id), before);
+        let fixture = fixture.reopen();
+        assert_eq!(bind_hit(&fixture, &request, false).unwrap(), Some(receipt));
+        let txn = fixture.db.write_txn().unwrap();
+        {
+            let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
+            let row = rows
+                .get(body.memory_id.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            rows.insert(
+                body.memory_id.to_be_bytes(),
+                row.with_encoded_at_lsn(LSN.raw() + 1),
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+        assert_eq!(bind_hit(&fixture, &request, false).unwrap(), Some(receipt));
+        let txn = fixture.db.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .remove(body.memory_id.to_be_bytes())
+            .unwrap();
+        txn.commit().unwrap();
+        let fixture = fixture.reopen();
+        assert_eq!(bind_hit(&fixture, &request, false).unwrap(), Some(receipt));
+        let conflicting = content_request(&fixture, 30, 32, body.content_hash.unwrap());
+        assert!(matches!(
+            bind_hit(&fixture, &conflicting, false),
+            Err(crate::SpaceEncodeReceiptError::Conflict)
+        ));
+        assert_eq!(bind_hit(&fixture, &request, false).unwrap(), Some(receipt));
+    }
+
+    #[test]
+    fn content_hit_binding_misses_and_foreign_requests_do_not_publish() {
+        let fixture = Fixture::new();
+        let empty = content_request(&fixture, 30, 31, [5; 32]);
+        assert!(bind_hit(&fixture, &empty, false).unwrap().is_none());
+        let txn = fixture.db.read_txn().unwrap();
+        assert!(read_space_encode_receipt(
+            &txn,
+            fixture.pin.identity(),
+            NAMESPACE,
+            RequestId::from([30; 16])
+        )
+        .unwrap()
+        .is_none());
+        drop(txn);
+        let (fixture, body) = content_hit_fixture();
+        let before = content_snapshot(&fixture, body.memory_id);
+        let miss = content_request(&fixture, 30, 31, [5; 32]);
+        assert!(bind_hit(&fixture, &miss, false).unwrap().is_none());
+        let other = Fixture::new();
+        let foreign = content_request(&other, 30, 31, body.content_hash.unwrap());
+        assert!(matches!(
+            bind_hit(&fixture, &foreign, false),
+            Err(crate::SpaceEncodeReceiptError::WrongOwner)
+        ));
+        assert_eq!(content_snapshot(&fixture, body.memory_id), before);
+    }
+
+    #[test]
+    fn content_hit_binding_refuses_dangling_and_orphaned_index_evidence() {
+        for missing_mac in [false, true] {
+            let (fixture, body) = content_hit_fixture();
+            let request = content_request(&fixture, 30, 31, body.content_hash.unwrap());
+            let txn = fixture.db.write_txn().unwrap();
+            if missing_mac {
+                crate::tables::fingerprint::remove_dedup_mac_key(
+                    &txn,
+                    fixture.pin.identity().space(),
+                    None,
+                )
+                .unwrap();
+            } else {
+                txn.open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .remove(body.memory_id.to_be_bytes())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+            assert!(matches!(
+                bind_hit(&fixture, &request, false),
+                Err(crate::SpaceEncodeReceiptError::InvalidDedupEvidence)
+            ));
+            let txn = fixture.db.read_txn().unwrap();
+            assert!(read_space_encode_receipt(
+                &txn,
+                fixture.pin.identity(),
+                NAMESPACE,
+                RequestId::from([30; 16])
+            )
+            .unwrap()
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn content_hit_binding_refuses_unreadable_keys_and_unproven_source_lsn() {
+        let (fixture, body) = content_hit_fixture();
+        let request = content_request(&fixture, 30, 31, body.content_hash.unwrap());
+        let before = content_snapshot(&fixture, body.memory_id);
+        let wrong_keys = InMemoryEntityKeys::new([8; 32]);
+        assert!(matches!(
+            fixture.pin.commit_content_hit_with_keys(
+                &fixture.db,
+                NAMESPACE,
+                fixture.active,
+                &request,
+                false,
+                Some(&wrong_keys)
+            ),
+            Err(crate::SpaceEncodeReceiptError::DedupKey(_))
+        ));
+        assert_eq!(content_snapshot(&fixture, body.memory_id), before);
+        let txn = fixture.db.write_txn().unwrap();
+        {
+            let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
+            let row = rows
+                .get(body.memory_id.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            rows.insert(body.memory_id.to_be_bytes(), row.with_encoded_at_lsn(0))
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        let before = content_snapshot(&fixture, body.memory_id);
+        assert!(matches!(
+            bind_hit(&fixture, &request, false),
+            Err(crate::SpaceEncodeReceiptError::InvalidDedupEvidence)
+        ));
+        assert_eq!(content_snapshot(&fixture, body.memory_id), before);
+        let txn = fixture.db.read_txn().unwrap();
+        assert!(read_space_encode_receipt(
+            &txn,
+            fixture.pin.identity(),
+            NAMESPACE,
+            RequestId::from([30; 16])
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn content_hit_binding_returns_original_insert_and_preserves_sibling_requests() {
+        let (fixture, body) = content_hit_fixture();
+        let same_insert = crate::ContentHitRequest::new(
+            fixture.pin.identity(),
+            NAMESPACE,
+            request(),
+            body.request_hash,
+            body.content_hash.unwrap(),
+            SessionId(99),
+            None,
+        )
+        .unwrap();
+        let original = bind_hit(&fixture, &same_insert, true).unwrap().unwrap();
+        assert!(!original.was_deduplicated());
+        assert_eq!(original.lsn(), LSN);
+        let first = content_request(&fixture, 30, 31, body.content_hash.unwrap());
+        let first_receipt = bind_hit(&fixture, &first, false).unwrap().unwrap();
+        let (sibling, sibling_body) = content_hit_fixture();
+        let second = content_request(&sibling, 30, 32, sibling_body.content_hash.unwrap());
+        let second_receipt = bind_hit(&sibling, &second, true).unwrap().unwrap();
+        assert_ne!(first_receipt.identity(), second_receipt.identity());
+        assert_ne!(
+            first_receipt.request_digest(),
+            second_receipt.request_digest()
+        );
+        assert_eq!(
+            bind_hit(&fixture, &first, true).unwrap(),
+            Some(first_receipt)
+        );
+    }
+
+    #[test]
+    fn insert_refuses_existing_content_hit_before_row_or_frame_mutation() {
+        let fixture = Fixture::new();
+        let body = fixture.body();
+        let original = fixture.commit(body.clone()).unwrap();
+        let txn = fixture.db.read_txn().unwrap();
+        let row = txn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(body.memory_id.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        let pointer = crate::memory_vector_pointer_get(&txn, body.memory_id)
+            .unwrap()
+            .unwrap();
+        drop(txn);
+        let frame_path = fixture
+            .pin
+            .generation()
+            .frame_paths()
+            .unwrap()
+            .vector_segment(pointer.segment);
+        let frame = fs::read(&frame_path).unwrap();
+        let table_definition: redb::TableDefinition<&[u8; 16], &[u8]> =
+            redb::TableDefinition::new("__space_encode_receipts");
+        let txn = fixture.db.write_txn().unwrap();
+        {
+            let mut table = txn.open_table(table_definition).unwrap();
+            let key: [u8; 16] = request().into();
+            let mut encoded = table.get(&key).unwrap().unwrap().value().to_vec();
+            assert_eq!(encoded.len(), 168);
+            encoded[104..112].fill(0);
+            encoded[145..149].copy_from_slice(&0.5f32.to_bits().to_le_bytes());
+            encoded[166] = 0;
+            encoded[167] = 1;
+            table.insert(&key, encoded.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+        assert!(
+            matches!(fixture.commit(body.clone()), Err(MetadataSinkError::Corruption(ref error)) if error.contains("conflicts"))
+        );
+        let txn = fixture.db.read_txn().unwrap();
+        let loaded = read_space_encode_receipt(&txn, fixture.pin.identity(), NAMESPACE, request())
+            .unwrap()
+            .unwrap();
+        assert!(loaded.was_deduplicated());
+        assert_eq!(loaded.lsn(), Lsn::ZERO);
+        assert_eq!(loaded.source_lsn(), original.lsn());
+        assert_eq!(
+            txn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .get(body.memory_id.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value(),
+            row
+        );
+        assert_eq!(
+            crate::memory_vector_pointer_get(&txn, body.memory_id).unwrap(),
+            Some(pointer)
+        );
+        assert_eq!(
+            crate::extraction_queue_drain(&txn, 2).unwrap(),
+            [(body.memory_id, CREATED)]
+        );
+        assert_eq!(fs::read(frame_path).unwrap(), frame);
     }
 
     #[test]
@@ -500,13 +989,20 @@ mod space_encode_commit {
         assert_eq!(receipt.operation_time_unix_nanos(), CREATED);
         assert_eq!(receipt.memory_id(), id);
         assert_eq!(receipt.request_digest(), &body.request_hash);
-        let paths = fixture.pin.generation().frame_paths().unwrap();
+        assert_eq!(
+            receipt.queued_stages().collect::<Vec<_>>(),
+            [SpaceEncodeStage::Extractor, SpaceEncodeStage::Hype]
+        );
         let segment = {
             let txn = fixture.db.read_txn().unwrap();
             assert_eq!(
                 read_space_encode_receipt(&txn, fixture.pin.identity(), NAMESPACE, request())
                     .unwrap(),
                 Some(receipt),
+            );
+            assert_eq!(
+                crate::extraction_queue_drain(&txn, 2).unwrap(),
+                [(receipt.memory_id(), CREATED)]
             );
             let rows = txn.open_table(MEMORIES_TABLE).unwrap();
             let row = rows.get(id.to_be_bytes()).unwrap().unwrap().value();
@@ -528,22 +1024,99 @@ mod space_encode_commit {
                 .unwrap()
                 .segment
         };
-        let frame_path = paths.vector_segment(segment);
-        let frame = fs::read(&frame_path).unwrap();
+        let frame = fs::read(
+            fixture
+                .pin
+                .generation()
+                .frame_paths()
+                .unwrap()
+                .vector_segment(segment),
+        )
+        .unwrap();
+        let fixture = fixture.reopen();
+        let frame_path = fixture
+            .pin
+            .generation()
+            .frame_paths()
+            .unwrap()
+            .vector_segment(segment);
+        {
+            let txn = fixture.db.read_txn().unwrap();
+            assert_eq!(
+                read_space_encode_receipt(&txn, fixture.pin.identity(), NAMESPACE, request())
+                    .unwrap(),
+                Some(receipt)
+            );
+            assert_eq!(
+                crate::extraction_queue_drain(&txn, 2).unwrap(),
+                [(id, CREATED)]
+            );
+        }
         assert_eq!(fixture.commit(body.clone()).unwrap(), receipt);
-        let mut conflicting = body;
+        let mut conflicting = body.clone();
         conflicting.request_hash[0] ^= 1;
         assert!(matches!(
             fixture.commit(conflicting),
             Err(MetadataSinkError::Corruption(_))
         ));
-        assert_eq!(fs::read(frame_path).unwrap(), frame);
+        {
+            let txn = fixture.db.read_txn().unwrap();
+            assert_eq!(
+                crate::extraction_queue_drain(&txn, 2).unwrap(),
+                [(id, CREATED)]
+            );
+        }
         let (_, row) = fixture
             .pin
             .read_active_creation(&fixture.db, NAMESPACE, fixture.active)
             .unwrap();
         assert_eq!(row.memory_count, 1);
         assert_eq!(row.session_count, 1);
+
+        // A replay after settlement does not recreate the durable work.
+        let txn = fixture.db.write_txn().unwrap();
+        crate::extraction_queue_remove(&txn, id).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(fixture.commit(body).unwrap(), receipt);
+        assert_eq!(
+            crate::extraction_queue_len(&fixture.db.read_txn().unwrap()).unwrap(),
+            0
+        );
+        assert_eq!(fs::read(frame_path).unwrap(), frame);
+    }
+
+    #[test]
+    fn refuses_missing_or_unsupported_effects_before_commit() {
+        use SpaceEncodeStage::{AutoEdge, Extractor, Hype, TemporalEdge};
+
+        let fixture = Fixture::new();
+        let body = fixture.body();
+        let id = body.memory_id;
+        let payload = SpaceEncodePayload::new(fixture.pin.identity(), request(), body).unwrap();
+        let original = payload.encode_to_bytes();
+        // After the marker come namespace, space, generation, and native request ID.
+        let effects = b"space-native-encode\0".len() + 4 * 16;
+        assert_eq!(original[effects..effects + 2], payload.effects().encoded());
+        let invalid_stages: &[&[SpaceEncodeStage]] = &[
+            &[],
+            &[Extractor, Hype, AutoEdge],
+            &[Extractor, Hype, TemporalEdge],
+        ];
+        for stages in invalid_stages {
+            assert!(matches!(
+                SpaceEncodeEffects::new(false, stages.iter().copied()),
+                Err(SpaceEncodePayloadError::InvalidEffects),
+            ));
+            let mut bytes = original.clone();
+            bytes[effects + 1] = stages
+                .iter()
+                .fold(0, |mask, stage| mask | (1 << *stage as u8));
+            assert!(matches!(
+                SpaceEncodePayload::decode(&bytes),
+                Err(SpaceEncodePayloadError::InvalidEffects),
+            ));
+            fixture.assert_absent(id);
+        }
     }
 
     #[test]
@@ -614,6 +1187,300 @@ mod space_encode_commit {
         ));
         fixture.assert_absent(body.memory_id);
         assert_eq!(fs::read_dir(paths.vectors()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn exact_txn_redb_apply_commits_and_replays_the_whole_group() {
+        let fixture = Fixture::new();
+        let first = fixture.body_at(0, 41, "first transactional row");
+        let second = fixture.body_at(1, 42, "second transactional row");
+        let identity = fixture.pin.identity();
+        let transaction = SpaceTransactionPayload::new(
+            identity,
+            brain_core::TxnId(uuid::Uuid::from_bytes([43; 16])),
+            vec![
+                SpaceEncodePayload::new(identity, RequestId::from([51; 16]), first.clone())
+                    .unwrap(),
+                SpaceEncodePayload::new(identity, RequestId::from([52; 16]), second.clone())
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let receipts = fixture.commit_transaction(Lsn(42), &transaction).unwrap();
+        assert_eq!(receipts.len(), 2);
+        let txn = fixture.db.read_txn().unwrap();
+        let rows = txn.open_table(MEMORIES_TABLE).unwrap();
+        assert!(rows.get(first.memory_id.to_be_bytes()).unwrap().is_some());
+        assert!(rows.get(second.memory_id.to_be_bytes()).unwrap().is_some());
+        drop(rows);
+        for (request_id, receipt) in [
+            (RequestId::from([51; 16]), &receipts[0]),
+            (RequestId::from([52; 16]), &receipts[1]),
+        ] {
+            assert_eq!(
+                read_space_encode_receipt(&txn, identity, NAMESPACE, request_id)
+                    .unwrap()
+                    .as_ref(),
+                Some(receipt)
+            );
+        }
+        let first_pointer = crate::memory_vector_pointer_get(&txn, first.memory_id)
+            .unwrap()
+            .unwrap();
+        let second_pointer = crate::memory_vector_pointer_get(&txn, second.memory_id)
+            .unwrap()
+            .unwrap();
+        let next_lsn = txn
+            .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+            .unwrap()
+            .get(())
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_eq!(next_lsn, 43);
+        drop(txn);
+
+        assert_eq!(
+            fixture.commit_transaction(Lsn(42), &transaction).unwrap(),
+            receipts
+        );
+        let replay = fixture.db.read_txn().unwrap();
+        assert_eq!(
+            crate::memory_vector_pointer_get(&replay, first.memory_id)
+                .unwrap()
+                .unwrap(),
+            first_pointer
+        );
+        assert_eq!(
+            crate::memory_vector_pointer_get(&replay, second.memory_id)
+                .unwrap()
+                .unwrap(),
+            second_pointer
+        );
+    }
+
+    #[test]
+    fn exact_txn_redb_apply_rolls_back_earlier_members_on_conflict() {
+        let fixture = Fixture::new();
+        let first = fixture.body_at(0, 61, "new transactional row");
+        let existing = fixture.body_at(1, 62, "existing conflicting row");
+        fixture.commit(existing.clone()).unwrap();
+        let old_pointer = {
+            let txn = fixture.db.read_txn().unwrap();
+            crate::memory_vector_pointer_get(&txn, existing.memory_id)
+                .unwrap()
+                .unwrap()
+        };
+        let identity = fixture.pin.identity();
+        let transaction = SpaceTransactionPayload::new(
+            identity,
+            brain_core::TxnId(uuid::Uuid::from_bytes([63; 16])),
+            vec![
+                SpaceEncodePayload::new(identity, RequestId::from([64; 16]), first.clone())
+                    .unwrap(),
+                SpaceEncodePayload::new(identity, RequestId::from([65; 16]), existing.clone())
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            fixture.commit_transaction(Lsn(42), &transaction),
+            Err(MetadataSinkError::Corruption(_))
+        ));
+
+        let txn = fixture.db.read_txn().unwrap();
+        assert!(txn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(first.memory_id.to_be_bytes())
+            .unwrap()
+            .is_none());
+        assert!(
+            read_space_encode_receipt(&txn, identity, NAMESPACE, RequestId::from([64; 16]))
+                .unwrap()
+                .is_none()
+        );
+        assert!(crate::memory_vector_pointer_get(&txn, first.memory_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            crate::memory_vector_pointer_get(&txn, existing.memory_id)
+                .unwrap()
+                .unwrap(),
+            old_pointer
+        );
+        assert!(
+            read_space_encode_receipt(&txn, identity, NAMESPACE, RequestId::from([65; 16]))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            crate::read_space_txn_receipt(&txn, identity, transaction.transaction_id())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+                .unwrap()
+                .get(())
+                .unwrap()
+                .unwrap()
+                .value(),
+            42
+        );
+    }
+
+    #[test]
+    fn exact_txn_redb_apply_commits_mixed_members_and_receipt_together() {
+        let fixture = Fixture::new();
+        let first = fixture.body_at(2, 71, "first mixed row");
+        let second = fixture.body_at(3, 72, "second mixed row");
+        let identity = fixture.pin.identity();
+        let first_memory = first.memory_id;
+        let second_memory = second.memory_id;
+        {
+            let write = fixture.db.write_txn().unwrap();
+            let mut edges = write.open_table(crate::tables::edge::EDGES_TABLE).unwrap();
+            let mut reverse = write
+                .open_table(crate::tables::edge::EDGES_REVERSE_TABLE)
+                .unwrap();
+            let data = crate::tables::edge::EdgeData::new(
+                0.2,
+                EdgeOrigin::Explicit as u8,
+                crate::tables::edge::derived_by::CLIENT,
+                1,
+            );
+            crate::tables::edge::link(
+                &mut edges,
+                &mut reverse,
+                NodeRef::Memory(second_memory),
+                EdgeKindRef::Builtin(EdgeKind::Supports),
+                NodeRef::Memory(first_memory),
+                crate::tables::edge::zero_disambiguator(),
+                &data,
+            )
+            .unwrap();
+            drop(edges);
+            drop(reverse);
+            write.commit().unwrap();
+        }
+        let members = vec![
+            SpaceTransactionOperation::encode(
+                SpaceEncodePayload::new(identity, RequestId::from([73; 16]), first.clone())
+                    .unwrap(),
+            )
+            .unwrap(),
+            SpaceTransactionOperation::encode(
+                SpaceEncodePayload::new(identity, RequestId::from([74; 16]), second.clone())
+                    .unwrap(),
+            )
+            .unwrap(),
+            SpaceTransactionOperation::link(
+                LinkPayload {
+                    source: NodeRef::Memory(first_memory),
+                    target: NodeRef::Memory(second_memory),
+                    edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+                    weight: 0.7,
+                    origin: EdgeOrigin::Explicit,
+                    space_id: identity.space(),
+                    namespace_id: NAMESPACE,
+                },
+                RequestId::from([75; 16]),
+                [0xA5; 32],
+                975,
+            )
+            .unwrap(),
+            SpaceTransactionOperation::unlink(
+                UnlinkPayload {
+                    source: NodeRef::Memory(second_memory),
+                    target: NodeRef::Memory(first_memory),
+                    edge_kind: EdgeKindRef::Builtin(EdgeKind::Supports),
+                    edge_seq: 0,
+                    space_id: identity.space(),
+                    namespace_id: NAMESPACE,
+                },
+                RequestId::from([76; 16]),
+                [0xA6; 32],
+                976,
+            )
+            .unwrap(),
+            SpaceTransactionOperation::forget(
+                ForgetPayload {
+                    memory_id: second_memory,
+                    request_id: RequestId::from([77; 16]),
+                    space_id: identity.space(),
+                    namespace_id: NAMESPACE,
+                    mode: ForgetMode::Soft,
+                    reason: ForgetReason::ClientRequest,
+                },
+                [0xA7; 32],
+                977,
+            )
+            .unwrap(),
+        ];
+        let transaction = SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([78; 16])),
+            987_654,
+            members,
+        )
+        .unwrap();
+
+        let receipts = fixture.commit_transaction(Lsn(42), &transaction).unwrap();
+        assert_eq!(receipts.len(), 2);
+        let txn = fixture.db.read_txn().unwrap();
+        let rows = txn.open_table(MEMORIES_TABLE).unwrap();
+        let first_row = rows
+            .get(first_memory.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        let second_row = rows
+            .get(second_memory.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_ne!(first_row.flags & crate::tables::memory::flags::ACTIVE, 0);
+        assert_eq!(second_row.flags & crate::tables::memory::flags::ACTIVE, 0);
+        drop(rows);
+        assert!(
+            crate::read_space_txn_receipt(&txn, identity, transaction.transaction_id())
+                .unwrap()
+                .is_some()
+        );
+        let edges = txn.open_table(crate::tables::edge::EDGES_TABLE).unwrap();
+        let key = crate::tables::edge::EdgeKey {
+            from: NodeRef::Memory(first_memory),
+            kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+            to: NodeRef::Memory(second_memory),
+            disambiguator: crate::tables::edge::zero_disambiguator(),
+        };
+        assert!(edges.get(key.encode().as_slice()).unwrap().is_some());
+        let removed_key = crate::tables::edge::EdgeKey {
+            from: NodeRef::Memory(second_memory),
+            kind: EdgeKindRef::Builtin(EdgeKind::Supports),
+            to: NodeRef::Memory(first_memory),
+            disambiguator: crate::tables::edge::zero_disambiguator(),
+        };
+        assert!(edges
+            .get(removed_key.encode().as_slice())
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+                .unwrap()
+                .get(())
+                .unwrap()
+                .unwrap()
+                .value(),
+            43
+        );
+        drop(txn);
+        assert_eq!(
+            fixture.commit_transaction(Lsn(42), &transaction).unwrap(),
+            receipts
+        );
     }
 }
 
