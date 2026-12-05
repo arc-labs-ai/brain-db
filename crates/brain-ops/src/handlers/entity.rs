@@ -236,7 +236,7 @@ fn refuse_new_spelling_at_cap(
             field: field.into(),
             expected: None,
             actual: None,
-            reason: format!("entity has the maximum number of mentions ({MAX_ENTITY_MENTIONS})"),
+            reason: crate::error::mention_cap_reason(MAX_ENTITY_MENTIONS),
         });
     }
     Ok(())
@@ -1574,7 +1574,7 @@ mod tests {
     use brain_core::{EntityType, MemoryId, NamespaceId, SessionId};
     use brain_metadata::entity::ops::{entity_mention_record, entity_put, MentionWrite};
     use brain_metadata::tables::entity_mention::{
-        fixture_entity_keys, MentionPayload, FIXTURE_SUBJECT,
+        fixture_entity_keys, AttributeIntent, MentionPayload, FIXTURE_SUBJECT,
     };
     use brain_metadata::{MetadataDb, RowScope};
 
@@ -1662,10 +1662,10 @@ mod tests {
                         session: SessionId::DEFAULT,
                         memory_id: MemoryId::from_raw(1),
                         recorded_at_unix_nanos: 1,
-                        payload: MentionPayload {
-                            spelling: format!("Person {n}"),
-                            attributes: vec![u8::MAX; EntityAttributes::MAX_BYTES],
-                        },
+                        payload: MentionPayload::new(
+                            format!("Person {n}"),
+                            AttributeIntent::Set(vec![u8::MAX; EntityAttributes::MAX_BYTES]),
+                        ),
                     };
                     entity_put(&wtxn, keys, scope, id, entity_type, &mention).unwrap();
                     expected.push(id.to_bytes());

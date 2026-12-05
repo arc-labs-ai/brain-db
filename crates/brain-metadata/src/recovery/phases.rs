@@ -53,6 +53,7 @@ use crate::tables::contradiction::{
     STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
 use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
+use crate::tables::entity_mention::AttributeIntent;
 use crate::tables::scope::{DeclScope, RowScope};
 use crate::tables::statement::{
     statement_flags, statement_from_metadata, StatementMetadata, STATEMENTS_TABLE,
@@ -129,7 +130,12 @@ impl MetadataDb {
         let scope = b.scope();
         let id = b.row.entity_id();
         let entity_type = b.row.entity_type();
-        let mention = b.mention.to_mention();
+        let attributes = if b.mention.attributes_blob.is_empty() {
+            AttributeIntent::Unchanged
+        } else {
+            AttributeIntent::Set(b.mention.attributes_blob.clone())
+        };
+        let mention = b.mention.to_mention(attributes);
         let keys = self
             .entity_keys()
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_create keys: {e}")))?;
@@ -277,7 +283,9 @@ impl MetadataDb {
                     "replayed entity update refused at write time; skipping",
                 );
             } else {
-                match entity_mention_record(&wtxn, keys, id, &b.mention.to_mention()) {
+                let attributes = AttributeIntent::Set(b.mention.attributes_blob.clone());
+                let mention = b.mention.to_mention(attributes);
+                match entity_mention_record(&wtxn, keys, id, &mention) {
                     Ok(()) => {}
                     Err(e) if entity_rejection_is_replayable(&e) => {
                         tracing::warn!(
@@ -565,7 +573,8 @@ impl MetadataDb {
                 // `entity_rename` short-circuits to the mention write when
                 // the tag it computes is already the row's own, and the
                 // mention is keyed on `(entity, instant, subject, memory)`.
-                match entity_rename(&wtxn, keys, id, &b.mention.to_mention()) {
+                let mention = b.mention.to_mention(AttributeIntent::Unchanged);
+                match entity_rename(&wtxn, keys, id, &mention) {
                     Ok(()) => {}
                     Err(e) if entity_rejection_is_replayable(&e) => {
                         tracing::warn!(

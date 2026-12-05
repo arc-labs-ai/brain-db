@@ -1321,57 +1321,146 @@ impl_redb_rkyv_value!(EntityMentionRow, "brain_metadata::EntityMentionRow");
 // Payload codec.
 // ---------------------------------------------------------------------------
 
-/// What a mention says, once opened: one spelling of the name, and the
-/// attributes the same write supplied.
+/// An attribute write carried by a mention.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AttributeIntent {
+    /// Replace the attributes. An empty blob clears them.
+    Set(Vec<u8>),
+    /// Leave the attributes unchanged.
+    #[default]
+    Unchanged,
+}
+
+/// One spelling and its attribute intent, sealed together.
+/// Unmarked stored payloads decode as Set when the attribute blob is nonempty
+/// and Unchanged when it is empty.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MentionPayload {
     /// The name exactly as the subject spelled it.
     pub spelling: String,
-    /// Attribute blob, opaque until the schema DSL defines the typed
-    /// value union.
-    pub attributes: Vec<u8>,
+    attribute_intent: AttributeIntent,
+    attribute_recorded_at: Option<u64>,
 }
 
 impl MentionPayload {
+    const SET_MARK: u32 = 1 << 31;
+    const CARRIED_MARK: u32 = 1 << 30;
+
     #[must_use]
     pub fn named(spelling: impl Into<String>) -> Self {
+        Self::new(spelling, AttributeIntent::Unchanged)
+    }
+
+    #[must_use]
+    pub fn new(spelling: impl Into<String>, attribute_intent: AttributeIntent) -> Self {
         Self {
             spelling: spelling.into(),
-            attributes: Vec::new(),
+            attribute_intent,
+            attribute_recorded_at: None,
         }
     }
 
-    /// Length-prefixed encoding: `u32 spelling length | spelling |
-    /// attributes`.
+    #[must_use]
+    pub fn spelling(&self) -> &str {
+        &self.spelling
+    }
+
+    #[must_use]
+    pub fn attribute_intent(&self) -> &AttributeIntent {
+        &self.attribute_intent
+    }
+
+    /// Carry a replaced attribute write at its original record time.
+    #[must_use]
+    pub fn with_carried_attributes(spelling: &str, recorded_at: u64, attributes: Vec<u8>) -> Self {
+        Self {
+            spelling: spelling.to_owned(),
+            attribute_intent: AttributeIntent::Set(attributes),
+            attribute_recorded_at: Some(recorded_at),
+        }
+    }
+
+    /// Return the spelling and any attribute write with its own record time.
+    #[must_use]
+    pub fn into_parts(self, mention_recorded_at: u64) -> (String, Option<(u64, Vec<u8>)>) {
+        let attributes = match self.attribute_intent {
+            AttributeIntent::Set(bytes) => Some((
+                self.attribute_recorded_at.unwrap_or(mention_recorded_at),
+                bytes,
+            )),
+            AttributeIntent::Unchanged => None,
+        };
+        (self.spelling, attributes)
+    }
+
+    /// Encode the marked spelling length, spelling, optional carried timestamp,
+    /// and attribute bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + self.spelling.len() + self.attributes.len());
-        let n = u32::try_from(self.spelling.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&n.to_be_bytes());
+        let (mark, attributes) = match &self.attribute_intent {
+            AttributeIntent::Set(bytes) => (Self::SET_MARK, bytes.as_slice()),
+            AttributeIntent::Unchanged => (0, &[][..]),
+        };
+        let timestamp = self.attribute_recorded_at.map(u64::to_be_bytes);
+        let carried = if timestamp.is_some() {
+            Self::CARRIED_MARK
+        } else {
+            0
+        };
+        let timestamp_len = if timestamp.is_some() { 8 } else { 0 };
+        let capacity = 4 + self.spelling.len() + timestamp_len + attributes.len();
+        let mut out = Vec::with_capacity(capacity);
+        let n = u32::try_from(self.spelling.len())
+            .unwrap_or(u32::MAX)
+            .min(Self::CARRIED_MARK - 1);
+        out.extend_from_slice(&(n | mark | carried).to_be_bytes());
         out.extend_from_slice(self.spelling.as_bytes());
-        out.extend_from_slice(&self.attributes);
+        if let Some(timestamp) = timestamp {
+            out.extend_from_slice(&timestamp);
+        }
+        out.extend_from_slice(attributes);
         out
     }
 
     /// Decode a payload a seal just opened.
     ///
     /// # Errors
-    /// [`MentionKeyError::Unreadable`] if the bytes are not a payload —
-    /// which, after a successful AEAD open, means a storage-level
-    /// corruption rather than a wrong key.
+    /// [`MentionKeyError::Unreadable`] if the length, spelling or
+    /// carried attribute timestamp is invalid.
     pub fn decode(bytes: &[u8]) -> Result<Self, MentionKeyError> {
-        if bytes.len() < 4 {
-            return Err(MentionKeyError::Unreadable);
-        }
-        let n = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-        if bytes.len() < 4 + n {
-            return Err(MentionKeyError::Unreadable);
-        }
+        let (header, bytes) = bytes
+            .split_first_chunk()
+            .ok_or(MentionKeyError::Unreadable)?;
+        let header = u32::from_be_bytes(*header);
+        let is_set = header & Self::SET_MARK != 0;
+        let is_carried = is_set && header & Self::CARRIED_MARK != 0;
+        let n = if is_set {
+            header & !(Self::SET_MARK | Self::CARRIED_MARK)
+        } else {
+            header
+        };
+        let (spelling, bytes) = bytes
+            .split_at_checked(n as usize)
+            .ok_or(MentionKeyError::Unreadable)?;
         let spelling =
-            String::from_utf8(bytes[4..4 + n].to_vec()).map_err(|_| MentionKeyError::Unreadable)?;
+            String::from_utf8(spelling.to_vec()).map_err(|_| MentionKeyError::Unreadable)?;
+        let (attribute_recorded_at, attributes) = if is_carried {
+            let (timestamp, attributes) = bytes
+                .split_first_chunk()
+                .ok_or(MentionKeyError::Unreadable)?;
+            (Some(u64::from_be_bytes(*timestamp)), attributes)
+        } else {
+            (None, bytes)
+        };
+        let attribute_intent = if is_set || !attributes.is_empty() {
+            AttributeIntent::Set(attributes.to_vec())
+        } else {
+            AttributeIntent::Unchanged
+        };
         Ok(Self {
             spelling,
-            attributes: bytes[4 + n..].to_vec(),
+            attribute_intent,
+            attribute_recorded_at,
         })
     }
 }
@@ -1619,11 +1708,13 @@ mod tests {
 
     #[test]
     fn payload_round_trips_spelling_and_attributes() {
-        let p = MentionPayload {
-            spelling: "São Paulo".into(),
-            attributes: vec![0xDE, 0xAD],
-        };
-        assert_eq!(MentionPayload::decode(&p.encode()).unwrap(), p);
+        for payload in [
+            MentionPayload::new("São Paulo", AttributeIntent::Set(vec![0xDE, 0xAD])),
+            MentionPayload::new("São Paulo", AttributeIntent::Set(Vec::new())),
+            MentionPayload::with_carried_attributes("São Paulo", 42, Vec::new()),
+        ] {
+            assert_eq!(MentionPayload::decode(&payload.encode()).unwrap(), payload);
+        }
         let empty = MentionPayload::default();
         assert_eq!(MentionPayload::decode(&empty.encode()).unwrap(), empty);
         assert_eq!(

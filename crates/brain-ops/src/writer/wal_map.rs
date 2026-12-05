@@ -57,6 +57,7 @@ use brain_metadata::recovery::phase_bodies::{
     SpaceDeleteBody, StatementCreateBody, StatementSupersedeBody, StatementTombstoneBody,
 };
 use brain_metadata::tables::entity::EntityMetadata;
+use brain_metadata::tables::entity_mention::AttributeIntent;
 use brain_metadata::tables::statement::{metadata_from_statement, EvidenceEntryRow};
 use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::payload::{
@@ -328,8 +329,11 @@ fn mention_body(m: &brain_metadata::entity::ops::MentionWrite) -> MentionBody {
         session_id: m.session.raw(),
         memory_id: m.memory_id.to_be_bytes(),
         recorded_at_unix_nanos: m.recorded_at_unix_nanos,
-        spelling: m.payload.spelling.clone(),
-        attributes_blob: m.payload.attributes.clone(),
+        spelling: m.payload.spelling().to_owned(),
+        attributes_blob: match m.payload.attribute_intent() {
+            AttributeIntent::Set(bytes) => bytes.clone(),
+            AttributeIntent::Unchanged => Vec::new(),
+        },
     }
 }
 

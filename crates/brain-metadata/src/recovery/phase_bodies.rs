@@ -129,7 +129,10 @@ pub struct MentionBody {
 impl MentionBody {
     /// The mention this body describes, ready to be re-sealed.
     #[must_use]
-    pub fn to_mention(&self) -> crate::entity::ops::MentionWrite {
+    pub fn to_mention(
+        &self,
+        attributes: crate::tables::entity_mention::AttributeIntent,
+    ) -> crate::entity::ops::MentionWrite {
         crate::entity::ops::MentionWrite {
             subject: Some(crate::tables::entity_mention::SubjectId::from_bytes(
                 self.subject,
@@ -138,10 +141,10 @@ impl MentionBody {
             session: brain_core::SessionId::from(self.session_id),
             memory_id: brain_core::MemoryId::from_be_bytes(self.memory_id),
             recorded_at_unix_nanos: self.recorded_at_unix_nanos,
-            payload: crate::tables::entity_mention::MentionPayload {
-                spelling: self.spelling.clone(),
-                attributes: self.attributes_blob.clone(),
-            },
+            payload: crate::tables::entity_mention::MentionPayload::new(
+                self.spelling.clone(),
+                attributes,
+            ),
         }
     }
 }

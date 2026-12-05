@@ -398,6 +398,94 @@ async fn entity_create_unknown_type_returns_error() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn entity_update_clears_attributes_and_rename_preserves_the_clear() {
+    let server = start(1).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+
+    let initial = br#"{"role":"engineer"}"#;
+    let replacement = br#"{"role":"manager"}"#;
+    let (_, created) = round_trip(
+        &mut client,
+        1,
+        RequestBody::EntityCreate(EntityCreateRequest {
+            entity_type_id: PERSON_TYPE_ID,
+            canonical_name: "Alice".into(),
+            aliases: vec![],
+            attributes_blob: initial.to_vec(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    let ResponseBody::EntityCreate(created) = created else {
+        panic!("expected EntityCreateResp, got {created:?}");
+    };
+    let entity_id = created.entity_id;
+    let update = |canonical_name: &str, attributes_blob: &[u8]| {
+        RequestBody::EntityUpdate(EntityUpdateRequest {
+            entity_id,
+            canonical_name: canonical_name.into(),
+            aliases: vec![],
+            attributes_blob: attributes_blob.to_vec(),
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        })
+    };
+    let get = || {
+        RequestBody::EntityGet(EntityGetRequest {
+            entity_id,
+            act_as: None,
+        })
+    };
+    let (_, body) = round_trip(&mut client, 3, get()).await;
+    let ResponseBody::EntityGet(before) = body else {
+        panic!("expected EntityGetResp, got {body:?}");
+    };
+    assert_eq!(before.entity.attributes_blob.as_slice(), initial);
+
+    let rename = RequestBody::EntityRename(EntityRenameRequest {
+        entity_id,
+        new_canonical_name: "Alice Cooper".into(),
+        move_to_alias: true,
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    let changes = [
+        (update("Alice", &[]), Opcode::EntityUpdateResp, &[][..]),
+        (rename, Opcode::EntityRenameResp, &[][..]),
+        (
+            update("Alice Cooper", replacement),
+            Opcode::EntityUpdateResp,
+            replacement.as_slice(),
+        ),
+    ];
+    for ((request, response_opcode, expected), stream_id) in changes.into_iter().zip([5, 9, 13]) {
+        let (opcode, body) = round_trip(&mut client, stream_id, request).await;
+        assert_eq!(
+            opcode,
+            response_opcode.as_u16(),
+            "mutation response: {body:?}"
+        );
+
+        let (_, body) = round_trip(&mut client, stream_id + 2, get()).await;
+        let ResponseBody::EntityGet(read) = body else {
+            panic!("expected EntityGetResp after {response_opcode:?}, got {body:?}");
+        };
+        assert_eq!(
+            read.entity.attributes_blob.as_slice(),
+            expected,
+            "attributes after {response_opcode:?} on stream {stream_id}"
+        );
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn entity_update_replaces_only_the_callers_mention_at_capacity() {
     let server = start(1).await;
     let mut client = TcpStream::connect(server.data_plane_addr)

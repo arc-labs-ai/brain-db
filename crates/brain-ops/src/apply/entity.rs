@@ -23,7 +23,7 @@ use brain_metadata::entity::ops::{
 use brain_metadata::entity::review::{proposal_get_inside_wtxn, update_proposal_status};
 use brain_metadata::entity::trigram::TrigramOpError;
 use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
-use brain_metadata::tables::entity_mention::EntityKeys;
+use brain_metadata::tables::entity_mention::{AttributeIntent, EntityKeys, MentionPayload};
 use brain_metadata::tables::merge_review_queue::proposal_status;
 use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
@@ -156,11 +156,9 @@ fn entity_scope_guard(
 /// never through the memory it cites.
 pub(crate) const NO_CITING_MEMORY: MemoryId = MemoryId::from_raw(0);
 
-/// Build the mention a [`Phase::UpsertEntity`] records. Shared by the
-/// apply path (which seals it via `entity_put`) and the WAL-mapping path
-/// (which serializes it into the WAL body), so a replay re-seals exactly
-/// the spelling the live write sealed. Returns `None` for any other phase
-/// shape.
+/// Build the mention a [`Phase::UpsertEntity`] records for a new entity, or return `None`
+/// for another phase. Nonempty attribute bytes set the initial value. An empty blob leaves
+/// attributes unchanged. Live apply and `EntityCreate` WAL replay use the same intent.
 pub(crate) fn mention_from_upsert_phase(phase: &Phase) -> Option<(EntityId, MentionWrite)> {
     let Phase::UpsertEntity {
         id,
@@ -174,6 +172,12 @@ pub(crate) fn mention_from_upsert_phase(phase: &Phase) -> Option<(EntityId, Ment
     else {
         return None;
     };
+    let bytes = attributes.as_bytes();
+    let payload = if bytes.is_empty() {
+        MentionPayload::named(canonical.clone())
+    } else {
+        MentionPayload::new(canonical.clone(), AttributeIntent::Set(bytes.to_vec()))
+    };
     Some((
         *id,
         MentionWrite {
@@ -181,10 +185,7 @@ pub(crate) fn mention_from_upsert_phase(phase: &Phase) -> Option<(EntityId, Ment
             session: *session,
             memory_id: NO_CITING_MEMORY,
             recorded_at_unix_nanos: *created_at_unix_nanos,
-            payload: brain_metadata::tables::entity_mention::MentionPayload {
-                spelling: canonical.clone(),
-                attributes: attributes.as_bytes().to_vec(),
-            },
+            payload,
         },
     ))
 }
@@ -316,10 +317,10 @@ pub fn apply_update_entity(
         session: *session,
         memory_id: NO_CITING_MEMORY,
         recorded_at_unix_nanos: *at_unix_nanos,
-        payload: brain_metadata::tables::entity_mention::MentionPayload {
-            spelling: spelling.clone(),
-            attributes: attributes_blob.clone(),
-        },
+        payload: MentionPayload::new(
+            spelling.clone(),
+            AttributeIntent::Set(attributes_blob.clone()),
+        ),
     };
     entity_mention_record(wtxn, keys, *id, &mention)
         .map_err(|e| entity_op_err("entity_mention_record", e))?;
@@ -367,9 +368,7 @@ pub fn apply_rename_entity(
         session: *session,
         memory_id: NO_CITING_MEMORY,
         recorded_at_unix_nanos: *at_unix_nanos,
-        payload: brain_metadata::tables::entity_mention::MentionPayload::named(
-            new_spelling.clone(),
-        ),
+        payload: MentionPayload::named(new_spelling.clone()),
     };
     entity_rename(wtxn, keys, *id, &mention).map_err(|e| entity_op_err("entity_rename", e))?;
 

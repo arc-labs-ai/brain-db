@@ -58,9 +58,9 @@ use crate::tables::entity::{
 };
 use crate::tables::entity_mention::{
     mention_flags, mentions_of_entity_bounds, mentions_of_memory_bounds,
-    mentions_of_subject_bounds, EntityKeys, EntityMentionRow, MentionAad, MentionKey,
-    MentionKeyError, MentionPayload, NameTag, SubjectId, ENTITY_MENTIONS_BY_MEMORY_TABLE,
-    ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
+    mentions_of_subject_bounds, AttributeIntent, EntityKeys, EntityMentionRow, MentionAad,
+    MentionKey, MentionKeyError, MentionPayload, NameTag, SubjectId,
+    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
 };
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::scope::RowScope;
@@ -335,6 +335,7 @@ fn record_mention(
         .to_bytes();
     let mut replaced: Vec<MentionKey> = Vec::new();
     let mut count = 0;
+    let mut carried_attributes = None;
     {
         let table = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
         let (lo, hi) = mentions_of_entity_bounds(entity_id);
@@ -352,6 +353,20 @@ fn record_mention(
             if normalize_name(&payload.spelling) == normalized {
                 if existing.recorded_at_unix_nanos > mention.recorded_at_unix_nanos {
                     return Ok(());
+                }
+                if matches!(
+                    mention.payload.attribute_intent(),
+                    AttributeIntent::Unchanged
+                ) {
+                    let (_, attributes) = payload.into_parts(existing.recorded_at_unix_nanos);
+                    if let Some((at, attributes)) = attributes {
+                        if carried_attributes
+                            .as_ref()
+                            .is_none_or(|(current, _)| at >= *current)
+                        {
+                            carried_attributes = Some((at, attributes));
+                        }
+                    }
                 }
                 replaced.push(key);
             }
@@ -371,7 +386,14 @@ fn record_mention(
         mention.memory_id,
         mention.recorded_at_unix_nanos,
     );
-    let sealed = keys.seal_mention(mention.subject, &aad, &mention.payload.encode())?;
+    let encoded = match carried_attributes {
+        Some((at, attributes)) => {
+            MentionPayload::with_carried_attributes(mention.payload.spelling(), at, attributes)
+                .encode()
+        }
+        None => mention.payload.encode(),
+    };
+    let sealed = keys.seal_mention(mention.subject, &aad, &encoded)?;
     let m = EntityMentionRow {
         entity_id_bytes: entity_id.to_bytes(),
         subject_bytes,
@@ -573,9 +595,8 @@ impl MentionResidency {
 ///
 /// The earliest readable mention by `recorded_at` supplies the canonical
 /// name. Every other distinct spelling becomes an alias. The latest readable
-/// mention with a non-empty attribute set supplies the attributes. At equal
-/// timestamps, the later mention in iteration order supplies the attributes.
-/// An update with an empty attribute set leaves the previous attributes in place.
+/// attribute write supplies the attributes, including an explicit clear.
+/// At equal attribute timestamps, the later mention in iteration order wins.
 ///
 /// Returns `None` when no mention is readable: the entity is **unnamed**.
 pub fn rendered_name_from(
@@ -598,20 +619,21 @@ pub fn rendered_name_from(
         let Ok(payload) = MentionPayload::decode(&plain) else {
             continue;
         };
-        let recorded_at = m.recorded_at_unix_nanos;
-        if !payload.attributes.is_empty()
-            && latest_attributes
+        let (spelling, attributes) = payload.into_parts(m.recorded_at_unix_nanos);
+        if let Some((at, attributes)) = attributes {
+            if latest_attributes
                 .as_ref()
-                .is_none_or(|(at, _)| recorded_at >= *at)
-        {
-            latest_attributes = Some((recorded_at, payload.attributes));
+                .is_none_or(|(current, _)| at >= *current)
+            {
+                latest_attributes = Some((at, attributes));
+            }
         }
-        let norm = normalize_name(&payload.spelling);
+        let norm = normalize_name(&spelling);
         match out.as_mut() {
             None => {
                 seen_norm.insert(norm);
                 out = Some(RenderedName {
-                    canonical_name: payload.spelling,
+                    canonical_name: spelling,
                     aliases: Vec::new(),
                     attributes: Vec::new(),
                     mention_count: 1,
@@ -623,7 +645,7 @@ pub fn rendered_name_from(
                 n.mention_count = n.mention_count.saturating_add(1);
                 n.last_recorded_at_unix_nanos = m.recorded_at_unix_nanos;
                 if seen_norm.insert(norm) {
-                    n.aliases.push(payload.spelling);
+                    n.aliases.push(spelling);
                 }
             }
         }
@@ -1745,10 +1767,10 @@ pub fn entity_put_named(
         session,
         memory_id,
         recorded_at_unix_nanos,
-        payload: MentionPayload {
+        payload: MentionPayload::new(
             spelling,
-            attributes: entity.attributes.as_bytes().to_vec(),
-        },
+            AttributeIntent::Set(entity.attributes.as_bytes().to_vec()),
+        ),
     };
     entity_put(wtxn, keys, scope, entity.id, entity.entity_type, &mention)
 }
@@ -2369,18 +2391,15 @@ mod tests {
             session: SessionId::DEFAULT,
             memory_id: MemoryId::from_raw(0),
             recorded_at_unix_nanos: NOW,
-            payload: MentionPayload {
-                spelling: "Priya Patel".into(),
-                attributes: b"A".to_vec(),
-            },
+            payload: MentionPayload::new("Priya Patel", AttributeIntent::Set(b"A".to_vec())),
         };
         let update = MentionWrite {
             subject: Some(update_subject),
             recorded_at_unix_nanos: NOW + 1,
-            payload: MentionPayload {
-                spelling: "P. Patel".into(),
-                attributes: update_attributes.to_vec(),
-            },
+            payload: MentionPayload::new(
+                "P. Patel",
+                AttributeIntent::Set(update_attributes.to_vec()),
+            ),
             ..create
         };
         entity_put(
@@ -2413,7 +2432,28 @@ mod tests {
     }
 
     #[test]
-    fn empty_attributes_leave_the_previous_attributes_in_place() {
+    fn legacy_empty_attributes_decode_as_unchanged() {
+        let payload = MentionPayload::decode(b"\x00\x00\x00\x05Priya").unwrap();
+        assert_eq!(payload, MentionPayload::named("Priya"));
+        let payload = MentionPayload::decode(b"\x00\x00\x00\x05PriyaA").unwrap();
+        assert_eq!(
+            payload,
+            MentionPayload::new("Priya", AttributeIntent::Set(b"A".to_vec()))
+        );
+    }
+
+    #[test]
+    fn marked_carried_attributes_require_a_complete_timestamp() {
+        let mut bytes = MentionPayload::with_carried_attributes("Priya", NOW, Vec::new()).encode();
+        bytes.pop();
+        assert_eq!(
+            MentionPayload::decode(&bytes),
+            Err(MentionKeyError::Unreadable)
+        );
+    }
+
+    #[test]
+    fn empty_attribute_set_clears_previous_attributes() {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
         let keys = db.entity_keys().unwrap();
@@ -2422,7 +2462,7 @@ mod tests {
         let name = entity_rendered_name(&db.read_txn().unwrap(), keys, id)
             .unwrap()
             .unwrap();
-        assert_eq!(name.attributes.as_slice(), b"A");
+        assert_eq!(name.attributes.as_slice(), b"");
     }
 
     #[test]

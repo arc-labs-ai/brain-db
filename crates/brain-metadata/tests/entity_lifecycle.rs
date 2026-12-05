@@ -23,22 +23,33 @@ use std::sync::Arc;
 
 use brain_core::{
     Currency, EntityId, EntityType, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId,
-    MemoryId, Polarity, PredicateId, SessionId, Statement, StatementId, StatementKind,
+    MemoryId, NamespaceId, Polarity, PredicateId, SessionId, Statement, StatementId, StatementKind,
     StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_metadata::entity::lifecycle::{
     entity_collect_orphaned, entity_erase_subject_phase1, entity_forget_grace_expire,
     entity_forget_memory, entity_forget_revert, try_collect, Collected,
 };
-use brain_metadata::entity::ops::MAX_ENTITY_MENTIONS;
-use brain_metadata::tables::entity_mention::MentionPayload;
+use brain_metadata::entity::ops::{name_tag_of, MAX_ENTITY_MENTIONS};
+use brain_metadata::recovery::phase_bodies::{
+    encode_entity_create, encode_entity_rename, encode_entity_update, EntityCreateBody,
+    EntityRenameBody, EntityUpdateBody, MentionBody,
+};
+use brain_metadata::tables::entity::EntityMetadata;
+use brain_metadata::tables::entity_mention::{AttributeIntent, MentionPayload};
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{
     entity_get, entity_identity_get, entity_lookup_by_name_tag, entity_mention_record,
-    entity_mentions, entity_put, entity_recoverable_name, entity_rendered_name,
+    entity_mentions, entity_put, entity_recoverable_name, entity_rename, entity_rendered_name,
     entity_resolve_or_create, statement_create, statement_get, EntityOpError, InMemoryEntityKeys,
     MentionWrite, MetadataDb, RowScope, SubjectId,
 };
+use brain_storage::arena::file::ArenaFile;
+use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
+use brain_storage::wal::kinds::WalRecordKind;
+use brain_storage::wal::payload::{PhaseBodyRecord, WalPayload};
+use brain_storage::wal::record::{Lsn, WalRecord};
+use brain_storage::wal::wal::Wal;
 use smallvec::SmallVec;
 
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -127,17 +138,11 @@ fn entity_get_returns_updated_attributes_and_the_original_name() {
         session: SessionId::DEFAULT,
         memory_id: MemoryId::from_raw(0),
         recorded_at_unix_nanos: NOW,
-        payload: MentionPayload {
-            spelling: "Priya Patel".into(),
-            attributes: b"A".to_vec(),
-        },
+        payload: MentionPayload::new("Priya Patel", AttributeIntent::Set(b"A".to_vec())),
     };
     let update = MentionWrite {
         recorded_at_unix_nanos: NOW + SEC,
-        payload: MentionPayload {
-            spelling: "P. Patel".into(),
-            attributes: b"B".to_vec(),
-        },
+        payload: MentionPayload::new("P. Patel", AttributeIntent::Set(b"B".to_vec())),
         ..create
     };
     let wtxn = db.write_txn().unwrap();
@@ -152,6 +157,151 @@ fn entity_get_returns_updated_attributes_and_the_original_name() {
     let entity = entity_get(&rtxn, keys.as_ref(), id).unwrap().unwrap();
     assert_eq!(entity.canonical_name.as_deref(), Some("Priya Patel"));
     assert_eq!(entity.attributes.as_bytes(), b"B");
+}
+
+struct EntityReplayStore(Arc<MetadataDb>);
+
+impl RecoverySinks for EntityReplayStore {
+    fn durable_lsn(&self) -> u64 {
+        MetadataSink::durable_lsn(self.0.as_ref())
+    }
+
+    fn namespace_sink(
+        &self,
+        namespace: NamespaceId,
+    ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+        assert_eq!(namespace, NamespaceId::SYSTEM);
+        Ok(self.shard_sink())
+    }
+
+    fn shard_sink(&self) -> Arc<dyn MetadataSink> {
+        self.0.clone()
+    }
+
+    fn phase_body_namespace(&self, _: &PhaseBodyRecord) -> Result<NamespaceId, SinkRouteError> {
+        Ok(NamespaceId::SYSTEM)
+    }
+}
+
+#[test]
+fn empty_attribute_update_survives_rename_live_and_on_wal_replay() {
+    const SHARD_UUID: [u8; 16] = [0xAB; 16];
+    let (dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let scope = scope();
+    let at = |offset| NOW + offset * SEC;
+    let mention_body = |offset, spelling: &str, attributes: &[u8]| MentionBody {
+        subject: alice().to_bytes(),
+        session_id: SessionId::DEFAULT.raw(),
+        memory_id: MemoryId::from_raw(0).to_be_bytes(),
+        recorded_at_unix_nanos: at(offset),
+        spelling: spelling.to_owned(),
+        attributes_blob: attributes.to_vec(),
+    };
+    let create = mention_body(0, "Priya Patel", b"A");
+    let update = mention_body(1, "P. Patel", b"");
+
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope,
+        id,
+        person(),
+        &create.to_mention(AttributeIntent::Set(b"A".to_vec())),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let assert_attributes = |db: &MetadataDb, expected: &[u8]| {
+        let rtxn = db.read_txn().unwrap();
+        let entity = entity_get(&rtxn, keys.as_ref(), id).unwrap().unwrap();
+        assert_eq!(entity.attributes.as_bytes(), expected);
+    };
+    assert_attributes(&db, b"A");
+
+    let wtxn = db.write_txn().unwrap();
+    entity_mention_record(
+        &wtxn,
+        keys.as_ref(),
+        id,
+        &update.to_mention(AttributeIntent::Set(Vec::new())),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    assert_attributes(&db, b"");
+
+    let tag = name_tag_of(keys.as_ref(), person(), &create.spelling).unwrap();
+    let mut phases = vec![
+        (
+            WalRecordKind::EntityCreate,
+            encode_entity_create(&EntityCreateBody {
+                row: EntityMetadata::new_identity(id, scope, person(), tag),
+                mention: create,
+            }),
+        ),
+        (
+            WalRecordKind::EntityUpdate,
+            encode_entity_update(&EntityUpdateBody {
+                id: id.to_bytes(),
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
+                mention: update,
+            }),
+        ),
+    ];
+    // Renaming to the first spelling must preserve the clear's precedence.
+    // Renaming to the second spelling must carry the clear into its replacement row.
+    for (offset, spelling) in [(2, "Priya Patel"), (3, "P. Patel")] {
+        let rename = mention_body(offset, spelling, b"");
+        let wtxn = db.write_txn().unwrap();
+        entity_rename(
+            &wtxn,
+            keys.as_ref(),
+            id,
+            &rename.to_mention(AttributeIntent::Unchanged),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        assert_attributes(&db, b"");
+        phases.push((
+            WalRecordKind::EntityRename,
+            encode_entity_rename(&EntityRenameBody {
+                id: id.to_bytes(),
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
+                mention: rename,
+            }),
+        ));
+    }
+
+    let wal_dir = dir.path().join("wal");
+    let writer_dir = wal_dir.clone();
+    let record_space = brain_core::SpaceId::from(scope.space_id_bytes);
+    glommio::LocalExecutorBuilder::default()
+        .name("entity-attribute-test-wal")
+        .spawn(move || async move {
+            let wal = Wal::create(&writer_dir, SHARD_UUID).await.unwrap();
+            for (offset, (kind, body)) in phases.into_iter().enumerate() {
+                let payload = WalPayload::PhaseBody(PhaseBodyRecord::new(kind, record_space, body));
+                let record = WalRecord::from_typed(Lsn(0), 0, at(offset as u64), 0, &payload);
+                wal.append(record).await.unwrap();
+            }
+            wal.shutdown().await.unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    let recovered = EntityReplayStore(Arc::new(
+        MetadataDb::open(dir.path().join("recovered.redb"))
+            .unwrap()
+            .with_entity_keys(keys.clone()),
+    ));
+    let mut arena = ArenaFile::open(dir.path().join("arena.bin"), SHARD_UUID, 64).unwrap();
+    let (report, _) = recover(&mut arena, &wal_dir, SHARD_UUID, &recovered).unwrap();
+    assert_eq!(report.records_replayed, 4);
+    assert_attributes(&recovered.0, b"");
 }
 
 #[test]
