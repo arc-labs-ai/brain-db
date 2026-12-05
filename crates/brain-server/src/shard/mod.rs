@@ -1,11 +1,12 @@
 //! Per-shard Glommio executor + on-disk arena.
 //!
 //! One OS thread per shard hosts a `glommio::LocalExecutor` (single-threaded,
-//! io_uring-driven) that owns the shard's `ArenaFile` + `SlotAllocator`. The
-//! Tokio connection layer talks to a shard through a `flume::Sender<ShardRequest>`;
-//! replies come back through per-call `flume::Sender<...>` carried in the
-//! request. Flume's `send_async` / `recv_async` are reactor-agnostic — both
-//! ends `.await` natively under whichever runtime drives them.
+//! io_uring-driven) that owns the shard's `ArenaFile` + `SlotAllocator`.
+//! The Tokio connection sends work through a `flume::Sender<ShardRequest>`.
+//! `DispatchOp`, `RecallGather`, and `RecallShapeMerged` reply over a
+//! `tokio::sync::oneshot` channel. The shard stops polling a read's work when
+//! the caller drops the receiver. A write runs to completion.
+//! Every other request carries a per-call `flume::Sender` for its reply.
 //!
 //! On-disk layout:
 //!
@@ -127,6 +128,7 @@ use self::adapters::{
 };
 use flume::{Receiver, Sender};
 use glommio::{ExecutorJoinHandle, LocalExecutorBuilder, Placement, PoolPlacement};
+use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn, Instrument as _};
 
 // ---------------------------------------------------------------------------
@@ -161,7 +163,7 @@ pub(crate) enum ShardRequest {
     DispatchOp {
         req: Box<RequestBody>,
         caller: brain_ops::RequestCaller,
-        reply_tx: Sender<Result<brain_ops::DispatchOutcome, OpError>>,
+        reply_tx: oneshot::Sender<Result<brain_ops::DispatchOutcome, OpError>>,
         /// The connection-layer `client.request` span. `tracing::Span` is a
         /// `Send + Sync` handle, so it rides the channel unchanged; the shard
         /// re-enters it via `.instrument()` so the `brain.encode` span nests
@@ -177,7 +179,7 @@ pub(crate) enum ShardRequest {
     RecallGather {
         req: Box<brain_protocol::ops::memory::RecallRequest>,
         caller: brain_ops::RequestCaller,
-        reply_tx: Sender<Result<brain_ops::NamespaceRecallPartial, OpError>>,
+        reply_tx: oneshot::Sender<Result<brain_ops::NamespaceRecallPartial, OpError>>,
         parent_span: tracing::Span,
     },
     /// Namespace-wide RECALL — Phase C stage 3 (coordinator shard only). Shapes
@@ -188,7 +190,8 @@ pub(crate) enum ShardRequest {
         merged: Box<brain_ops::MergedNamespaceRecall>,
         req: Box<brain_protocol::ops::memory::RecallRequest>,
         caller: brain_ops::RequestCaller,
-        reply_tx: Sender<Result<brain_protocol::ops::memory::RecallResponseFrame, OpError>>,
+        reply_tx:
+            oneshot::Sender<Result<brain_protocol::ops::memory::RecallResponseFrame, OpError>>,
         parent_span: tracing::Span,
     },
     /// Append a pre-built record to the WAL. Returns the durable LSN.
@@ -2224,7 +2227,7 @@ impl ShardHandle {
         caller: brain_ops::RequestCaller,
         parent_span: tracing::Span,
     ) -> Result<brain_ops::DispatchOutcome, DispatchError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
+        let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send_async(ShardRequest::DispatchOp {
                 req: Box::new(req),
@@ -2235,7 +2238,6 @@ impl ShardHandle {
             .await
             .map_err(|_| DispatchError::ShardDisconnected)?;
         reply_rx
-            .recv_async()
             .await
             .map_err(|_| DispatchError::ShardDisconnected)?
             .map_err(DispatchError::Op)
@@ -2251,7 +2253,7 @@ impl ShardHandle {
         caller: brain_ops::RequestCaller,
         parent_span: tracing::Span,
     ) -> Result<brain_ops::NamespaceRecallPartial, DispatchError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
+        let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send_async(ShardRequest::RecallGather {
                 req: Box::new(req),
@@ -2262,7 +2264,6 @@ impl ShardHandle {
             .await
             .map_err(|_| DispatchError::ShardDisconnected)?;
         reply_rx
-            .recv_async()
             .await
             .map_err(|_| DispatchError::ShardDisconnected)?
             .map_err(DispatchError::Op)
@@ -2278,7 +2279,7 @@ impl ShardHandle {
         caller: brain_ops::RequestCaller,
         parent_span: tracing::Span,
     ) -> Result<brain_protocol::ops::memory::RecallResponseFrame, DispatchError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
+        let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send_async(ShardRequest::RecallShapeMerged {
                 merged: Box::new(merged),
@@ -2290,7 +2291,6 @@ impl ShardHandle {
             .await
             .map_err(|_| DispatchError::ShardDisconnected)?;
         reply_rx
-            .recv_async()
             .await
             .map_err(|_| DispatchError::ShardDisconnected)?
             .map_err(DispatchError::Op)
@@ -5819,6 +5819,63 @@ where
     glommio::spawn_local(request.in_current_span()).detach();
 }
 
+/// Only dispatched requests requiring RECALL alone may be aborted
+/// (brain-ops/src/dispatch.rs:1035, required_permission).
+pub fn is_cancellable_read(req: &RequestBody) -> bool {
+    match req {
+        RequestBody::EntityResolve(req) => !req.allow_create,
+        RequestBody::Recall(_)
+        | RequestBody::Plan(_)
+        | RequestBody::Reason(_)
+        | RequestBody::MemoryList(_)
+        | RequestBody::MemoryInspect(_)
+        | RequestBody::SchemaGet(_)
+        | RequestBody::SchemaList(_)
+        | RequestBody::SchemaValidate(_)
+        | RequestBody::EntityGet(_)
+        | RequestBody::EntityList(_)
+        | RequestBody::EntityTypeList(_)
+        | RequestBody::StatementGet(_)
+        | RequestBody::StatementHistory(_)
+        | RequestBody::StatementList(_)
+        | RequestBody::RelationGet(_)
+        | RequestBody::RelationListFrom(_)
+        | RequestBody::RelationListTo(_)
+        | RequestBody::RelationTraverse(_)
+        | RequestBody::QueryExplain(_)
+        | RequestBody::QueryTrace(_)
+        | RequestBody::GraphFetch(_)
+        | RequestBody::MaterializeProcedural(_)
+        | RequestBody::SpaceList(_)
+        | RequestBody::SessionList(_) => true,
+        _ => false,
+    }
+}
+
+/// A read yields its shard work when the caller releases the reply receiver.
+async fn dispatch_reply<T>(
+    mut reply_tx: oneshot::Sender<T>,
+    cancellable: bool,
+    op: &'static str,
+    work: impl Future<Output = T>,
+) {
+    let out = if cancellable {
+        tokio::select! {
+            biased;
+            _ = reply_tx.closed() => {
+                debug!(op, "shard read cancelled");
+                return;
+            }
+            out = work => out,
+        }
+    } else {
+        work.await
+    };
+    if reply_tx.send(out).is_err() {
+        debug!(op, "shard reply dropped");
+    }
+}
+
 async fn shard_main_loop(
     mut shard: Shard,
     rx: Receiver<ShardRequest>,
@@ -5834,7 +5891,7 @@ async fn shard_main_loop(
         match req {
             ShardRequest::Ping { reply_tx } => {
                 if reply_tx.send_async(()).await.is_err() {
-                    warn!("Ping reply dropped (caller gone)");
+                    debug!("Ping reply dropped (caller gone)");
                 }
             }
             ShardRequest::GetMemoryVector {
@@ -5843,9 +5900,12 @@ async fn shard_main_loop(
                 memory_id,
                 reply_tx,
             } => {
+                if reply_tx.is_disconnected() {
+                    continue;
+                }
                 let vector = shard.memory_vector_for(namespace, space, memory_id).await;
                 if reply_tx.send_async(vector).await.is_err() {
-                    warn!("GetMemoryVector reply dropped (caller gone)");
+                    debug!("GetMemoryVector reply dropped (caller gone)");
                 }
             }
             ShardRequest::AllocSlot { reply_tx } => {
@@ -5860,7 +5920,7 @@ async fn shard_main_loop(
                         .map_err(ShardOpError::from)
                 };
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!("AllocSlot reply dropped (caller gone)");
+                    debug!("AllocSlot reply dropped (caller gone)");
                 }
             }
             ShardRequest::RegisteredWorkerNames { reply_tx } => {
@@ -5894,10 +5954,13 @@ async fn shard_main_loop(
                     Err(e) => Err(e.to_string()),
                 };
                 if reply_tx.send_async(result).await.is_err() {
-                    warn!("TakeSnapshot reply dropped (caller gone)");
+                    debug!("TakeSnapshot reply dropped (caller gone)");
                 }
             }
             ShardRequest::ListSnapshots { reply_tx } => {
+                if reply_tx.is_disconnected() {
+                    continue;
+                }
                 let result = match shard.snapshot_source.list_snapshots().await {
                     Ok(descs) => Ok(descs
                         .into_iter()
@@ -5910,7 +5973,7 @@ async fn shard_main_loop(
                     Err(e) => Err(e.to_string()),
                 };
                 if reply_tx.send_async(result).await.is_err() {
-                    warn!("ListSnapshots reply dropped (caller gone)");
+                    debug!("ListSnapshots reply dropped (caller gone)");
                 }
             }
             ShardRequest::DeleteSnapshot { id, reply_tx } => {
@@ -5923,31 +5986,43 @@ async fn shard_main_loop(
                     Err(e) => Err(e.to_string()),
                 };
                 if reply_tx.send_async(result).await.is_err() {
-                    warn!("DeleteSnapshot reply dropped (caller gone)");
+                    debug!("DeleteSnapshot reply dropped (caller gone)");
                 }
             }
             ShardRequest::HnswSnapshot { reply_tx } => {
+                if reply_tx.is_disconnected() {
+                    continue;
+                }
                 let counts = HnswCounts {
                     node_count: shard.hnsw_shared.len() as u64,
                     tombstone_count: shard.hnsw_shared.tombstone_count() as u64,
                 };
                 if reply_tx.send_async(counts).await.is_err() {
-                    warn!("HnswSnapshot reply dropped (caller gone)");
+                    debug!("HnswSnapshot reply dropped (caller gone)");
                 }
             }
             ShardRequest::StorageStats { reply_tx } => {
+                if reply_tx.is_disconnected() {
+                    continue;
+                }
                 let stats = shard.storage_stats();
                 if reply_tx.send_async(stats).await.is_err() {
-                    warn!("StorageStats reply dropped (caller gone)");
+                    debug!("StorageStats reply dropped (caller gone)");
                 }
             }
             ShardRequest::ExtractionBacklog { reply_tx } => {
+                if reply_tx.is_disconnected() {
+                    continue;
+                }
                 let backlog = extraction_backlog(&shard.ops.executor.stores);
                 if reply_tx.send_async(backlog).await.is_err() {
-                    warn!("ExtractionBacklog reply dropped (caller gone)");
+                    debug!("ExtractionBacklog reply dropped (caller gone)");
                 }
             }
             ShardRequest::PredicateReview { reply_tx } => {
+                if reply_tx.is_disconnected() {
+                    continue;
+                }
                 // A predicate is interned in the declaring namespace's own
                 // store, so the review queue is one queue per namespace and
                 // this operator surface is their concatenation. The shard
@@ -5973,7 +6048,7 @@ async fn shard_main_loop(
                     }
                 }
                 if reply_tx.send_async(queue).await.is_err() {
-                    warn!("PredicateReview reply dropped (caller gone)");
+                    debug!("PredicateReview reply dropped (caller gone)");
                 }
             }
             ShardRequest::WorkerControl {
@@ -5990,7 +6065,7 @@ async fn shard_main_loop(
                     None => false,
                 };
                 if reply_tx.send_async(applied).await.is_err() {
-                    warn!("WorkerControl reply dropped (caller gone)");
+                    debug!("WorkerControl reply dropped (caller gone)");
                 }
             }
             ShardRequest::ExtractBackfill {
@@ -6000,7 +6075,7 @@ async fn shard_main_loop(
             } => {
                 let out = run_extract_backfill(&shard, selector, namespace.as_deref()).await;
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!("ExtractBackfill reply dropped (caller gone)");
+                    debug!("ExtractBackfill reply dropped (caller gone)");
                 }
             }
             ShardRequest::RestoreMemory {
@@ -6010,7 +6085,7 @@ async fn shard_main_loop(
             } => {
                 let out = run_restore_memory(&shard, memory_id, &namespace).await;
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!("RestoreMemory reply dropped (caller gone)");
+                    debug!("RestoreMemory reply dropped (caller gone)");
                 }
             }
             ShardRequest::BackfillSubmit { request, reply_tx } => {
@@ -6024,7 +6099,7 @@ async fn shard_main_loop(
                     None => Err("backfill worker not provisioned on this shard".to_owned()),
                 };
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!("BackfillSubmit reply dropped (caller gone)");
+                    debug!("BackfillSubmit reply dropped (caller gone)");
                 }
             }
             ShardRequest::BackfillCancel { id, reply_tx } => {
@@ -6033,28 +6108,31 @@ async fn shard_main_loop(
                     None => Err("backfill worker not provisioned on this shard".to_owned()),
                 };
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!("BackfillCancel reply dropped (caller gone)");
+                    debug!("BackfillCancel reply dropped (caller gone)");
                 }
             }
             ShardRequest::BackfillProgressSnapshot { reply_tx } => {
+                if reply_tx.is_disconnected() {
+                    continue;
+                }
                 let out = match shard.ops.executor.backfill_handle.as_ref() {
                     Some(handle) => Ok(handle.progress()),
                     None => Err("backfill worker not provisioned on this shard".to_owned()),
                 };
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!("BackfillProgressSnapshot reply dropped (caller gone)");
+                    debug!("BackfillProgressSnapshot reply dropped (caller gone)");
                 }
             }
             ShardRequest::RebuildHnsw { reply_tx } => {
                 let result = shard.do_rebuild_memory().await;
                 if reply_tx.send_async(result).await.is_err() {
-                    warn!("RebuildHnsw reply dropped (caller gone)");
+                    debug!("RebuildHnsw reply dropped (caller gone)");
                 }
             }
             ShardRequest::RebuildIndex { target, reply_tx } => {
                 let result = shard.do_rebuild_index(target).await;
                 if reply_tx.send_async(result).await.is_err() {
-                    warn!(?target, "RebuildIndex reply dropped (caller gone)");
+                    debug!("RebuildIndex reply dropped (caller gone)");
                 }
             }
             ShardRequest::AbortOrphanedTxns {
@@ -6071,7 +6149,7 @@ async fn shard_main_loop(
                     .abort_orphaned_for_connection(connection_id)
                     .len();
                 if reply_tx.send_async(aborted).await.is_err() {
-                    warn!("AbortOrphanedTxns reply dropped (caller gone)");
+                    debug!("AbortOrphanedTxns reply dropped (caller gone)");
                 }
             }
             ShardRequest::AuditQuery {
@@ -6080,9 +6158,12 @@ async fn shard_main_loop(
                 cursor,
                 reply_tx,
             } => {
+                if reply_tx.is_disconnected() {
+                    continue;
+                }
                 let out = shard.run_audit_query(selector, limit, cursor);
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!("AuditQuery reply dropped (caller gone)");
+                    debug!("AuditQuery reply dropped (caller gone)");
                 }
             }
             ShardRequest::DispatchOp {
@@ -6130,33 +6211,33 @@ async fn shard_main_loop(
                 // other cheap requests. In-order service of a saturated shard
                 // is preferable to a second scheduling lane with unreasoned
                 // starvation behavior.
-                admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || async move {
-                    let out = brain_ops::dispatch::dispatch(*req, caller, &ops)
-                        .instrument(parent_span)
-                        .await;
-                    // Zero the arena slot only after this request's successful
-                    // commit. Detachment permits another request to commit in
-                    // between, but `hard_forget_slot` checks occupancy and
-                    // slot version: if an ENCODE reclaimed the slot, the
-                    // version check leaves the new memory's vector alone. The
-                    // plaintext is already gone from redb; the arena is its
-                    // at-rest copy and is either zeroed or provably belongs to
-                    // someone else.
-                    if let (Some(id), Ok(_)) = (hard_forget_id, &out) {
-                        let zeroed = {
-                            let mut arena = arena.borrow_mut();
-                            arena.hard_forget_slot(id.slot(), id.version())
-                        };
-                        if zeroed {
-                            tracing::debug!(
-                                memory_id = ?id,
-                                "hard forget: zeroed arena slot at rest"
-                            );
+                let cancellable = is_cancellable_read(&req);
+                admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
+                    dispatch_reply(reply_tx, cancellable, "DispatchOp", async move {
+                        let out = brain_ops::dispatch::dispatch(*req, caller, &ops).await;
+                        // Zero the arena slot only after this request's successful
+                        // commit. Detachment permits another request to commit in
+                        // between, but `hard_forget_slot` checks occupancy and
+                        // slot version: if an ENCODE reclaimed the slot, the
+                        // version check leaves the new memory's vector alone. The
+                        // plaintext is already gone from redb; the arena is its
+                        // at-rest copy and is either zeroed or provably belongs to
+                        // someone else.
+                        if let (Some(id), Ok(_)) = (hard_forget_id, &out) {
+                            let zeroed = {
+                                let mut arena = arena.borrow_mut();
+                                arena.hard_forget_slot(id.slot(), id.version())
+                            };
+                            if zeroed {
+                                tracing::debug!(
+                                    memory_id = ?id,
+                                    "hard forget: zeroed arena slot at rest"
+                                );
+                            }
                         }
-                    }
-                    if reply_tx.send_async(out).await.is_err() {
-                        warn!("DispatchOp reply dropped (caller gone)");
-                    }
+                        out
+                    })
+                    .instrument(parent_span)
                 })
                 .await;
             }
@@ -6166,16 +6247,14 @@ async fn shard_main_loop(
                 reply_tx,
                 parent_span,
             } => {
-                // Namespace-wide RECALL, stage 1: this shard's raw candidate
-                // pool over its own spaces (widened to the caller's namespace).
-                // Runs entirely on the Glommio executor, same shape as
-                // DispatchOp; no shaping happens here.
-                let out = brain_ops::dispatch::dispatch_recall_gather(*req, caller, &shard.ops)
-                    .instrument(parent_span)
-                    .await;
-                if reply_tx.send_async(out).await.is_err() {
-                    warn!("RecallGather reply dropped (caller gone)");
-                }
+                dispatch_reply(
+                    reply_tx,
+                    true,
+                    "RecallGather",
+                    brain_ops::dispatch::dispatch_recall_gather(*req, caller, &shard.ops),
+                )
+                .instrument(parent_span)
+                .await;
             }
             ShardRequest::RecallShapeMerged {
                 merged,
@@ -6184,16 +6263,16 @@ async fn shard_main_loop(
                 reply_tx,
                 parent_span,
             } => {
-                // Namespace-wide RECALL, stage 3 (coordinator shard): shape the
-                // merged cross-shard pool into the final answer.
-                let out = brain_ops::dispatch::dispatch_recall_shape_merged(
-                    *merged, *req, caller, &shard.ops,
+                dispatch_reply(
+                    reply_tx,
+                    true,
+                    "RecallShapeMerged",
+                    brain_ops::dispatch::dispatch_recall_shape_merged(
+                        *merged, *req, caller, &shard.ops,
+                    ),
                 )
                 .instrument(parent_span)
                 .await;
-                if reply_tx.send_async(out).await.is_err() {
-                    warn!("RecallShapeMerged reply dropped (caller gone)");
-                }
             }
             ShardRequest::AppendWalRecord { record, reply_tx } => {
                 // `Wal::append` is itself async (group-commit), so we
@@ -6227,7 +6306,7 @@ async fn shard_main_loop(
                     }
                 };
                 if reply_tx.send_async(out).await.is_err() {
-                    warn!("AppendWalRecord reply dropped (caller gone)");
+                    debug!("AppendWalRecord reply dropped (caller gone)");
                 }
             }
         }

@@ -30,7 +30,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use brain_protocol::codec::opcode::Opcode;
-use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::{
     ErrorCategoryWire, ErrorCodeWire, ErrorResponse, ResponseBody,
 };
@@ -51,7 +50,7 @@ use crate::dispatch::{
     build_server_ping_frame, dispatch_frame, error_frame, run_op_dispatch, Action, CancelSubscribe,
     ConnState, IdleTimer, SubscribeStart, Tick, TxnRouteOutcome,
 };
-use crate::shard::ShardHandle;
+use crate::shard::{is_cancellable_read, ShardHandle};
 use crate::subscribe::{
     build_cancel_stream_ack_frame, build_unsubscribe_response_frame,
     empty_subscription_event_frame, ShardEventHub, SubscriptionRegistry, SubscriptionSetup,
@@ -945,7 +944,7 @@ where
                                     stream_id,
                                     target_shard,
                                 );
-                                let terminal_claimed = is_cancellable(&op.req)
+                                let terminal_claimed = is_cancellable_read(&op.req)
                                     .then(|| Arc::new(AtomicBool::new(false)));
                                 let task_terminal = terminal_claimed.clone();
                                 let task = tokio::spawn(
@@ -1212,6 +1211,14 @@ struct InFlightRequest {
     terminal_claimed: Option<Arc<AtomicBool>>,
 }
 
+impl Drop for InFlightRequest {
+    fn drop(&mut self) {
+        if self.terminal_claimed.is_some() {
+            self.task.abort();
+        }
+    }
+}
+
 impl InFlightRequest {
     async fn cancel(
         &mut self,
@@ -1226,7 +1233,7 @@ impl InFlightRequest {
         }
 
         self.task.abort();
-        // The task drops its stream permit before cancellation is acknowledged.
+        // Release the stream permit and shard reply receiver before acknowledging.
         let _ = (&mut self.task).await;
         let frame = error_frame(stream_id, ErrorCode::Cancelled, "request cancelled");
         frame_tx
@@ -1235,39 +1242,6 @@ impl InFlightRequest {
                 close_after: false,
             })
             .await
-    }
-}
-
-/// Only dispatched requests requiring RECALL alone may be aborted
-/// (brain-ops/src/dispatch.rs:1035, required_permission).
-fn is_cancellable(req: &RequestBody) -> bool {
-    match req {
-        RequestBody::EntityResolve(req) => !req.allow_create,
-        RequestBody::Recall(_)
-        | RequestBody::Plan(_)
-        | RequestBody::Reason(_)
-        | RequestBody::MemoryList(_)
-        | RequestBody::MemoryInspect(_)
-        | RequestBody::SchemaGet(_)
-        | RequestBody::SchemaList(_)
-        | RequestBody::SchemaValidate(_)
-        | RequestBody::EntityGet(_)
-        | RequestBody::EntityList(_)
-        | RequestBody::EntityTypeList(_)
-        | RequestBody::StatementGet(_)
-        | RequestBody::StatementHistory(_)
-        | RequestBody::StatementList(_)
-        | RequestBody::RelationGet(_)
-        | RequestBody::RelationListFrom(_)
-        | RequestBody::RelationListTo(_)
-        | RequestBody::RelationTraverse(_)
-        | RequestBody::QueryExplain(_)
-        | RequestBody::QueryTrace(_)
-        | RequestBody::GraphFetch(_)
-        | RequestBody::MaterializeProcedural(_)
-        | RequestBody::SpaceList(_)
-        | RequestBody::SessionList(_) => true,
-        _ => false,
     }
 }
 

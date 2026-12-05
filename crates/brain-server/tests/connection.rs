@@ -2,11 +2,12 @@
 //!
 //! Linux-only — `brain-server` only links Tokio + rustls on Linux. Each
 //! test binds a listener to `127.0.0.1:0`, drives a Tokio client task,
-//! and asserts wire-level behavior. No Glommio shards involved.
+//! and asserts wire-level behavior. Cancellation coverage uses a Glommio shard.
 
 #![cfg(target_os = "linux")]
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,11 +22,15 @@ use brain_protocol::envelope::request::{
 };
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::error::{ErrorCode, ProtocolError};
+use brain_protocol::ops::memory::RecallScopeWire;
 use brain_protocol::{Frame, Header, HEADER_SIZE, MAX_PAYLOAD_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, Semaphore};
-use tracing::Instrument as _;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Instrument as _, Level, Subscriber};
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::Layer;
 
 // shard.rs uses `crate::shard_adapters::…`. connection.rs uses
 // `crate::dispatch::…`. Pull every source file the connection layer
@@ -521,6 +526,7 @@ const READ_CUE: &str = "Find the fixture memory.";
 
 struct EmbedGate {
     entered: Notify,
+    stopped: Notify,
     release: Semaphore,
 }
 
@@ -528,7 +534,18 @@ impl Default for EmbedGate {
     fn default() -> Self {
         Self {
             entered: Notify::new(),
+            stopped: Notify::new(),
             release: Semaphore::new(0),
+        }
+    }
+}
+
+struct PendingEmbedding<'a>(Option<&'a Notify>);
+
+impl Drop for PendingEmbedding<'_> {
+    fn drop(&mut self) {
+        if let Some(stopped) = self.0 {
+            stopped.notify_one();
         }
     }
 }
@@ -548,8 +565,10 @@ impl Dispatcher for GatedDispatcher {
                 _ => None,
             };
             if let Some(gate) = gate {
+                let mut pending = PendingEmbedding(Some(&gate.stopped));
                 gate.entered.notify_one();
                 let _permit = gate.release.acquire().await.expect("embedding gate");
+                pending.0 = None;
             }
             let mut vector = [0.0; VECTOR_DIM];
             vector[0] = 1.0;
@@ -580,8 +599,56 @@ impl Dispatcher for GatedDispatcher {
     }
 }
 
+#[derive(Default)]
+struct ShardCancellationEvents {
+    cancelled: AtomicUsize,
+    warnings: AtomicUsize,
+}
+
+struct ShardCancellationLayer(Arc<ShardCancellationEvents>);
+
+impl<S: Subscriber> Layer<S> for ShardCancellationLayer {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        if event.metadata().target() != "brain_server::shard" {
+            return;
+        }
+
+        struct Message<'a> {
+            level: Level,
+            events: &'a ShardCancellationEvents,
+        }
+
+        impl Visit for Message<'_> {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() != "message" {
+                    return;
+                }
+                let message = format!("{value:?}");
+                if self.level == Level::DEBUG && message.contains("shard read cancelled") {
+                    self.events.cancelled.fetch_add(1, Ordering::Relaxed);
+                }
+                if self.level == Level::WARN
+                    && (message.contains("reply dropped") || message.contains("cancelled"))
+                {
+                    self.events.warnings.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        event.record(&mut Message {
+            level: *event.metadata().level(),
+            events: &self.0,
+        });
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
+    let events = Arc::new(ShardCancellationEvents::default());
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(ShardCancellationLayer(events.clone())),
+    )
+    .expect("install shard cancellation event capture");
     let data_dir = tempfile::TempDir::new().expect("shard directory");
     let dispatcher = Arc::new(GatedDispatcher::default());
     let config = shard::ShardSpawnConfig::new(data_dir.path(), dispatcher.clone())
@@ -674,11 +741,60 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     };
     assert!(write.lsn > 0);
 
+    send_gated_recall(&mut client, 7, RecallScopeWire::Space).await;
+    tokio::time::timeout(Duration::from_secs(5), dispatcher.read.entered.notified())
+        .await
+        .expect("read reached the embedder");
+    tokio::time::timeout(Duration::from_millis(100), async {
+        cancel_target(&mut client, 9, 7).await;
+        let frame = cancellation_reply(&mut client, 7, Opcode::Error).await;
+        assert_ne!(frame.header.flags_u8() & FLAG_EOS, 0);
+        assert_wire_error(&frame, ErrorCodeWire::from(ErrorCode::Cancelled) as u16);
+        assert_cancel_ack(&mut client, 9, 7).await;
+    })
+    .await
+    .expect("terminal cancellation and acknowledgement within 100 ms");
+
+    tokio::time::timeout(Duration::from_secs(5), dispatcher.read.stopped.notified())
+        .await
+        .expect("shard dropped the pending read without releasing the embedder");
+
+    // The cancelled stream can reuse the connection's only request permit.
     send_request(
         &mut client,
         7,
+        RequestBody::MemoryInspect(MemoryInspectRequest {
+            memory_id: write.memory_id,
+            act_as: None,
+        }),
+    )
+    .await;
+    cancellation_reply(&mut client, 7, Opcode::MemoryInspectResp).await;
+
+    send_gated_recall(&mut client, 13, RecallScopeWire::Namespace).await;
+    tokio::time::timeout(Duration::from_secs(5), dispatcher.read.entered.notified())
+        .await
+        .expect("second read reached the shard embedder");
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(5), dispatcher.read.stopped.notified())
+        .await
+        .expect("disconnect dropped the pending shard read");
+    server.stop().await;
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(|| joiner.join()))
+        .await
+        .expect("join worker")
+        .expect("join shard");
+    assert_eq!(events.cancelled.load(Ordering::Relaxed), 2);
+    assert_eq!(events.warnings.load(Ordering::Relaxed), 0);
+}
+
+async fn send_gated_recall(client: &mut TcpStream, stream_id: u32, scope: RecallScopeWire) {
+    send_request(
+        client,
+        stream_id,
         RequestBody::Recall(RecallRequest {
-            scope: Default::default(),
+            scope,
             trace: false,
             cue_text: READ_CUE.into(),
             subject_name: String::new(),
@@ -701,40 +817,6 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         }),
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(5), dispatcher.read.entered.notified())
-        .await
-        .expect("read reached the embedder");
-    tokio::time::timeout(Duration::from_millis(100), async {
-        cancel_target(&mut client, 9, 7).await;
-        let frame = cancellation_reply(&mut client, 7, Opcode::Error).await;
-        assert_ne!(frame.header.flags_u8() & FLAG_EOS, 0);
-        assert_wire_error(&frame, 133);
-        assert_cancel_ack(&mut client, 9, 7).await;
-    })
-    .await
-    .expect("terminal cancellation and acknowledgement within 100 ms");
-
-    // The cancelled read is still held on the shard while the same stream
-    // takes the connection's only request permit and reads the committed row.
-    send_request(
-        &mut client,
-        7,
-        RequestBody::MemoryInspect(MemoryInspectRequest {
-            memory_id: write.memory_id,
-            act_as: None,
-        }),
-    )
-    .await;
-    cancellation_reply(&mut client, 7, Opcode::MemoryInspectResp).await;
-    dispatcher.read.release.add_permits(1);
-
-    drop(client);
-    server.stop().await;
-    let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(|| joiner.join()))
-        .await
-        .expect("join worker")
-        .expect("join shard");
 }
 
 async fn send_request(client: &mut TcpStream, stream_id: u32, request: RequestBody) {
