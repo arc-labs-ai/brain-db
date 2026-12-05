@@ -11,7 +11,7 @@ use brain_metadata::{
     ActiveSpaceProvision, GenerationKeySnapshot, GenerationKeyState, GenerationRootKeys,
     MetadataDb, PublishedSpaceRecords, RecordsEvidence, ReservePlacement, SpacePlacement,
     SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
-    SpaceRegistrationError, StagedSpaceRegistration,
+    SpaceRegistrationError, StagedGeneration, StagedSpaceRegistration,
 };
 use brain_planner::executor::{
     FailedSpaceOpenCleanup, ResidentSpaceAdmission, ResidentSpaceClose, ResidentSpaceDirectory,
@@ -135,10 +135,7 @@ impl Fixture {
             .unwrap();
         let receipt = request
             .initialize(
-                &paths,
-                records,
-                snapshot,
-                initializing,
+                StagedGeneration::new(&paths, records, snapshot, initializing).unwrap(),
                 NamespaceId::from(LOCAL_NAMESPACE),
                 &self.catalog,
                 cache(),

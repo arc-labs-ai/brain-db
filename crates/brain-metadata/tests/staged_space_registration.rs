@@ -12,7 +12,7 @@ use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryR
 use brain_metadata::{
     registry, tables::space::SpaceMetadata, GenerationKeySnapshot, GenerationKeyState,
     GenerationRootKeys, PlacementState, RecordsEvidence, ReservePlacement, SpacePlacement,
-    SpacePlacements, SpaceRegistrationError, StagedSpaceRegistration,
+    SpacePlacements, SpaceRegistrationError, StagedGeneration, StagedSpaceRegistration,
 };
 use brain_storage::{
     NamespaceCatalog, NewSpaceRecords, NewSpaceStage, ShardPaths, SpaceGenerationPaths,
@@ -177,10 +177,7 @@ fn first_row_and_exact_receipt_persist_with_current_initializing_attestation() {
     let reserved = fixture.attest(reserved, &records);
     let receipt = request
         .initialize(
-            &fixture.paths,
-            records,
-            fixture.snapshot(),
-            reserved,
+            StagedGeneration::new(&fixture.paths, records, fixture.snapshot(), reserved).unwrap(),
             NamespaceId::from(LOCAL),
             &fixture.catalog,
             cache(),
@@ -287,10 +284,8 @@ fn changed_effective_input_request_id_or_chosen_time_cannot_initialize_reserved_
         .unwrap();
         assert!(matches!(
             changed.initialize(
-                &fixture.paths,
-                records,
-                fixture.snapshot(),
-                reserved,
+                StagedGeneration::new(&fixture.paths, records, fixture.snapshot(), reserved)
+                    .unwrap(),
                 NamespaceId::from(LOCAL),
                 &fixture.catalog,
                 cache(),
@@ -321,16 +316,7 @@ fn wrong_generation_and_foreign_custody_refuse_without_initializing_either_file(
         SpaceGenerationPaths::new(fixture.root.path(), &namespace, wrong_identity).unwrap();
     let manifest = fs::read(fixture.paths.staged_publication_record()).unwrap();
     assert!(matches!(
-        request.initialize(
-            &wrong_paths,
-            records,
-            fixture.snapshot(),
-            reserved,
-            NamespaceId::from(LOCAL),
-            &fixture.catalog,
-            cache(),
-            &fixture.repo(),
-        ),
+        StagedGeneration::new(&wrong_paths, records, fixture.snapshot(), reserved),
         Err(SpaceRegistrationError::WrongGeneration)
     ));
     fixture.assert_uninitialized(&manifest, reserved);
@@ -345,16 +331,7 @@ fn wrong_generation_and_foreign_custody_refuse_without_initializing_either_file(
     let reserved = fixture.attest(reserved, &records);
     let manifest = fs::read(fixture.paths.staged_publication_record()).unwrap();
     assert!(matches!(
-        request.initialize(
-            &fixture.paths,
-            records,
-            foreign.snapshot(),
-            reserved,
-            NamespaceId::from(LOCAL),
-            &fixture.catalog,
-            cache(),
-            &fixture.repo(),
-        ),
+        StagedGeneration::new(&fixture.paths, records, foreign.snapshot(), reserved),
         Err(SpaceRegistrationError::WrongGeneration)
     ));
     fixture.assert_uninitialized(&manifest, reserved);
@@ -385,10 +362,13 @@ fn wrong_generation_and_foreign_custody_refuse_without_initializing_either_file(
     let reserved = fixture.attest(reserved, &foreign_records);
     assert!(matches!(
         request.initialize(
-            &fixture.paths,
-            foreign_records,
-            fixture.snapshot(),
-            reserved,
+            StagedGeneration::new(
+                &fixture.paths,
+                foreign_records,
+                fixture.snapshot(),
+                reserved
+            )
+            .unwrap(),
             NamespaceId::from(LOCAL),
             &fixture.catalog,
             cache(),
@@ -423,10 +403,8 @@ fn wrong_or_absent_catalog_locator_and_same_uuid_on_another_root_refuse() {
         let manifest = fs::read(fixture.paths.staged_publication_record()).unwrap();
         assert!(matches!(
             request.initialize(
-                &fixture.paths,
-                records,
-                fixture.snapshot(),
-                reserved,
+                StagedGeneration::new(&fixture.paths, records, fixture.snapshot(), reserved)
+                    .unwrap(),
                 NamespaceId::from(local),
                 &fixture.catalog,
                 cache(),
@@ -456,10 +434,7 @@ fn wrong_or_absent_catalog_locator_and_same_uuid_on_another_root_refuse() {
     let manifest = fs::read(fixture.paths.staged_publication_record()).unwrap();
     assert!(matches!(
         request.initialize(
-            &fixture.paths,
-            records,
-            fixture.snapshot(),
-            reserved,
+            StagedGeneration::new(&fixture.paths, records, fixture.snapshot(), reserved).unwrap(),
             NamespaceId::from(LOCAL),
             &catalog,
             cache(),
@@ -488,10 +463,7 @@ fn prepared_placement_cannot_be_reinterpreted_as_new_file_authority() {
     let prepared = fixture.repo().prepare(reserved.intent(), evidence).unwrap();
     assert!(matches!(
         request.initialize(
-            &fixture.paths,
-            records,
-            fixture.snapshot(),
-            prepared,
+            StagedGeneration::new(&fixture.paths, records, fixture.snapshot(), prepared).unwrap(),
             NamespaceId::from(LOCAL),
             &fixture.catalog,
             cache(),
@@ -629,10 +601,7 @@ fn complete_stage(
     let reserved = fixture.attest(reserved, &records);
     let receipt = request
         .initialize(
-            &fixture.paths,
-            records,
-            fixture.snapshot(),
-            reserved,
+            StagedGeneration::new(&fixture.paths, records, fixture.snapshot(), reserved).unwrap(),
             NamespaceId::from(LOCAL),
             &fixture.catalog,
             cache(),
@@ -912,10 +881,7 @@ fn bare_or_missing_current_attestation_refuses_before_writable_initialization() 
         };
         let before = fixture_bytes(&fixture);
         let result = request.initialize(
-            &fixture.paths,
-            records,
-            fixture.snapshot(),
-            supplied,
+            StagedGeneration::new(&fixture.paths, records, fixture.snapshot(), supplied).unwrap(),
             NamespaceId::from(LOCAL),
             &fixture.catalog,
             cache(),
@@ -972,14 +938,11 @@ fn initializing_attestation_must_match_new_descriptor_and_exact_custody() {
         let before = fixture_bytes(&fixture);
         assert!(matches!(
             request.initialize(
-                &fixture.paths,
-                records,
-                snapshot,
-                initializing,
+                StagedGeneration::new(&fixture.paths, records, snapshot, initializing).unwrap(),
                 NamespaceId::from(LOCAL),
                 &fixture.catalog,
                 cache(),
-                &fixture.repo()
+                &fixture.repo(),
             ),
             Err(SpaceRegistrationError::AttestationEvidenceMismatch)
         ));

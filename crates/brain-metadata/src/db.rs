@@ -68,7 +68,7 @@ pub use space_provisioning::{
 pub use space_records::{PublishedSpaceRecords, SpaceRecordsError};
 #[cfg(target_os = "linux")]
 pub use space_registration::{
-    verify_staged_registration, SpaceCreateReceipt, SpaceRegistrationError,
+    verify_staged_registration, SpaceCreateReceipt, SpaceRegistrationError, StagedGeneration,
     StagedSpaceRegistration, VerifiedStagedRegistration,
 };
 
