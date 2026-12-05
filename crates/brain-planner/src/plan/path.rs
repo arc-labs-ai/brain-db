@@ -32,7 +32,7 @@ pub struct PathPlan {
     pub goal: PlanState,
     pub budget: PlanBudget,
     pub strategy: PlanStrategy,
-    /// `Some` when `start` is `ByText` / `ByVector`; `None` when
+    /// `Some` when `start` is `ByText`; `None` when
     /// `start = ByMemoryId` (the memory is already addressable, no
     /// need to embed-and-recall).
     pub starting_recall: Option<RecallSubStep>,

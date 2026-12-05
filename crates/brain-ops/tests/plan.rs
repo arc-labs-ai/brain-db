@@ -293,6 +293,42 @@ fn plan_no_path_returns_no_path_status() {
 }
 
 #[test]
+fn plan_by_vector_is_refused_on_both_endpoints() {
+    run_in_glommio(|| async {
+        let fix = build_fixture(2, &[(0, EdgeKind::Caused, 1)]).await;
+        let request = plan_request(fix.ids[0], fix.ids[1], 2);
+        let vector = PlanState::ByVector {
+            offset: 0,
+            dim: 384,
+        };
+        let mut vector_start = request.clone();
+        vector_start.start = vector.clone();
+        let mut vector_goal = request;
+        vector_goal.goal = vector;
+
+        for (endpoint, request) in [("start", vector_start), ("goal", vector_goal)] {
+            let err = dispatch(
+                RequestBody::Plan(request),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::InvalidRequest, "{endpoint}");
+            assert!(
+                matches!(
+                    err,
+                    OpError::PlanError(brain_planner::PlanError::Unsupported(
+                        "PLAN endpoint ByVector is not supported"
+                    ))
+                ),
+                "expected planner refusal for {endpoint}, got {err:?}"
+            );
+        }
+    })
+}
+
+#[test]
 fn plan_by_text_enforces_byte_cap_on_both_endpoints() {
     run_in_glommio(|| async {
         let fix = build_fixture(0, &[]).await;

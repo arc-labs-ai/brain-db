@@ -36,8 +36,8 @@ pub fn plan_path_inner(req: &PlanRequest, ctx: &PlannerContext) -> Result<PathPl
     let estimated = cost::cost_path(max_depth, max_branches, ctx);
     cost::check_budget(estimated, ctx)?;
 
-    let starting_recall = recall_substep_for(&req.start, ctx);
-    let goal_recall = recall_substep_for(&req.goal, ctx);
+    let starting_recall = recall_substep_for(&req.start, ctx)?;
+    let goal_recall = recall_substep_for(&req.goal, ctx)?;
 
     let traversal = TraversalStep {
         edge_kinds: default_plan_edge_kinds(),
@@ -114,19 +114,19 @@ fn validate(req: &PlanRequest, config: &PlannerConfig) -> Result<(), PlanError> 
     Ok(())
 }
 
-/// Build a `RecallSubStep` for an endpoint expressed as text or
-/// vector. Returns `None` for `ByMemoryId` — that endpoint is already
-/// addressable; no embed/recall needed.
-fn recall_substep_for(state: &PlanState, ctx: &PlannerContext) -> Option<RecallSubStep> {
+/// Build a recall step for text endpoints. Memory IDs need no recall step.
+fn recall_substep_for(
+    state: &PlanState,
+    ctx: &PlannerContext,
+) -> Result<Option<RecallSubStep>, PlanError> {
     let cue_text = match state {
-        PlanState::ByMemoryId(_) => return None,
+        PlanState::ByMemoryId(_) => return Ok(None),
         PlanState::ByText(t) => t.clone(),
-        // For ByVector the executor reads the bytes off the request
-        // frame; the embedding step is unused but we still need a
-        // shard search. We carry an empty text placeholder so the
-        // shape stays uniform; the executor will sidestep the embed
-        // call when it sees the ByVector variant.
-        PlanState::ByVector { .. } => String::new(),
+        PlanState::ByVector { .. } => {
+            return Err(PlanError::Unsupported(
+                "PLAN endpoint ByVector is not supported",
+            ));
+        }
     };
 
     let selectivity = 1.0_f32;
@@ -135,7 +135,7 @@ fn recall_substep_for(state: &PlanState, ctx: &PlannerContext) -> Option<RecallS
         .max((10.0 * cost::over_factor(selectivity)) as usize)
         .min(ctx.config.max_candidates_per_search);
 
-    Some(RecallSubStep {
+    Ok(Some(RecallSubStep {
         embedding: EmbeddingStep {
             text: cue_text,
             cache_lookup: true,
@@ -160,7 +160,7 @@ fn recall_substep_for(state: &PlanState, ctx: &PlannerContext) -> Option<RecallS
             final_top: 10,
             confidence_min: None,
         },
-    })
+    }))
 }
 
 #[cfg(test)]
