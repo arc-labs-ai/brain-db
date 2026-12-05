@@ -17,6 +17,7 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw, SpaceVectorSource};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
+use brain_ops::handlers::limits::REASONING_TEXT_MAX_BYTES;
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
@@ -288,6 +289,44 @@ fn plan_no_path_returns_no_path_status() {
         );
         assert!(frame.steps.is_empty());
         assert_eq!(frame.plan_status, Some(WirePlanStatus::NoPathFound));
+    })
+}
+
+#[test]
+fn plan_by_text_enforces_byte_cap_on_both_endpoints() {
+    run_in_glommio(|| async {
+        let fix = build_fixture(0, &[]).await;
+        let at_cap = "é".repeat(REASONING_TEXT_MAX_BYTES / "é".len());
+        let mut req = plan_request(MemoryId::from_raw(1), MemoryId::from_raw(2), 4);
+        req.start = PlanState::ByText(at_cap.clone());
+        req.goal = PlanState::ByText(at_cap.clone());
+        dispatch(
+            RequestBody::Plan(req.clone()),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+
+        let over_cap = PlanState::ByText(at_cap + "a");
+        let mut oversized_start = req.clone();
+        oversized_start.start = over_cap.clone();
+        req.goal = over_cap;
+        for (field, mut oversized) in [("start", oversized_start), ("goal", req)] {
+            oversized.budget.max_steps = 0;
+            let err = dispatch(
+                RequestBody::Plan(oversized),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+            assert!(
+                matches!(&err, OpError::InvalidField { field: actual, .. } if actual == field),
+                "expected InvalidField for {field}, got {err:?}"
+            );
+        }
     })
 }
 

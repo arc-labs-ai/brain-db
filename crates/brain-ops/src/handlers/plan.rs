@@ -22,7 +22,7 @@ use brain_planner::{
     PlanTraceDirection as InternalPlanTraceDirection,
     PlanTraceMeetingPoint as InternalPlanTraceMeetingPoint, PlanTraceNode as InternalPlanTraceNode,
 };
-use brain_protocol::envelope::request::PlanRequest;
+use brain_protocol::envelope::request::{PlanRequest, PlanState};
 use brain_protocol::envelope::response::{
     PlanResponseFrame, PlanStatus as WirePlanStatus, PlanStep, PlanTrace,
     PlanTraceDirection as WirePlanTraceDirection, PlanTraceMeetingPoint, PlanTraceNode,
@@ -33,10 +33,18 @@ use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::state::txn_lens::build_executor_with_lens;
 
+use super::limits::{check_byte_len, REASONING_TEXT_MAX_BYTES};
+
 pub async fn handle_plan(
     req: PlanRequest,
     ctx: &OpsContext,
 ) -> Result<Vec<PlanResponseFrame>, OpError> {
+    for (field, state) in [("start", &req.start), ("goal", &req.goal)] {
+        if let PlanState::ByText(text) = state {
+            check_byte_len(field, text.len(), REASONING_TEXT_MAX_BYTES)?;
+        }
+    }
+
     let trace_requested = req.trace;
     let plan = plan_path_inner(&req, &ctx.planner_ctx)?;
     let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?;

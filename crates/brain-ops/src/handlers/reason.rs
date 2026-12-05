@@ -37,6 +37,8 @@ use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::state::txn_lens::build_executor_with_lens;
 
+use super::limits::{check_byte_len, REASONING_TEXT_MAX_BYTES};
+
 pub async fn handle_reason(
     req: ReasonRequest,
     ctx: &OpsContext,
@@ -45,7 +47,10 @@ pub async fn handle_reason(
     // ByMemoryId observations don't carry text — v1 leaves the claim
     // field empty.
     let claim = match &req.observation {
-        ObservationInput::ByText(t) => t.clone(),
+        ObservationInput::ByText(text) => {
+            check_byte_len("observation", text.len(), REASONING_TEXT_MAX_BYTES)?;
+            text.clone()
+        }
         ObservationInput::ByMemoryId(_) => String::new(),
     };
     let trace_requested = req.trace;

@@ -13,6 +13,7 @@ use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
+use brain_ops::handlers::limits::REASONING_TEXT_MAX_BYTES;
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
@@ -361,7 +362,41 @@ fn reason_by_text_preserves_claim() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. trace = false (default): terminal frame carries no trace payload.
+// 6. ByText observation: byte cap refused before planning.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reason_by_text_enforces_observation_byte_cap() {
+    run_in_glommio(|| async {
+        let fix = build_fixture(0, &[]).await;
+        let at_cap = "é".repeat(REASONING_TEXT_MAX_BYTES / "é".len());
+        let req = reason_req(ObservationInput::ByText(at_cap.clone()), 2, 5);
+        dispatch(
+            RequestBody::Reason(req),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+
+        let req = reason_req(ObservationInput::ByText(at_cap + "a"), 0, 5);
+        let err = dispatch(
+            RequestBody::Reason(req),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+        assert!(
+            matches!(&err, OpError::InvalidField { field, .. } if field == "observation"),
+            "expected InvalidField for observation, got {err:?}"
+        );
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 7. trace = false (default): terminal frame carries no trace payload.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -391,7 +426,7 @@ fn reason_trace_false_omits_trace_payload() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. trace = true: terminal frame carries the full per-stage trace, with
+// 8. trace = true: terminal frame carries the full per-stage trace, with
 //    real (non-empty) text on every id-bearing entry.
 // ---------------------------------------------------------------------------
 
@@ -466,7 +501,7 @@ fn reason_trace_true_populates_walk_and_scoring() {
 }
 
 // ---------------------------------------------------------------------------
-// 8. VSA analogical inference: `analogical_fit` is a real, non-hardcoded
+// 9. VSA analogical inference: `analogical_fit` is a real, non-hardcoded
 //    trace field, and `InferenceKind::AnalogicalInference` can genuinely
 //    tag a step (not just `EvidenceAccumulation` forever).
 //
