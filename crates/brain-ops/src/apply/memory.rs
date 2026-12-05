@@ -10,6 +10,7 @@ use brain_metadata::tables::memory::{
     MEMORIES_TABLE,
 };
 use brain_metadata::tables::memory_payload::{self, MemoryKeying};
+use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
 
 use super::ApplyError;
@@ -234,11 +235,11 @@ pub fn apply_upsert_memory(
     .map_err(|e| match e {
         RegistryError::Storage(e) => ApplyError::storage("registry touch", &e),
         RegistryError::Table(e) => ApplyError::storage("registry touch", &e),
-        // The space has no key, so nothing in it can be sealed. A write into
-        // such a space is refused rather than stored in the clear; a purged
-        // space reads the same way, which is the point.
-        RegistryError::SpaceKey(e) => {
-            ApplyError::Metadata(format!("registry touch: space key: {e}"))
+        RegistryError::SpaceKey(_) if e.space_key_destroyed() => {
+            ApplyError::Refused(WriteRefusal::StateConflict("space was deleted".into()))
+        }
+        RegistryError::SpaceKey(_) => {
+            ApplyError::Metadata("registry touch: space key unavailable".into())
         }
     })?;
 
