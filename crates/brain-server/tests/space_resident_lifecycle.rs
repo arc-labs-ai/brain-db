@@ -16,7 +16,7 @@ use brain_metadata::{
     GenerationKeySnapshot, GenerationKeyState, GenerationRootKeys, MemoryPayloadError, MetadataDb,
     PublishedSpaceRecords, RecordsEvidence, ReservePlacement, SelectedActiveSpace, SpacePlacement,
     SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
-    SpaceRegistrationError, StagedSpaceRegistration, SubjectDataKeys, SubjectId,
+    SpaceRegistrationError, StagedGeneration, StagedSpaceRegistration, SubjectDataKeys, SubjectId,
 };
 use brain_planner::executor::{
     FailedSpaceOpenCleanup, ResidentSpaceAdmission, ResidentSpaceClose, ResidentSpaceDirectory,
