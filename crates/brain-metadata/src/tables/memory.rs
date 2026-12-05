@@ -233,15 +233,10 @@ impl MemoryTimelineFilter {
 /// One page of the timeline enumeration: the matching rows plus a flag
 /// telling the caller whether more matching rows exist beyond this page.
 pub struct MemoryTimelinePage {
-    pub rows: Vec<MemoryMetadata>,
-    /// True when the scan found at least one more matching row after the
-    /// page limit — the caller should mint a resume cursor from
-    /// [`Self::last_key`].
+    /// Matching rows paired with their exact timeline-index keys in scan order.
+    pub rows: Vec<([u8; SPACE_TIMELINE_KEY_LEN], MemoryMetadata)>,
+    /// True when the scan found another matching row after the last pair.
     pub has_more: bool,
-    /// The exact timeline-index key bytes of the last returned row. Build
-    /// the resume cursor from these bytes rather than reconstructing the key
-    /// from the row's fields to preserve the exclusive-resume boundary.
-    pub last_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]>,
 }
 
 /// Lexicographic successor of `prefix`: the smallest byte string strictly
@@ -320,9 +315,8 @@ pub fn memory_timeline_page(
 
     // Peek one past `limit` so `has_more` reflects a genuine next page,
     // not merely a full page.
-    let mut rows: Vec<MemoryMetadata> = Vec::with_capacity(limit.min(128));
+    let mut rows = Vec::with_capacity(limit.min(128));
     let mut has_more = false;
-    let mut last_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]> = None;
 
     // A closure over one timeline entry: load the row, tenant-check,
     // filter, and either push or signal has_more. Returns true to stop.
@@ -348,12 +342,9 @@ pub fn memory_timeline_page(
             has_more = true;
             return Ok(true);
         }
-        // Record the exact key bytes so the resume cursor is the real
-        // index key (see `MemoryTimelinePage::last_key`).
         let mut kb = [0u8; SPACE_TIMELINE_KEY_LEN];
         kb.copy_from_slice(key);
-        last_key = Some(kb);
-        rows.push(row);
+        rows.push((kb, row));
         Ok(false)
     };
 
@@ -373,11 +364,7 @@ pub fn memory_timeline_page(
         }
     }
 
-    Ok(MemoryTimelinePage {
-        rows,
-        has_more,
-        last_key,
-    })
+    Ok(MemoryTimelinePage { rows, has_more })
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,9 +1018,7 @@ mod tests {
         };
 
         // A full keyset walk must return every row exactly once regardless of
-        // direction. The resume cursor is taken from `page.last_key` (the
-        // real index key) — not reconstructed from the row — so the
-        // key/row `created_at` divergence above does not corrupt the boundary.
+        // direction, even when the index key and row disagree on creation time.
         for descending in [false, true] {
             let mut ids: Vec<[u8; 16]> = Vec::new();
             let mut after: Option<[u8; SPACE_TIMELINE_KEY_LEN]> = None;
@@ -1047,13 +1032,13 @@ mod tests {
                     &filter,
                 )
                 .unwrap();
-                for r in &page.rows {
-                    ids.push(r.memory_id_bytes);
+                for (_, row) in &page.rows {
+                    ids.push(row.memory_id_bytes);
                 }
                 if !page.has_more {
                     break;
                 }
-                after = page.last_key;
+                after = page.rows.last().map(|(key, _)| *key);
             }
             let unique: std::collections::HashSet<_> = ids.iter().collect();
             assert_eq!(
