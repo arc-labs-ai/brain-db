@@ -392,9 +392,10 @@ mod entries {
             }
             let count = self.open_by_namespace.get(&namespace).copied().unwrap_or(0);
             if count >= MAX_OPEN_TXNS_PER_NAMESPACE {
-                return Err(OpError::Overloaded(format!(
-                    "namespace open-transaction quota ({MAX_OPEN_TXNS_PER_NAMESPACE}) reached"
-                )));
+                return Err(OpError::NamespaceTxnQuota {
+                    namespace,
+                    limit: MAX_OPEN_TXNS_PER_NAMESPACE,
+                });
             }
 
             let evict = if self.by_id.len() == MAX_TXN_ENTRIES {
@@ -1887,8 +1888,8 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(
                 &error,
-                OpError::Overloaded(message)
-                    if message == "namespace open-transaction quota (512) reached"
+                OpError::NamespaceTxnQuota { namespace, limit }
+                    if *namespace == a.executor.caller_namespace && *limit == quota
             ));
             assert_eq!(error.error_code(), crate::error::ErrorCode::Overloaded);
             assert_eq!(clock.unix_reads(), reads);
@@ -1909,7 +1910,7 @@ mod tests {
             commit_with_submit(commit, commit_ctx, |_| async move {
                 assert!(matches!(
                     begin_numbered(quota, MAX_TIMEOUT_SECONDS, commit_ctx).await,
-                    Err(OpError::Overloaded(_))
+                    Err(OpError::NamespaceTxnQuota { .. })
                 ));
                 Ok(())
             })
@@ -1931,7 +1932,7 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 begin_numbered(quota + 1, MAX_TIMEOUT_SECONDS, &a).await,
-                Err(OpError::Overloaded(_))
+                Err(OpError::NamespaceTxnQuota { .. })
             ));
 
             let abort = TxnAbortRequest {
@@ -1944,7 +1945,7 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 begin_numbered(quota + 2, MAX_TIMEOUT_SECONDS, &a).await,
-                Err(OpError::Overloaded(_))
+                Err(OpError::NamespaceTxnQuota { .. })
             ));
 
             clock.advance(Duration::from_secs(u64::from(MIN_TIMEOUT_SECONDS)));
@@ -1954,7 +1955,7 @@ mod tests {
             clock.advance(Duration::from_secs(30));
             assert!(matches!(
                 begin_numbered(quota + 4, MAX_TIMEOUT_SECONDS, &a).await,
-                Err(OpError::Overloaded(_))
+                Err(OpError::NamespaceTxnQuota { .. })
             ));
             assert!(store.entries.lock().get(&expiring.txn_id).is_none());
         });

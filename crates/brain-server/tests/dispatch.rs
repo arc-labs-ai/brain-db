@@ -19,9 +19,10 @@ use brain_protocol::connection::handshake::{
 };
 use brain_protocol::envelope::request::{
     ByeRequest, EncodeRequest, ForgetMode, ForgetRequest, PingRequest, RecallRequest, RequestBody,
+    TxnAbortRequest, TxnBeginRequest,
 };
 use brain_protocol::envelope::response::{
-    EncodeResponse, ErrorResponse, ForgetResponse, PongResponse, ResponseBody,
+    EncodeResponse, ErrorCodeWire, ErrorResponse, ForgetResponse, PongResponse, ResponseBody,
 };
 use brain_protocol::Frame;
 use tempfile::TempDir;
@@ -275,6 +276,77 @@ async fn handshake_binds_client_to_shard_and_echoes_space_id() {
     let (_welcome, auth_ok) = complete_handshake(&mut client, &server.mint(space_id)).await;
     assert_eq!(auth_ok.space_id, space_id);
     assert_eq!(auth_ok.bound_shard_id, 0, "only 1 shard → bound shard 0");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn namespace_txn_quota_refusals_release_connection_routes() {
+    // Maximum open transactions per namespace.
+    const NAMESPACE_QUOTA: u32 = 512;
+    // Maximum active transaction routes per connection. Refused BEGINs release their routes.
+    const ACTIVE_ROUTE_CAP: u32 = 1024;
+
+    async fn exchange(client: &mut TcpStream, stream_id: u32, request: RequestBody) -> Frame {
+        send_frame(
+            client,
+            Frame::new(
+                request.opcode().as_u16(),
+                FLAG_EOS,
+                stream_id,
+                request.encode(),
+            ),
+        )
+        .await;
+        let reply = read_one_frame(client)
+            .await
+            .expect("read transaction reply");
+        assert_eq!(reply.header.stream_id_u32(), stream_id);
+        reply
+    }
+
+    let server = start_with_shards(1, ConnectionLimits::default()).await;
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    let space_id = *uuid::Uuid::now_v7().as_bytes();
+    complete_handshake(&mut client, &server.mint(space_id)).await;
+
+    // Client operations travel on odd stream ids.
+    let stream = |n: u32| 2 * n - 1;
+    let begin = |id: u32| {
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id: u128::from(id).to_be_bytes(),
+            timeout_seconds: 300,
+            act_as: None,
+        })
+    };
+    let last_refusal = NAMESPACE_QUOTA + ACTIVE_ROUTE_CAP + 1;
+    for id in 1..=NAMESPACE_QUOTA {
+        let reply = exchange(&mut client, stream(id), begin(id)).await;
+        assert_eq!(reply.header.opcode_u16(), Opcode::TxnBeginResp.as_u16());
+    }
+    for id in NAMESPACE_QUOTA + 1..=last_refusal {
+        let reply = exchange(&mut client, stream(id), begin(id)).await;
+        assert_eq!(reply.header.opcode_u16(), Opcode::Error.as_u16());
+        let ResponseBody::Error(error) =
+            ResponseBody::decode(Opcode::Error, &reply.payload).expect("decode quota refusal")
+        else {
+            panic!("expected quota refusal");
+        };
+        assert_eq!(error.code, ErrorCodeWire::Overloaded as u16, "BEGIN {id}");
+        assert_eq!(
+            error.message,
+            "overloaded: namespace open-transaction quota (512) reached"
+        );
+    }
+
+    let abort = RequestBody::TxnAbort(TxnAbortRequest {
+        txn_id: 1u128.to_be_bytes(),
+    });
+    let reply = exchange(&mut client, stream(last_refusal + 1), abort).await;
+    assert_eq!(reply.header.opcode_u16(), Opcode::TxnAbortResp.as_u16());
+    let fresh_id = last_refusal + 2;
+    let reply = exchange(&mut client, stream(fresh_id), begin(fresh_id)).await;
+    assert_eq!(reply.header.opcode_u16(), Opcode::TxnBeginResp.as_u16());
+
     server.stop().await;
 }
 

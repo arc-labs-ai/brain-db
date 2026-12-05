@@ -1227,7 +1227,10 @@ fn classify_txn_route_outcome(
 fn is_transient_dispatch_error(e: &DispatchError) -> bool {
     match e {
         DispatchError::ShardDisconnected => true,
-        DispatchError::Op(brain_ops::error::OpError::TxnStoreFull) => false,
+        DispatchError::Op(
+            brain_ops::error::OpError::TxnStoreFull
+            | brain_ops::error::OpError::NamespaceTxnQuota { .. },
+        ) => false,
         DispatchError::Op(op) => matches!(
             op.error_code(),
             brain_ops::error::ErrorCode::Overloaded | brain_ops::error::ErrorCode::InternalError

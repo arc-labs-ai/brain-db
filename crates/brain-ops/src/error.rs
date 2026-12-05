@@ -13,6 +13,7 @@
 
 use thiserror::Error;
 
+use brain_core::NamespaceId;
 use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::{ExecError, PlanError, WriterError};
 
@@ -107,6 +108,9 @@ pub enum OpError {
 
     #[error("overloaded: transaction store capacity reached")]
     TxnStoreFull,
+
+    #[error("overloaded: namespace open-transaction quota ({limit}) reached")]
+    NamespaceTxnQuota { namespace: NamespaceId, limit: u32 },
 
     /// — single FORGET targets > 100 000 memories.
     #[error("too many memories targeted by one request")]
@@ -335,7 +339,9 @@ impl OpError {
             Self::CardinalityViolation { .. } => ErrorCode::CardinalityViolation,
             Self::QuotaExceeded(_) => ErrorCode::QuotaExceeded,
             Self::Unauthorized(_) => ErrorCode::Unauthorized,
-            Self::Overloaded(_) | Self::TxnStoreFull => ErrorCode::Overloaded,
+            Self::Overloaded(_) | Self::TxnStoreFull | Self::NamespaceTxnQuota { .. } => {
+                ErrorCode::Overloaded
+            }
             // Operator opted out of this capability — surfaces as an
             // invalid request because the client can fix it without
             // server-side intervention by dropping the opt-in flag.
