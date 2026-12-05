@@ -1565,11 +1565,11 @@ mod tests {
         }
     }
 
-    /// An endpoint with no row in the store is not another tenant's: the edge
-    /// replay carries the record through, which is the behaviour a crash
-    /// between an edge record and its endpoint's encode depends on.
+    /// A link naming a memory with no row in the store is refused on replay
+    /// as the write path refuses it: the record is skipped with one warning,
+    /// no edge is written, and the LSN still advances.
     #[test]
-    fn edge_replay_still_applies_a_record_naming_an_absent_endpoint() {
+    fn edge_replay_skips_a_link_naming_an_absent_endpoint() {
         let dir = tempfile::tempdir().unwrap();
         let db = MetadataDb::open(db_path(&dir))
             .unwrap()
@@ -1594,9 +1594,27 @@ mod tests {
                 }),
             )
         });
-        outcome.unwrap();
-        log_capture::no_recovery_warnings(&events);
-        assert_eq!(edge_count(&db), 1);
+        outcome.expect("a link to an absent endpoint is a skip, never a boot failure");
+        let warning = log_capture::one_recovery_warning(&events);
+        assert_eq!(warning.field("lsn"), Some("1"));
+        assert_eq!(
+            warning.field("refusal"),
+            Some("edge endpoint does not exist")
+        );
+        assert_eq!(
+            edge_count(&db),
+            0,
+            "no edge to a memory that does not exist"
+        );
+        let rtxn = db.read_txn().unwrap();
+        let next_lsn = rtxn
+            .open_table(NEXT_LSN_TABLE)
+            .unwrap()
+            .get(&())
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_eq!(next_lsn, 2, "a skipped link still advances the LSN");
     }
 
     /// RESTORE_MEMORY replay must reverse a soft FORGET: re-set ACTIVE and
@@ -2372,17 +2390,22 @@ mod tests {
             .with_space_keys(std::sync::Arc::new(
                 crate::registry::keys::InMemorySpaceKeys::new(),
             ));
+        let a = sample_encode(1, 1);
+        let b = sample_encode(2, 1);
+        let (ida, idb) = (a.memory_id, b.memory_id);
+        db.apply(1, TS, &WalPayload::Encode(a)).unwrap();
+        db.apply(2, TS + 1, &WalPayload::Encode(b)).unwrap();
         db.apply(
-            1,
-            TS,
+            3,
+            TS + 2,
             &WalPayload::Link(LinkPayload {
-                source: brain_core::NodeRef::Memory(mid(1, 1)),
-                target: brain_core::NodeRef::Memory(mid(2, 1)),
+                source: brain_core::NodeRef::Memory(ida),
+                target: brain_core::NodeRef::Memory(idb),
                 edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
                 weight: 0.9,
                 origin: EdgeOrigin::Explicit,
-                space_id: brain_core::SpaceId::default(),
-                namespace_id: brain_core::NamespaceId::SYSTEM,
+                space_id: aid(1),
+                namespace_id: brain_core::NamespaceId::from(1),
             }),
         )
         .unwrap();
@@ -2405,32 +2428,37 @@ mod tests {
             .with_space_keys(std::sync::Arc::new(
                 crate::registry::keys::InMemorySpaceKeys::new(),
             ));
-        let src = brain_core::NodeRef::Memory(mid(1, 1));
-        let tgt = brain_core::NodeRef::Memory(mid(2, 1));
+        let a = sample_encode(1, 1);
+        let b = sample_encode(2, 1);
+        let src = brain_core::NodeRef::Memory(a.memory_id);
+        let tgt = brain_core::NodeRef::Memory(b.memory_id);
+        db.apply(1, TS, &WalPayload::Encode(a)).unwrap();
+        db.apply(2, TS + 1, &WalPayload::Encode(b)).unwrap();
         db.apply(
-            1,
-            TS,
+            3,
+            TS + 2,
             &WalPayload::Link(LinkPayload {
                 source: src,
                 target: tgt,
                 edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
                 weight: 0.9,
                 origin: EdgeOrigin::Explicit,
-                space_id: brain_core::SpaceId::default(),
-                namespace_id: brain_core::NamespaceId::SYSTEM,
+                space_id: aid(1),
+                namespace_id: brain_core::NamespaceId::from(1),
             }),
         )
         .unwrap();
+        assert_eq!(edge_count(&db), 1, "the link applied before the unlink");
         db.apply(
-            2,
-            TS + 1,
+            4,
+            TS + 3,
             &WalPayload::Unlink(UnlinkPayload {
                 source: src,
                 target: tgt,
                 edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
                 edge_seq: 0,
-                space_id: brain_core::SpaceId::default(),
-                namespace_id: brain_core::NamespaceId::SYSTEM,
+                space_id: aid(1),
+                namespace_id: brain_core::NamespaceId::from(1),
             }),
         )
         .unwrap();
@@ -2964,13 +2992,14 @@ mod tests {
             .with_space_keys(std::sync::Arc::new(
                 crate::registry::keys::InMemorySpaceKeys::new(),
             ));
-        let ty = seed_relation_prereqs(&db, &[2, 3, 4], false);
+        let ty = seed_relation_prereqs(&db, &[2, 3], false);
         let old = sample_relation_link(1, 2, 3, ty);
         let old_id = old.relation_id;
         db.apply(1, TS, &WalPayload::RelationLink(old.clone()))
             .unwrap();
 
-        let mut new_p = sample_relation_link(2, 2, 4, ty);
+        // An explicit supersede keeps the retired relation's endpoints.
+        let mut new_p = sample_relation_link(2, 2, 3, ty);
         new_p.extracted_at_unix_nanos = TS + 1_000;
         new_p.supersedes = Some(old_id);
         new_p.chain_root = old_id;

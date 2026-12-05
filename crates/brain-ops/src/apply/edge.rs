@@ -223,11 +223,13 @@ pub fn require_live_owned_endpoint(
     caller: RowScope,
     id: MemoryId,
 ) -> Result<Result<(), EndpointRefusal>, StorageError> {
-    Ok(match owned_memory(memories, caller, id)? {
-        None => Err(EndpointRefusal::NotFound),
-        Some(row) if row.is_tombstoned() => Err(EndpointRefusal::Forgotten),
-        Some(_) => Ok(()),
-    })
+    let endpoint = edge::require_live_owned_endpoint(memories, caller, id)?;
+    Ok(endpoint.map_err(|refusal| match refusal {
+        edge::EndpointRefusal::NotFound | edge::EndpointRefusal::Foreign => {
+            EndpointRefusal::NotFound
+        }
+        edge::EndpointRefusal::Forgotten => EndpointRefusal::Forgotten,
+    }))
 }
 
 fn owned_memory(

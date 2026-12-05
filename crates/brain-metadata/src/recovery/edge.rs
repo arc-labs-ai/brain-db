@@ -12,16 +12,15 @@
 //!
 //! An edge names its endpoints by global ids, so the record carries the
 //! `(namespace, space)` scope the write ran under. Replay joins or separates
-//! a pair of memories only when that scope owns every memory endpoint named:
-//! a record reaching into another tenant's memory neither creates an edge
-//! over it nor removes one from it. An endpoint with no row in the store is
-//! not another tenant's, so a record naming one replays as it always has.
+//! a pair of memories only when that scope owns every existing memory endpoint.
+//! A link also requires every memory endpoint to exist and be live.
 //!
 //! Entity and statement endpoints carry no by-id wall here. They are minted
 //! only by scoped extractor and typed-graph writes, which is the same
 //! reason the live apply path walls memory endpoints alone.
 
-use brain_core::{MemoryId, NodeRef};
+use brain_core::edges::edge::{EdgeWeight, InvalidEdgeWeight};
+use brain_core::{EdgeKindRef, MemoryId, NodeRef};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{LinkPayload, UnlinkPayload};
 use redb::{ReadableTable, WriteTransaction};
@@ -33,6 +32,39 @@ use crate::tables::scope::RowScope;
 
 use super::{names_another_tenants_row, transient};
 
+#[derive(Debug, thiserror::Error)]
+enum LinkRefusal {
+    #[error("edge weight is outside the built-in kind's range")]
+    Weight(#[from] InvalidEdgeWeight),
+    #[error(transparent)]
+    Endpoint(#[from] edge::EndpointRefusal),
+}
+
+fn validate_link(
+    wtxn: &WriteTransaction,
+    p: &LinkPayload,
+) -> Result<Result<f32, LinkRefusal>, MetadataSinkError> {
+    let weight = match p.edge_kind {
+        EdgeKindRef::Builtin(kind) => match EdgeWeight::new(p.weight, kind) {
+            Ok(weight) => weight.get(),
+            Err(refusal) => return Ok(Err(refusal.into())),
+        },
+        EdgeKindRef::Mentions | EdgeKindRef::Typed(_) => p.weight,
+    };
+    let record = RowScope::new(p.namespace_id, p.space_id);
+    let memories = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
+    for endpoint in [p.source, p.target] {
+        if let NodeRef::Memory(id) = endpoint {
+            if let Err(refusal) =
+                edge::require_live_owned_endpoint(&memories, record, id).map_err(transient)?
+            {
+                return Ok(Err(refusal.into()));
+            }
+        }
+    }
+    Ok(Ok(weight))
+}
+
 impl MetadataDb {
     pub(super) fn apply_link(
         &self,
@@ -42,41 +74,38 @@ impl MetadataDb {
     ) -> Result<(), MetadataSinkError> {
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
-            let record = RowScope::from_bytes(p.namespace_id.raw(), <[u8; 16]>::from(p.space_id));
-            if names_another_tenants_memory(&wtxn, p.source, p.target, record)? {
-                // A link reaching into another tenant's memory is one the
-                // write path refused by treating the endpoint as absent.
-                // Replay refuses it the same way: no edge is created.
-                tracing::warn!(
+            match validate_link(&wtxn, p)? {
+                Err(refusal) => tracing::warn!(
                     target: "brain_metadata::recovery",
                     lsn,
-                    source = ?p.source,
-                    target = ?p.target,
-                    edge_kind = ?p.edge_kind,
-                    space_id = ?p.space_id,
+                    source = %p.source,
+                    target = %p.target,
+                    edge_kind = %p.edge_kind,
+                    space_id = %p.space_id.0.simple(),
                     namespace_id = p.namespace_id.raw(),
-                    refusal = "edge endpoint belongs to another tenant",
+                    refusal = %refusal,
                     "replayed link refused at write time; skipping",
-                );
-            } else {
-                let data = EdgeData::new(
-                    p.weight,
-                    p.origin as u8,
-                    edge::derived_by::CLIENT,
-                    timestamp_ns,
-                );
-                let mut out = wtxn.open_table(EDGES_TABLE).map_err(transient)?;
-                let mut rev = wtxn.open_table(EDGES_REVERSE_TABLE).map_err(transient)?;
-                edge::link(
-                    &mut out,
-                    &mut rev,
-                    p.source,
-                    p.edge_kind,
-                    p.target,
-                    zero_disambiguator(),
-                    &data,
-                )
-                .map_err(transient)?;
+                ),
+                Ok(weight) => {
+                    let data = EdgeData::new(
+                        weight,
+                        p.origin as u8,
+                        edge::derived_by::CLIENT,
+                        timestamp_ns,
+                    );
+                    let mut out = wtxn.open_table(EDGES_TABLE).map_err(transient)?;
+                    let mut rev = wtxn.open_table(EDGES_REVERSE_TABLE).map_err(transient)?;
+                    edge::link(
+                        &mut out,
+                        &mut rev,
+                        p.source,
+                        p.edge_kind,
+                        p.target,
+                        zero_disambiguator(),
+                        &data,
+                    )
+                    .map_err(transient)?;
+                }
             }
 
             // No RequestId in LinkPayload, so no idempotency entry.
@@ -133,8 +162,7 @@ impl MetadataDb {
 /// one `record` names?
 ///
 /// Only memory endpoints are read. An endpoint with no row answers `false`:
-/// an absent memory is not another tenant's, and the edge paths have always
-/// replayed a record naming one.
+/// an absent memory does not prevent an unlink.
 fn names_another_tenants_memory(
     wtxn: &WriteTransaction,
     source: NodeRef,
