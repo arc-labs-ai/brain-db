@@ -19,7 +19,7 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, OpsContext, RequestCaller};
+use brain_ops::{dispatch, OpError, OpsContext, RequestCaller};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{EncodeRequest, ForgetRequest, RequestBody};
 use brain_protocol::envelope::response::{EncodeResponse, ResponseBody};
@@ -476,6 +476,50 @@ fn salience_range_filter() {
             none.items.is_empty(),
             "ceiling below salience must be empty"
         );
+    })
+}
+
+#[test]
+fn rejects_non_finite_salience_bounds() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let _ns = fix.intern_namespace("acme");
+        let caller = || caller_for("acme", SPACE_A);
+
+        for (min, max, expected_field) in [
+            (f32::NAN, 1.0, "salience_min"),
+            (0.0, f32::NAN, "salience_max"),
+            (f32::NEG_INFINITY, 1.0, "salience_min"),
+            (0.0, f32::INFINITY, "salience_max"),
+        ] {
+            let mut req = list_req();
+            req.salience_min = min;
+            req.salience_max = max;
+            let err = dispatch(RequestBody::MemoryList(req), caller(), &fix.ctx)
+                .await
+                .expect_err("non-finite salience must be rejected");
+            assert!(matches!(err, OpError::InvalidField { field, .. } if field == expected_field));
+        }
+    })
+}
+
+#[test]
+fn kinds_filter_accepts_64_entries_and_rejects_65() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let _ns = fix.intern_namespace("acme");
+        let caller = || caller_for("acme", SPACE_A);
+
+        let mut req = list_req();
+        req.kinds = vec![brain_protocol::MemoryKindWire::Episodic; 64];
+        let frame = list(&fix, caller(), req.clone()).await;
+        assert!(frame.items.is_empty());
+
+        req.kinds.push(brain_protocol::MemoryKindWire::Episodic);
+        let err = dispatch(RequestBody::MemoryList(req), caller(), &fix.ctx)
+            .await
+            .expect_err("65 kinds must be rejected");
+        assert!(matches!(err, OpError::InvalidField { field, .. } if field == "kinds"));
     })
 }
 

@@ -30,6 +30,7 @@ use brain_protocol::{
 
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::limits::{check_entry_count, MEMORY_LIST_KINDS_MAX_ENTRIES};
 
 /// Cursor wire format version. A mismatch means the client echoed a
 /// cursor minted by an incompatible server build → treat as stale.
@@ -68,6 +69,19 @@ pub async fn handle_memory_list(
             "text filter not yet supported".into(),
         ));
     }
+    for (field, value) in [
+        ("salience_min", req.salience_min),
+        ("salience_max", req.salience_max),
+    ] {
+        if !value.is_finite() {
+            return Err(OpError::InvalidField {
+                field: field.into(),
+                expected: Some("finite number".into()),
+                actual: Some(value.to_string()),
+                reason: format!("{field} must be finite"),
+            });
+        }
+    }
     if req.salience_min > req.salience_max {
         return Err(OpError::InvalidRequest(
             "salience_min must be <= salience_max".into(),
@@ -79,6 +93,8 @@ pub async fn handle_memory_list(
             "from_unix_nanos must be <= to_unix_nanos".into(),
         ));
     }
+
+    check_entry_count("kinds", req.kinds.len(), MEMORY_LIST_KINDS_MAX_ENTRIES)?;
 
     let descending = matches!(req.dir, MemoryListDirWire::Desc);
     let filter = build_filter(&req);
