@@ -240,6 +240,54 @@ fn cycle_writes_link_phase_through_unified_path() {
     });
 }
 
+#[test]
+fn cycle_clamps_similarity_above_one_before_writing_link() {
+    use brain_core::{EdgeKindRef, NodeRef};
+    use brain_metadata::tables::edge::{zero_disambiguator, EdgeKey};
+
+    glommio_run(|| async {
+        let fix = build_fixture();
+        let mut vector = [0.0; VECTOR_DIM];
+        vector[..2].fill(std::f32::consts::FRAC_1_SQRT_2.next_up());
+        let source = seed_memory_with_vec(&fix, 1, vector).await;
+        let target = seed_memory_with_vec(&fix, 2, vector).await;
+        assert!(
+            fix.ctx
+                .executor
+                .index
+                .search_active(&vector, 2, Some(64))
+                .iter()
+                .any(|&(id, score)| id == target && score > 1.0),
+            "fixture must produce an above-one similarity for the target"
+        );
+        fix.sender.try_send((source, vector)).unwrap();
+
+        let worker = AutoEdgeWorker::new(fix.receiver.clone()).with_knobs(AutoEdgeKnobs {
+            top_k: 5,
+            similarity_threshold: 0.5,
+            ef_search: Some(64),
+        });
+        let ctx = WorkerContext {
+            ops: fix.ctx.clone(),
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 1);
+
+        let key = EdgeKey {
+            from: NodeRef::Memory(source),
+            kind: EdgeKindRef::Builtin(EdgeKind::SimilarTo),
+            to: NodeRef::Memory(target),
+            disambiguator: zero_disambiguator(),
+        }
+        .encode();
+        let txn = fix.metadata.read_txn().unwrap();
+        let table = txn.open_table(EDGES_TABLE).unwrap();
+        let edge = table.get(key.as_slice()).unwrap().unwrap().value();
+        assert_eq!(edge.origin, edge_origin::AUTO_DERIVED);
+        assert_eq!(edge.weight, 1.0);
+    });
+}
+
 /// The `StageCompleted{AutoEdge}` envelope carries the source memory's
 /// REAL owning `space_id` — not `SpaceId::default()` — so an space-scoped
 /// SUBSCRIBE filter (`filter.spaces: [space]`) actually matches the

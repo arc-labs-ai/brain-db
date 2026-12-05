@@ -48,6 +48,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use brain_core::edges::edge::EdgeWeight;
 use brain_core::{
     EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NamespaceId, NodeRef, RequestId, SessionId,
     SpaceId,
@@ -401,7 +402,11 @@ async fn do_auto_edge_cycle(
             if *budget == 0 {
                 break;
             }
-            to_link.push((source_scope, source_id, neighbour, similarity));
+            let clamped = similarity.clamp(0.0, 1.0);
+            let Ok(weight) = EdgeWeight::new(clamped, EdgeKind::SimilarTo) else {
+                continue;
+            };
+            to_link.push((source_scope, source_id, neighbour, weight.get()));
             *per_source_edges.entry(source_id).or_insert(0) += 1;
             *budget -= 1;
             neighbours_found += 1;
