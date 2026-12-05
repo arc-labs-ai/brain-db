@@ -17,12 +17,17 @@ use crate::error::OpError;
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::write::{Phase, PhaseAck, Write, WriteId};
 
+use super::limits::{check_byte_len, SPACE_LIST_MAX_LIMIT, SPACE_METADATA_MAX_BYTES};
 use super::registry_cascade::writer_err;
 
 pub async fn handle_space_create(
     req: SpaceCreateRequest,
     ctx: &OpsContext,
 ) -> Result<SpaceCreateResponse, OpError> {
+    if let Some(metadata) = &req.metadata {
+        check_byte_len("metadata", metadata.len(), SPACE_METADATA_MAX_BYTES)?;
+    }
+
     let ns = ctx.executor.caller_namespace;
     let space = ctx.executor.caller_space;
     let now = crate::clock::now_unix_nanos();
@@ -30,7 +35,7 @@ pub async fn handle_space_create(
     let phase = Phase::SpaceCreate {
         created_at_unix_nanos: now,
         space_string: ctx.executor.caller_space_string.clone(),
-        metadata: req.metadata.clone(),
+        metadata: req.metadata,
     };
     let write = build_write(&req.request_id, ctx, phase, b"space_create");
     let writer = real_writer_handle(ctx)?;
@@ -75,7 +80,12 @@ pub async fn handle_space_list(
         .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("space_list read: {e}")))?;
-    let rows = brain_metadata::space_list(&rtxn, ns.raw(), req.limit as usize)
+    let limit = if req.limit == 0 {
+        SPACE_LIST_MAX_LIMIT
+    } else {
+        (req.limit as usize).min(SPACE_LIST_MAX_LIMIT)
+    };
+    let rows = brain_metadata::space_list(&rtxn, ns.raw(), limit)
         .map_err(|e| OpError::Internal(format!("space_list: {e}")))?;
     let spaces = rows
         .into_iter()
@@ -432,9 +442,9 @@ mod tests {
         assert_eq!(second, ["beta-one", "beta-two"]);
     }
 
-    /// A nonzero limit caps the page, while zero returns every space in the namespace.
+    /// A smaller explicit limit caps the page, while zero uses the default cap.
     #[tokio::test]
-    async fn list_limit_caps_the_page_and_zero_means_every_space() {
+    async fn list_honors_small_limits_and_returns_small_namespaces_in_full() {
         let (_dir, ctx, _metadata) = build_ctx();
         let ctx = as_caller(&ctx, 1, "one");
         for name in ["one", "two", "three"] {
@@ -453,7 +463,7 @@ mod tests {
         assert_eq!(
             handle_space_list(list_req(0), &ctx)
                 .await
-                .expect("unlimited list")
+                .expect("default list")
                 .spaces
                 .len(),
             3

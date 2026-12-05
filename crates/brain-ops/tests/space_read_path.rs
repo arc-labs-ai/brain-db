@@ -10,6 +10,7 @@ mod tests {
     use brain_metadata::frame_crypto::FrameCrypto;
     use brain_metadata::tables::entity_mention::MintingFixtureKeys;
     use brain_metadata::tables::scope::RowScope;
+    use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
     use brain_metadata::tables::vector_pointer::{
         group_by_frame, FrameFetch, SealedUnder, VectorPointer, VectorPointerError,
         VECTOR_POINTER_BYTES,
@@ -17,13 +18,21 @@ mod tests {
     use brain_ops::cache::result::{
         CacheStats, CueDigest, FilterDigest, ResultCache, ResultKey, SpaceState,
     };
-    use brain_ops::handlers::space::{handle_space_create, handle_space_delete};
+    use brain_ops::handlers::limits::{SPACE_LIST_MAX_LIMIT, SPACE_METADATA_MAX_BYTES};
+    use brain_ops::handlers::space::{handle_space_create, handle_space_delete, handle_space_list};
     use brain_ops::index::frame_reader::FrameReader;
     use brain_ops::index::read_trace::{coverage_name, strategy_name, ReadTrace, SpaceRead};
     use brain_ops::index::scan_plan::{cost, coverage, strategy, Coverage, PlanCost, Strategy};
     use brain_ops::index::space_scan::{Liveness, ScanReport};
-    use brain_ops::{test_support::keyed_ops_context_for_tests, ErrorCode};
-    use brain_protocol::envelope::request::{SpaceCreateRequest, SpaceDeleteRequest};
+    use brain_ops::test_support::{
+        executor_sharing_stores, keyed_ops_context_for_tests, keyed_stores_for_tests,
+        ops_context_for_tests, tenant_store_for,
+    };
+    use brain_ops::writer::wal_sink::RecordingWalSink;
+    use brain_ops::{ErrorCode, OpError, RealWriterHandle};
+    use brain_protocol::envelope::request::{
+        SpaceCreateRequest, SpaceDeleteRequest, SpaceListRequest,
+    };
     use brain_storage::frames::pipeline::{open_frame, FrameAppender};
     use brain_storage::frames::segment::VectorSegment;
     use brain_storage::frames::writer::FrameKey;
@@ -107,6 +116,102 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("space name was deleted and cannot be re-created"));
         assert!(!message.contains("key"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn space_create_rejects_oversized_metadata_before_wal_append() {
+        let directory = tempfile::tempdir().unwrap();
+        let shard = Arc::new(
+            brain_metadata::MetadataDb::open(directory.path().join("metadata.redb")).unwrap(),
+        );
+        let wtxn = shard.write_txn().unwrap();
+        let namespace =
+            brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant", 1).unwrap();
+        wtxn.commit().unwrap();
+
+        let (index, hnsw_writer) =
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        let stores = keyed_stores_for_tests(shard, directory.path());
+        let wal = Arc::new(RecordingWalSink::new());
+        let writer =
+            Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer).with_wal_sink(wal.clone()));
+        let name = "metadata-boundary";
+        let executor = executor_sharing_stores(Arc::new(UnusedEmbedder), index, stores, writer)
+            .with_caller_namespace(namespace)
+            .with_caller_space(SpaceId::derive_from_string("tenant", name))
+            .with_caller_space_string(name.into());
+        let ctx = ops_context_for_tests(executor, directory.path());
+        let request = SpaceCreateRequest {
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+            metadata: Some(vec![0; SPACE_METADATA_MAX_BYTES + 1]),
+        };
+
+        let error = handle_space_create(request.clone(), &ctx)
+            .await
+            .expect_err("oversized metadata must be refused");
+        assert_eq!(error.error_code(), ErrorCode::InvalidRequest);
+        assert!(matches!(error, OpError::InvalidField { field, .. } if field == "metadata"));
+        assert_eq!(wal.len(), 0);
+
+        let accepted = handle_space_create(
+            SpaceCreateRequest {
+                metadata: Some(vec![0; SPACE_METADATA_MAX_BYTES]),
+                ..request
+            },
+            &ctx,
+        )
+        .await
+        .expect("64 KiB metadata is accepted");
+        assert!(accepted.created);
+        assert_eq!(wal.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn space_list_caps_zero_and_oversized_wire_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = keyed_ops_context_for_tests(Arc::new(UnusedEmbedder), directory.path());
+        let wtxn = fixture.shard.write_txn().unwrap();
+        let namespace =
+            brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant", 1).unwrap();
+        wtxn.commit().unwrap();
+
+        let mut ctx = fixture.ctx;
+        ctx.executor = ctx.executor.with_caller_namespace(namespace);
+        let tenant = tenant_store_for(&ctx, namespace);
+        for rows in [
+            0..SPACE_LIST_MAX_LIMIT + 1,
+            SPACE_LIST_MAX_LIMIT + 1..2 * SPACE_LIST_MAX_LIMIT,
+        ] {
+            let wtxn = tenant.write_txn().unwrap();
+            {
+                let mut table = wtxn.open_table(SPACES_TABLE).unwrap();
+                for row in rows {
+                    let id = (row as u128).to_be_bytes();
+                    let name = format!("{row:0256}");
+                    let meta = SpaceMetadata::new(u64::MAX, name, None);
+                    table
+                        .insert(&space_key(namespace.raw(), id), &meta)
+                        .unwrap();
+                }
+            }
+            wtxn.commit().unwrap();
+
+            for limit in [0, u32::MAX] {
+                let response = handle_space_list(
+                    SpaceListRequest {
+                        limit,
+                        act_as: None,
+                    },
+                    &ctx,
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.spaces.len(), SPACE_LIST_MAX_LIMIT);
+                let encoded = brain_protocol::ResponseBody::SpaceList(response).encode();
+                assert!(encoded.len() <= brain_protocol::MAX_PAYLOAD_BYTES);
+            }
+        }
     }
 
     type Row = (u128, [f32; VECTOR_DIM]);

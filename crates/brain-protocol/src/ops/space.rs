@@ -57,10 +57,10 @@ pub struct SpaceCreateResponse {
 // SPACE_LIST
 // ============================================================
 
-/// `SPACE_LIST_REQ`. Lists the caller's namespace's spaces. `limit == 0`
-/// means "no cap".
+/// `SPACE_LIST_REQ`. Lists the caller's namespace's spaces.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SpaceListRequest {
+    /// Maximum entries to return. Zero and values above 1,000 use a limit of 1,000.
     pub limit: u32,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
