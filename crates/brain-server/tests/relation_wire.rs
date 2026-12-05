@@ -174,12 +174,10 @@ async fn create_asymmetric_round_trips() {
     let a = make_entity(&mut client, 1, "A-asym").await;
     let b = make_entity(&mut client, 3, "B-asym").await;
 
-    let (op, body) = round_trip(
-        &mut client,
-        5,
-        RequestBody::RelationCreate(create_request("brain:related_to", a, b)),
-    )
-    .await;
+    let properties = b"since=2024-03-01";
+    let mut request = create_request("brain:related_to", a, b);
+    request.properties_blob = properties.to_vec();
+    let (op, body) = round_trip(&mut client, 5, RequestBody::RelationCreate(request)).await;
     assert_eq!(op, Opcode::RelationCreateResp.as_u16());
     let rel_id = match body {
         ResponseBody::RelationCreate(r) => r.relation_id,
@@ -203,6 +201,7 @@ async fn create_asymmetric_round_trips() {
             assert_eq!(r.relation.from_entity, a);
             assert_eq!(r.relation.to_entity, b);
             assert_eq!(r.relation.version, 1);
+            assert_eq!(r.relation.properties_blob, properties);
             assert!(!r.relation.tombstoned);
         }
         other => panic!("{other:?}"),
@@ -384,6 +383,7 @@ async fn create_symmetric_canonicalises() {
             assert_eq!(r.relation.from_entity, canonical_from);
             assert_eq!(r.relation.to_entity, canonical_to);
             assert_eq!(r.relation.flags & 1, 1, "is_symmetric flag set");
+            assert!(r.relation.properties_blob.is_empty());
         }
         other => panic!("{other:?}"),
     }
@@ -468,7 +468,10 @@ async fn get_missing_returns_error() {
     .await;
     assert_eq!(op, Opcode::Error.as_u16());
     match body {
-        ResponseBody::Error(e) => assert!(e.message.to_lowercase().contains("relation")),
+        ResponseBody::Error(e) => {
+            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16);
+            assert!(e.message.to_lowercase().contains("relation"));
+        }
         other => panic!("{other:?}"),
     }
     server.stop().await;
@@ -636,12 +639,10 @@ async fn list_to_filters_by_type() {
         RequestBody::RelationCreate(create_request("brain:related_to", a, b)),
     )
     .await;
-    round_trip(
-        &mut client,
-        9,
-        RequestBody::RelationCreate(create_request("brain:reports_to", c, b)),
-    )
-    .await;
+    let mut request = create_request("brain:reports_to", c, b);
+    request.properties_blob = b"since=2024-03-01".to_vec();
+    let (op, _) = round_trip(&mut client, 9, RequestBody::RelationCreate(request)).await;
+    assert_eq!(op, Opcode::RelationCreateResp.as_u16());
 
     let (_, body) = round_trip(
         &mut client,
@@ -663,6 +664,7 @@ async fn list_to_filters_by_type() {
         ResponseBody::RelationListTo(r) => {
             assert_eq!(r.items.len(), 1);
             assert_eq!(r.items[0].from_entity, c);
+            assert!(r.items[0].properties_blob.is_empty());
         }
         other => panic!("{other:?}"),
     }

@@ -12,7 +12,7 @@
 //!
 //! A read handler (GET / LIST_FROM / LIST_TO / TRAVERSE) opens an rtxn,
 //! reads, and projects brain-core `Relation` values onto wire
-//! `RelationView`s.
+//! `RelationView`s. Only GET opens the relation properties.
 //!
 //! Every read is walled to the caller's own `(namespace, space)`, and
 //! stays on this shard: there is no cross-shard relation read.
@@ -22,8 +22,8 @@ use brain_core::nodes::relation::ValidityInterval;
 use brain_core::Relation;
 use brain_core::{Cardinality, EntityId, RelationId, RelationTypeId, RequestId};
 use brain_metadata::relation::ops::{
-    relation_get, relation_list_from_page, relation_list_to_page, RelationListFilter,
-    RelationOpError,
+    relation_get, relation_get_with_properties, relation_list_from_page, relation_list_to_page,
+    RelationListFilter, RelationOpError,
 };
 use brain_metadata::relation::qnames::RelationTypeQnames;
 use brain_metadata::relation::traversal::{
@@ -263,35 +263,36 @@ pub async fn handle_relation_get(
 ) -> Result<RelationGetResponse, OpError> {
     let id = RelationId::from(req.relation_id);
 
-    let rtxn = ctx
-        .executor
-        .tenant_store()?
+    let store = ctx.executor.tenant_store()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
-    let current = relation_get(&rtxn, id)
-        .map_err(map_relation_op_error)?
-        .ok_or_else(|| OpError::NotFound {
-            what: "relation",
-            detail: format!("{id:?}"),
-        })?;
-
-    // Tenant wall (unconditional): a relation named by a foreign
-    // `(namespace, space)`'s id reads as NotFound.
-    if !relation_id_in_caller_scope(ctx, id) {
-        return Err(OpError::NotFound {
-            what: "relation",
-            detail: format!("{id:?}"),
-        });
-    }
-
-    let (current, returned_via_supersession) = if req.follow_supersession {
-        resolve_supersession_head(&rtxn, id, current)?
+    let (id, returned_via_supersession) = if req.follow_supersession {
+        if !relation_id_in_caller_scope(ctx, id) {
+            return Err(map_relation_op_error(RelationOpError::NotFound(id)));
+        }
+        let start = relation_get(&rtxn, id)
+            .map_err(map_relation_op_error)?
+            .ok_or_else(|| map_relation_op_error(RelationOpError::NotFound(id)))?;
+        let (head, followed) = resolve_supersession_head(&rtxn, id, start)?;
+        (head.id, followed)
     } else {
-        (current, false)
+        (id, false)
     };
 
-    let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &current);
+    let scope =
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+    let keys = store.entity_keys()?;
+    let mut current = relation_get_with_properties(&rtxn, scope, id, keys)
+        .map_err(|err| match err {
+            RelationOpError::Properties(cause) => OpError::PermanentFault(cause.to_string()),
+            other => map_relation_op_error(other),
+        })?
+        .ok_or_else(|| map_relation_op_error(RelationOpError::NotFound(id)))?;
+    let properties = std::mem::take(&mut current.properties_blob);
+    let mut view = project_view(&rtxn, &mut RelationTypeQnames::new(), &current);
+    view.properties_blob = properties;
     Ok(RelationGetResponse {
         relation: view,
         returned_via_supersession,

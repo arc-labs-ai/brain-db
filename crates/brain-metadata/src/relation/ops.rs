@@ -22,23 +22,10 @@
 //!   `(from, Typed(rel_type_id), *)` and filter on sidecar
 //!   `is_current = 1`.
 //!
-//! ## Every read here is the shape, never the payload
-//!
-//! A relation's properties are payload under the subject whose memory
-//! asserted it (§9a, §6b), and none of these read paths takes a key. So
-//! every [`Relation`] they return carries an **empty**
-//! `properties_blob`, with or without a key in reach. A caller that
-//! wants the properties opens them explicitly with
-//! [`crate::tables::relation::relation_properties`] or
-//! [`crate::tables::relation::relation_with_properties`], which refuse
-//! once the contributing subject's key is destroyed.
-//!
-//! That split is what keeps the row enumerable after an erasure: a
-//! listing of relations whose subject has been erased reads exactly like
-//! a listing of live ones, because erasure has to be able to find what
-//! to remove. A read that rendered the payload would instead have to
-//! choose between failing a whole page over one unreadable row and
-//! quietly returning it as if it had no properties.
+//! Point reads through [`relation_get_with_properties`] include properties
+//! for the caller's scope. A missing subject key leaves the relation's
+//! shape readable with empty properties. Shape reads, listings and
+//! traversal leave properties sealed.
 
 use brain_core::{canonical_pair, Relation};
 use brain_core::{
@@ -51,10 +38,11 @@ use crate::relation::types::RelationTypeOpError;
 use crate::tables::edge::{
     self, derived_by, origin, EdgeData, EdgeKeyError, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
+use crate::tables::entity_mention::{MentionKeyError, SubjectDataKeys};
 use crate::tables::relation::{
-    metadata_from_relation, relation_from_metadata, RelationAttribution, RelationMetadata,
-    RelationPropertyError, RELATIONS_BY_SESSION_TABLE, RELATION_BY_EVIDENCE_TABLE,
-    RELATION_METADATA_TABLE,
+    metadata_from_relation, relation_from_metadata, relation_with_properties, RelationAttribution,
+    RelationMetadata, RelationPropertyError, RELATIONS_BY_SESSION_TABLE,
+    RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
 };
 use crate::tables::scope::RowScope;
 
@@ -143,11 +131,7 @@ pub enum RelationOpError {
     #[error("entity op: {0}")]
     EntityOp(#[from] EntityOpError),
 
-    /// The row's properties could not be sealed. Either the write named
-    /// no contributing subject to seal them under, or that subject's
-    /// data key is absent or destroyed. Both are refusals: a relation's
-    /// properties are payload, and this layer stores no plaintext
-    /// alternative.
+    /// A relation's properties could not be sealed or opened.
     #[error("relation properties: {0}")]
     Properties(#[from] RelationPropertyError),
 }
@@ -210,6 +194,29 @@ pub fn relation_get(
     let t = rtxn.open_table(RELATION_METADATA_TABLE)?;
     let row: Option<RelationMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
     Ok(row.as_ref().map(|m| relation_from_metadata(id, m)))
+}
+
+/// Fetch one relation and open its properties within the supplied scope.
+/// An absent or foreign row returns `None`. A missing subject key leaves
+/// the properties empty.
+pub fn relation_get_with_properties(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    id: RelationId,
+    keys: &dyn SubjectDataKeys,
+) -> Result<Option<Relation>, RelationOpError> {
+    let t = rtxn.open_table(RELATION_METADATA_TABLE)?;
+    let Some(row) = t.get(&id.to_bytes())?.map(|g| g.value()) else {
+        return Ok(None);
+    };
+    if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
+        return Ok(None);
+    }
+    match relation_with_properties(keys, scope, id, &row) {
+        Ok(relation) => Ok(Some(relation)),
+        Err(MentionKeyError::NoSubjectKey) => Ok(Some(relation_from_metadata(id, &row))),
+        Err(err) => Err(RelationPropertyError::Key(err).into()),
+    }
 }
 
 /// Walk a supersession chain. Anchor may be the chain root or any
@@ -1669,6 +1676,66 @@ mod tests {
         assert_eq!(got.from_entity, b);
         assert_eq!(got.to_entity, a);
         assert!(got.is_symmetric);
+    }
+
+    #[test]
+    fn get_properties_keeps_shape_after_subject_key_destruction() {
+        use crate::tables::entity_mention::{
+            fixture_entity_keys, InMemoryEntityKeys, FIXTURE_SUBJECT,
+        };
+
+        let (_dir, mut db) = open_db();
+        let a = make_entity(&mut db, "a-properties");
+        let b = make_entity(&mut db, "b-properties");
+        let ty = intern_type(&mut db, "knows_properties", Cardinality::ManyToMany, false);
+        let mut relation = fresh_rel(ty, a, b, false);
+        relation.asserted_by = Some(FIXTURE_SUBJECT);
+        relation.properties_blob = b"since=2024-03-01".to_vec();
+        let mut keys = fixture_entity_keys();
+        let scope = test_scope();
+        let wtxn = db.write_txn().unwrap();
+        let id = relation_create(
+            &wtxn,
+            scope,
+            &RelationAttribution::Subject {
+                subject: FIXTURE_SUBJECT,
+                keys: &keys,
+            },
+            brain_core::SessionId::DEFAULT,
+            &relation,
+            0,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            relation_get_with_properties(&rtxn, scope, id, &keys).unwrap(),
+            Some(relation),
+        );
+        let foreign_scope = RowScope::from_bytes(scope.namespace_id + 1, scope.space_id_bytes);
+        assert!(
+            relation_get_with_properties(&rtxn, foreign_scope, id, &keys)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut wrong_keys = InMemoryEntityKeys::new([0x5A; 32]);
+        wrong_keys.admit_subject(FIXTURE_SUBJECT, [0x22; 32]);
+        assert!(matches!(
+            relation_get_with_properties(&rtxn, scope, id, &wrong_keys),
+            Err(RelationOpError::Properties(RelationPropertyError::Key(
+                MentionKeyError::Unreadable
+            )))
+        ));
+
+        assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+        let shape = relation_get(&rtxn, id).unwrap().unwrap();
+        assert!(shape.properties_blob.is_empty());
+        assert_eq!(
+            relation_get_with_properties(&rtxn, scope, id, &keys).unwrap(),
+            Some(shape),
+        );
     }
 
     #[test]
