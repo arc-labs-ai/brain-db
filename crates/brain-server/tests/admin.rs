@@ -15,35 +15,17 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::admin;
+use brain_server::bootstrap::{RecentErrorLayer, RecentErrors};
+use brain_server::config;
+use brain_server::metrics;
+use brain_server::network::auth;
+use brain_server::network::connection;
+use brain_server::network::routing;
+use brain_server::shard;
 
 use admin::{AdminServer, AdminState};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use connection::{
     ConnectionLimits, ConnectionListener, ConnectionMetrics, ShutdownSignal, ShutdownTrigger,
     Topology,
@@ -53,19 +35,19 @@ use shard::{spawn_shard, ShardHandle, ShardJoiner, ShardSpawnConfig};
 
 use brain_metadata::api_keys::bits as perm_bits;
 use brain_ops::{DispatchOutcome, RequestCaller};
-use brain_protocol::envelope::request::{
-    EncodeRequest, MemoryListRequest, RequestBody as WireRequestBody,
-};
+use brain_protocol::envelope::request::{EncodeRequest, RequestBody as WireRequestBody};
 use brain_protocol::envelope::response::ResponseBody as WireResponseBody;
-use brain_protocol::ops::memory::{MemoryListDirWire, MemoryListSortWire, MemoryListTimeAxisWire};
 
 struct TestStubDispatcher;
 impl Dispatcher for TestStubDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -109,6 +91,13 @@ impl Bringup {
 /// Admin-only bringup. No shards spawned; the worker-counter test
 /// uses `start_admin_with_shards` instead.
 async fn start_admin_only() -> Bringup {
+    start_admin_with_config(config::Config::for_tests(), None).await
+}
+
+async fn start_admin_with_config(
+    config: config::Config,
+    live: Option<Arc<config::LiveConfig>>,
+) -> Bringup {
     let (trigger, signal) = ShutdownSignal::channel();
     let connections = Arc::new(ConnectionMetrics::default());
     let auth_store = {
@@ -118,14 +107,18 @@ async fn start_admin_only() -> Bringup {
         std::mem::forget(tmp);
         store
     };
-    let state = Arc::new(AdminState::new(
+    let mut state = AdminState::new(
         Arc::new(Vec::new()),
         connections,
-        Arc::new(config::Config::for_tests()),
+        Arc::new(config),
         Arc::new(metrics::request::RequestMetrics::new()),
         auth_store,
-    ));
-    let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), state, signal);
+        None,
+    );
+    if let Some(live) = live {
+        state = state.with_live_config(live);
+    }
+    let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), Arc::new(state), signal);
     let bound = admin.bind().await.expect("bind admin");
     let admin_addr = bound.local_addr();
     let admin_handle = tokio::spawn(async move { bound.serve().await });
@@ -146,11 +139,28 @@ async fn start_admin_only() -> Bringup {
 /// connection metrics so a TCP connect on the connection listener
 /// shows up in `/metrics`.
 async fn start_admin_with_shards(n_shards: usize) -> Bringup {
+    start_admin_with_shard_config(n_shards, |cfg| cfg).await
+}
+
+async fn start_admin_with_shard_config(
+    n_shards: usize,
+    configure: impl Fn(ShardSpawnConfig) -> ShardSpawnConfig,
+) -> Bringup {
+    start_admin_with_diagnostics(n_shards, configure, None).await
+}
+
+async fn start_admin_with_diagnostics(
+    n_shards: usize,
+    configure: impl Fn(ShardSpawnConfig) -> ShardSpawnConfig,
+    recent_errors: Option<Arc<RecentErrors>>,
+) -> Bringup {
     let data_dir = TempDir::new().expect("tmp");
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for shard_id in 0..n_shards {
-        let cfg = ShardSpawnConfig::new(data_dir.path(), stub_dispatcher());
+        let cfg = configure(
+            ShardSpawnConfig::new(data_dir.path(), stub_dispatcher()).with_fixture_key_sources(),
+        );
         let (h, j) = spawn_shard(shard_id as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(Some(j));
@@ -192,14 +202,18 @@ async fn start_admin_with_shards(n_shards: usize) -> Bringup {
     let conn_addr = bound_listener.local_addr();
     let listener_handle = tokio::spawn(async move { bound_listener.serve().await });
 
-    let state = Arc::new(AdminState::new(
+    let mut state = AdminState::new(
         shards,
         connections,
         Arc::new(config::Config::for_tests()),
         request_metrics,
         __auth_store.clone(),
-    ));
-    let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), state, signal);
+        None,
+    );
+    if let Some(history) = recent_errors {
+        state = state.with_recent_errors(history);
+    }
+    let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), Arc::new(state), signal);
     let bound_admin = admin.bind().await.expect("bind admin");
     let admin_addr = bound_admin.local_addr();
     let admin_handle = tokio::spawn(async move { bound_admin.serve().await });
@@ -218,26 +232,27 @@ async fn start_admin_with_shards(n_shards: usize) -> Bringup {
 
 /// Single-shot GET. Returns (status_code, body).
 async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
+    let (code, _, body) = http_request(addr, "GET", path).await;
+    (code, body)
+}
+
+/// Single-shot public request. Returns status, headers and body.
+async fn http_request(addr: SocketAddr, method: &str, path: &str) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
-    let req = format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");
+    let req = format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.expect("send");
     stream.flush().await.expect("flush");
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.expect("read");
-    let response = String::from_utf8_lossy(&buf).into_owned();
-    // Parse status code from the first line.
-    let first_line = response.lines().next().unwrap_or("");
-    let code = first_line
-        .split(' ')
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    // Split off the body after the first blank line.
-    let body = response
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_owned())
-        .unwrap_or_default();
-    (code, body)
+    let response = std::str::from_utf8(&buf).expect("UTF-8 response");
+    let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+    let code = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("HTTP status code");
+    (code, headers.to_owned(), body.to_owned())
 }
 
 /// Admin bearer token configured by `config::Config::for_tests`. Every
@@ -256,12 +271,7 @@ async fn http_post_authed(addr: SocketAddr, path: &str) -> (u16, String) {
 
 /// Single-shot authenticated request with an empty body.
 async fn http_send(addr: SocketAddr, method: &str, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {ADMIN_TOKEN}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).await.expect("send");
-    stream.flush().await.expect("flush");
+    let mut stream = open_authed_request(addr, method, path).await;
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.expect("read");
     let response = String::from_utf8_lossy(&buf).into_owned();
@@ -278,17 +288,235 @@ async fn http_send(addr: SocketAddr, method: &str, path: &str) -> (u16, String) 
     (code, body)
 }
 
+async fn open_authed_request(addr: SocketAddr, method: &str, path: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {ADMIN_TOKEN}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("send");
+    stream.flush().await.expect("flush");
+    stream
+}
+
+/// Unauthenticated request; returns the whole raw response, lower-cased,
+/// so header names and values can be checked.
+async fn http_raw(addr: SocketAddr, method: &str, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("send");
+    stream.flush().await.expect("flush");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read");
+    String::from_utf8_lossy(&buf).to_lowercase()
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn healthz_returns_ok() {
+async fn healthz_reports_liveness_with_no_shards() {
     let server = start_admin_only().await;
-    let (code, body) = http_get(server.admin_addr, "/healthz").await;
-    assert_eq!(code, 200);
-    assert_eq!(body.trim(), "ok");
+    let body = health_probe(server.admin_addr, "/healthz", 200).await;
+    assert_eq!(body["status"], "pass");
+    assert_eq!(body["releaseId"], env!("CARGO_PKG_VERSION"));
     server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readyz_reports_serving_shards() {
+    let shard_count = 1;
+    let server = start_admin_with_shards(shard_count).await;
+    let body = health_probe(server.admin_addr, "/readyz", 200).await;
+    assert_eq!(body["status"], "pass");
+    let check = &body["checks"]["shards:alive"][0];
+    assert_eq!(check["observedValue"], shard_count);
+    assert_eq!(check["status"], "pass");
+    assert!(body.get("output").is_none());
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_cpu_profile_validates_query_and_auth() {
+    let server = start_admin_only().await;
+    let addr = server.admin_addr;
+    const ROUTE: &str = "/v1/diagnostics/profile";
+    let (status, headers, _) = http_request(addr, "POST", ROUTE).await;
+    assert_eq!(status, 401);
+    assert!(headers
+        .to_ascii_lowercase()
+        .contains("www-authenticate: bearer"));
+
+    for query in [
+        "shard=-1",
+        "shard=+0",
+        "shard=0&shard=0",
+        "shard=",
+        "duration_secs=0",
+        "duration_secs=11",
+        "duration_secs=1.5",
+        "duration_secs=1&duration_secs=2",
+        "duration_secs",
+        "samples=100",
+    ] {
+        let (status, body) = http_post_authed(addr, &format!("{ROUTE}?{query}")).await;
+        assert_eq!(status, 400, "{query}: {body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+        assert_eq!(problem["status"], 400);
+    }
+
+    let (status, body) = http_post_authed(addr, ROUTE).await;
+    assert_eq!(status, 404, "{body}");
+    let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+    assert_eq!(problem["status"], 404);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_cpu_profile_limits_concurrent_captures_across_shards() {
+    let server = start_admin_with_shards(2).await;
+    let addr = server.admin_addr;
+    let (zero, one) = tokio::join!(
+        http_post_authed(addr, "/v1/diagnostics/profile?duration_secs=1"),
+        http_post_authed(addr, "/v1/diagnostics/profile?shard=1&duration_secs=1"),
+    );
+    let statuses = (zero.0, one.0);
+    match statuses {
+        (200, 409) => assert_profile_response(0, &zero.1),
+        (409, 200) => assert_profile_response(1, &one.1),
+        (503, 503 | 409) | (409, 503) => {
+            for (status, body) in [&zero, &one] {
+                if *status == 503 {
+                    let problem: serde_json::Value =
+                        serde_json::from_str(body).expect("problem JSON");
+                    assert_eq!(
+                        problem["detail"],
+                        "CPU profiling requires Linux perf event access"
+                    );
+                }
+            }
+        }
+        _ => panic!("unexpected profile responses: {zero:?}, {one:?}"),
+    }
+    server.stop().await;
+}
+
+#[test]
+fn admin_cpu_profile_recovers_after_blocking_pool_saturation() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime with one blocking worker");
+    runtime.block_on(async {
+        let server = start_admin_with_shards(1).await;
+        let addr = server.admin_addr;
+        const ROUTE: &str = "/v1/diagnostics/profile?duration_secs=1";
+        let (occupied, pool_occupied) = tokio::sync::oneshot::channel();
+        let (release_worker, wait_for_release) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            occupied.send(()).expect("pool saturation observer");
+            let _ = wait_for_release.recv_timeout(Duration::from_secs(10));
+        });
+        pool_occupied.await.expect("blocking worker occupied");
+
+        let (status, body) =
+            tokio::time::timeout(Duration::from_secs(4), http_post_authed(addr, ROUTE))
+                .await
+                .expect("profile request returned within setup budget");
+        assert_eq!(status, 503, "{body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+        if problem["detail"] == "CPU profiling requires Linux perf event access" {
+            drop(release_worker);
+            blocker.await.expect("blocking worker closed");
+            server.stop().await;
+            return;
+        }
+        assert_eq!(
+            problem["detail"],
+            "CPU profile worker did not become ready in time"
+        );
+        let (status, body) = http_post_authed(addr, ROUTE).await;
+        assert_eq!(status, 503, "{body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+        assert_eq!(problem["detail"], "CPU profile worker is unavailable");
+
+        drop(release_worker);
+        blocker.await.expect("blocking worker closed");
+        let (status, body) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (status, body) = http_post_authed(addr, ROUTE).await;
+                if status != 503 {
+                    return (status, body);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("profile requests recovered after the worker became available");
+        assert_eq!(status, 200, "{body}");
+        assert_profile_response(0, &body);
+        server.stop().await;
+    });
+}
+
+fn assert_profile_response(shard: usize, body: &str) {
+    let profile: serde_json::Value = serde_json::from_str(body).expect("profile JSON");
+    assert_eq!(profile["shard"], shard);
+    assert_eq!(profile["duration_secs"], 1);
+    assert!(profile["duration_ms"].as_u64().expect("measured duration") >= 1_000);
+    assert_eq!(profile["sample_period_ns"], 10_000_000);
+    let resolved_samples: u64 = profile["hotspots"]
+        .as_array()
+        .expect("hotspots")
+        .iter()
+        .map(|entry| {
+            assert!(!entry["symbol"].as_str().expect("symbol name").is_empty());
+            entry["samples"].as_u64().expect("symbol sample count")
+        })
+        .sum();
+    assert_eq!(
+        profile["collected_samples"],
+        resolved_samples
+            + profile["unresolved_samples"]
+                .as_u64()
+                .expect("unresolved samples")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readyz_fails_with_no_shards() {
+    let server = start_admin_only().await;
+    let body = health_probe(server.admin_addr, "/readyz", 503).await;
+    assert_eq!(body["status"], "fail");
+    assert_eq!(body["checks"]["shards:alive"][0]["status"], "fail");
+    assert_eq!(body["output"], "no shards");
+    server.stop().await;
+}
+
+async fn health_probe(addr: SocketAddr, path: &str, expected_status: u16) -> serde_json::Value {
+    let (code, headers, body) = http_request(addr, "GET", path).await;
+    assert_eq!(code, expected_status);
+    assert_health_headers(&headers);
+
+    let (code, headers, head_body) = http_request(addr, "HEAD", path).await;
+    assert_eq!(code, expected_status);
+    assert_health_headers(&headers);
+    assert!(head_body.is_empty());
+
+    serde_json::from_str(&body).expect("health response JSON")
+}
+
+fn assert_health_headers(headers: &str) {
+    assert!(headers
+        .lines()
+        .any(|line| line.eq_ignore_ascii_case("content-type: application/health+json")));
+    assert!(headers
+        .lines()
+        .any(|line| line.eq_ignore_ascii_case("cache-control: no-store")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -502,6 +730,42 @@ async fn metrics_emits_worker_health_series() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_list_reports_live_pending_work() {
+    let server =
+        start_admin_with_shard_config(1, ShardSpawnConfig::with_fixture_extractor_drain_disabled)
+            .await;
+
+    async fn depths(addr: SocketAddr) -> [u64; 2] {
+        let (status, body) = http_get_authed(addr, "/v1/workers?shard=0").await;
+        assert_eq!(status, 200);
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let workers = response["workers"].as_array().unwrap();
+        ["extractor", "hnsw_maintenance"].map(|name| {
+            workers
+                .iter()
+                .find(|worker| worker["name"].as_str() == Some(name))
+                .unwrap()["pending_work"]
+                .as_u64()
+                .unwrap()
+        })
+    }
+
+    assert_eq!(depths(server.admin_addr).await, [0, 0]);
+    let shard = &server.handles[0];
+    let caller = full_caller(brain_core::SpaceId::new(), "worker-depth-ns");
+    encode_into(shard, caller.clone(), "Initial durable extraction work").await;
+    assert_eq!(depths(server.admin_addr).await, [1, 1]);
+
+    let ((), concurrent) = tokio::join!(
+        encode_into(shard, caller, "Second durable extraction work"),
+        depths(server.admin_addr),
+    );
+    assert!(concurrent.into_iter().all(|depth| (1..=2).contains(&depth)));
+    assert_eq!(depths(server.admin_addr).await, [2, 2]);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_list_reports_paused_after_stop() {
     // O6: after POST /v1/workers/<w>/stop the LIST must report
     // paused=true for that worker.
@@ -571,7 +835,43 @@ async fn unknown_path_returns_404() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_get_returns_json() {
+async fn errors_are_rfc9457_problems_with_required_headers() {
+    let server = start_admin_with_shards(1).await;
+
+    let not_found = http_raw(server.admin_addr, "GET", "/unknown").await;
+    assert!(not_found.starts_with("http/1.1 404"), "{not_found}");
+    assert!(
+        not_found.contains("content-type: application/problem+json"),
+        "{not_found}"
+    );
+    assert!(
+        not_found.contains("\"type\":\"about:blank\""),
+        "{not_found}"
+    );
+    assert!(not_found.contains("\"status\":404"), "{not_found}");
+
+    // RFC 9110 §15.5.6: a 405 names the allowed methods.
+    let wrong_method = http_raw(server.admin_addr, "POST", "/healthz").await;
+    assert!(wrong_method.starts_with("http/1.1 405"), "{wrong_method}");
+    assert!(wrong_method.contains("allow: get"), "{wrong_method}");
+
+    // RFC 9110 §11.6.1: a 401 carries a challenge.
+    let unauthorized = http_raw(server.admin_addr, "GET", "/v1/audit?by=time").await;
+    assert!(unauthorized.starts_with("http/1.1 401"), "{unauthorized}");
+    assert!(
+        unauthorized.contains("www-authenticate: bearer"),
+        "{unauthorized}"
+    );
+    assert!(
+        unauthorized.contains("application/problem+json"),
+        "{unauthorized}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_live_config_get_returns_json_without_controller() {
     // (a) GET /v1/config works: returns the loaded config as JSON.
     let server = start_admin_only().await;
     let (code, body) = http_get_authed(server.admin_addr, "/v1/config").await;
@@ -584,7 +884,58 @@ async fn config_get_returns_json() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_reload_unavailable_without_path() {
+async fn bounds_get_serves_every_resolved_sizing_value() {
+    // Each of these bounds existed as a literal somewhere in the engine and
+    // none of them was reported anywhere, which is why an in-flight bound that
+    // left a thread idle, a batch width that forked across a build edge, a
+    // per-shard request bound that was never assigned, and a clamp that could
+    // only return its ceiling all survived. The endpoint is the fix.
+    let server = start_admin_only().await;
+    let (code, body) = http_get_authed(server.admin_addr, "/v1/bounds").await;
+    assert_eq!(code, 200, "GET /v1/bounds should 200; body:\n{body}");
+    for field in [
+        "cores",
+        "available_memory_bytes",
+        "derivation_share_bytes",
+        "derivation_budget_bytes",
+        "shards",
+        "cores_per_shard",
+        "blocking_pool_width",
+        "text_writers_per_shard",
+        "embed_passes_per_shard",
+        "wal_batch_bytes",
+        "requests_per_shard",
+        "max_requests_in_flight",
+        "classifier_batch",
+        "llm_fanout",
+        "inflight_memories",
+        "metadata_page_cache_bytes",
+        "llm_page_cache_bytes",
+        "text_writer_heap_bytes",
+        "conn_worker_threads",
+        "provider_worker_threads",
+        "bridge_worker_threads",
+        "runtime_threads_total",
+        "blocking_threads_total",
+    ] {
+        assert!(
+            body.contains(&format!("\"{field}\"")),
+            "{field} is resolved but not served; body:\n{body}"
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounds_get_requires_the_operator_secret() {
+    let server = start_admin_only().await;
+    let (code, _body) = http_get(server.admin_addr, "/v1/bounds").await;
+    assert_eq!(code, 401, "/v1/* is gated on the operator admin secret");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_live_config_reload_unavailable_without_path() {
     // The test harness constructs AdminState without a config file path
     // (Config::for_tests has no file behind it), so reload reports
     // unavailable rather than acting on a non-existent file.
@@ -599,7 +950,7 @@ async fn config_reload_unavailable_without_path() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_set_boot_fixed_key_returns_501() {
+async fn admin_live_config_set_boot_fixed_key_returns_501() {
     // A boot-fixed key returns an honest 501 naming the key, not a no-op
     // success that pretends to apply a change nothing reads.
     let server = start_admin_only().await;
@@ -617,7 +968,7 @@ async fn config_set_boot_fixed_key_returns_501() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_set_missing_key_returns_400() {
+async fn admin_live_config_set_missing_key_returns_400() {
     let server = start_admin_only().await;
     let (code, body) = http_post_authed(server.admin_addr, "/v1/config").await;
     assert_eq!(code, 400, "missing key should 400; body:\n{body}");
@@ -625,7 +976,7 @@ async fn config_set_missing_key_returns_400() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_set_level_missing_value_returns_400() {
+async fn admin_live_config_set_level_missing_value_returns_400() {
     let server = start_admin_only().await;
     let (code, body) =
         http_post_authed(server.admin_addr, "/v1/config?key=monitoring.logging.level").await;
@@ -634,7 +985,7 @@ async fn config_set_level_missing_value_returns_400() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_set_level_unavailable_without_handle() {
+async fn admin_live_config_set_level_unavailable_without_controller() {
     // The level key is runtime-settable, but the harness wires no logging
     // handle, so the endpoint reports the capability unavailable rather
     // than 200-ing a change it cannot apply.
@@ -645,6 +996,247 @@ async fn config_set_level_unavailable_without_handle() {
     )
     .await;
     assert_eq!(code, 503, "set level w/o handle should 503; body:\n{body}");
+    server.stop().await;
+}
+
+fn live_config_test_logging() -> brain_server::bootstrap::logging::LoggingHandle {
+    use brain_server::bootstrap::logging::{init_pre_config, LoggingHandle};
+    use std::sync::OnceLock;
+
+    static LOGGING: OnceLock<LoggingHandle> = OnceLock::new();
+    LOGGING.get_or_init(init_pre_config).clone()
+}
+
+#[test]
+fn admin_live_config_recovers_after_blocking_pool_saturation() {
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
+    use tokio::time::{sleep, timeout};
+
+    const READ: &str = "/v1/config?key=workers.embedder_cache_eviction_interval_sec";
+
+    async fn occupy_blocking_worker() -> (mpsc::Sender<()>, JoinHandle<()>) {
+        let (occupied, pool_occupied) = oneshot::channel();
+        let (release, wait_for_release) = mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            occupied.send(()).expect("pool saturation observer");
+            let _ = wait_for_release.recv_timeout(Duration::from_secs(10));
+        });
+        pool_occupied.await.expect("blocking worker occupied");
+        (release, blocker)
+    }
+
+    async fn wait_for_edit_slot(live: &Arc<config::LiveConfig>, available: bool) {
+        while live.try_edit().is_ok() != available {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn read_eviction(addr: SocketAddr) -> u64 {
+        let (status, body) = http_get_authed(addr, READ).await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime with one blocking worker");
+    runtime.block_on(async {
+        let mut boot = config::Config::for_tests();
+        boot.workers.embedder_cache_eviction_interval_sec = Some(11);
+        let live = Arc::new(
+            config::LiveConfig::new("unused.toml".into(), &boot, live_config_test_logging())
+                .unwrap(),
+        );
+        let server = start_admin_with_config(boot, Some(live.clone())).await;
+        let addr = server.admin_addr;
+        let (release, blocker) = occupy_blocking_worker().await;
+
+        let (status, body) = timeout(
+            Duration::from_secs(4),
+            http_post_authed(addr, &format!("{READ}&value=19")),
+        )
+        .await
+        .expect("queued edit returned within the start budget");
+        assert_eq!(status, 503, "{body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            problem["detail"],
+            "config edit worker did not become ready in time"
+        );
+        assert_eq!(read_eviction(addr).await, 11);
+
+        drop(release);
+        blocker.await.unwrap();
+        timeout(Duration::from_secs(2), wait_for_edit_slot(&live, true))
+            .await
+            .expect("timed-out edit released its slot");
+        assert_eq!(read_eviction(addr).await, 11);
+
+        let (release, blocker) = occupy_blocking_worker().await;
+        timeout(Duration::from_millis(800), async {
+            let mut stream = open_authed_request(addr, "POST", &format!("{READ}&value=23")).await;
+            wait_for_edit_slot(&live, false).await;
+            stream.shutdown().await.expect("disconnect pending request");
+            let mut byte = [0];
+            assert_eq!(
+                stream.read(&mut byte).await.unwrap(),
+                0,
+                "peer closed while queued"
+            );
+        })
+        .await
+        .expect("pending request disconnected before the start deadline");
+
+        drop(release);
+        blocker.await.unwrap();
+        timeout(Duration::from_secs(2), wait_for_edit_slot(&live, true))
+            .await
+            .expect("disconnected edit released its slot");
+        assert_eq!(read_eviction(addr).await, 11);
+
+        let (status, body) = http_post_authed(addr, &format!("{READ}&value=29")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(read_eviction(addr).await, 29);
+        server.stop().await;
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_live_config_round_trips_effective_values_and_reload() {
+    use serde_json::{json, Value};
+
+    const LEVEL: &str = "monitoring.logging.level";
+    const FORMAT: &str = "monitoring.logging.format";
+    const EVICTION: &str = "workers.embedder_cache_eviction_interval_sec";
+    const RELOAD: &str = "/v1/config/reload";
+
+    fn file_config(ef_search: usize) -> String {
+        format!(
+            r#"
+[server]
+listen_addr = "127.0.0.1:0"
+metrics_addr = "127.0.0.1:0"
+admin_addr = "127.0.0.1:0"
+[storage]
+data_dir = "data"
+shard_count = 1
+[shard]
+arena_capacity_bytes = "1MiB"
+wal_segment_size_bytes = "1MiB"
+[hnsw]
+m = 16
+ef_search = {ef_search}
+ef_construction = 64
+[embedder]
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+model = "text-embedding-3-small"
+[monitoring.logging]
+level = "info"
+format = "compact"
+[workers]
+embedder_cache_eviction_interval_sec = 13
+[admin]
+token = "{ADMIN_TOKEN}"
+"#
+        )
+    }
+
+    async fn get_config(addr: SocketAddr, key: Option<&str>) -> Value {
+        let path = key.map_or_else(
+            || "/v1/config".to_owned(),
+            |key| format!("/v1/config?key={key}"),
+        );
+        let (status, body) = http_get_authed(addr, &path).await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    async fn set_config(addr: SocketAddr, key: &str, value: &str) -> (u16, String) {
+        http_post_authed(addr, &format!("/v1/config?key={key}&value={value}")).await
+    }
+
+    let data = TempDir::new().expect("config fixture directory");
+    let file = data.path().join("fixture.toml");
+    let original_file = file_config(64);
+    std::fs::write(&file, &original_file).unwrap();
+    let (boot, _) = config::Config::load_with_env(&file, &Default::default()).unwrap();
+
+    let logging = live_config_test_logging();
+    logging.reconfigure(&boot.monitoring.logging);
+    let live = Arc::new(config::LiveConfig::new(file.clone(), &boot, logging).unwrap());
+    let server = start_admin_with_config(boot.clone(), Some(live.clone())).await;
+    let addr = server.admin_addr;
+    let original = get_config(addr, None).await;
+    assert_eq!(
+        get_config(addr, Some("admin.token")).await,
+        "***redacted***"
+    );
+
+    let permit = live.try_edit().unwrap();
+    assert_eq!(set_config(addr, LEVEL, "warn").await.0, 409);
+    assert_eq!(http_post_authed(addr, RELOAD).await.0, 409);
+    assert_eq!(get_config(addr, Some(LEVEL)).await, "info");
+    drop(permit);
+
+    for (key, query_value, expected) in [
+        (LEVEL, "debug", json!("debug")),
+        (FORMAT, "json", json!("json")),
+        (EVICTION, "23", json!(23)),
+    ] {
+        let (status, body) = set_config(addr, key, query_value).await;
+        assert_eq!(status, 200, "{body}");
+        let result: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(result["status"], "applied");
+        assert_eq!(result["key"], key);
+        assert_eq!(get_config(addr, Some(key)).await, expected);
+    }
+    let updated = get_config(addr, None).await;
+    assert_eq!(updated["monitoring"]["logging"]["format"], "json");
+    assert_eq!(
+        updated["workers"]["embedder_cache_eviction_interval_sec"],
+        23
+    );
+
+    for (key, value) in [
+        (LEVEL, "fixture=invalid-level-marker"),
+        (FORMAT, "invalid-format-marker"),
+        (EVICTION, "0"),
+        (EVICTION, "-1"),
+    ] {
+        let (status, body) = set_config(addr, key, value).await;
+        assert_eq!(status, 400, "{body}");
+        let problem: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(problem["detail"], format!("invalid value for {key}"));
+    }
+    assert_eq!(set_config(addr, "hnsw.ef_search", "80").await.0, 501);
+    std::fs::write(&file, "monitoring = \"invalid-file-marker\"").unwrap();
+    let (status, body) = http_post_authed(addr, RELOAD).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(!body.contains("invalid-file-marker"), "{body}");
+    assert_eq!(get_config(addr, None).await, updated);
+
+    std::fs::write(&file, file_config(boot.hnsw.ef_search + 1)).unwrap();
+    let (status, body) = http_post_authed(addr, RELOAD).await;
+    assert_eq!(status, 200, "{body}");
+    let report: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["status"], "reloaded");
+    assert_eq!(report["reloaded"], json!([FORMAT, LEVEL, EVICTION]));
+    assert_eq!(report["requires_restart"], json!(["hnsw.ef_search"]));
+    assert_eq!(get_config(addr, None).await, original);
+
+    std::fs::write(&file, original_file).unwrap();
+    let (status, body) = http_post_authed(addr, RELOAD).await;
+    assert_eq!(status, 200, "{body}");
+    let report: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["status"], "unchanged");
+    assert_eq!(report["reloaded"], json!([]));
+    assert_eq!(report["requires_restart"], json!([]));
     server.stop().await;
 }
 
@@ -729,10 +1321,15 @@ struct AuditSeed {
     extraction_count: usize,
 }
 
-/// Seed `count` extraction-audit rows (+ two resolution rows) into shard
-/// 0's `metadata.redb`, then bring up a 1-shard deployment over that data
-/// dir so the admin `/v1/audit` route reads them back. Audit ids are
+/// Seed `count` extraction-audit rows (+ two resolution rows) into the store
+/// of the namespace that owns them, then bring up a 1-shard deployment over
+/// that data dir so the admin `/v1/audit` route reads them back. Audit ids are
 /// `[1;16]..[count;16]` so index order is deterministic for pagination.
+///
+/// The rows go in `ns/<id>/metadata.redb`, not the shard root's, because an
+/// audit row is written in the transaction that extracted the memory it
+/// describes and that transaction runs in the memory's own namespace store.
+/// Seeding the shard store would test a path production never writes.
 async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
     use brain_metadata::tables::audit::{
         output_kind, resolution_outcome, ExtractionAudit, OutputRef, ResolutionAudit,
@@ -743,11 +1340,11 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
     let data_dir = TempDir::new().expect("tmp");
     let shard0 = data_dir.path().join("0");
     std::fs::create_dir_all(&shard0).expect("mkdir shard0");
-    // High 16 bits = owning shard; zero them so `by=memory` routes to
-    // shard 0 (where these rows are seeded).
+    // Every seeded row belongs to one tenant, interned in shard 0's registry
+    // so its store opens keyed and its sealed resolution candidates read back.
+    let namespace = intern_tenant(&shard0, AUDIT_TENANT);
     let mut mbytes = [0xAA; 16];
-    mbytes[0] = 0;
-    mbytes[1] = 0;
+    mbytes[..4].copy_from_slice(&namespace.raw().to_be_bytes());
     let memory = brain_core::MemoryId::from_be_bytes(mbytes);
     let extractor_id = 7u32;
     // Timestamps must be recent — the audit retention sweeper runs at
@@ -758,7 +1355,8 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
         .as_nanos() as u64;
 
     {
-        let db = brain_metadata::MetadataDb::open(shard0.join("metadata.redb")).expect("open md");
+        let db = brain_metadata::MetadataDb::open(namespace_store_path(&shard0, mbytes))
+            .expect("open md");
         let wtxn = db.write_txn().expect("wtxn");
         {
             let mut primary = wtxn.open_table(EXTRACTOR_AUDIT_TABLE).unwrap();
@@ -789,25 +1387,52 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
                 by_time.insert(&(started, aid), &()).unwrap();
             }
 
+            // Two resolution rows in two different spaces, the earlier one
+            // carrying the higher audit id. The audit is keyed by owning
+            // scope, so a scan reaches them in an order that disagrees with
+            // their creation order — which is the order a page is returned
+            // in. Seeding the disagreement keeps paging honest about rows in
+            // a scope the scan has not reached yet.
             let mut res = wtxn.open_table(ENTITY_RESOLUTION_AUDIT_TABLE).unwrap();
-            for i in 0u8..2 {
-                let audit_id = brain_core::AuditId::from_bytes([0xB0 + i; 16]);
-                let row = ResolutionAudit::new(
-                    audit_id,
-                    format!("cand{i}"),
+            for (i, space, audit_byte) in [(0u8, [0x11u8; 16], 0xB9u8), (1u8, [0x22u8; 16], 0xB0u8)]
+            {
+                let mut row = ResolutionAudit::new(
+                    brain_core::AuditId::from_bytes([audit_byte; 16]),
                     1,
                     resolution_outcome::TIER_1_EXACT,
                     0.9,
                     now_nanos + 1_000 + i as u64,
                 );
-                res.insert(&row.audit_id_bytes, &row).unwrap();
+                // Sealed under the fixture subject, whose key the shard's
+                // fixture key source also holds — so the admin read below
+                // proves the shard opens a sealed surface with the row's own
+                // scope.
+                row.seal_candidate(
+                    &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                    brain_metadata::RowScope::from_bytes(
+                        brain_core::NamespaceId::SYSTEM.raw(),
+                        space,
+                    ),
+                    brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                    &format!("cand{i}"),
+                )
+                .unwrap();
+                res.insert(
+                    &(
+                        brain_core::NamespaceId::SYSTEM.raw(),
+                        space,
+                        row.audit_id_bytes,
+                    ),
+                    &row,
+                )
+                .unwrap();
             }
         }
         wtxn.commit().unwrap();
     }
 
     // Bring up a single shard over the seeded data dir.
-    let cfg = ShardSpawnConfig::new(data_dir.path(), stub_dispatcher());
+    let cfg = ShardSpawnConfig::new(data_dir.path(), stub_dispatcher()).with_fixture_key_sources();
     let (handle, joiner) = spawn_shard(0, cfg).expect("spawn shard");
     let handles = vec![handle];
     let shards: Arc<Vec<ShardHandle>> = Arc::new(handles.clone());
@@ -829,6 +1454,7 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
         Arc::new(config::Config::for_tests()),
         request_metrics,
         auth_store,
+        None,
     ));
     let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), state, signal);
     let bound_admin = admin.bind().await.expect("bind admin");
@@ -985,6 +1611,46 @@ async fn audit_query_by_resolution_returns_rows() {
     server.stop().await;
 }
 
+/// Paging the resolution audit returns every row in the window exactly
+/// once, including rows owned by a space the scan reaches after the one the
+/// cursor came from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_query_by_resolution_pagination_returns_every_row() {
+    let (server, _seed) = start_admin_with_seeded_audit(1).await;
+
+    let (code, body) = http_get_authed(server.admin_addr, "/v1/audit?by=resolution&limit=1").await;
+    assert_eq!(code, 200, "page1 body:\n{body}");
+    assert_eq!(rows_len(&body), 1, "page1 body:\n{body}");
+    let first = body.clone();
+    let cursor = next_cursor(&body).expect("page1 cursor");
+
+    let (code, body) = http_get_authed(
+        server.admin_addr,
+        &format!("/v1/audit?by=resolution&limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(code, 200, "page2 body:\n{body}");
+    assert_eq!(
+        rows_len(&body),
+        1,
+        "the second space's row must be returned, not skipped:\n{body}"
+    );
+    assert!(
+        next_cursor(&body).is_none(),
+        "final page → null cursor:\n{body}"
+    );
+
+    // Both seeded surface forms came back, each on exactly one page.
+    for cand in ["cand0", "cand1"] {
+        assert_ne!(
+            first.contains(cand),
+            body.contains(cand),
+            "{cand} must appear on exactly one of the two pages"
+        );
+    }
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn audit_export_returns_all_rows_single_array() {
     let (server, seed) = start_admin_with_seeded_audit(4).await;
@@ -1017,16 +1683,77 @@ struct MultiSeed {
     extractor_id: u32,
     /// Total extraction rows across all shards.
     total: usize,
-    /// Per-shard owning-memory hex — routes `by=memory` to that shard.
+    /// Memory ids for rows seeded on each shard; deployment-wide `by=memory`
+    /// returns the rows, and `?shard=N` narrows the search.
     memory_hex: Vec<String>,
 }
 
-/// The memory a shard's rows are attributed to. High 16 bits = owning
-/// shard, so `by=memory` on this id routes straight to shard `s`.
-fn shard_memory_bytes(s: usize) -> [u8; 16] {
+/// The tenant every seeded audit row belongs to.
+///
+/// One name on every shard: an audit row is written in its memory's own
+/// namespace store, and a deployment-wide query merges that one tenant's rows
+/// from each shard its memories live on.
+const AUDIT_TENANT: &str = "audit-tenant";
+
+/// Intern `tenant` in `shard_dir`'s own registry and return the id that shard
+/// allocated it, with the namespace's directories created.
+///
+/// Key material is addressed by the tenant's name, which a shard resolves from
+/// this registry. A namespace with no registry row opens keyless: it refuses
+/// every write and its sealed rows read back blank.
+fn intern_tenant(shard_dir: &std::path::Path, tenant: &str) -> brain_core::NamespaceId {
+    let id = {
+        let shard = brain_metadata::MetadataDb::open(
+            brain_storage::ShardPaths::at(shard_dir).metadata_db(),
+        )
+        .expect("open shard store");
+        let wtxn = shard.write_txn().expect("registry txn");
+        let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, tenant, 1)
+            .expect("intern tenant");
+        wtxn.commit().expect("registry commit");
+        id
+    };
+    let paths =
+        brain_storage::NamespaceCatalog::reconcile(shard_dir, &[(id.raw(), tenant.to_owned())])
+            .expect("catalog")
+            .resolve(id)
+            .expect("namespace address");
+    brain_storage::ensure_namespace_dirs_at(&paths).expect("namespace dirs");
+    id
+}
+
+/// The store that owns `memory`'s rows, with its directory created.
+///
+/// A memory id carries its namespace in the leading four bytes, and every row
+/// about that memory — audit rows included — lives in that namespace's store.
+fn namespace_store_path(shard_dir: &std::path::Path, memory: [u8; 16]) -> std::path::PathBuf {
+    let raw = u32::from_be_bytes([memory[0], memory[1], memory[2], memory[3]]);
+    let namespace = brain_core::NamespaceId::from(raw);
+    let shard = Arc::new(
+        brain_metadata::MetadataDb::open(brain_storage::ShardPaths::at(shard_dir).metadata_db())
+            .expect("open shard metadata"),
+    );
+    let stores = brain_planner::executor::context::NamespaceStores::try_new(shard, shard_dir)
+        .expect("reconcile shard catalog");
+    let paths = stores
+        .catalog()
+        .lookup(namespace)
+        .expect("namespace address");
+    brain_storage::ensure_namespace_dirs_at(&paths).expect("create namespace directories");
+    paths.metadata_db()
+}
+
+/// The memory id attributed to rows seeded on shard `s`, owned by `namespace`.
+///
+/// The leading four bytes are the owning namespace, so a row about this memory
+/// is reachable only from that namespace's store. The shard index sits below
+/// them, which is what makes one tenant's memory on one shard addressable on
+/// its own.
+fn shard_memory_bytes(namespace: brain_core::NamespaceId, s: usize) -> [u8; 16] {
     let mut b = [0xCD; 16];
-    b[0] = (s >> 8) as u8;
-    b[1] = s as u8;
+    b[..4].copy_from_slice(&namespace.raw().to_be_bytes());
+    b[4] = (s >> 8) as u8;
+    b[5] = s as u8;
     b
 }
 
@@ -1049,14 +1776,20 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
         .unwrap()
         .as_nanos() as u64;
 
+    let mut namespaces = Vec::with_capacity(n_shards);
     for s in 0..n_shards {
         let shard_dir = data_dir.path().join(s.to_string());
         std::fs::create_dir_all(&shard_dir).expect("mkdir shard");
-        let mem_bytes = shard_memory_bytes(s);
+        // One tenant, interned in every shard's own registry: a deployment-wide
+        // query merges this tenant's rows from each shard, and each shard's
+        // store needs its own registry row to open keyed.
+        let namespace = intern_tenant(&shard_dir, AUDIT_TENANT);
+        namespaces.push(namespace);
+        let mem_bytes = shard_memory_bytes(namespace, s);
         let memory = brain_core::MemoryId::from_be_bytes(mem_bytes);
 
-        let db =
-            brain_metadata::MetadataDb::open(shard_dir.join("metadata.redb")).expect("open md");
+        let db = brain_metadata::MetadataDb::open(namespace_store_path(&shard_dir, mem_bytes))
+            .expect("open md");
         let wtxn = db.write_txn().expect("wtxn");
         {
             let mut primary = wtxn.open_table(EXTRACTOR_AUDIT_TABLE).unwrap();
@@ -1091,13 +1824,20 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
             let audit_id = brain_core::AuditId::from_bytes([0xB0 + s as u8; 16]);
             let row = ResolutionAudit::new(
                 audit_id,
-                format!("cand-shard{s}"),
                 1,
                 resolution_outcome::TIER_1_EXACT,
                 0.9,
                 base + 1_000 + s as u64,
             );
-            res.insert(&row.audit_id_bytes, &row).unwrap();
+            res.insert(
+                &(
+                    brain_core::NamespaceId::SYSTEM.raw(),
+                    [0u8; 16],
+                    row.audit_id_bytes,
+                ),
+                &row,
+            )
+            .unwrap();
         }
         wtxn.commit().unwrap();
     }
@@ -1105,7 +1845,8 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for s in 0..n_shards {
-        let cfg = ShardSpawnConfig::new(data_dir.path(), stub_dispatcher());
+        let cfg =
+            ShardSpawnConfig::new(data_dir.path(), stub_dispatcher()).with_fixture_key_sources();
         let (h, j) = spawn_shard(s as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(Some(j));
@@ -1126,6 +1867,7 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
         Arc::new(config::Config::for_tests()),
         Arc::new(metrics::request::RequestMetrics::new()),
         auth_store,
+        None,
     ));
     let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), state, signal);
     let bound_admin = admin.bind().await.expect("bind admin");
@@ -1143,7 +1885,7 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
         _data_dir: Some(data_dir),
     };
     let memory_hex = (0..n_shards)
-        .map(|s| hex16(&shard_memory_bytes(s)))
+        .map(|s| hex16(&shard_memory_bytes(namespaces[s], s)))
         .collect();
     (
         bringup,
@@ -1310,15 +2052,6 @@ fn base64_url(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-// ---------------------------------------------------------------------------
-// DELETE /v1/spaces/{id} — cascade delete
-// ---------------------------------------------------------------------------
-
-/// Authed DELETE against a gated `/v1/*` route. Returns (status, body).
-async fn http_delete_authed(addr: SocketAddr, path: &str) -> (u16, String) {
-    http_send(addr, "DELETE", path).await
-}
-
 /// A FULL-permission operator caller scoped to `(namespace, space)`.
 fn full_caller(space: brain_core::SpaceId, namespace: &str) -> RequestCaller {
     RequestCaller::from_scope(
@@ -1365,81 +2098,165 @@ async fn encode_into(shard: &ShardHandle, caller: RequestCaller, text: &str) {
     }
 }
 
-/// Count the active (non-tombstoned) memories a caller can enumerate in its
-/// own `(namespace, space)`.
-async fn count_active_memories(shard: &ShardHandle, caller: RequestCaller) -> usize {
-    let req = WireRequestBody::MemoryList(MemoryListRequest {
-        sort: MemoryListSortWire::Created,
-        dir: MemoryListDirWire::Desc,
-        limit: 100,
-        cursor: Vec::new(),
-        kinds: Vec::new(),
-        include_tombstoned: false,
-        time_axis: MemoryListTimeAxisWire::Created,
-        from_unix_nanos: 0,
-        to_unix_nanos: 0,
-        salience_min: 0.0,
-        salience_max: 1.0,
-        text_contains: String::new(),
-        act_as: None,
-    });
-    match dispatch_single(shard, caller, req).await {
-        WireResponseBody::MemoryList(frame) => frame.items.len(),
-        other => panic!("expected MemoryList response, got {other:?}"),
-    }
-}
+fn record_debug_snapshot_error(history: Arc<RecentErrors>, shard_id: u64) {
+    use tracing::callsite::{DefaultCallsite, Identifier};
+    use tracing::field::FieldSet;
+    use tracing::metadata::Kind;
+    use tracing::{Level, Metadata, Span};
+    use tracing_subscriber::prelude::*;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn space_delete_cascades_content() {
-    let server = start_admin_with_shards(1).await;
-    let namespace = "space-delete-ns";
-    let space = brain_core::SpaceId::new();
-    let caller = full_caller(space, namespace);
-
-    // Seed a couple of memories under the target space.
-    encode_into(&server.handles[0], caller.clone(), "the sky is blue today").await;
-    encode_into(&server.handles[0], caller.clone(), "coffee tastes bitter").await;
-
-    // Pre-condition: the space holds the seeded content.
-    let before = count_active_memories(&server.handles[0], caller.clone()).await;
-    assert_eq!(before, 2, "expected two seeded memories before delete");
-
-    // Cascade-delete the space over the admin plane.
-    let path = format!("/v1/spaces/{space}?namespace={namespace}", space = space.0);
-    let (code, body) = http_delete_authed(server.admin_addr, &path).await;
-    assert_eq!(code, 200, "expected 200; body:\n{body}");
-
-    let report: serde_json::Value = serde_json::from_str(&body).expect("json body");
-    assert_eq!(report["deleted"].as_bool(), Some(true), "body = {body}");
-    assert_eq!(report["shards"].as_u64(), Some(1), "body = {body}");
-    assert_eq!(
-        report["memories_forgotten"].as_u64(),
-        Some(2),
-        "expected both memories forgotten; body = {body}"
+    // Reproduce the executor's shard metadata within this integration crate.
+    static CALLSITE: DefaultCallsite = DefaultCallsite::new(&METADATA);
+    static METADATA: Metadata<'static> = Metadata::new(
+        "shard",
+        "brain_server::shard",
+        Level::INFO,
+        None,
+        None,
+        Some("brain_server::shard"),
+        FieldSet::new(&["shard_id"], Identifier(&CALLSITE)),
+        Kind::SPAN,
     );
 
-    // Post-condition: the cascade emptied the space.
-    let after = count_active_memories(&server.handles[0], caller).await;
-    assert_eq!(after, 0, "space should be empty after cascade delete");
+    let subscriber = tracing_subscriber::registry().with(RecentErrorLayer::new(history));
+    tracing::subscriber::with_default(subscriber, || {
+        CALLSITE.register();
+        Span::new(
+            &METADATA,
+            &METADATA.fields().value_set_all(&[Some(&shard_id)]),
+        )
+        .in_scope(|| {
+            tracing::error!(
+                target: "debug_snapshot_fixture",
+                payload = "dynamic diagnostic payload",
+                "dynamic diagnostic message"
+            );
+        });
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_debug_snapshot_reports_complete_shard_diagnostics() {
+    let recent_errors = Arc::new(RecentErrors::default());
+    recent_errors.configure(2).unwrap();
+    record_debug_snapshot_error(recent_errors.clone(), 1);
+    let server = start_admin_with_diagnostics(
+        2,
+        ShardSpawnConfig::with_fixture_extractor_drain_disabled,
+        Some(recent_errors),
+    )
+    .await;
+
+    let shard0 = "/v1/diagnostics/debug-snapshot?shard=0";
+    let shard1 = "/v1/diagnostics/debug-snapshot?shard=1";
+    assert_eq!(http_get(server.admin_addr, shard0).await.0, 401);
+
+    let caller = full_caller(brain_core::SpaceId::new(), "debug-snapshot-ns");
+    encode_into(&server.handles[1], caller, "Pending derivation").await;
+
+    let (status, body) = http_get_authed(server.admin_addr, shard0).await;
+    assert_eq!(status, 200, "{body}");
+    let empty: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(empty["shard"], 0);
+    assert_eq!(empty["partial"], false);
+    assert_eq!(empty["derivation_queue"]["depth"], 0);
+    assert_eq!(empty["recent_errors"], serde_json::json!([]));
+
+    let (status, body) = http_get_authed(server.admin_addr, shard1).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("dynamic diagnostic"), "{body}");
+    let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(snapshot["shard"], 1);
+    assert_eq!(snapshot["partial"], false);
+    assert!(snapshot.get("deferred").is_none());
+    assert!(snapshot["captured_at_unix"].as_u64().unwrap() > 0);
+    assert_eq!(snapshot["active_tasks"], 0);
+    assert_eq!(snapshot["pending_requests"], 0);
+    assert_eq!(snapshot["derivation_queue"]["depth"], 1);
+    assert!(snapshot["derivation_queue"]["oldest_age_seconds"].is_u64());
+    assert!(snapshot["in_memory_state_summary"]["arena"]["capacity_bytes"].is_u64());
+    assert!(snapshot["workers"]
+        .as_array()
+        .is_some_and(|workers| !workers.is_empty()));
+
+    let errors = snapshot["recent_errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    let error = errors[0].as_object().unwrap();
+    assert_eq!(error.len(), 4);
+    assert_eq!(error["target"], "debug_snapshot_fixture");
+    assert_eq!(error["module_path"], module_path!());
+    assert!(error["line"].as_u64().unwrap() > 0);
+    assert!(error["timestamp_unix_ms"].as_u64().unwrap() > 0);
 
     server.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn space_delete_rejects_malformed_id() {
-    let server = start_admin_with_shards(1).await;
-    let (code, body) =
-        http_delete_authed(server.admin_addr, "/v1/spaces/not-a-uuid?namespace=test").await;
-    assert_eq!(code, 400, "malformed id must 400; body:\n{body}");
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_debug_snapshot_reports_missing_error_history_as_partial() {
+    let server =
+        start_admin_with_shard_config(1, ShardSpawnConfig::with_fixture_extractor_drain_disabled)
+            .await;
+    let caller = full_caller(brain_core::SpaceId::new(), "partial-debug-snapshot-ns");
+    encode_into(&server.handles[0], caller, "Pending derivation").await;
+    let (status, body) =
+        http_get_authed(server.admin_addr, "/v1/diagnostics/debug-snapshot?shard=0").await;
+    assert_eq!(status, 200, "{body}");
+    let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(snapshot["partial"], true);
+    assert_eq!(
+        snapshot.get("recent_errors"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(snapshot["active_tasks"], 0);
+    assert_eq!(snapshot["pending_requests"], 0);
+    assert_eq!(snapshot["derivation_queue"]["depth"], 1);
+    assert!(snapshot["in_memory_state_summary"].is_object());
+    assert!(snapshot["workers"].is_array());
     server.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn space_delete_requires_namespace() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_shard_routes_are_read_only() {
     let server = start_admin_with_shards(1).await;
-    let space = brain_core::SpaceId::new();
-    let path = format!("/v1/spaces/{space}", space = space.0);
-    let (code, body) = http_delete_authed(server.admin_addr, &path).await;
-    assert_eq!(code, 400, "missing namespace must 400; body:\n{body}");
+    let addr = server.admin_addr;
+    let path = "/v1/shards";
+
+    let (code, headers, body) = http_request(addr, "POST", path).await;
+    assert_eq!(code, 405, "{body}");
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("allow: GET")),
+        "{headers}"
+    );
+
+    let (code, body) = http_send(addr, "DELETE", "/v1/shards/0").await;
+    assert_eq!(code, 404, "{body}");
+
+    assert_eq!(http_get(addr, path).await.0, 401);
+    let (code, body) = http_get_authed(addr, path).await;
+    assert_eq!(code, 200, "{body}");
+    let catalog: serde_json::Value = serde_json::from_str(&body).expect("shard catalog JSON");
+    assert_eq!(
+        catalog,
+        serde_json::json!({"shards": [{"index": 0, "shard_id": 0}]})
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_space_routes_are_absent() {
+    let server = start_admin_only().await;
+    let space_path = "/v1/spaces/00000000-0000-0000-0000-000000000001";
+    // A registered DELETE would reject the missing namespace with 400.
+    for (method, path) in [
+        ("GET", "/v1/spaces"),
+        ("GET", space_path),
+        ("DELETE", space_path),
+    ] {
+        let (code, body) = http_send(server.admin_addr, method, path).await;
+        assert_eq!(code, 404, "{method} {path} must return 404; body:\n{body}");
+    }
     server.stop().await;
 }

@@ -5,7 +5,7 @@ state, increments the namespace's version when something changes,
 persists the parsed document, and exposes the active version for
 downstream validation. Also covers the destructive `SCHEMA_REPLACE`
 opcode (§9 below). **Migration plan computation is explicitly out of
-scope for v1** — see [§07](../00_overview/04_open_questions_archive.md) Q3.
+scope for v1.**
 
 Cross-references:
 - [`./04_namespaces.md`](./04_namespaces.md) §4 — per-namespace
@@ -35,9 +35,9 @@ SCHEMA_UPLOAD(text or programmatic) →
         new_version = current + 1
         write SCHEMA_VERSIONS_TABLE row (namespace, new_version)
         write SCHEMA_ACTIVE_VERSIONS_TABLE (namespace -> new_version)
-        write / adopt entity_type / predicate / relation_type rows
-          for new + changed definitions (delegates to the existing
-          17.3 / 18.3 intern paths)
+        write / adopt entity_type / kind / predicate / relation_type /
+          extractor rows for new definitions, through the same intern
+          paths the system-schema seed uses
         commit
     emit SchemaUpdated event
     return new_version
@@ -79,14 +79,22 @@ rejects; never half-merges.
 | Predicate | `kind_constraint`, `object_type_constraint_byte`, `description`, `is_stateful` |
 | Relation type | `cardinality`, `is_symmetric`, `description` (`from` / `to` entity-type ids re-resolve at apply time; divergent type names trip there) |
 | Extractor | `kind` byte (pattern / classifier / llm); the encoded `ExtractorDef` blob is compared at apply time |
-| Entity type | the stored `schema_blob` (empty in v1, so the check is "no prior non-empty blob"). Entity types are global — see §1c |
+| Entity type | the stored `schema_blob` (empty in v1, so the check is "no prior non-empty blob"). Scoped like every other declaration — see §1c |
 
 ### Idempotent re-upload
 
-If every item classifies as **Match** and the namespace already
-has an active version, `SCHEMA_UPLOAD` returns the current version
-without bumping. Operators can safely re-apply the same DSL after
-a deployment without producing a new version row.
+An upload is a no-op only when **both** halves of the test pass: every item
+classifies as **Match**, *and* the scope's stored source already carries the
+document. Then `SCHEMA_UPLOAD` returns the current version without bumping, so
+operators can safely re-apply the same DSL after a deployment without
+producing a new version row.
+
+The second half is load-bearing. `all_idempotent` is judged against the
+interned definition rows alone, and `SCHEMA_DROP` (§9a) narrows the stored
+source without touching every row the dropped item shared a registry with.
+Without the source test, re-uploading the full schema over a narrowed source
+classified as idempotent and was skipped, so the source stayed narrowed
+forever.
 
 ### Adoption of implicit definitions
 
@@ -100,9 +108,10 @@ for the open-vocabulary writes that landed before the schema. See
 
 ## 1b. `SchemaConflict` error shape
 
-The wire-level conflict error carries enough detail for an
-operator to fix the offending declaration without inspecting
-storage:
+The conflict carries enough detail for an operator to fix the offending
+declaration without inspecting storage. It is a server-side error variant, not
+a wire code of its own: it reaches the client as `InvalidArgument` (0x0040)
+with these parts in the message.
 
 ```rust
 SchemaConflict {
@@ -117,25 +126,26 @@ SchemaConflict {
 ```
 
 A conflict aborts the upload before any writer txn opens; nothing
-commits.
+commits. The first conflicting declaration wins — classification stops there
+rather than accumulating every conflict in the document.
 
-## 1c. Entity-type scope in v1
+## 1c. Entity-type scope
 
-Entity types are **global** in the v1 storage model — they live
-in a single shard-wide table without a namespace key. Two
-consequences flow from this:
+Entity types are scoped exactly as every other declaration is: the
+registry index `entity_types_by_scope` is keyed
+`(namespace_id, space, name)`, and lookup walks
+`(ns, space) → (ns, base) → (SYSTEM, base)`, narrowest first.
 
-- A user upload to namespace `acme` that declares an entity type
-  `Person` shares the same row as a later upload to namespace
-  `crm` declaring `Person`. The merge predicate is "is there an
-  existing row with this name?", not "is there an existing row
-  with this name in this namespace?".
-- `SCHEMA_REPLACE` (§9) does **not** drop entity types. Dropping
-  them would race with rows in other namespaces that reference
-  the same shared type.
-
-This is a documented v1 limitation; namespacing entity types is
-tracked in [`./04_namespaces.md`](./04_namespaces.md) §8.
+- A user upload to namespace `acme` declaring `Person` gets its own
+  row, independent of a later `crm` upload declaring the same name.
+  The merge predicate is "is there an existing row with this name
+  **in this scope**?". The built-ins (`Person`, `Organization`, …)
+  live under the system namespace at the base, so every scope still
+  resolves them.
+- `SCHEMA_REPLACE` (§9) and `SCHEMA_DROP` (§9a) do **not** remove
+  entity types: entity types have no tombstone path, and their
+  interned ids are referenced by live entity rows, so dropping one
+  would orphan them.
 
 ## 2. The redb rows
 
@@ -143,38 +153,45 @@ tracked in [`./04_namespaces.md`](./04_namespaces.md) §8.
 
 ```rust
 pub const SCHEMA_VERSIONS_TABLE:
-    TableDefinition<'static, (&str, u32), SchemaVersionRow>;
+    TableDefinition<'static, (&str, [u8; 16], u32), SchemaVersionRow>;
 
 pub struct SchemaVersionRow {
     pub namespace: String,
     pub version: u32,
     pub uploaded_at_unix_nanos: u64,
-    pub source: Vec<u8>,                  // rkyv-archived AST blob
+    pub source: Vec<u8>,                  // serde_json::to_vec(&Schema)
     pub source_text: Option<String>,      // original DSL text if uploaded as such
     pub validator_version: u32,           // bump when validator changes shape
 }
 ```
 
-The `source` field carries the **parsed** AST — readers
-deserialise to `Schema` via the same rkyv path used by other rows.
-`source_text` is verbatim DSL source for round-trips back through
-the validator (e.g., re-validate under a newer validator version).
+The `source` field carries the **parsed** AST as JSON
+(`serde_json::to_vec(&Schema)`); only the row envelope is rkyv, and the field is
+opaque bytes to redb. `source_text` is verbatim DSL source for round-trips back
+through the validator (e.g., re-validate under a newer validator version).
+
+The row carries no `space` field: the scope the document was uploaded at lives
+in the key, which is what keeps two spaces from overwriting each other's
+active pointer while their registries stay correctly separate.
+`VALIDATOR_VERSION` is 1.
 
 ### 2.2 `SCHEMA_ACTIVE_VERSIONS_TABLE`
 
 ```rust
 pub const SCHEMA_ACTIVE_VERSIONS_TABLE:
-    TableDefinition<'static, &str, u32>;
+    TableDefinition<'static, (&str, [u8; 16]), u32>;
 ```
 
-Single-row-per-namespace lookup. `schema_active(rtxn, ns)` reads
-this directly; no scan.
+Single-row-per-scope lookup, keyed `(namespace, space_id)`. The all-zero
+`space_id` is the namespace base; a non-zero space is an overlay with its own
+version counter, so a space's first upload is version 1 even when the base is
+at 7. `schema_active(rtxn, ns, space)` reads this directly; no scan.
 
 ### 2.3 Existing rows carry `schema_version`
 
 `EntityMetadata`, `PredicateDefinition`, `RelationTypeDefinition`,
-`StatementMetadata`, `RelationMetadata` already carry a
-`schema_version: u32` field from prior phases. The
+`StatementMetadata` and `RelationMetadata` each carry a
+`schema_version: u32`. The
 `schema_upload` path stamps newly-interned definitions with the
 **new** version; pre-existing definitions retain their original
 version (the field reflects "the version that first registered
@@ -212,7 +229,7 @@ When migration-plan computation lands, each per-type difference between the old 
 
 Default is `re-extract`. This vocabulary is documented here as the target shape; the v1 implementation only ships the flagging sweep (§3.5) — picking and executing an action against flagged rows is a v1.1+ admin tool.
 
-Embedding-model evolution (when the operator swaps in new BGE weights) is a separate concern — see [`../07_embedding/06_migration.md`](../07_embedding/06_migration.md) for the `ADMIN_MIGRATE_EMBEDDINGS` flow.
+Embedding-model evolution (when the operator swaps in new BGE weights) is a separate concern — see [`../07_embedding/06_migration.md`](../07_embedding/06_migration.md) for the migration flow — which is specified and **not built**.
 
 ### 3.5 Adoption of implicit definitions + flagging sweep
 
@@ -279,7 +296,23 @@ bump the version counter; doesn't write any rows.
 
 If validation succeeds, returns the would-be next version number
 (`current + 1`) so the caller can reason about what `SCHEMA_UPLOAD`
-would assign. If validation fails, returns the error list.
+would assign. If validation fails, returns the error list with
+`would_be_version = 0`.
+
+It predicts the real upload rather than validating in a vacuum. It binds to the
+caller's own namespace before touching persisted state; it resolves the
+declaration space the same way an upload would; it resolves type references
+against that scope's already-declared types (so an incremental document is not
+refused for a type the server has); and it applies the same merged-source cap,
+under the same "a covered document grows nothing" guard. A dry run therefore
+never reports a document the upload would reject.
+
+`SCHEMA_UPLOAD` carries its own `dry_run` flag with the same effect, and that
+path additionally runs the merge classification first — a dry run that returned
+before classifying would report a conflicting document as an accepted next
+version. The flag differs from this opcode in one respect: an all-idempotent
+document reports the *current* version through `dry_run`, where
+`SCHEMA_VALIDATE` reports `current + 1`.
 
 ## 6. Canonical form
 
@@ -293,17 +326,21 @@ A round-trip `validate(parse(source_text)) == validate(parse(source_text'))`
 holds when the two texts only differ in whitespace / comments /
 trailing-comma punctuation.
 
-The `schema_upload` path **doesn't** dedupe — two consecutive
-uploads of structurally-identical schemas bump the version
-counter twice. A "no-op upload" suppression flag may be added
-if this becomes load-bearing.
+Two consecutive uploads of an identical document do **not** bump the version
+twice: the second is classified a no-op and returns the current version
+unchanged, under the two-part test in §1a. What is not deduped is two
+*different* source texts that parse to the same AST — the source test compares
+what the stored source declares, not its bytes, so a reformatted re-upload of
+an already-covered document is still a no-op, while a document adding anything
+bumps.
 
 ## 7. Wire surface
 
 Per [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md):
 
-- `SCHEMA_UPLOAD` (`0x0120`): additive-merge upload; returns new
-  version or `SchemaConflict` / validation errors.
+- `SCHEMA_UPLOAD` (`0x0120`): additive-merge upload; returns the new version,
+  or validation errors in the response body, or `InvalidArgument` carrying a
+  merge conflict.
 - `SCHEMA_GET` (`0x0121`): `(namespace, version)` → full
   `SchemaView` (parsed + canonical text).
 - `SCHEMA_LIST` (`0x0122`): `namespace` → version history (newest
@@ -317,7 +354,7 @@ Per [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed
 
 This section verifies:
 
-- First upload to a fresh namespace → version 1.
+- First upload to a fresh scope (namespace base, or a space overlay) → version 1.
 - Second upload → version 2.
 - Upload that fails validation → no version bump.
 - Active version persists across reopen.
@@ -358,8 +395,8 @@ What is **not** dropped:
   interned by prior `STATEMENT_CREATE` / `RELATION_CREATE` with
   origin `ImplicitFromWrite` stay put — they are not part of the
   declared vocabulary.
-- **Entity types.** They are global in v1 (see §1c). Dropping them
-  would race with rows in other namespaces.
+- **Entity types.** They have no drop path (see §1c). Dropping one
+  would orphan the live entity rows holding its interned id.
 - **Existing statements / relations rows.** Rows that referenced a
   now-dropped predicate / relation_type remain in storage. Reads
   still return them; the post-upload flag sweep (§3.5) marks them
@@ -397,8 +434,8 @@ Parse / validate errors ride in `validation_errors` (mirroring the
 
 Where `SCHEMA_REPLACE` wipes a namespace's whole declared vocabulary,
 `SCHEMA_DROP` (`0x0125`) removes exactly **one** declared item — a predicate
-or a relation_type — and re-versions the narrowed document. Entity types are
-global (§1c) and never dropped.
+or a relation_type — and re-versions the narrowed document. Entity types have
+no drop path (§1c) and are never removed.
 
 ### Semantics
 
@@ -416,6 +453,28 @@ global (§1c) and never dropped.
    (the removed item is dropped so the re-apply can't re-create it), re-validate,
    and upload it as a new version — then a post-commit `OUTSIDE_ACTIVE_SCHEMA`
    flag sweep re-marks statements on the dropped declaration stale.
+5. **Re-validation failure is a refusal, not a fault.** Dropping a predicate
+   that a relation type still references leaves the narrowed document invalid.
+   That answers `dropped = false` with the validator's findings in
+   `validation_errors` — the same shape the not-declared case uses — and
+   mutates nothing. It is emphatically **not** an internal error: the caller's
+   request caused it, and the response field exists to carry the reasons. A
+   generic engine fault here sends whoever debugs it hunting a fault that is
+   not there, with the real message reachable only in the server's log.
+
+### Re-validating a narrowed document
+
+Re-validation runs against the narrowed document plus the entity types the
+scope resolves, not against the namespace's own declarations alone. Entity
+types survive a drop (§1c), so a narrowed document that still references `Person` is valid
+even though its own text never declares it. Validating the narrowed document in
+isolation reports every shared type as an unresolved reference and refuses a
+drop that was perfectly legal.
+
+Span information is honestly absent for a narrowed document: there is no source
+text the removed item was cut from, so the re-validated errors carry zeroed
+line/column/length rather than positions pointing into a document that no longer
+exists.
 
 ### Durability + idempotency
 
@@ -438,14 +497,11 @@ SchemaDropResponse {
     target_name:      String,
     dropped:          bool,  // false = nothing to drop (idempotent no-op)
     live_rows:        u32,   // orphaned rows the drop left, when forced
-    validation_errors: Vec<SchemaValidationErrorWire>,
+    validation_errors: Vec<SchemaValidationErrorWire>,  // populated when re-validation refused the drop
 }
 ```
 
-## 10. Open questions
-
-See [`.../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md). Notably:
-
-- Q3 — Migration plan computation (deferred).
-- Q9 — Schema deletion / rollback.
-- Q10 — Validator-version evolution.
+`validation_errors` is populated on exactly one path — a drop that would leave
+the document invalid — and empty on every other outcome. Each error carries a
+stable `code` alongside its human `message`, so a client branches on the code
+rather than on prose.

@@ -1,32 +1,46 @@
 //! Per-shard slot allocator.
 //!
-//! Owns the free list and the "next fresh slot" pointer. Together with
-//! `ArenaFile`, it decides which slot the next ENCODE writes into and
-//! which slots become reusable after FORGET + reclaim.
+//! Owns the free list and the "next fresh slot" pointer over an
+//! `ArenaFile`: which slot indices the arena accounts for, and which are
+//! reusable.
 //!
-//! ## Version bump location
+//! [`SlotAllocator::rebuild_from_arena`] is the live entry point — boot and
+//! recovery call it to derive allocator state from the slots on disk.
+//! [`SlotAllocator::alloc`] and [`SlotAllocator::free`] have no production
+//! call site, so the allocator never advances during normal operation and
+//! reports zero slots used.
 //!
-//! `slot_version_new = current_version + 1` — the version increment lives
-//! at *alloc* time, not at free time. Concretely:
+//! ## This allocator does not mint memory ids
 //!
-//! - `alloc(arena)` reads `arena.slot[idx].metadata.slot_version`, returns
-//!   `current + 1` as the new version. The encoder is responsible for
-//!   writing that new version into the slot's metadata along with the
-//!   vector and other fields.
-//! - `free(arena, idx)` clears the slot's flags and pushes onto the free
-//!   list; it does *not* touch the version.
+//! A memory's slot comes from the store's persisted arena-slot cursor and
+//! its version from the store's persisted slot-version table, both held in
+//! redb. The cursor moves only forward, so a slot index is assigned once
+//! over the life of the store across every tenant it serves, and a
+//! reclaimed index is never handed back. redb is the sole authority on
+//! which `(slot, version)` pairs name a memory.
 //!
-//! Consequence: if an encoder crashes between `alloc` and the WAL fsync,
-//! the on-disk version is still the pre-alloc value. The next `alloc`
-//! returns the same `(idx, version)` pair, producing the same MemoryId —
-//! no silent version skip.
+//! The arena is a derived image of that set: slot contents are
+//! materialized only by WAL replay, from the memory id each replayed
+//! record already carries. The arena's own flags and versions name no
+//! memory.
 //!
-//! ## PENDING_WRITE flag
+//! The `(slot, version)` pair [`SlotAllocator::alloc`] returns is a claim
+//! on arena space, not an identifier, and it is not unique over the
+//! store's history. `alloc` derives the version from the slot's on-disk
+//! metadata and leaves writing it to the caller, so a slot whose contents
+//! no replay has materialized still carries its pre-claim version and the
+//! next claim on it returns an identical pair. Minting a memory id from
+//! this allocator would hand a second memory the id a live redb row
+//! already holds.
 //!
-//! The allocated slot is marked as 'pending-write' (flags bit 2) before
-//! any data is written. `alloc` sets this on disk so a crashed encode is
-//! detectable on the next startup (recovery treats slots with
-//! `PENDING_WRITE` as free).
+//! ## Slot flags
+//!
+//! `OCCUPIED` marks a slot whose contents WAL replay has materialized.
+//! `PENDING_WRITE` marks a slot `alloc` has claimed and no replay has
+//! filled. [`SlotAllocator::rebuild_from_arena`] reads both: a claimed
+//! slot sits below the fresh boundary, so a fresh claim never lands on it,
+//! and it is reusable, so arena space is not lost to a claim whose
+//! contents never arrive.
 
 use crate::arena::file::ArenaFile;
 use crate::arena::slot::flags;
@@ -86,20 +100,21 @@ impl SlotAllocator {
         }
     }
 
-    /// Rebuild the allocator state by scanning the arena's slot metadata
+    /// Rebuild the allocator state by scanning the arena's slot metadata —
     /// O(capacity). Used on reopen and recovery.
     ///
     /// Two-pass classifier:
     ///
-    /// 1. Find `next_fresh` = `last_used_idx + 1`, where a slot counts as
-    ///    "used" if any of `OCCUPIED`, `PENDING_WRITE`, or `slot_version > 0`
-    ///    is true. (`slot_version > 0` covers freed-after-reuse slots; the
-    ///    free-list must include them so they get reused before the
-    ///    capacity is exhausted.)
-    /// 2. Add every non-`OCCUPIED` slot in `[0, next_fresh)` to the free
-    ///    list — including any never-used slots that happen to sit below
-    ///    the highest used index. Without this, those slots would be
-    ///    permanently lost.
+    /// 1. The fresh boundary `next_fresh` sits one slot past the highest
+    ///    slot the arena accounts for. `OCCUPIED`, `PENDING_WRITE`, and a
+    ///    non-zero `slot_version` each account for a slot. Slots at and
+    ///    above the boundary are zeroed, so a fresh claim lands on no slot
+    ///    that is already claimed or materialized.
+    /// 2. Every slot below the boundary whose contents are not
+    ///    materialized — no `OCCUPIED` — is reusable and joins the free
+    ///    list. Without this, space claimed by contents that never arrive,
+    ///    and space skipped below the boundary, is lost for the life of the
+    ///    store.
     pub fn rebuild_from_arena(arena: &ArenaFile) -> Self {
         let capacity = arena.capacity_slots();
 
@@ -150,14 +165,16 @@ impl SlotAllocator {
         self.next_fresh - self.free_list.len() as u64
     }
 
-    /// Allocate a slot for a new ENCODE.
+    /// Claim arena space for a slot's contents.
     ///
-    /// Returns `(slot_idx, new_version)`. The caller is responsible for
-    /// writing `slot.metadata.slot_version = new_version` along with the
-    /// vector, setting `OCCUPIED`, clearing `PENDING_WRITE`, and refreshing
-    /// the CRC.
+    /// Returns `(slot_idx, new_version)` and marks the slot
+    /// `PENDING_WRITE`. The caller writes `slot.metadata.slot_version =
+    /// new_version`, sets `OCCUPIED`, clears
+    /// `PENDING_WRITE`, and refreshes the CRC.
     ///
-    /// Sets `PENDING_WRITE` on the slot before returning.
+    /// The returned pair names arena space, never a memory. A claim whose
+    /// contents never arrive is reissued unchanged, so a memory id minted
+    /// from this pair would duplicate one a live redb row holds.
     pub fn alloc(&mut self, arena: &mut ArenaFile) -> Result<(u64, SlotVersion), AllocError> {
         // 1. Pick a slot.
         let idx = if let Some(idx) = self.free_list.pop() {
@@ -184,8 +201,12 @@ impl SlotAllocator {
             None => return Err(AllocError::SlotRetired { idx }),
         };
 
-        // 3. Set PENDING_WRITE on disk. Encoder will clear
-        //    it (and set OCCUPIED) when the slot's data is fully written.
+        // 3. Mark the slot pending-write on disk, so a crash before the
+        //    slot's bytes are durable leaves it detectable as reclaimable
+        //    rather than indistinguishable from a committed slot. The slot
+        //    reaches OCCUPIED when WAL recovery materializes its bytes
+        //    (`recovery::write_encoded_slot`), the only path that writes
+        //    arena slot contents.
         let s = arena.slot_mut(idx);
         s.set_flag(flags::PENDING_WRITE, true);
         s.refresh_crc();
@@ -197,9 +218,8 @@ impl SlotAllocator {
     /// reclaim, both bits become 0) and pushes the slot onto the free
     /// list. Does *not* bump the version — alloc does that.
     ///
-    /// The vector bytes are *not* zeroed here. Hard-forget (which zeros
-    /// the vector and sets the HARD_FORGOTTEN flag) is the caller's
-    /// concern; this method only reclaims the slot for reuse.
+    /// Hard-forget and sealed payload removal are the caller's concern;
+    /// this method only reclaims arena bookkeeping space for reuse.
     pub fn free(&mut self, arena: &mut ArenaFile, idx: u64) -> Result<(), FreeError> {
         if idx >= self.capacity {
             return Err(FreeError::OutOfRange {
@@ -375,6 +395,136 @@ mod tests {
         // free list so they aren't permanently lost.
         assert_eq!(alloc.free_count(), 3);
         assert!(invariant_holds(&alloc));
+    }
+
+    // ----- A claim is not an identifier ----------------------------------
+
+    /// A claim whose contents no replay materialized carries its pre-claim
+    /// version, so the next claim on that slot is the identical pair. The
+    /// store's persisted slot cursor and slot-version table are the only
+    /// source of a memory id; an id minted from this pair would duplicate
+    /// one a live redb row holds.
+    #[test]
+    fn an_unmaterialized_claim_is_reissued_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, 4);
+
+        let mut before = SlotAllocator::empty(arena.capacity_slots());
+        let claim = before.alloc(&mut arena).unwrap();
+        assert_eq!(claim, (0, 1));
+        assert!(arena.slot(0).is_pending_write());
+        assert!(!arena.slot(0).is_occupied());
+
+        // Reopen with the slot's contents never materialized.
+        let mut after = SlotAllocator::rebuild_from_arena(&arena);
+        assert_eq!(
+            after.next_fresh(),
+            1,
+            "a claimed slot is accounted for below the fresh boundary"
+        );
+        assert_eq!(
+            after.free_count(),
+            1,
+            "a claim whose contents never arrive is reusable space"
+        );
+
+        assert_eq!(
+            after.alloc(&mut arena).unwrap(),
+            claim,
+            "the pair repeats, so it cannot name a memory"
+        );
+    }
+
+    /// A slot holding materialized contents is accounted for and never
+    /// reusable: the allocator refuses to claim space that holds a
+    /// memory's embedding.
+    #[test]
+    fn a_materialized_slot_is_never_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, 4);
+        {
+            let s = arena.slot_mut(2);
+            s.metadata.slot_version = 1;
+            s.metadata.flags = flags::OCCUPIED;
+            s.refresh_crc();
+        }
+
+        let mut alloc = SlotAllocator::rebuild_from_arena(&arena);
+        let claimed: Vec<u64> =
+            std::iter::from_fn(|| alloc.alloc(&mut arena).ok().map(|(idx, _)| idx)).collect();
+
+        assert!(
+            !claimed.is_empty(),
+            "the arena has reusable space below the boundary"
+        );
+        assert!(
+            !claimed.contains(&2),
+            "claimed the materialized slot: {claimed:?}"
+        );
+        assert!(arena.slot(2).is_occupied());
+        assert_eq!(arena.slot(2).metadata.slot_version, 1);
+    }
+
+    /// Materialized contents outrank the free list: space the allocator
+    /// offers as reusable but which holds a memory's embedding is refused,
+    /// never handed out.
+    #[test]
+    fn a_stale_free_list_entry_holding_contents_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, 4);
+        {
+            let s = arena.slot_mut(1);
+            s.metadata.slot_version = 1;
+            s.metadata.flags = flags::OCCUPIED;
+            s.refresh_crc();
+        }
+
+        let mut alloc = SlotAllocator::rebuild_from_arena(&arena);
+        assert_eq!(
+            alloc.free_count(),
+            1,
+            "slot 0 is reusable space below the boundary"
+        );
+
+        // Contents reach the slot the free list offers.
+        {
+            let s = arena.slot_mut(0);
+            s.metadata.slot_version = 4;
+            s.metadata.flags = flags::OCCUPIED;
+            s.refresh_crc();
+        }
+
+        assert_eq!(
+            alloc.alloc(&mut arena).unwrap_err(),
+            AllocError::FreeListSlotOccupied { idx: 0 }
+        );
+        assert_eq!(arena.slot(0).metadata.slot_version, 4);
+        assert!(arena.slot(0).is_occupied());
+    }
+
+    /// A slot whose contents were released stays accounted for: its
+    /// version records what the slot has already issued, so the fresh
+    /// boundary stays above it and reclaiming the space advances past that
+    /// version rather than repeating it.
+    #[test]
+    fn a_released_slot_stays_below_the_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, 8);
+        {
+            let s = arena.slot_mut(5);
+            s.metadata.slot_version = 3;
+            s.metadata.flags = 0;
+            s.refresh_crc();
+        }
+
+        let mut alloc = SlotAllocator::rebuild_from_arena(&arena);
+        assert_eq!(
+            alloc.next_fresh(),
+            6,
+            "the boundary stays above a slot that has issued a version"
+        );
+        assert_eq!(alloc.free_count(), 6);
+        assert_eq!(alloc.alloc(&mut arena).unwrap(), (5, 4));
     }
 
     // ----- Alloc ---------------------------------------------------------

@@ -13,9 +13,10 @@ use pest::Parser as _;
 use crate::schema::ast::{
     AttrType, AttributeDecl, CacheConfig, CardinalityAst, ConditionExpr, ConditionOp,
     ConditionValue, CostExpr, CostUnit, DurationAst, DurationUnit, EntityTypeDef, ExtractorDef,
-    ExtractorField, ExtractorKindAst, ExtractorTarget, KindCardinalityAst, KindDef, LiteralValue,
-    ObjectKindAst, ObjectTypeDecl, PredicateDef, RelationTypeDef, ResolverConfig, Schema,
-    SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst, TriggerExpr,
+    ExtractorField, ExtractorKindAst, ExtractorTarget, HierarchyTierAst, KindCardinalityAst,
+    KindDef, LiteralValue, ObjectKindAst, ObjectTypeDecl, PredicateDef, RelationTypeDef,
+    ResolverConfig, Schema, SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst,
+    TriggerExpr,
 };
 use crate::schema::parse_error::ParseError;
 
@@ -422,6 +423,7 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
     let mut subject: Option<SubjectTypeDecl> = None;
     let mut object: Option<ObjectTypeDecl> = None;
     let mut stateful: Option<bool> = None;
+    let mut volatile = false;
     let mut description: Option<String> = None;
     let mut retention: Option<DurationAst> = None;
 
@@ -455,6 +457,13 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
                     .find(|p| p.as_rule() == Rule::bool_literal)
                     .expect("stateful field always has bool_literal child");
                 stateful = Some(b.as_str() == "true");
+            }
+            Rule::predicate_volatile_field => {
+                let b = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::bool_literal)
+                    .expect("volatile field always has bool_literal child");
+                volatile = b.as_str() == "true";
             }
             Rule::predicate_description_field => {
                 let s = child
@@ -491,6 +500,7 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
         subject,
         object,
         stateful,
+        volatile,
         description,
         retention,
     })
@@ -667,6 +677,7 @@ fn parse_relation_type_def(pair: Pair<'_, Rule>) -> Result<RelationTypeDef, Pars
         to_type: String::new(),
         cardinality: CardinalityAst::ManyToMany,
         symmetric: false,
+        hierarchy: None,
         properties: Vec::new(),
         description: None,
     };
@@ -707,6 +718,13 @@ fn parse_relation_type_def(pair: Pair<'_, Rule>) -> Result<RelationTypeDef, Pars
                     .find(|p| p.as_rule() == Rule::bool_literal)
                     .expect("symmetric field has bool_literal");
                 def.symmetric = b.as_str() == "true";
+            }
+            Rule::relation_hierarchy_field => {
+                let d = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::hierarchy_decl)
+                    .expect("hierarchy field has hierarchy_decl");
+                def.hierarchy = parse_hierarchy_decl(d.as_str());
             }
             Rule::relation_properties_block => {
                 for attr in child.into_inner() {
@@ -753,6 +771,20 @@ fn parse_cardinality(s: &str) -> CardinalityAst {
         "many-to-one" => CardinalityAst::ManyToOne,
         "many-to-many" => CardinalityAst::ManyToMany,
         other => unreachable!("cardinality produced {other:?}"),
+    }
+}
+
+/// `hierarchy: false` is the explicit spelling of "not a hierarchy" and
+/// yields `None`. The two tiers the architecture forbids parse to `Some` so
+/// the validator refuses them by name.
+fn parse_hierarchy_decl(s: &str) -> Option<HierarchyTierAst> {
+    match s {
+        "false" => None,
+        "reported" => Some(HierarchyTierAst::Reported),
+        "observed" => Some(HierarchyTierAst::Observed),
+        "asserted" => Some(HierarchyTierAst::Asserted),
+        "curated" => Some(HierarchyTierAst::Curated),
+        other => unreachable!("hierarchy_decl produced {other:?}"),
     }
 }
 

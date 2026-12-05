@@ -22,45 +22,42 @@ use crate::plan::FilterRule;
 // Per-op coefficients (table). All in milliseconds.
 // ---------------------------------------------------------------------------
 
-pub(crate) const EMBED_CACHE_HIT_MS: f32 = 0.005;
+const EMBED_CACHE_HIT_MS: f32 = 0.005;
 /// Mid of the 5–10 ms range.
-pub(crate) const EMBED_CACHE_MISS_MS: f32 = 7.5;
-pub(crate) const ANN_SEARCH_BASELINE_MS: f32 = 0.05;
-pub(crate) const ANN_SEARCH_PER_EF_LOGN_MS: f32 = 0.001;
-pub(crate) const METADATA_POINT_LOOKUP_MS: f32 = 0.005;
+const EMBED_CACHE_MISS_MS: f32 = 7.5;
+const ANN_SEARCH_BASELINE_MS: f32 = 0.05;
+const ANN_SEARCH_PER_EF_LOGN_MS: f32 = 0.001;
+const METADATA_POINT_LOOKUP_MS: f32 = 0.005;
 /// 30–50 µs per 100 rows ⇒ ≈ 0.4 µs / row.
-pub(crate) const METADATA_RANGE_SCAN_PER_ROW_MS: f32 = 0.0004;
-pub(crate) const WAL_FSYNC_GROUP_MS: f32 = 0.3;
-pub(crate) const ARENA_IO_MS: f32 = 0.001;
+const METADATA_RANGE_SCAN_PER_ROW_MS: f32 = 0.0004;
+const WAL_FSYNC_GROUP_MS: f32 = 0.3;
+const ARENA_IO_MS: f32 = 0.001;
 /// Mid of the 0.5–2 ms range.
-pub(crate) const HNSW_INSERT_MS: f32 = 1.25;
-/// Reserved for cross-shard cost; unused at v1.
-#[allow(dead_code)]
-pub(crate) const NETWORK_INTRA_SHARD_MS: f32 = 0.1;
+const HNSW_INSERT_MS: f32 = 1.25;
 
 // Encode phase coefficients from the latency table.
-pub(crate) const ENCODE_IDEMPOTENCY_MS: f32 = 0.0075; // 5–10 µs mid
-pub(crate) const ENCODE_CONTEXT_RESOLVE_MS: f32 = 0.005;
-pub(crate) const ENCODE_SLOT_ALLOC_MS: f32 = 0.001;
-pub(crate) const ENCODE_METADATA_WRITE_MS: f32 = 0.5;
-pub(crate) const ENCODE_PER_EDGE_MS: f32 = 0.05;
-pub(crate) const ENCODE_RESPONSE_MS: f32 = 0.05;
+const ENCODE_IDEMPOTENCY_MS: f32 = 0.0075; // 5–10 µs mid
+const ENCODE_CONTEXT_RESOLVE_MS: f32 = 0.005;
+const ENCODE_SLOT_ALLOC_MS: f32 = 0.001;
+const ENCODE_METADATA_WRITE_MS: f32 = 0.5;
+const ENCODE_PER_EDGE_MS: f32 = 0.05;
+const ENCODE_RESPONSE_MS: f32 = 0.05;
 
 // Cross-shard overhead.
-pub(crate) const CROSS_SHARD_MERGE_MS: f32 = 0.05;
-pub(crate) const CROSS_SHARD_PER_SHARD_SERIALISATION_MS: f32 = 0.1;
+const CROSS_SHARD_MERGE_MS: f32 = 0.05;
+const CROSS_SHARD_PER_SHARD_SERIALISATION_MS: f32 = 0.1;
 
 // REASON's VSA analogical-fit nudge (`executor::analogical`). Per
 // Order-of-magnitude estimate: ~10 µs for the bind/unbind
 // pair that builds a triple's HRR vector, plus ~5 ms for the
 // `Codebook::cleanup` argmax cosine-rank over the call's filler
 // vocabulary. One lookup per surviving evidence item.
-pub(crate) const ANALOGICAL_BIND_UNBIND_MS: f32 = 0.01;
-pub(crate) const ANALOGICAL_COSINE_RANK_MS: f32 = 5.0;
+const ANALOGICAL_BIND_UNBIND_MS: f32 = 0.01;
+const ANALOGICAL_COSINE_RANK_MS: f32 = 5.0;
 
 // Budget thresholds.
 /// Above this, the planner logs a `tracing::warn!`.
-pub(crate) const BUDGET_WARN_MS: f32 = 100.0;
+const BUDGET_WARN_MS: f32 = 100.0;
 
 // Selectivity floor — `over_factor` needs a non-zero divisor.
 const SELECTIVITY_FLOOR: f32 = 1e-3;
@@ -101,6 +98,7 @@ pub fn metadata_point_lookup_cost() -> f32 {
     METADATA_POINT_LOOKUP_MS
 }
 
+/// No caller: no planner charges a metadata range scan.
 #[must_use]
 pub fn metadata_range_scan_cost(rows: usize) -> f32 {
     #[allow(clippy::cast_precision_loss)]
@@ -113,6 +111,9 @@ pub fn wal_append_fsync_cost() -> f32 {
     WAL_FSYNC_GROUP_MS
 }
 
+/// One arena slot write. Charged by [`cost_encode`] and, for a hard
+/// forget, by [`cost_forget`]. Only the hard forget actually performs
+/// one: the live encode path does not write the arena.
 #[must_use]
 pub fn arena_io_cost() -> f32 {
     ARENA_IO_MS
@@ -269,7 +270,12 @@ pub fn cost_recall(k: usize, selectivity: f32, cache_hit: bool, ctx: &PlannerCon
     ms
 }
 
-/// Sum of phase costs from.
+/// Sum of the modelled ENCODE phases.
+///
+/// The modelled phases are not the executed ones: this charges an
+/// [`arena_io_cost`] that the live encode path does not pay, because
+/// that path never writes the arena. The number is an upper bound on
+/// ENCODE, not a description of it.
 #[must_use]
 pub fn cost_encode(cache_hit: bool, edge_count: usize) -> f32 {
     #[allow(clippy::cast_precision_loss)]
@@ -300,7 +306,6 @@ pub fn cost_forget(hard: bool) -> f32 {
 }
 
 /// PLAN cost: two embeddings + two RECALLs + bidirectional traversal.
-/// cites 30-100 ms for typical inputs (max_depth=4).
 #[must_use]
 pub fn cost_path(max_depth: usize, max_branches: usize, ctx: &PlannerContext) -> f32 {
     let embed = 2.0 * embedding_cost(false);
@@ -310,12 +315,11 @@ pub fn cost_path(max_depth: usize, max_branches: usize, ctx: &PlannerContext) ->
     embed + recall + traversal
 }
 
-/// REASON cost: one embedding + base RECALL + two parallel traversals
-/// (supports + contradicts) cites 30-50 ms, plus the VSA analogical-fit
-/// nudge (one bind/unbind + cosine-rank lookup per surviving evidence
-/// item, bounded by `max_inferences`; see `ANALOGICAL_*_MS`). REASON has
-/// no RRF dependency, so this is a plain additive term — no cost-model
-/// redesign, just one more phase in the same heuristic sum.
+/// REASON cost: one embedding + base RECALL + two traversals (supports
+/// and contradicts), plus the VSA analogical-fit term — one
+/// bind/unbind and one cosine-rank lookup per inference, bounded by
+/// `max_inferences` (see `ANALOGICAL_*_MS`). Every term is additive;
+/// REASON has no fusion phase to model.
 #[must_use]
 pub fn cost_reason(depth: usize, max_inferences: usize, ctx: &PlannerContext) -> f32 {
     let embed = embedding_cost(false);

@@ -27,33 +27,7 @@ use brain_protocol::Frame;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
@@ -197,6 +171,12 @@ async fn recall_ids(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u1
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::Recall(req)).await;
     assert_eq!(

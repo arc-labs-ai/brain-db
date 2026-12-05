@@ -1,19 +1,21 @@
 //! OpenAI Chat Completions client.
 //!
-//! POST `https://api.openai.com/v1/chat/completions`. Constructed with
-//! the single resolved credential (`[llm] api_key` / `BRAIN__LLM__API_KEY`).
+//! POST `<base_url>/chat/completions`, with the credential the caller's
+//! namespace registered. `base_url` is the prefix every request path is
+//! appended to and carries the version segment — `https://api.openai.com/v1`
+//! for the public endpoint.
 //!
 //! ## Wire shape (request)
 //!
 //! ```json
 //! {
-//!   "model": "gpt-4o-mini",
+//!   "model": "gpt-6-luna",
 //!   "messages": [
 //!     {"role": "system",  "content": "..."},   // optional
 //!     {"role": "user",    "content": "..."}
 //!   ],
 //!   "max_completion_tokens": 1024,
-//!   "temperature": 0,
+//!   "reasoning_effort": "none",                 // GPT-6 Luna only
 //!   "response_format": {                       // optional
 //!     "type": "json_schema",
 //!     "json_schema": {
@@ -30,7 +32,7 @@
 //! ```json
 //! {
 //!   "id": "chatcmpl-...",
-//!   "model": "gpt-4o-mini-2024-07-18",
+//!   "model": "gpt-6-luna",
 //!   "choices": [
 //!     {
 //!       "index": 0,
@@ -46,18 +48,17 @@
 //! }
 //! ```
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::client::{model_id_hash, LlmClient, LlmFuture};
 use crate::error::LlmError;
+use crate::pricing::ModelPricing;
+use crate::providers::negotiation::{self, Feature, Features, Negotiable, Negotiator, SendFuture};
+use crate::providers::pool::TenantGate;
+use crate::providers::runtime::run_on_provider_runtime;
 use crate::types::{LlmRequest, LlmResponse, LlmRole};
-
-const DEFAULT_BASE_URL: &str = "https://api.openai.com";
-
-/// Pricing (dollar micro-units per token) for unknown OpenAI
-/// models. Conservative; a per-model pricing table ships later.
-const PRICE_INPUT_PER_TOKEN_DEFAULT: u64 = 1;
-const PRICE_OUTPUT_PER_TOKEN_DEFAULT: u64 = 4;
 
 /// Structured-output schema name pinned for all brain LLM
 /// extractor calls. OpenAI requires a non-empty name when
@@ -70,6 +71,7 @@ pub struct OpenAIClient {
     api_key: String,
     model: String,
     model_id_hash: u64,
+    tenant_gate: Option<Arc<TenantGate>>,
 }
 
 impl std::fmt::Debug for OpenAIClient {
@@ -83,16 +85,29 @@ impl std::fmt::Debug for OpenAIClient {
 }
 
 impl OpenAIClient {
-    /// Construct with an explicit API key against the default endpoint.
-    /// The key comes from the single resolved credential (`[llm] api_key`
-    /// / `BRAIN__LLM__API_KEY`). Returns `None` for an empty key so
-    /// callers can fall back uniformly.
-    pub fn with_key(model: impl Into<String>, api_key: impl Into<String>) -> Option<Self> {
-        let key = api_key.into();
+    /// Build over a transport the caller owns, so every tenant reaching this
+    /// endpoint sends on one connection pool. Returns `None` for an empty key:
+    /// a key that cannot sign a request is not a credential.
+    pub fn over(
+        http: reqwest::Client,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Option<Self> {
+        let key: String = api_key.into();
         if key.is_empty() {
             return None;
         }
-        Some(Self::new(model, key, DEFAULT_BASE_URL))
+        let model_s = model.into();
+        let hash = model_id_hash(&model_s);
+        Some(Self {
+            http,
+            base_url: base_url.into(),
+            api_key: key,
+            model_id_hash: hash,
+            model: model_s,
+            tenant_gate: None,
+        })
     }
 
     /// Construct with an explicit endpoint (mock-server tests).
@@ -112,69 +127,110 @@ impl OpenAIClient {
         let model_s = model.into();
         let hash = model_id_hash(&model_s);
         Self {
-            http: reqwest::Client::builder()
-                .build()
-                .expect("invariant: reqwest::Client::build is infallible with defaults"),
+            http: crate::egress::client(),
             base_url: base_url.into(),
             api_key: api_key.into(),
             model_id_hash: hash,
             model: model_s,
+            tenant_gate: None,
         }
+    }
+
+    pub(super) fn with_tenant_gate(mut self, gate: Arc<TenantGate>) -> Self {
+        self.tenant_gate = Some(gate);
+        self
+    }
+
+    /// The endpoint one completion is sent to.
+    ///
+    /// `base_url` carries the version segment the registered row named, so
+    /// only the request path is appended here.
+    fn chat_url(&self) -> String {
+        format!("{}/chat/completions", self.base_url)
     }
 }
 
 impl LlmClient for OpenAIClient {
     fn complete<'a>(&'a self, request: LlmRequest) -> LlmFuture<'a> {
-        Box::pin(async move {
-            if self.api_key.is_empty() {
-                return Err(LlmError::Auth {
-                    provider: crate::router::PROVIDER_OPENAI,
-                });
-            }
+        // Owned clones so the task is `'static`. `reqwest::Client` is an Arc
+        // inside, so this shares one connection pool rather than building one
+        // per completion.
+        let http = self.http.clone();
+        let api_key = self.api_key.clone();
+        let url = self.chat_url();
+        let tenant_gate = self.tenant_gate.clone();
 
-            let body = OpenAIRequestBody::from(&request);
-            let url = format!("{}/v1/chat/completions", self.base_url);
+        Box::pin(run_on_provider_runtime(
+            request.timeout,
+            async move {
+                if api_key.is_empty() {
+                    return Err(LlmError::Auth {
+                        provider: crate::router::PROVIDER_OPENAI,
+                    });
+                }
+                // Literal addresses bypass the resolver, so the URL check is
+                // the only opportunity to refuse them.
+                if let Err(denied) = crate::egress::global().check_url(&url) {
+                    return Err(LlmError::EgressRefused {
+                        provider: crate::router::PROVIDER_OPENAI,
+                        detail: denied.to_string(),
+                    });
+                }
 
-            let resp = tokio::time::timeout(
-                request.timeout,
-                self.http
-                    .post(&url)
-                    .bearer_auth(&self.api_key)
-                    .header("content-type", "application/json")
-                    .json(&body)
-                    .send(),
-            )
-            .await
-            .map_err(|_| LlmError::Timeout)?
-            .map_err(LlmError::from)?;
+                let weight = crate::inflight::request_bytes(&request);
+                // Take the tenant ceiling first. A call waiting for its
+                // tenant's capacity holds none of the process-wide budget.
+                let _tenant_slot = match tenant_gate {
+                    Some(gate) => Some(gate.enter_call(weight).await),
+                    None => None,
+                };
+                // Admission charges bytes against the machine's budget
+                // independently of call count. Parking applies backpressure:
+                // the durable queue retains deferred work. The request
+                // deadline bounds both the tenant wait and the byte wait.
+                let _admitted = crate::admission::global().admit_bytes(weight).await;
+                let call = ChatCall { http, url, api_key };
+                let mut body = OpenAIRequestBody::from(&request);
+                // Ask for every feature the model has yet to refuse and drop
+                // only the features it refuses on this call. Pass any other
+                // 400 response through unchanged.
+                let negotiated =
+                    negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
+                let resp = negotiated.response;
 
-            let status = resp.status();
-            if status == 401 || status == 403 {
-                return Err(LlmError::Auth {
-                    provider: crate::router::PROVIDER_OPENAI,
-                });
-            }
-            if status == 429 {
-                let retry_after_ms = parse_retry_after(resp.headers());
-                return Err(LlmError::RateLimit { retry_after_ms });
-            }
-            if !status.is_success() {
-                let message = resp.text().await.unwrap_or_default();
-                return Err(LlmError::ProviderError {
-                    status: status.as_u16(),
-                    message,
-                });
-            }
+                let status = resp.status();
+                if status == 401 || status == 403 {
+                    return Err(LlmError::Auth {
+                        provider: crate::router::PROVIDER_OPENAI,
+                    });
+                }
+                if status == 429 {
+                    let retry_after_ms = parse_retry_after(resp.headers());
+                    return Err(LlmError::RateLimit { retry_after_ms });
+                }
+                if !status.is_success() {
+                    let message = resp.text().await.unwrap_or_default();
+                    return Err(LlmError::ProviderError {
+                        status: status.as_u16(),
+                        message,
+                    });
+                }
 
-            let payload: OpenAIResponseBody =
-                resp.json()
-                    .await
-                    .map_err(|e| LlmError::OutputDecodeFailed {
-                        reason: format!("openai response JSON decode: {e}"),
-                    })?;
+                let payload: OpenAIResponseBody =
+                    resp.json()
+                        .await
+                        .map_err(|e| LlmError::OutputDecodeFailed {
+                            reason: format!("openai response JSON decode: {e}"),
+                        })?;
 
-            decode_openai_response(payload)
-        })
+                decode_openai_response(payload, &request, negotiated.relaxed)
+            },
+            || LlmError::Timeout,
+            || LlmError::ProviderRuntimeUnavailable,
+            |e| LlmError::RequestTaskFailed {
+                reason: format!("openai completion task failed: {e}"),
+            },
+        ))
     }
 
     fn model(&self) -> &str {
@@ -184,6 +240,68 @@ impl LlmClient for OpenAIClient {
     fn model_id_hash(&self) -> u64 {
         self.model_id_hash
     }
+}
+
+/// One POST to the chat-completions endpoint, with the credential and the
+/// endpoint every attempt of one completion shares.
+struct ChatCall {
+    http: reqwest::Client,
+    url: String,
+    api_key: String,
+}
+
+impl Negotiator for ChatCall {
+    type Body = OpenAIRequestBody;
+
+    fn provider(&self) -> &'static str {
+        crate::router::PROVIDER_OPENAI
+    }
+
+    fn endpoint(&self) -> &str {
+        &self.url
+    }
+
+    fn send<'a>(&'a self, body: &'a OpenAIRequestBody) -> SendFuture<'a> {
+        Box::pin(async move {
+            self.http
+                .post(&self.url)
+                .bearer_auth(&self.api_key)
+                .header("content-type", "application/json")
+                .json(body)
+                .send()
+                .await
+                .map_err(LlmError::from)
+        })
+    }
+
+    fn refusals(&self, body: &str) -> Features {
+        refused_features(body)
+    }
+}
+
+/// Which request features this 400 says the model refuses.
+///
+/// Matched on the error's own `param` / `code` fields rather than its prose,
+/// which is not a stable interface. Narrow on purpose: a 400 that merely
+/// mentions a field somewhere else is a different fault and keeps its own
+/// error rather than silently losing part of the call.
+fn refused_features(body: &str) -> Features {
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Features::none();
+    };
+    let error = &payload["error"];
+    let mut features = Features::none();
+    if error["param"] == "temperature" && error["code"] == "unsupported_value" {
+        features = features.with(Feature::ExplicitTemperature);
+    }
+    // A refusal arrives with no code; a schema the model was shown and found
+    // malformed arrives under `invalid_json_schema`. The first says the model
+    // cannot enforce schemas, the second says this schema is bad, and only the
+    // first is a fact about the model worth remembering.
+    if error["param"] == "response_format" && error["code"] != "invalid_json_schema" {
+        features = features.with(Feature::SchemaEnforcement);
+    }
+    features
 }
 
 // ---------------------------------------------------------------------------
@@ -196,6 +314,8 @@ struct OpenAIRequestBody {
     messages: Vec<OpenAIMessage>,
     #[serde(skip_serializing_if = "is_zero_f32")]
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     max_completion_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<OpenAIResponseFormat>,
@@ -223,6 +343,35 @@ struct OpenAIJsonSchema {
 
 fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
+}
+
+impl Negotiable for OpenAIRequestBody {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn requested(&self) -> Features {
+        let mut features = Features::none();
+        if self.temperature != 0.0 {
+            features = features.with(Feature::ExplicitTemperature);
+        }
+        if self.response_format.is_some() {
+            features = features.with(Feature::SchemaEnforcement);
+        }
+        features
+    }
+
+    fn relax(&mut self, features: Features) {
+        if features.contains(Feature::ExplicitTemperature) {
+            // Omitted when zero, so the model's own default applies.
+            self.temperature = 0.0;
+        }
+        if features.contains(Feature::SchemaEnforcement) {
+            // The reply is no longer constrained to the schema at all, so the
+            // caller's own validation is what holds it to one.
+            self.response_format = None;
+        }
+    }
 }
 
 impl From<&LlmRequest> for OpenAIRequestBody {
@@ -275,6 +424,7 @@ impl From<&LlmRequest> for OpenAIRequestBody {
             model: req.model.clone(),
             messages,
             temperature: req.temperature,
+            reasoning_effort: (req.model == "gpt-6-luna").then_some("none"),
             max_completion_tokens: req.max_tokens,
             response_format,
         }
@@ -309,46 +459,132 @@ struct OpenAIChoiceMessage {
 struct OpenAIUsage {
     prompt_tokens: u64,
     completion_tokens: u64,
+    #[serde(default)]
+    prompt_tokens_details: OpenAIPromptTokensDetails,
 }
 
-fn decode_openai_response(payload: OpenAIResponseBody) -> Result<LlmResponse, LlmError> {
-    let content = payload
-        .choices
-        .first()
-        .and_then(|c| c.message.content.clone())
-        .ok_or_else(|| LlmError::OutputDecodeFailed {
-            reason: "openai response had no choices[0].message.content".into(),
-        })?;
-    if content.is_empty() {
-        return Err(LlmError::OutputDecodeFailed {
-            reason: "openai response content was empty".into(),
-        });
+#[derive(Deserialize, Debug, Default)]
+struct OpenAIPromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: u64,
+    #[serde(default)]
+    cache_write_tokens: u64,
+}
+
+/// `relaxed` names what the model refused, so this reply was not produced
+/// under those features.
+fn decode_openai_response(
+    payload: OpenAIResponseBody,
+    request: &LlmRequest,
+    relaxed: Features,
+) -> Result<LlmResponse, LlmError> {
+    let first_choice = payload.choices.first();
+    let finish_reason = first_choice.and_then(|c| c.finish_reason.as_deref());
+    let truncated = finish_reason == Some("length");
+    let (mut content, content_was_null, choice_was_absent) = match first_choice {
+        Some(choice) => match choice.message.content.clone() {
+            Some(content) => (content, false, false),
+            None => (String::new(), true, false),
+        },
+        None => (String::new(), false, true),
+    };
+    // A model that refused the schema response format answers as free text,
+    // and a reply that is one fenced JSON document is the packaging that
+    // format would have forbidden. Anything else is passed on byte for byte,
+    // so whatever the model actually wrote reaches the caller's schema
+    // validation.
+    if relaxed.contains(Feature::SchemaEnforcement) && request.response_schema.is_some() {
+        let unfenced = negotiation::unfence_json(&content).map(str::to_owned);
+        if let Some(json_text) = unfenced {
+            content = json_text;
+        } else if serde_json::from_str::<serde_json::Value>(&content).is_err() {
+            tracing::warn!(
+                target: "brain_llm::openai",
+                model = %request.model,
+                "this model refuses a schema response format and answered outside the response schema",
+            );
+        }
     }
-
-    let truncated = payload
-        .choices
-        .first()
-        .and_then(|c| c.finish_reason.as_deref())
-        == Some("length");
-
-    let cost_micro_usd = payload.usage.prompt_tokens * PRICE_INPUT_PER_TOKEN_DEFAULT
-        + payload.usage.completion_tokens * PRICE_OUTPUT_PER_TOKEN_DEFAULT;
-
-    Ok(LlmResponse {
+    let model = if payload.model.is_empty() {
+        request.model.clone()
+    } else {
+        payload.model.clone()
+    };
+    let cached = payload
+        .usage
+        .prompt_tokens_details
+        .cached_tokens
+        .min(payload.usage.prompt_tokens);
+    let uncached = payload.usage.prompt_tokens - cached;
+    let written = payload
+        .usage
+        .prompt_tokens_details
+        .cache_write_tokens
+        .min(uncached);
+    let live_in = uncached - written;
+    let cost_micro_usd = match ModelPricing::for_model(&model) {
+        Some(pricing) => {
+            pricing.cost_micro_usd(live_in, payload.usage.completion_tokens, written, cached)
+        }
+        // Zero with a warning is deliberate: an invented rate silently corrupts every downstream total.
+        None => {
+            tracing::warn!(target: "brain_llm::pricing", model = %model, tokens_in = live_in, tokens_out = payload.usage.completion_tokens, "no published pricing for this model; token counts are recorded but its cost is reported as zero — add it to brain_llm::pricing::ModelPricing");
+            0
+        }
+    };
+    let resp = LlmResponse {
         content,
-        tokens_in: payload.usage.prompt_tokens,
+        tokens_in: live_in,
         tokens_out: payload.usage.completion_tokens,
-        // OpenAI's Chat Completions API has no equivalent to Anthropic's
-        // ephemeral prompt cache, so these are always zero on this path.
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: 0,
+        // The prompt total includes cache reads and writes. Each class is
+        // billed separately from live input.
+        cache_creation_input_tokens: written,
+        cache_read_input_tokens: cached,
         cost_micro_usd,
         model_version: payload.model,
         truncated,
-    })
+    };
+    if resp.content.is_empty() {
+        // The priced response travels with the error because the call cost real money and this
+        // is the only record of that spend. The finish reasons stay distinct because their
+        // remedies differ: a spent completion budget, provider-side filtering, a tool-call-only
+        // reply and a response carrying no choices each call for a different operator action.
+        let reason = if truncated {
+            "openai returned no content: the completion budget was spent \
+                 before any output (finish_reason=length). On a reasoning \
+                 model the budget must cover the reasoning tokens too — raise \
+                 max_tokens for this call, or configure a non-reasoning model"
+                .into()
+        } else if choice_was_absent {
+            "openai response carried no choices".into()
+        } else if content_was_null {
+            match finish_reason {
+                Some("content_filter") => {
+                    "openai stopped on its content filter and returned no text".into()
+                }
+                Some("tool_calls" | "function_call") => {
+                    "openai reply carried only tool calls and no text content".into()
+                }
+                Some(reason) => format!(
+                    "openai response choices[0].message.content was null (finish_reason={reason})"
+                ),
+                None => {
+                    "openai response choices[0].message.content was null (finish_reason absent)"
+                        .into()
+                }
+            }
+        } else {
+            "openai response content was empty".into()
+        };
+        return Err(LlmError::EmptyContent {
+            reason,
+            billed: resp,
+        });
+    }
+    Ok(resp)
 }
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> u64 {
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> u64 {
     // OpenAI returns `retry-after` in seconds (sometimes as a
     // float, sometimes integer). We read seconds-as-integer
     // and convert; non-integer / absent → 0.
@@ -369,6 +605,15 @@ mod tests {
     use super::*;
     use crate::types::{LlmMessage, LlmRole};
 
+    /// Decode a reply to a request the model accepted whole, which is every
+    /// case where nothing was negotiated away.
+    fn decode_openai_response_at_defaults(
+        payload: OpenAIResponseBody,
+        request: &LlmRequest,
+    ) -> Result<LlmResponse, LlmError> {
+        decode_openai_response(payload, request, Features::none())
+    }
+
     #[test]
     fn request_body_minimal_shape() {
         let req = LlmRequest::new("gpt-4o-mini", "hello");
@@ -378,6 +623,7 @@ mod tests {
         assert!(json.contains("\"max_completion_tokens\":1024"));
         assert!(json.contains("\"role\":\"user\""));
         assert!(!json.contains("\"temperature\"")); // 0.0 skipped
+        assert!(!json.contains("\"reasoning_effort\""));
         assert!(!json.contains("\"response_format\"")); // None skipped
     }
 
@@ -438,6 +684,26 @@ mod tests {
     }
 
     #[test]
+    fn gpt_6_requests_keep_the_model_schema_and_completion_budget() {
+        let schema = serde_json::json!({"type": "object", "additionalProperties": false});
+        for (model, effort) in [("gpt-6-luna", Some("none")), ("gpt-6.2-sol", None)] {
+            let mut req = LlmRequest::new(model, "x");
+            req.max_tokens = 128;
+            req.response_schema = Some(schema.clone());
+            let json = serde_json::to_value(OpenAIRequestBody::from(&req)).unwrap();
+            assert_eq!(json["model"], model);
+            assert_eq!(json["max_completion_tokens"], 128);
+            assert_eq!(
+                json.get("reasoning_effort"),
+                effort.map(serde_json::Value::from).as_ref()
+            );
+            assert_eq!(json["response_format"]["type"], "json_schema");
+            assert_eq!(json["response_format"]["json_schema"]["strict"], true);
+            assert_eq!(json["response_format"]["json_schema"]["schema"], schema);
+        }
+    }
+
+    #[test]
     fn request_body_translates_message_roles() {
         let req = LlmRequest {
             model: "m".into(),
@@ -480,46 +746,158 @@ mod tests {
             usage: OpenAIUsage {
                 prompt_tokens: 100,
                 completion_tokens: 50,
+                prompt_tokens_details: OpenAIPromptTokensDetails::default(),
             },
         };
-        let resp = decode_openai_response(payload).unwrap();
+        let resp =
+            decode_openai_response_at_defaults(payload, &LlmRequest::new("gpt-4o-mini", "x"))
+                .unwrap();
         assert_eq!(resp.content, "the answer");
         assert_eq!(resp.tokens_in, 100);
         assert_eq!(resp.tokens_out, 50);
-        // 100 * 1 + 50 * 4 = 300 (default pricing).
-        assert_eq!(resp.cost_micro_usd, 300);
+        // (100 * 150 + 50 * 600) nano / 1000 = 45 micro-USD.
+        assert_eq!(resp.cost_micro_usd, 45);
         assert_eq!(resp.model_version, "gpt-4o-mini-2024-07-18");
     }
 
+    /// A successful response with no choices is billed and retains its priced usage.
     #[test]
     fn decode_response_errors_when_choices_empty() {
         let payload = OpenAIResponseBody {
-            model: "m".into(),
+            model: "gpt-4.1-mini".into(),
             choices: vec![],
             usage: OpenAIUsage {
-                prompt_tokens: 0,
+                prompt_tokens: 1000,
                 completion_tokens: 0,
+                prompt_tokens_details: OpenAIPromptTokensDetails::default(),
             },
         };
-        let err = decode_openai_response(payload).unwrap_err();
-        assert!(matches!(err, LlmError::OutputDecodeFailed { .. }));
+        let err =
+            decode_openai_response_at_defaults(payload, &LlmRequest::new("gpt-4.1-mini", "x"))
+                .unwrap_err();
+        match err {
+            LlmError::EmptyContent { billed, reason } => {
+                assert!(reason.contains("no choices"));
+                assert!(billed.cost_micro_usd > 0);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
+    /// A null message content is billed and preserves its provider provenance.
     #[test]
     fn decode_response_errors_when_content_missing() {
         let payload = OpenAIResponseBody {
-            model: "m".into(),
+            model: "gpt-4.1-mini".into(),
             choices: vec![OpenAIChoice {
                 finish_reason: None,
                 message: OpenAIChoiceMessage { content: None },
             }],
             usage: OpenAIUsage {
-                prompt_tokens: 0,
+                prompt_tokens: 1000,
                 completion_tokens: 0,
+                prompt_tokens_details: OpenAIPromptTokensDetails::default(),
             },
         };
-        let err = decode_openai_response(payload).unwrap_err();
-        assert!(matches!(err, LlmError::OutputDecodeFailed { .. }));
+        let err =
+            decode_openai_response_at_defaults(payload, &LlmRequest::new("gpt-4.1-mini", "x"))
+                .unwrap_err();
+        match err {
+            LlmError::EmptyContent { billed, reason } => {
+                assert!(reason.contains("was null"));
+                assert!(billed.cost_micro_usd > 0);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    fn null_content_error(finish_reason: Option<&str>) -> LlmError {
+        decode_openai_response_at_defaults(
+            OpenAIResponseBody {
+                model: "gpt-4.1-mini".into(),
+                choices: vec![OpenAIChoice {
+                    finish_reason: finish_reason.map(str::to_string),
+                    message: OpenAIChoiceMessage { content: None },
+                }],
+                usage: OpenAIUsage {
+                    prompt_tokens: 1000,
+                    completion_tokens: 0,
+                    prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+                },
+            },
+            &LlmRequest::new("gpt-4.1-mini", "x"),
+        )
+        .unwrap_err()
+    }
+
+    /// Tool-only replies retain billed usage and identify the operator remedy.
+    #[test]
+    fn null_content_tool_calls_is_billed_empty_content() {
+        match null_content_error(Some("tool_calls")) {
+            LlmError::EmptyContent { billed, reason } => {
+                assert!(reason.contains("tool calls"));
+                assert!(billed.cost_micro_usd > 0);
+                assert_eq!(
+                    LlmError::EmptyContent { reason, billed }.failure_class(),
+                    crate::FailureClass::Permanent
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    /// Content-filtered null replies retain billed usage and identify the provider filter.
+    #[test]
+    fn null_content_filter_is_billed_empty_content() {
+        match null_content_error(Some("content_filter")) {
+            LlmError::EmptyContent { billed, reason } => {
+                assert!(reason.contains("content filter"));
+                assert!(billed.cost_micro_usd > 0);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    /// Truncated null replies retain the actionable reasoning-budget diagnostic.
+    #[test]
+    fn null_content_length_keeps_budget_reason() {
+        match null_content_error(Some("length")) {
+            LlmError::EmptyContent { reason, .. } => assert!(reason.contains("max_tokens")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    /// A null reply without a finish reason identifies null content and its billed usage.
+    #[test]
+    fn null_content_without_finish_reason_is_distinct() {
+        match null_content_error(None) {
+            LlmError::EmptyContent { billed, reason } => {
+                assert!(reason.contains("was null"));
+                assert!(reason.contains("finish_reason absent"));
+                assert!(billed.cost_micro_usd > 0);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    /// An empty choice list retains billed usage as an empty completion.
+    #[test]
+    fn empty_choices_with_usage_are_billed_empty_content() {
+        let payload = OpenAIResponseBody {
+            model: "gpt-4.1-mini".into(),
+            choices: vec![],
+            usage: OpenAIUsage {
+                prompt_tokens: 1000,
+                completion_tokens: 0,
+                prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+            },
+        };
+        match decode_openai_response_at_defaults(payload, &LlmRequest::new("gpt-4.1-mini", "x"))
+            .unwrap_err()
+        {
+            LlmError::EmptyContent { billed, .. } => assert!(billed.cost_micro_usd > 0),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]
@@ -535,13 +913,95 @@ mod tests {
             usage: OpenAIUsage {
                 prompt_tokens: 0,
                 completion_tokens: 0,
+                prompt_tokens_details: OpenAIPromptTokensDetails::default(),
             },
         };
-        let err = decode_openai_response(payload).unwrap_err();
+        let err =
+            decode_openai_response_at_defaults(payload, &LlmRequest::new("m", "x")).unwrap_err();
         assert!(matches!(
             err,
-            LlmError::OutputDecodeFailed { ref reason } if reason.contains("empty")
+            LlmError::EmptyContent { ref reason, .. } if reason.contains("empty")
         ));
+    }
+
+    /// A billed empty completion retains its usage and cost for accounting.
+    #[test]
+    fn empty_completion_carries_billed_cost() {
+        let payload = OpenAIResponseBody {
+            model: "gpt-4.1-mini".into(),
+            choices: vec![OpenAIChoice {
+                finish_reason: None,
+                message: OpenAIChoiceMessage {
+                    content: Some(String::new()),
+                },
+            }],
+            usage: OpenAIUsage {
+                prompt_tokens: 1000,
+                completion_tokens: 0,
+                prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+            },
+        };
+        let err =
+            decode_openai_response_at_defaults(payload, &LlmRequest::new("gpt-4.1-mini", "x"))
+                .unwrap_err();
+        match err {
+            LlmError::EmptyContent { billed, .. } => {
+                assert_eq!(billed.tokens_in, 1000);
+                // The provider billed the call, so the error carries that cost.
+                assert_eq!(billed.cost_micro_usd, 400); // 1000 * 400 nano / 1000 = 400 micro-USD.
+                assert!(billed.cost_micro_usd > 0);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    /// Cached OpenAI prompt tokens are excluded from live input and billed at the cache rate.
+    #[test]
+    fn cached_prompt_tokens_are_recorded_and_priced() {
+        let payload = OpenAIResponseBody {
+            model: "gpt-4.1-mini".into(),
+            choices: vec![OpenAIChoice {
+                finish_reason: Some("stop".into()),
+                message: OpenAIChoiceMessage {
+                    content: Some("ok".into()),
+                },
+            }],
+            usage: OpenAIUsage {
+                prompt_tokens: 1000,
+                completion_tokens: 0,
+                prompt_tokens_details: OpenAIPromptTokensDetails {
+                    cached_tokens: 800,
+                    ..Default::default()
+                },
+            },
+        };
+        let resp =
+            decode_openai_response_at_defaults(payload, &LlmRequest::new("gpt-4.1-mini", "x"))
+                .unwrap();
+        assert_eq!(resp.tokens_in, 200);
+        assert_eq!(resp.cache_read_input_tokens, 800);
+        assert_eq!(resp.cost_micro_usd, 160); // (200*400 + 800*100) nano / 1000 = 160 micro-USD.
+    }
+
+    #[test]
+    fn luna_prices_openai_cache_writes_separately_from_live_input() {
+        let payload = serde_json::from_value(serde_json::json!({
+            "model": "gpt-6-luna",
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 2000,
+                "completion_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 500, "cache_write_tokens": 1000}
+            }
+        }))
+        .unwrap();
+        let response =
+            decode_openai_response_at_defaults(payload, &LlmRequest::new("gpt-6-luna", "x"))
+                .unwrap();
+        assert_eq!(response.tokens_in, 500);
+        assert_eq!(response.cache_read_input_tokens, 500);
+        assert_eq!(response.cache_creation_input_tokens, 1000);
+        assert_eq!(response.cost_micro_usd, 230);
     }
 
     #[test]
@@ -578,6 +1038,7 @@ mod tests {
             usage: OpenAIUsage {
                 prompt_tokens: 10,
                 completion_tokens: 20,
+                prompt_tokens_details: OpenAIPromptTokensDetails::default(),
             },
         }
     }
@@ -588,13 +1049,60 @@ mod tests {
         // Without it, output cut mid-JSON is indistinguishable from a
         // model that cannot follow the schema, and the caller burns a
         // second identical call to learn nothing.
-        let r = decode_openai_response(body_with_finish(Some("length"))).unwrap();
+        let r = decode_openai_response_at_defaults(
+            body_with_finish(Some("length")),
+            &LlmRequest::new("gpt-4o-mini", "x"),
+        )
+        .unwrap();
         assert!(r.truncated);
+    }
+
+    /// A reasoning model with too small a budget answers 200 with empty
+    /// content and `finish_reason = length`. Reported as a bare "content was
+    /// empty" it reads as a transient hiccup, so the caller retries it — and
+    /// retries it, billed every time, because nothing about the request has
+    /// changed. The error has to name the budget for anyone to fix it.
+    #[test]
+    fn an_empty_truncated_reply_blames_the_budget_not_the_model() {
+        let mut body = body_with_finish(Some("length"));
+        body.choices[0].message.content = Some(String::new());
+
+        let err = decode_openai_response_at_defaults(body, &LlmRequest::new("gpt-4o-mini", "x"))
+            .expect_err("empty content is an error");
+        let msg = err.to_string();
+        assert!(msg.contains("finish_reason=length"), "{msg}");
+        assert!(msg.contains("max_tokens"), "{msg}");
+        if let LlmError::EmptyContent { billed, reason } = err {
+            // A billed empty completion still records what it cost.
+            assert!(billed.cost_micro_usd > 0);
+            assert!(billed.truncated);
+            assert!(reason.contains("finish_reason=length"));
+        } else {
+            panic!("expected billed empty content");
+        }
+    }
+
+    /// An empty reply that was NOT truncated is a different fault and must
+    /// not be mislabelled as a budget problem.
+    #[test]
+    fn an_empty_reply_that_finished_cleanly_is_not_blamed_on_the_budget() {
+        let mut body = body_with_finish(Some("stop"));
+        body.choices[0].message.content = Some(String::new());
+
+        let msg = decode_openai_response_at_defaults(body, &LlmRequest::new("gpt-4o-mini", "x"))
+            .expect_err("empty content is an error")
+            .to_string();
+        assert!(msg.contains("content was empty"), "{msg}");
+        assert!(!msg.contains("max_tokens"), "{msg}");
     }
 
     #[test]
     fn a_clean_stop_is_not_truncated() {
-        let r = decode_openai_response(body_with_finish(Some("stop"))).unwrap();
+        let r = decode_openai_response_at_defaults(
+            body_with_finish(Some("stop")),
+            &LlmRequest::new("gpt-4o-mini", "x"),
+        )
+        .unwrap();
         assert!(!r.truncated);
     }
 
@@ -604,8 +1112,376 @@ mod tests {
         // real schema failure behind a misleading budget message, and some
         // proxies omit the field entirely.
         for reason in [None, Some("content_filter"), Some("tool_calls")] {
-            let r = decode_openai_response(body_with_finish(reason)).unwrap();
+            let r = decode_openai_response_at_defaults(
+                body_with_finish(reason),
+                &LlmRequest::new("gpt-4o-mini", "x"),
+            )
+            .unwrap();
             assert!(!r.truncated, "{reason:?} must not read as truncated");
         }
+    }
+
+    /// Drive a future to completion with no reactor of any kind.
+    ///
+    /// As far as Tokio is concerned this is the shape of a glommio shard
+    /// executor: a thread polling futures with nothing registered to service
+    /// I/O. Hand-rolled rather than pulled from a crate so the test cannot
+    /// accidentally acquire the very runtime it is meant to do without.
+    fn block_on_without_reactor<F: std::future::Future>(fut: F) -> F::Output {
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct Unparker(std::thread::Thread);
+        impl Wake for Unparker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let waker = Waker::from(Arc::new(Unparker(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = Box::pin(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    #[test]
+    fn completing_without_a_tokio_reactor_does_not_panic() {
+        // Every other provider test is `#[tokio::test]`, which hands the
+        // client a reactor that production does NOT have:
+        // `complete` is awaited from the extractor tier and the HyPE generator
+        // on a glommio shard executor.
+        //
+        // The suite stayed green through that gap because no write could reach
+        // this call: resolution returned `Missing` for every namespace, so the
+        // write degraded before a client was built. The first namespace with a
+        // registered credential aborted the shard (SIGABRT) on its first write.
+        //
+        // Port 1 refuses immediately, so this exercises the connect path — the
+        // one that panicked — without needing a server.
+        let client = OpenAIClient::with_endpoint("gpt-4o-mini", "sk-test", "http://127.0.0.1:1");
+        let out = block_on_without_reactor(client.complete(LlmRequest::new("gpt-4o-mini", "hi")));
+        assert!(
+            out.is_err(),
+            "an unreachable provider is an error, not a panic"
+        );
+    }
+
+    /// The shape the provider actually sent when a model refused an explicit
+    /// temperature, trimmed to the fields matched on.
+    const TEMPERATURE_REFUSAL: &str = r#"{
+      "error": {
+        "message": "Unsupported value: 'temperature' does not support 0.3 with this model. Only the default (1) value is supported.",
+        "type": "invalid_request_error",
+        "param": "temperature",
+        "code": "unsupported_value"
+      }
+    }"#;
+
+    #[test]
+    fn a_temperature_refusal_is_recognised() {
+        let refused = refused_features(TEMPERATURE_REFUSAL);
+        assert!(refused.contains(Feature::ExplicitTemperature));
+        assert!(!refused.contains(Feature::SchemaEnforcement));
+    }
+
+    /// Structured outputs are not universal: a model that does not serve them
+    /// refuses the parameter by name. Without the degradation every schema'd
+    /// write to such a model fails outright.
+    #[test]
+    fn a_response_format_refusal_is_recognised() {
+        let refused = refused_features(
+            r#"{"error":{"message":"Invalid parameter: 'response_format' of type 'json_schema' is not supported with this model.","type":"invalid_request_error","param":"response_format","code":null}}"#,
+        );
+        assert!(refused.contains(Feature::SchemaEnforcement));
+        assert!(!refused.contains(Feature::ExplicitTemperature));
+    }
+
+    /// The retry must not swallow unrelated 400s. A model that does not exist,
+    /// or a malformed request, has to keep its own error — otherwise the
+    /// second attempt fails the same way and the caller sees a confusing
+    /// duplicate instead of the real cause.
+    #[test]
+    fn other_four_hundreds_are_not_temperature_refusals() {
+        for body in [
+            r#"{"error":{"message":"The model `nope` does not exist","type":"invalid_request_error","param":null,"code":"model_not_found"}}"#,
+            // Mentions temperature in prose, but is not a refusal OF it.
+            r#"{"error":{"message":"temperature must be a number","type":"invalid_request_error","param":"max_tokens","code":"unsupported_value"}}"#,
+            // Right param, different code.
+            r#"{"error":{"message":"x","type":"invalid_request_error","param":"temperature","code":"invalid_type"}}"#,
+            // The right param, but this schema is malformed: a fact about the
+            // schema, not about the model.
+            r#"{"error":{"message":"Invalid schema for response_format 'x': bad","type":"invalid_request_error","param":"response_format","code":"invalid_json_schema"}}"#,
+            // Names the schema in prose, but refuses a different parameter.
+            r#"{"error":{"message":"response_format requires a json schema","type":"invalid_request_error","param":"messages","code":null}}"#,
+            "not json at all",
+            "",
+        ] {
+            assert!(
+                refused_features(body).is_empty(),
+                "must not treat this as a refusal: {body}"
+            );
+        }
+    }
+
+    /// A schemaless request at the default temperature asks for nothing a
+    /// model can refuse, so a 400 on one is never negotiated away.
+    #[test]
+    fn a_schemaless_default_request_asks_for_nothing_negotiable() {
+        let body = OpenAIRequestBody::from(&LlmRequest::new("gpt-4.1-mini", "hello"));
+        assert!(body.requested().is_empty());
+    }
+
+    /// Dropping the schema response format leaves the model free to answer in
+    /// prose; nothing else about the request changes.
+    #[test]
+    fn relaxing_schema_enforcement_drops_the_response_format() {
+        let mut request = LlmRequest::new("gpt-4.1-mini", "x");
+        request.response_schema = Some(serde_json::json!({"type": "object"}));
+        request.temperature = 0.7;
+        let mut body = OpenAIRequestBody::from(&request);
+        assert!(body.requested().contains(Feature::SchemaEnforcement));
+
+        body.relax(Features::of(Feature::SchemaEnforcement));
+
+        assert!(!body.requested().contains(Feature::SchemaEnforcement));
+        let wire = serde_json::to_string(&body).unwrap();
+        assert!(!wire.contains("response_format"), "got {wire}");
+        assert!(
+            wire.contains("\"temperature\":0.7"),
+            "only the refused feature may be given up: {wire}",
+        );
+    }
+
+    /// Dropping an explicit temperature omits the field, which is what makes
+    /// the model's own default apply.
+    #[test]
+    fn relaxing_the_temperature_omits_the_field() {
+        let mut request = LlmRequest::new("gpt-4.1-mini", "x");
+        request.temperature = 0.3;
+        let mut body = OpenAIRequestBody::from(&request);
+        assert!(body.requested().contains(Feature::ExplicitTemperature));
+
+        body.relax(Features::of(Feature::ExplicitTemperature));
+
+        assert!(!body.requested().contains(Feature::ExplicitTemperature));
+        let wire = serde_json::to_value(&body).unwrap();
+        assert!(wire.get("temperature").is_none(), "got {wire}");
+    }
+
+    fn schema_request() -> LlmRequest {
+        let mut request = LlmRequest::new("gpt-4.1-mini", "x");
+        request.response_schema = Some(serde_json::json!({"type": "object"}));
+        request
+    }
+
+    fn text_reply(text: &str) -> OpenAIResponseBody {
+        OpenAIResponseBody {
+            model: "gpt-4.1-mini".into(),
+            choices: vec![OpenAIChoice {
+                finish_reason: Some("stop".into()),
+                message: OpenAIChoiceMessage {
+                    content: Some(text.into()),
+                },
+            }],
+            usage: OpenAIUsage {
+                prompt_tokens: 10,
+                completion_tokens: 10,
+                prompt_tokens_details: OpenAIPromptTokensDetails::default(),
+            },
+        }
+    }
+
+    /// A model answering a schema it was not held to commonly fences the
+    /// document, and the fence comes off.
+    #[test]
+    fn a_degraded_reply_that_is_fenced_json_is_unwrapped() {
+        let resp = decode_openai_response(
+            text_reply("```json\n{\"entities\":[\"Caroline\"]}\n```"),
+            &schema_request(),
+            Features::of(Feature::SchemaEnforcement),
+        )
+        .expect("decodes");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&resp.content).expect("content must be valid JSON");
+        assert_eq!(parsed["entities"][0], "Caroline");
+    }
+
+    /// Prose on the degraded path reaches the caller exactly as the model
+    /// wrote it, so its schema validation reports the real bytes rather than
+    /// an empty extraction.
+    #[test]
+    fn a_degraded_reply_that_is_prose_is_passed_through_unchanged() {
+        let resp = decode_openai_response(
+            text_reply("I'm sorry, I can't help with that."),
+            &schema_request(),
+            Features::of(Feature::SchemaEnforcement),
+        )
+        .expect("decodes");
+        assert_eq!(resp.content, "I'm sorry, I can't help with that.");
+    }
+
+    /// A fence in a reply the provider DID hold to the schema is content, not
+    /// packaging: nothing was given up, so nothing is rewritten.
+    #[test]
+    fn an_undegraded_reply_is_never_rewritten() {
+        let resp = decode_openai_response(
+            text_reply("```json\n{\"a\":1}\n```"),
+            &schema_request(),
+            Features::none(),
+        )
+        .expect("decodes");
+        assert_eq!(resp.content, "```json\n{\"a\":1}\n```");
+    }
+
+    /// An empty reply stays empty whether or not the schema was enforced, and
+    /// an empty billed call stays an error carrying its cost.
+    #[test]
+    fn a_degraded_reply_with_nothing_in_it_is_still_an_error() {
+        let err = decode_openai_response(
+            text_reply(""),
+            &schema_request(),
+            Features::of(Feature::SchemaEnforcement),
+        )
+        .unwrap_err();
+        assert!(matches!(err, LlmError::EmptyContent { .. }), "{err:?}");
+    }
+
+    /// A namespace whose registered endpoint names the cloud metadata address
+    /// is refused before a connection is attempted, and the call is terminal:
+    /// the same endpoint is named on every retry.
+    #[tokio::test]
+    async fn an_endpoint_naming_cloud_metadata_is_refused() {
+        let client = OpenAIClient::with_endpoint(
+            "gpt-4.1-mini",
+            "sk-supersecret-value",
+            "http://169.254.169.254",
+        );
+        let request = LlmRequest {
+            model: "gpt-4.1-mini".into(),
+            system_blocks: Vec::new(),
+            messages: vec![LlmMessage {
+                role: LlmRole::User,
+                content: "u".into(),
+            }],
+            response_schema: None,
+            temperature: 0.0,
+            max_tokens: 256,
+            timeout: std::time::Duration::from_secs(5),
+        };
+        let refused = client
+            .complete(request)
+            .await
+            .expect_err("the cloud metadata address is refused");
+        assert!(
+            matches!(refused, LlmError::EgressRefused { .. }),
+            "{refused}"
+        );
+        assert_eq!(
+            refused.failure_class(),
+            crate::error::FailureClass::Permanent
+        );
+        let reported = refused.to_string();
+        assert!(reported.contains("cloud metadata"), "{reported}");
+        assert!(
+            !reported.contains("sk-supersecret-value"),
+            "the credential must not reach an error: {reported}"
+        );
+    }
+    /// A client built over a caller-owned transport carries that transport, so
+    /// the sockets it keeps warm are the pool's and not its own.
+    #[test]
+    fn a_client_built_over_a_transport_refuses_an_empty_key() {
+        let http = crate::egress::pooled_client(4);
+        assert!(
+            OpenAIClient::over(http.clone(), "gpt-4.1-mini", "", "https://acme.example/v1")
+                .is_none(),
+            "an empty key is not a credential"
+        );
+        let built =
+            OpenAIClient::over(http, "gpt-4.1-mini", "sk-tenant", "https://acme.example/v1")
+                .expect("a non-empty key builds");
+        assert_eq!(built.model(), "gpt-4.1-mini");
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    /// A tenant's row names the host. This build holds no default one, so a
+    /// registered credential is reached at exactly the endpoint it carries.
+    #[test]
+    fn a_registered_credential_is_reached_at_the_host_it_names() {
+        let client = OpenAIClient::over(
+            crate::egress::pooled_client(4),
+            "gpt-4.1-mini",
+            "sk-tenant",
+            "https://acme-eu.openai.azure.example/openai/v1",
+        )
+        .expect("a non-empty key");
+        assert_eq!(
+            client.base_url,
+            "https://acme-eu.openai.azure.example/openai/v1"
+        );
+        assert!(
+            !client.base_url.contains("api.openai.com"),
+            "no vendor host may be substituted for the one the row names"
+        );
+    }
+
+    #[test]
+    fn an_empty_key_yields_no_client_whatever_host_it_names() {
+        assert!(OpenAIClient::over(
+            crate::egress::pooled_client(4),
+            "gpt-4.1-mini",
+            "",
+            "https://acme.example/v1"
+        )
+        .is_none());
+    }
+
+    /// A row naming the public endpoint is reached one version segment deep.
+    /// The registered `base_url` already carries `/v1`, so a second one would
+    /// be a 404 reported back to the tenant as a model problem.
+    #[test]
+    fn a_versioned_base_is_reached_one_version_deep() {
+        let client = OpenAIClient::over(
+            crate::egress::pooled_client(4),
+            "gpt-4.1-mini",
+            "sk-tenant",
+            "https://api.openai.com/v1",
+        )
+        .expect("a non-empty key");
+        assert_eq!(
+            client.chat_url(),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            client.chat_url().matches("/v1").count(),
+            1,
+            "the version segment belongs to the row, not to this client"
+        );
+    }
+
+    /// A deployment prefix is appended to whole: the row names every path
+    /// component before the request path, and no vendor layout is assumed.
+    #[test]
+    fn a_deployment_prefix_is_kept_whole() {
+        let client = OpenAIClient::over(
+            crate::egress::pooled_client(4),
+            "gpt-4.1-mini",
+            "sk-tenant",
+            "https://acme-eu.openai.azure.example/openai/v1",
+        )
+        .expect("a non-empty key");
+        assert_eq!(
+            client.chat_url(),
+            "https://acme-eu.openai.azure.example/openai/v1/chat/completions"
+        );
     }
 }

@@ -126,9 +126,13 @@ jobs:
       # have been caught here.
       #
       # Runs on the native runner, so the just-pushed digest for this platform
-      # can be pulled and started directly. No secret needed: blackholing the
-      # provider host makes Brain's boot credential preflight INCONCLUSIVE
-      # rather than fatal, which is enough to reach shard init and load models.
+      # can be pulled and started directly. No secret needed: nothing here
+      # calls a provider.
+      #
+      # No provider credential of any kind: the image ships without one by
+      # design and a namespace registers its own at run time, so a keyless
+      # boot is exactly what this must prove. The provider hosts stay
+      # blackholed so nothing here can reach the network.
       - name: Smoke-test the pushed image
         run: |
           set -euo pipefail
@@ -138,7 +142,6 @@ jobs:
             --security-opt seccomp=unconfined --ulimit memlock=-1 \
             --add-host=api.openai.com:127.0.0.1 \
             --add-host=api.anthropic.com:127.0.0.1 \
-            -e BRAIN__LLM__API_KEY=smoke-probe-not-a-real-key \
             -e BRAIN__ADMIN__TOKEN=smoke-admin-token \
             "$IMG"
           echo "::endgroup::"

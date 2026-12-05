@@ -6,32 +6,34 @@
 //! the sources. Source rows get their `consolidated_at_unix_nanos`
 //! stamped so future cycles skip them.
 //!
+//! Consolidation is purely additive. A source is stamped and left in
+//! place: the worker never reads a source's salience, never tombstones
+//! or deletes one, and has no eviction, expiry or pruning threshold of
+//! any kind. Consolidating a cluster adds one memory and removes none.
+//!
+//! Without an LLM-backed [`Summarizer`] injected, every cycle is a
+//! no-op and no Consolidated memory is ever produced.
+//!
 //! ## Idempotency
 //!
-//! wants encode + edges + source-stamps in one transaction.
-//! v1 splits the source-stamp into a follow-up wtxn but achieves
-//! restart-safety via a **deterministic `RequestId`** derived from
-//! the sorted set of source ids. A partial-crash retry replays the
-//! same encode (writer's idempotency cache returns the same memory
-//! id) and re-stamps the sources (set-once + no-op if already set).
-//! No duplicate Consolidated memories.
+//! The encode, its edges and the source stamps are not one transaction:
+//! the stamp is a follow-up write txn. Restart-safety rests instead on a
+//! **deterministic `RequestId`** derived from the sorted set of source
+//! ids. A partial-crash retry replays the same encode — the writer's
+//! idempotency cache returns the same memory id — and re-stamps the
+//! sources, which is set-once and a no-op when already set. A cluster
+//! therefore never yields a duplicate Consolidated memory.
 //!
 //! ## Clustering
 //!
 //! Consolidation always clusters recent Episodic memories in the same
-//! context by vector cosine similarity (DBSCAN-style density clustering
-//! per the spec). Each candidate's write-time vector is resolved by id
-//! from the live redb artifact store via
-//! [`brain_ops::memory_artifact::get_artifact_vector`] — the
-//! authoritative in-run vector source, not the memory-mapped arena
-//! (which is populated only by WAL recovery and is empty for memories
-//! encoded in the current run). A candidate whose stored vector can't
-//! be read (stale, tombstoned, hard-forgotten, or never produced) is
-//! dropped fail-soft, never mis-clustered. The surviving
-//! `(memory_id, vector)` pairs are grouped by [`cluster_by_similarity`]
-//! (single-linkage over cosine, dropping groups below
-//! `min_cluster_size`), and each returned cluster is consolidated
-//! independently.
+//! context by vector cosine similarity. Each candidate's write-time
+//! vector is resolved through its metadata pointer and opened from its space's
+//! sealed frame. A candidate whose vector cannot be reached is skipped. Surviving
+//! candidates are grouped by [`cluster_by_similarity`] within the same
+//! subject, using mutual nearest neighbours above the cosine threshold.
+//! Groups below `min_cluster_size` are dropped; each returned cluster is
+//! consolidated independently.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
@@ -57,19 +59,27 @@ use crate::error::WorkerError;
 use crate::summarizer::{Summarizer, SummarizerError};
 use crate::worker::Worker;
 
-/// default — cosine similarity above which two memories are
-/// considered "in the same cluster". Tunable.
-pub const DEFAULT_CONSOLIDATION_SIMILARITY_THRESHOLD: f32 = 0.6;
+/// Minimum cosine for a duplicate link. No measured bucket collapses at
+/// this threshold: the largest component is four rows (19% of its bucket),
+/// and 9.1% of rows qualify for consolidation. Below 0.82 chaining returns;
+/// at 0.92 consolidation is inert on real 1024-dimension vectors.
+pub const DEFAULT_CONSOLIDATION_SIMILARITY_THRESHOLD: f32 = 0.86;
 
-/// default — minimum cluster size below which a group is
-/// dropped (singletons / pairs aren't worth consolidating).
-pub const DEFAULT_MIN_CLUSTER_SIZE: usize = 5;
+/// Refuse only singletons: duplicate pairs are the commonest redundancy
+/// shape, comprising 72% of measured components. One LLM summary per pair
+/// keeps the measured cost small: 18 summaries per 419-memory space.
+pub const DEFAULT_MIN_CLUSTER_SIZE: usize = 2;
+
+/// Bounds bridging through each memory to its mutual nearest neighbours.
+/// Three admits the pairs and triples that dominate measured component
+/// sizes at a usable threshold.
+const CLUSTER_MUTUAL_K: usize = 3;
 
 /// default — only memories created within this window are
 /// candidates ("temporally close" — 24 h).
 pub const DEFAULT_RECENCY_WINDOW: Duration = Duration::from_secs(24 * 3600);
 
-/// — Consolidated memories start with 0.7 salience.
+/// The salience a Consolidated memory is encoded with.
 /// 90-day half-life gives them durable presence.
 pub const DEFAULT_INITIAL_SALIENCE: f32 = 0.7;
 
@@ -77,20 +87,25 @@ pub const DEFAULT_INITIAL_SALIENCE: f32 = 0.7;
 // Cluster candidate + clustering algorithm.
 // ---------------------------------------------------------------------------
 
-/// Pure-helper input. Carries everything `cluster_by_similarity`
-/// needs; these are produced from the arena.
+/// Pure-helper input carrying the memory's subject and stored vector.
 #[derive(Clone, Debug)]
 pub struct ClusterCandidate {
     pub memory_id: MemoryId,
     pub vector: [f32; VECTOR_DIM],
     pub created_at_unix_nanos: u64,
+    /// The memory's subject, when it has one. `None` means the memory names no
+    /// subject — a subjectless memory is never merged with a subject-named one,
+    /// because that would attribute an unattributed claim to a person.
+    pub subject: Option<[u8; 16]>,
 }
 
-/// What the v1 worker actually scans (no vector lookup available).
+/// A row of the window scan: identity, subject and creation time. Vectors are
+/// resolved per candidate in a second pass, into [`ClusterCandidate`].
 #[derive(Clone, Debug)]
 struct WindowCandidate {
     memory_id: MemoryId,
     created_at_unix_nanos: u64,
+    subject: Option<[u8; 16]>,
 }
 
 /// The full tenant + conversation bucket a candidate belongs to.
@@ -138,12 +153,43 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     (dot / (na.sqrt() * nb.sqrt())) as f32
 }
 
-/// Single-linkage clustering on cosine similarity. Returns each
-/// cluster as a `Vec<MemoryId>`; clusters of size < `min_cluster_size`
-/// are dropped. Order within / across returned clusters is unspecified.
+/// The longest [`cluster_by_similarity`] runs before handing the thread back.
+///
+/// Glommio's own preemption (`yield_if_needed`) fires on the executor's
+/// preempt timer, which is 100 ms unless a queue asks for less — so it bounds
+/// a foreground stall at the timer, not at the work. A fixed slice bounds it
+/// at the slice.
+const CLUSTER_SLICE: Duration = Duration::from_millis(2);
+
+/// Time spent on the current slice of a long synchronous computation.
+struct Slice(Instant);
+
+impl Slice {
+    fn start() -> Self {
+        Self(Instant::now())
+    }
+
+    /// Yield this task's queue if the slice is spent, then start a new one.
+    async fn tick(&mut self) {
+        if self.0.elapsed() >= CLUSTER_SLICE {
+            glommio::executor().yield_task_queue_now().await;
+            self.0 = Instant::now();
+        }
+    }
+}
+
+/// Cluster memories linked by mutual top-k cosine neighbours within one
+/// subject, with every link clearing the similarity threshold. A cluster
+/// can never contain two subjects or mix named and subjectless memories.
+/// Clusters smaller than `min_cluster_size` are dropped. Order within / across
+/// returned clusters is unspecified.
+///
+/// Hands the thread back to the shard's other task queues every 2 ms of
+/// work, so a bucket of any size delays a foreground request by at most
+/// that long. Must run on a glommio executor.
 #[allow(clippy::needless_range_loop)] // i + j indexing is clearer here than enumerate
 #[must_use]
-pub fn cluster_by_similarity(
+pub async fn cluster_by_similarity(
     candidates: &[ClusterCandidate],
     similarity_threshold: f32,
     min_cluster_size: usize,
@@ -171,9 +217,39 @@ pub fn cluster_by_similarity(
         }
     }
 
+    let mut slice = Slice::start();
+    let mut neighbours: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
     for i in 0..n {
+        slice.tick().await;
         for j in (i + 1)..n {
-            if cosine(&candidates[i].vector, &candidates[j].vector) >= similarity_threshold {
+            // Subject identity is a hard boundary, including named versus
+            // subjectless claims; similarity can never override attribution.
+            if candidates[i].subject != candidates[j].subject {
+                continue;
+            }
+            let similarity = cosine(&candidates[i].vector, &candidates[j].vector);
+            if similarity >= similarity_threshold {
+                neighbours[i].push((j, similarity));
+                neighbours[j].push((i, similarity));
+            }
+        }
+    }
+    for nearest in &mut neighbours {
+        slice.tick().await;
+        nearest.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // Keep every neighbour tied with the k-th, not the first k by index.
+        // Truncating a tie is arbitrary: in a group of exact duplicates every
+        // member would list the lowest k indices, the rest would be listed by
+        // nobody, and the group would cap at k + 1 with its tail orphaned.
+        // Ties only arise between duplicates, so this bounds no less bridging.
+        if let Some(&(_, kth)) = nearest.get(CLUSTER_MUTUAL_K - 1) {
+            nearest.retain(|&(_, similarity)| similarity >= kth);
+        }
+    }
+    for i in 0..n {
+        slice.tick().await;
+        for &(j, _) in &neighbours[i] {
+            if i < j && neighbours[j].iter().any(|&(other, _)| other == i) {
                 union(&mut parent, i, j);
             }
         }
@@ -302,9 +378,9 @@ async fn do_consolidation_cycle(
         return Ok(0);
     }
 
-    // Probe the summarizer once. If it's disabled, the worker is a
-    // no-op. We swallow Disabled silently.
-    if let Err(SummarizerError::Disabled) = worker.summarizer.summarize(&[]).await {
+    // A deployment with no summarization backend does no clustering work
+    // at all, rather than discovering it one summarize call in.
+    if !worker.summarizer.enabled() {
         return Ok(0);
     }
 
@@ -320,6 +396,10 @@ async fn do_consolidation_cycle(
 
     for (bucket, candidates) in by_context {
         let session_id = bucket.session;
+        // A consolidation is paid for by the tenant whose memories it
+        // consolidates. Resolved once per bucket because a bucket is one
+        // `(namespace, space, session)` by construction.
+        let bucket_namespace = namespace_name_for(ctx, bucket.namespace());
         if started.elapsed() >= cfg.max_runtime {
             break;
         }
@@ -330,31 +410,20 @@ async fn do_consolidation_cycle(
             break;
         }
 
-        // Group this bucket into clusters by cosine similarity
-        // (DBSCAN-style). Resolve each candidate's write-time vector by
-        // id from the LIVE redb artifact store (`get_artifact_vector`) —
-        // NOT the memory-mapped arena, which is populated only by WAL
-        // recovery and is therefore empty for every memory encoded in the
-        // current run. A candidate whose stored vector can't be read
-        // (forgotten / never produced) is dropped fail-soft, never
-        // mis-clustered.
+        // Group this bucket by subject and mutual cosine neighbours.
+        // Resolve each candidate's pointer and open its frame. A candidate
+        // without a reachable vector is left out of clustering.
         let clusters: Vec<Vec<MemoryId>> = {
-            let rtxn =
-                ctx.ops.executor.metadata.read_txn().map_err(|e| {
-                    WorkerError::Ops(format!("consolidation vector read_txn: {e:?}"))
-                })?;
             let mut resolved: Vec<ClusterCandidate> = Vec::with_capacity(candidates.len());
             for cand in &candidates {
-                let Some(vector) = brain_ops::memory_artifact::get_artifact_vector(
-                    &rtxn,
-                    cand.memory_id.to_be_bytes(),
-                ) else {
+                let Some(vector) = frame_vector(ctx, cand.memory_id)? else {
                     continue; // fail-soft: no stored vector for this id
                 };
                 resolved.push(ClusterCandidate {
                     memory_id: cand.memory_id,
                     vector,
                     created_at_unix_nanos: cand.created_at_unix_nanos,
+                    subject: cand.subject,
                 });
             }
             cluster_by_similarity(
@@ -362,6 +431,7 @@ async fn do_consolidation_cycle(
                 worker.similarity_threshold,
                 worker.min_cluster_size,
             )
+            .await
         };
 
         for cluster in clusters {
@@ -378,7 +448,11 @@ async fn do_consolidation_cycle(
             };
             // Summarize.
             let summary_texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-            let summary = match worker.summarizer.summarize(&summary_texts).await {
+            let summary = match worker
+                .summarizer
+                .summarize(&bucket_namespace, &summary_texts)
+                .await
+            {
                 Ok(s) => s,
                 Err(SummarizerError::Disabled) => return Ok(consolidations),
                 Err(SummarizerError::Failed(e)) => {
@@ -389,12 +463,16 @@ async fn do_consolidation_cycle(
             if summary.is_empty() {
                 continue;
             }
-            // Embed.
-            let vector = ctx
-                .ops
-                .executor
-                .embedder
-                .embed(&summary)
+            // Embed. The summary is billed to the same namespace that paid
+            // for the memories it consolidates; a namespace that registered
+            // no embedding credential embeds on the operator's key.
+            let embedder = brain_ops::handlers::embed_credential::embedder_for(
+                &ctx.ops,
+                &bucket_namespace,
+                bucket.space().into(),
+            );
+            let vector = brain_ops::embedding::embed_reactor_safe(&embedder, &summary)
+                .await
                 .map_err(|e| WorkerError::Ops(format!("embed: {e:?}")))?;
             // Reserve a fresh MemoryId, then build a multi-phase Write
             // through the unified path. Deterministic request_id
@@ -411,10 +489,44 @@ async fn do_consolidation_cycle(
                 .ops
                 .executor
                 .writer
-                .reserve_memory_id()
+                .reserve_memory_id(source_namespace)
                 .await
                 .map_err(|e| WorkerError::Ops(format!("reserve_memory_id: {e:?}")))?;
             let created_at = now_nanos;
+            // §12a: a consolidation is a derived row, so its tier is the
+            // `MIN` over the tier of every memory in its cluster. One
+            // REPORTED source pulls the summary to REPORTED — an abstraction
+            // cannot launder its inputs upward, which is the same rule an
+            // extraction obeys over its evidence. A cluster whose tiers
+            // cannot all be read produces no summary rather than one at a
+            // tier nobody wrote.
+            let derived_tier = {
+                let store = ctx
+                    .ops
+                    .executor
+                    .stores
+                    .get(source_namespace)
+                    .map_err(|e| WorkerError::Ops(format!("consolidation store: {e:?}")))?;
+                let rtxn = store
+                    .read_txn()
+                    .map_err(|e| WorkerError::Ops(format!("consolidation read_txn: {e:?}")))?;
+                match brain_metadata::tables::memory::derived_tier_over_evidence_ro(&rtxn, &cluster)
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "consolidation skipped: the MIN over its cluster's tiers is not \
+                             computable, and a substituted tier would raise the summary",
+                        );
+                        continue;
+                    }
+                }
+            };
+            // A summary over several subjects' memories has no single
+            // contributing subject, and §3c's shared-row mechanism — a
+            // stored-random row key wrapped once per listed subject — is not
+            // built, so it names none and its typed-graph half is refused.
             let mut phases: Vec<Phase> = Vec::with_capacity(1 + cluster.len());
             phases.push(Phase::UpsertMemory {
                 id: memory_id,
@@ -423,6 +535,8 @@ async fn do_consolidation_cycle(
                 kind: MemoryKind::Consolidated,
                 salience: Salience::new(worker.initial_salience),
                 session_id,
+                subject: None,
+                tier: derived_tier,
                 created_at_unix_nanos: created_at,
                 // Consolidated memories synthesise content from their
                 // sources; they carry no single client event time.
@@ -485,109 +599,143 @@ fn collect_candidates_by_context(
     ctx: &WorkerContext,
     recency_floor_nanos: u64,
 ) -> Result<BTreeMap<BucketKey, Vec<WindowCandidate>>, WorkerError> {
-    let metadata = ctx.ops.executor.metadata.clone();
-    let rtxn = metadata
-        .read_txn()
-        .map_err(|e| WorkerError::Ops(format!("consolidation read_txn: {e:?}")))?;
-    let table = rtxn
-        .open_table(MEMORIES_TABLE)
-        .map_err(|e| WorkerError::Ops(format!("open MEMORIES: {e:?}")))?;
-
     let mut by_context: BTreeMap<BucketKey, Vec<WindowCandidate>> = BTreeMap::new();
-    for entry in table
-        .iter()
-        .map_err(|e| WorkerError::Ops(format!("iter MEMORIES: {e:?}")))?
-    {
-        let (_, value) = entry.map_err(|e| WorkerError::Ops(format!("row: {e:?}")))?;
-        let meta = value.value();
-        if meta.created_at_unix_nanos < recency_floor_nanos {
-            continue;
+    for store in ctx.ops.executor.stores.sweep_targets() {
+        let rtxn = store
+            .read_txn()
+            .map_err(|e| WorkerError::Ops(format!("consolidation read_txn: {e:?}")))?;
+        let table = rtxn
+            .open_table(MEMORIES_TABLE)
+            .map_err(|e| WorkerError::Ops(format!("open MEMORIES: {e:?}")))?;
+        for entry in table
+            .iter()
+            .map_err(|e| WorkerError::Ops(format!("iter MEMORIES: {e:?}")))?
+        {
+            let (_, value) = entry.map_err(|e| WorkerError::Ops(format!("row: {e:?}")))?;
+            let meta = value.value();
+            if meta.created_at_unix_nanos < recency_floor_nanos
+                || meta.tombstoned_at_unix_nanos.is_some()
+                || meta.consolidated_at_unix_nanos.is_some()
+            {
+                continue;
+            }
+            let Ok(kind) = meta.kind() else { continue };
+            if kind != MemoryKind::Episodic {
+                continue;
+            }
+            by_context
+                .entry(BucketKey {
+                    namespace_id: meta.namespace_id,
+                    space_id_bytes: meta.space_id_bytes,
+                    session: meta.session(),
+                })
+                .or_default()
+                .push(WindowCandidate {
+                    memory_id: meta.memory_id(),
+                    created_at_unix_nanos: meta.created_at_unix_nanos,
+                    subject: meta.subject().map(|subject| subject.to_bytes()),
+                });
         }
-        if meta.tombstoned_at_unix_nanos.is_some() {
-            continue;
-        }
-        if meta.consolidated_at_unix_nanos.is_some() {
-            continue; // already part of an earlier consolidation
-        }
-        let Ok(kind) = meta.kind() else { continue };
-        if kind != MemoryKind::Episodic {
-            continue;
-        }
-        // Bucket by the full (namespace, space, session) tuple so no two
-        // tenants/spaces are ever clustered together — session alone is
-        // not tenant-unique (see BucketKey).
-        by_context
-            .entry(BucketKey {
-                namespace_id: meta.namespace_id,
-                space_id_bytes: meta.space_id_bytes,
-                session: meta.session(),
-            })
-            .or_default()
-            .push(WindowCandidate {
-                memory_id: meta.memory_id(),
-                created_at_unix_nanos: meta.created_at_unix_nanos,
-            });
     }
     Ok(by_context)
+}
+
+fn frame_vector(
+    ctx: &WorkerContext,
+    id: MemoryId,
+) -> Result<Option<[f32; VECTOR_DIM]>, WorkerError> {
+    for store in ctx.ops.executor.stores.sweep_targets() {
+        let rtxn = store
+            .read_txn()
+            .map_err(|e| WorkerError::Ops(format!("consolidation vector read_txn: {e:?}")))?;
+        // A vector that will not open is an erased subject's embedding, so
+        // this memory drops out of the clustering pass — which is the
+        // guarantee working. Logged rather than swallowed, and kept distinct
+        // from "this store does not hold the row", which is the `Ok(None)`
+        // the loop continues on.
+        match brain_metadata::memory_frames::read_memory_frame(&store, &rtxn, id) {
+            Ok(Some(vector)) => return Ok(Some(vector)),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    target: "brain_workers::consolidation",
+                    ?id,
+                    error = %e,
+                    "stored vector did not open; this memory is left out of consolidation",
+                );
+                return Ok(None);
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn any_already_consolidated(
     ctx: &WorkerContext,
     cluster: &[MemoryId],
 ) -> Result<bool, WorkerError> {
-    let metadata = ctx.ops.executor.metadata.clone();
-    let rtxn = metadata
-        .read_txn()
-        .map_err(|e| WorkerError::Ops(format!("any-consol read_txn: {e:?}")))?;
-    let table = rtxn
-        .open_table(MEMORIES_TABLE)
-        .map_err(|e| WorkerError::Ops(format!("open MEMORIES: {e:?}")))?;
-    for id in cluster {
-        let row = table
-            .get(id.to_be_bytes())
-            .map_err(|e| WorkerError::Ops(format!("get: {e:?}")))?;
-        if let Some(access) = row {
-            if access.value().consolidated_at_unix_nanos.is_some() {
-                return Ok(true);
+    for store in ctx.ops.executor.stores.sweep_targets() {
+        let rtxn = store
+            .read_txn()
+            .map_err(|e| WorkerError::Ops(format!("any-consol read_txn: {e:?}")))?;
+        let table = rtxn
+            .open_table(MEMORIES_TABLE)
+            .map_err(|e| WorkerError::Ops(format!("open MEMORIES: {e:?}")))?;
+        for id in cluster {
+            if let Some(access) = table
+                .get(id.to_be_bytes())
+                .map_err(|e| WorkerError::Ops(format!("get: {e:?}")))?
+            {
+                if access.value().consolidated_at_unix_nanos.is_some() {
+                    return Ok(true);
+                }
             }
         }
     }
     Ok(false)
 }
 
-/// Read placeholder texts for the cluster's source memories. v1's
-/// MemoryMetadata stores only `text_size`, not the actual text — so
-/// we synthesize a stable string ("memory_<id>"). The text fed to
-/// the summarizer is therefore deterministic but synthetic. Real
-/// deployments inject a Summarizer that ignores the placeholder and
-/// fetches text from the arena.
+/// Read placeholder texts for the cluster's source memories.
+///
+/// `MemoryMetadata` carries only `text_size`, not the text, and this
+/// function does not read `TEXTS_TABLE` — where a memory's text
+/// actually lives. It synthesizes a stable `"memory_<id>"` string per
+/// source instead, so what the summarizer receives is deterministic but
+/// synthetic. A [`Summarizer`] implementation that wants the real text
+/// must fetch it itself, by memory id, from the metadata store.
 fn fetch_texts(
     ctx: &WorkerContext,
     cluster: &[MemoryId],
 ) -> Result<Option<Vec<String>>, WorkerError> {
-    let metadata = ctx.ops.executor.metadata.clone();
-    let rtxn = metadata
-        .read_txn()
-        .map_err(|e| WorkerError::Ops(format!("fetch_texts read_txn: {e:?}")))?;
-    let table = rtxn
-        .open_table(MEMORIES_TABLE)
-        .map_err(|e| WorkerError::Ops(format!("open MEMORIES: {e:?}")))?;
     let mut texts = Vec::with_capacity(cluster.len());
     let mut seen: HashSet<MemoryId> = HashSet::with_capacity(cluster.len());
     for id in cluster {
         if !seen.insert(*id) {
             continue;
         }
-        let row = table
-            .get(id.to_be_bytes())
-            .map_err(|e| WorkerError::Ops(format!("get: {e:?}")))?;
-        let Some(access) = row else {
+        let mut found = false;
+        for store in ctx.ops.executor.stores.sweep_targets() {
+            let rtxn = store
+                .read_txn()
+                .map_err(|e| WorkerError::Ops(format!("fetch_texts read_txn: {e:?}")))?;
+            let table = rtxn
+                .open_table(MEMORIES_TABLE)
+                .map_err(|e| WorkerError::Ops(format!("open MEMORIES: {e:?}")))?;
+            if table
+                .get(id.to_be_bytes())
+                .map_err(|e| WorkerError::Ops(format!("get: {e:?}")))?
+                .is_some()
+            {
+                found = true;
+                break;
+            }
+        }
+        if !found {
             return Ok(None);
-        };
+        }
         // v1: no arena yet → use a synthetic placeholder. The text
         // is stable per memory_id so the request_id derived from the
         // cluster + summary is deterministic across retries.
-        let _meta = access.value();
         texts.push(format!("memory_{}", id.raw()));
     }
     Ok(Some(texts))
@@ -598,34 +746,54 @@ fn stamp_sources(
     cluster: &[MemoryId],
     now_unix_nanos: u64,
 ) -> Result<(), WorkerError> {
-    let metadata = ctx.ops.executor.metadata.clone();
-    let wtxn = metadata
-        .write_txn()
-        .map_err(|e| WorkerError::Ops(format!("stamp write_txn: {e:?}")))?;
-    {
-        let mut table = wtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(|e| WorkerError::Ops(format!("stamp open MEMORIES: {e:?}")))?;
-        let unique: BTreeSet<MemoryId> = cluster.iter().copied().collect();
-        for id in unique {
-            let key = id.to_be_bytes();
-            let prior = table
-                .get(key)
-                .map_err(|e| WorkerError::Ops(format!("stamp get: {e:?}")))?
-                .map(|a| a.value());
-            let Some(mut meta) = prior else { continue };
-            if meta.consolidated_at_unix_nanos.is_some() {
-                continue; // set-once idempotency
+    for metadata in ctx.ops.executor.stores.sweep_targets() {
+        let wtxn = metadata
+            .write_txn()
+            .map_err(|e| WorkerError::Ops(format!("stamp write_txn: {e:?}")))?;
+        {
+            let mut table = wtxn
+                .open_table(MEMORIES_TABLE)
+                .map_err(|e| WorkerError::Ops(format!("stamp open MEMORIES: {e:?}")))?;
+            let unique: BTreeSet<MemoryId> = cluster.iter().copied().collect();
+            for id in unique {
+                let key = id.to_be_bytes();
+                let prior = table
+                    .get(key)
+                    .map_err(|e| WorkerError::Ops(format!("stamp get: {e:?}")))?
+                    .map(|a| a.value());
+                let Some(mut meta) = prior else { continue };
+                if meta.consolidated_at_unix_nanos.is_some() {
+                    continue; // set-once idempotency
+                }
+                meta.consolidated_at_unix_nanos = Some(now_unix_nanos);
+                table
+                    .insert(key, meta)
+                    .map_err(|e| WorkerError::Ops(format!("stamp insert: {e:?}")))?;
             }
-            meta.consolidated_at_unix_nanos = Some(now_unix_nanos);
-            table
-                .insert(key, meta)
-                .map_err(|e| WorkerError::Ops(format!("stamp insert: {e:?}")))?;
         }
+        wtxn.commit()
+            .map_err(|e| WorkerError::Ops(format!("stamp commit: {e:?}")))?;
     }
-    wtxn.commit()
-        .map_err(|e| WorkerError::Ops(format!("stamp commit: {e:?}")))?;
     Ok(())
+}
+
+/// The namespace name a consolidation bills to.
+///
+/// Falls back to the system namespace so an unresolvable id degrades to "no
+/// credential for this namespace" rather than panicking a worker cycle.
+fn namespace_name_for(ctx: &WorkerContext, namespace: NamespaceId) -> String {
+    ctx.ops
+        .executor
+        .stores
+        .shared()
+        .read_txn()
+        .ok()
+        .and_then(|rtxn| {
+            brain_metadata::namespace::namespace_name(&rtxn, namespace)
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_else(|| brain_extractors::SYSTEM_NAMESPACE.to_string())
 }
 
 fn now_unix_nanos() -> u64 {

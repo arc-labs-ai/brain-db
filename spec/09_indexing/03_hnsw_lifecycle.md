@@ -4,20 +4,24 @@ Persistence and maintenance. The HNSW index is derived state; this file specifie
 
 ## Persistence
 
-The HNSW index is **not persisted** as a primary on-disk structure. It's rebuilt at startup from the arena and metadata. This section specifies the rebuild path and an optional persistence mechanism for fast restart.
+The HNSW index is never a primary on-disk structure. A graph dump is written on every snapshot cycle and loaded at startup when it verifies, and the rebuild from durable state is always there underneath it. This section specifies both paths and how a restart chooses between them.
 
 ### 1. Why no primary persistence
 
-The HNSW graph is derived state — given the vectors (in the arena) and which memories are active (in the metadata), the graph can be rebuilt deterministically.
+The HNSW graph is derived state — given the sealed vectors in redb and which memories are active (in the metadata), the graph can be rebuilt deterministically.
 
-The index could be persisted for fast startup. It is not, by default, because:
+The graph is never the primary copy of anything, and the rebuild path is always
+available:
 
 - **The graph is large** — ~150 MB per million memories.
 - **The graph is fragile** — a partial write or corruption corrupts the entire structure; partial recovery is hard.
-- **The rebuild is fast enough** — 5–30 seconds for 1M memories with parallel insertion.
-- **The arena and metadata are the source of truth** — persisting derived state risks divergence.
+- **The rebuild is affordable** — ~30 seconds for 1M memories.
+- **redb payloads and metadata are the source of truth** — the graph is derived state, so a dump is an optimisation and never an authority.
 
-Restart cost is the main downside. For deployments where minute-scale restart is acceptable, no-persistence is simpler. For deployments where every second matters, the optional persistence (§ 5) helps.
+That is why a dump is refused rather than trusted whenever anything about it
+fails to verify (§5.2), and why a restored backup rebuilds instead of loading
+one (§9). What the dump buys is restart time, which is the whole reason the
+snapshot worker writes one on every cycle (§5).
 
 ### 2. The rebuild procedure
 
@@ -25,25 +29,26 @@ At startup, after WAL replay completes ([08.04 Recovery](../08_storage/04_recove
 
 ```
 1. Initialize an empty HNSW with configured parameters.
-2. Iterate over all active memories in the metadata store.
-3. For each memory:
-   a. Read the vector from the arena.
-   b. Insert into HNSW.
-   c. Update id maps.
-4. The HNSW is now consistent with the arena and metadata.
+2. Enumerate active memory rows and resolve their sealed vectors from redb
+   through RedbRebuildSource, using the same source as runtime rebuilds
+   ([06_persistence.md](06_persistence.md) §2a).
+3. For each pair, in order:
+   a. Insert into HNSW.
+   b. Update the id map.
+4. Publish the result, folding in the pending buffer so a boot-time
+   insert cannot be lost.
 5. The shard is marked ready.
 ```
 
-The iteration is parallelized:
-- The metadata store is read sequentially (it's a B-tree; sequential read is fast).
-- Vectors are batched and inserted in parallel batches.
+Step 3 is **sequential**. The insert loop runs on the shard's own executor, one
+vector at a time, which keeps the build deterministic and keeps the ordering
+that graph quality depends on (§4).
 
-For 1M memories on commodity hardware:
-- Single-threaded: ~30 seconds.
-- 4-thread: ~10 seconds.
-- 16-thread: ~5 seconds.
-
-Up to `nproc` parallelism is used by default; configurable via `[ann] rebuild_threads`.
+For 1M memories on commodity hardware the sequential build is ~30 seconds. The
+`hnsw_rs` parallel insert path would bring that to ~5 seconds on 16 threads;
+Brain does not use it, so that figure is headroom rather than a measurement of
+this path. The snapshot path (§5) is what makes the 30 seconds rare, not
+parallelism.
 
 ### 3. Active memories only
 
@@ -51,47 +56,61 @@ Only active (non-tombstoned) memories are inserted into the rebuilt HNSW. Tombst
 
 ### 4. Memory order
 
-The order of insertion during rebuild affects HNSW quality slightly. Metadata-store order is used, which is roughly insertion order (B-tree is keyed by MemoryId, and MemoryIds are roughly time-ordered via UUIDv7).
+The order of insertion during rebuild affects HNSW quality slightly. Metadata-store order is used, which is roughly insertion order — but not because of a timestamp. A `MemoryId` packs `shard_id` (u16), `slot_id` (u48) and `version` (u32), with no time component anywhere in it. Within one shard the leading `shard_id` is constant, so byte order is slot order, and slots come from a monotonic counter: later encodes get higher slots. That is what makes a keyed scan approximate creation order.
 
 For pathological inputs (e.g., memories that lie exactly on a 1D manifold), insertion order matters more. For typical workloads, the order is effectively random.
 
-### 5. Optional fast-restart persistence
+### 5. Fast-restart persistence
 
 For deployments wanting faster restart, a serialized HNSW can be written to disk during checkpointing. This is the **HNSW snapshot**.
 
 #### 5.1 Procedure
 
-During checkpointing ([08.05 Checkpointing](../08_storage/05_checkpointing.md)):
+Taking a snapshot brackets a checkpoint and then lays out a bundle. The graph dump belongs to the **bundle**, not to the checkpoint sequence: CHECKPOINT_BEGIN → msync the arena → CHECKPOINT_END carries no index step at all. After CHECKPOINT_END, alongside the reflinked arena, metadata and WAL segments:
 
-1. Pause writes briefly (the checkpoint drain).
-2. Serialize the HNSW state to a file: `data/<shard>/hnsw_snapshot.bin`.
-3. Include the durable LSN at which the snapshot was taken.
-4. Resume writes.
+1. Write the published graph as three files under the bundle directory, at the basename `hnsw`.
+2. Stamp the checkpoint's durable LSN into the wrapper as `taken_at_lsn`.
 
-The HNSW snapshot file format:
+Writes are never paused — not for the checkpoint and not for the dump. There is no drain anywhere in the path, and no stall to budget for. The whole sequence runs as a task on the shard's own executor, so a write that interleaves with it simply lands above `taken_at_lsn`, which is exactly what the restore's tail-replay is for. See [08.05 Checkpointing](../08_storage/05_checkpointing.md) §3a for why the durable watermark makes a drain unnecessary.
+
+A snapshot is a **triple**, because hnsw_rs's own dump is two files and Brain's wrapper is the third:
+
+```
+<dir>/hnsw.hnsw.graph     hnsw_rs graph dump
+<dir>/hnsw.hnsw.data      hnsw_rs data dump
+<dir>/hnsw.brain          Brain's wrapper, written LAST
+```
+
+The wrapper is written last, so its presence is the marker for "snapshot complete", and it carries the BLAKE3 of each sibling so cross-file integrity is verifiable from the wrapper alone:
 
 ```
 [header: 64 bytes]
-  magic: "BHN0"  (Brain HNSW v0)
-  format_version: u32
+  magic: "BHN0"
+  format_version: u32            (= 3)
   shard_uuid: [u8; 16]
   taken_at_lsn: u64
-  graph_size: u64
-  parameters: { M, ef_construction }
-  header_crc32c: u32
-[graph data: serialized via hnsw_rs's built-in serialization]
-[id_map data: serialized HashMaps]
-[footer: 8 bytes — full-file BLAKE3 hash truncated to u64]
+  graph_node_count: u64
+  parameters: { m, ef_construction, ef_search, ef_search_max }
+  vector_dim: u32
+  header_crc32c: u32             (CRC32C over bytes [0..60])
+[id_map: count, then (memory_id, internal_id) pairs, then next_internal_id]
+[tombstones: bitmap words + set count]
+[graph_hash: BLAKE3 of hnsw.hnsw.graph]
+[data_hash:  BLAKE3 of hnsw.hnsw.data]
+[footer: 8 bytes — BLAKE3 of everything before it, truncated to u64]
 ```
 
 #### 5.2 Restore
 
-At startup, if a snapshot exists and is valid:
+At startup, the shard takes the most recent snapshot directory and, if its triple loads and verifies:
 
-1. Read the header; verify magic, version, shard_uuid, CRC.
-2. Deserialize the graph and id maps.
-3. Replay WAL records since `taken_at_lsn` (these add memories that came after the snapshot).
-4. The HNSW is now current.
+1. Read the wrapper header; verify magic, format version, shard_uuid, header CRC, and both sibling hashes.
+2. Deserialize the graph, the id map and the tombstone bitmap, and publish it as the main graph.
+3. Tail-replay: scan the arena and push every memory the loaded graph doesn't hold into the pending buffer. Those are the writes that landed after `taken_at_lsn`.
+4. Reconcile deletes: for every id the snapshot holds, re-tombstone the ones redb now marks inactive. The arena tail carries only active memories, so a FORGET that landed after `taken_at_lsn` is invisible to step 3 and would otherwise leave a ghost node — a live top-k slot diverging from redb indefinitely.
+5. The HNSW active set now matches redb's.
+
+Any failure along the way — no snapshot, wrong magic, wrong format version, wrong shard_uuid, failed CRC or hash, hnsw_rs deserialization error — logs and falls through to the full rebuild. The rebuild is correct on its own; the snapshot only makes it faster.
 
 For a snapshot covering 1M memories plus 1000 post-snapshot WAL records:
 - Snapshot deserialize: ~1-2 seconds.
@@ -106,34 +125,31 @@ If the snapshot is corrupted (CRC fails, deserialize errors), the system falls b
 
 If the snapshot is older than the metadata (some checkpointing failure), the LSN comparison detects this and the system rebuilds rather than using a stale snapshot.
 
-### 6. The choice between persistence options
+### 6. What a restart actually costs
 
-| Option | Restart time | Disk overhead | Complexity |
-|---|---|---|---|
-| No persistence (default) | 5-30 s for 1M | 0 | Lowest |
-| Periodic snapshot | 3-5 s for 1M | ~150 MB per snapshot | Medium |
+These are not two modes to choose between. The dump is always written; which path a restart takes depends only on whether a dump verifies.
 
-For most deployments, no persistence is fine. For large shards or restart-sensitive deployments, snapshots help.
+| Path | Restart time (1M) | Disk overhead |
+|---|---|---|
+| Dump loads | 3-5 s | ~150 MB per snapshot |
+| Dump missing or refused | ~30 s | — |
 
-The configuration knob:
+The only knob is how often the snapshot worker runs:
 
 ```
-[ann.persistence]
-mode = "rebuild"     # or "snapshot"
-snapshot_interval = "10m"
+[workers]
+snapshot_interval_sec = 3600   # compiled default, and the value both shipped configs set
 ```
 
-### 7. The metadata-only rebuild
+Lengthening it widens the WAL tail a restart must replay past `taken_at_lsn`; it does not turn persistence off.
 
-A subtle case: what if the arena is fine but the metadata store is restored from an older backup?
+### 7. Rebuild after restoring durable state
 
-- The metadata says memory M exists.
-- The arena slot for M is the right vector (assuming arena wasn't restored).
-- HNSW rebuild finds M in metadata, reads its vector from the arena, inserts it.
-
-Result: the rebuilt HNSW is consistent with both the arena and metadata. No issue.
-
-The opposite case (arena restored but metadata current) is more problematic — the metadata might reference vectors that aren't in the older arena. This is detected during rebuild and logged as warnings. Affected memories are skipped.
+The memory HNSW reads active membership and sealed vectors from redb at boot
+and runtime. An arena image cannot substitute for missing or damaged payload
+rows: it contains only 64-byte slot metadata. Restore a verified coherent
+snapshot and its WAL rather than mixing independently dated arena and redb
+files. Ordinary replay skips through the snapshot's durable watermark.
 
 ### 8. Recovery integration
 
@@ -152,23 +168,23 @@ Steps 1-5 are sequential within a shard. Across shards, they happen in parallel.
 
 ### 9. Snapshot vs full backup
 
-The HNSW snapshot is a fast-restart artifact, not a backup. A backup of the shard ([08.06 Snapshots](../08_storage/06_snapshots.md)) doesn't need to include the HNSW snapshot; the arena and metadata are sufficient to reconstruct everything.
+The HNSW snapshot is a fast-restart artifact, not a backup. The arena and metadata are sufficient to reconstruct everything, so the snapshot bundle's manifest ([08.06 Snapshots](../08_storage/06_snapshots.md)) deliberately leaves the HNSW triple out of the files it hashes: a restored bundle rebuilds the index rather than trusting a graph from it.
 
-If a backup includes the HNSW snapshot, restore can use it for faster shard ready time. If not, rebuild from arena + metadata.
+What the triple does serve is this shard's own restart, where the directory it was written into is still the one the shard reads.
 
 ### 10. Cross-version persistence
 
-The HNSW snapshot's format version protects against incompatible loads. If the binary is upgraded and the snapshot's format is older, the system falls back to rebuild.
+The wrapper's `format_version` protects against incompatible loads: a version this binary doesn't write is refused and the shard rebuilds instead.
 
-This means a Brain upgrade can mean a slower first restart (for the rebuild) but no data loss.
+So a restart on a binary whose snapshot format moved is a slower first start, never a wrong index and never data loss — the graph is derived state, and the arena and metadata it derives from are untouched.
 
 ### 11. The "warm" rebuild
 
 For large shards where rebuild takes a meaningful fraction of a minute, a "warm" path could expose: respond to read queries against the partially-built index (with degraded recall) while rebuild completes.
 
-This is not currently implemented. The shard isn't marked ready until rebuild completes; queries return `ShardNotReady` until then.
+This is not implemented, and it is not planned. The shard is not registered as serving until its boot rebuild or snapshot load completes; a query routed to a shard that is not there answers `ShardUnavailable`.
 
-A future enhancement (open question, [`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md)): partial-readiness, where the shard accepts queries during rebuild with a "best effort" recall caveat.
+Partial-readiness — accepting queries against a half-built index with a "best effort" recall caveat — is a design goal at most. Nothing in the engine can express a degraded-recall answer.
 
 ## Maintenance
 
@@ -194,70 +210,71 @@ A background task per shard:
 
 ```
 loop {
-    sleep(maintenance_interval);  // default 5 min
+    sleep(hnsw_maintenance_interval_sec);  // 300 s in both shipped configs
 
-    let stats = collect_index_stats(shard);
-    let action = decide_action(stats);
-
-    match action {
+    let stats = collect_index_stats(shard);   // IndexStats
+    match decide_action(stats, thresholds) {
         Action::None => continue,
-        Action::PartialRebuild => partial_rebuild(shard),
+        Action::ScheduleRebuildSoon => record_intent(shard),
         Action::FullRebuild => full_rebuild(shard),
-        Action::ScheduleRebuildSoon => schedule(shard),
     }
 }
 ```
 
-The worker is rate-limited; one maintenance action per shard at a time.
+`Action` has exactly those three variants. There is no `PartialRebuild` — see §19. The worker is also the only thing that flushes pending into the main graph on a cadence; nothing rate-limits it beyond its own interval.
 
 ### 14. Decision criteria
 
 ```rust
-fn decide_action(stats: IndexStats) -> Action {
-    if stats.tombstone_ratio > 0.30 {
+pub fn decide_action(stats: IndexStats, t: RebuildThresholds) -> Action {
+    if stats.tombstone_ratio > t.tombstone_full_rebuild {   // 0.30
         return Action::FullRebuild;
     }
-    if stats.recall_estimate < 0.90 {
+    if stats.recall_estimate < t.recall_full_rebuild {      // 0.90 — unreachable
         return Action::FullRebuild;
     }
-    if stats.tombstone_ratio > 0.15 || stats.recall_estimate < 0.93 {
+    if stats.tombstone_ratio > t.tombstone_schedule         // 0.15
+        || stats.recall_estimate < t.recall_schedule {      // 0.93 — unreachable
         return Action::ScheduleRebuildSoon;
     }
     Action::None
 }
 ```
 
-Thresholds are configurable. Defaults are conservative — most workloads never hit them.
+`RebuildThresholds::default()` supplies 0.30 / 0.90 / 0.15 / 0.93. **These are compiled defaults, not config keys** — no TOML section carries them, and the config structs use `deny_unknown_fields`, so inventing one is a boot failure.
 
-### 15. The recall estimate
+**The tombstone ratio is the only live signal.** `IndexStats.recall_estimate` is stamped `1.0` on every tick, so neither recall branch can ever be taken. They are unit-tested as pure functions and dead in a running shard.
 
-The maintenance worker estimates current recall by:
+### 15. There is no recall estimate
 
-1. Selecting a random sample of recent queries (logged with their results).
-2. Re-running them with a much higher ef_search (say, 500) to get a "near-truth" result set.
-3. Comparing the original result set's overlap with the higher-ef set.
+Nothing in the engine measures recall. The field exists on `IndexStats` and the worker fills it with `1.0` because query-sample logging is not wired: no query's results are retained, so there is nothing to re-run at a wider beam and nothing to compute an overlap against.
 
-The overlap fraction approximates recall@K. If it falls below the configured threshold, rebuild is triggered.
+The consequence is worth stating plainly: **topological drift (§12.2) is unmonitored.** A graph whose quality has degraded without its tombstone ratio rising triggers no rebuild and raises no metric. The only recourse is an operator-triggered rebuild (§22).
 
-This is an approximation — not exact ground-truth — but adequate for detecting drift. Exact ground truth is not computed (would require brute-force search over all vectors, expensive).
+A recall evaluation is a design goal, not shipped. It would need a retrieval-only ground-truth harness, which does not exist.
 
 ### 16. Full rebuild
 
 Procedure:
 
-1. **Build new index in the background.** Allocate a new HNSW; iterate over active memories; insert each in parallel.
-2. **Wait for catch-up.** Once the new index is built, apply any inserts that happened during the build (via WAL replay from the build-start LSN).
-3. **Atomic swap.** Replace the active HNSW with the new one. Old HNSW is freed after no readers reference it (via Arc/epoch).
-4. **Cleanup.** Free the old graph's memory.
+1. **Read the live set.** Ask redb for every active memory's write-time vector. The arena has no embeddings at boot or runtime ([06_persistence.md](06_persistence.md) §2a).
+2. **Build.** Allocate a new HNSW and insert each vector sequentially, with no lock held.
+3. **Fold and publish, as one step.** `flush_with_rebuild` takes the pending buffer's entries, lets them shadow the redb snapshot for any id in both (the buffered vector is the later write), builds the graph from the union, then stores the new epoch and drains the folded entries under the same guard.
+
+Step 3 is the catch-up, and it is why no WAL replay is needed between
+build-start and swap: anything written while the build ran is in the pending
+buffer, and the buffer is read inside the publishing call rather than before
+it. The old graph is freed once the last reader holding its `Arc` drops the
+reference — there is no separate cleanup step.
 
 The rebuild is non-blocking — reads and writes continue against the old index during the build. The atomic swap is a brief moment (microseconds).
 
 ### 17. Rebuild duration
 
-For 1M active memories with parallel insertion:
+For 1M active memories:
 
-- Build phase: 5-30 seconds.
-- Catch-up phase: typically < 1 second (only inserts during build need re-application).
+- Build phase: ~30 seconds sequential (5 seconds is what the unused parallel insert path would give).
+- Fold: proportional to the pending buffer, which is bounded by the writes taken since the last publish — typically well under a second.
 - Swap: microseconds.
 
 For larger shards (10M), build phase scales linearly. Very large rebuilds may be spread across multiple cycles to avoid using too much memory at once.
@@ -266,7 +283,7 @@ For larger shards (10M), build phase scales linearly. Very large rebuilds may be
 
 During rebuild, both the old and new HNSW are in memory: ~300 MB for 1M memories. For larger shards, rebuild memory peaks proportionally.
 
-A configuration knob `ann.rebuild_max_memory_gb` bounds this. If a rebuild would exceed the limit, it's split into multiple phases (each phase rebuilds a subset of nodes; not currently implemented, tracked as future work).
+Nothing bounds this today: there is no memory cap on a rebuild and no phase-splitting, so a shard sized such that two copies of its graph do not fit is a shard whose rebuild cannot run. Sizing is the operator's lever — the 0.30 tombstone threshold is what decides when the second copy appears.
 
 ### 19. Partial rebuild
 
@@ -280,32 +297,30 @@ This is faster than a full rebuild but more complex. Brain doesn't currently imp
 
 ### 20. The maintenance worker schedule
 
-The worker runs:
-- On a regular interval (default 5 minutes) to check stats.
-- After bulk operations (consolidation, migration, large FORGETs).
-- On-demand via `ADMIN_REBUILD_ANN`.
+The worker runs on its interval and nothing else: `[workers] hnsw_maintenance_interval_sec`, 300 in both shipped configs. **It is not event-driven.** No bulk operation — consolidation, schema migration, a large FORGET run — wakes it early; those raise the tombstone ratio and the next tick observes it. An operator who does not want to wait for a tick uses the route in §22, which rebuilds directly rather than nudging the worker.
 
-The interval is conservative; most shards won't need maintenance most of the time. The worker's check itself is cheap (just reading stats); only the rebuild action is expensive.
+The worker's check itself is cheap (reading entry and tombstone counts); only the rebuild action is expensive.
 
 ### 21. Maintenance and snapshots
 
-When a snapshot is taken (`ADMIN_SNAPSHOT_CREATE`), the snapshot includes the HNSW snapshot file (if persistence is enabled) reflecting the current state.
+The snapshot worker writes the graph dump as part of its bundle (§5.1), so a snapshot's graph reflects the generation published when it ran.
 
-Maintenance shouldn't run concurrently with snapshot creation. The two are serialized: if a snapshot is being taken, maintenance defers; if maintenance is running, snapshot waits briefly.
+**Nothing serialises maintenance against snapshot creation.** There is no mutual-exclusion gate, no deferral and no wait: both run as tasks on the shard's own single-threaded executor, which is what keeps them from interleaving mid-operation. A rebuild that publishes a new generation while a snapshot is being laid out leaves the snapshot describing the older one — correct, because the dump's `taken_at_lsn` is what a restore reconciles against, not the generation id.
 
 ### 22. Manual rebuild
 
-`ADMIN_REBUILD_ANN` triggers an immediate full rebuild. Use cases:
+`POST /v1/rebuild-ann?shard=N` triggers an immediate full rebuild of that shard's memory HNSW. `POST /v1/rebuild?index=<target>&shard=N` does the same for any derived index. `shard` is **required** on both — there is no all-shards form.
+
+Use cases:
 
 - After a known event that degraded the index (mass deletion, model migration).
-- Before a benchmark, to ensure fresh graph quality.
+- Before a benchmark, to get a fresh graph.
+- To reclaim a FORGET-heavy shard's index footprint without waiting for the 0.30 ratio.
 - For debugging.
 
-The operation:
-1. Rejects if a rebuild is already in progress.
-2. Triggers the rebuild.
-3. Returns immediately (rebuild is async).
-4. Status is queryable via `ADMIN_STATS`.
+The route is **synchronous**: it awaits the rebuild and answers `201` with the entry count and elapsed time, or `500` with a generic message (the detail goes to the log). There is no status to poll and no job id.
+
+It does **not** reject a concurrent rebuild — no in-progress guard exists. Two overlapping calls on one shard are serialised by the shard's executor rather than refused.
 
 ### 23. Failure handling
 
@@ -313,20 +328,23 @@ A rebuild can fail due to:
 
 - **OOM** during build. The build is aborted; the old HNSW remains active.
 - **Crash during build.** Same as OOM — the old HNSW is what remains at startup.
-- **Inconsistency detected** (e.g., a vector fails norm validation during insertion). The corrupted memory is logged; rebuild continues with valid ones; the corrupted memories are flagged for repair.
+- **A duplicate MemoryId** in the source set. `IdMap::insert` refuses it and the build fails rather than letting `hnsw_rs` overwrite a node.
 
-A failed rebuild doesn't degrade the running state; the old index continues to serve.
+A failed rebuild doesn't degrade the running state; the old index continues to serve, because the new generation is only published once the build completes.
+
+There is no per-memory "flagged for repair" state. A memory that cannot be inserted fails the build; nothing records it for a later pass.
 
 ### 24. Monitoring
 
-Metrics exposed by the maintenance worker:
+The maintenance worker exposes no metrics of its own. The three HNSW gauges on `GET /metrics` are sampled from the shard's live index, not from the worker:
 
-- `last_check_at`, `last_check_decision` — last decision and timestamp.
-- `last_rebuild_at`, `last_rebuild_duration_ms` — last successful rebuild.
-- `current_recall_estimate` — most recent recall estimate.
-- `pending_rebuild_eta` — if a rebuild is scheduled, when it will start.
+- `brain_hnsw_node_count{shard}`
+- `brain_hnsw_tombstone_count{shard}`
+- `brain_hnsw_tombstone_ratio{shard}`
 
-Operators monitor these to ensure the worker is functioning.
+The richer families an operator would want here — search visits, recall estimate, and rebuild timing including `last_rebuild_at` and `last_rebuild_duration_ms` — are **deferred and not emitted**. What the worker leaves behind is log lines: its decision each tick, and the entry count and elapsed time of any rebuild it ran.
+
+So "is the worker functioning" is a log question today, not a metrics question.
 
 ### 25. Maintenance and write throughput
 
@@ -341,7 +359,7 @@ The dip is typically 10-20% during the build phase, recovering after. For most w
 
 A more sophisticated maintenance approach: as inserts happen, periodically clean up nearby tombstoned nodes. This avoids the "stop the world" feel of full rebuilds.
 
-The technique is well-documented but implementation-heavy. Brain sticks with the simpler full-rebuild approach. Continuous cleanup is tracked in [`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md).
+The technique is well-documented but implementation-heavy. Brain sticks with the simpler full-rebuild approach.
 
 ---
 

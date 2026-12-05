@@ -1,0 +1,1735 @@
+//! Entity mentions — the only place an entity's name is stored.
+//!
+//! An entity row is an identity row: id, type, name tag, optional
+//! `kb_ref`. Every spelling of the name lives here instead, on a
+//! **mention**, whose payload is sealed under whichever key the mention's
+//! own subject column names. A read renders an entity by its earliest
+//! surviving mention by `recorded_at`; an entity with no surviving
+//! mention is unnamed.
+//!
+//! ## Which key seals a mention
+//!
+//! The mention row's **subject column** decides, and nothing else does —
+//! the same rule [`crate::tables::memory_payload`] states for a memory's
+//! three payloads.
+//!
+//! - A mention that names a subject is sealed under that subject's data
+//!   key, and that subject's erasure both destroys the key and removes
+//!   the row.
+//! - A mention in a namespace's reserved KNOWLEDGE SPACE
+//!   ([`crate::tables::scope::knowledge_space`]) names **no** subject. The
+//!   name it carries is the tenant's, not one end user's, so it is sealed
+//!   under the **space-level payload key** and no subject erasure reaches
+//!   it.
+//!
+//! A knowledge-space mention's subject column holds
+//! [`SubjectId::KNOWLEDGE_BASE`], and [`EntityMentionRow::subject`]
+//! reports that as `None`. No subject an application can name derives to
+//! those bytes, so the all-zero band of
+//! [`ENTITY_MENTIONS_BY_SUBJECT_TABLE`] is a band **no erasure sweep can
+//! range over**: [`mentions_of_subject_bounds`] takes a real subject, and
+//! an erasure never carries one that is not. The mention therefore stays
+//! enumerable by entity and by memory — a read still names the entity, a
+//! `FORGET` still archives it — while being unreachable from the one
+//! enumeration that destroys rows.
+//!
+//! ## Why the name cannot live on the row
+//!
+//! A canonical name is unique within `(space, entity type)`, and a
+//! uniqueness constraint over many subjects needs a key both writes can
+//! compute. Per-subject data keys cannot give one — the same name sealed
+//! under two subjects' keys is two different ciphertexts — so the
+//! constraint runs over a **name tag**: a keyed digest of the entity
+//! type and the normalised name under a key held per space. The tag is
+//! comparable across every subject in the space, which is exactly why no
+//! subject-key destruction reaches it; it dies with the entity row that
+//! holds it.
+//!
+//! That key is the name-tag MAC key derived from the space key
+//! ([`NameTagKey`]); it is read from the keystore by
+//! [`crate::entity::keys::KeystoreEntityKeys`], and it dies with the
+//! space key a purge destroys first.
+//!
+//! A tag is engine-internal and is emitted on no surface.
+//!
+//! ## What a mention guarantees
+//!
+//! - The spelling of an attributed mention is readable only to a holder
+//!   of the writing subject's data key. Destroying that key makes every
+//!   mention of that subject, live and archived, unreadable at once.
+//! - The spelling of a knowledge-space mention is readable to every key
+//!   in the space and dies only with the space. That is **cover, not
+//!   erasure**, and it is the point: a tenant-level name must not be
+//!   destroyable by one end user's erasure request.
+//! - The seal is bound to the scope-qualified mention key, so a
+//!   ciphertext cannot be relocated to another entity, subject, memory
+//!   or space and still open.
+//! - An archived mention is ciphertext under a live key and is
+//!   restorable, so residency is not recoverability: an entity whose
+//!   mentions are all archived still has a name to restore and is not
+//!   collected.
+
+use std::collections::BTreeMap;
+
+use brain_core::{EntityId, EntityTypeId, MemoryId};
+use brain_crypto::{generate_kek, Binding, CryptoError, KeyRing, SealedSecret};
+use redb::TableDefinition;
+use zeroize::Zeroizing;
+
+use crate::impl_redb_rkyv_value;
+use crate::tables::scope::RowScope;
+
+// ---------------------------------------------------------------------------
+// Subject identity.
+// ---------------------------------------------------------------------------
+
+/// A subject — the end user, agent or service account a row belongs to.
+///
+/// The one definition lives in `brain_core`, because the domain types
+/// (`Relation`) carry it and `brain-core` cannot depend on this crate. It is
+/// re-exported here so this module's path stays the one the entity graph
+/// imports it from.
+///
+/// A mention, and the relation rows a subject's memory asserted, are the
+/// two row classes the entity graph keys on a subject.
+pub use brain_core::SubjectId;
+
+// ---------------------------------------------------------------------------
+// Name tags.
+// ---------------------------------------------------------------------------
+
+/// Bytes in a name tag.
+pub const NAME_TAG_LEN: usize = 32;
+
+/// A keyed digest of `(entity type, normalised name)` under a key held
+/// per space. The uniqueness constraint that makes a canonical name
+/// unique within `(space, entity type)` runs over this, never over the
+/// name.
+pub type NameTag = [u8; NAME_TAG_LEN];
+
+/// The tag of an entity that carries none — a knowledge-base entity,
+/// whose name is in the clear, and a row mid-collection.
+pub const NO_NAME_TAG: NameTag = [0u8; NAME_TAG_LEN];
+
+/// Domain separator for the name-tag MAC. The entity type is
+/// length-prefixed into the preimage so `(type 1, "ab")` and
+/// `(type 11, "b")` cannot collide.
+const NAME_TAG_DOMAIN: &[u8] = b"brain:entity-name-tag:v1";
+
+/// Bytes in a space key or a subject data key.
+pub const KEY_LEN: usize = 32;
+
+/// The name-tag MAC key the keystore derives is exactly the key this
+/// layer's MAC takes, so the real key drops into the existing
+/// construction and no stored tag is re-derived. A change to either
+/// length is a change to every stored tag and must fail to compile here
+/// rather than silently void the uniqueness index.
+const _: () = assert!(KEY_LEN == brain_crypto::NAME_TAG_MAC_KEY_LEN);
+
+// ---------------------------------------------------------------------------
+// Errors.
+// ---------------------------------------------------------------------------
+
+/// What can go wrong sealing or opening a mention.
+#[derive(thiserror::Error, Debug, PartialEq, Eq)]
+pub enum MentionKeyError {
+    /// The subject's data key is not loaded — either never minted, or
+    /// destroyed by an erasure. Indistinguishable on purpose: a caller
+    /// learns that the mention is unreadable, not why.
+    #[error("no data key for subject")]
+    NoSubjectKey,
+
+    /// The ciphertext did not open under the key the row names.
+    #[error("mention did not open")]
+    Unreadable,
+
+    /// The space key is not loaded, so no tag is computable and no
+    /// mention is readable. A space or namespace purge destroys the
+    /// space key first, and this is what every later call sees.
+    #[error("no space key")]
+    NoSpaceKey,
+
+    /// The row's subject column and the key its payload is sealed under
+    /// disagree: a space-sealed payload on a row naming a subject, or a
+    /// subject-sealed payload on a row naming none.
+    ///
+    /// Never repaired by reading the other way. A seal that could fall
+    /// back to another key is not a seal, and the fallback that matters
+    /// is the dangerous direction: opening a subject-sealed payload under
+    /// the space key would put an erased end user's content back under a
+    /// key no erasure reaches.
+    #[error("payload keying does not match the row's subject column")]
+    VariantMismatch,
+
+    /// An erasure sweep was asked to run while the subject's data key
+    /// is still loaded. Refused: a row must not be marked orphaned
+    /// before the key destruction that orphaned it.
+    #[error("subject data key is still live")]
+    SubjectKeyStillLive,
+
+    /// An erasure was asked to run against
+    /// [`SubjectId::KNOWLEDGE_BASE`].
+    ///
+    /// Refused, and the refusal is the guarantee this whole split
+    /// exists for. Those bytes are the subject column of every
+    /// knowledge-space row — a name and an assertion that belong to the
+    /// tenant and to no end user — so a sweep that accepted them would
+    /// enumerate exactly the rows no erasure may reach, and destroy one
+    /// tenant's shared knowledge on one end user's request. No
+    /// application string derives this id, so no erasure request can
+    /// carry it honestly.
+    #[error("the knowledge-base subject is outside every erasure")]
+    KnowledgeBaseSubject,
+
+    /// The row belongs to a namespace's reserved knowledge space and the
+    /// write named a contributing end user, or it belongs to an ordinary
+    /// space and the write named none.
+    ///
+    /// Refused rather than reconciled in either direction. A subject on a
+    /// knowledge-space row would seal a tenant-level name under one end
+    /// user's key, so that user's erasure would destroy the whole
+    /// tenant's data; no subject on an ordinary-space row would seal an
+    /// end user's own content under a key no erasure reaches.
+    #[error("the row's space and the write's subject disagree")]
+    SubjectScopeMismatch,
+
+    /// An erasure sweep was asked to run against a subject whose key
+    /// does not open and whose destruction this key source cannot cite.
+    /// Refused, and distinct from [`MentionKeyError::SubjectKeyStillLive`]
+    /// because it sends the reader somewhere else entirely: a purged
+    /// space, a keystore opened behind its destruction log, or a subject
+    /// that never had a key.
+    #[error("no destruction record for this subject's data key")]
+    SubjectDestructionUnrecorded,
+}
+
+impl From<CryptoError> for MentionKeyError {
+    fn from(_: CryptoError) -> Self {
+        Self::Unreadable
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The key sources, injected.
+// ---------------------------------------------------------------------------
+
+/// The MAC key for name tags.
+///
+/// The key tree puts this at the **space** level: a tag must be
+/// comparable across every subject in one space, and nothing derived
+/// from a subject's key is — any index key that lets one write find
+/// another's row must be computable by both, so it sits at or above
+/// space scope by necessity.
+///
+/// In production the key is the space key's name-tag subkey, read from
+/// the keystore by [`crate::entity::keys::KeystoreEntityKeys`]. A space
+/// with no key computes no tag: a missing space key is a refusal, never
+/// a default.
+///
+/// Rotating the space key invalidates every stored tag, so a rotation
+/// reindexes the tags from the mentions
+/// ([`crate::entity::reindex::EntityTagReindex`]) or is refused.
+pub trait NameTagKey {
+    /// The tag of `(entity_type, normalized_name)`. The caller
+    /// normalises first: two spellings that normalise alike produce one
+    /// tag and are therefore one entity.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSpaceKey`] once the key is gone — after a
+    /// space or namespace purge no tag is computable at all.
+    fn name_tag(
+        &self,
+        entity_type: EntityTypeId,
+        normalized_name: &str,
+    ) -> Result<NameTag, MentionKeyError>;
+}
+
+/// What a key source can say about one subject's data key.
+///
+/// Three answers rather than two, because erasure phase 1's live-store
+/// half may run only against a **recorded destruction**. "The key does
+/// not open" is not that record: a purged space, a keystore opened
+/// behind its destruction log and a namespace with no key material all
+/// answer the same way, and a sweep that read them as erasures would
+/// strip the live store of every subject in the namespace with no
+/// destruction record to justify one row of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubjectKeyState {
+    /// The key is wrapped and unwrappable. Phase 1 is refused: a row
+    /// must not be marked orphaned before the guarantee that orphaned it
+    /// exists.
+    Live,
+    /// A destruction record names this key, and the key source can cite
+    /// it. The only answer phase 1 proceeds on.
+    Erased,
+    /// The key does not open and this source cannot cite a destruction
+    /// for it — never minted, a purged parent, or a source with no
+    /// tombstone to read. Phase 1 is refused.
+    Unknown,
+}
+
+/// The per-subject data keys mentions are sealed under.
+///
+/// Backed in production by the keystore's wrapped data keys, which are
+/// 256-bit stored random and never derived from anything a destruction
+/// cannot reach: a derived key cannot be destroyed without destroying
+/// every other subject with it, which would make crypto-shredding a
+/// no-op.
+pub trait SubjectDataKeys {
+    /// Whether this subject's mentions can still be opened. Erasure
+    /// phase 1 destroys the key first, and the entity sweep refuses to
+    /// run while this still answers `true` — a row must not be marked
+    /// orphaned before the guarantee that orphaned it exists.
+    fn holds_subject(&self, subject: SubjectId) -> bool;
+
+    /// Whether a destruction record justifies erasing this subject's
+    /// live-store residue.
+    ///
+    /// The default answers [`SubjectKeyState::Unknown`] for every key
+    /// this source cannot open, because a source with no destruction log
+    /// to read has no evidence to offer. It is deliberately the
+    /// conservative half: a key source that cannot cite a destruction
+    /// never reports one, so no sweep ever acts without evidence, and a
+    /// source that *can* cite one overrides this.
+    fn subject_key_state(&self, subject: SubjectId) -> SubjectKeyState {
+        if self.holds_subject(subject) {
+            SubjectKeyState::Live
+        } else {
+            SubjectKeyState::Unknown
+        }
+    }
+
+    /// Seal any row payload under `subject`'s data key, bound to the
+    /// scope-qualified row id and row class `aad` renders.
+    ///
+    /// This is the one sealing primitive. Every payload class beneath a
+    /// subject data key — a mention's spelling, a memory's text, a
+    /// memory's write-artifact bundle — goes through it, and the class is
+    /// in the associated data, so two payloads on one row do not open as
+    /// each other.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSubjectKey`] if the key is absent or
+    /// destroyed; [`MentionKeyError::Unreadable`] if the AEAD fails.
+    fn seal_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError>;
+
+    /// Open a row payload sealed under `subject`'s data key.
+    ///
+    /// Coarse by design, exactly as the mention path is: a wrong key, a
+    /// tampered row and a payload sealed for another row are one value,
+    /// because distinguishing them answers questions about data the
+    /// caller is not entitled to (**I5**).
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSubjectKey`] if the key is absent or
+    /// destroyed; [`MentionKeyError::Unreadable`] for a wrong key, a
+    /// tampered row, or a seal made for another row or class.
+    fn open_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError>;
+
+    /// A keyed digest under `subject`'s data key — the index key for a
+    /// lookup derived from that subject's own payload.
+    ///
+    /// A bare content hash is a membership oracle: anyone who can compute
+    /// the digest of a guess can test whether that text was ever processed,
+    /// and the digest outlives the key that was supposed to reach it
+    /// (§4c rule 1, **I4**). A probe against a keyed digest needs the key,
+    /// so destroying the key closes the oracle together with the content.
+    ///
+    /// `aad` is the binding carried by the sealed payload this digest
+    /// indexes, so a key source serving several namespaces through one
+    /// handle resolves the key tree exactly as it does for a seal.
+    /// `domain` separates one keyed-digest user from another under one key.
+    ///
+    /// The default **refuses**, and never falls back to an unkeyed hash. A
+    /// source holding no material for this subject computes no digest, and
+    /// a caller left without an index key has to treat the lookup as
+    /// unavailable — substituting a bare hash is the defect this method
+    /// exists to remove.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSubjectKey`] when the key is absent, destroyed,
+    /// or this source holds no material for it.
+    fn subject_keyed_digest(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        domain: &str,
+        preimage: &[u8],
+    ) -> Result<[u8; SUBJECT_DIGEST_LEN], MentionKeyError> {
+        let _ = (subject, aad, domain, preimage);
+        Err(MentionKeyError::NoSubjectKey)
+    }
+
+    /// Whether this scope's **space-level payload key** can still be
+    /// opened.
+    ///
+    /// The predicate a space purge turns off. No crypto, so it is a
+    /// question and not an attempt, and it never mints: a probe that
+    /// created the key it was asked about would make the purge's cover
+    /// unobservable.
+    fn holds_space_payload_key(&self) -> bool;
+
+    /// Seal a row payload under the **space-level payload key** — §3c's
+    /// sibling of the subject data key, for the payload classes of a row
+    /// that names no contributing end user.
+    ///
+    /// It supplies **cover, never erasure**. The key is wrapped under the
+    /// space key, so a space purge destroys it and the payload dies with
+    /// the space — the same cover §6b's name tags have. No subject
+    /// erasure reaches it, which is why **I4** keeps this class in the
+    /// not-reached column and only its stated cover improves.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSpaceKey`] when the scope has no key, the
+    /// space was purged, or this source holds no key material. A payload
+    /// that cannot be sealed is refused; there is no fallback to
+    /// plaintext.
+    fn seal_space_payload(
+        &self,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError>;
+
+    /// Open a row payload sealed under the space-level payload key.
+    ///
+    /// Coarse exactly as the subject path is: a wrong key, a tampered row
+    /// and a payload sealed for another row are one value (**I5**).
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSpaceKey`] after a purge or with no key
+    /// material; [`MentionKeyError::Unreadable`] for a wrong key, a
+    /// tampered row, or a seal made for another row or class.
+    fn open_space_payload(
+        &self,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError>;
+
+    /// Seal a mention payload under whichever key the row's subject
+    /// column names, bound to the mention's own scope-qualified key.
+    ///
+    /// `subject` is the row's column, not the caller's identity: a
+    /// mention that names one seals under that subject's data key, and a
+    /// mention that names none — a knowledge-space mention — seals under
+    /// the space-level payload key.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSubjectKey`] if the named subject's key is
+    /// absent or destroyed; [`MentionKeyError::NoSpaceKey`] if the row
+    /// names no subject and the space-level payload key is absent or
+    /// purged; [`MentionKeyError::Unreadable`] if the AEAD fails. A
+    /// payload that cannot be sealed is refused, never downgraded to
+    /// plaintext.
+    fn seal_mention(
+        &self,
+        subject: Option<SubjectId>,
+        aad: &MentionAad,
+        plaintext: &[u8],
+    ) -> Result<MentionSeal, MentionKeyError> {
+        match subject {
+            Some(subject) => Ok(MentionSeal::Subject(self.seal_subject_payload(
+                subject,
+                aad.as_row_aad(),
+                plaintext,
+            )?)),
+            None => Ok(MentionSeal::Space(
+                self.seal_space_payload(aad.as_row_aad(), plaintext)?,
+            )),
+        }
+    }
+
+    /// Open a mention payload under the key its row's subject column
+    /// names.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSubjectKey`] if the named subject's key is
+    /// absent or destroyed — which, after an erasure, is the guarantee
+    /// holding; [`MentionKeyError::NoSpaceKey`] after a purge destroyed
+    /// the space-level payload key; [`MentionKeyError::Unreadable`] for a
+    /// wrong key, a tampered row, or a seal made for another mention;
+    /// [`MentionKeyError::VariantMismatch`] when the stored payload's
+    /// keying and the row's subject column disagree.
+    fn open_mention(
+        &self,
+        subject: Option<SubjectId>,
+        aad: &MentionAad,
+        sealed: &MentionSeal,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        match (subject, sealed) {
+            (Some(subject), MentionSeal::Subject(sealed)) => {
+                self.open_subject_payload(subject, aad.as_row_aad(), sealed)
+            }
+            (None, MentionSeal::Space(sealed)) => self.open_space_payload(aad.as_row_aad(), sealed),
+            (Some(_), MentionSeal::Space(_)) | (None, MentionSeal::Subject(_)) => {
+                Err(MentionKeyError::VariantMismatch)
+            }
+        }
+    }
+}
+
+/// One mention's payload as it is stored.
+///
+/// Two variants for two **keys**, not two formats of one class. Which one
+/// a row may hold is a function of that row's subject column, so a reader
+/// never chooses between them and a tampered row cannot be read as the
+/// other. Neither is plaintext.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub enum MentionSeal {
+    /// Sealed under the row's subject data key. Reached by that subject's
+    /// erasure, which destroys the key and removes the row.
+    Subject(SealedSecret),
+    /// Sealed under the **space-level payload key**, because the row sits
+    /// in the namespace's reserved knowledge space and names no
+    /// contributing end user.
+    ///
+    /// Cover, not erasure: a space purge destroys the space key this one
+    /// is wrapped under, and no subject erasure reaches it.
+    Space(SealedSecret),
+}
+
+impl MentionSeal {
+    /// The ciphertext, whichever key it is under. For a caller that moves
+    /// or copies a sealed payload without opening it.
+    #[must_use]
+    pub const fn sealed(&self) -> &SealedSecret {
+        match self {
+            Self::Subject(s) | Self::Space(s) => s,
+        }
+    }
+
+    /// Whether this payload is under the space-level payload key, and so
+    /// outside the reach of every subject erasure.
+    #[must_use]
+    pub const fn is_space_keyed(&self) -> bool {
+        matches!(self, Self::Space(_))
+    }
+}
+
+/// Everything the entity layer reads from the key tree. One handle, so a
+/// call site takes one parameter rather than two.
+pub trait EntityKeys: NameTagKey + SubjectDataKeys {}
+
+impl<T: NameTagKey + SubjectDataKeys> EntityKeys for T {}
+
+/// An in-process [`EntityKeys`] holding its key material in memory.
+///
+/// **A test fixture, not a key source.** The production key source is
+/// [`crate::entity::keys::KeystoreEntityKeys`], which takes the name-tag
+/// MAC key from the space key and every subject data key from the
+/// keystore's wrapped slots. This one is minted and held in process, so
+/// a destruction here is not a destruction record and proves nothing;
+/// what it buys a test is a fixed tag key, which a random one would not
+/// give.
+///
+/// What it is faithful to is the shape every test depends on: a tag is
+/// comparable across subjects within one space and across no two spaces,
+/// a mention opens only under its own subject's key and only against its
+/// own associated data, and destroying a key makes every mention of that
+/// subject — live and archived — unreadable at once.
+pub struct InMemoryEntityKeys {
+    tag_key: Option<Zeroizing<[u8; KEY_LEN]>>,
+    /// The space-level payload key (§3c): the sibling of the subject data
+    /// keys below, for a row that names no contributing end user.
+    ///
+    /// Held from construction and dropped by
+    /// [`InMemoryEntityKeys::destroy_space`] and by nothing else, which is
+    /// the whole of the shape it stands in for: a space purge reaches it
+    /// and no subject erasure does.
+    space_payload: Option<Zeroizing<[u8; KEY_LEN]>>,
+    dks: BTreeMap<[u8; 16], Zeroizing<[u8; KEY_LEN]>>,
+    /// The subjects this fixture destroyed a key for, standing in for
+    /// the keystore's durable tombstones. Separate from the absence of a
+    /// key, because the absence is what a purge and a never-minted
+    /// subject also look like and erasure phase 1 refuses to run against
+    /// either.
+    destroyed: std::collections::BTreeSet<[u8; 16]>,
+}
+
+impl std::fmt::Debug for InMemoryEntityKeys {
+    /// Prints shape only. A `Debug` that rendered key material would put
+    /// it in any log line that formats a keyring.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryEntityKeys")
+            .field("tag_key", &self.tag_key.is_some())
+            .field("space_payload", &self.space_payload.is_some())
+            .field("subjects", &self.dks.len())
+            .finish()
+    }
+}
+
+impl InMemoryEntityKeys {
+    /// A key source whose name tags are keyed by `tag_key`, holding no
+    /// subject keys yet.
+    #[must_use]
+    pub fn new(tag_key: [u8; KEY_LEN]) -> Self {
+        // The space payload key is a fixed transform of the tag key rather
+        // than fresh randomness, for the same reason the tag key itself is
+        // fixed: two handles built from one fixture key must agree, which a
+        // random one would not. Production's is 256-bit stored random
+        // wrapped under the space key, and the two are DISTINCT keys here
+        // as well, so a payload cannot open under the tag key.
+        let mut payload = tag_key;
+        for b in &mut payload {
+            *b = !*b;
+        }
+        Self {
+            tag_key: Some(Zeroizing::new(tag_key)),
+            space_payload: Some(Zeroizing::new(payload)),
+            dks: BTreeMap::new(),
+            destroyed: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// A key source with a freshly generated tag key.
+    ///
+    /// # Errors
+    /// [`CryptoError`] if the system random source fails.
+    pub fn generate() -> Result<Self, CryptoError> {
+        Ok(Self::new(*generate_kek()?))
+    }
+
+    /// Load a subject's data key.
+    ///
+    /// Refuses an erased subject, as the keystore refuses to wrap into a
+    /// tombstoned slot: an erased subject is never re-created in its own
+    /// slot, so a later write that reaches for its key gets a refusal
+    /// rather than a second life for the same subject id.
+    pub fn admit_subject(&mut self, subject: SubjectId, dk: [u8; KEY_LEN]) {
+        if self.destroyed.contains(&subject.to_bytes()) {
+            return;
+        }
+        self.dks.insert(subject.to_bytes(), Zeroizing::new(dk));
+    }
+
+    /// Mint a subject's data key: 256-bit stored random, never derived.
+    ///
+    /// # Errors
+    /// [`CryptoError`] if the system random source fails.
+    pub fn mint_subject(&mut self, subject: SubjectId) -> Result<(), CryptoError> {
+        let dk = generate_kek()?;
+        self.admit_subject(subject, *dk);
+        Ok(())
+    }
+
+    /// Destroy a subject's data key — erasure phase 1, as the entity
+    /// layer observes it. Every mention of that subject, live and
+    /// archived, becomes unreadable at once, which is why there is no
+    /// grace window on an erasure.
+    ///
+    /// Returns whether a key was present. The destruction is recorded
+    /// either way, so [`SubjectDataKeys::subject_key_state`] answers
+    /// `Erased` from here on and a re-admission is refused.
+    pub fn destroy_subject(&mut self, subject: SubjectId) -> bool {
+        self.destroyed.insert(subject.to_bytes());
+        self.dks.remove(&subject.to_bytes()).is_some()
+    }
+
+    /// Destroy the tag key and every subject key — a space or namespace
+    /// purge. Afterwards no tag is computable and no mention is
+    /// readable.
+    pub fn destroy_space(&mut self) {
+        self.tag_key = None;
+        self.space_payload = None;
+        self.dks.clear();
+    }
+
+    /// Whether the tag key is loaded.
+    #[must_use]
+    pub const fn holds_tag_key(&self) -> bool {
+        self.tag_key.is_some()
+    }
+
+    /// The subjects whose keys are loaded.
+    pub fn subjects(&self) -> impl Iterator<Item = SubjectId> + '_ {
+        self.dks.keys().copied().map(SubjectId::from_bytes)
+    }
+
+    fn ring_for(&self, subject: SubjectId) -> Result<KeyRing, MentionKeyError> {
+        let dk = self
+            .dks
+            .get(&subject.to_bytes())
+            .ok_or(MentionKeyError::NoSubjectKey)?;
+        Ok(KeyRing::new(0, dk.as_ref())?)
+    }
+
+    fn space_payload_ring(&self) -> Result<KeyRing, MentionKeyError> {
+        let key = self
+            .space_payload
+            .as_ref()
+            .ok_or(MentionKeyError::NoSpaceKey)?;
+        Ok(KeyRing::new(0, key.as_ref())?)
+    }
+}
+
+impl NameTagKey for InMemoryEntityKeys {
+    fn name_tag(
+        &self,
+        entity_type: EntityTypeId,
+        normalized_name: &str,
+    ) -> Result<NameTag, MentionKeyError> {
+        let key = self.tag_key.as_ref().ok_or(MentionKeyError::NoSpaceKey)?;
+        Ok(name_tag_with(key, entity_type, normalized_name))
+    }
+}
+
+impl SubjectDataKeys for InMemoryEntityKeys {
+    fn holds_subject(&self, subject: SubjectId) -> bool {
+        self.dks.contains_key(&subject.to_bytes())
+    }
+
+    /// `Erased` only for a subject this fixture destroyed a key for. A
+    /// purge ([`InMemoryEntityKeys::destroy_space`]) records no
+    /// per-subject destruction, so every subject it emptied reads
+    /// `Unknown` — which is what stops a purged space from looking like
+    /// a namespace of erasures.
+    fn subject_key_state(&self, subject: SubjectId) -> SubjectKeyState {
+        if self.destroyed.contains(&subject.to_bytes()) {
+            SubjectKeyState::Erased
+        } else if self.holds_subject(subject) {
+            SubjectKeyState::Live
+        } else {
+            SubjectKeyState::Unknown
+        }
+    }
+
+    fn seal_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        Ok(self.ring_for(subject)?.seal(plaintext, aad.binding())?)
+    }
+
+    fn open_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        Ok(self.ring_for(subject)?.open(sealed, aad.binding())?)
+    }
+
+    /// Under the subject's own data key, as a keystore-backed source computes
+    /// it, and none at all for a subject this fixture holds no key for — so a
+    /// destroyed key closes the address together with the content.
+    fn subject_keyed_digest(
+        &self,
+        subject: SubjectId,
+        _aad: &RowAad,
+        domain: &str,
+        preimage: &[u8],
+    ) -> Result<[u8; SUBJECT_DIGEST_LEN], MentionKeyError> {
+        let material = self
+            .dks
+            .get(&subject.to_bytes())
+            .ok_or(MentionKeyError::NoSubjectKey)?;
+        Ok(subject_keyed_digest_with(material, domain, preimage))
+    }
+
+    fn holds_space_payload_key(&self) -> bool {
+        self.space_payload.is_some()
+    }
+
+    fn seal_space_payload(
+        &self,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        Ok(self.space_payload_ring()?.seal(plaintext, aad.binding())?)
+    }
+
+    fn open_space_payload(
+        &self,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        Ok(self.space_payload_ring()?.open(sealed, aad.binding())?)
+    }
+}
+
+/// The subject a fixture entity is named by.
+///
+/// An entity cannot exist without a contributing subject, so a test or a
+/// benchmark that only wants an entity to exist still has to name one.
+/// This is that subject, and [`fixture_entity_keys`] is the key source
+/// that can read what it wrote.
+pub const FIXTURE_SUBJECT: SubjectId = SubjectId::from_bytes([0x11; 16]);
+
+/// A key source for fixtures: a fixed name-tag key plus
+/// [`FIXTURE_SUBJECT`]'s data key.
+///
+/// Fixed, not random, so a tag computed in one transaction matches one
+/// computed in the next — which a random key would not, and which every
+/// test of the uniqueness constraint depends on.
+#[must_use]
+pub fn fixture_entity_keys() -> InMemoryEntityKeys {
+    let mut k = InMemoryEntityKeys::new([0x5A; KEY_LEN]);
+    k.admit_subject(FIXTURE_SUBJECT, [0x11; KEY_LEN]);
+    k
+}
+
+/// A fixture key source that **mints a data key at a subject's first seal**,
+/// the way production's own key source does.
+///
+/// [`fixture_entity_keys`] admits [`FIXTURE_SUBJECT`] and no other subject,
+/// which is right for a test that asserts a refusal. It is wrong as the
+/// default a whole fixture deployment seals under: production mints at the
+/// first seal — the first moment the subject is known to the key tree — so a
+/// fixture that refuses every other subject is **weaker than production**, and
+/// a second credential's first write would refuse here while succeeding in a
+/// real deployment.
+///
+/// Three rules it keeps, exactly as production's does:
+///
+/// - **`holds_subject` never mints.** It is the predicate erasure phase 1
+///   turns on, so a probe that created the key it was asked about would make
+///   the refusal meaningless.
+/// - **Opening never mints.** A payload that will not open has no key, and
+///   minting a fresh one would answer `Unreadable` where the truth is
+///   `NoSubjectKey`.
+/// - **A destroyed subject is not re-created.** `destroy_subject` records the
+///   id, and a seal after it stays a refusal rather than silently starting a
+///   second life for the same subject.
+///
+/// **A test fixture, not a key source.** The material is held in process, so a
+/// destruction here is not a destruction record and proves nothing.
+pub struct MintingFixtureKeys {
+    inner: std::sync::RwLock<InMemoryEntityKeys>,
+}
+
+impl std::fmt::Debug for MintingFixtureKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintingFixtureKeys").finish_non_exhaustive()
+    }
+}
+
+impl Default for MintingFixtureKeys {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MintingFixtureKeys {
+    /// A source holding [`fixture_entity_keys`]' fixed tag key and
+    /// [`FIXTURE_SUBJECT`]'s data key, minting any other subject on demand.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::RwLock::new(fixture_entity_keys()),
+        }
+    }
+
+    /// Destroy one subject's data key, as an erasure would. A later seal under
+    /// it stays refused.
+    pub fn destroy_subject(&self, subject: SubjectId) -> bool {
+        self.inner
+            .write()
+            .expect("fixture key lock")
+            .destroy_subject(subject)
+    }
+}
+
+impl NameTagKey for MintingFixtureKeys {
+    fn name_tag(
+        &self,
+        entity_type: EntityTypeId,
+        normalized_name: &str,
+    ) -> Result<NameTag, MentionKeyError> {
+        self.inner
+            .read()
+            .expect("fixture key lock")
+            .name_tag(entity_type, normalized_name)
+    }
+}
+
+impl SubjectDataKeys for MintingFixtureKeys {
+    fn holds_subject(&self, subject: SubjectId) -> bool {
+        self.inner
+            .read()
+            .expect("fixture key lock")
+            .holds_subject(subject)
+    }
+
+    fn subject_key_state(&self, subject: SubjectId) -> SubjectKeyState {
+        self.inner
+            .read()
+            .expect("fixture key lock")
+            .subject_key_state(subject)
+    }
+
+    fn seal_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        {
+            let mut inner = self.inner.write().expect("fixture key lock");
+            if !inner.holds_subject(subject)
+                && inner.subject_key_state(subject) != SubjectKeyState::Erased
+            {
+                inner.mint_subject(subject)?;
+            }
+        }
+        self.inner
+            .read()
+            .expect("fixture key lock")
+            .seal_subject_payload(subject, aad, plaintext)
+    }
+
+    fn open_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        self.inner
+            .read()
+            .expect("fixture key lock")
+            .open_subject_payload(subject, aad, sealed)
+    }
+
+    /// Forwarded, never minted: a digest is an address, and an address for a
+    /// subject with no key is exactly what an erasure leaves.
+    fn subject_keyed_digest(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        domain: &str,
+        preimage: &[u8],
+    ) -> Result<[u8; SUBJECT_DIGEST_LEN], MentionKeyError> {
+        self.inner
+            .read()
+            .expect("fixture key lock")
+            .subject_keyed_digest(subject, aad, domain, preimage)
+    }
+
+    /// Forwarded, not minted on demand: the inner fixture holds one from
+    /// construction, exactly as a deployment holds one from the first
+    /// unattributed write onward.
+    fn holds_space_payload_key(&self) -> bool {
+        self.inner
+            .read()
+            .expect("fixture key lock")
+            .holds_space_payload_key()
+    }
+
+    fn seal_space_payload(
+        &self,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        self.inner
+            .read()
+            .expect("fixture key lock")
+            .seal_space_payload(aad, plaintext)
+    }
+
+    fn open_space_payload(
+        &self,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        self.inner
+            .read()
+            .expect("fixture key lock")
+            .open_space_payload(aad, sealed)
+    }
+}
+
+/// The name-tag MAC itself, factored out so any key source computes the
+/// same tag from the same key.
+///
+/// The entity type is length-prefixed into the preimage so
+/// `(type 1, "ab")` and `(type 11, "b")` cannot collide.
+#[must_use]
+pub fn name_tag_with(
+    key: &[u8; KEY_LEN],
+    entity_type: EntityTypeId,
+    normalized_name: &str,
+) -> NameTag {
+    let mut preimage = Vec::with_capacity(NAME_TAG_DOMAIN.len() + 9 + normalized_name.len());
+    preimage.extend_from_slice(NAME_TAG_DOMAIN);
+    preimage.push(0);
+    preimage.extend_from_slice(&entity_type.raw().to_be_bytes());
+    preimage.extend_from_slice(
+        &u32::try_from(normalized_name.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    preimage.extend_from_slice(normalized_name.as_bytes());
+    *blake3::keyed_hash(key, &preimage).as_bytes()
+}
+
+/// Domain separator for every subject-keyed digest, whatever its caller's
+/// own domain string is.
+const SUBJECT_DIGEST_DOMAIN: &[u8] = b"brain:subject-keyed-digest:v1";
+
+/// Bytes in a subject-keyed digest.
+pub const SUBJECT_DIGEST_LEN: usize = 32;
+
+/// A keyed digest under one subject's data key, factored out so any key
+/// source computes the same digest from the same key.
+///
+/// The caller's `domain` is length-prefixed and the content follows it
+/// length-prefixed too, so no pair of `(domain, preimage)` can produce one
+/// preimage with another pair's bytes.
+#[must_use]
+pub fn subject_keyed_digest_with(
+    key: &[u8; KEY_LEN],
+    domain: &str,
+    preimage: &[u8],
+) -> [u8; SUBJECT_DIGEST_LEN] {
+    let mut buf =
+        Vec::with_capacity(SUBJECT_DIGEST_DOMAIN.len() + domain.len() + preimage.len() + 9);
+    buf.extend_from_slice(SUBJECT_DIGEST_DOMAIN);
+    buf.push(0);
+    buf.extend_from_slice(
+        &u32::try_from(domain.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    buf.extend_from_slice(domain.as_bytes());
+    buf.extend_from_slice(
+        &u32::try_from(preimage.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    buf.extend_from_slice(preimage);
+    *blake3::keyed_hash(key, &buf).as_bytes()
+}
+
+/// The associated data one sealed row payload authenticates: its
+/// namespace, its scope-qualified row id, and the row class.
+///
+/// A ciphertext is bound to the exact row, subject, instant and scope it
+/// was written for, so it cannot be relocated to another row and still
+/// decrypt. The `purpose` separates two payload classes that share a row
+/// id — a memory's text and the same memory's write-artifact bundle open
+/// only as themselves.
+pub struct RowAad {
+    namespace: String,
+    row: String,
+    purpose: &'static str,
+}
+
+impl RowAad {
+    /// A sealed payload on a row, bound to the scope-qualified row id the
+    /// caller renders and to the row class `purpose` names.
+    #[must_use]
+    pub fn new(namespace: String, row: String, purpose: &'static str) -> Self {
+        Self {
+            namespace,
+            row,
+            purpose,
+        }
+    }
+
+    /// The namespace this binding names.
+    ///
+    /// A key source that serves several namespaces through one handle reads
+    /// it to pick the key tree the payload belongs to. Every payload class
+    /// carries its namespace here, which is why a routing source is sound
+    /// for a payload and not for a name tag: a tag's inputs name no
+    /// namespace at all.
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// The row binding: the payload is authenticated against the
+    /// scope-qualified row id and the row class, so it opens on no other
+    /// row, subject, space, instant or class.
+    pub(crate) fn binding(&self) -> Binding<'_> {
+        Binding::row(&self.namespace, &self.row, self.purpose)
+    }
+}
+
+/// What the associated data's subject component renders as for a row that
+/// names no subject.
+///
+/// Not 32 hex digits, and a subject always renders as exactly that, so no
+/// subject id can produce this string. That is what stops a space-sealed
+/// payload from being presentable as some subject's own, and a
+/// reassignment that moved only the column leaves a payload that opens
+/// under neither key.
+pub(crate) const SPACE_KEYED: &str = "space";
+
+/// The associated data a mention's seal authenticates: the
+/// scope-qualified mention key.
+///
+/// A ciphertext is bound to the exact entity, subject, memory, instant
+/// and scope it was written for, so it cannot be relocated to another
+/// row and still decrypt.
+pub struct MentionAad(RowAad);
+
+impl MentionAad {
+    /// `subject` is the row's subject column: `None` for a
+    /// knowledge-space row, which renders as a literal that is not 32
+    /// hex digits and so cannot collide with any subject's own binding.
+    #[must_use]
+    pub fn new(
+        scope: RowScope,
+        entity_id: EntityId,
+        subject: Option<SubjectId>,
+        memory_id: MemoryId,
+        recorded_at_unix_nanos: u64,
+    ) -> Self {
+        let mut row = String::with_capacity(112);
+        push_hex(&mut row, &scope.space_id_bytes);
+        row.push(':');
+        push_hex(&mut row, &entity_id.to_bytes());
+        row.push(':');
+        match subject {
+            Some(subject) => push_hex(&mut row, &subject.to_bytes()),
+            None => row.push_str(SPACE_KEYED),
+        }
+        row.push(':');
+        push_hex(&mut row, &memory_id.to_be_bytes());
+        row.push(':');
+        row.push_str(&recorded_at_unix_nanos.to_string());
+        Self(RowAad::new(
+            scope.namespace_id.to_string(),
+            row,
+            "brain:entity-mention:v1",
+        ))
+    }
+
+    /// The same associated data a mention row's own key implies.
+    #[must_use]
+    pub fn of_row(scope: RowScope, m: &EntityMentionRow) -> Self {
+        Self::new(
+            scope,
+            m.entity_id(),
+            m.subject(),
+            m.memory_id(),
+            m.recorded_at_unix_nanos,
+        )
+    }
+
+    /// The generic row binding this mention's class renders.
+    #[must_use]
+    pub fn as_row_aad(&self) -> &RowAad {
+        &self.0
+    }
+}
+
+pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) {
+    use std::fmt::Write;
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tables.
+// ---------------------------------------------------------------------------
+
+/// `(entity_id, recorded_at_unix_nanos, subject, memory_id)` →
+/// [`EntityMentionRow`].
+///
+/// Keyed so that a range scan over one entity's prefix yields its
+/// mentions in `recorded_at` order: the first readable row is the one a
+/// read renders the entity's name from. The entity id is globally
+/// unique, so the prefix is already tenant-private.
+pub type MentionKey = ([u8; 16], u64, [u8; 16], [u8; 16]);
+
+pub const ENTITY_MENTIONS_TABLE: TableDefinition<'static, MentionKey, EntityMentionRow> =
+    TableDefinition::new("entity_mentions");
+
+/// Whether this store already holds a sealed mention payload.
+///
+/// The mention payload is the metadata file's sealed table, and its
+/// ciphertext is bound to the associated data `MentionAad::binding`
+/// renders. A change to that rendering leaves this table's redb types, keys
+/// and row encoding identical and makes every stored payload unopenable, so
+/// the file carries a sealed-payload format stamp
+/// (`crate::storage_version::CURRENT_SEALED_FORMAT`) and is refused at open
+/// when it does not match.
+///
+/// This is the question that stamp's initialization turns on. A store with
+/// no mention is bound to no format: nothing in it was sealed, so stamping
+/// it with the current format claims nothing. A store that holds one and
+/// carries no stamp was sealed before the stamp existed, which is to say
+/// under the untagged binding, and is refused.
+///
+/// An archived mention counts. It is ciphertext under a live key and is
+/// restorable, so its payload is as bound to the format as a live one.
+///
+/// # Errors
+/// [`crate::storage_version::SchemaError`] on a redb failure.
+pub fn holds_sealed_mentions(
+    db: &redb::Database,
+) -> Result<bool, crate::storage_version::SchemaError> {
+    use redb::{ReadableDatabase, ReadableTableMetadata};
+
+    let rtxn = db.begin_read()?;
+    match rtxn.open_table(ENTITY_MENTIONS_TABLE) {
+        Ok(table) => Ok(!table.is_empty()?),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `(namespace_id, space_id_bytes, subject, entity_id, recorded_at,
+/// memory_id)` → `()`.
+///
+/// The enumeration an erasure walks: every mention a subject
+/// contributed, in every entity, so phase 1 is an index walk rather than
+/// a scan of the graph.
+pub type MentionBySubjectKey = (u32, [u8; 16], [u8; 16], [u8; 16], u64, [u8; 16]);
+
+pub const ENTITY_MENTIONS_BY_SUBJECT_TABLE: TableDefinition<'static, MentionBySubjectKey, ()> =
+    TableDefinition::new("entity_mentions_by_subject");
+
+/// `(namespace_id, space_id_bytes, memory_id, entity_id, recorded_at,
+/// subject)` → `()`.
+///
+/// The enumeration a `FORGET` walks: the mentions a memory produced,
+/// which move to the archive with its text.
+pub type MentionByMemoryKey = (u32, [u8; 16], [u8; 16], [u8; 16], u64, [u8; 16]);
+
+pub const ENTITY_MENTIONS_BY_MEMORY_TABLE: TableDefinition<'static, MentionByMemoryKey, ()> =
+    TableDefinition::new("entity_mentions_by_memory");
+
+/// `(namespace_id, space_id_bytes, subject, relation_id)` → `()`.
+///
+/// A relation row needs no tag — two entity ids and a declared type are
+/// already comparable — but it does belong to the subject whose memory
+/// asserted it, and it is erased with that subject's data key. Two
+/// subjects asserting the same edge produce two rows a graph walk
+/// unions. This is the index an erasure walks to drop exactly the edges
+/// one subject asserted.
+pub type RelationBySubjectKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
+
+pub const RELATIONS_BY_SUBJECT_TABLE: TableDefinition<'static, RelationBySubjectKey, ()> =
+    TableDefinition::new("relations_by_subject");
+
+// ---------------------------------------------------------------------------
+// Status flags.
+// ---------------------------------------------------------------------------
+
+/// Bits in [`EntityMentionRow::flags`].
+pub mod mention_flags {
+    /// Bit 0: the mention has moved to the archive segment with its
+    /// memory's text. Still ciphertext under the same live data key, so
+    /// it is restorable by id until the grace window closes — which is
+    /// why a read returns no name for the entity while every mention is
+    /// archived, and collection still does not fire.
+    pub const ARCHIVED: u32 = 1 << 0;
+
+    /// Bits 1..=31 reserved.
+    pub const RESERVED_MASK: u32 = !ARCHIVED;
+}
+
+// ---------------------------------------------------------------------------
+// Value struct.
+// ---------------------------------------------------------------------------
+
+/// One spelling of one entity, produced by one memory.
+///
+/// Everything identifying on this row is scope and plaintext by
+/// necessity — the indexes an erasure and a `FORGET` walk are keyed on
+/// it. Everything the writer supplied is in `sealed`.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct EntityMentionRow {
+    pub entity_id_bytes: [u8; 16],
+    /// The subject whose memory supplied this spelling, and the one key
+    /// that opens `sealed`.
+    ///
+    /// [`SubjectId::KNOWLEDGE_BASE`] on a knowledge-space mention, which
+    /// names no contributing end user and is sealed under the space-level
+    /// payload key instead. Read it through [`Self::subject`], which
+    /// reports those bytes as `None`.
+    pub subject_bytes: [u8; 16],
+    /// The session the mention was written in. Per-utterance, unlike
+    /// entity identity, which is session-agnostic.
+    pub session_id: u64,
+    /// The memory that cited the entity. A `FORGET` of this memory
+    /// archives this mention.
+    pub memory_id_bytes: [u8; 16],
+    /// Record-axis instant. A read renders an entity by its earliest
+    /// surviving mention by this value.
+    pub recorded_at_unix_nanos: u64,
+    /// The spelling and the attributes, sealed under the key this row's
+    /// subject column names and bound to this row's scope-qualified key.
+    pub sealed: MentionSeal,
+    pub flags: u32,
+}
+
+impl EntityMentionRow {
+    #[must_use]
+    pub fn entity_id(&self) -> EntityId {
+        EntityId::from(self.entity_id_bytes)
+    }
+
+    /// The subject whose memory supplied this spelling, or `None` for a
+    /// knowledge-space mention, which names no contributing end user.
+    ///
+    /// A stored all-zero subject is reported as `None` rather than as the
+    /// knowledge-base subject: no subject an application can name derives
+    /// to those bytes, so they cannot have come from an attributed write,
+    /// and treating them as a subject would hand an erasure a key to
+    /// destroy that nothing is sealed under.
+    #[must_use]
+    pub fn subject(&self) -> Option<SubjectId> {
+        Some(SubjectId::from_bytes(self.subject_bytes)).filter(|s| !s.is_knowledge_base())
+    }
+
+    #[must_use]
+    pub fn memory_id(&self) -> MemoryId {
+        MemoryId::from_be_bytes(self.memory_id_bytes)
+    }
+
+    #[must_use]
+    pub fn session(&self) -> brain_core::SessionId {
+        brain_core::SessionId::from(self.session_id)
+    }
+
+    /// Whether this mention has moved to the archive segment.
+    #[must_use]
+    pub const fn is_archived(&self) -> bool {
+        self.flags & mention_flags::ARCHIVED != 0
+    }
+
+    /// This mention's own key in [`ENTITY_MENTIONS_TABLE`].
+    #[must_use]
+    pub const fn key(&self) -> MentionKey {
+        (
+            self.entity_id_bytes,
+            self.recorded_at_unix_nanos,
+            self.subject_bytes,
+            self.memory_id_bytes,
+        )
+    }
+}
+
+impl_redb_rkyv_value!(EntityMentionRow, "brain_metadata::EntityMentionRow");
+
+// ---------------------------------------------------------------------------
+// Payload codec.
+// ---------------------------------------------------------------------------
+
+/// What a mention says, once opened: one spelling of the name, and the
+/// attributes the same write supplied.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MentionPayload {
+    /// The name exactly as the subject spelled it.
+    pub spelling: String,
+    /// Attribute blob, opaque until the schema DSL defines the typed
+    /// value union.
+    pub attributes: Vec<u8>,
+}
+
+impl MentionPayload {
+    #[must_use]
+    pub fn named(spelling: impl Into<String>) -> Self {
+        Self {
+            spelling: spelling.into(),
+            attributes: Vec::new(),
+        }
+    }
+
+    /// Length-prefixed encoding: `u32 spelling length | spelling |
+    /// attributes`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + self.spelling.len() + self.attributes.len());
+        let n = u32::try_from(self.spelling.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&n.to_be_bytes());
+        out.extend_from_slice(self.spelling.as_bytes());
+        out.extend_from_slice(&self.attributes);
+        out
+    }
+
+    /// Decode a payload a seal just opened.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::Unreadable`] if the bytes are not a payload —
+    /// which, after a successful AEAD open, means a storage-level
+    /// corruption rather than a wrong key.
+    pub fn decode(bytes: &[u8]) -> Result<Self, MentionKeyError> {
+        if bytes.len() < 4 {
+            return Err(MentionKeyError::Unreadable);
+        }
+        let n = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        if bytes.len() < 4 + n {
+            return Err(MentionKeyError::Unreadable);
+        }
+        let spelling =
+            String::from_utf8(bytes[4..4 + n].to_vec()).map_err(|_| MentionKeyError::Unreadable)?;
+        Ok(Self {
+            spelling,
+            attributes: bytes[4 + n..].to_vec(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Range bounds.
+// ---------------------------------------------------------------------------
+
+/// Inclusive key bounds over every mention of one entity, in
+/// `recorded_at` order.
+#[must_use]
+pub fn mentions_of_entity_bounds(entity_id: EntityId) -> (MentionKey, MentionKey) {
+    let e = entity_id.to_bytes();
+    (
+        (e, 0, [0x00; 16], [0x00; 16]),
+        (e, u64::MAX, [0xFF; 16], [0xFF; 16]),
+    )
+}
+
+/// Inclusive key bounds over every mention one subject contributed in
+/// one scope.
+///
+/// Takes a real subject, so the band it covers never includes a
+/// knowledge-space mention: those sit under
+/// [`SubjectId::KNOWLEDGE_BASE`], the all-zero id no application string
+/// derives and no write may name. That is the whole of the guarantee —
+/// the erasure sweep enumerates through these bounds, and a tenant-level
+/// name is not in them.
+#[must_use]
+pub fn mentions_of_subject_bounds(
+    scope: RowScope,
+    subject: SubjectId,
+) -> (MentionBySubjectKey, MentionBySubjectKey) {
+    let s = subject.to_bytes();
+    (
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            s,
+            [0x00; 16],
+            0,
+            [0x00; 16],
+        ),
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            s,
+            [0xFF; 16],
+            u64::MAX,
+            [0xFF; 16],
+        ),
+    )
+}
+
+/// Inclusive key bounds over every mention one memory produced in one
+/// scope.
+#[must_use]
+pub fn mentions_of_memory_bounds(
+    scope: RowScope,
+    memory_id: MemoryId,
+) -> (MentionByMemoryKey, MentionByMemoryKey) {
+    let m = memory_id.to_be_bytes();
+    (
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            m,
+            [0x00; 16],
+            0,
+            [0x00; 16],
+        ),
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            m,
+            [0xFF; 16],
+            u64::MAX,
+            [0xFF; 16],
+        ),
+    )
+}
+
+/// Inclusive key bounds over every relation row one subject asserted in
+/// one scope.
+#[must_use]
+pub fn relations_of_subject_bounds(
+    scope: RowScope,
+    subject: SubjectId,
+) -> (RelationBySubjectKey, RelationBySubjectKey) {
+    let s = subject.to_bytes();
+    (
+        (scope.namespace_id, scope.space_id_bytes, s, [0x00; 16]),
+        (scope.namespace_id, scope.space_id_bytes, s, [0xFF; 16]),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use brain_core::NamespaceId;
+    use redb::ReadableTable;
+
+    fn scope() -> RowScope {
+        RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16])
+    }
+
+    fn ring() -> InMemoryEntityKeys {
+        InMemoryEntityKeys::new([7u8; KEY_LEN])
+    }
+
+    #[test]
+    fn name_tag_is_equal_for_two_subjects_and_differs_by_type() {
+        // The tag is the whole reason the uniqueness constraint can
+        // exist: it is computable by every writer in the space, so two
+        // subjects spelling a name the same way land on one key.
+        let k = ring();
+        let a = k.name_tag(EntityTypeId::from(1), "acme corp").unwrap();
+        let b = k.name_tag(EntityTypeId::from(1), "acme corp").unwrap();
+        assert_eq!(a, b);
+        let other_type = k.name_tag(EntityTypeId::from(2), "acme corp").unwrap();
+        assert_ne!(a, other_type);
+    }
+
+    #[test]
+    fn name_tag_needs_its_key_and_differs_between_spaces() {
+        // A tag under another space's key is a different tag, so no
+        // index key crosses a space boundary; and once the space key is
+        // destroyed no tag is computable at all.
+        let a = InMemoryEntityKeys::new([1u8; KEY_LEN])
+            .name_tag(EntityTypeId::from(1), "acme corp")
+            .unwrap();
+        let b = InMemoryEntityKeys::new([2u8; KEY_LEN])
+            .name_tag(EntityTypeId::from(1), "acme corp")
+            .unwrap();
+        assert_ne!(a, b);
+
+        let mut k = ring();
+        k.destroy_space();
+        assert_eq!(
+            k.name_tag(EntityTypeId::from(1), "acme corp"),
+            Err(MentionKeyError::NoSpaceKey)
+        );
+    }
+
+    #[test]
+    fn name_tag_preimage_is_length_prefixed_against_collision() {
+        // (type, name) is a two-part preimage; without the length
+        // prefix a type-boundary shift could produce one tag for two
+        // different entities.
+        let k = ring();
+        let a = k.name_tag(EntityTypeId::from(1), "ab").unwrap();
+        let b = k.name_tag(EntityTypeId::from(1), "a").unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_mention_opens_only_under_its_own_subject_key() {
+        let mut k = ring();
+        let s1 = SubjectId::from_bytes([1; 16]);
+        let s2 = SubjectId::from_bytes([2; 16]);
+        k.mint_subject(s1).unwrap();
+        k.mint_subject(s2).unwrap();
+
+        let eid = EntityId::new();
+        let aad = MentionAad::new(scope(), eid, Some(s1), MemoryId::from_raw(9), 100);
+        let sealed = k
+            .seal_mention(Some(s1), &aad, &MentionPayload::named("Acme Corp").encode())
+            .unwrap();
+
+        let opened = k.open_mention(Some(s1), &aad, &sealed).unwrap();
+        assert_eq!(
+            MentionPayload::decode(&opened).unwrap().spelling,
+            "Acme Corp"
+        );
+        assert_eq!(
+            k.open_mention(Some(s2), &aad, &sealed),
+            Err(MentionKeyError::Unreadable)
+        );
+    }
+
+    #[test]
+    fn a_mention_does_not_open_against_another_rows_associated_data() {
+        // The seal is bound to the scope-qualified mention key, so a
+        // ciphertext relocated to another entity, memory or instant
+        // fails to open rather than yielding a usable name.
+        let mut k = ring();
+        let s = SubjectId::from_bytes([1; 16]);
+        k.mint_subject(s).unwrap();
+        let eid = EntityId::new();
+        let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(9), 100);
+        let sealed = k
+            .seal_mention(Some(s), &aad, &MentionPayload::named("Acme Corp").encode())
+            .unwrap();
+
+        for other in [
+            MentionAad::new(
+                scope(),
+                EntityId::new(),
+                Some(s),
+                MemoryId::from_raw(9),
+                100,
+            ),
+            MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(10), 100),
+            MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(9), 101),
+            MentionAad::new(
+                RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]),
+                eid,
+                Some(s),
+                MemoryId::from_raw(9),
+                100,
+            ),
+        ] {
+            assert_eq!(
+                k.open_mention(Some(s), &other, &sealed),
+                Err(MentionKeyError::Unreadable)
+            );
+        }
+    }
+
+    #[test]
+    fn destroying_a_subject_key_makes_its_mention_unreadable() {
+        // This is erasure phase 1 as the entity layer sees it: the row
+        // is untouched and the plaintext is gone, which is a different
+        // claim from a range delete.
+        let mut k = ring();
+        let s = SubjectId::from_bytes([3; 16]);
+        k.mint_subject(s).unwrap();
+        let eid = EntityId::new();
+        let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(1), 5);
+        let sealed = k
+            .seal_mention(Some(s), &aad, &MentionPayload::named("Priya").encode())
+            .unwrap();
+        assert!(k.open_mention(Some(s), &aad, &sealed).is_ok());
+
+        assert!(k.destroy_subject(s));
+        assert_eq!(
+            k.open_mention(Some(s), &aad, &sealed),
+            Err(MentionKeyError::NoSubjectKey)
+        );
+        assert!(!k.destroy_subject(s));
+    }
+
+    #[test]
+    fn payload_round_trips_spelling_and_attributes() {
+        let p = MentionPayload {
+            spelling: "São Paulo".into(),
+            attributes: vec![0xDE, 0xAD],
+        };
+        assert_eq!(MentionPayload::decode(&p.encode()).unwrap(), p);
+        let empty = MentionPayload::default();
+        assert_eq!(MentionPayload::decode(&empty.encode()).unwrap(), empty);
+        assert_eq!(
+            MentionPayload::decode(&[0u8; 2]),
+            Err(MentionKeyError::Unreadable)
+        );
+    }
+
+    #[test]
+    fn mention_row_round_trips_through_redb() {
+        use crate::tables::fresh_db;
+        use redb::ReadableDatabase;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let mut k = ring();
+        let s = SubjectId::from_bytes([4; 16]);
+        k.mint_subject(s).unwrap();
+        let eid = EntityId::new();
+        let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(2), 42);
+        let row = EntityMentionRow {
+            entity_id_bytes: eid.to_bytes(),
+            subject_bytes: s.to_bytes(),
+            session_id: 7,
+            memory_id_bytes: MemoryId::from_raw(2).to_be_bytes(),
+            recorded_at_unix_nanos: 42,
+            sealed: k
+                .seal_mention(Some(s), &aad, &MentionPayload::named("Acme").encode())
+                .unwrap(),
+            flags: 0,
+        };
+
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
+            t.insert(&row.key(), &row).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let t = rtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
+        let (lo, hi) = mentions_of_entity_bounds(eid);
+        let got = t.range(lo..=hi).unwrap().next().unwrap().unwrap().1.value();
+        assert_eq!(got, row);
+        assert!(!got.is_archived());
+        let opened = k
+            .open_mention(
+                got.subject(),
+                &MentionAad::of_row(scope(), &got),
+                &got.sealed,
+            )
+            .unwrap();
+        assert_eq!(MentionPayload::decode(&opened).unwrap().spelling, "Acme");
+    }
+
+    #[test]
+    fn mentions_of_one_entity_scan_in_recorded_at_order() {
+        // The earliest surviving mention is what a read renders, so key
+        // order has to be record-axis order, not insertion order.
+        use crate::tables::fresh_db;
+        use redb::ReadableDatabase;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let mut k = ring();
+        let eid = EntityId::new();
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
+            for (i, at) in [300u64, 100, 200].into_iter().enumerate() {
+                let s = SubjectId::from_bytes([u8::try_from(i).unwrap() + 1; 16]);
+                k.mint_subject(s).unwrap();
+                let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(1), at);
+                let row = EntityMentionRow {
+                    entity_id_bytes: eid.to_bytes(),
+                    subject_bytes: s.to_bytes(),
+                    session_id: 0,
+                    memory_id_bytes: MemoryId::from_raw(1).to_be_bytes(),
+                    recorded_at_unix_nanos: at,
+                    sealed: k
+                        .seal_mention(Some(s), &aad, &MentionPayload::named("x").encode())
+                        .unwrap(),
+                    flags: 0,
+                };
+                t.insert(&row.key(), &row).unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let t = rtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
+        let (lo, hi) = mentions_of_entity_bounds(eid);
+        let order: Vec<u64> = t
+            .range(lo..=hi)
+            .unwrap()
+            .map(|e| e.unwrap().1.value().recorded_at_unix_nanos)
+            .collect();
+        assert_eq!(order, vec![100, 200, 300]);
+    }
+
+    #[test]
+    fn the_knowledge_base_subject_is_outside_erasure() {
+        // A KB entity has no contributing subject, so nothing an
+        // erasure destroys reaches it.
+        assert!(SubjectId::KNOWLEDGE_BASE.is_knowledge_base());
+        assert!(!SubjectId::from_bytes([1; 16]).is_knowledge_base());
+    }
+}

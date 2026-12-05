@@ -2,184 +2,189 @@
 
 What can go wrong in the embedding layer and how Brain responds.
 
-## 1. Model file missing or corrupted
+Every failure here is a property of an endpoint, the credential presented to it, or the path to it. The engine holds no model files, so it has none to lose (§9).
 
-**Failure mode.** At startup, Brain can't find the model files at the configured path, or the files fail integrity checks.
+## 1. The endpoint cannot be reached
 
-**Detection.** Startup checks:
+**Failure mode.** DNS does not resolve, TLS does not complete, the connection is refused, or the body dies mid-stream.
 
-- File existence (`config.json`, `tokenizer.json`, `model.safetensors`).
-- File parsing (config and tokenizer JSON validates).
-- Weight file integrity (BLAKE3 hash matches a stored expected hash, if available).
+**Detection.** The transport's own error, classified into `EmbedError::ProviderTransport { detail }`.
 
-**Response.** Brain refuses to start. The error message identifies the failing file and the expected vs actual state.
+**Response.** The embed fails. **There is no fallback.** No second endpoint, no local model, no degraded mode: a fallback to another model would write vectors the arena refuses for the life of the data set ([`05_fingerprinting.md`](05_fingerprinting.md) §6), and a fallback that stored nothing would ack a write that has no vector. An `ENCODE` whose embed fails is refused before the WAL append; a `RECALL` whose cue cannot be embedded fails its semantic lane and fuses the rest.
 
-**Operator action.** Restore from backup or re-download the model. Verify file permissions.
+There is **no retry** inside the dispatcher ([`02_inference_pipeline.md`](02_inference_pipeline.md) §11). An embed is on the write path ahead of the ack, so a retry here would hold the ack open for a backoff rather than telling the client what happened.
 
-## 2. Inference NaN / Inf
+**At boot** the same condition is harsher. A first boot that cannot get one answered probe **refuses to start**: an arena bound to a guess accepts another model's vectors forever. A boot on a deployment that has already bound a space accepts the endpoint unverified, logs that at `WARN`, and lets the first write find out ([`02_inference_pipeline.md`](02_inference_pipeline.md) §16).
 
-**Failure mode.** The model produces a vector containing NaN or Inf elements. This is rare with well-trained models and reasonable inputs but can occur with:
+**Client action.** Treat as transient; retry the operation. The client's retry is the only retry there is.
 
-- Pathological input text (extremely long after tokenization, or specific adversarial inputs).
-- Numerical instability in the model (very rare for production models).
-- Hardware faults (cosmic ray bit flips, memory errors).
+**Operator action.** Check the endpoint, the egress path and the certificate. A deployment that cannot embed cannot write.
 
-**Detection.** Post-inference check: `vector.iter().all(|x| x.is_finite())`. NaN or Inf elements fail the check.
+## 2. A row comes back wrong
 
-**Response.** The encode operation fails with `EmbeddingNumericFailure`. The text is logged (truncated) for diagnostic. Brain doesn't store the bad vector.
+**Failure mode.** The endpoint answers 2xx with a row that is not a vector Brain can store: the wrong width, a NaN or Inf lane, bytes in the wrong order, or a body that is not the documented shape.
 
-**Client action.** Treat as a transient error; retry once. If reproducible, escalate — likely indicates a bug or hardware issue.
+**Detection.** The numeric contract of [`02_inference_pipeline.md`](02_inference_pipeline.md) §13, run on **every** row of every response — not a sampling:
 
-## 3. Inference timeout
+| What is wrong | Variant |
+|---|---|
+| width is not `VECTOR_DIM` | `OutputDimMismatch { expected, got }` |
+| a lane is NaN or Inf | `NumericFailure` |
+| pre-normalization norm outside `(1e-3, 1e3)` | `ProviderDecode` |
+| body is not the documented shape, or a row is neither base64 nor a decimal array | `ProviderDecode` |
+| row count disagrees with input count | `ProviderRowCountMismatch` |
 
-**Failure mode.** The model's forward pass takes much longer than expected.
+**Response.** The embed fails and the bad vector is never stored. Through the batch window the variant a requester actually receives is `BatchFailed`, carrying this message ([`02_inference_pipeline.md`](02_inference_pipeline.md) §20). The operation fails; the text itself is not logged.
 
-**Detection.** A per-inference timeout (default 5 seconds — far longer than any normal inference). Exceeded timeouts cancel the inference.
+The magnitude band is the one check whose purpose is easy to misread. It is not an audit of the provider's arithmetic — an endpoint serving rows at another scale is serving the same vector space, and is fine. It catches a row that decoded into the wrong *numbers*: a four-byte float read in the wrong byte order lands in the denormal range or around 1e38, never near one, and without the band such rows normalize to unit length like any other and are stored as plausible nonsense.
 
-**Response.** The encode operation fails with `EmbeddingTimeout`. Brain logs the event with the input text length.
+**Client action.** Treat as transient; retry once. If reproducible, escalate — it indicates the endpoint is not serving what it claims.
 
-**Operator action.** Investigate whether Brain is overloaded (CPU saturated) or whether the model has a pathological case. Adjust the timeout if a deployment legitimately has long-running inference (very long sequences on slow hardware).
+## 3. An embed takes much longer than expected
 
-## 4. Tokenization produces zero tokens
+**Failure mode.** The round trip runs far past what the deployment usually measures — a throttled or loaded endpoint, a degraded network path, or a very long input.
 
-**Failure mode.** The input text, after tokenization, produces an empty token sequence (excluding special tokens). This can happen if:
+**Response.** It runs to the 30 s timeout and then fails with `ProviderTimeout` ([`02_inference_pipeline.md`](02_inference_pipeline.md) §12). There is **no operator knob** for that budget: an embed is what a client waits on before being told its write failed, so the figure is a client-facing one and a deployment that raised it would be choosing to make every failing write wait longer.
 
-- The text contains only whitespace.
-- The text contains only characters outside the tokenizer's vocabulary (all `[UNK]`).
+Until the timeout, the shard is not blocked. A hosted pass is a request parked on a socket, so the shard's reactor keeps turning and its other requests, reads and worker ticks proceed ([`02_inference_pipeline.md`](02_inference_pipeline.md) §19).
 
-**Detection.** Tokenizer output check: `tokens.len() > 0` (excluding special tokens).
+The delay is **not** confined to one operation. On the `ENCODE` path a request carries a whole batch, so one slow round trip makes every text in that batch wait for it ([`04_batching_gpu.md`](04_batching_gpu.md) §3.3), and texts queued behind it wait for the request to return before the next batch forms.
 
-**Response.** The encode operation fails with `EmptyTextAfterTokenization`. Brain suggests the text be cleaned or replaced.
+**Detection.** Latency, not an error, until the timeout fires — the operation's own p99 and `brain_extractor_cycle_duration_seconds` for worker-side embeds. The startup probe's measured round trip is logged once as what every write pays before its ack, which is the only figure the engine reports.
 
-**Client action.** Validate input text before encoding. Clients should do basic validation (non-empty after Unicode whitespace trim).
+**Operator action.** Treat it as the endpoint's saturation or the path's, not the shard's. Check the endpoint's own limits before scaling shards: more shards open more concurrent requests against the same endpoint and can make a throttle worse.
 
-## 5. Tokenization exceeds maximum
+## 4. The endpoint throttles
 
-**Failure mode.** The input text tokenizes to more than 512 tokens. Not actually a failure — Brain truncates and proceeds.
+**Failure mode.** The endpoint answers 429 because the deployment is over its rate or concurrency limit.
 
-**Detection.** Tokenizer output check: if `tokens.len() > 512`, truncate.
+**Detection.** `EmbedError::ProviderRateLimit { retry_after_ms }`, carrying what the provider asked for or zero when it asked for nothing.
 
-**Response.** The encode succeeds but with a truncation warning. The metadata indicates that truncation occurred.
+**Response.** The embed fails. **Nothing in the engine backs off, paces itself to a published limit, or sheds load to stay under one** ([`04_batching_gpu.md`](04_batching_gpu.md) §8). The `retry_after_ms` is carried to the caller and acted on by nobody: the only bound the engine applies is `max_concurrent_passes`, sized against the machine rather than negotiated with the provider.
 
-**Client action.** For long content, chunk before encoding, or accept the truncation if the lead is what matters.
+**Client action.** Back off and retry, honouring `retry_after_ms`.
 
-## 6. GPU OOM
+**Operator action.** Size the endpoint's limit against the deployment's **write** rate, not its read rate: the cue cache absorbs repeated reads and nothing absorbs writes ([`01_model_choice.md`](01_model_choice.md) §2.4).
 
-**Failure mode.** GPU memory is insufficient for the requested batch.
+## 5. The credential is rejected
 
-**Detection.** CUDA OOM error during inference.
+**Failure mode.** The endpoint answers 401 or 403, or the configured source yielded nothing.
 
-**Response.**
+**Detection.** `EmbedError::ProviderAuth { provider }`. The dispatcher also refuses before sending when the resolved key is empty, so an empty credential is never put on the wire.
 
-- If `gpu_fallback_cpu = true`: the batch is re-routed to CPU. Latency increases for this batch but operations succeed.
-- If `gpu_fallback_cpu = false`: the batch fails with `EmbeddingOOM`.
+**Response.** **Terminal.** The same credential is presented on every later call, so no retry reaches a vector. At boot this refuses the process to start rather than serving a deployment that cannot write; at run time every embed fails until the process is restarted with a key the endpoint accepts.
 
-**Operator action.** Reduce `max_batch_size`, allocate more GPU memory, or switch to a smaller model (FP16 or INT8 quantized).
+No variant of `EmbedError` carries credential material, here or anywhere. Embedding errors travel to the client, so a key reaches a log only if something puts it there.
 
-## 7. GPU driver / CUDA error
+**Operator action.** Rotate the key in the source `[embedder] key_env` or `key_file` names and restart. Note that a key is bound to the `base_url` it was first used with: changing the host in place under an unchanged key is refused at startup, naming both hosts, rather than sending the old credential somewhere new ([`02_inference_pipeline.md`](02_inference_pipeline.md) §16).
 
-**Failure mode.** A CUDA call fails for a reason other than OOM (driver crash, hardware error, kernel mismatch).
+## 6. The text is too long for the endpoint
 
-**Detection.** CUDA error returned from candle's GPU inference path.
+**Failure mode.** A memory's text exceeds the endpoint's own input limit — 8192 tokens on the shipped model.
 
-**Response.**
+**Detection.** The endpoint's 400, arriving as `ProviderError { status, message }` carrying the endpoint's own body.
 
-- The current batch fails with `EmbeddingGPUError`.
-- A circuit breaker trips: subsequent operations fall back to CPU until the GPU recovers.
-- Periodically, Brain retries GPU operations to see if the issue has resolved.
+**Response.** The write fails. **Nothing truncates** ([`02_inference_pipeline.md`](02_inference_pipeline.md) §3): how a text divides into tokens is the endpoint's business, a cap applied on this side would be a guess at another tokenizer's arithmetic, and a text trimmed to fit that guess would be embedded as a different text with nothing on the wire to say so.
 
-**Operator action.** Investigate the GPU's state. CUDA driver issues often require a host reboot or driver reinstall.
+Through the batch window the refusal takes the batch with it (§7). One over-long memory therefore fails the writes batched alongside it, which is the argument for the 32-row cap rather than a wider one ([`04_batching_gpu.md`](04_batching_gpu.md) §3.2).
 
-## 8. Cache poisoning
+**Client action.** Chunk before encoding ([`02_inference_pipeline.md`](02_inference_pipeline.md) §3.1), or summarize (§3.2). The refusal is explicit, so unlike a truncation the caller knows.
 
-**Failure mode.** A vector cached from inference contains incorrect data — either due to a software bug or hardware fault.
+## 7. One request fails and takes its batch with it
 
-**Detection.** Implicit: Brain validates norm on cached vectors infrequently. Most cache hits are not validated.
+**Failure mode.** Any of §1–§6 on a request the batch window assembled.
 
-**Response.** None directly — Brain trusts cached vectors. If a vector is bad, queries using it produce poor results until the cached entry is evicted.
+**Detection.** The request's own error.
 
-**Mitigation.** Restart Brain to clear the cache. Restart on schedule or on-demand if poor query quality is observed.
+**Response.** **One batch is one fate.** Every requester receives `EmbedError::BatchFailed` carrying the original error's message; the specific variant is lost for every request after the first, because the error cannot be cloned, and the message reaches the client either way. A row-count disagreement fails the whole batch deliberately — pairing rows to requesters by position when the counts disagree is the silent corruption this path must never produce ([`04_batching_gpu.md`](04_batching_gpu.md) §3.3).
 
-The cache uses bytecount and CRC for integrity in the persistent storage backups; in-memory caches don't have integrity checks (would slow lookups significantly).
+**What this costs** is that a batch couples writes that have nothing to do with each other. It is the price of one round trip for *n* texts, and the 32-row cap is what bounds it.
 
-## 9. Model load takes too long
+**Client action.** Retry the operation. A retried write arrives as its own request and is batched with whatever is waiting then.
 
-**Failure mode.** Loading the model exceeds the startup timeout (default: 60 seconds).
+## 8. A bad cached vector
 
-**Detection.** Startup-phase timer.
+**Failure mode.** A cached vector holds incorrect data, from a software bug or a hardware fault.
 
-**Response.** Brain fails to start with `ModelLoadTimeout`. The error message indicates the configured path and the time spent.
+**Detection.** **None.** The cache validates nothing on a hit — not the norm, not finiteness, not a checksum. It compares the entry's model fingerprint and returns the vector. A cached vector is trusted absolutely for as long as it is resident, and is never re-asked of the endpoint.
 
-**Operator action.** Common causes:
+**Response.** None. Queries using it produce poor results until capacity displaces it, which may be never for a rarely-used cue ([`03_caching.md`](03_caching.md) §6a: nothing ages entries out).
 
-- Slow disk (the model is being read from a slow device).
-- Network filesystem (model on NFS or similar).
-- Concurrent contention (model load racing with another process).
+**Mitigation.** Restart the process. The cache is in-memory and nothing persists it, so a restart is a complete flush — and it is the only flush, since `CachingDispatcher::clear` has no caller in the server.
 
-Move the model to local fast storage; ensure no contention.
+## 9. There are no model files to lose
 
-## 10. Mismatched config / weights
+**Failure mode.** None available. The embedding layer reads no weights, no tokenizer and no model config: there is no directory to be missing, no file to be truncated, no format to be refused, and no startup read whose slowness could delay a boot.
 
-**Failure mode.** The `config.json` and the weights file are inconsistent — e.g., config says 6 layers but weights have 12.
+What the layer *does* read from disk is the recorded vector-space reference set, written beside the arena by the boot that bound it. A record that is not in the exact form `VectorSpaceReference::identity` produces is **refused rather than taken** ([`05_fingerprinting.md`](05_fingerprinting.md) §3.1), because a malformed record read as a space would bind an arena to sixteen bytes derived from nothing.
 
-**Detection.** During candle's model construction, a shape mismatch causes a load error.
+The classifier tier of the extractor pipeline is a different matter — it does run a model in process, from weights the image carries, and the server will not start without them. Its failure modes are [11. Extractors](../11_extractors/00_purpose.md)'s subject.
 
-**Response.** Startup fails with `ModelConfigMismatch`.
+## 10. The endpoint serves a different model than it claims
 
-**Operator action.** Verify the model directory contains a consistent set of files. Re-download if necessary.
+**Failure mode.** The host behind `base_url` answers the configured `model` id with another model's vectors. A proxy was repointed, an alias was re-bound, or a self-hosted engine was restarted with different weights.
 
-## 11. Cross-fingerprint query without migration
+**Detection.** The startup probe, and nothing else. It measures the endpoint's rows and compares them against the set this deployment recorded, by cosine with headroom sized for precision and kernel differences ([`05_fingerprinting.md`](05_fingerprinting.md) §3.1).
 
-**Failure mode.** Operator changes the model without migrating, then queries return few or no results.
+**Response.** The boot is **refused**, naming the space the arena holds, the space the endpoint serves, and the cosine that separated them. Nothing is written.
 
-**Detection.** This is observable, not flagged automatically: the `ADMIN_STATS` shows the fingerprint distribution and a high "excluded by fingerprint mismatch" rate.
+The dangerous case is a change that happens **while a process runs**: the probe runs at boot and not again, so an endpoint repointed afterwards serves rows under the fingerprint the old space produced, and they are stored. Nothing detects it, because nothing compares a stored vector against anything. It surfaces as recall quality, not as an error (§15).
 
-**Response.** Continue serving (queries match the subset that has the new fingerprint, which may be empty if no encodes have happened).
+**Operator action.** Point the deployment back at an endpoint serving the space it bound, or re-ingest into a fresh data set. A deployment whose endpoint may be repointed under it should prefer a host it controls.
 
-**Operator action.** Run `ADMIN_MIGRATE_EMBEDDINGS` to convert old-fingerprint memories to the new fingerprint. See [`06_migration.md`](06_migration.md).
+## 11. Changing the model without migrating
 
-## 12. Unsupported model file format
+**Failure mode.** The operator points `[embedder]` at an endpoint serving another model on a populated deployment.
 
-**Failure mode.** The model files are in a format Brain doesn't support (e.g., an old PyTorch pickle that candle can't load, or a custom format).
+**Detection.** The startup probe refuses the boot (§10). This is the normal outcome and it happens before any vector moves.
 
-**Detection.** Candle's load function returns an error.
+**Response.** Were vectors from a second model to reach the store anyway, the shard would start and keep serving reads, lexical recall and the graph lanes; every vector-bearing write would be refused with `WriterError::InvalidRequest` before the WAL append, and every semantic query with `EmbedderFingerprintMismatch`, so RECALL fuses its remaining lanes and reports the semantic lane as failed rather than ranking cross-geometry scores. Shard spawn logs the mismatch at `ERROR`, naming both ([`05_fingerprinting.md`](05_fingerprinting.md) §6). No metric carries a fingerprint distribution — there are no embedder metric series at all.
 
-**Response.** Startup fails with `UnsupportedModelFormat`.
+**Operator action.** There is no migration to run ([`06_migration.md`](06_migration.md)). Point the deployment back at an endpoint serving the space it bound — writes and semantic recall resume on restart — or re-ingest the corpus into a fresh data set under the new one.
 
-**Operator action.** Convert the model to a supported format (safetensors). HuggingFace provides conversion tools.
+## 12. The width answered is not the width asked for
 
-## 13. Pickle weights with security warning
+**Failure mode.** The endpoint ignores `dimensions`, or serves a model that cannot truncate to the width requested.
 
-**Failure mode.** The operator configures a `pytorch_model.bin` (pickle format), which has arbitrary code execution risk.
+**Detection.** Two places. `[embedder] dimensions` is checked against `VECTOR_DIM` at load, before any key is read, and a width the named model is known not to answer in is refused at load too, naming the set it does serve. What the configuration cannot know — whether the host honours the field — is measured by the startup probe, which reports the lanes it actually got.
 
-**Detection.** File extension or magic-byte check on load.
+**Response.** Refused at load or at boot. Past both, a row of the wrong width fails that embed with `OutputDimMismatch` (§2) rather than being padded or truncated to fit: a vector reshaped to fit the slot is not the model's vector, and would rank against the stored set as though it were.
 
-**Response.** Brain logs a warning ("loading pickle weights; this format can execute arbitrary code"). It still proceeds with the load. If `embedding.refuse_pickle = true` (a configuration option, default `false`), Brain refuses to load pickle and fails startup with `PickleRefused`.
+**Operator action.** Ask the endpoint for a model that answers at 1024 lanes, or at a width it can truncate to 1024 ([`01_model_choice.md`](01_model_choice.md) §7).
 
-**Operator action.** Convert to safetensors format. The conversion is offline and produces an equivalent file with no execution risk.
+## 13. The endpoint answers two vector spaces to one probe
 
-## 14. Concurrent embedding overload
+**Failure mode.** The endpoint's answer to a fixed input is not stable — a load balancer in front of two different models, or a non-deterministic kernel.
 
-**Failure mode.** Too many concurrent embedding requests; the system can't keep up.
+**Detection.** The startup probe sends the three frozen inputs **twice** for exactly this reason. The two answers must agree at cosine 0.9999 or better on every row.
 
-**Detection.** Per-shard queue depth. If a queue exceeds `embed_queue_max` (default 1000), Brain is overloaded.
+**Response.** The endpoint is refused as having no vector space to bind, naming both spaces it answered. An endpoint like this is refused at every boot, including a first one: binding an arena to one of two answers would store a mixture under one fingerprint for the life of the data set.
 
-**Response.** New embedding requests are rejected with `EmbeddingOverloaded`. The operations that already have requests in flight continue to completion.
+**Operator action.** Put a single model behind the URL. A load balancer across replicas of the *same* weights is fine — that is what the floor's headroom is for.
 
-**Client action.** Back off and retry. Clients should do this with exponential backoff plus jitter.
+## 14. Concurrent embedding load
+
+**Failure mode.** More embedding work arrives than the endpoint will take.
+
+**Response.** Nothing is rejected locally. There is no depth limit and no overload error — concurrency is bounded structurally rather than by admission control. Each shard holds at most `max_concurrent_passes` requests open, derived from the width of the provider runtime they run on ([`02_inference_pipeline.md`](02_inference_pipeline.md) §8).
+
+There *is* an embed queue, and it is unbounded: a shard's thread-local `EMBED_QUEUE` holds every text waiting on a vector ([`04_batching_gpu.md`](04_batching_gpu.md) §3). What bounds it in practice is upstream — a shard admits at most fifteen concurrent requests at the default WAL batch budget, so no more than that many can be waiting. Nothing in the queue itself would stop growing if that bound were raised.
+
+Load arriving while a request is open does not open new requests beyond the bound; it **widens the next batch**, which is where the round-trip saving comes from. A saturated shard slows down instead of shedding embeds.
+
+**What this costs.** Latency, visibly. What it does not cost is a shard's reactor — a hosted pass takes no blocking lane — or correctness, since no embed is ever dropped for load. What it *can* cost is the endpoint: more shards mean more concurrent requests against one host, so scaling out is how a deployment walks into §4.
+
+**Operator action.** Raise the endpoint's limit, or reduce the concurrent requests by reducing shards. Scaling out is not free here the way it was against a per-core model.
 
 ## 15. Determinism violations
 
-**Failure mode.** The same input produces different vectors on different invocations. This shouldn't happen but could if:
+**Failure mode.** The same input produces different vectors from one call to the next. The endpoint's kernel is non-deterministic, its weights were upgraded in place, or the host now routes to a different replica.
 
-- The model has non-deterministic operations (rare; some attention mechanisms can have it).
-- A random seed is changing across calls.
+**Detection.** The startup probe catches an endpoint that is visibly unstable (§13) and one that has moved to another space (§10). It catches neither afterwards: it runs once, at boot, and nothing re-probes.
 
-**Detection.** Brain doesn't actively detect this. It would manifest as poor cache hit rates and subtle quality issues.
+**Response.** None automatic. Rows that drift within the identity floor are the same space and are stored under the same fingerprint, which is the design (§13, [`05_fingerprinting.md`](05_fingerprinting.md) §4). Rows that drift past it are also stored under the same fingerprint, because the fingerprint was derived at boot — and that is the gap: it would manifest as poor cache hit value, degraded recall on cues embedded before the drift, and subtle quality issues, with no error and no metric.
 
-**Response.** None automatic.
-
-**Operator action.** Verify the model is deterministic (compare vectors across multiple inferences of the same text). If non-deterministic, switch to a different model or a different inference framework.
+**Operator action.** Restart to re-probe, which is the only way to re-measure. Prefer an endpoint whose model version is pinned by the host rather than one that upgrades in place.
 
 ## 16. Out-of-distribution inputs
 
@@ -189,8 +194,4 @@ Move the model to local fast storage; ensure no contention.
 
 **Response.** None automatic.
 
-**Mitigation.** Choose a model that matches the deployment's content distribution. For specialized domains, a domain-specific model.
-
----
-
-*Continue to [`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md) for unresolved questions.*
+**Mitigation.** Point `[embedder]` at a model that matches the deployment's content distribution. Unlike every earlier arrangement, this is a configuration change — but on a populated deployment it is still a re-ingest, because it is a change of vector space (§11).

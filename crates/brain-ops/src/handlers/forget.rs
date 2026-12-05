@@ -1,14 +1,17 @@
 //! FORGET handler — non-TXN path submits a Tombstone phase through
 //! the unified writer; in-TXN ops buffer for later commit.
 
+use crate::clock::now_unix_nanos;
 use brain_core::MemoryId;
 use brain_planner::{plan_forget_inner, ForgetOp, ForgetOutcome};
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
 use brain_protocol::envelope::response::ForgetResponse;
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::handlers::link::downcast_writer_pub;
+use crate::handlers::hype_vectors::delete_hype_vectors;
+use crate::handlers::writer_handle::real_writer_handle;
 use crate::index::text_indexer::MemoryTextOp;
 use crate::state::idempotency::hash_forget_request;
 use crate::txn::{BufferedForget, BufferedReplay};
@@ -28,7 +31,7 @@ pub async fn handle_forget(
     let _ = plan_forget_inner(&req, &ctx.planner_ctx)?;
 
     let memory_id = MemoryId::from(memory_id_wire);
-    let real_writer = downcast_writer_pub(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id = WriteId::from_request(
         brain_core::RequestId::from(req.request_id),
         ctx.executor.caller_space,
@@ -44,11 +47,13 @@ pub async fn handle_forget(
     // outcome; a mismatched hash on the same WriteId is a conflict.
     match real_writer.idempotency_lookup(write_id, Some(request_hash)) {
         crate::writer::submit::CacheLookup::Hit(_cached) => {
-            // The cached ack tells us "tombstone happened"; the wire
-            // semantic says was_already_forgotten=false in that case
-            // (the first call did the work). For the
-            // MemoryNotFound / AlreadyTombstoned paths we never
-            // submit, so there's nothing in the cache to hit.
+            // A replay can finish cleanup while the memory is still tombstoned.
+            if matches!(
+                peek_forget_outcome(ctx, memory_id),
+                Ok(ForgetOutcome::AlreadyTombstoned)
+            ) {
+                cleanup_search_aids(ctx, memory_id, req.mode).await;
+            }
             return Ok(ForgetResponse {
                 memory_id: memory_id_wire,
                 was_already_forgotten: false,
@@ -77,37 +82,7 @@ pub async fn handle_forget(
         ForgetOutcome::AlreadyTombstoned | ForgetOutcome::MemoryNotFound
     );
 
-    // Drop the lexical-index row only when we'll actually tombstone.
     if matches!(outcome, ForgetOutcome::Tombstoned) {
-        if let Some(dispatcher) = ctx.memory_text_dispatcher.as_ref() {
-            dispatcher
-                .dispatch(MemoryTextOp::Forget {
-                    id: memory_id,
-                    hard: matches!(req.mode, ForgetMode::Hard),
-                })
-                .await;
-        }
-
-        // Drop the memory's HyPE question-vectors on the same policy as
-        // the lexical index above: at forget time, for both Soft and Hard
-        // modes. Leaving them behind would let the semantic lane keep
-        // probing hypothetical-question hits that resolve to a
-        // tombstoned/gone memory — wasted probe budget and worse
-        // tombstone-suppression during the grace window. The durable redb
-        // rows are the source of truth the in-RAM HyPE HNSW is rebuilt
-        // from at boot, so removing them here retires the memory from HyPE
-        // on the next rebuild; the slot-reclaim worker re-runs the same
-        // (idempotent) delete at grace as a backstop. Best-effort — a
-        // redb hiccup here never fails the lenient FORGET, and the reclaim
-        // backstop guarantees eventual removal.
-        //
-        // The memory's HNSW node is tombstoned by the writer's
-        // Tombstone(Memory) side-effect when the Write below commits, so
-        // the semantic lane already excludes it — nothing to do here.
-        delete_hype_vectors(ctx, memory_id);
-
-        // Only submit a Write when the memory actually exists active.
-        // AlreadyTombstoned + MemoryNotFound are wire-level no-ops.
         let phase = Phase::Tombstone {
             target: TombstoneTarget::Memory {
                 id: memory_id,
@@ -117,12 +92,14 @@ pub async fn handle_forget(
             at_unix_nanos: now_unix_nanos(),
         };
         let write = Write::single(write_id, ctx.executor.caller_space, phase)
+            .with_namespace(ctx.executor.caller_namespace)
             .with_request_hash(request_hash);
         let ack = real_writer
             .submit(write)
             .await
             .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
         debug_assert!(matches!(ack.single_phase(), PhaseAck::Tombstoned { .. }));
+        cleanup_search_aids(ctx, memory_id, req.mode).await;
     }
 
     Ok(ForgetResponse {
@@ -132,52 +109,17 @@ pub async fn handle_forget(
     })
 }
 
-/// Remove every HyPE question-vector row owned by `memory_id` in a
-/// dedicated write transaction. Idempotent: `hype_vectors_delete_memory`
-/// returns 0 when the memory owns none, so a double-forget (or the
-/// slot-reclaim backstop) is a harmless no-op. Best-effort: a redb error
-/// is logged, not propagated — FORGET is lenient and the reclaim worker
-/// re-runs this at grace.
-pub(crate) fn delete_hype_vectors(ctx: &OpsContext, memory_id: MemoryId) {
-    let wtxn = match ctx.executor.metadata.write_txn() {
-        Ok(w) => w,
-        Err(e) => {
-            tracing::warn!(
-                target: "brain_ops::forget",
-                memory_id = ?memory_id,
-                error = %e,
-                "forget: HyPE vector delete write_txn failed; leaving rows for reclaim",
-            );
-            return;
-        }
-    };
-    match brain_metadata::hype_vectors_delete_memory(&wtxn, memory_id) {
-        Ok(removed) => {
-            if let Err(e) = wtxn.commit() {
-                tracing::warn!(
-                    target: "brain_ops::forget",
-                    memory_id = ?memory_id,
-                    error = %e,
-                    "forget: HyPE vector delete commit failed; leaving rows for reclaim",
-                );
-            } else if removed > 0 {
-                tracing::debug!(
-                    target: "brain_ops::forget",
-                    memory_id = ?memory_id,
-                    removed,
-                    "forget: removed HyPE question-vectors",
-                );
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                target: "brain_ops::forget",
-                memory_id = ?memory_id,
-                error = %e,
-                "forget: HyPE vector delete failed; leaving rows for reclaim",
-            );
-        }
+async fn cleanup_search_aids(ctx: &OpsContext, memory_id: MemoryId, mode: ForgetMode) {
+    if let Some(dispatcher) = ctx.memory_text_dispatcher.as_ref() {
+        dispatcher
+            .dispatch(MemoryTextOp::Forget {
+                id: memory_id,
+                hard: matches!(mode, ForgetMode::Hard),
+            })
+            .await;
     }
+
+    let _ = delete_hype_vectors(ctx, ctx.executor.caller_namespace, memory_id).await;
 }
 
 fn hex_short(bytes: &[u8; 16]) -> String {
@@ -193,7 +135,7 @@ fn hex_short(bytes: &[u8; 16]) -> String {
 /// when the row is present but inactive, `Tombstoned` for the
 /// "actually do the work" case.
 fn peek_forget_outcome(ctx: &OpsContext, id: MemoryId) -> Result<ForgetOutcome, OpError> {
-    let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
     let t = rtxn
@@ -227,10 +169,6 @@ fn map_mode(mode: ForgetMode) -> PhaseTombstoneMode {
         ForgetMode::Soft => PhaseTombstoneMode::Soft,
         ForgetMode::Hard => PhaseTombstoneMode::Hard,
     }
-}
-
-fn now_unix_nanos() -> u64 {
-    crate::clock::now_unix_nanos()
 }
 
 async fn handle_forget_in_txn(
@@ -297,7 +235,7 @@ async fn handle_forget_in_txn(
     let outcome = {
         // Committed?
         let committed = {
-            let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+            let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
                 OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
             })?;
             let table = rtxn
@@ -341,7 +279,7 @@ async fn handle_forget_in_txn(
         mode: req.mode,
         request_id: req.request_id,
         request_hash,
-        created_at_unix_nanos: crate::txn::now_unix_nanos_pub(),
+        created_at_unix_nanos: now_unix_nanos(),
         space_id: ctx.executor.caller_space,
     };
     ctx.txn_store

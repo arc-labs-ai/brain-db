@@ -27,6 +27,7 @@
 //!   no-op-skips it on re-drain. That gate is the forced-re-extraction
 //!   knob — backfill itself never deletes prior derivations.
 
+use redb::ReadableTable;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -35,7 +36,7 @@ use std::time::SystemTime;
 
 use brain_core::{BackfillId, BackfillProgress, BackfillRange, BackfillRequest, MemoryId};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::worker_checkpoints;
+use brain_metadata::tables::worker_checkpoints::{self, CheckpointSubject};
 use parking_lot::Mutex;
 
 use crate::config::{WorkerConfig, WorkerKind};
@@ -239,9 +240,7 @@ impl BackfillWorker {
             // already-`Completed` pairs short-circuit to `Skipped` (no
             // duplicate enqueue) while the unfinished ones run.
             for ext_id in &req.extractor_ids {
-                let item_key = item_key_for(memory_id, ext_id.raw());
-                let outcome =
-                    self.process_item(ctx, memory_id, *ext_id, &item_key, req.dry_run, now_ns)?;
+                let outcome = self.process_item(ctx, memory_id, *ext_id, req.dry_run, now_ns)?;
                 self.record_outcome(outcome);
                 items_processed += 1;
             }
@@ -280,23 +279,27 @@ impl BackfillWorker {
             return Ok(None);
         }
 
-        let metadata = ctx.ops.executor.metadata.as_ref();
-        let rtxn = metadata
-            .read_txn()
-            .map_err(|e| WorkerError::Internal(format!("backfill read_txn: {e}")))?;
-        let table = rtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(|e| WorkerError::Internal(format!("backfill open MEMORIES_TABLE: {e}")))?;
-        let mut iter = table
-            .range(memory_key_from(lo)..=memory_key_from(hi))
-            .map_err(|e| WorkerError::Internal(format!("backfill range: {e}")))?;
-        if let Some(entry) = iter.next() {
-            let (k, _) = entry.map_err(|e| WorkerError::Internal(format!("backfill iter: {e}")))?;
-            let key_bytes = k.value();
-            let raw = u128::from_be_bytes(key_bytes);
-            return Ok(Some(MemoryId::from_raw(raw)));
+        let mut next = None;
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            let rtxn = metadata
+                .read_txn()
+                .map_err(|e| WorkerError::Internal(format!("backfill read_txn: {e}")))?;
+            let table = rtxn
+                .open_table(MEMORIES_TABLE)
+                .map_err(|e| WorkerError::Internal(format!("backfill open MEMORIES_TABLE: {e}")))?;
+            let mut iter = table
+                .range(memory_key_from(lo)..=memory_key_from(hi))
+                .map_err(|e| WorkerError::Internal(format!("backfill range: {e}")))?;
+            if let Some(entry) = iter.next() {
+                let (k, _) =
+                    entry.map_err(|e| WorkerError::Internal(format!("backfill iter: {e}")))?;
+                let candidate = MemoryId::from_raw(u128::from_be_bytes(k.value()));
+                if next.is_none_or(|current| candidate < current) {
+                    next = Some(candidate);
+                }
+            };
         }
-        Ok(None)
+        Ok(next)
     }
 
     fn advance_cursor(&self, just_processed: MemoryId) {
@@ -350,17 +353,19 @@ impl BackfillWorker {
         ctx: &WorkerContext,
         memory_id: MemoryId,
         extractor_id: brain_core::ExtractorId,
-        item_key: &[u8],
         dry_run: bool,
         now_ns: u64,
     ) -> Result<ItemOutcome, WorkerError> {
-        let metadata = ctx.ops.executor.metadata.as_ref();
+        // Checkpoints are shard-level state and deliberately stay in the
+        // shared store; the memory rows above are the per-namespace sweep.
+        let metadata = ctx.ops.executor.stores.shared();
+        let subject = checkpoint_subject(memory_id, extractor_id.raw());
 
         // Resume / skip-check via rtxn.
         let rtxn = metadata
             .read_txn()
             .map_err(|e| WorkerError::Internal(format!("backfill read_txn: {e}")))?;
-        let existing = worker_checkpoints::get(&rtxn, WORKER_ID, item_key)
+        let existing = worker_checkpoints::get(&rtxn, WORKER_ID, &subject)
             .map_err(|e| WorkerError::Internal(format!("checkpoint get: {e}")))?;
         drop(rtxn);
 
@@ -381,13 +386,13 @@ impl BackfillWorker {
         let wtxn = metadata
             .write_txn()
             .map_err(|e| WorkerError::Internal(format!("backfill write_txn: {e}")))?;
-        worker_checkpoints::mark_started(&wtxn, WORKER_ID, item_key, now_ns)
+        worker_checkpoints::mark_started(&wtxn, WORKER_ID, &subject, now_ns)
             .map_err(|e| WorkerError::Internal(format!("mark_started: {e}")))?;
 
         let outcome = if dry_run {
             // Plan validation only — mark as `Completed` without invoking
             // the extractor pipeline.
-            worker_checkpoints::mark_completed(&wtxn, WORKER_ID, item_key, now_ns)
+            worker_checkpoints::mark_completed(&wtxn, WORKER_ID, &subject, now_ns)
                 .map_err(|e| WorkerError::Internal(format!("mark_completed: {e}")))?;
             ItemOutcome::Completed
         } else {
@@ -415,7 +420,7 @@ impl BackfillWorker {
             let _ = extractor_id;
             match brain_metadata::extraction_queue_enqueue(&wtxn, memory_id, now_ns) {
                 Ok(()) => {
-                    worker_checkpoints::mark_completed(&wtxn, WORKER_ID, item_key, now_ns)
+                    worker_checkpoints::mark_completed(&wtxn, WORKER_ID, &subject, now_ns)
                         .map_err(|e| WorkerError::Internal(format!("mark_completed: {e}")))?;
                     ItemOutcome::Completed
                 }
@@ -427,7 +432,7 @@ impl BackfillWorker {
                     worker_checkpoints::mark_failed(
                         &wtxn,
                         WORKER_ID,
-                        item_key,
+                        &subject,
                         format!("enqueue: {e}"),
                         now_ns,
                     )
@@ -498,11 +503,12 @@ fn memory_key_from(raw: u128) -> [u8; 16] {
     raw.to_be_bytes()
 }
 
-fn item_key_for(memory_id: MemoryId, extractor_id_raw: u32) -> Vec<u8> {
-    let mut k = Vec::with_capacity(16 + 4);
-    k.extend_from_slice(&memory_id.raw().to_be_bytes());
-    k.extend_from_slice(&extractor_id_raw.to_le_bytes());
-    k
+#[must_use]
+fn checkpoint_subject(memory_id: MemoryId, extractor_id: u32) -> CheckpointSubject {
+    CheckpointSubject::MemoryExtractor {
+        memory: memory_id.to_be_bytes(),
+        extractor_id,
+    }
 }
 
 fn now_unix_nanos() -> u64 {
@@ -519,7 +525,98 @@ fn now_unix_nanos() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::ExtractorId;
+    use brain_core::{ExtractorId, MemoryKind, NamespaceId, SessionId, SpaceId};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
+    use std::rc::Rc;
+
+    use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+
+    use brain_planner::executor::context::NamespaceStores;
+    use brain_planner::SharedMetadataDb;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    struct NoopDispatcher;
+    impl Dispatcher for NoopDispatcher {
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    /// This worker reads two stores and the split is load-bearing: the memory
+    /// rows it sweeps are per-namespace, while its per-pair checkpoints are
+    /// shard-level state and stay in the shared store. A fixture that conflates
+    /// them seeds rows the sweep never visits, or asserts checkpoints in a file
+    /// the worker never writes.
+    struct Fixture {
+        _dir: TempDir,
+        /// Where a memory row goes, per namespace.
+        stores: NamespaceStores,
+        /// Where the worker's checkpoints go.
+        shard: SharedMetadataDb,
+        ctx: WorkerContext,
+    }
+
+    impl Fixture {
+        fn store(&self, namespace: NamespaceId) -> SharedMetadataDb {
+            self.stores.get(namespace).unwrap()
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = crate::test_support::shard_fixture(
+            dir.path(),
+            Arc::new(NoopDispatcher) as Arc<dyn Dispatcher>,
+        );
+        let stores = fx.executor.stores.clone();
+        let shard = fx.shard.clone();
+        let ops =
+            Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+        Fixture {
+            _dir: dir,
+            stores,
+            shard,
+            ctx: WorkerContext {
+                ops,
+                shutdown: Arc::new(AtomicBool::new(false)),
+            },
+        }
+    }
+
+    fn seed_memory(metadata: &SharedMetadataDb, id: MemoryId, namespace: NamespaceId) {
+        let row = MemoryMetadata::new_active(
+            id,
+            namespace,
+            SpaceId::default(),
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            0,
+            1_700_000_000_000_000_000,
+        );
+        let wtxn = metadata.write_txn().unwrap();
+        wtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(id.to_be_bytes(), row)
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
 
     #[test]
     fn submit_enqueues_request_idempotently() {
@@ -653,13 +750,19 @@ mod tests {
     }
 
     #[test]
-    fn item_key_is_stable_per_pair() {
+    fn checkpoint_subject_names_the_memory_and_extractor() {
         let m = MemoryId::from_raw(42);
-        let k1 = item_key_for(m, 7);
-        let k2 = item_key_for(m, 7);
-        assert_eq!(k1, k2);
-        let k3 = item_key_for(m, 8);
-        assert_ne!(k1, k3);
+        let subject = checkpoint_subject(m, 7);
+        assert_eq!(
+            subject,
+            CheckpointSubject::MemoryExtractor {
+                memory: 42_u128.to_be_bytes(),
+                extractor_id: 7,
+            }
+        );
+        assert_eq!(CheckpointSubject::decode(&subject.encode()), Ok(subject));
+        assert_ne!(subject, checkpoint_subject(m, 8));
+        assert_ne!(subject, checkpoint_subject(MemoryId::from_raw(43), 7));
     }
 
     #[test]
@@ -668,5 +771,39 @@ mod tests {
         let p = w.progress();
         assert!(!p.running);
         assert_eq!(p.completed, 0);
+    }
+
+    #[test]
+    fn dry_run_processes_memories_in_two_namespaces() {
+        let fx = fixture();
+        let (namespace_a, namespace_b) = brain_ops::test_support::two_namespaces(&fx.shard);
+        let memory_a = MemoryId::pack(100, SessionId::DEFAULT.into(), 0);
+        let memory_b = MemoryId::pack(101, SessionId::DEFAULT.into(), 0);
+        seed_memory(&fx.store(namespace_a), memory_a, namespace_a);
+        seed_memory(&fx.store(namespace_b), memory_b, namespace_b);
+
+        let worker = BackfillWorker::new();
+        let request = BackfillRequest::new(BackfillRange::All, vec![ExtractorId(1)]).dry_run();
+        worker.submit(request);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(rt.block_on(worker.drive_one_batch(&fx.ctx)).unwrap(), 2);
+
+        let progress = worker.progress();
+        assert_eq!(progress.completed, 2);
+        assert_eq!(progress.last_processed_memory_id, Some(memory_b));
+        // Checkpoints are shard-level, so this reads the shared store.
+        let rtxn = fx.shard.read_txn().unwrap();
+        for memory_id in [memory_a, memory_b] {
+            let checkpoint = worker_checkpoints::get(
+                &rtxn,
+                WORKER_ID,
+                &checkpoint_subject(memory_id, ExtractorId(1).raw()),
+            )
+            .unwrap();
+            assert!(checkpoint.is_some_and(|row| row.is_completed()));
+        }
     }
 }

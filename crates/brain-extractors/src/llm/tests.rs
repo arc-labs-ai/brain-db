@@ -1,5 +1,5 @@
-//! Tests covering the LLM extractor surface (pricing, cache, schema
-//! validation, retry, projection, degraded mode).
+//! Tests covering the LLM extractor surface (cache, schema validation,
+//! retry, projection, degraded mode).
 
 // ---------------------------------------------------------------------------
 
@@ -27,7 +27,6 @@ use super::extractor::{
     relative_time_hint, render_prompt, truncate_chars, LlmExtractor, LlmExtractorInner,
     LLM_INPUT_TOKEN_BUDGET,
 };
-use super::pricing::{estimate_cost, CostBudget, Pricing};
 use crate::framework::extractor::{
     ExtractionContext, ExtractionStatus, Extractor, ExtractorContext, NeighborMemory,
 };
@@ -116,6 +115,7 @@ fn ctx<'a>(reg: &'a ExtractorRegistry) -> ExtractionContext<'a> {
         candidate_predicates: None,
         declared_kinds: None,
         entity_type_labels: None,
+        llm_cache: None,
         schema_version: 1,
         now_unix_nanos: 100,
         registry: reg,
@@ -128,7 +128,6 @@ fn build_ext(
     client: Arc<dyn LlmClient>,
     cache: Option<Arc<Mutex<LlmCacheDb>>>,
     schema: Option<Value>,
-    budget: Option<CostBudget>,
 ) -> LlmExtractor {
     let schema_compiled = LlmExtractor::compile_schema(schema.as_ref()).unwrap();
     LlmExtractor::new(
@@ -137,7 +136,6 @@ fn build_ext(
         entity_target(),
         1,
         0.5,
-        budget,
         Duration::from_secs(60),
         LlmExtractorInner {
             resolver: Arc::new(brain_llm::FixedResolver::new(client)),
@@ -145,8 +143,7 @@ fn build_ext(
             cache,
             prompt: "Extract people".into(),
             examples: None,
-            response_schema: schema,
-            schema_compiled,
+            response_schema: schema_compiled,
             max_tokens: 1024,
             temperature: 0.0,
             timeout: Duration::from_secs(30),
@@ -226,7 +223,6 @@ fn each_memory_resolves_its_own_namespaces_credential() {
         entity_target(),
         1,
         0.5,
-        None,
         Duration::from_secs(60),
         LlmExtractorInner {
             resolver,
@@ -235,7 +231,6 @@ fn each_memory_resolves_its_own_namespaces_credential() {
             prompt: "Extract people".into(),
             examples: None,
             response_schema: None,
-            schema_compiled: None,
             max_tokens: 1024,
             temperature: 0.0,
             timeout: Duration::from_secs(30),
@@ -308,7 +303,6 @@ fn memory_in_a_namespace_without_a_credential_is_skipped() {
         entity_target(),
         1,
         0.5,
-        None,
         Duration::from_secs(60),
         LlmExtractorInner {
             resolver,
@@ -317,7 +311,6 @@ fn memory_in_a_namespace_without_a_credential_is_skipped() {
             prompt: "Extract people".into(),
             examples: None,
             response_schema: None,
-            schema_compiled: None,
             max_tokens: 1024,
             temperature: 0.0,
             timeout: Duration::from_secs(30),
@@ -364,38 +357,12 @@ fn degraded_dispatch_writes_skipped_disabled() {
 }
 
 #[test]
-fn cost_budget_skips_call() {
-    let client = Arc::new(MockClient::new(
-        "claude-haiku-4-5",
-        vec![Ok(ok_response("[\"Alice\"]", 200))],
-    ));
-    let calls = client.calls.clone();
-    let ext = build_ext(
-        client,
-        None,
-        None,
-        Some(CostBudget {
-            per_call_micro_usd: 1,
-        }),
-    );
-    let reg = ExtractorRegistry::new();
-    let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Alice met Bob")));
-    assert_eq!(r.status, ExtractionStatus::SkippedBudget);
-    assert!(r.status_reason.contains("exceeds per-call budget"));
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "no LLM call when over budget"
-    );
-}
-
-#[test]
 fn success_no_schema_parses_json_array() {
     let client = Arc::new(MockClient::new(
         "claude-haiku-4-5",
         vec![Ok(ok_response("[\"Alice\",\"Bob\"]", 50))],
     ));
-    let ext = build_ext(client, None, None, None);
+    let ext = build_ext(client, None, None);
     let reg = ExtractorRegistry::new();
     let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Alice met Bob")));
     assert_eq!(r.status, ExtractionStatus::Success);
@@ -411,14 +378,14 @@ fn success_no_schema_parses_json_array() {
 
 #[test]
 fn no_schema_malformed_json_fails_instead_of_minting_fragment_entity() {
-    // A truncated / unbalanced JSON body used to fall through to the
-    // plain-text projection and become ONE entity named with the raw
-    // fragment. It must now be a (permanent) failure with no items.
+    // A truncated / unbalanced JSON body must not fall through to the
+    // plain-text projection, where it would become ONE entity named with
+    // the raw fragment. It is a permanent failure carrying no items.
     let client = Arc::new(MockClient::new(
         "claude-haiku-4-5",
         vec![Ok(ok_response("[{\"name\":\"Mirror\"},{", 50))],
     ));
-    let ext = build_ext(client, None, None, None);
+    let ext = build_ext(client, None, None);
     let reg = ExtractorRegistry::new();
     let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Mirror")));
     assert_eq!(r.status, ExtractionStatus::Failure);
@@ -436,7 +403,7 @@ fn no_schema_fenced_json_is_unwrapped() {
         "claude-haiku-4-5",
         vec![Ok(ok_response("```json\n[\"Alice\",\"Bob\"]\n```", 50))],
     ));
-    let ext = build_ext(client, None, None, None);
+    let ext = build_ext(client, None, None);
     let reg = ExtractorRegistry::new();
     let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Alice met Bob")));
     assert_eq!(r.status, ExtractionStatus::Success);
@@ -459,7 +426,7 @@ fn confidence_below_threshold_filtered() {
         "claude-haiku-4-5",
         vec![Ok(ok_response(body, 50))],
     ));
-    let ext = build_ext(client, None, None, None);
+    let ext = build_ext(client, None, None);
     let reg = ExtractorRegistry::new();
     let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Alice")));
     assert_eq!(r.status, ExtractionStatus::Success);
@@ -475,26 +442,11 @@ fn rate_limit_error_surfaces_retry_after() {
             retry_after_ms: 1500,
         })],
     ));
-    let ext = build_ext(client, None, None, None);
+    let ext = build_ext(client, None, None);
     let reg = ExtractorRegistry::new();
     let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("hi")));
     assert_eq!(r.status, ExtractionStatus::Failure);
     assert!(r.status_reason.contains("1500"));
-}
-
-#[test]
-fn estimate_cost_honours_pricing() {
-    let mut req = LlmRequest::new("claude-haiku-4-5", "abcdefgh"); // 8 chars → 2 in-tokens
-    req.max_tokens = 100;
-    let p = Pricing::for_model("claude-haiku-4-5");
-    // 2 * 1 + 100 * 5 = 502
-    assert_eq!(estimate_cost(&req, &p), 502);
-}
-
-#[test]
-fn pricing_unknown_model_uses_conservative() {
-    let p = Pricing::for_model("custom-llm");
-    assert_eq!(p, Pricing::conservative_default());
 }
 
 // ------------------------------------------------------------------
@@ -533,14 +485,12 @@ fn sm_fixture() -> StatementMention {
 
 fn ext_with_prompt(prompt: &str) -> LlmExtractor {
     let client = Arc::new(MockClient::new("claude-haiku-4-5", vec![]));
-    let schema_compiled = LlmExtractor::compile_schema(None).unwrap();
     LlmExtractor::new(
         ExtractorId::from(42),
         "acme:prompt_test".into(),
         entity_target(),
         1,
         0.0,
-        None,
         Duration::from_secs(60),
         LlmExtractorInner {
             resolver: Arc::new(brain_llm::FixedResolver::new(client)),
@@ -549,7 +499,6 @@ fn ext_with_prompt(prompt: &str) -> LlmExtractor {
             prompt: prompt.into(),
             examples: None,
             response_schema: None,
-            schema_compiled,
             max_tokens: 1024,
             temperature: 0.0,
             timeout: Duration::from_secs(30),
@@ -762,6 +711,7 @@ fn build_request_filters_non_entity_items_from_prior() {
         candidate_predicates: None,
         declared_kinds: None,
         entity_type_labels: None,
+        llm_cache: None,
         schema_version: 1,
         now_unix_nanos: 1,
         registry: &reg,
@@ -789,14 +739,12 @@ fn build_request_splits_into_cached_blocks() {
         "predicates": ["brain:fact", "brain:prefers", "brain:knows"],
     });
     let client = Arc::new(MockClient::new("claude-haiku-4-5", vec![]));
-    let schema_compiled = LlmExtractor::compile_schema(None).unwrap();
     let ext = LlmExtractor::new(
         ExtractorId::from(7),
         "acme:llm_split".into(),
         entity_target(),
         1,
         0.0,
-        None,
         Duration::from_secs(60),
         LlmExtractorInner {
             resolver: Arc::new(brain_llm::FixedResolver::new(client)),
@@ -805,7 +753,6 @@ fn build_request_splits_into_cached_blocks() {
             prompt: "Extract things.\n{TEXT}".into(),
             examples: Some(examples),
             response_schema: None,
-            schema_compiled,
             max_tokens: 1024,
             temperature: 0.0,
             timeout: Duration::from_secs(30),
@@ -863,14 +810,12 @@ fn build_request_without_examples_emits_role_block_only() {
     // cached so the LLM's "you are a Brain extractor" preamble
     // amortises across calls even in degraded schema mode.
     let client = Arc::new(MockClient::new("claude-haiku-4-5", vec![]));
-    let schema_compiled = LlmExtractor::compile_schema(None).unwrap();
     let ext = LlmExtractor::new(
         ExtractorId::from(8),
         "acme:llm_noschema".into(),
         entity_target(),
         1,
         0.0,
-        None,
         Duration::from_secs(60),
         LlmExtractorInner {
             resolver: Arc::new(brain_llm::FixedResolver::new(client)),
@@ -879,7 +824,6 @@ fn build_request_without_examples_emits_role_block_only() {
             prompt: "Extract.\n{TEXT}".into(),
             examples: None,
             response_schema: None,
-            schema_compiled,
             max_tokens: 1024,
             temperature: 0.0,
             timeout: Duration::from_secs(30),
@@ -975,9 +919,7 @@ fn extractor_with_mock(mock: Arc<MockClient>) -> LlmExtractor {
         "ignored prompt".into(),
         None,
         None,
-        None,
         0.0,
-        None,
         Duration::from_secs(60),
         None,
     )
@@ -994,6 +936,9 @@ fn fact_pair(subj: brain_core::EntityId, pred: brain_core::PredicateId) -> (Stat
         SubjectRef::Entity(subj),
         pred,
         StatementObject::Value(StatementValue::Text("old".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         brain_core::EvidenceRef::default(),
         ExtractorId::from(0),
@@ -1006,6 +951,9 @@ fn fact_pair(subj: brain_core::EntityId, pred: brain_core::PredicateId) -> (Stat
         SubjectRef::Entity(subj),
         pred,
         StatementObject::Value(StatementValue::Text("new".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         brain_core::EvidenceRef::default(),
         ExtractorId::from(0),
@@ -1044,9 +992,14 @@ fn judge_supersedes_returns_supersede_verdict() {
     let rtxn = md.read_txn().unwrap();
 
     let (old, new) = fact_pair(entity_id(), brain_core::PredicateId::from(1));
-    let verdict =
-        futures_lite::future::block_on(ext.judge_supersedes_call("acme", &new, &old, &rtxn))
-            .unwrap();
+    let verdict = futures_lite::future::block_on(ext.judge_supersedes_call(
+        "acme",
+        &new,
+        &old,
+        &rtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+    ))
+    .unwrap();
     assert_eq!(verdict, JudgeVerdict::Supersedes);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -1067,53 +1020,17 @@ fn judge_supersedes_degraded_extractor_errors() {
     let md = open_md(&tmp);
     let rtxn = md.read_txn().unwrap();
     let (old, new) = fact_pair(entity_id(), brain_core::PredicateId::from(1));
-    let err = futures_lite::future::block_on(ext.judge_supersedes_call("acme", &new, &old, &rtxn))
-        .unwrap_err();
+    let err = futures_lite::future::block_on(ext.judge_supersedes_call(
+        "acme",
+        &new,
+        &old,
+        &rtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+    ))
+    .unwrap_err();
     matches!(err, JudgeError::Transport(_))
         .then_some(())
         .expect("expected Transport error from degraded extractor");
-}
-
-#[test]
-fn judge_supersedes_budget_blocks_call() {
-    let mock = Arc::new(MockClient::new("claude-sonnet-test", vec![]));
-    let calls = mock.calls.clone();
-    let ext = LlmExtractor::build(
-        ExtractorId::from(3),
-        "judge-budget".into(),
-        ExtractorTarget::Statement {
-            kind: StatementKindAst::Fact,
-        },
-        1,
-        Arc::new(brain_llm::FixedResolver::new(mock)),
-        "claude-haiku-4-5".into(),
-        None,
-        "ignored".into(),
-        None,
-        None,
-        None,
-        0.0,
-        // 1 micro-USD budget — sonnet at 3 µ$/1k will exceed.
-        Some(CostBudget {
-            per_call_micro_usd: 1,
-        }),
-        Duration::from_secs(60),
-        None,
-    );
-    let tmp = tempfile::tempdir().unwrap();
-    let md = open_md(&tmp);
-    let rtxn = md.read_txn().unwrap();
-    let (old, new) = fact_pair(entity_id(), brain_core::PredicateId::from(1));
-    let err = futures_lite::future::block_on(ext.judge_supersedes_call("acme", &new, &old, &rtxn))
-        .unwrap_err();
-    matches!(err, JudgeError::Budget(_))
-        .then_some(())
-        .expect("expected Budget error");
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "budget rejection must not reach the client"
-    );
 }
 
 #[test]
@@ -1127,8 +1044,14 @@ fn judge_supersedes_unparseable_response_errors() {
     let md = open_md(&tmp);
     let rtxn = md.read_txn().unwrap();
     let (old, new) = fact_pair(entity_id(), brain_core::PredicateId::from(1));
-    let err = futures_lite::future::block_on(ext.judge_supersedes_call("acme", &new, &old, &rtxn))
-        .unwrap_err();
+    let err = futures_lite::future::block_on(ext.judge_supersedes_call(
+        "acme",
+        &new,
+        &old,
+        &rtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+    ))
+    .unwrap_err();
     matches!(err, JudgeError::Parse(_))
         .then_some(())
         .expect("expected Parse error");
@@ -1447,7 +1370,6 @@ fn build_ext_with_target(
         target,
         1,
         0.0,
-        None,
         Duration::from_secs(60),
         LlmExtractorInner {
             resolver: Arc::new(brain_llm::FixedResolver::new(client)),
@@ -1455,8 +1377,7 @@ fn build_ext_with_target(
             cache: None,
             prompt: "ignored in mock".into(),
             examples: None,
-            response_schema: Some(schema),
-            schema_compiled,
+            response_schema: Some(schema_compiled.unwrap()),
             max_tokens: 1024,
             temperature: 0.0,
             timeout: Duration::from_secs(30),
@@ -1542,15 +1463,17 @@ fn system_schema_missing_object_fails_validation_then_retry_recovers() {
     // exists to catch. (OpenAI strict-mode shape: every declared key
     // present, "object" specifically omitted here to simulate the
     // real-world half-comply failure this schema guards against.)
-    let bad = r#"{"statements": [
+    let bad = r#"{"entities": [{"name": "Priya", "type": "brain:Person", "confidence": 0.9}],
+      "statements": [
         {"subject": "Priya", "predicate": "brain:manages", "kind": "Relation",
          "confidence": 0.9, "object_is_entity": false, "event_at": null,
          "subject_is_self": false, "retract": false, "is_stateful": false}
     ]}"#;
     // Second response (the retry): model corrects itself.
-    let good = r#"{"statements": [
-        {"subject": "Priya", "subject_type": "brain:Person", "predicate": "brain:manages",
-         "object": "the billing platform team", "object_type": null,
+    let good = r#"{"entities": [{"name": "Priya", "type": "brain:Person", "confidence": 0.9}],
+      "statements": [
+        {"subject": "Priya", "predicate": "brain:manages",
+         "object": "the billing platform team",
          "object_is_entity": false, "kind": "Relation", "confidence": 0.9, "event_at": null,
          "subject_is_self": false, "retract": false, "is_stateful": false}
     ]}"#;
@@ -1571,15 +1494,15 @@ fn system_schema_missing_object_fails_validation_then_retry_recovers() {
         "missing object must trigger exactly one retry call"
     );
     assert_eq!(r.status, ExtractionStatus::Success);
-    // The statement, plus the subject's typed mention (the object is a value).
+    // Entities project before statements, so the named entity leads.
     assert_eq!(r.items.len(), 2);
-    match &r.items[0] {
+    match &r.items[1] {
         ExtractedItem::StatementMention(m) => {
             assert_eq!(m.object_text.as_deref(), Some("the billing platform team"));
         }
         other => panic!("expected statement mention, got {other:?}"),
     }
-    match &r.items[1] {
+    match &r.items[0] {
         ExtractedItem::EntityMention(m) => {
             assert_eq!(
                 (m.text.as_str(), m.entity_type_qname.as_str()),
@@ -1638,8 +1561,8 @@ fn schema_validation_failed_twice_reports_full_cost() {
     // Both calls omit "object" → schema fails twice → terminal Failure. Each
     // `ok_response(_, 100)` bills tokens*2 = 200 µ$, so the two calls that
     // actually hit the provider spent 400 µ$ total. The failure MUST report
-    // that spend so the worker's per-cycle budget gate counts it — else a
-    // malformed prompt burns two API calls forever.
+    // that spend so the recorded cost covers both calls — else a malformed
+    // prompt burns two API calls with nothing recording it.
     let bad = r#"{"statements": [
         {"subject": "Priya", "predicate": "brain:manages", "kind": "Relation",
          "confidence": 0.9, "object_is_entity": false, "event_at": null,
@@ -1709,7 +1632,7 @@ fn missing_confidence_uses_conservative_default_not_max() {
         vec![Ok(ok_response(body, 50))],
     ));
     // build_ext sets confidence_threshold = 0.5, so the 0.5 default is retained.
-    let ext = build_ext(client, None, None, None);
+    let ext = build_ext(client, None, None);
     let reg = ExtractorRegistry::new();
     let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Alice likes tea")));
     assert_eq!(r.status, ExtractionStatus::Success);
@@ -1741,7 +1664,7 @@ fn retract_without_confidence_is_dropped_never_tombstones() {
         "claude-haiku-4-5",
         vec![Ok(ok_response(body, 50))],
     ));
-    let ext = build_ext(client, None, None, None);
+    let ext = build_ext(client, None, None);
     let reg = ExtractorRegistry::new();
     let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Bob no longer at Google")));
     assert_eq!(r.status, ExtractionStatus::Success);
@@ -1760,7 +1683,7 @@ fn retract_with_explicit_high_confidence_survives() {
         "claude-haiku-4-5",
         vec![Ok(ok_response(body, 50))],
     ));
-    let ext = build_ext(client, None, None, None);
+    let ext = build_ext(client, None, None);
     let reg = ExtractorRegistry::new();
     let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Bob no longer at Google")));
     assert_eq!(r.status, ExtractionStatus::Success);
@@ -1774,47 +1697,98 @@ fn retract_with_explicit_high_confidence_survives() {
     }
 }
 
+/// The `entities` section IS the LLM tier's entity extraction.
+///
+/// It replaced per-statement `subject_type` / `object_type`, where an entity
+/// existed only if some triple mentioned it and two triples could give one
+/// thing two types.
 #[test]
-fn typed_endpoints_become_entity_mentions() {
+fn named_entities_become_entity_mentions() {
     use crate::framework::{EntityMention, ExtractedItem};
-    let v = serde_json::json!({
-        "subject": "linear-sandbox", "subject_type": "brain:CloneEnv",
-        "predicate": "mirror:clones", "object": "Linear", "object_type": "TargetApp",
-        "object_is_entity": true, "subject_is_self": false, "confidence": 0.9
-    });
-    let items = super::extractor::typed_endpoint_mentions(&v, 3, 1);
-    let got: Vec<(String, String)> = items
-        .iter()
-        .map(|i| match i {
+    let one = |v: serde_json::Value| -> Option<(String, String)> {
+        super::extractor::project_named_entity(&v, 3, 1).map(|i| match i {
             ExtractedItem::EntityMention(EntityMention {
                 text,
                 entity_type_qname,
                 ..
-            }) => (text.clone(), entity_type_qname.clone()),
+            }) => (text, entity_type_qname),
             other => panic!("unexpected {other:?}"),
         })
-        .collect();
+    };
     assert_eq!(
-        got,
-        vec![
-            ("linear-sandbox".to_string(), "brain:CloneEnv".to_string()),
-            ("Linear".to_string(), "brain:TargetApp".to_string()),
-        ]
+        one(
+            serde_json::json!({"name": "linear-sandbox", "type": "brain:CloneEnv", "confidence": 0.9})
+        ),
+        Some(("linear-sandbox".to_string(), "brain:CloneEnv".to_string())),
+    );
+    // A bare type name is qualified; the tenant namespace is applied later.
+    assert_eq!(
+        one(serde_json::json!({"name": "Linear", "type": "TargetApp", "confidence": 0.9})),
+        Some(("Linear".to_string(), "brain:TargetApp".to_string())),
+    );
+    // Surrounding whitespace is not part of either field.
+    assert_eq!(
+        one(serde_json::json!({"name": "  Ada  ", "type": " Person ", "confidence": 0.9})),
+        Some(("Ada".to_string(), "brain:Person".to_string())),
     );
 }
 
 #[test]
-fn typed_endpoints_skip_self_values_and_missing_types() {
-    let v = serde_json::json!({
-        "subject": "I", "subject_type": "brain:Person", "subject_is_self": true,
-        "predicate": "brain:prefers", "object": "dark roast", "object_type": "brain:Concept",
-        "object_is_entity": false, "confidence": 0.9
-    });
-    assert!(super::extractor::typed_endpoint_mentions(&v, 3, 1).is_empty());
-    let untyped = serde_json::json!({
-        "subject": "Ann", "predicate": "brain:works_at", "object": "Acme",
-        "object_is_entity": true, "subject_type": null, "object_type": "",
-        "confidence": 0.9
-    });
-    assert!(super::extractor::typed_endpoint_mentions(&untyped, 3, 1).is_empty());
+fn named_entities_without_a_usable_name_or_type_are_dropped() {
+    for bad in [
+        serde_json::json!({"type": "brain:Person", "confidence": 0.9}),
+        serde_json::json!({"name": "", "type": "brain:Person", "confidence": 0.9}),
+        serde_json::json!({"name": "   ", "type": "brain:Person", "confidence": 0.9}),
+        serde_json::json!({"name": "Ada", "confidence": 0.9}),
+        serde_json::json!({"name": "Ada", "type": "", "confidence": 0.9}),
+        // A date names no referent; left in it mints a phantom node.
+        serde_json::json!({"name": "yesterday", "type": "brain:Event", "confidence": 0.9}),
+    ] {
+        assert!(
+            super::extractor::project_named_entity(&bad, 3, 1).is_none(),
+            "{bad} must yield no entity"
+        );
+    }
+}
+
+/// A stringified JSON literal in the type field is an ABSENT type.
+///
+/// The field is a string, so a model with nothing to put in it writes the
+/// literal as one. `acme:null` reached a live registry this way and was
+/// applied to two entities.
+///
+/// Scoped to the three JSON literals, matched case-sensitively, because this
+/// is a wire-format rule and not a judgement about words.
+#[test]
+fn stringified_json_literals_are_not_types() {
+    for literal in ["null", "true", "false"] {
+        let v = serde_json::json!({"name": "Ann", "type": literal, "confidence": 0.9});
+        assert!(
+            super::extractor::project_named_entity(&v, 3, 1).is_none(),
+            "{literal:?} as a type must yield no entity"
+        );
+    }
+}
+
+/// The rule above is about the literals, not about vocabulary: a real kind
+/// that merely resembles one still works.
+#[test]
+fn words_resembling_json_literals_are_still_types() {
+    use crate::framework::{EntityMention, ExtractedItem};
+    for (name, ty, want) in [
+        ("NGC 4594", "Object", "brain:Object"),
+        ("the empty set", "Nullity", "brain:Nullity"),
+        ("Helvetica", "Type", "brain:Type"),
+    ] {
+        let v = serde_json::json!({"name": name, "type": ty, "confidence": 0.9});
+        match super::extractor::project_named_entity(&v, 3, 1) {
+            Some(ExtractedItem::EntityMention(EntityMention {
+                entity_type_qname, ..
+            })) => assert_eq!(
+                entity_type_qname, want,
+                "a denylist of English words would have refused `{ty}`"
+            ),
+            other => panic!("{ty} should type an entity, got {other:?}"),
+        }
+    }
 }

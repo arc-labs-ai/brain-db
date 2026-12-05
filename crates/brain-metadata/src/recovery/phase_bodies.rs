@@ -14,29 +14,49 @@
 //!
 //! ## Body selection by kind
 //!
-//! | `WalRecordKind`      | body type             |
-//! |----------------------|-----------------------|
-//! | `EntityCreate`       | [`EntityMetadata`]    |
-//! | `EntityUpdate`       | [`EntityUpdateBody`]  |
-//! | `EntityMerge`        | [`EntityMergeBody`]   |
-//! | `EntityTombstone`    | [`EntityTombstoneBody`] |
-//! | `StatementCreate`    | [`StatementMetadata`] |
+//! | `WalRecordKind`      | body type                  |
+//! |----------------------|----------------------------|
+//! | `EntityCreate`       | [`EntityCreateBody`]       |
+//! | `EntityUpdate`       | [`EntityUpdateBody`]       |
+//! | `EntityRename`       | [`EntityRenameBody`]       |
+//! | `EntityMerge`        | [`EntityMergeBody`]        |
+//! | `EntityUnmerge`      | [`EntityUnmergeBody`]      |
+//! | `EntityTombstone`    | [`EntityTombstoneBody`]    |
+//! | `StatementCreate`    | [`StatementCreateBody`]    |
 //! | `StatementSupersede` | [`StatementSupersedeBody`] |
 //! | `StatementTombstone` | [`StatementTombstoneBody`] |
-//! | `SchemaUpdate`       | [`SchemaUpdateBody`]  |
+//! | `StatementResolveConflict` | [`StatementResolveConflictBody`] |
+//! | `StatementVoid`      | [`StatementVoidBody`]      |
+//! | `StatementRetier`    | [`StatementRetierBody`]    |
+//! | `SchemaUpdate`       | [`SchemaUpdateBody`]       |
+//! | `SpaceCreate`        | [`SpaceCreateBody`]        |
+//! | `SpaceDelete`        | [`SpaceDeleteBody`]        |
+//! | `SessionCreate`      | [`SessionCreateBody`]      |
+//! | `SessionDelete`      | [`SessionDeleteBody`]      |
 //!
-//! Create ops reuse the existing rkyv row types directly because those
-//! rows already carry every derived/allocated field and convert to/from
-//! the brain-core domain type via `From` / projection helpers. Mutation
-//! ops carry the arguments their corresponding helper call needs.
+//! `EntityCreate` carries the identity row plus the mention that created
+//! it, because the row holds no name: a replay that carried only the row
+//! could rebuild the id and the tag but could never re-seal the spelling.
+//! Mutation ops carry the arguments their corresponding helper call
+//! needs.
 //!
-//! Relations (`RelationCreate` / `RelationSupersede` / `RelationTombstone`,
-//! `0x30..=0x32`) are NOT defined here — they ride first-class typed
-//! `WalPayload` variants (`RelationLink` / `RelationSupersede` /
-//! `RelationTombstone`). `Audit` (`0x50`) is not defined yet.
+//! The mention columns here — subject, session, memory, instant and the
+//! **spelling itself** — are plaintext in the log, which is the record
+//! the whole write path is re-decided from. That is a registered
+//! residue, not an oversight: a rule that reads a field replay cannot
+//! reproduce is a rule replay cannot re-decide.
+//!
+//! Relations (`RelationCreate` / `RelationSupersede` /
+//! `RelationTombstone`, `0x30..=0x32`) are NOT defined here — they ride
+//! first-class typed `WalPayload` variants (`RelationLink` /
+//! `RelationSupersede` / `RelationTombstone`). `Audit` (`0x50`) and
+//! `StageCompleted` (`0x51`) have no body here; recovery only advances
+//! `next_lsn` past them.
+
+use brain_core::{EvidenceEntry, EvidenceOverflowId};
 
 use crate::tables::entity::EntityMetadata;
-use crate::tables::statement::StatementMetadata;
+use crate::tables::statement::{EvidenceEntryRow, StatementMetadata};
 
 // ---------------------------------------------------------------------------
 // Errors.
@@ -52,15 +72,79 @@ pub enum PhaseBodyError {
     /// subsequent deserialize failed.
     #[error("typed-graph body failed rkyv validation: {0}")]
     Decode(String),
+    /// A statement body's pinned overflow id and its carried evidence
+    /// entries disagree about whether the statement's evidence spilled.
+    /// Both halves are written by one producer in one step, so neither
+    /// half can be present alone.
+    #[error("statement body evidence: {0}")]
+    Evidence(&'static str),
 }
 
 // ---------------------------------------------------------------------------
 // Create bodies — alias the existing row types.
 // ---------------------------------------------------------------------------
 
-/// `EntityCreate` (0x10) body: the full entity row. Recovery replays it
-/// via `entity_put(Entity::from(&meta))`.
-pub type EntityCreateBody = EntityMetadata;
+/// `EntityCreate` (0x10) body: the identity row plus the mention that
+/// created it. Recovery replays it via `entity_put`, which re-seals the
+/// spelling under the writing subject's data key.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct EntityCreateBody {
+    /// The identity row: id, scope, type, name tag, `kb_ref`.
+    pub row: EntityMetadata,
+    /// The mention the create recorded.
+    pub mention: MentionBody,
+}
+
+impl EntityCreateBody {
+    /// The tenant the create ran under.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        self.row.scope()
+    }
+}
+
+/// The four plaintext columns a mention is keyed on, plus the spelling
+/// and attributes a replay re-seals.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct MentionBody {
+    /// The subject whose memory supplied the spelling.
+    ///
+    /// [`brain_core::SubjectId::KNOWLEDGE_BASE`] on a knowledge-space
+    /// mention, which names no contributing end user; the replay re-seals
+    /// it under the space-level payload key.
+    pub subject: [u8; 16],
+    pub session_id: u64,
+    /// The memory that cited the entity.
+    pub memory_id: [u8; 16],
+    /// Record-axis instant. A read renders the entity by the earliest
+    /// surviving mention by this value, so a replay that lost it would
+    /// render a different name.
+    pub recorded_at_unix_nanos: u64,
+    /// The name exactly as the subject spelled it.
+    pub spelling: String,
+    /// rkyv-encoded attribute blob, carried opaquely.
+    pub attributes_blob: Vec<u8>,
+}
+
+impl MentionBody {
+    /// The mention this body describes, ready to be re-sealed.
+    #[must_use]
+    pub fn to_mention(&self) -> crate::entity::ops::MentionWrite {
+        crate::entity::ops::MentionWrite {
+            subject: Some(crate::tables::entity_mention::SubjectId::from_bytes(
+                self.subject,
+            ))
+            .filter(|s| !s.is_knowledge_base()),
+            session: brain_core::SessionId::from(self.session_id),
+            memory_id: brain_core::MemoryId::from_be_bytes(self.memory_id),
+            recorded_at_unix_nanos: self.recorded_at_unix_nanos,
+            payload: crate::tables::entity_mention::MentionPayload {
+                spelling: self.spelling.clone(),
+                attributes: self.attributes_blob.clone(),
+            },
+        }
+    }
+}
 
 /// `StatementCreate` (0x20) body: the statement row plus the schemaless
 /// intern hint.
@@ -75,65 +159,212 @@ pub type EntityCreateBody = EntityMetadata;
 /// `predicate_intern_or_get` is idempotent — overrides the predicate, and
 /// stamps `IMPLICIT_PREDICATE`, mirroring the live apply path. `None`
 /// means the predicate in `meta` is authoritative (strict path).
+///
+/// **This is also the record that opens a contest, and it carries no
+/// separate conflict id.** A contest is opened by `resolve_cell` inside
+/// `statement_create`, which replay re-executes, so the contest's id has to
+/// come back identical or an operator's conflict id stops naming anything.
+/// It does, without a field: `statement::contest_audit_id` derives the id
+/// from the cell, the opening claim's id and the detection instant, and
+/// `meta` already pins all three — the cell and the id as the row's own
+/// columns, the instant as `extracted_at`, which is what replay passes as
+/// `now`. A pinned conflict id would be a second source of truth for a value
+/// `meta` already determines, and the two could disagree.
+///
+/// **The overflow evidence rides the record, and the id does not.** Past
+/// `INLINE_EVIDENCE_CAP` the entries do not fit on the row and live in
+/// `evidence_overflow`, which `meta` cites by id. That row is written by the
+/// caller BEFORE `statement_create`, in a step that journals nothing of its
+/// own, so replay re-executes a `statement_create` that READS the row and
+/// never one that WRITES it — and `insert_new_statement` reads it to build
+/// `statements_by_evidence`, while `recompute_confidence_from_evidence`
+/// aggregates over it. **I3** then settles it: a post-append rule reading a
+/// field the record omits is a rule replay cannot reproduce, so the entries
+/// are in the record. Their **id** is not a second field, because `meta`
+/// already pins it — and replay writing the row under that pinned id is
+/// what keeps the statement's own citation from dangling, makes a second
+/// replay an overwrite rather than an orphan, and leaves the replayed
+/// statement row's citation column equal to the live one's.
+///
+/// The overflow row's own `created_at_unix_nanos` is NOT carried and is
+/// re-stamped from the statement's `extracted_at`: no rule reads it —
+/// `EvidenceOverflow::to_entries` projects the four entry vectors and
+/// nothing else — so carrying it would widen the record past what **I3**
+/// obliges it to hold.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct StatementCreateBody {
     pub meta: StatementMetadata,
     pub predicate_intern_hint: Option<(String, String)>,
+    /// Every evidence entry the statement cites, when `meta` pins an
+    /// overflow id; empty when the evidence is inline on `meta`. The two
+    /// are exclusive in the store and exclusive here.
+    pub evidence_overflow: Vec<EvidenceEntryRow>,
+}
+
+impl StatementCreateBody {
+    /// The overflow row this record obliges replay to write, if any.
+    ///
+    /// # Errors
+    ///
+    /// [`PhaseBodyError::Evidence`] when only one half is present.
+    pub fn pinned_overflow(
+        &self,
+    ) -> Result<Option<(EvidenceOverflowId, Vec<EvidenceEntry>)>, PhaseBodyError> {
+        pinned_overflow(&self.meta, &self.evidence_overflow)
+    }
+}
+
+/// The overflow row a statement body obliges replay to write, if any.
+///
+/// Shared by [`StatementCreateBody`] and [`StatementSupersedeBody`],
+/// because both carry a statement row that may cite one.
+///
+/// # Errors
+///
+/// [`PhaseBodyError::Evidence`] when the row pins an overflow id and the
+/// body carries no entries, or carries entries the row does not cite.
+/// Neither can be produced by this build, so either is a truncated or
+/// hand-edited record — and admitting one would re-open the gap the field
+/// closes: a pinned id with no entries replays as a claim citing nothing.
+fn pinned_overflow(
+    meta: &StatementMetadata,
+    entries: &[EvidenceEntryRow],
+) -> Result<Option<(EvidenceOverflowId, Vec<EvidenceEntry>)>, PhaseBodyError> {
+    match (meta.evidence_overflow_id_bytes, entries.is_empty()) {
+        (None, true) => Ok(None),
+        (Some(id), false) => Ok(Some((
+            EvidenceOverflowId::from(id),
+            entries.iter().map(EvidenceEntryRow::to_entry).collect(),
+        ))),
+        (Some(_), true) => Err(PhaseBodyError::Evidence(
+            "the statement row pins an overflow id and the body carries no entries",
+        )),
+        (None, false) => Err(PhaseBodyError::Evidence(
+            "the body carries overflow entries and the statement row pins no overflow id",
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Mutation bodies.
 // ---------------------------------------------------------------------------
 
-/// `EntityUpdate` (0x11) body. Mirrors the `entity_update` helper's
-/// post-update state inputs: the new canonical name, the full alias
-/// list, the opaque attributes blob, and the update timestamp.
+/// `EntityUpdate` (0x11) body: one more mention of an existing entity.
+///
+/// An update to an entity's name or attributes is a subject saying
+/// something about it, so it is a mention and nothing else — there is no
+/// row state to overwrite, because the row holds no name.
+///
+/// `(namespace_id, space_id)` is the scope the write ran under. Replay
+/// records the mention only when the row it names belongs to that scope,
+/// so an update naming another tenant's entity is refused on replay
+/// exactly as the write path refused it.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EntityUpdateBody {
     pub id: [u8; 16],
-    pub canonical_name: String,
-    pub aliases: Vec<String>,
-    /// rkyv-encoded `BTreeMap<String, Value>` blob, carried opaquely.
-    pub attributes_blob: Vec<u8>,
-    pub at_unix_nanos: u64,
+    pub namespace_id: u32,
+    pub space_id: [u8; 16],
+    pub mention: MentionBody,
+}
+
+impl EntityUpdateBody {
+    /// The tenant the update was issued by.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
+    }
 }
 
 /// `EntityTombstone` (0x13) body. Mirrors the `entity_tombstone`
-/// helper's inputs.
+/// helper's inputs, plus the tenant the tombstone was issued by.
+///
+/// `(namespace_id, space_id)` is the scope the write ran under. Replay
+/// retires the row only when the row it names belongs to that scope, so a
+/// tombstone naming another tenant's entity is refused on replay exactly as
+/// the write path refused it.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EntityTombstoneBody {
     pub id: [u8; 16],
+    pub namespace_id: u32,
+    pub space_id: [u8; 16],
     pub at_unix_nanos: u64,
+}
+
+impl EntityTombstoneBody {
+    /// The tenant the tombstone was issued by.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
+    }
 }
 
 /// `EntityRename` (0x14) body. Mirrors `entity_rename`'s inputs: the
-/// rename phase carries only the new canonical name; aliases and
-/// attributes are untouched (entity_rename applies the alias-trail policy
-/// itself, moving the old canonical into aliases).
+/// mention whose spelling is promoted to the entity's identity key. The
+/// old tag becomes an alias tag, so the old spelling still resolves.
+///
+/// `(namespace_id, space_id)` is the scope the write ran under. Replay
+/// renames the row only when the row it names belongs to that scope, so a
+/// rename naming another tenant's entity is refused on replay exactly as the
+/// write path refused it.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EntityRenameBody {
     pub id: [u8; 16],
-    pub new_canonical_name: String,
-    pub at_unix_nanos: u64,
+    pub namespace_id: u32,
+    pub space_id: [u8; 16],
+    pub mention: MentionBody,
 }
 
-/// `EntityUnmerge` (0x15) body. Mirrors `unmerge_entity`'s inputs.
-/// `actor_kind`: `0` = System (`actor_space` is `[0; 16]`), `1` = Space.
+impl EntityRenameBody {
+    /// The tenant the rename was issued by.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
+    }
+}
+
+/// `EntityUnmerge` (0x15) body. Mirrors `unmerge_entity`'s inputs, plus the
+/// tenant the unmerge was issued by. `actor_kind`: `0` = System
+/// (`actor_space` is `[0; 16]`), `1` = Space.
+///
+/// `(namespace_id, space_id)` is the scope the write ran under; `actor_*` is
+/// audit provenance and carries no namespace, so it is not a tenant
+/// identity. Replay reverses the merge only when the merged row belongs to
+/// the issuing scope, so an unmerge naming another tenant's entity is
+/// refused on replay exactly as the write path refused it.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EntityUnmergeBody {
     pub merged: [u8; 16],
+    pub namespace_id: u32,
+    pub space_id: [u8; 16],
     pub actor_kind: u8,
     pub actor_space: [u8; 16],
     pub at_unix_nanos: u64,
 }
 
+impl EntityUnmergeBody {
+    /// The tenant the unmerge was issued by.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
+    }
+}
+
 /// `EntityMerge` (0x12) body. Mirrors the `merge_entity` helper's
-/// inputs. `actor_kind` encodes `MergeActor`: `0` = `System` (and
-/// `actor_space` is `[0; 16]`), `1` = `Space(actor_space)`.
+/// inputs, plus the tenant the merge was issued by. `actor_kind` encodes
+/// `MergeActor`: `0` = `System` (and `actor_space` is `[0; 16]`), `1` =
+/// `Space(actor_space)`.
+///
+/// `(namespace_id, space_id)` is the scope the write ran under; `actor_*` is
+/// audit provenance and carries no namespace, so it is not a tenant
+/// identity. Replay merges only when both endpoints belong to the issuing
+/// scope, so a merge naming another tenant's entities is refused on replay
+/// exactly as the write path refused it.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EntityMergeBody {
     pub source: [u8; 16],
     pub target: [u8; 16],
+    pub namespace_id: u32,
+    pub space_id: [u8; 16],
     pub retain_aliases: bool,
     pub retain_attributes: bool,
     pub at_unix_nanos: u64,
@@ -146,23 +377,207 @@ pub struct EntityMergeBody {
     pub grace_seconds: u64,
 }
 
+impl EntityMergeBody {
+    /// The tenant the merge was issued by.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
+    }
+}
+
 /// `StatementSupersede` (0x21) body. The new statement row plus the id
 /// of the statement it replaces and the supersession timestamp.
+///
+/// The replacement is inserted by the same `insert_new_statement` a create
+/// goes through, so it carries its overflow evidence on the same terms —
+/// see [`StatementCreateBody`]. Only the NEW row can cite one; the old row
+/// is already stored with whatever it cites.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct StatementSupersedeBody {
     pub old_id: [u8; 16],
     pub new: StatementMetadata,
     pub at_unix_nanos: u64,
+    /// Every evidence entry the replacement cites, when `new` pins an
+    /// overflow id; empty when its evidence is inline.
+    pub evidence_overflow: Vec<EvidenceEntryRow>,
 }
 
-/// `StatementTombstone` (0x22) body. The statement id, the tombstone
-/// reason byte (see `tables::statement::tombstone_reason`), and the
-/// tombstone timestamp.
+impl StatementSupersedeBody {
+    /// The overflow row this record obliges replay to write, if any.
+    ///
+    /// # Errors
+    ///
+    /// [`PhaseBodyError::Evidence`] when only one half is present.
+    pub fn pinned_overflow(
+        &self,
+    ) -> Result<Option<(EvidenceOverflowId, Vec<EvidenceEntry>)>, PhaseBodyError> {
+        pinned_overflow(&self.new, &self.evidence_overflow)
+    }
+}
+
+/// `StatementTombstone` (0x22) body. The statement id, the tenant the
+/// tombstone was issued by, the tombstone reason byte (see
+/// `tables::statement::tombstone_reason`), and the tombstone timestamp.
+///
+/// `(namespace_id, space_id)` is the scope the write ran under. Replay
+/// retires the row only when the row it names belongs to that scope, so a
+/// tombstone naming another tenant's statement is refused on replay exactly
+/// as the write path refused it.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct StatementTombstoneBody {
     pub id: [u8; 16],
+    pub namespace_id: u32,
+    pub space_id: [u8; 16],
     pub reason: u8,
     pub at_unix_nanos: u64,
+}
+
+impl StatementTombstoneBody {
+    /// The tenant the tombstone was issued by.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The three currency-moving operations (§6c).
+// ---------------------------------------------------------------------------
+//
+// §6c names four operations that move a claim's currency; three of them are
+// here (the fourth, `retract`, is a tombstone and rides
+// `StatementTombstoneBody`). Each body carries exactly what its replay
+// re-reads, and **I3** is what decides that list: a post-append rule reads
+// only the record, so a field the rule reads and the record omits is a field
+// replay cannot reproduce.
+//
+// None of the three carries a TRUST TIER, and that is deliberate. §6c's gate
+// — the highest tier present in the contest — is an AUTHORISATION decision,
+// taken in the handler before `submit`, in §4's pre-append stage where **I5**
+// puts every authorisation failure. It is not one of the post-append rules
+// **I3** binds the record to, so replay never re-takes it: the record's
+// existence IS the decision. Pinning the tier would be strictly worse than
+// omitting it, because a `re-tier` between the gate's evaluation and a later
+// boot would make replay re-decide an authorisation question against a tier
+// the operator has since moved — admitting what the live path refused, or
+// refusing what it admitted.
+
+/// `StatementResolveConflict` (0x23) body. The cell the contest was keyed
+/// on, the surviving claim, and when the contest closed.
+///
+/// **The contest membership is re-derived, not pinned**, and §4 names the
+/// reason: "what a pinned version cannot do is carry an input that was never
+/// a version … what makes the re-decision deterministic is that replay
+/// applies records in `(ns_epoch, LSN)` order, so the current claim at that
+/// point is reconstructed rather than read." The contest row is written by
+/// `resolve_cell` inside `statement_create`, which replay re-executes, so by
+/// the time this record is reached the contest has been rebuilt from the same
+/// records that built it live. Pinning the claim list instead would make
+/// replay a state patch over a set the log no longer agrees with, which §4b
+/// refuses outright.
+///
+/// The contest's **identity** is reconstructed by the same route and is
+/// likewise not pinned here: the opening `StatementCreate` determines it
+/// (`statement::contest_audit_id`), so the row this record closes carries
+/// the id the operator holds.
+///
+/// `(subject, predicate_id)` is pinned rather than re-read from the
+/// survivor's row, because the cell is what identifies the contest and the
+/// operation closed THAT cell. `(namespace_id, space_id)` is the scope the
+/// write ran under; replay closes a contest only inside it.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct StatementResolveConflictBody {
+    pub namespace_id: u32,
+    pub space_id: [u8; 16],
+    /// Subject half of the contested cell.
+    pub subject: [u8; 16],
+    /// Predicate half of the contested cell.
+    pub predicate_id: u32,
+    /// The claim the contest closed in favour of.
+    pub survivor: [u8; 16],
+    pub at_unix_nanos: u64,
+}
+
+impl StatementResolveConflictBody {
+    /// The tenant the resolution ran under.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
+    }
+}
+
+/// `StatementVoid` (0x24) body: retroactive invalidation.
+///
+/// Two mutations, and the record carries both. The target's interval is
+/// collapsed and marked never-valid, and **every `valid_to` the target
+/// caused is reverted** — §7a: "§7 sets a superseded row's `valid_to` from
+/// the winner's `valid_from`, so voiding the winner leaves the loser
+/// truncated by an interval that never existed … The void therefore reverts
+/// every `valid_to` it caused."
+///
+/// The reverts are **pinned**, unlike the resolution's contest, because they
+/// are not reconstructed state: they are the set of rows the target
+/// displaced, read from live rows at apply time, and the first thing the
+/// void itself does is erase the evidence of membership (it clears each
+/// member's `superseded_by`). A replay that re-derived the set would find it
+/// empty on any boot after the void committed, and the displaced rows would
+/// come back truncated by an interval that never existed — the exact state
+/// §7a exists to forbid. **I3**'s rule applies literally here: the reverts
+/// are what the rule reads, so the record carries them.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct StatementVoidBody {
+    pub namespace_id: u32,
+    pub space_id: [u8; 16],
+    /// The claim whose interval was never valid.
+    pub id: [u8; 16],
+    /// The end the target wrote onto every row it displaced — the target's
+    /// own `valid_from`, which is also the end its own interval collapses
+    /// to. A displaced row's `valid_to` is reverted only when it still
+    /// carries exactly this value, so a row whose end came from elsewhere
+    /// keeps it.
+    pub caused_end_unix_nanos: Option<u64>,
+    /// The rows the target displaced, in cell order. Each gets back the
+    /// `valid_to` the target wrote and returns to `Current`.
+    pub displaced: Vec<[u8; 16]>,
+    pub at_unix_nanos: u64,
+}
+
+impl StatementVoidBody {
+    /// The tenant the void ran under.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
+    }
+}
+
+/// `StatementRetier` (0x25) body: the target and the tier it was moved to.
+///
+/// §12a makes a tier immutable after write, so this is the one operation
+/// that mutates one and the only record that can restore an operator's
+/// decision. A replay that skipped it would leave the claim at the tier the
+/// operator deliberately changed, and because a tier gates directive
+/// creation and the prompt fence (§12a), that is a security state and not a
+/// cosmetic one.
+///
+/// The PREVIOUS tier is not carried: it is the row's own value, which replay
+/// reaches in LSN order, and a record that pinned it would let a replay
+/// assert a history the log does not hold.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct StatementRetierBody {
+    pub namespace_id: u32,
+    pub space_id: [u8; 16],
+    pub id: [u8; 16],
+    /// `crate::statement::resolve::tier_to_byte` of the new tier.
+    pub new_tier: u8,
+    pub at_unix_nanos: u64,
+}
+
+impl StatementRetierBody {
+    /// The tenant the re-tier ran under.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
+    }
 }
 
 /// One destructive drop target carried on a [`SchemaUpdateBody`] (SCHEMA_DROP).
@@ -189,6 +604,16 @@ pub struct SchemaUpdateBody {
     /// re-replay.
     pub namespace: String,
     pub version: u32,
+    /// The SCOPE the upload applied at: all-zero
+    /// ([`crate::tables::scope::SPACE_BASE`]) for the tenant's
+    /// namespace-wide schema, a real space for an overlay.
+    ///
+    /// Carried because replay must land the definitions where the live
+    /// apply landed them. Without it every replayed upload would be
+    /// re-applied at the base, and a space's overlay would silently
+    /// become its tenant's schema on the next restart — visible to every
+    /// other space, which is the one thing an overlay exists to prevent.
+    pub space: [u8; 16],
     /// Schema DSL source text, as UTF-8 bytes. Recovery re-parses +
     /// re-validates + re-uploads (the version it recomputes matches
     /// `version` because replay reconstructs schema state in LSN order).
@@ -323,6 +748,21 @@ body_codec!(
     decode_statement_tombstone,
     StatementTombstoneBody
 );
+body_codec!(
+    encode_statement_resolve_conflict,
+    decode_statement_resolve_conflict,
+    StatementResolveConflictBody
+);
+body_codec!(
+    encode_statement_void,
+    decode_statement_void,
+    StatementVoidBody
+);
+body_codec!(
+    encode_statement_retier,
+    decode_statement_retier,
+    StatementRetierBody
+);
 body_codec!(encode_schema_update, decode_schema_update, SchemaUpdateBody);
 body_codec!(encode_space_create, decode_space_create, SpaceCreateBody);
 body_codec!(encode_space_delete, decode_space_delete, SpaceDeleteBody);
@@ -360,19 +800,23 @@ mod tests {
     }
 
     fn sample_entity_metadata() -> EntityMetadata {
-        let mut m = EntityMetadata::new_active(
+        EntityMetadata::new_identity(
             EntityId::new(),
             test_scope(),
             EntityTypeId::from(1),
-            "Priya Patel".into(),
-            "priya patel".into(),
-            1_700_000_000_000_000_000,
-        );
-        m.add_alias("priya".into());
-        m.add_alias("p. patel".into());
-        m.attributes_blob = vec![0xDE, 0xAD, 0xBE, 0xEF];
-        m.mention_count = 9;
-        m
+            [0x5Au8; 32],
+        )
+    }
+
+    fn sample_mention_body() -> MentionBody {
+        MentionBody {
+            subject: [3u8; 16],
+            session_id: 11,
+            memory_id: brain_core::MemoryId::from_raw(42).to_be_bytes(),
+            recorded_at_unix_nanos: 1_700_000_000_000_000_000,
+            spelling: "Priya Patel".into(),
+            attributes_blob: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        }
     }
 
     fn sample_statement_metadata() -> StatementMetadata {
@@ -382,6 +826,9 @@ mod tests {
             SubjectRef::Entity(EntityId::new()),
             PredicateId::from(7),
             StatementObject::Value(brain_core::StatementValue::Text("blue".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
             0.88,
             EvidenceRef::Inline(Box::new(SmallVec::new())),
             ExtractorId::from(3),
@@ -392,34 +839,45 @@ mod tests {
     }
 
     #[test]
-    fn entity_create_body_round_trips() {
-        let body = sample_entity_metadata();
+    fn entity_create_body_carries_the_mention_the_row_cannot() {
+        // A create replay has to re-seal the spelling, and the identity
+        // row has no name to take it from — so the body carries the
+        // mention or the replay renders an unnamed entity.
+        let body = EntityCreateBody {
+            row: sample_entity_metadata(),
+            mention: sample_mention_body(),
+        };
         let bytes = encode_entity_create(&body);
         let got = decode_entity_create(&bytes).unwrap();
         assert_eq!(got, body);
-        assert_eq!(got.aliases.len(), 2);
-        assert_eq!(got.attributes_blob, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(got.mention.spelling, "Priya Patel");
+        assert_eq!(
+            got.mention.recorded_at_unix_nanos,
+            1_700_000_000_000_000_000
+        );
+        assert_eq!(got.row.name_tag, [0x5Au8; 32]);
     }
 
     #[test]
     fn entity_update_body_round_trips() {
         let body = EntityUpdateBody {
             id: EntityId::new().to_bytes(),
-            canonical_name: "Priya P. Patel".into(),
-            aliases: vec!["priya".into(), "p patel".into(), "priya p".into()],
-            attributes_blob: vec![1, 2, 3, 4, 5],
-            at_unix_nanos: 1_700_000_000_000_000_111,
+            namespace_id: test_scope().namespace_id,
+            space_id: test_scope().space_id_bytes,
+            mention: sample_mention_body(),
         };
         let bytes = encode_entity_update(&body);
         let got = decode_entity_update(&bytes).unwrap();
         assert_eq!(got, body);
-        assert_eq!(got.aliases.len(), 3);
+        assert_eq!(got.mention.spelling, "Priya Patel");
     }
 
     #[test]
     fn entity_tombstone_body_round_trips() {
         let body = EntityTombstoneBody {
             id: EntityId::new().to_bytes(),
+            namespace_id: test_scope().namespace_id,
+            space_id: test_scope().space_id_bytes,
             at_unix_nanos: 1_700_000_000_000_000_222,
         };
         let bytes = encode_entity_tombstone(&body);
@@ -431,8 +889,12 @@ mod tests {
     fn entity_rename_body_round_trips() {
         let body = EntityRenameBody {
             id: EntityId::new().to_bytes(),
-            new_canonical_name: "Priya P. Patel".into(),
-            at_unix_nanos: 1_700_000_000_000_000_321,
+            namespace_id: test_scope().namespace_id,
+            space_id: test_scope().space_id_bytes,
+            mention: MentionBody {
+                spelling: "Priya P. Patel".into(),
+                ..sample_mention_body()
+            },
         };
         let bytes = encode_entity_rename(&body);
         let got = decode_entity_rename(&bytes).unwrap();
@@ -443,6 +905,8 @@ mod tests {
     fn entity_unmerge_body_round_trips() {
         let body = EntityUnmergeBody {
             merged: EntityId::new().to_bytes(),
+            namespace_id: test_scope().namespace_id,
+            space_id: test_scope().space_id_bytes,
             actor_kind: 1,
             actor_space: [3u8; 16],
             at_unix_nanos: 1_700_000_000_000_000_456,
@@ -457,6 +921,8 @@ mod tests {
         let body = EntityMergeBody {
             source: EntityId::new().to_bytes(),
             target: EntityId::new().to_bytes(),
+            namespace_id: test_scope().namespace_id,
+            space_id: test_scope().space_id_bytes,
             retain_aliases: true,
             retain_attributes: false,
             at_unix_nanos: 1_700_000_000_000_000_333,
@@ -478,6 +944,8 @@ mod tests {
         let body = EntityMergeBody {
             source: EntityId::new().to_bytes(),
             target: EntityId::new().to_bytes(),
+            namespace_id: test_scope().namespace_id,
+            space_id: test_scope().space_id_bytes,
             retain_aliases: false,
             retain_attributes: true,
             at_unix_nanos: 1_700_000_000_000_000_444,
@@ -497,11 +965,182 @@ mod tests {
         let body = StatementCreateBody {
             meta: sample_statement_metadata(),
             predicate_intern_hint: Some(("brain".into(), "likes".into())),
+            evidence_overflow: Vec::new(),
         };
         let bytes = encode_statement_create(&body);
         let got = decode_statement_create(&bytes).unwrap();
         assert_eq!(got, body);
         assert!(got.predicate_intern_hint.is_some());
+        assert_eq!(
+            got.pinned_overflow().unwrap(),
+            None,
+            "an inline statement obliges replay to write no overflow row"
+        );
+    }
+
+    /// A spilled statement's entries ride the body, and the id they are
+    /// written under comes from `meta` — the only place it is pinned.
+    #[test]
+    fn statement_create_body_carries_the_overflow_entries_meta_cannot() {
+        let oid = brain_core::EvidenceOverflowId::new();
+        let entries: Vec<brain_core::EvidenceEntry> = (0..9u32)
+            .map(|i| {
+                brain_core::EvidenceEntry::from_parts(
+                    brain_core::MemoryId::from_raw(u128::from(i) + 1),
+                    brain_core::SourceGroup::from_group_id(u64::from(i) + 100),
+                    0.5 + (i as f32) * 0.01,
+                    1_700_000_000_000_000_000 + u64::from(i),
+                    ExtractorId::from(i + 1),
+                )
+            })
+            .collect();
+        let mut meta = sample_statement_metadata();
+        meta.evidence_inline.clear();
+        meta.evidence_overflow_id_bytes = Some(oid.to_bytes());
+
+        let body = StatementCreateBody {
+            meta,
+            predicate_intern_hint: None,
+            evidence_overflow: entries.iter().map(EvidenceEntryRow::from_entry).collect(),
+        };
+        let bytes = encode_statement_create(&body);
+        let got = decode_statement_create(&bytes).unwrap();
+        assert_eq!(got, body);
+
+        let (pinned_id, pinned_entries) = got
+            .pinned_overflow()
+            .unwrap()
+            .expect("a spilled statement obliges replay to write one row");
+        assert_eq!(pinned_id, oid, "under the id meta pins, not a fresh one");
+        assert_eq!(
+            pinned_entries, entries,
+            "with every entry's own confidence, timestamp and extractor"
+        );
+        assert_eq!(
+            decode_from_misaligned(&bytes, decode_statement_create),
+            body
+        );
+    }
+
+    /// Evidence source groups survive WAL replay in inline and overflow rows.
+    /// Each entry retains its `(source_group, memory_id)` corroboration key.
+    #[test]
+    fn an_evidence_entry_round_trips_through_the_record_with_its_source_group() {
+        // Inline entries retain their credential groups.
+        let inline_groups: Vec<u64> = (0..3u64).map(|i| i + 500).collect();
+        let mut meta = sample_statement_metadata();
+        meta.evidence_overflow_id_bytes = None;
+        meta.evidence_inline = inline_groups
+            .iter()
+            .enumerate()
+            .map(|(i, w)| EvidenceEntryRow {
+                memory_id_bytes: brain_core::MemoryId::from_raw(i as u128 + 1).to_be_bytes(),
+                source_group_id: *w,
+                confidence_milli: 700,
+                timestamp_unix_nanos: 1_700_000_000_000_000_000,
+                extractor_id: 0,
+            })
+            .collect();
+        let body = StatementCreateBody {
+            meta,
+            predicate_intern_hint: None,
+            evidence_overflow: Vec::new(),
+        };
+        let got = decode_statement_create(&encode_statement_create(&body)).unwrap();
+        assert_eq!(
+            got.meta
+                .evidence_inline
+                .iter()
+                .map(|e| e.source_group_id)
+                .collect::<Vec<_>>(),
+            inline_groups,
+            "the inline entries' source groups survive the record, in order"
+        );
+
+        // Overflow entries retain their credential groups through replay.
+        let oid = brain_core::EvidenceOverflowId::new();
+        let overflow_groups: Vec<u64> = (0..9u64).map(|i| i + 900).collect();
+        let mut meta = sample_statement_metadata();
+        meta.evidence_inline.clear();
+        meta.evidence_overflow_id_bytes = Some(oid.to_bytes());
+        let body = StatementCreateBody {
+            meta,
+            predicate_intern_hint: None,
+            evidence_overflow: overflow_groups
+                .iter()
+                .enumerate()
+                .map(|(i, w)| EvidenceEntryRow {
+                    memory_id_bytes: brain_core::MemoryId::from_raw(i as u128 + 1).to_be_bytes(),
+                    source_group_id: *w,
+                    confidence_milli: 700,
+                    timestamp_unix_nanos: 1_700_000_000_000_000_000,
+                    extractor_id: 0,
+                })
+                .collect(),
+        };
+        let got = decode_statement_create(&encode_statement_create(&body)).unwrap();
+        let (_, entries) = got.pinned_overflow().unwrap().expect("a pinned row");
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.source_group.group_id())
+                .collect::<Vec<_>>(),
+            overflow_groups,
+            "the overflow entries' source groups survive the record, in order"
+        );
+
+        // Distinct credential groups produce distinct WAL records.
+        let mut other = body.clone();
+        other.evidence_overflow[0].source_group_id += 1;
+        assert_ne!(
+            encode_statement_create(&body),
+            encode_statement_create(&other),
+            "the citing source group must be part of the record's bytes"
+        );
+
+        // And a record truncated anywhere inside those bytes is refused,
+        // never partially read: a short record would otherwise replay a claim
+        // citing fewer sources than it had.
+        let bytes = encode_statement_create(&body);
+        assert!(
+            decode_statement_create(&bytes[..bytes.len() - 1]).is_err(),
+            "a truncated record is refused"
+        );
+    }
+
+    /// Neither half of the overflow pair is legal alone: the id with no
+    /// entries is the gap the field closes, and entries with no id would
+    /// write a row nothing cites.
+    #[test]
+    fn a_half_present_overflow_pair_is_refused() {
+        let mut meta = sample_statement_metadata();
+        meta.evidence_inline.clear();
+        meta.evidence_overflow_id_bytes = Some(brain_core::EvidenceOverflowId::new().to_bytes());
+        let id_without_entries = StatementCreateBody {
+            meta,
+            predicate_intern_hint: None,
+            evidence_overflow: Vec::new(),
+        };
+        assert!(matches!(
+            id_without_entries.pinned_overflow(),
+            Err(PhaseBodyError::Evidence(_))
+        ));
+
+        let entries_without_id = StatementCreateBody {
+            meta: sample_statement_metadata(),
+            predicate_intern_hint: None,
+            evidence_overflow: vec![EvidenceEntryRow {
+                memory_id_bytes: [1u8; 16],
+                source_group_id: 100,
+                confidence_milli: 900,
+                timestamp_unix_nanos: 1,
+                extractor_id: 1,
+            }],
+        };
+        assert!(matches!(
+            entries_without_id.pinned_overflow(),
+            Err(PhaseBodyError::Evidence(_))
+        ));
     }
 
     #[test]
@@ -510,16 +1149,56 @@ mod tests {
             old_id: brain_core::StatementId::new().to_bytes(),
             new: sample_statement_metadata(),
             at_unix_nanos: 1_700_000_000_000_000_555,
+            evidence_overflow: Vec::new(),
         };
         let bytes = encode_statement_supersede(&body);
         let got = decode_statement_supersede(&bytes).unwrap();
         assert_eq!(got, body);
+        assert_eq!(
+            body.pinned_overflow().unwrap(),
+            None,
+            "an inline replacement obliges replay to write no overflow row"
+        );
+    }
+
+    /// The replacement's overflow entries survive the misaligned slice a
+    /// WAL body always is, same as the create's.
+    #[test]
+    fn statement_supersede_body_carries_the_replacements_overflow_entries() {
+        let oid = brain_core::EvidenceOverflowId::new();
+        let mut meta = sample_statement_metadata();
+        meta.evidence_inline.clear();
+        meta.evidence_overflow_id_bytes = Some(oid.to_bytes());
+        let body = StatementSupersedeBody {
+            old_id: brain_core::StatementId::new().to_bytes(),
+            new: meta,
+            at_unix_nanos: 1_700_000_000_000_000_557,
+            evidence_overflow: (0..11u32)
+                .map(|i| EvidenceEntryRow {
+                    memory_id_bytes: brain_core::MemoryId::from_raw(u128::from(i) + 1)
+                        .to_be_bytes(),
+                    source_group_id: u64::from(i) + 100,
+                    confidence_milli: 500 + i as u16,
+                    timestamp_unix_nanos: 1_700_000_000_000_000_000 + u64::from(i),
+                    extractor_id: i + 1,
+                })
+                .collect(),
+        };
+        let bytes = encode_statement_supersede(&body);
+        assert_eq!(decode_statement_supersede(&bytes).unwrap(), body);
+        let got = decode_from_misaligned(&bytes, decode_statement_supersede);
+        assert_eq!(got, body);
+        let (pinned_id, entries) = got.pinned_overflow().unwrap().expect("one row to write");
+        assert_eq!(pinned_id, oid);
+        assert_eq!(entries.len(), 11);
     }
 
     #[test]
     fn statement_tombstone_body_round_trips() {
         let body = StatementTombstoneBody {
             id: brain_core::StatementId::new().to_bytes(),
+            namespace_id: test_scope().namespace_id,
+            space_id: test_scope().space_id_bytes,
             reason: tombstone_reason::USER_REQUEST,
             at_unix_nanos: 1_700_000_000_000_000_666,
         };
@@ -533,6 +1212,7 @@ mod tests {
         let body = SchemaUpdateBody {
             namespace: "acme".into(),
             version: 3,
+            space: crate::tables::scope::SPACE_BASE,
             blob: b"entity Person { name: text }".to_vec(),
             created_at_unix_nanos: 1_700_000_000_000_000_777,
             replace_all: false,
@@ -574,7 +1254,10 @@ mod tests {
 
     #[test]
     fn entity_create_body_decodes_from_misaligned_slice() {
-        let body = sample_entity_metadata();
+        let body = EntityCreateBody {
+            row: sample_entity_metadata(),
+            mention: sample_mention_body(),
+        };
         let bytes = encode_entity_create(&body);
         let got = decode_from_misaligned(&bytes, decode_entity_create);
         assert_eq!(got, body);
@@ -585,6 +1268,7 @@ mod tests {
         let body = StatementCreateBody {
             meta: sample_statement_metadata(),
             predicate_intern_hint: Some(("brain".into(), "likes".into())),
+            evidence_overflow: Vec::new(),
         };
         let bytes = encode_statement_create(&body);
         let got = decode_from_misaligned(&bytes, decode_statement_create);
@@ -596,6 +1280,8 @@ mod tests {
         let body = EntityMergeBody {
             source: EntityId::new().to_bytes(),
             target: EntityId::new().to_bytes(),
+            namespace_id: test_scope().namespace_id,
+            space_id: test_scope().space_id_bytes,
             retain_aliases: true,
             retain_attributes: false,
             at_unix_nanos: 1_700_000_000_000_000_333,
@@ -615,6 +1301,7 @@ mod tests {
         let body = SchemaUpdateBody {
             namespace: "acme".into(),
             version: 3,
+            space: crate::tables::scope::SPACE_BASE,
             blob: b"entity Person { name: text }".to_vec(),
             created_at_unix_nanos: 1_700_000_000_000_000_777,
             replace_all: false,
@@ -623,5 +1310,98 @@ mod tests {
         let bytes = encode_schema_update(&body);
         let got = decode_from_misaligned(&bytes, decode_schema_update);
         assert_eq!(got, body);
+    }
+
+    // ----- The three currency-moving bodies (§6c) --------------------
+
+    #[test]
+    fn statement_resolve_conflict_body_round_trips() {
+        let body = StatementResolveConflictBody {
+            namespace_id: test_scope().namespace_id,
+            space_id: test_scope().space_id_bytes,
+            subject: EntityId::new().to_bytes(),
+            predicate_id: 44,
+            survivor: brain_core::StatementId::new().to_bytes(),
+            at_unix_nanos: 1_700_000_000_000_001_111,
+        };
+        let bytes = encode_statement_resolve_conflict(&body);
+        let got = decode_statement_resolve_conflict(&bytes).unwrap();
+        assert_eq!(got, body);
+        assert_eq!(got.scope(), test_scope());
+        assert_eq!(
+            decode_from_misaligned(&bytes, decode_statement_resolve_conflict),
+            body
+        );
+    }
+
+    /// The revert list is the half of the void that replay cannot re-derive,
+    /// so a body that lost it would be a body that lost the operation.
+    #[test]
+    fn statement_void_body_round_trips_with_its_revert_list() {
+        let body = StatementVoidBody {
+            namespace_id: test_scope().namespace_id,
+            space_id: test_scope().space_id_bytes,
+            id: brain_core::StatementId::new().to_bytes(),
+            caused_end_unix_nanos: Some(1_700_000_000_000_002_222),
+            displaced: vec![
+                brain_core::StatementId::new().to_bytes(),
+                brain_core::StatementId::new().to_bytes(),
+            ],
+            at_unix_nanos: 1_700_000_000_000_003_333,
+        };
+        let bytes = encode_statement_void(&body);
+        let got = decode_statement_void(&bytes).unwrap();
+        assert_eq!(got.displaced, body.displaced, "the revert list survives");
+        assert_eq!(got.caused_end_unix_nanos, body.caused_end_unix_nanos);
+        assert_eq!(got, body);
+        assert_eq!(decode_from_misaligned(&bytes, decode_statement_void), body);
+    }
+
+    /// A void of a claim with no `valid_from` has nothing to revert, and the
+    /// `None` must survive as `None` — `Some(0)` would read as an interval
+    /// ending at the unix epoch.
+    #[test]
+    fn statement_void_body_round_trips_an_absent_caused_end() {
+        let body = StatementVoidBody {
+            namespace_id: test_scope().namespace_id,
+            space_id: test_scope().space_id_bytes,
+            id: brain_core::StatementId::new().to_bytes(),
+            caused_end_unix_nanos: None,
+            displaced: Vec::new(),
+            at_unix_nanos: 1_700_000_000_000_004_444,
+        };
+        let bytes = encode_statement_void(&body);
+        let got = decode_statement_void(&bytes).unwrap();
+        assert_eq!(got.caused_end_unix_nanos, None);
+        assert_eq!(got, body);
+    }
+
+    #[test]
+    fn statement_retier_body_round_trips_every_tier() {
+        for tier in [
+            brain_core::TrustTier::Reported,
+            brain_core::TrustTier::Observed,
+            brain_core::TrustTier::Asserted,
+            brain_core::TrustTier::Curated,
+        ] {
+            let body = StatementRetierBody {
+                namespace_id: test_scope().namespace_id,
+                space_id: test_scope().space_id_bytes,
+                id: brain_core::StatementId::new().to_bytes(),
+                new_tier: crate::statement::resolve::tier_to_byte(tier),
+                at_unix_nanos: 1_700_000_000_000_005_555,
+            };
+            let bytes = encode_statement_retier(&body);
+            let got = decode_statement_retier(&bytes).unwrap();
+            assert_eq!(got, body);
+            assert_eq!(
+                crate::statement::resolve::tier_from_byte(got.new_tier),
+                Some(tier)
+            );
+            assert_eq!(
+                decode_from_misaligned(&bytes, decode_statement_retier),
+                body
+            );
+        }
     }
 }

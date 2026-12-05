@@ -38,18 +38,18 @@ pub const SEMANTIC_HALF_LIFE_DAYS: f64 = 365.0;
 pub const CONSOLIDATED_HALF_LIFE_DAYS: f64 = 90.0;
 
 /// Decay never lowers salience below this floor; a memory that has
-/// decayed to it stays there indefinitely and is never auto-erased by
-/// decay alone. Distinct from the eviction threshold (0.1) used by the
-/// consolidation worker.
+/// decayed to it stays there indefinitely. Low salience is never
+/// grounds for erasure: no worker tombstones, evicts or prunes a
+/// memory on a salience threshold, and there is no such threshold.
 pub const SALIENCE_FLOOR: f32 = 0.05;
 
-/// — writes below this delta are skipped (avoids many tiny
-/// no-op updates dirtying redb pages).
+/// Writes below this delta are skipped, so a cycle dirties no redb page
+/// for a memory whose salience has barely moved.
 pub const MIN_DELTA_FOR_WRITE: f32 = 0.001;
 
 const NANOS_PER_DAY: f64 = 86_400.0 * 1_000_000_000.0;
 
-/// — half-life by `MemoryKind`.
+/// Half-life in days by `MemoryKind`.
 #[must_use]
 pub fn half_life_days(kind: MemoryKind) -> f64 {
     match kind {
@@ -59,7 +59,7 @@ pub fn half_life_days(kind: MemoryKind) -> f64 {
     }
 }
 
-/// — closed-form decay. Reads only immutable post-ENCODE
+/// Closed-form decay. Reads only immutable post-ENCODE
 /// fields (`salience_initial`, `created_at_unix_nanos`, `kind`),
 /// so the result is deterministic regardless of prior decay/boost
 /// writes. Clamps at `>= salience_floor`: decay never lowers salience
@@ -151,116 +151,119 @@ async fn do_decay_cycle(worker: &DecayWorker, ctx: &WorkerContext) -> Result<usi
     }
     let now_nanos = now_unix_nanos();
     let start_cursor: Option<MemoryId> = *worker.cursor.lock();
-    let metadata = ctx.ops.executor.metadata.clone();
     let started = Instant::now();
-
-    // ── Read phase: snapshot the batch. ──────────────────────────
-    let mut updates: Vec<(MemoryId, f32)> = Vec::with_capacity(cfg.batch_size.min(1024));
-    let mut last_scanned: Option<MemoryId> = start_cursor;
-    let mut scanned = 0usize;
-    let mut scanned_to_end = true;
-    {
-        let rtxn = metadata
-            .read_txn()
-            .map_err(|e| WorkerError::Ops(format!("decay read_txn: {e:?}")))?;
-        let table = rtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(|e| WorkerError::Ops(format!("decay open MEMORIES: {e:?}")))?;
-
-        // We want strictly > cursor; redb's range API is half-open by
-        // default. We approximate "> last" by bumping the cursor's
-        // last byte (cheap because keys are u128 big-endian).
-        let from_key: [u8; 16] = match start_cursor {
-            Some(id) => bump_be_u128(id.to_be_bytes()),
-            None => [0u8; 16],
-        };
-
-        // Don't hold a lock across `.await`.
-        // The read txn holds `db` (a parking_lot MutexGuard); we keep
-        // the entire scan synchronous inside this block. max_runtime
-        // still bounds wall-clock; yields happen between phases.
-        for entry in table
-            .range(from_key..)
-            .map_err(|e| WorkerError::Ops(format!("decay range: {e:?}")))?
+    let mut total_updates = 0usize;
+    for metadata in ctx.ops.executor.stores.sweep_targets() {
+        // ── Read phase: snapshot the batch. ──────────────────────────
+        let mut updates: Vec<(MemoryId, f32)> = Vec::with_capacity(cfg.batch_size.min(1024));
+        let mut last_scanned: Option<MemoryId> = start_cursor;
+        let mut scanned = 0usize;
+        let mut scanned_to_end = true;
         {
-            let (key, value) = entry.map_err(|e| WorkerError::Ops(format!("decay row: {e:?}")))?;
-            let id_bytes: [u8; 16] = key.value();
-            let meta = value.value();
-
-            last_scanned = Some(MemoryId::from_be_bytes(id_bytes));
-            scanned += 1;
-
-            if let Some(new_sal) = compute_decayed(&meta, now_nanos) {
-                if (new_sal - meta.salience).abs() >= MIN_DELTA_FOR_WRITE {
-                    updates.push((MemoryId::from_be_bytes(id_bytes), new_sal));
-                }
-            }
-
-            if scanned >= cfg.batch_size {
-                scanned_to_end = false;
-                break;
-            }
-            if started.elapsed() >= cfg.max_runtime {
-                scanned_to_end = false;
-                break;
-            }
-            if ctx.is_shutdown() {
-                scanned_to_end = false;
-                break;
-            }
-        }
-    }
-    // Yield between read and write phases (yield
-    // discipline). We can't yield mid-scan because the read txn holds
-    // a parking_lot MutexGuard; the scan is bounded by max_runtime.
-    glommio::executor().yield_if_needed().await;
-
-    // ── Write phase: apply updates atomically in one wtxn. ───────
-    let n_updates = updates.len();
-    if !updates.is_empty() {
-        let wtxn = metadata
-            .write_txn()
-            .map_err(|e| WorkerError::Ops(format!("decay write_txn: {e:?}")))?;
-        {
-            let mut table = wtxn
+            let rtxn = metadata
+                .read_txn()
+                .map_err(|e| WorkerError::Ops(format!("decay read_txn: {e:?}")))?;
+            let table = rtxn
                 .open_table(MEMORIES_TABLE)
-                .map_err(|e| WorkerError::Ops(format!("decay open MEMORIES (w): {e:?}")))?;
-            for (id, new_sal) in &updates {
-                let key = id.to_be_bytes();
-                let prior = table
-                    .get(key)
-                    .map_err(|e| WorkerError::Ops(format!("decay get: {e:?}")))?
-                    .map(|access| access.value());
-                if let Some(mut meta) = prior {
-                    meta.salience = *new_sal;
-                    table
-                        .insert(key, meta)
-                        .map_err(|e| WorkerError::Ops(format!("decay insert: {e:?}")))?;
+                .map_err(|e| WorkerError::Ops(format!("decay open MEMORIES: {e:?}")))?;
+
+            // We want strictly > cursor; redb's range API is half-open by
+            // default. We approximate "> last" by bumping the cursor's
+            // last byte (cheap because keys are u128 big-endian).
+            let from_key: [u8; 16] = match start_cursor {
+                Some(id) => bump_be_u128(id.to_be_bytes()),
+                None => [0u8; 16],
+            };
+
+            // Don't hold a lock across `.await`.
+            // The read txn holds `db` (a parking_lot MutexGuard); we keep
+            // the entire scan synchronous inside this block. max_runtime
+            // still bounds wall-clock; yields happen between phases.
+            for entry in table
+                .range(from_key..)
+                .map_err(|e| WorkerError::Ops(format!("decay range: {e:?}")))?
+            {
+                let (key, value) =
+                    entry.map_err(|e| WorkerError::Ops(format!("decay row: {e:?}")))?;
+                let id_bytes: [u8; 16] = key.value();
+                let meta = value.value();
+
+                last_scanned = Some(MemoryId::from_be_bytes(id_bytes));
+                scanned += 1;
+
+                if let Some(new_sal) = compute_decayed(&meta, now_nanos) {
+                    if (new_sal - meta.salience).abs() >= MIN_DELTA_FOR_WRITE {
+                        updates.push((MemoryId::from_be_bytes(id_bytes), new_sal));
+                    }
+                }
+
+                if scanned >= cfg.batch_size {
+                    scanned_to_end = false;
+                    break;
+                }
+                if started.elapsed() >= cfg.max_runtime {
+                    scanned_to_end = false;
+                    break;
+                }
+                if ctx.is_shutdown() {
+                    scanned_to_end = false;
+                    break;
                 }
             }
         }
-        wtxn.commit()
-            .map_err(|e| WorkerError::Ops(format!("decay commit: {e:?}")))?;
+        // Yield between read and write phases (yield
+        // discipline). We can't yield mid-scan because the read txn holds
+        // a parking_lot MutexGuard; the scan is bounded by max_runtime.
+        glommio::executor().yield_if_needed().await;
+
+        // ── Write phase: apply updates atomically in one wtxn. ───────
+        let n_updates = updates.len();
+        if !updates.is_empty() {
+            let wtxn = metadata
+                .write_txn()
+                .map_err(|e| WorkerError::Ops(format!("decay write_txn: {e:?}")))?;
+            {
+                let mut table = wtxn
+                    .open_table(MEMORIES_TABLE)
+                    .map_err(|e| WorkerError::Ops(format!("decay open MEMORIES (w): {e:?}")))?;
+                for (id, new_sal) in &updates {
+                    let key = id.to_be_bytes();
+                    let prior = table
+                        .get(key)
+                        .map_err(|e| WorkerError::Ops(format!("decay get: {e:?}")))?
+                        .map(|access| access.value());
+                    if let Some(mut meta) = prior {
+                        meta.salience = *new_sal;
+                        table
+                            .insert(key, meta)
+                            .map_err(|e| WorkerError::Ops(format!("decay insert: {e:?}")))?;
+                    }
+                }
+            }
+            wtxn.commit()
+                .map_err(|e| WorkerError::Ops(format!("decay commit: {e:?}")))?;
+        }
+
+        // ── Cursor advance. ──────────────────────────────────────────
+        let mut cursor = worker.cursor.lock();
+        *cursor = if scanned_to_end {
+            // Wrap to start of table next cycle.
+            None
+        } else {
+            last_scanned
+        };
+        drop(cursor);
+
+        trace!(
+            scanned,
+            updated = n_updates,
+            cycle_ms = started.elapsed().as_millis() as u64,
+            "decay cycle"
+        );
+
+        total_updates = total_updates.saturating_add(n_updates);
     }
-
-    // ── Cursor advance. ──────────────────────────────────────────
-    let mut cursor = worker.cursor.lock();
-    *cursor = if scanned_to_end {
-        // Wrap to start of table next cycle.
-        None
-    } else {
-        last_scanned
-    };
-    drop(cursor);
-
-    trace!(
-        scanned,
-        updated = n_updates,
-        cycle_ms = started.elapsed().as_millis() as u64,
-        "decay cycle"
-    );
-
-    Ok(n_updates)
+    Ok(total_updates)
 }
 
 fn now_unix_nanos() -> u64 {

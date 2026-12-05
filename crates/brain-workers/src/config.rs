@@ -1,12 +1,21 @@
 //! Worker configuration.
 //!
-//! `WorkerKind` enumerates the 12 workers. `WorkerConfig` is the shared
-//! bag of knobs every worker shares; per-worker configs add their own
-//! fields on top.
+//! `WorkerKind` enumerates every shipped worker — one variant per
+//! scheduler registry key. `WorkerConfig` is the bag of knobs every
+//! worker shares; per-worker configs add their own fields on top.
+//!
+//! [`WorkerConfig::defaults_for`] is the single source of truth for
+//! which workers run without operator configuration. Three ship
+//! disabled — [`WorkerKind::StatementReclaim`],
+//! [`WorkerKind::PredicateGc`] and [`WorkerKind::EntityGc`], the
+//! reclaimers an operator opts into. A fourth,
+//! [`WorkerKind::SupersessionSweeper`], is scheduled but inert until a
+//! non-zero retention is configured.
 
 use std::time::Duration;
 
-/// — one variant per shipped worker.
+/// One variant per shipped worker. [`WorkerKind::name`] is the
+/// scheduler's registry key, so two workers can never share a name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum WorkerKind {
     Decay,
@@ -18,21 +27,26 @@ pub enum WorkerKind {
     WalRetention,
     EdgeScrub,
     CounterReconcile,
-    Statistics,
     EmbedderCacheEvict,
     Snapshot,
     // Typed-graph workers.
     Backfill,
     ForgetCascade,
     SchemaMigration,
+    /// Hard-deletes superseded statements past the configured retention.
+    /// Scheduled by default but inert: retention defaults to 0, which
+    /// means keep superseded statements forever. It sweeps nothing until
+    /// an operator sets a non-zero retention.
     SupersessionSweeper,
     /// Physically reclaims retracted statement rows (and their
     /// secondary-index + evidence-overflow entries) once the retract
     /// grace period elapses. **Off by default** — enabled via the
-    /// worker's `[workers.<w>].enabled` TOML knob (C2). Closes the
+    /// worker's `[workers.<w>].enabled` TOML knob. Closes the
     /// tombstone-grace-then-reclaim loop on the statement side, the way
     /// slot reclamation does for memories.
     StatementReclaim,
+    /// Reclaims dead memory-frame bytes. Enabled by default in server configuration.
+    FrameReclaim,
     /// Reclaims coined (`ImplicitFromWrite`) predicates that no live
     /// statement references any more. **Off by default** — enabled via
     /// `[workers.predicate_gc] enabled`. Closes the vocabulary side of the
@@ -42,7 +56,21 @@ pub enum WorkerKind {
     AuditLogSweeper,
     LlmCacheSweeper,
     StaleExtractionDetector,
+    /// Tombstones entities with no inbound references once a grace
+    /// period elapses, and writes an audit row. It never deletes a row:
+    /// physical reclamation rides the shared tombstone-grace-then-reclaim
+    /// flow. **Off by default** — enabled via
+    /// `[workers.entity_gc] enabled`.
     EntityGc,
+    /// Drives §9's entity lifecycle on a schedule: expires a `FORGET`'s
+    /// grace window — range-deleting the archived mentions and relation
+    /// rows and collecting the entity rows that then qualify — and runs
+    /// erasure phase 2's collection pass against the deadline the receipt
+    /// named. **On by default**, unlike the other reclaimers: one pass is
+    /// the only thing that ever removes an archived mention, and the other
+    /// is the second half of an erasure guarantee, so a disabled default
+    /// would mean the deadline is never met anywhere.
+    EntityCollect,
     /// Derives `SimilarTo` edges from HNSW knn after each successful
     /// ENCODE. Turns the substrate's static vector store into a graph
     /// the planner can traverse without forcing clients to LINK manually.
@@ -66,8 +94,8 @@ pub enum WorkerKind {
     CausalEdge,
     /// Drains the per-shard `STATEMENT_EMBED_QUEUE` redb table,
     /// embeds each pending statement's `subject + predicate + object`
-    /// text via the shared BGE dispatcher, and inserts the resulting
-    /// 384-d vector into the per-shard `StatementHnswIndex`. Without
+    /// text via the shared embedder dispatcher, and inserts the resulting
+    /// 1024-d vector into the per-shard `StatementHnswIndex`. Without
     /// this worker the statement HNSW stays empty forever and the
     /// retrieval query path's statement-corpus semantic retriever returns
     /// zero hits — retrieval recall over statements degenerates to
@@ -90,6 +118,19 @@ pub enum WorkerKind {
     /// the partial-match floor (default 0.7), and expires proposals
     /// older than `expire_after_secs` (default 30 days).
     AmbiguityResolver,
+    /// Builds the per-space HNSW graphs the read path asked for. A read
+    /// scoped to one tenant too large for an exact scan walks that tenant's
+    /// own graph, and no query builds one — a query marks the space and takes
+    /// the shared path — so without this worker the per-space lane never
+    /// becomes available and every large tenant stays on the shared graph.
+    /// Its own cadence, not the rebuild decision's: construction is bursty
+    /// and finite, a rebuild decision periodic forever.
+    SpaceGraphWarm,
+    /// Runs §8c's eviction pass: reconciles each namespace's resident budget
+    /// against its `spaces` rows, then evicts coldest-first in any namespace
+    /// over a ceiling. **Off by default** — inert without a residency source,
+    /// and a namespace with no provisioned budget refuses every pass.
+    Residency,
 }
 
 impl WorkerKind {
@@ -106,7 +147,6 @@ impl WorkerKind {
             Self::WalRetention => "wal_retention",
             Self::EdgeScrub => "edge_scrub",
             Self::CounterReconcile => "counter_reconcile",
-            Self::Statistics => "statistics",
             Self::EmbedderCacheEvict => "embedder_cache_evict",
             Self::Snapshot => "snapshot",
             Self::Backfill => "backfill",
@@ -114,11 +154,13 @@ impl WorkerKind {
             Self::SchemaMigration => "schema_migration",
             Self::SupersessionSweeper => "supersession_sweeper",
             Self::StatementReclaim => "statement_reclaim",
+            Self::FrameReclaim => "frame_reclaim",
             Self::PredicateGc => "predicate_gc",
             Self::AuditLogSweeper => "audit_log_sweeper",
             Self::LlmCacheSweeper => "llm_cache_sweeper",
             Self::StaleExtractionDetector => "stale_extraction_detector",
             Self::EntityGc => "entity_gc",
+            Self::EntityCollect => "entity_collect",
             Self::AutoEdge => "auto_edge",
             Self::Extractor => "extractor",
             Self::TemporalEdge => "temporal_edge",
@@ -126,6 +168,8 @@ impl WorkerKind {
             Self::StatementEmbed => "statement_embed",
             Self::ConfidenceSweep => "confidence_sweep",
             Self::AmbiguityResolver => "ambiguity_resolver",
+            Self::SpaceGraphWarm => "space_graph_warm",
+            Self::Residency => "residency",
         }
     }
 }
@@ -159,8 +203,7 @@ impl WorkerConfig {
             WorkerKind::SlotReclamation => (true, Duration::from_secs(600), 1_000, 5_000),
             WorkerKind::WalRetention => (true, Duration::from_secs(60), 100, 2_000),
             WorkerKind::EdgeScrub => (true, Duration::from_secs(1800), 5_000, 5_000),
-            WorkerKind::CounterReconcile => (true, Duration::from_secs(3600), 1, 30_000),
-            WorkerKind::Statistics => (true, Duration::from_secs(300), 1, 5_000),
+            WorkerKind::CounterReconcile => (true, Duration::from_secs(3600), 43_000, 30_000),
             WorkerKind::EmbedderCacheEvict => (true, Duration::from_secs(60), 5_000, 2_000),
             // On by default: an hourly snapshot bounds the next restart's
             // WAL replay. `do_snapshot_cycle` skips empty-HNSW shards to
@@ -175,6 +218,7 @@ impl WorkerConfig {
             // Off by default — like EntityGc, the operator opts in. Daily
             // cadence, bounded batch keeps each reclamation wtxn small.
             WorkerKind::StatementReclaim => (false, Duration::from_secs(86400), 256, 30_000),
+            WorkerKind::FrameReclaim => (false, Duration::from_secs(86400), 16, 30_000),
             // Off by default like the other reclaimers. The pass scans the
             // predicate table and probes the statement index per candidate,
             // so the batch is small and the cadence daily — vocabulary
@@ -184,14 +228,21 @@ impl WorkerConfig {
             WorkerKind::LlmCacheSweeper => (true, Duration::from_secs(3600), 1024, 10_000),
             WorkerKind::StaleExtractionDetector => (true, Duration::from_secs(3600), 512, 10_000),
             WorkerKind::EntityGc => (false, Duration::from_secs(86400), 256, 30_000),
+            // Paired with slot reclamation's 600s cadence, because the
+            // two expire the same grace window: the memory row and the
+            // entity rows it named must stop being restorable together.
+            // batch_size caps distinct memories per grace pass and
+            // scopes per phase-2 pass; max_runtime caps a pathological
+            // orphan scan.
+            WorkerKind::EntityCollect => (true, Duration::from_secs(600), 256, 10_000),
             // 100ms tick keeps encode→edge latency tight; batch=256 caps
             // how much HNSW + redb work one cycle can do.
             WorkerKind::AutoEdge => (true, Duration::from_millis(100), 256, 5_000),
             // Extraction is heavier than HNSW knn (pattern + classifier
             // inference + LLM round-trip). 1s tick + 32-memory batch
             // gives the pipeline room to amortise LLM latency without
-            // blocking the scheduler. max_runtime=5s caps a stuck LLM
-            // call from monopolising the lane.
+            // blocking the scheduler. The 5s cycle budget bounds HyPE
+            // provider calls and stops new batches from launching.
             WorkerKind::Extractor => (true, Duration::from_secs(1), 32, 5_000),
             // Temporal-edge derivation is one redb point-lookup per
             // enqueue. Cheap; tick at 100ms to keep encode→edge
@@ -207,8 +258,8 @@ impl WorkerConfig {
             // and inserts into HNSW. 1s tick is more than enough to
             // keep up with extractor throughput (statements/sec is
             // bounded by LLM cost); batch_size=256 caps the per-cycle
-            // queue scan; max_runtime=5s caps a pathological embed
-            // batch that exceeds the BGE-small forward-pass budget.
+            // queue scan; max_runtime=5s stops the cycle between
+            // embedding requests once its runtime budget is exhausted.
             WorkerKind::StatementEmbed => (true, Duration::from_secs(1), 256, 5_000),
             // Confidence sweep is a heavy-ish scan (each row touches
             // STATEMENTS_TABLE) but the per-row cost is small. 1 h tick
@@ -225,6 +276,20 @@ impl WorkerConfig {
             // ~ low seconds; max_runtime=10s defends against a stuck
             // embedder.
             WorkerKind::AmbiguityResolver => (true, Duration::from_secs(3600), 64, 10_000),
+            // A marked space waits at most one interval for its graph, so
+            // the interval is the degraded window a cold large tenant sees.
+            // 30s keeps that window short; a cycle with nothing marked is one
+            // read txn and one lock, so a shard with no large spaces pays
+            // almost nothing for it. max_runtime=120s lets a space of ~100k
+            // vectors finish in a single cycle at the measured fold rate
+            // rather than spanning several. batch_size is unread: the fold
+            // chunk is SPACE_GRAPH_WARM_BUDGET, sized to bound how long one
+            // chunk holds the executor between yields.
+            WorkerKind::SpaceGraphWarm => (true, Duration::from_secs(30), 1, 120_000),
+            // Disabled deliberately: the only residency source that exists is
+            // the inert one, and a live source would evict against budgets
+            // nobody has provisioned yet.
+            WorkerKind::Residency => (false, Duration::from_secs(60), 16, 30_000),
         };
         Self {
             enabled,
@@ -232,5 +297,28 @@ impl WorkerConfig {
             batch_size,
             max_runtime: Duration::from_millis(max_runtime_ms),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{workers::decay::DecayWorker, Worker};
+
+    #[test]
+    fn shared_config_literal_configures_decay_worker() {
+        let config = WorkerConfig {
+            enabled: true,
+            interval: Duration::from_secs(17),
+            batch_size: 3,
+            max_runtime: Duration::from_millis(250),
+        };
+        let worker = DecayWorker::new().with_config(config);
+        let received = worker.config();
+        assert_eq!(worker.kind(), WorkerKind::Decay);
+        assert!(received.enabled);
+        assert_eq!(received.interval, Duration::from_secs(17));
+        assert_eq!(received.batch_size, 3);
+        assert_eq!(received.max_runtime, Duration::from_millis(250));
     }
 }

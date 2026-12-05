@@ -2,34 +2,22 @@
 //!
 //! Brings up N shards + the data-plane connection listener + the
 //! admin HTTP server on ephemeral 127.0.0.1 ports, returns a
-//! [`Server`] with the bound addresses. The tests in `e2e.rs`,
+//! [`Server`] with the bound addresses. The `e2e.rs` tests and
 //! the wire integration tests share this scaffold.
 //!
-//! ## Why each test file still has `#[path]` mounts
+//! ## How this reaches the server's internals
 //!
-//! The brain-server source files use `crate::config`,
-//! `crate::connection`, etc. to reach internals. For each
-//! integration-test binary, the test *file* must mount those
-//! modules at its own crate root so the imports resolve. This
-//! file refers to them via `crate::*` and assumes the test file
-//! has declared the canonical set (see `MOUNTS` doc-comment
-//! below).
-//!
-//! Each test file MUST mount these at root:
-//!
-//! ```text
-//! #[allow(dead_code)] #[path = "../src/admin/mod.rs"]      mod admin;
-//! #[allow(dead_code)] #[path = "../src/config/mod.rs"]     mod config;
-//! #[allow(dead_code)] #[path = "../src/network/connection.rs"] mod connection;
-//! #[path = "../src/network/dispatch.rs"]                   mod dispatch;
-//! #[path = "../src/metrics/mod.rs"]                       mod metrics;
-//! #[allow(dead_code)] #[path = "../src/network/routing.rs"] mod routing;
-//! #[allow(dead_code)] #[path = "../src/shard/mod.rs"]      mod shard;
-//! #[path = "../src/network/subscribe.rs"]                  mod subscribe;
-//! #[allow(dead_code)] #[path = "../src/bootstrap/tls.rs"]  mod tls;
-//! ```
+//! Through the `brain_server` library, like any other dependant. A crate with
+//! no library target leaves only one way in: `#[path]`-mounting every source
+//! module at each test file's own crate root so that `crate::config` and
+//! friends resolve. That mount makes the mounted modules look unused and
+//! forces a blanket dead-code suppression in each test crate.
 
 #![cfg(target_os = "linux")]
+// This module is compiled into EVERY integration-test binary, and no single
+// binary uses every helper in it. That is inherent to a shared test scaffold
+// rather than code nobody needs, so the suppression is a statement about the
+// scaffold and is scoped to it alone.
 #![allow(dead_code)]
 
 use std::net::SocketAddr;
@@ -37,31 +25,45 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
 use tempfile::TempDir;
 
-use crate::admin::{AdminServer, AdminState};
 use crate::config;
-use crate::connection::{
+use brain_server::admin::{AdminServer, AdminState};
+use brain_server::network::connection::{
     ConnectionLimits, ConnectionListener, ConnectionMetrics, ShutdownSignal, ShutdownTrigger,
     Topology,
 };
-use crate::routing::RoutingTable;
-use crate::shard::{
+use brain_server::network::routing::RoutingTable;
+use brain_server::shard::{
     spawn_shard, LlmSpawnConfig, RerankSpawnConfig, ShardHandle, ShardJoiner, ShardSpawnConfig,
 };
 
+/// The `user_id` every harness key carries, and why it is not zero.
+///
+/// A first-party key's own credential identity **is** the contributing
+/// subject an entity mention is filed under, and an all-zero `user_id` is the
+/// reserved knowledge-base subject — which has no contributing end user and
+/// which no erasure reaches. `RequestCaller::mention_subject` therefore
+/// answers `None` for it, and every entity write refuses rather than putting
+/// a spelling beyond the reach of every erasure. A harness that minted zero
+/// would be testing a key no tenant can have.
+const HARNESS_USER: [u8; 16] = [0x11; 16];
+
 /// Integration-test stub dispatcher. The harness never exercises
-/// embedding quality and we don't want to load a real BGE model per
-/// test binary.
+/// embedding quality and must not reach a billed endpoint per test
+/// binary.
 struct TestStubDispatcher;
 impl Dispatcher for TestStubDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -82,10 +84,10 @@ pub struct Server {
     pub joiners: Vec<Option<ShardJoiner>>,
     /// Mandatory-auth handle for tests: the API-key store the data plane
     /// resolves credentials against. Tests mint keys via [`Server::mint`].
-    pub auth_store: Arc<crate::auth::AuthStore>,
-    /// A pre-minted FULL-permission token (raw secret bytes) for a default
-    /// `(namespace="test", space=default_space)`. Most tests just present
-    /// this; multi-space tests call [`Server::mint`] for more.
+    pub auth_store: Arc<brain_server::network::auth::AuthStore>,
+    /// A pre-minted token (raw secret bytes) carrying `FULL | RESOLVE` for a
+    /// default `(namespace="test", space=default_space)`. Most tests just
+    /// present this; multi-space tests call [`Server::mint`] for more.
     pub token: Vec<u8>,
     /// The space_id bound to [`Server::token`].
     pub default_space: [u8; 16],
@@ -120,7 +122,7 @@ impl Server {
         self.auth_store
             .mint(
                 [0u8; 16],
-                [0u8; 16],
+                HARNESS_USER,
                 namespace.to_string(),
                 space,
                 permissions,
@@ -129,6 +131,7 @@ impl Server {
             )
             .expect("mint test key")
             .secret_bytes
+            .to_vec()
     }
 }
 
@@ -168,6 +171,30 @@ pub async fn start_in(data_dir: &Path, n_shards: usize) -> Server {
     .await
 }
 
+/// Boot one shard on this deployment's **real** key material: a keystore and a
+/// destruction-log replica under `data_dir`, opened the way `[keystore]` opens
+/// them in production.
+///
+/// The other harness entry points attach the in-process fixture sources, which
+/// prove nothing about key handling. This one proves the whole chain a write
+/// depends on: config → `shard::keys::open` → the `NamespaceKeySources`
+/// factory → the namespace store's attached key sources → a sealed mention.
+pub async fn start_with_real_keystore(data_dir: &Path) -> Server {
+    let keystore_cfg = brain_server::config::KeystoreConfig {
+        dir: Some(data_dir.join("keystore")),
+        replica_dir: Some(data_dir.join("destruction-log")),
+        signing_seed: None,
+    };
+    let sources = Arc::new(
+        brain_server::shard::keys::open(&keystore_cfg, data_dir, None)
+            .expect("the deployment's key material opens"),
+    );
+    start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
+        ShardSpawnConfig::new(dd, stub_dispatcher()).with_key_sources(sources.clone())
+    })
+    .await
+}
+
 /// Boot a single shard with the FULL extraction pipeline live: a real
 /// embedding dispatcher plus the pattern + classifier (GLiNER) + LLM extractor
 /// tiers enabled, with the OpenAI key ferried into the LLM tier. Rerank is left
@@ -175,22 +202,74 @@ pub async fn start_in(data_dir: &Path, n_shards: usize) -> Server {
 /// auto-discovered from the XDG model dir at shard spawn. Used by the
 /// write-extraction-accuracy corpus test, which needs every tier running to
 /// exercise real entity/statement/relation extraction.
+/// Boot the full pipeline, optionally with a provider credential registered
+/// for one namespace.
+///
+/// A deployment holds no provider key of its own, so a test that wants the
+/// model-backed stages to run registers one the way a tenant would:
+/// `provider_key` is `(namespace, provider, model, api_key)`.
 pub async fn start_full_pipeline_in(
     data_dir: &Path,
     dispatcher: Arc<dyn Dispatcher>,
-    api_key: Option<String>,
+    provider_key: Option<(String, String, String, String)>,
 ) -> Server {
-    start_in_with(data_dir, 1, move |dd| {
-        let mut cfg = ShardSpawnConfig::new(dd, dispatcher.clone());
-        cfg.llm = LlmSpawnConfig {
-            extractor_max_tokens: None,
-            api_key: api_key.clone(),
-            model: None,
-            // Static mode: these harnesses exercise the single-key path.
-            broker: None,
+    let ring = Arc::new(brain_crypto::load_or_create(data_dir).expect("sealing key"));
+
+    if let Some((namespace, provider, model, api_key)) = provider_key {
+        // A tenant's provider key lives in that tenant's own directory on the
+        // shard that holds it, so registering one before the shard boots
+        // means naming the namespace to that shard's registry first. Every
+        // handle opened here is closed again before the shard opens the same
+        // files: redb refuses a second open.
+        let shard_root = data_dir.join("0");
+        brain_storage::ensure_dirs(&shard_root).expect("the shard directories");
+        let setup = brain_server::shard::credential_resolver::ShardCredentials::new(ring.clone());
+        let shard = Arc::new(
+            brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
+                .expect("the shard store"),
+        );
+        let id = {
+            let wtxn = shard.write_txn().expect("a write transaction");
+            let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, &namespace, 0)
+                .expect("intern the namespace");
+            wtxn.commit().expect("commit");
+            id
         };
-        cfg.rerank = RerankSpawnConfig { enabled: false };
-        cfg
+        let catalog = brain_storage::NamespaceCatalog::reconcile(
+            &shard_root,
+            &[(id.raw(), namespace.clone())],
+        )
+        .expect("reconcile shard catalog");
+        setup
+            .open_for_shard(shard, catalog)
+            .put(
+                brain_metadata::tables::scope::DeclScope::base(&namespace),
+                brain_metadata::llm_credential::CredentialWrite {
+                    purpose: brain_metadata::tables::llm_credential::CredentialPurpose::Chat,
+                    kind: brain_metadata::tables::llm_credential::ProviderKind::from_wire_name(
+                        &provider,
+                    )
+                    .expect("a dialect this build serves"),
+                    provider: &provider,
+                    base_url: "https://api.openai.com/v1",
+                    model: &model,
+                    api_key: &api_key,
+                },
+                0,
+            )
+            .expect("register credential");
+    }
+
+    let credentials =
+        Arc::new(brain_server::shard::credential_resolver::ShardCredentials::new(ring));
+    start_in_with(data_dir, 1, move |dd| {
+        ShardSpawnConfig::new(dd, dispatcher.clone())
+            .with_llm(LlmSpawnConfig {
+                extractor_max_tokens: None,
+                model: None,
+                credentials: Some(credentials.clone()),
+            })
+            .with_rerank(RerankSpawnConfig { enabled: false })
     })
     .await
 }
@@ -199,10 +278,39 @@ async fn start_in_with<F>(data_dir: &Path, n_shards: usize, mk_cfg: F) -> Server
 where
     F: Fn(&Path) -> ShardSpawnConfig,
 {
+    start_in_with_keys(data_dir, n_shards, None, mk_cfg).await
+}
+
+async fn start_in_with_keys<F>(
+    data_dir: &Path,
+    n_shards: usize,
+    keys: Option<Arc<brain_server::shard::keys::KeystoreKeySources>>,
+    mk_cfg: F,
+) -> Server
+where
+    F: Fn(&Path) -> ShardSpawnConfig,
+{
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for shard_id in 0..n_shards {
-        let cfg = mk_cfg(data_dir);
+        let mut cfg = mk_cfg(data_dir);
+        // A shard with no key material provisions no space and admits no
+        // write, which is what a deployment with no `[keystore]` is. These
+        // tests exercise the wire, dispatch, storage and recall paths, so they
+        // need writes to land — and a test that needs one has to supply
+        // something rather than have the engine invent a key.
+        //
+        // The fixture sources hold their material in process, so nothing here
+        // proves anything about key handling: a destruction is not a
+        // destruction record, and every namespace shares one tag key, so this
+        // harness proves nothing about cross-namespace tag isolation either.
+        // A test that wants to prove the keyless refusal builds its own
+        // `ShardSpawnConfig` and leaves `key_sources` unset.
+        if !cfg.has_key_sources() {
+            cfg = cfg.with_key_sources(std::sync::Arc::new(
+                brain_planner::executor::context::FixtureKeySources,
+            ));
+        }
         let (h, j) = spawn_shard(shard_id as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(Some(j));
@@ -211,17 +319,23 @@ where
     let routing = Arc::new(arc_swap::ArcSwap::from_pointee(
         RoutingTable::new(n_shards as u16, std::collections::HashMap::new()).unwrap(),
     ));
-    let request_metrics = Arc::new(crate::metrics::request::RequestMetrics::new());
+    let request_metrics = Arc::new(brain_server::metrics::request::RequestMetrics::new());
 
     let auth_store_path = data_dir.join("api_keys.redb");
-    let auth_store =
-        Arc::new(crate::auth::AuthStore::open(&auth_store_path).expect("open auth store"));
+    let auth_store = Arc::new(
+        brain_server::network::auth::AuthStore::open(&auth_store_path).expect("open auth store"),
+    );
     // Mandatory auth: mint a default FULL-permission key so tests can
     // connect. The default key is bound to a real namespace ("test") — an
     // authenticated caller with no namespace is now rejected fail-closed at
     // dispatch (no SYSTEM fallback for user data), so the harness key must
     // carry one. Namespace-scoped tests mint their own keys via
     // `Server::mint` for other tenants.
+    //
+    // `RESOLVE` is granted on top of `FULL`, which deliberately excludes it:
+    // the four operations that move a claim's currency — resolve_conflict,
+    // retract, retroactive invalidation and re-tier — are in no bundle, so a
+    // key carrying only `FULL` is refused them.
     let default_space = *uuid::Uuid::now_v7().as_bytes();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -230,15 +344,16 @@ where
     let token = auth_store
         .mint(
             [0u8; 16],
-            [0u8; 16],
+            HARNESS_USER,
             "test".to_string(),
             default_space,
-            brain_metadata::api_keys::bits::FULL,
+            brain_metadata::api_keys::bits::FULL | brain_metadata::api_keys::bits::RESOLVE,
             Vec::new(),
             now,
         )
         .expect("mint default test key")
-        .secret_bytes;
+        .secret_bytes
+        .to_vec();
     let topology = Topology {
         shards: shards.clone(),
         routing,
@@ -271,6 +386,7 @@ where
         Arc::new(config::Config::for_tests()),
         request_metrics,
         auth_store.clone(),
+        keys,
     ));
     let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), admin_state, signal);
     let bound_admin = admin.bind().await.expect("bind admin");

@@ -1,0 +1,459 @@
+//! Contiguous vector frames — the unit a space's vectors are stored and
+//! scored in.
+//!
+//! A frame carries many rows' vectors in one run of bytes under one seal, so
+//! a scan of a space opens one frame per [`FRAME_MAX_ROWS`] rows rather than
+//! one seal per row, and scores out of a single buffer rather than out of one
+//! owned allocation per row.
+//!
+//! ## What a frame guarantees
+//!
+//! **Every row in one frame is under one key.** A frame is written for one
+//! space and either one subject or the space payload key. Destroying a subject's
+//! key makes every row in that subject's frames unreadable. Space-sealed rows
+//! have no subject. [`pipeline::FrameAppender`] keeps these key domains apart;
+//! [`encode_body`] cannot check ownership itself.
+//!
+//! **Row ids live inside the sealed body.** Reordering rows within a frame,
+//! or substituting one frame's body for another's, changes bytes the seal
+//! covers. The row id a scan reports is therefore the id the writer sealed.
+//! [`pipeline::FrameBinding`] authenticates segment, frame index, and payload
+//! class; [`pipeline::open_frame`] derives the position from the destination.
+//!
+//! ## What this module does not do
+//!
+//! It does not seal. [`encode_body`] returns the plaintext a caller seals and
+//! [`decode_body`] / [`score_body`] take the plaintext a caller opened, so the
+//! layout is decided here and the key schedule stays with the keystore.
+
+use brain_core::VECTOR_DIM;
+
+pub mod backpressure;
+pub mod compact;
+pub mod format;
+pub mod grouping;
+pub mod pipeline;
+pub mod rebuild;
+pub mod rehydrate;
+pub mod segment;
+pub mod snapshot_set;
+pub mod writer;
+
+pub use segment::{SegmentError, SegmentFrame, VectorSegment};
+
+/// Bytes one vector occupies inside a frame body.
+pub const VECTOR_BYTES: usize = VECTOR_DIM.saturating_mul(core::mem::size_of::<f32>());
+
+/// Bytes one row id occupies inside a frame body.
+pub const ROW_ID_BYTES: usize = core::mem::size_of::<u128>();
+
+/// Bytes a frame body spends before its first row id.
+pub const BODY_PREFIX_BYTES: usize = core::mem::size_of::<u16>();
+
+/// Rows one frame holds at most.
+///
+/// At `VECTOR_DIM` of 1024 this is a body just over one mebibyte, which is
+/// one sequential read and one seal for 256 rows. A writer that fills a frame
+/// opens the next one; a writer with fewer rows than this seals a short frame
+/// rather than padding, so a space holding one row costs one row.
+pub const FRAME_MAX_ROWS: usize = 256;
+
+/// Bytes the framing spends around one sealed body: the nonce, the sealed
+/// length, and the authentication tag the sealer appends.
+pub const FRAME_NONCE_BYTES: usize = 24;
+/// Length prefix width for a sealed body.
+pub const FRAME_LEN_BYTES: usize = core::mem::size_of::<u32>();
+
+/// A frame body that did not parse, or a writer that asked for one that
+/// cannot be represented.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FrameError {
+    /// The body is shorter than its own row count requires.
+    #[error("frame body is {found} bytes; {rows} rows need {needed}")]
+    Truncated {
+        /// Bytes present.
+        found: usize,
+        /// Rows the body's header claims.
+        rows: usize,
+        /// Bytes those rows require.
+        needed: usize,
+    },
+
+    /// The body does not even carry its row count.
+    #[error("frame body is {0} bytes and carries no row count")]
+    NoHeader(usize),
+
+    /// A writer asked for more rows than a frame holds.
+    #[error("a frame holds fewer rows than the {0} offered")]
+    TooManyRows(usize),
+
+    /// A sealed body cannot fit in its length prefix.
+    #[error("sealed frame has {found} bytes; the length prefix holds at most {maximum}")]
+    SealedTooLarge { found: usize, maximum: u32 },
+
+    /// The framing around a sealed body does not parse.
+    #[error("frame at offset {offset} claims {claimed} sealed bytes; {available} remain")]
+    FramingTruncated {
+        /// Offset the frame starts at.
+        offset: usize,
+        /// Sealed length the framing claims.
+        claimed: usize,
+        /// Bytes left in the segment after the framing.
+        available: usize,
+    },
+}
+
+/// Bytes a body of `rows` rows occupies, saturated at `usize::MAX`.
+#[must_use]
+pub const fn body_bytes(rows: usize) -> usize {
+    BODY_PREFIX_BYTES.saturating_add(rows.saturating_mul(ROW_ID_BYTES.saturating_add(VECTOR_BYTES)))
+}
+
+/// Lay out `rows` as one frame body, ready to seal.
+///
+/// The body is `[row count u16][row id u128 × n][vector f32 × 1024 × n]`, all
+/// little-endian: every id precedes every vector, so a scan reads the ids
+/// once and then walks one unbroken run of vectors.
+///
+/// # Errors
+/// [`FrameError::TooManyRows`] when more than [`FRAME_MAX_ROWS`] are offered.
+pub fn encode_body(rows: &[(u128, [f32; VECTOR_DIM])]) -> Result<Vec<u8>, FrameError> {
+    if rows.len() > FRAME_MAX_ROWS {
+        return Err(FrameError::TooManyRows(rows.len()));
+    }
+    let row_count = u16::try_from(rows.len()).map_err(|_| FrameError::TooManyRows(rows.len()))?;
+    let mut out = Vec::with_capacity(body_bytes(rows.len()));
+    out.extend_from_slice(&row_count.to_le_bytes());
+    for (id, _) in rows {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    for (_, vector) in rows {
+        for lane in vector {
+            out.extend_from_slice(&lane.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
+/// Rows a body claims, and where its vector run starts.
+fn parse_header(body: &[u8]) -> Result<(usize, usize), FrameError> {
+    if body.len() < BODY_PREFIX_BYTES {
+        return Err(FrameError::NoHeader(body.len()));
+    }
+    let rows = usize::from(u16::from_le_bytes([body[0], body[1]]));
+    let needed = body_bytes(rows);
+    if body.len() < needed {
+        return Err(FrameError::Truncated {
+            found: body.len(),
+            rows,
+            needed,
+        });
+    }
+    Ok((
+        rows,
+        BODY_PREFIX_BYTES.saturating_add(rows.saturating_mul(ROW_ID_BYTES)),
+    ))
+}
+
+/// The row ids a body carries, in stored order.
+///
+/// # Errors
+/// [`FrameError::NoHeader`] or [`FrameError::Truncated`] when the body is
+/// shorter than its own header requires.
+pub fn row_ids(body: &[u8]) -> Result<Vec<u128>, FrameError> {
+    let (rows, _) = parse_header(body)?;
+    let mut out = Vec::with_capacity(rows);
+    for index in 0..rows {
+        let at = BODY_PREFIX_BYTES.saturating_add(index.saturating_mul(ROW_ID_BYTES));
+        let mut raw = [0u8; ROW_ID_BYTES];
+        raw.copy_from_slice(&body[at..at.saturating_add(ROW_ID_BYTES)]);
+        out.push(u128::from_le_bytes(raw));
+    }
+    Ok(out)
+}
+
+/// Every row in a body, materialised.
+///
+/// Callers that only need scores use [`score_body`], which reads the same
+/// bytes without building one array per row.
+///
+/// # Errors
+/// [`FrameError::NoHeader`] or [`FrameError::Truncated`] when the body is
+/// shorter than its own header requires.
+pub fn decode_body(body: &[u8]) -> Result<Vec<(u128, [f32; VECTOR_DIM])>, FrameError> {
+    let ids = row_ids(body)?;
+    let (_, vectors_at) = parse_header(body)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for (index, id) in ids.into_iter().enumerate() {
+        let at = vectors_at.saturating_add(index.saturating_mul(VECTOR_BYTES));
+        let mut vector = [0f32; VECTOR_DIM];
+        for (lane, slot) in body[at..at.saturating_add(VECTOR_BYTES)]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(vector.iter_mut())
+        {
+            *slot = f32::from_le_bytes(*lane);
+        }
+        out.push((id, vector));
+    }
+    Ok(out)
+}
+
+/// Dot-product every row in a body against `query`, in stored order.
+///
+/// Reads the body's vector run in place: no row is copied into an array of
+/// its own, and the ids come back paired with their score so a caller ranks
+/// without a second pass over the bytes.
+///
+/// The score is the dot product, which is cosine similarity exactly when both
+/// sides are L2-normalised — every vector the dispatcher returns is, and a
+/// caller passing an unnormalised query gets an unnormalised score.
+///
+/// # Errors
+/// [`FrameError::NoHeader`] or [`FrameError::Truncated`] when the body is
+/// shorter than its own header requires.
+pub fn score_body(body: &[u8], query: &[f32; VECTOR_DIM]) -> Result<Vec<(u128, f32)>, FrameError> {
+    let ids = row_ids(body)?;
+    let (_, vectors_at) = parse_header(body)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for (index, id) in ids.into_iter().enumerate() {
+        let at = vectors_at.saturating_add(index.saturating_mul(VECTOR_BYTES));
+        let mut sum = 0f32;
+        for (lane, q) in body[at..at.saturating_add(VECTOR_BYTES)]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(query.iter())
+        {
+            sum += f32::from_le_bytes(*lane) * q;
+        }
+        out.push((id, sum));
+    }
+    Ok(out)
+}
+
+/// Append one sealed body to a segment, with the framing a reader needs to
+/// find the next one.
+///
+/// The frame is `[nonce][sealed length u32][sealed bytes]`. The sealed bytes
+/// include whatever tag the sealer appended, so the length is what was sealed
+/// and not what the body held.
+///
+/// # Errors
+/// [`FrameError::SealedTooLarge`] when the sealed length exceeds `u32::MAX`.
+/// Refusal leaves the segment unchanged.
+pub fn append_frame(
+    segment: &mut Vec<u8>,
+    nonce: &[u8; FRAME_NONCE_BYTES],
+    sealed: &[u8],
+) -> Result<(), FrameError> {
+    let sealed_length = sealed_frame_length(sealed.len())?;
+    segment.extend_from_slice(nonce);
+    segment.extend_from_slice(&sealed_length.to_le_bytes());
+    segment.extend_from_slice(sealed);
+    Ok(())
+}
+
+fn sealed_frame_length(found: usize) -> Result<u32, FrameError> {
+    u32::try_from(found).map_err(|_| FrameError::SealedTooLarge {
+        found,
+        maximum: u32::MAX,
+    })
+}
+
+/// One frame read out of a segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedFrame<'a> {
+    /// The nonce this frame was sealed under.
+    pub nonce: [u8; FRAME_NONCE_BYTES],
+    /// The sealed bytes, tag included.
+    pub sealed: &'a [u8],
+    /// Offset the next frame starts at.
+    pub next: usize,
+}
+
+/// Read the frame starting at `offset`.
+///
+/// # Errors
+/// [`FrameError::FramingTruncated`] when the segment ends inside the frame
+/// or the frame's offsets cannot be represented.
+pub fn read_frame(segment: &[u8], offset: usize) -> Result<SealedFrame<'_>, FrameError> {
+    let truncated_header = || FrameError::FramingTruncated {
+        offset,
+        claimed: 0,
+        available: segment.len().saturating_sub(offset),
+    };
+    let len_at = offset
+        .checked_add(FRAME_NONCE_BYTES)
+        .ok_or_else(truncated_header)?;
+    let header_end = len_at
+        .checked_add(FRAME_LEN_BYTES)
+        .ok_or_else(truncated_header)?;
+    if segment.len() < header_end {
+        return Err(truncated_header());
+    }
+    let mut nonce = [0u8; FRAME_NONCE_BYTES];
+    nonce.copy_from_slice(&segment[offset..len_at]);
+    let mut sealed_length = [0u8; FRAME_LEN_BYTES];
+    sealed_length.copy_from_slice(&segment[len_at..header_end]);
+    let claimed = u32::from_le_bytes(sealed_length) as usize;
+    let available = segment.len().saturating_sub(header_end);
+    let truncated_payload = || FrameError::FramingTruncated {
+        offset,
+        claimed,
+        available,
+    };
+    if available < claimed {
+        return Err(truncated_payload());
+    }
+    let next = header_end
+        .checked_add(claimed)
+        .ok_or_else(truncated_payload)?;
+    Ok(SealedFrame {
+        nonce,
+        sealed: &segment[header_end..next],
+        next,
+    })
+}
+
+/// The published watermark of a space's active segment.
+///
+/// Segments below `sequence` are closed and published in full. The active
+/// segment's counters advance only after each frame is sealed and synced.
+/// Segments append in arrival order, including backdated and restored rows.
+///
+/// Retiring a closed segment leaves this tip unchanged. An unreferenced active
+/// replacement published before a pointer commit remains until a later
+/// reclamation pass produces a replacement at a higher sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PartialOrd, Ord)]
+pub struct Tip {
+    /// The segment the next append extends.
+    pub sequence: u64,
+    /// Published frames in that segment.
+    pub frames: u64,
+    /// Rows those frames hold.
+    pub rows: u64,
+}
+
+/// Bytes a tip occupies on disk.
+pub const TIP_BYTES: usize = 24;
+
+impl Tip {
+    /// The tip of a space that holds nothing.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            sequence: 0,
+            frames: 0,
+            rows: 0,
+        }
+    }
+
+    /// Whether the active segment holds no published rows.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.rows == 0
+    }
+
+    /// This tip's durable form.
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; TIP_BYTES] {
+        let mut out = [0u8; TIP_BYTES];
+        out[..8].copy_from_slice(&self.sequence.to_le_bytes());
+        out[8..16].copy_from_slice(&self.frames.to_le_bytes());
+        out[16..].copy_from_slice(&self.rows.to_le_bytes());
+        out
+    }
+
+    /// Read a tip written by [`Self::to_bytes`].
+    #[must_use]
+    pub fn from_bytes(raw: [u8; TIP_BYTES]) -> Self {
+        let mut sequence = [0u8; 8];
+        let mut frames = [0u8; 8];
+        let mut rows = [0u8; 8];
+        sequence.copy_from_slice(&raw[..8]);
+        frames.copy_from_slice(&raw[8..16]);
+        rows.copy_from_slice(&raw[16..]);
+        Self {
+            sequence: u64::from_le_bytes(sequence),
+            frames: u64::from_le_bytes(frames),
+            rows: u64::from_le_bytes(rows),
+        }
+    }
+
+    /// Record one sealed frame of `rows` rows in the active segment.
+    #[must_use]
+    pub const fn appended(self, rows: u64) -> Self {
+        Self {
+            sequence: self.sequence,
+            frames: self.frames.saturating_add(1),
+            rows: self.rows.saturating_add(rows),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    include!("tests.rs");
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn sealed_lengths_above_the_prefix_limit_are_refused() {
+        let maximum = u32::MAX as usize;
+        assert_eq!(sealed_frame_length(0), Ok(0));
+        assert_eq!(sealed_frame_length(maximum), Ok(u32::MAX));
+        for found in [maximum.checked_add(1).unwrap(), usize::MAX] {
+            assert_eq!(
+                sealed_frame_length(found),
+                Err(FrameError::SealedTooLarge {
+                    found,
+                    maximum: u32::MAX
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn appending_empty_and_nonempty_frames_returns_their_exact_bytes() {
+        let nonce = [7; FRAME_NONCE_BYTES];
+        let mut segment = vec![9];
+        assert_eq!(append_frame(&mut segment, &nonce, b""), Ok(()));
+        assert_eq!(append_frame(&mut segment, &nonce, b"sealed"), Ok(()));
+
+        let mut expected = vec![9];
+        expected.extend_from_slice(&nonce);
+        expected.extend_from_slice(&0u32.to_le_bytes());
+        expected.extend_from_slice(&nonce);
+        expected.extend_from_slice(&6u32.to_le_bytes());
+        expected.extend_from_slice(b"sealed");
+        assert_eq!(segment, expected);
+
+        let empty = read_frame(&segment, 1).unwrap();
+        assert_eq!(empty.nonce, nonce);
+        assert_eq!(empty.sealed, b"");
+        let sealed = read_frame(&segment, empty.next).unwrap();
+        assert_eq!(sealed.nonce, nonce);
+        assert_eq!(sealed.sealed, b"sealed");
+        assert_eq!(sealed.next, segment.len());
+    }
+
+    #[test]
+    fn offsets_near_usize_max_are_refused_without_indexing_the_segment() {
+        let segment = [0; 64];
+        for offset in [
+            usize::MAX,
+            usize::MAX.saturating_sub(FRAME_NONCE_BYTES),
+            usize::MAX.saturating_sub(FRAME_NONCE_BYTES.saturating_add(FRAME_LEN_BYTES)),
+        ] {
+            assert_eq!(
+                read_frame(&segment, offset),
+                Err(FrameError::FramingTruncated {
+                    offset,
+                    claimed: 0,
+                    available: 0
+                }),
+            );
+        }
+    }
+}

@@ -4,39 +4,405 @@
 //! - [`EncodePayload`] — insert memory + text + idempotency + fingerprint + edges
 //! - [`ForgetPayload`] — tombstone (clear ACTIVE + stamp tombstoned_at),
 //!   drop timeline + dedup fingerprint; hard mode also sets HARD_FORGOTTEN
-//!   and purges text + artifact + vector (converges with the live apply)
-//! - [`UpdateSaliencePayload`] — batched salience writes
+//!   and purges text + artifacts and removes the vector pointer
 //! - [`UpdateKindPayload`] — change a memory's kind
-//! - [`UpdateSessionPayload`] — change a memory's session_id
-//! - [`MigrateEmbeddingPayload`] — swap the embedding fingerprint (re-encode)
+//! - [`UpdateSessionPayload`] — change a memory's session_id and refile its
+//!   timeline entry under the new session
 //!
 //! Every helper opens its own write txn, applies, calls
 //! `MetadataDb::bump_next_lsn_in_txn`, then commits.
+//!
+//! ENCODE copies sealed text and opens its WAL embedding to append a sealed frame.
+//! Each vector produces one frame and a pointer committed with its memory row.
+//! Destroyed subject or space keys skip the vector and pointer; the replayed row
+//! then has no vector. The artifact bundle also requires a live key and is skipped
+//! when that key is gone. Existing sealed frame bytes remain until compaction.
+//!
+//! ## The tenant wall on a replayed mutation
+//!
+//! A FORGET or a RESTORE names a memory by a global id, and the record
+//! carries the `(namespace, space)` scope the write ran under. Replay
+//! retires or re-activates only a memory that same scope owns: a record
+//! naming another tenant's row leaves it exactly as its owner left it, and
+//! one naming no row writes nothing. Both are refusals the write path had
+//! already made, so replay reproducing them is a skip — one warning, and
+//! the boot completes.
 
+use brain_protocol::envelope::response::{EncodeStageArtifact, EncodeStageRecord};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{
-    EncodePayload, ForgetMode, ForgetPayload, MigrateEmbeddingPayload, RestorePayload,
-    SalienceUpdate, UpdateKindPayload, UpdateSaliencePayload, UpdateSessionPayload,
+    EncodePayload, ForgetMode, ForgetPayload, RestorePayload, UpdateKindPayload,
+    UpdateSessionPayload,
 };
 use redb::ReadableTable;
 
+#[cfg(target_os = "linux")]
+use {
+    crate::{
+        insert_space_encode_receipt, PublishedSpaceRecords, SpaceEncodeReceipt,
+        SpaceEncodeReceiptInsert, SpacePlacement,
+    },
+    brain_core::NamespaceId,
+    brain_storage::{wal::payload::SpaceEncodePayload, wal::Lsn, PinnedSpaceGeneration},
+};
+
 use crate::db::MetadataDb;
 use crate::tables::edge::{self, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE};
+use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::fingerprint::{
-    content_hash as fp_content_hash, fingerprint_key, FingerprintEntry, FINGERPRINTS_TABLE,
+    ensure_dedup_mac, fingerprint_key, FingerprintEntry, FINGERPRINTS_TABLE,
 };
 use crate::tables::idempotency::{response_kind, IdempotencyEntry, IDEMPOTENCY_TABLE};
 use crate::tables::memory::{
-    flags, memory_kind_to_u8, space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE,
-    MEMORIES_TABLE,
+    flags, memory_kind_to_u8, memory_scope_index_put, space_timeline_key, MemoryMetadata,
+    MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
 };
 use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
-use crate::tables::model_fingerprint::{ModelInfo, MODEL_FINGERPRINTS_TABLE};
+use crate::tables::memory_payload::{
+    MemoryKeying, MemoryPayload, MemoryPayloadClass, MemoryPayloadError,
+};
+use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
 use crate::tables::text::TEXTS_TABLE;
+use crate::tables::vector_pointer::memory_vector_pointer_remove;
 
-use super::{edge_payload_to_data, transient};
+use super::{edge_payload_to_data, names_another_tenants_row, transient};
+
+#[derive(Clone, Copy)]
+enum EncodeTarget<'a> {
+    Shard(&'a brain_storage::layout::SpacePaths),
+    #[cfg(target_os = "linux")]
+    Published(&'a PinnedSpaceGeneration, &'a dyn SubjectDataKeys),
+}
+
+impl<'a> EncodeTarget<'a> {
+    fn requires_live_keys(self) -> bool {
+        match self {
+            Self::Shard(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::Published(..) => true,
+        }
+    }
+
+    fn payload_keys(self, db: &'a MetadataDb) -> Option<&'a dyn SubjectDataKeys> {
+        match self {
+            Self::Shard(_) => db.subject_keys(),
+            #[cfg(target_os = "linux")]
+            Self::Published(_, keys) => Some(keys),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The producer's half: sealing a WAL ENCODE record's payloads.
+// ---------------------------------------------------------------------------
+
+/// The sealed text and embedding one WAL record carries.
+///
+/// Built before ENCODE appends the record, so the log holds no plaintext text
+/// or embedding. Replay copies the text seal and opens the vector to seal a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedMemoryPayloads {
+    /// The sealed text, as [`encode_sealed_payload`] renders it.
+    pub sealed_text: Vec<u8>,
+    /// Byte length of the plaintext behind `sealed_text`.
+    pub text_len: u32,
+    /// The sealed embedding. Empty when the write excluded the vector, which
+    /// only ENCODE's optional-include mode does.
+    pub sealed_vector: Vec<u8>,
+    /// Element count behind `sealed_vector`; `0` when it is empty.
+    pub vector_dims: u16,
+}
+
+/// A memory's embedding in the plaintext shape the WAL seals: a flat
+/// little-endian `f32` run.
+///
+/// One function, so the producer and replay cannot disagree about the
+/// encoding of the bytes under one seal.
+#[must_use]
+pub fn vector_to_plaintext(vector: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vector.len() * 4);
+    for value in vector {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+/// A WAL payload and the scope its producer sealed it under.
+///
+/// The scope remains readable when authentication refuses a relocated payload.
+/// It must agree with the replayed record before any payload is reconstructed.
+/// The ciphertext also authenticates this scope through its associated data.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct ScopedWalPayload {
+    namespace_id: u32,
+    space_id_bytes: [u8; 16],
+    payload: MemoryPayload,
+}
+
+/// A sealed payload and its sealing scope as the WAL carries them.
+///
+/// The WAL layer treats these bytes as opaque and links no cryptographic
+/// implementation; this is the one place that renders them, so the producer
+/// and replay share an encoding by construction rather than by convention.
+#[must_use]
+pub fn encode_sealed_payload(scope: RowScope, payload: &MemoryPayload) -> Vec<u8> {
+    let stored = ScopedWalPayload {
+        namespace_id: scope.namespace_id,
+        space_id_bytes: scope.space_id_bytes,
+        payload: payload.clone(),
+    };
+    rkyv::to_bytes::<rkyv::rancor::Error>(&stored)
+        .expect("ScopedWalPayload is rkyv-serializable")
+        .into_vec()
+}
+
+/// The sealed payload a WAL record carries.
+///
+/// # Errors
+/// [`MemoryPayloadError::Unreadable`] when the bytes are not a scoped WAL payload
+/// — which, inside a CRC-checked WAL record, is corruption and not a wrong
+/// key.
+pub fn decode_sealed_payload(bytes: &[u8]) -> Result<MemoryPayload, MemoryPayloadError> {
+    Ok(decode_scoped_wal_payload(bytes)?.payload)
+}
+
+fn decode_scoped_wal_payload(bytes: &[u8]) -> Result<ScopedWalPayload, MemoryPayloadError> {
+    let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    buf.extend_from_slice(bytes);
+    rkyv::from_bytes::<ScopedWalPayload, rkyv::rancor::Error>(&buf)
+        .map_err(|_| MemoryPayloadError::Unreadable)
+}
+
+/// Refuse another scope's payload before copying or opening it for reconstruction.
+fn decode_payload_in_scope(
+    bytes: &[u8],
+    scope: RowScope,
+) -> Result<MemoryPayload, MetadataSinkError> {
+    let stored = decode_scoped_wal_payload(bytes)
+        .map_err(|e| MetadataSinkError::Corruption(format!("sealed WAL payload: {e}")))?;
+    if stored.namespace_id != scope.namespace_id || stored.space_id_bytes != scope.space_id_bytes {
+        return Err(MetadataSinkError::ScopeMismatch(format!(
+            "payload sealed for namespace {} space {:02x?}; \
+             replay names namespace {} space {:02x?}",
+            stored.namespace_id, stored.space_id_bytes, scope.namespace_id, scope.space_id_bytes,
+        )));
+    }
+    Ok(stored.payload)
+}
+
+/// The keying a memory's payloads seal under, before the memory row exists.
+///
+/// [`MemoryKeying::of_row`] is the one place the associated data is rendered,
+/// and it reads exactly four things off a row: the namespace, the space, the
+/// memory id and the subject column. So the row this builds carries those
+/// four and leaves everything else at a placeholder — the timestamps are
+/// deliberately outside the binding, and nothing else reaches it.
+///
+/// It exists because the encode path seals BEFORE it writes the row, and the
+/// seal must bind the row the write is about to commit. A second rendering of
+/// the binding here instead would be a second place for it to drift.
+fn keying_before_the_row(
+    scope: RowScope,
+    memory_id: brain_core::MemoryId,
+    subject: Option<crate::tables::memory::MemorySubject>,
+) -> Result<MemoryKeying, MemoryPayloadError> {
+    let row = MemoryMetadata::new_active(
+        memory_id,
+        brain_core::NamespaceId::from(scope.namespace_id),
+        brain_core::SpaceId::from(scope.space_id_bytes),
+        brain_core::SessionId(0),
+        memory_id.slot(),
+        memory_id.version(),
+        subject,
+        brain_core::TrustTier::Asserted,
+        brain_core::MemoryKind::Episodic,
+        [0u8; 16],
+        0.0,
+        0,
+        0,
+    );
+    MemoryKeying::of_row(scope, &row)
+}
+
+/// Seal one ENCODE's text and embedding for the WAL record that is about to
+/// carry them.
+///
+/// The seal happens at the producer and not in the log, because the log sits
+/// above the subject key: a plaintext payload there would outlive the
+/// destruction of the key every other copy is protected by. The key is the one
+/// the row's subject column names — a subject's data key, or the space-level
+/// payload key for a memory that names no contributing end user.
+///
+/// # Errors
+/// [`MemoryPayloadError::NoSubjectKey`] when the named subject's key is
+/// absent or destroyed; [`MemoryPayloadError::NoSpaceKey`] when the memory
+/// names no subject and the space-level payload key is absent or purged. A
+/// record that cannot be sealed is not appended: §9a refuses a guarantee it
+/// cannot honour, and the write side of that rule is the same.
+pub fn seal_encode_payloads(
+    keys: Option<&dyn SubjectDataKeys>,
+    scope: RowScope,
+    memory_id: brain_core::MemoryId,
+    subject: Option<crate::tables::memory::MemorySubject>,
+    text: &str,
+    vector: &[f32],
+) -> Result<SealedMemoryPayloads, MemoryPayloadError> {
+    let keying = keying_before_the_row(scope, memory_id, subject)?;
+    let sealed_text = encode_sealed_payload(
+        scope,
+        &crate::tables::memory_payload::seal(
+            keys,
+            &keying,
+            MemoryPayloadClass::Text,
+            text.as_bytes(),
+        )?,
+    );
+    let (sealed_vector, vector_dims) = if vector.is_empty() {
+        (Vec::new(), 0u16)
+    } else {
+        let sealed = encode_sealed_payload(
+            scope,
+            &crate::tables::memory_payload::seal(
+                keys,
+                &keying,
+                MemoryPayloadClass::Vector,
+                &vector_to_plaintext(vector),
+            )?,
+        );
+        (
+            sealed,
+            u16::try_from(vector.len()).map_err(|_| MemoryPayloadError::Unreadable)?,
+        )
+    };
+    Ok(SealedMemoryPayloads {
+        sealed_text,
+        text_len: u32::try_from(text.len()).unwrap_or(u32::MAX),
+        sealed_vector,
+        vector_dims,
+    })
+}
+
+/// Copy the original WAL text seal after checking its subject variant.
+fn copy_encode_text(
+    wtxn: &redb::WriteTransaction,
+    memory_id: brain_core::MemoryId,
+    record_names_a_subject: bool,
+    payload: MemoryPayload,
+) -> Result<(), MetadataSinkError> {
+    if matches!(payload, MemoryPayload::Subject(_)) != record_names_a_subject {
+        return Err(MetadataSinkError::Corruption(
+            "sealed ENCODE text does not match the record's subject".into(),
+        ));
+    }
+    wtxn.open_table(TEXTS_TABLE)
+        .map_err(transient)?
+        .insert(&memory_id.to_be_bytes(), payload)
+        .map_err(transient)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+impl PublishedSpaceRecords {
+    /// Commit a synced ENCODE record on its exact space generation. The
+    /// blocking owner retains the paired engine, lifecycle and key custody
+    /// through return. Frames are synced before their pointer, memory row,
+    /// indexes and receipt commit together in redb.
+    pub fn commit_space_encode(
+        &self,
+        db: &MetadataDb,
+        namespace: NamespaceId,
+        active: SpacePlacement,
+        lsn: Lsn,
+        record: &SpaceEncodePayload,
+    ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
+        let keys = db.subject_keys().ok_or_else(|| {
+            MetadataSinkError::ScopeMismatch(
+                "scoped ENCODE requires an attached payload key source".into(),
+            )
+        })?;
+        self.commit_space_encode_with_keys(db, namespace, active, lsn, record, keys)
+    }
+
+    /// Commit using keys held by the admitted operation owner.
+    pub fn commit_space_encode_with_keys(
+        &self,
+        db: &MetadataDb,
+        namespace: NamespaceId,
+        active: SpacePlacement,
+        lsn: Lsn,
+        record: &SpaceEncodePayload,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
+        let identity = self.identity();
+        let body = record
+            .body_for(identity, namespace)
+            .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
+        if !body.edges.is_empty() || !body.response_payload.is_empty() {
+            return Err(MetadataSinkError::Corruption(
+                "scoped ENCODE carries an edge batch or opaque response".into(),
+            ));
+        }
+        if body.deduplicate && body.content_hash.is_none() {
+            return Err(MetadataSinkError::Corruption(
+                "scoped ENCODE is missing its content digest".into(),
+            ));
+        }
+        let receipt = SpaceEncodeReceipt::new(
+            identity,
+            namespace,
+            record.native_request_id(),
+            body.request_hash,
+            body.created_at_unix_nanos,
+            lsn,
+            body.memory_id,
+        )
+        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        let txn = db.write_txn().map_err(transient)?;
+        self.require_encode_owner(db, &txn, namespace, active)?;
+        let row_exists = {
+            let rows = txn.open_table(MEMORIES_TABLE).map_err(transient)?;
+            let existing = rows.get(body.memory_id.to_be_bytes()).map_err(transient)?;
+            if let Some(row) = existing {
+                let row = row.value();
+                if row.memory_id_bytes != body.memory_id.to_be_bytes()
+                    || row.namespace_id != namespace.raw()
+                    || row.space_id_bytes != <[u8; 16]>::from(identity.space())
+                    || row.encoded_at_lsn != lsn.raw()
+                    || row.created_at_unix_nanos != body.created_at_unix_nanos
+                {
+                    return Err(MetadataSinkError::Corruption(
+                        "scoped ENCODE found a conflicting memory row".into(),
+                    ));
+                }
+                true
+            } else {
+                false
+            }
+        };
+        let status = insert_space_encode_receipt(&txn, identity, namespace, &receipt)
+            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        match (status, row_exists) {
+            (SpaceEncodeReceiptInsert::ExactRepeat, true) => return Ok(receipt),
+            (SpaceEncodeReceiptInsert::Inserted, false) => {}
+            _ => {
+                return Err(MetadataSinkError::Corruption(
+                    "scoped ENCODE memory row and committed receipt disagree".into(),
+                ))
+            }
+        }
+        db.apply_new_encode(
+            &txn,
+            lsn.raw(),
+            body.created_at_unix_nanos,
+            body,
+            EncodeTarget::Published(self.generation(), keys),
+        )?;
+        db.bump_next_lsn_in_txn(&txn, lsn.raw())?;
+        txn.commit().map_err(transient)?;
+        Ok(receipt)
+    }
+}
 
 impl MetadataDb {
     pub(super) fn apply_encode(
@@ -45,151 +411,547 @@ impl MetadataDb {
         timestamp_ns: u64,
         p: &EncodePayload,
     ) -> Result<(), MetadataSinkError> {
+        let paths = brain_storage::layout::SpacePaths::at(
+            self.path().parent().expect("metadata has a directory"),
+            p.space_id,
+        );
+        self.apply_encode_with_frames(lsn, timestamp_ns, p, &paths)
+    }
+
+    /// Replay an ENCODE into its row store and its space's vector frames.
+    ///
+    /// An existing memory row skips both the metadata writes and the frame append.
+    /// Each new vector record seals a one-row frame; live writes may group rows
+    /// per frame, and compaction may repack recovered frames. The frame and tip are
+    /// synced before its pointer commits in the same transaction as the memory row.
+    /// A crash after tip publication but before commit may leave an orphan frame.
+    ///
+    /// Missing subject or space keys skip the frame and pointer with a warning.
+    /// The replayed row then has no vector. Key destruction is erasure's guarantee;
+    /// existing sealed frame bytes remain until compaction.
+    ///
+    /// All frame I/O runs inline. Call during synchronous recovery with exclusive
+    /// access to the space's frames; no executor or reactor is required.
+    ///
+    /// ```no_run
+    /// # fn replay(
+    /// #     db: &brain_metadata::MetadataDb,
+    /// #     paths: &brain_storage::NamespacePaths,
+    /// #     payload: &brain_storage::wal::payload::EncodePayload,
+    /// # ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+    /// let space_paths = paths.space(payload.space_id);
+    /// db.apply_encode_with_frames(1, payload.created_at_unix_nanos, payload, &space_paths)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Refuses malformed or unopenable payloads except for missing keys, and
+    /// propagates storage failures. `paths` must belong to the record's space.
+    pub fn apply_encode_with_frames(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &EncodePayload,
+        paths: &brain_storage::layout::SpacePaths,
+    ) -> Result<(), MetadataSinkError> {
+        self.apply_encode_inner(lsn, timestamp_ns, p, paths)
+    }
+
+    fn apply_encode_inner(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &EncodePayload,
+        frame_paths: &brain_storage::layout::SpacePaths,
+    ) -> Result<(), MetadataSinkError> {
         let wtxn = self.db.begin_write().map_err(transient)?;
-        {
-            let memory_id = p.memory_id;
-            let slot_id = memory_id.slot();
-            let slot_version = memory_id.version();
-
-            // Stamp the dedup back-reference on the memory row when the
-            // originating ENCODE opted in. Forget reads it to evict the
-            // matching FINGERPRINTS entry in the same write txn.
-            // The owning namespace rides the WAL Encode payload, so recovery
-            // rebuilds the row under its real tenant — never the SYSTEM
-            // fallback — and cross-tenant isolation survives a restart.
-            let mut mem = MemoryMetadata::new_active(
-                memory_id,
-                p.namespace_id,
-                p.space_id,
-                p.session_id,
-                slot_id,
-                slot_version,
-                p.kind,
-                p.embedding_model_fp,
-                p.salience_initial,
-                u32::try_from(p.text.len()).unwrap_or(u32::MAX),
-                timestamp_ns,
-            )
-            // Stamp the replayed-from LSN so the rebuilt row carries
-            // the same provenance the live writer would have written.
-            .with_encoded_at_lsn(lsn)
-            // Carry the client-supplied event time through replay so the
-            // rebuilt row keeps the same timeline the live write stored.
-            .with_occurred_at(p.occurred_at_unix_nanos);
-            let content_hash = if p.deduplicate {
-                let h = fp_content_hash(&p.text);
-                mem.content_hash = Some(h);
-                Some(h)
-            } else {
-                None
-            };
-
-            // memories
-            {
-                let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
-                t.insert(&memory_id.to_be_bytes(), &mem)
-                    .map_err(transient)?;
-            }
-
-            // texts
-            {
-                let mut t = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;
-                t.insert(&memory_id.to_be_bytes(), p.text.as_bytes())
-                    .map_err(transient)?;
-            }
-
-            // idempotency — populated from the WAL payload so a retry
-            // after restart with the same request_id returns the original
-            // response bytes; mismatching params surface as Conflict.
-            // Persist the replayed-from LSN so a post-restart retry can
-            // chain `subscribe --start-lsn=lsn+1` against the same
-            // durable position the original write reached.
-            {
-                let entry = IdempotencyEntry::new(
-                    response_kind::ENCODE,
-                    Some(memory_id.to_be_bytes()),
-                    p.response_payload.clone(),
-                    p.request_hash,
-                    timestamp_ns,
-                    lsn,
-                );
-                let mut t = wtxn.open_table(IDEMPOTENCY_TABLE).map_err(transient)?;
-                t.insert(&<[u8; 16]>::from(p.request_id), &entry)
-                    .map_err(transient)?;
-            }
-
-            // fingerprints — restore the dedup index for opt-in ENCODEs
-            // so future ENCODE+dedup requests for the same text in the
-            // same (space, session) collapse onto the existing memory.
-            if let Some(hash) = content_hash {
-                let key = fingerprint_key(p.space_id, p.session_id, &hash);
-                let entry = FingerprintEntry::new(memory_id, timestamp_ns);
-                let mut t = wtxn.open_table(FINGERPRINTS_TABLE).map_err(transient)?;
-                t.insert(&key, &entry).map_err(transient)?;
-            }
-
-            // model_fingerprints — insert if absent.
-            {
-                let mut t = wtxn
-                    .open_table(MODEL_FINGERPRINTS_TABLE)
-                    .map_err(transient)?;
-                if t.get(&p.embedding_model_fp).map_err(transient)?.is_none() {
-                    let info = ModelInfo::new(String::new(), timestamp_ns);
-                    t.insert(&p.embedding_model_fp, &info).map_err(transient)?;
-                }
-            }
-
-            // edges
-            if !p.edges.is_empty() {
-                let mut out = wtxn.open_table(EDGES_TABLE).map_err(transient)?;
-                let mut rev = wtxn.open_table(EDGES_REVERSE_TABLE).map_err(transient)?;
-                for e in &p.edges {
-                    let data = edge_payload_to_data(e, timestamp_ns);
-                    edge::link(
-                        &mut out,
-                        &mut rev,
-                        e.source,
-                        e.kind,
-                        e.target,
-                        zero_disambiguator(),
-                        &data,
-                    )
-                    .map_err(transient)?;
-                }
-            }
-
-            // slot_versions — direct insert with the WAL-recorded version
-            // (recovery replays the version verbatim; we don't use the
-            // `increment` helper).
-            {
-                let mut t = wtxn.open_table(SLOT_VERSIONS_TABLE).map_err(transient)?;
-                t.insert(&slot_id, &slot_version).map_err(transient)?;
-            }
-
-            // Registry — the same implicit space/session upsert the live
-            // apply path runs, so the derived registry rows survive a crash
-            // and replay cleanly (idempotent bump on re-replay).
-            crate::registry::touch_on_write(
+        let already_applied = {
+            let table = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
+            let existing = table.get(&p.memory_id.to_be_bytes()).map_err(transient)?;
+            existing.is_some()
+        };
+        // Preserve later changes to a committed row, including tombstones.
+        if already_applied {
+            tracing::warn!(
+                target: "brain_metadata::recovery",
+                lsn,
+                skipped_id = ?p.memory_id,
+                "replayed ENCODE already committed; skipping",
+            );
+        } else {
+            self.apply_new_encode(
                 &wtxn,
-                p.namespace_id.raw(),
-                p.space_id.into(),
-                // The ENCODE WAL payload does not carry the human space
-                // string; an implicit space's string is restored from its
-                // own SpaceCreate record (if any). The registry is derived,
-                // recomputable view state, so an empty string here is a
-                // display-only gap the counter-reconcile worker can heal.
-                "",
-                p.session_id.raw(),
+                lsn,
                 timestamp_ns,
-            )
-            .map_err(|e| MetadataSinkError::Corruption(format!("registry touch: {e}")))?;
-
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
+                p,
+                EncodeTarget::Shard(frame_paths),
+            )?;
         }
+        self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         wtxn.commit().map_err(transient)?;
         Ok(())
     }
 
+    fn apply_new_encode(
+        &self,
+        wtxn: &redb::WriteTransaction,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &EncodePayload,
+        target: EncodeTarget<'_>,
+    ) -> Result<(), MetadataSinkError> {
+        let memory_id = p.memory_id;
+        let slot_id = memory_id.slot();
+        let slot_version = memory_id.version();
+
+        // Stamp the dedup back-reference on the memory row when the
+        // originating ENCODE opted in. Forget reads it to evict the
+        // matching FINGERPRINTS entry in the same write txn.
+        // The owning namespace rides the WAL Encode payload, so recovery
+        // rebuilds the row under its real tenant — never the SYSTEM
+        // fallback — and cross-tenant isolation survives a restart.
+        // The subject and the tier come off the record, never from the
+        // engine replaying it: a replay that re-derived either would
+        // file the memory under whatever identity is connected now and
+        // at whatever tier that identity may write — the two things the
+        // record pins precisely so replay cannot decide them (I3).
+        let subject = match p.subject {
+            None => None,
+            Some(b) => Some(
+                crate::tables::memory::MemorySubject::new(
+                    crate::tables::entity_mention::SubjectId::from_bytes(b),
+                )
+                .map_err(|e| MetadataSinkError::Corruption(e.to_string()))?,
+            ),
+        };
+        let tier = crate::statement::resolve::tier_from_byte(p.tier).ok_or_else(|| {
+            MetadataSinkError::Corruption(format!(
+                "WAL Encode record carries tier byte {} which is not a trust tier",
+                p.tier
+            ))
+        })?;
+        let mut mem = MemoryMetadata::new_active(
+            memory_id,
+            p.namespace_id,
+            p.space_id,
+            p.session_id,
+            slot_id,
+            slot_version,
+            subject,
+            tier,
+            p.kind,
+            p.embedding_model_fp,
+            p.salience_initial,
+            p.text_len,
+            p.created_at_unix_nanos,
+        )
+        // Stamp the replayed-from LSN so the rebuilt row carries
+        // the same provenance the live writer would have written.
+        .with_encoded_at_lsn(lsn)
+        // Carry the client-supplied event time through replay so the
+        // rebuilt row keeps the same timeline the live write stored.
+        .with_occurred_at(p.occurred_at_unix_nanos);
+        // The dedup index digest, under the `(space, subject)`
+        // partition's own MAC key (§4c r1), minted here when the
+        // partition has none — a replay into a fresh store is that
+        // partition's first indexed write.
+        //
+        // The BLAKE3 preimage rides the record, because the text in it is
+        // sealed and replay cannot compute one. A record that opted in
+        // and carries no preimage, and a partition whose MAC key is gone,
+        // both rebuild the memory row with no index entry: a digest
+        // nothing can recompute is a dedup that stopped deduplicating,
+        // and an absent entry says so where a wrong one would not.
+        let payload_keys = target.payload_keys(self);
+        let row_subject = mem.subject();
+        let content_hash = match (p.deduplicate, p.content_hash) {
+            (false, _) => None,
+            (true, None) => {
+                tracing::warn!(
+                    target: "brain_metadata::recovery",
+                    lsn,
+                    memory_id = ?memory_id,
+                    "replayed ENCODE opted into dedup but carries no content hash; \
+                     the memory row is rebuilt with no dedup index entry",
+                );
+                None
+            }
+            (true, Some(h)) => match ensure_dedup_mac(
+                wtxn,
+                payload_keys,
+                p.namespace_id.raw(),
+                p.space_id,
+                row_subject,
+            ) {
+                Ok(mac) => {
+                    let digest = mac.digest(&h);
+                    mem.content_hash = Some(digest);
+                    Some(digest)
+                }
+                Err(error) if target.requires_live_keys() => {
+                    return Err(MetadataSinkError::Corruption(error.to_string()));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "brain_metadata::recovery",
+                        lsn,
+                        memory_id = ?memory_id,
+                        refusal = %e,
+                        "replayed ENCODE rebuilt its memory row without its dedup \
+                         index entry; the partition's key is gone",
+                    );
+                    None
+                }
+            },
+        };
+
+        let scope = RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into());
+        let payload_keying = MemoryKeying::of_row(scope, &mem)
+            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        let sealed_text = decode_payload_in_scope(&p.sealed_text, scope)?;
+        if target.requires_live_keys() {
+            let text = crate::tables::memory_payload::open(
+                payload_keys,
+                &payload_keying,
+                MemoryPayloadClass::Text,
+                &sealed_text,
+            )
+            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+            if text.len() != p.text_len as usize || std::str::from_utf8(&text).is_err() {
+                return Err(MetadataSinkError::Corruption(
+                    "scoped ENCODE text does not match its recorded UTF-8 byte length".into(),
+                ));
+            }
+        }
+        let memory_is_new = {
+            let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
+            let displaced = t
+                .insert(&memory_id.to_be_bytes(), &mem)
+                .map_err(transient)?;
+            displaced.is_none()
+        };
+
+        copy_encode_text(wtxn, memory_id, row_subject.is_some(), sealed_text)?;
+        // idempotency — populated from the WAL payload so a retry
+        // after restart with the same request_id returns the original
+        // response bytes; mismatching params surface as Conflict.
+        // Persist the replayed-from LSN so a post-restart retry can
+        // chain `subscribe --start-lsn=lsn+1` against the same
+        // durable position the original write reached.
+        if matches!(target, EncodeTarget::Shard(_)) {
+            let entry = IdempotencyEntry::new(
+                response_kind::ENCODE,
+                Some(memory_id.to_be_bytes()),
+                p.response_payload.clone(),
+                p.request_hash,
+                timestamp_ns,
+                lsn,
+            );
+            let mut t = wtxn.open_table(IDEMPOTENCY_TABLE).map_err(transient)?;
+            t.insert(&<[u8; 16]>::from(p.request_id), &entry)
+                .map_err(transient)?;
+        }
+
+        // fingerprints — restore the dedup index for opt-in ENCODEs so a
+        // later ENCODE+dedup of the same text by the same subject in the
+        // same space collapses onto the existing memory.
+        if let Some(digest) = content_hash {
+            let key = fingerprint_key(p.space_id, row_subject, &digest);
+            let entry = FingerprintEntry::new(memory_id, timestamp_ns);
+            let mut t = wtxn.open_table(FINGERPRINTS_TABLE).map_err(transient)?;
+            t.insert(&key, &entry).map_err(transient)?;
+        }
+
+        // edges
+        if !p.edges.is_empty() {
+            let mut out = wtxn.open_table(EDGES_TABLE).map_err(transient)?;
+            let mut rev = wtxn.open_table(EDGES_REVERSE_TABLE).map_err(transient)?;
+            for e in &p.edges {
+                let data = edge_payload_to_data(e, timestamp_ns);
+                edge::link(
+                    &mut out,
+                    &mut rev,
+                    e.source,
+                    e.kind,
+                    e.target,
+                    zero_disambiguator(),
+                    &data,
+                )
+                .map_err(transient)?;
+            }
+        }
+
+        // slot_versions — direct insert with the WAL-recorded version
+        // (recovery replays the version verbatim; we don't use the
+        // `increment` helper).
+        {
+            let mut t = wtxn.open_table(SLOT_VERSIONS_TABLE).map_err(transient)?;
+            t.insert(&slot_id, &slot_version).map_err(transient)?;
+        }
+
+        // The timeline index is the durable predecessor surface for temporal
+        // edges. Derive its coordinates from the stored row so encode and
+        // forget use the same canonical key even if row construction evolves.
+        {
+            let key = space_timeline_key(
+                mem.namespace_id,
+                mem.space_id_bytes,
+                mem.created_at_unix_nanos,
+                mem.session_id,
+                mem.memory_id_bytes,
+            );
+            let mut t = wtxn
+                .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
+                .map_err(transient)?;
+            t.insert(key.as_slice(), ()).map_err(transient)?;
+        }
+
+        // The space holds this memory from here until its row is deleted.
+        memory_scope_index_put(
+            wtxn,
+            mem.namespace_id,
+            mem.space_id_bytes,
+            mem.memory_id_bytes,
+        )
+        .map_err(transient)?;
+
+        // Shard replay resolves the frame under the current key state before
+        // touching the registry, which can provision its space key.
+        if matches!(target, EncodeTarget::Shard(_)) {
+            self.append_encode_frame(wtxn, lsn, p, &payload_keying, target)?;
+        }
+
+        // Recovery cannot run the tantivy analyzer owned by brain-index, so
+        // keyword_fields intentionally remains empty; inspect still exposes
+        // the recovered record and the text remains available in TEXTS_TABLE.
+        // Recovery knows the WAL position, unlike the live apply path, so the
+        // artifact records the real LSN for the same provenance as the row.
+        {
+            let artifact = EncodeStageArtifact {
+                record: Some(EncodeStageRecord {
+                    memory_id: u128::from_be_bytes(memory_id.to_be_bytes()),
+                    kind: memory_kind_to_u8(p.kind),
+                    salience: p.salience_initial,
+                    created_at_unix_nanos: p.created_at_unix_nanos,
+                    occurred_at_unix_nanos: p.occurred_at_unix_nanos.unwrap_or(0),
+                    vector_dim: u32::from(p.vector_dims),
+                    text_len: p.text_len,
+                    lsn,
+                }),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&artifact).map_err(|e| {
+                MetadataSinkError::Corruption(format!("encode artifact serialization: {e}"))
+            })?;
+            // The bundle is replay's OWN artifact, not a copy of one, so
+            // it has to be sealed and therefore needs a key. Two keys,
+            // one outcome, and the refusal names which was missing: a
+            // subject whose data key is destroyed, or a space whose
+            // payload key is purged or was never attached. §2 settles
+            // both — "a record whose subject has been erased fails to
+            // decrypt on replay, which is the correct outcome rather than
+            // an error" — so the memory ROW stands, the bundle is left
+            // out, and one warning says so. Every other error is
+            // corruption and propagates: one erased subject must not make
+            // a shard unbootable.
+            match crate::tables::memory_payload::put_artifacts_keyed(
+                wtxn,
+                payload_keys,
+                &payload_keying,
+                memory_id,
+                json.as_bytes(),
+            ) {
+                Ok(()) => {}
+                Err(e @ crate::MemoryPayloadError::NoSubjectKey)
+                    if !target.requires_live_keys() =>
+                {
+                    tracing::warn!(
+                        target: "brain_metadata::recovery",
+                        lsn,
+                        memory_id = ?memory_id,
+                        refusal = %e,
+                        "replayed ENCODE rebuilt its memory row and copied its sealed text \
+                         and embedding, but sealed no write-artifact bundle; the subject's \
+                         key is gone",
+                    );
+                }
+                Err(e @ crate::MemoryPayloadError::NoSpaceKey) if !target.requires_live_keys() => {
+                    tracing::warn!(
+                        target: "brain_metadata::recovery",
+                        lsn,
+                        memory_id = ?memory_id,
+                        refusal = %e,
+                        "replayed ENCODE rebuilt its memory row and copied its sealed text \
+                         and embedding, but sealed no write-artifact bundle; the \
+                         space-level payload key is gone",
+                    );
+                }
+                Err(e) => return Err(MetadataSinkError::Corruption(e.to_string())),
+            }
+        }
+
+        // This keyed upsert is the source of truth for pending extraction;
+        // replaying the same WAL record therefore cannot duplicate work.
+        crate::extraction_queue_enqueue(wtxn, memory_id, timestamp_ns).map_err(transient)?;
+
+        // Registry rows are created on first sight, and counts rise only
+        // when the memory row comes into being in this transaction.
+        // A write into a space whose key a purge destroyed provisions no
+        // registry row and completes the boot: the record that purged the
+        // space replays at its own, later LSN and takes the rest with it.
+        let space_keys = if target.requires_live_keys() {
+            &crate::registry::keys::RefuseSpaceKeys
+        } else {
+            self.space_keys()
+        };
+        match crate::registry::touch_on_write(
+            wtxn,
+            space_keys,
+            p.namespace_id.raw(),
+            p.space_id.into(),
+            // The ENCODE WAL payload does not carry the human space
+            // string; an implicit space's string is restored from its
+            // own SpaceCreate record (if any). The registry is derived,
+            // recomputable view state, so an empty string here is a
+            // display-only gap the counter-reconcile worker can heal.
+            "",
+            p.session_id.raw(),
+            p.created_at_unix_nanos,
+            memory_is_new,
+        ) {
+            Ok(()) => {}
+            Err(e)
+                if !target.requires_live_keys() && super::registry_rejection_is_replayable(&e) =>
+            {
+                tracing::warn!(
+                    target: "brain_metadata::recovery",
+                    lsn,
+                    memory_id = ?memory_id,
+                    refusal = %e,
+                    "replayed ENCODE names a space whose key was destroyed; \
+                     its registry rows are not provisioned",
+                );
+            }
+            Err(e) => {
+                return Err(MetadataSinkError::Corruption(format!(
+                    "registry touch: {e}"
+                )));
+            }
+        }
+        // Publish the frame only after all row and registry changes can stage.
+        if target.requires_live_keys() {
+            self.append_encode_frame(wtxn, lsn, p, &payload_keying, target)?;
+        }
+        Ok(())
+    }
+
+    fn append_encode_frame(
+        &self,
+        wtxn: &redb::WriteTransaction,
+        lsn: u64,
+        p: &EncodePayload,
+        keying: &MemoryKeying,
+        target: EncodeTarget<'_>,
+    ) -> Result<(), MetadataSinkError> {
+        if p.sealed_vector.is_empty() {
+            return Ok(());
+        }
+        if p.vector_dims as usize != brain_core::VECTOR_DIM {
+            return Err(MetadataSinkError::Corruption(format!(
+                "WAL Encode record declares a {}-dimension embedding; this build stores {}",
+                p.vector_dims,
+                brain_core::VECTOR_DIM
+            )));
+        }
+        let stored = decode_payload_in_scope(
+            &p.sealed_vector,
+            RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into()),
+        )?;
+        let plaintext = match crate::tables::memory_payload::open(
+            target.payload_keys(self),
+            keying,
+            MemoryPayloadClass::Vector,
+            &stored,
+        ) {
+            Ok(plaintext) => plaintext,
+            Err(e @ (MemoryPayloadError::NoSubjectKey | MemoryPayloadError::NoSpaceKey))
+                if !target.requires_live_keys() =>
+            {
+                tracing::warn!(
+                    target: "brain_metadata::recovery",
+                    lsn,
+                    memory_id = ?p.memory_id,
+                    refusal = %e,
+                    "replayed ENCODE has no vector or pointer; the payload key is gone",
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(MetadataSinkError::Corruption(e.to_string())),
+        };
+        if plaintext.len() != usize::from(p.vector_dims) * 4 {
+            return Err(MetadataSinkError::Corruption(format!(
+                "WAL Encode vector has {} bytes for {} dimensions",
+                plaintext.len(),
+                p.vector_dims,
+            )));
+        }
+        let mut vector = [0.0; brain_core::VECTOR_DIM];
+        let (lanes, _) = plaintext.as_chunks::<4>();
+        for (value, bytes) in vector.iter_mut().zip(lanes) {
+            *value = f32::from_le_bytes(*bytes);
+        }
+        let append = match target {
+            EncodeTarget::Shard(paths) => {
+                let expected = brain_storage::layout::SpacePaths::at(
+                    self.path().parent().expect("metadata has a directory"),
+                    p.space_id,
+                );
+                if paths.root() != expected.root() {
+                    return Err(MetadataSinkError::Corruption(
+                        "frame paths belong to another store".into(),
+                    ));
+                }
+                crate::memory_frames::append_memory_frame(self, wtxn, p.memory_id, &vector)
+            }
+            #[cfg(target_os = "linux")]
+            EncodeTarget::Published(generation, keys) => {
+                let paths = generation.frame_paths().map_err(transient)?;
+                crate::memory_frames::append_memory_frame_at(
+                    wtxn,
+                    &paths,
+                    RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into()),
+                    keys,
+                    p.memory_id,
+                    &vector,
+                )
+            }
+        };
+        match append {
+            Ok(()) => {}
+            Err(e @ (MemoryPayloadError::NoSubjectKey | MemoryPayloadError::NoSpaceKey))
+                if !target.requires_live_keys() =>
+            {
+                tracing::warn!(
+                    target: "brain_metadata::recovery",
+                    lsn,
+                    memory_id = ?p.memory_id,
+                    refusal = %e,
+                    "replayed vector key was destroyed before sealing; no vector is published",
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(transient(e)),
+        }
+        Ok(())
+    }
+
+    /// Tombstone a memory owned by the record's scope and purge its payloads in hard mode.
+    ///
+    /// Hard mode removes the vector pointer; an absent pointer is a no-op. This does
+    /// not reclaim frame bytes: the frame retains the row's sealed vector until
+    /// compaction rewrites it. Erasure relies on destroying the sealing key, not
+    /// overwriting the frame.
     pub(super) fn apply_forget(
         &self,
         lsn: u64,
@@ -208,7 +970,7 @@ impl MetadataDb {
             //   Both modes: clear ACTIVE, stamp tombstoned_at, drop the
             //   timeline-index entry, evict the dedup FINGERPRINTS row.
             //   Hard mode only: additionally set HARD_FORGOTTEN and purge the
-            //   text row + write-artifact bundle (vector + derived graph).
+            //   text row + write-artifact bundle + stored embedding.
             //
             // The prior implementation set HARD_FORGOTTEN + forgot_at
             // unconditionally and never cleared ACTIVE — a crash before
@@ -224,20 +986,41 @@ impl MetadataDb {
                 created_at_unix_nanos: u64,
                 session_id: u64,
                 memory_id_bytes: [u8; 16],
+                subject: Option<crate::tables::entity_mention::SubjectId>,
                 content_hash: Option<[u8; 32]>,
             }
             let coords: Option<RowCoords> = {
                 let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
                 let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
-                if let Some(mut mem) = existing {
+                let owner = existing
+                    .as_ref()
+                    .map(|mem| RowScope::from_bytes(mem.namespace_id, mem.space_id_bytes));
+                if names_another_tenants_row(owner, forget_scope(p)) {
+                    // A forget naming another tenant's memory is one the
+                    // write path answered as absent. Replay refuses it the
+                    // same way: the row stays exactly as its owner left it.
+                    tracing::warn!(
+                        target: "brain_metadata::recovery",
+                        lsn,
+                        skipped_id = ?p.memory_id,
+                        space_id = ?p.space_id,
+                        namespace_id = p.namespace_id.raw(),
+                        hard = is_hard,
+                        refusal = "memory belongs to another tenant",
+                        "replayed forget refused at write time; skipping",
+                    );
+                    None
+                } else if let Some(mut mem) = existing {
                     let captured = RowCoords {
                         namespace_id: mem.namespace_id,
                         space_id_bytes: mem.space_id_bytes,
                         created_at_unix_nanos: mem.created_at_unix_nanos,
                         session_id: mem.session_id,
                         memory_id_bytes: mem.memory_id_bytes,
+                        subject: mem.subject(),
                         content_hash: mem.content_hash,
                     };
+                    let was_active = mem.flags & flags::ACTIVE != 0;
                     mem.flags &= !flags::ACTIVE;
                     mem.tombstoned_at_unix_nanos = Some(timestamp_ns);
                     if is_hard {
@@ -245,8 +1028,35 @@ impl MetadataDb {
                         mem.forgot_at_unix_nanos = Some(timestamp_ns);
                     }
                     t.insert(&key, &mem).map_err(transient)?;
+                    if was_active {
+                        crate::registry::tombstone_space_memory(
+                            &wtxn,
+                            mem.namespace_id,
+                            mem.space_id_bytes,
+                        )
+                        .map_err(transient)?;
+                        crate::registry::tombstone_session_memory(
+                            &wtxn,
+                            mem.namespace_id,
+                            mem.space_id_bytes,
+                            mem.session_id,
+                        )
+                        .map_err(transient)?;
+                    }
                     Some(captured)
                 } else {
+                    // A forget naming no row is one the write path refused:
+                    // the memory was never encoded. Replay reproduces that
+                    // refusal; the warning is the operator's only handle on
+                    // which write produced the record.
+                    tracing::warn!(
+                        target: "brain_metadata::recovery",
+                        lsn,
+                        skipped_id = ?p.memory_id,
+                        hard = is_hard,
+                        refusal = "memory absent",
+                        "replayed forget refused at write time; skipping",
+                    );
                     None
                 }
             };
@@ -272,20 +1082,19 @@ impl MetadataDb {
                 // tombstone so a re-encode of the same text can't fold into
                 // the dead memory. Live apply evicts it for both soft and hard
                 // FORGET, so recovery does too.
-                if let Some(hash) = c.content_hash {
+                if let Some(digest) = c.content_hash {
                     let fp_key = fingerprint_key(
                         brain_core::SpaceId::from(c.space_id_bytes),
-                        brain_core::SessionId(c.session_id),
-                        &hash,
+                        c.subject,
+                        &digest,
                     );
                     let mut t = wtxn.open_table(FINGERPRINTS_TABLE).map_err(transient)?;
                     let _ = t.remove(&fp_key).map_err(transient)?;
                 }
 
-                // Hard FORGET purges recoverable plaintext-derived data at
-                // rest: the text row + the write-artifact bundle (embedding
-                // vector + derived graph) + the raw by-id vector row. Soft
-                // FORGET keeps them until slot reclamation runs after grace.
+                // Hard FORGET removes text, artifacts, and the vector pointer.
+                // Sealed frame bytes remain until compaction. Soft FORGET retains
+                // the pointer until slot reclamation after grace.
                 if is_hard {
                     {
                         let mut t = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;
@@ -295,10 +1104,7 @@ impl MetadataDb {
                         let mut t = wtxn.open_table(MEMORY_ARTIFACTS_TABLE).map_err(transient)?;
                         let _ = t.remove(&key).map_err(transient)?;
                     }
-                    {
-                        let mut t = wtxn.open_table(MEMORY_VECTORS_TABLE).map_err(transient)?;
-                        let _ = t.remove(&key).map_err(transient)?;
-                    }
+                    memory_vector_pointer_remove(&wtxn, p.memory_id).map_err(transient)?;
                 }
             }
 
@@ -350,12 +1156,32 @@ impl MetadataDb {
                 created_at_unix_nanos: u64,
                 session_id: u64,
                 memory_id_bytes: [u8; 16],
+                subject: Option<crate::tables::entity_mention::SubjectId>,
                 content_hash: Option<[u8; 32]>,
             }
             let coords: Option<RowCoords> = {
                 let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
                 let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
+                let owner = existing
+                    .as_ref()
+                    .map(|mem| RowScope::from_bytes(mem.namespace_id, mem.space_id_bytes));
                 match existing {
+                    // A restore naming another tenant's memory is one the
+                    // write path answered as absent. Replay refuses it the
+                    // same way: a forgotten memory stays forgotten unless
+                    // its own tenant asked for it back.
+                    Some(_) if names_another_tenants_row(owner, restore_scope(p)) => {
+                        tracing::warn!(
+                            target: "brain_metadata::recovery",
+                            lsn,
+                            skipped_id = ?p.memory_id,
+                            space_id = ?p.space_id,
+                            namespace_id = p.namespace_id.raw(),
+                            refusal = "memory belongs to another tenant",
+                            "replayed restore refused at write time; skipping",
+                        );
+                        None
+                    }
                     Some(mut mem) if mem.flags & flags::HARD_FORGOTTEN == 0 => {
                         let captured = RowCoords {
                             namespace_id: mem.namespace_id,
@@ -363,14 +1189,46 @@ impl MetadataDb {
                             created_at_unix_nanos: mem.created_at_unix_nanos,
                             session_id: mem.session_id,
                             memory_id_bytes: mem.memory_id_bytes,
+                            subject: mem.subject(),
                             content_hash: mem.content_hash,
                         };
+                        let was_active = mem.flags & flags::ACTIVE != 0;
                         mem.flags |= flags::ACTIVE;
                         mem.tombstoned_at_unix_nanos = None;
                         t.insert(&key, &mem).map_err(transient)?;
+                        if !was_active {
+                            crate::registry::restore_space_memory(
+                                &wtxn,
+                                mem.namespace_id,
+                                mem.space_id_bytes,
+                            )
+                            .map_err(transient)?;
+                            crate::registry::restore_session_memory(
+                                &wtxn,
+                                mem.namespace_id,
+                                mem.space_id_bytes,
+                                mem.session_id,
+                                mem.created_at_unix_nanos,
+                            )
+                            .map_err(transient)?;
+                        }
                         Some(captured)
                     }
-                    _ => None,
+                    // A hard-forgotten row stays untouched: the restore is a
+                    // no-op over purged data, not a refusal.
+                    Some(_) => None,
+                    None => {
+                        // A restore naming no row is one the write path
+                        // refused, and replay reproduces the refusal.
+                        tracing::warn!(
+                            target: "brain_metadata::recovery",
+                            lsn,
+                            skipped_id = ?p.memory_id,
+                            refusal = "memory absent",
+                            "replayed restore refused at write time; skipping",
+                        );
+                        None
+                    }
                 }
             };
 
@@ -394,11 +1252,11 @@ impl MetadataDb {
                 // Restore the dedup FINGERPRINTS row the forget evicted, so a
                 // re-encode of the same text once again folds onto this
                 // memory. Only present when the original encode opted in.
-                if let Some(hash) = c.content_hash {
+                if let Some(digest) = c.content_hash {
                     let fp_key = fingerprint_key(
                         brain_core::SpaceId::from(c.space_id_bytes),
-                        brain_core::SessionId(c.session_id),
-                        &hash,
+                        c.subject,
+                        &digest,
                     );
                     let entry = FingerprintEntry::new(p.memory_id, timestamp_ns);
                     let mut t = wtxn.open_table(FINGERPRINTS_TABLE).map_err(transient)?;
@@ -421,24 +1279,6 @@ impl MetadataDb {
                     .map_err(transient)?;
             }
 
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
-    }
-
-    pub(super) fn apply_update_salience(
-        &self,
-        lsn: u64,
-        p: &UpdateSaliencePayload,
-    ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
-        {
-            let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
-            for u in &p.updates {
-                update_one_salience(&mut t, u)?;
-            }
-            drop(t);
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
         wtxn.commit().map_err(transient)?;
@@ -479,13 +1319,44 @@ impl MetadataDb {
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
             let key = p.memory_id.to_be_bytes();
-            {
+            // The timeline index files a memory under its session, so moving
+            // the session refiles it: the memory holds exactly one timeline
+            // entry, under its current session. That keeps the entry on the
+            // key a later forget derives from the row, so a forgotten memory
+            // leaves the timeline and never surfaces as a temporal
+            // predecessor.
+            let refile = {
                 let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
                 let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
-                if let Some(mut mem) = existing {
-                    mem.session_id = p.new_session_id.raw();
-                    t.insert(&key, &mem).map_err(transient)?;
+                match existing {
+                    Some(mut mem) => {
+                        let old_key = space_timeline_key(
+                            mem.namespace_id,
+                            mem.space_id_bytes,
+                            mem.created_at_unix_nanos,
+                            mem.session_id,
+                            mem.memory_id_bytes,
+                        );
+                        mem.session_id = p.new_session_id.raw();
+                        let new_key = space_timeline_key(
+                            mem.namespace_id,
+                            mem.space_id_bytes,
+                            mem.created_at_unix_nanos,
+                            mem.session_id,
+                            mem.memory_id_bytes,
+                        );
+                        t.insert(&key, &mem).map_err(transient)?;
+                        Some((old_key, new_key))
+                    }
+                    None => None,
                 }
+            };
+            if let Some((old_key, new_key)) = refile {
+                let mut t = wtxn
+                    .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
+                    .map_err(transient)?;
+                let _ = t.remove(old_key.as_slice()).map_err(transient)?;
+                t.insert(new_key.as_slice(), ()).map_err(transient)?;
             }
             let _ = timestamp_ns;
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
@@ -493,43 +1364,79 @@ impl MetadataDb {
         wtxn.commit().map_err(transient)?;
         Ok(())
     }
-
-    pub(super) fn apply_migrate_embedding(
-        &self,
-        lsn: u64,
-        p: &MigrateEmbeddingPayload,
-    ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
-        {
-            let key = p.memory_id.to_be_bytes();
-            {
-                let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
-                let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
-                if let Some(mut mem) = existing {
-                    mem.embedding_model_fp = p.new_fingerprint;
-                    t.insert(&key, &mem).map_err(transient)?;
-                }
-            }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
-    }
 }
 
-/// Apply one [`SalienceUpdate`] inside the caller's already-open
-/// memories table. Missing memory rows are silently skipped — the
-/// WAL may carry a salience update for a memory that was forgotten
-/// in a later record, and we don't want recovery to fail on that.
-fn update_one_salience(
-    t: &mut redb::Table<'_, [u8; 16], MemoryMetadata>,
-    u: &SalienceUpdate,
-) -> Result<(), MetadataSinkError> {
-    let key = u.memory_id.to_be_bytes();
-    let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
-    if let Some(mut mem) = existing {
-        mem.salience = u.new_salience;
-        t.insert(&key, &mem).map_err(transient)?;
+/// The tenant a FORGET record was issued by: the `(namespace, space)` scope
+/// the write ran under. A forget reaches only the memories that scope owns.
+///
+/// Both halves are load-bearing. A space id is unique only inside its
+/// namespace — the `spaces` registry is keyed on the pair, and the all-zero
+/// base space is byte-identical in every namespace — so a space compared
+/// alone would let one tenant's forget retire another tenant's memory.
+fn forget_scope(p: &ForgetPayload) -> RowScope {
+    RowScope::from_bytes(p.namespace_id.raw(), <[u8; 16]>::from(p.space_id))
+}
+
+/// The tenant a RESTORE record was issued by, with the same meaning the
+/// scope carries on a FORGET.
+fn restore_scope(p: &RestorePayload) -> RowScope {
+    RowScope::from_bytes(p.namespace_id.raw(), <[u8; 16]>::from(p.space_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables::vector_pointer::{
+        memory_vector_pointer_get, memory_vector_pointer_put, SealedUnder, VectorPointer,
+    };
+    use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId};
+    use brain_storage::wal::payload::ForgetReason;
+
+    #[test]
+    fn hard_forget_removes_vector_pointer_and_accepts_its_absence() {
+        for has_pointer in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = MetadataDb::open(dir.path().join("memory.redb")).unwrap();
+            let id = MemoryId::pack(1, 1, 1);
+            let namespace = NamespaceId::from(1u32);
+            let space = SpaceId::from([1; 16]);
+            let pointer =
+                has_pointer.then(|| VectorPointer::new(1, 0, 0, SealedUnder::Space).unwrap());
+            let wtxn = db.write_txn().unwrap();
+            crate::test_support::write_memory(&wtxn, RowScope::new(namespace, space), id).unwrap();
+            if let Some(pointer) = pointer {
+                memory_vector_pointer_put(&wtxn, id, pointer).unwrap();
+            }
+            wtxn.commit().unwrap();
+            assert_eq!(
+                memory_vector_pointer_get(&db.read_txn().unwrap(), id).unwrap(),
+                pointer,
+            );
+
+            db.apply_forget(
+                1,
+                1_700_000_000_000_000_001,
+                &ForgetPayload {
+                    memory_id: id,
+                    request_id: RequestId::from([1; 16]),
+                    space_id: space,
+                    namespace_id: namespace,
+                    mode: ForgetMode::Hard,
+                    reason: ForgetReason::ClientRequest,
+                },
+            )
+            .unwrap();
+
+            let rtxn = db.read_txn().unwrap();
+            assert!(memory_vector_pointer_get(&rtxn, id).unwrap().is_none());
+            let row = rtxn
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .get(&id.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            assert_ne!(row.flags & flags::HARD_FORGOTTEN, 0);
+        }
     }
-    Ok(())
 }

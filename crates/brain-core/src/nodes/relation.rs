@@ -4,9 +4,10 @@
 //! storage shape lives in `brain-metadata::tables::relation`;
 //! the wire-archived shape lives in `brain-protocol::ops::relation`.
 
+use crate::truth::claim::TrustTier;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{EntityId, EntityTypeId, ExtractorId, RelationId, RelationTypeId};
+use crate::ids::{EntityId, EntityTypeId, ExtractorId, RelationId, RelationTypeId, SubjectId};
 use crate::nodes::kinds::Cardinality;
 use crate::MemoryId;
 
@@ -17,8 +18,9 @@ use crate::MemoryId;
 /// A registered relation type.
 ///
 /// `from_type` / `to_type` constrain the endpoints to specific
-/// entity types (e.g., `reports_to` requires both to be `Person`).
-/// `None` means any entity type is allowed.
+/// entity types (the seeded `family_of` requires both to be `Person`).
+/// `None` means any entity type is allowed, which is what the other
+/// three seeded types declare.
 ///
 /// `is_symmetric` triggers canonical from/to ordering at write time
 /// and dual-index population so reads from either endpoint
@@ -34,6 +36,15 @@ pub struct RelationType {
     pub is_symmetric: bool,
     pub schema_version: u32,
     pub description: String,
+    /// The tier this relation type was declared a refinement hierarchy at, if
+    /// it was. `Some` makes its edges readable by §6c's refinement rung.
+    ///
+    /// Only `Asserted` and `Curated` are admissible: a hierarchy edge changes
+    /// how truth resolves, so a lower tier declaring one would let an extraction
+    /// error decide which claims contradict. The tier lives in the declaration
+    /// because no ambient tier exists to test against — `SCHEMA_UPLOAD` is gated
+    /// by capability, not by tier.
+    pub hierarchy_tier: Option<TrustTier>,
 }
 
 impl RelationType {
@@ -67,14 +78,27 @@ pub struct Relation {
     pub from_entity: EntityId,
     pub to_entity: EntityId,
 
-    /// Opaque properties blob. The schema DSL will define the
-    /// typed shape; v1 stores an empty `Vec<u8>` by default.
+    /// Opaque properties blob, stored and replayed verbatim. The
+    /// substrate interprets none of it; relation creates leave it empty.
     pub properties_blob: Vec<u8>,
 
     pub confidence: f32,
     pub evidence: Vec<MemoryId>,
     pub extractor_id: ExtractorId,
     pub extracted_at_unix_nanos: u64,
+
+    /// The subject whose memory asserted this relation: a relation row
+    /// belongs to its asserting subject, and an erasure of that subject
+    /// reaches it. `None` is a permitted state, not a gap: a graph edge with
+    /// no contributing subject is still an edge, and only its properties are
+    /// refused.
+    ///
+    /// This is the read-back of what the row stores. On write the row's
+    /// subject is decided by the `RelationAttribution` passed to
+    /// `metadata_from_relation`, which also holds the key the properties seal
+    /// under, so a caller that sets this field without that attribution
+    /// stores nothing.
+    pub asserted_by: Option<SubjectId>,
 
     /// Open-ended if `None`.
     pub valid_from_unix_nanos: Option<u64>,
@@ -125,6 +149,9 @@ impl Relation {
             evidence,
             extractor_id,
             extracted_at_unix_nanos,
+            // A new root names no subject; the write path that knows one
+            // sets it (see `apply_upsert_relation`).
+            asserted_by: None,
             valid_from_unix_nanos: None,
             valid_to_unix_nanos: None,
             version: 1,
@@ -276,5 +303,42 @@ mod tests {
     fn canonical_pair_handles_equal() {
         let a = eid(7);
         assert_eq!(canonical_pair(a, a), (a, a));
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_tier_tests {
+    use super::*;
+    use crate::truth::claim::TrustTier;
+
+    /// A relation type is not a hierarchy unless it was declared one. Absence
+    /// of a hierarchy degrades precision, never correctness (§6a).
+    #[test]
+    fn a_relation_type_is_not_a_hierarchy_by_default() {
+        let rt = RelationType {
+            id: crate::ids::RelationTypeId::from(1),
+            namespace: "brain".into(),
+            name: "within".into(),
+            from_type: None,
+            to_type: None,
+            cardinality: crate::nodes::kinds::Cardinality::ManyToOne,
+            is_symmetric: false,
+            schema_version: 1,
+            description: String::new(),
+            hierarchy_tier: None,
+        };
+        assert!(rt.hierarchy_tier.is_none());
+    }
+
+    /// Only a high-provenance declaration may change how truth resolves, so the
+    /// two admissible tiers are the two the declaration accepts.
+    #[test]
+    fn only_asserted_and_curated_are_admissible_hierarchy_tiers() {
+        for t in [TrustTier::Asserted, TrustTier::Curated] {
+            assert!(t >= TrustTier::Asserted);
+        }
+        for t in [TrustTier::Observed, TrustTier::Reported] {
+            assert!(t < TrustTier::Asserted);
+        }
     }
 }

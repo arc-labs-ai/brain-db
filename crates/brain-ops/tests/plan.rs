@@ -10,23 +10,23 @@
 //! then created through `dispatch(RequestBody::Link(...))` so we
 //! exercise the real LINK code path end-to-end.
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_index::{IndexParams, SharedHnsw, SpaceVectorSource};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::run_in_glommio;
-use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
-    EdgeKindWire, LinkRequest, PlanBudget, PlanRequest, PlanState, RequestBody,
+    EdgeKindWire, LinkRequest, ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
+    RequestBody,
 };
 use brain_protocol::envelope::response::{
-    PlanResponseFrame, PlanStatus as WirePlanStatus, PlanTraceDirection, ResponseBody,
-    TransitionKind,
+    PlanResponseFrame, PlanStatus as WirePlanStatus, PlanTraceDirection, ReasonStatus,
+    ResponseBody, TransitionKind,
 };
 use uuid::Uuid;
 
@@ -37,11 +37,14 @@ use uuid::Uuid;
 struct NopDispatcher;
 
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -66,6 +69,14 @@ fn make_id(i: u64) -> MemoryId {
     MemoryId::from_be_bytes(b)
 }
 
+struct FrameReadPath;
+
+impl SpaceVectorSource for FrameReadPath {
+    fn vector_at(&self, _: u64, _: u32) -> Option<[f32; VECTOR_DIM]> {
+        None
+    }
+}
+
 async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let db_path = tempdir.path().join("metadata.redb");
@@ -74,44 +85,60 @@ async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) ->
     let space = SpaceId(Uuid::nil());
     let mut ids = Vec::with_capacity(n_memories);
 
-    // Insert memory rows directly so we can pin specific MemoryIds.
-    let wtxn = metadata.write_txn().unwrap();
+    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let metadata: SharedMetadataDb = Arc::new(metadata);
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
+        Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
+        shared,
+        hnsw_writer,
+        metadata.clone(),
+        tempdir.path(),
+    )
+    .with_space_vectors(Rc::new(FrameReadPath));
+    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
+    // Seed the memory rows the caller actually owns, into the store its
+    // writes land in. A row stamped with another namespace is walled out of
+    // its own caller's reads (`memory_in_caller_scope`), and a row in the
+    // shard store is in a file the read path never opens.
+    let (caller_ns, tenant) = brain_ops::test_support::default_tenant(&ctx);
+    let wtxn = tenant.write_txn().unwrap();
     {
-        let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
-        let mut texts = wtxn.open_table(TEXTS_TABLE).unwrap();
         for i in 0..n_memories {
             let id = make_id((i as u64) + 1);
             ids.push(id);
             let meta = MemoryMetadata::new_active(
                 id,
-                brain_core::NamespaceId::SYSTEM,
+                caller_ns,
                 space,
                 SessionId(42),
                 (i + 1) as u64,
                 1,
+                None,
+                brain_core::TrustTier::Observed,
                 MemoryKind::Episodic,
                 [0x11; 16],
                 0.5,
                 16,
                 1_000_000 + i as u64,
             );
-            table.insert(id.to_be_bytes(), meta).unwrap();
+            {
+                let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                table.insert(id.to_be_bytes(), meta).unwrap();
+            }
+            // Sealed against the row just written: these fixture memories
+            // name no subject, so the text goes under the space-level
+            // payload key (§3c) rather than in the clear.
             let text = format!("plan fixture memory {i}");
-            texts.insert(id.to_be_bytes(), text.as_bytes()).unwrap();
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &wtxn,
+                tenant.subject_keys(),
+                id,
+                text.as_bytes(),
+            )
+            .unwrap();
         }
     }
     wtxn.commit().unwrap();
-
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let metadata: SharedMetadataDb = Arc::new(metadata);
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
-        Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
-        writer as Arc<dyn WriterHandle>,
-    );
-    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
 
     // Create edges via the wire LINK path so we exercise the real
     // code (idempotency + count maintenance + redb writes).
@@ -160,7 +187,7 @@ fn plan_request_traced(
         budget: PlanBudget {
             max_steps: max_depth,
             max_wall_time_ms: 1000,
-            max_branches_explored: 256,
+            max_branches_explored: 32,
         },
         strategy_hint: None,
         session_filter: None,
@@ -262,6 +289,55 @@ fn plan_no_path_returns_no_path_status() {
         assert!(frame.steps.is_empty());
         assert_eq!(frame.plan_status, Some(WirePlanStatus::NoPathFound));
     })
+}
+
+#[test]
+fn unknown_session_returns_no_plan_path_and_an_empty_reason_base() {
+    run_in_glommio(|| async {
+        let fixture = build_fixture(0, &[]).await;
+        let mut plan = plan_request(MemoryId::from_raw(1), MemoryId::from_raw(2), 4);
+        plan.start = PlanState::ByText("release".into());
+        plan.goal = PlanState::ByText("customer handoff".into());
+        plan.session_filter = Some(vec![99]);
+        let caller = brain_ops::RequestCaller::for_tests();
+        let plan_frame = collect_plan_outcome(
+            dispatch(RequestBody::Plan(plan), caller, &fixture.ctx)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(plan_frame.plan_status, Some(WirePlanStatus::NoPathFound));
+        assert!(plan_frame.steps.is_empty());
+
+        let reason = ReasonRequest {
+            observation: ObservationInput::ByText("release".into()),
+            depth: 2,
+            confidence_threshold: 0.0,
+            session_filter: Some(vec![99]),
+            max_inferences: 5,
+            budget_wall_time_ms: 1_000,
+            request_id: None,
+            txn_id: None,
+            trace: true,
+            act_as: None,
+        };
+        let outcome = dispatch(
+            RequestBody::Reason(reason),
+            brain_ops::RequestCaller::for_tests(),
+            &fixture.ctx,
+        )
+        .await
+        .unwrap();
+        let DispatchOutcome::Stream(frames) = outcome else {
+            panic!("expected a REASON stream");
+        };
+        let Some(ResponseBody::Reason(terminal)) = frames.last() else {
+            panic!("expected the REASON terminal frame");
+        };
+        assert!(terminal.is_final);
+        assert_eq!(terminal.reason_status, Some(ReasonStatus::Complete));
+        assert!(terminal.inferences.is_empty());
+        assert!(terminal.trace.as_ref().unwrap().base.candidates.is_empty());
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -424,9 +500,10 @@ fn plan_trace_true_populates_explored_and_meeting_points() {
 //
 // Live repro: a space holding just two memories, PLAN start "Priya is based
 // in Bangalore" → goal "Priya leads the EU office in Lisbon". Both memories
-// sit in the top-K of BOTH cues, so both used to seed both BFS sides; the
-// executor then reported each as a trivial start == goal "path" — two frames
-// of one step each (step_index 0, Initial, distance 0), goal memory first.
+// sit in the top-K of BOTH cues, so seeding both BFS sides from the unsplit
+// top-K makes the executor report each as a trivial start == goal "path" —
+// two frames of one step each (step_index 0, Initial, distance 0), goal
+// memory first.
 // With the endpoints split by anchor the plan is the single real path
 // start → goal, numbered from the start.
 // ---------------------------------------------------------------------------
@@ -437,20 +514,31 @@ fn plan_trace_true_populates_explored_and_meeting_points() {
 struct CityDispatcher;
 
 impl Dispatcher for CityDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        if text.contains("Bangalore") {
-            v[0] = 1.0;
-        } else if text.contains("Lisbon") {
-            v[1] = 1.0;
-        } else {
-            v[3] = 1.0;
-        }
-        v[2] = 0.3;
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            if text.contains("Bangalore") {
+                v[0] = 1.0;
+            } else if text.contains("Lisbon") {
+                v[1] = 1.0;
+            } else {
+                v[3] = 1.0;
+            }
+            v[2] = 0.3;
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xC1; 16]
@@ -467,12 +555,12 @@ fn plan_by_text_overlapping_endpoints_returns_start_to_goal_path() {
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+        let executor = brain_ops::test_support::keyed_executor_for_tests(
             Arc::new(CityDispatcher) as Arc<dyn Dispatcher>,
             shared,
-            metadata,
-            writer as Arc<dyn WriterHandle>,
+            hnsw_writer,
+            metadata.clone(),
+            tempdir.path(),
         );
         let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
 
@@ -533,7 +621,7 @@ fn plan_by_text_overlapping_endpoints_returns_start_to_goal_path() {
             budget: PlanBudget {
                 max_steps: 4,
                 max_wall_time_ms: 1000,
-                max_branches_explored: 256,
+                max_branches_explored: 32,
             },
             strategy_hint: None,
             session_filter: None,

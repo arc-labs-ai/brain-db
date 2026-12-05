@@ -18,18 +18,43 @@
 //! Requires `force_drop_existing: true`. The flag is the wire
 //! contract's explicit-confirmation step for an irreversible
 //! operation — a `false` value is rejected with `InvalidRequest` so
-//! a typo in a client can't accidentally wipe a deployment's schema.
+//! a typo in a client can't accidentally wipe a deployment's schema. A
+//! replace that would drop a predicate or relation type still named by rows
+//! is refused outright, whatever that flag says, because the dropped
+//! declaration would leave those rows unable to name their type.
 
+use crate::clock::now_unix_nanos;
 use brain_core::RequestId;
-use brain_protocol::schema::{parse_schema, validate_located};
+use brain_metadata::relation::ops::relation_reference_count_by_type;
+use brain_metadata::relation::types::relation_type_schema_declared_victims;
+use brain_metadata::schema::predicate::predicate_schema_declared_victims;
+use brain_metadata::statement::crud::statement_reference_count_by_predicate;
+use brain_protocol::schema::{parse_schema, validate_located_with};
 use brain_protocol::{SchemaReplaceRequest, SchemaReplaceResponse};
 
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::limits::{check_byte_len, SCHEMA_DOCUMENT_MAX_BYTES};
+use crate::handlers::schema_scope;
+use crate::handlers::schema_wire;
 use crate::write::{Phase, PhaseAck, Write, WriteId};
 
-/// Handle a `SCHEMA_REPLACE` request. Admin-only at the dispatch
-/// layer; this function trusts the caller to be authorised.
+/// Cap on the per-type reference scan. The gate only needs enough of a count
+/// for an operator to recognise what is blocking them, so the scan stops
+/// early; a count that reaches the cap is rendered with a trailing `+` and is
+/// never presented as exact.
+const REFERENCING_ROW_SCAN_CAP: usize = 64;
+
+fn format_reference_count(count: usize) -> String {
+    if count >= REFERENCING_ROW_SCAN_CAP {
+        format!("{count}+")
+    } else {
+        count.to_string()
+    }
+}
+
+/// Handle a `SCHEMA_REPLACE` request. Dispatch requires `SCHEMA_ADMIN`;
+/// this function trusts the caller to be authorised.
 pub async fn handle_schema_replace(
     req: SchemaReplaceRequest,
     ctx: &OpsContext,
@@ -48,13 +73,11 @@ pub async fn handle_schema_replace(
             "schema_document must be non-empty".into(),
         ));
     }
-    if req.schema_document.len() > crate::handlers::schema::MAX_SCHEMA_DOCUMENT_BYTES {
-        return Err(OpError::InvalidRequest(format!(
-            "schema_document exceeds cap ({} > {} bytes)",
-            req.schema_document.len(),
-            crate::handlers::schema::MAX_SCHEMA_DOCUMENT_BYTES,
-        )));
-    }
+    check_byte_len(
+        "schema_document",
+        req.schema_document.len(),
+        SCHEMA_DOCUMENT_MAX_BYTES,
+    )?;
 
     // 3. Parse + validate. Failures don't return SchemaConflict /
     //    InvalidRequest — they ride on `validation_errors` in the
@@ -77,24 +100,26 @@ pub async fn handle_schema_replace(
             });
         }
     };
-    let validated = match validate_located(&req.schema_document, &parsed) {
+    // Validate against the system schema, and only the system schema.
+    //
+    // Not against the namespace's active schema: REPLACE discards it, so
+    // resolving a reference there would accept a document that is broken the
+    // moment it lands. Not against nothing either, which was the bug —
+    // `Person`, `Organization`, `Place` and the rest are declared once in the
+    // `brain` namespace and referenced by tenant documents without being
+    // re-declared, so a standalone validation rejected every REPLACE that
+    // named one. Reading the system schema here needs no tenant binding
+    // (which happens below): it is the same public vocabulary any caller can
+    // already read through SCHEMA_GET.
+    let declared = schema_scope::system_declared_context(ctx)?;
+    let validated = match validate_located_with(&req.schema_document, &parsed, &declared) {
         Ok(v) => v,
         Err(errs) => {
             return Ok(SchemaReplaceResponse {
                 namespace: parsed.namespace.clone(),
                 schema_version: 0,
                 dropped_count: 0,
-                validation_errors: errs
-                    .iter()
-                    .map(|e| brain_protocol::SchemaValidationErrorWire {
-                        code: format!("{:?}", e.code),
-                        message: e.message.clone(),
-                        line: e.source_span.map(|s| s.line).unwrap_or(0),
-                        column: e.source_span.map(|s| s.column).unwrap_or(0),
-                        length: e.source_span.map(|s| s.length).unwrap_or(0),
-                        severity: 2,
-                    })
-                    .collect(),
+                validation_errors: schema_wire::validation_errors(errs.iter()),
             });
         }
     };
@@ -108,10 +133,87 @@ pub async fn handle_schema_replace(
     //     existence oracle. The seeded `brain` system namespace is never a
     //     user's own name (dispatch refuses a caller that resolves to
     //     SYSTEM), so this also blocks replacing the system schema.
-    let caller_name = crate::handlers::schema::caller_namespace_name(ctx)?;
+    let caller_name = schema_scope::caller_namespace_name(ctx)?;
     if namespace != caller_name {
         return Err(OpError::Unauthorized(format!(
             "schema_replace: caller in namespace {caller_name:?} cannot replace schema for namespace {namespace:?}"
+        )));
+    }
+
+    // These values are resolved before the gate so the gate and the submitted
+    // write agree on the scope and the version it is replacing.
+    let now = now_unix_nanos();
+    // The scope this replace narrows, resolved before any state-dependent
+    // step: a scope the caller has no space for is a refusal that should
+    // cost nothing.
+    let space = schema_scope::declaration_space(ctx, req.scope)?;
+    // The version superseded is the one THIS scope is on, not the tenant's —
+    // a space on its own overlay must not be renumbered from the base.
+    let from_version = schema_scope::current_active(ctx, &namespace, space)?.unwrap_or(0);
+
+    // 3b. Refuse a replace whose exact victim set is still named by rows.
+    //     This gate belongs in the handler, not apply_schema_delta: apply is
+    //     also the WAL-replay path, and refusing a replay would wedge recovery
+    //     on a write that was already acknowledged. The write txn is used
+    //     only for reads and temporary interning needed to resolve the
+    //     document; dropping it rolls back those writes before submit opens
+    //     its own transaction. Single-writer-per-shard means the gate cannot
+    //     become stale between this check and the submitted write.
+    //     `force_drop_existing` confirms that the caller means to replace the
+    //     document; it cannot authorise an unbounded unnamed set of orphans.
+    //     Re-declaring a type unchanged preserves its id, and removing rows
+    //     first is the non-destructive alternative.
+    let blockers = {
+        let wtxn = ctx
+            .executor
+            .tenant_store()?
+            .write_txn()
+            .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
+        let redeclared =
+            brain_metadata::schema::apply::resolve_redeclarations(&wtxn, &validated, space, now)
+                .map_err(|e| OpError::Internal(format!("resolve redeclarations: {e}")))?;
+        let scope = brain_metadata::DeclScope::space(&namespace, space);
+        let predicates = predicate_schema_declared_victims(&wtxn, scope, &redeclared.predicates)
+            .map_err(|e| OpError::Internal(format!("predicate victims: {e}")))?;
+        let relation_types =
+            relation_type_schema_declared_victims(&wtxn, scope, &redeclared.relation_types)
+                .map_err(|e| OpError::Internal(format!("relation type victims: {e}")))?;
+        let mut blockers = Vec::new();
+        for victim in predicates {
+            let count =
+                statement_reference_count_by_predicate(&wtxn, victim.id, REFERENCING_ROW_SCAN_CAP)
+                    .map_err(|e| OpError::Internal(format!("statement reference count: {e}")))?;
+            if count != 0 {
+                blockers.push(("predicate", victim.name, count));
+            }
+        }
+        for victim in relation_types {
+            let count =
+                relation_reference_count_by_type(&wtxn, victim.id, REFERENCING_ROW_SCAN_CAP)
+                    .map_err(|e| OpError::Internal(format!("relation reference count: {e}")))?;
+            if count != 0 {
+                blockers.push(("relation_type", victim.name, count));
+            }
+        }
+        drop(wtxn);
+        blockers
+    };
+    if !blockers.is_empty() {
+        let shown = blockers.iter().take(8).map(|(kind, name, count)| {
+            format!(
+                "{kind} {name:?} still has {} rows",
+                format_reference_count(*count)
+            )
+        });
+        let mut parts: Vec<String> = shown.collect();
+        if blockers.len() > 8 {
+            parts.push(format!("and {} more", blockers.len() - 8));
+        }
+        return Err(OpError::Conflict(format!(
+            "schema_replace: namespace {namespace:?} cannot drop vocabulary that rows \
+             still name: {}; re-declare each unchanged in the document, or remove \
+             those rows first",
+            parts.join(", ")
         )));
     }
 
@@ -123,11 +225,9 @@ pub async fn handle_schema_replace(
     //    extractor in the namespace and then uploads the new document inside
     //    one wtxn — atomic, so a failing upload leaves the prior schema
     //    intact. submit also supplies the WriteId idempotency replay and the
-    //    post-commit OUTSIDE_ACTIVE_SCHEMA flag sweep this handler used to
-    //    hand-roll.
-    let now = crate::txn::now_unix_nanos_pub();
-    let from_version = crate::handlers::schema::current_active(ctx, &namespace)?.unwrap_or(0);
-    let real_writer = crate::handlers::link::downcast_writer_pub(ctx)?;
+    //    post-commit OUTSIDE_ACTIVE_SCHEMA flag sweep, which this handler
+    //    would otherwise hand-roll.
+    let real_writer = crate::handlers::writer_handle::real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_schema_replace_request(&req);
@@ -137,6 +237,11 @@ pub async fn handle_schema_replace(
         // next version so the WAL body carries the value recovery's
         // skip-if-(namespace,version)-exists check compares against.
         version: from_version.saturating_add(1),
+        // The scope the caller named. Its destructive half
+        // (`replace_all` below) reaches exactly this scope's own
+        // declarations, so a space replace cannot touch the vocabulary
+        // its siblings resolve.
+        space,
         blob: req.schema_document.as_bytes().to_vec(),
         declared_predicates: Vec::new(),
         declared_relation_types: Vec::new(),
@@ -146,12 +251,13 @@ pub async fn handle_schema_replace(
         replace_all: true,
         drops: Vec::new(),
     };
-    let write =
-        Write::single(write_id, ctx.executor.caller_space, phase).with_request_hash(request_hash);
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(request_hash);
     let ack = real_writer
         .submit(write)
         .await
-        .map_err(crate::handlers::schema::map_writer_err)?;
+        .map_err(schema_scope::map_writer_err)?;
     let (schema_version, dropped_count) = match ack.single_phase() {
         PhaseAck::UpsertedSchema {
             version, dropped, ..
@@ -159,9 +265,18 @@ pub async fn handle_schema_replace(
         other => {
             return Err(OpError::Internal(format!(
                 "submit(UpsertSchema) returned unexpected PhaseAck: {other:?}"
-            )))
+            )));
         }
     };
+
+    // The replace dropped every declared extractor in the scope and
+    // re-declared whatever the new document carries, so the registry the
+    // shard is dispatching against no longer matches what is stored. Flag
+    // it dirty and let the extractor worker rebuild it off the request
+    // path; until it does, the shard would keep firing extractors whose
+    // rows this replace deleted.
+    ctx.extractors_dirty
+        .store(true, std::sync::atomic::Ordering::Release);
 
     Ok(SchemaReplaceResponse {
         namespace,
@@ -188,23 +303,26 @@ fn hash_schema_replace_request(req: &SchemaReplaceRequest) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::schema::store::{schema_active, schema_upload};
     use brain_metadata::MetadataDb;
-    use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+    use brain_planner::{SharedMetadataDb, WriterHandle};
     use std::sync::Arc;
 
     struct MockDispatcher;
     impl Dispatcher for MockDispatcher {
-        fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0; VECTOR_DIM])
+        fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect())
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect()) })
         }
-        fn embed_query(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0; VECTOR_DIM])
+        fn embed_query<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0xAB; 16]
@@ -234,18 +352,23 @@ mod tests {
             id
         };
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(crate::writer::RealWriterHandle::new(
-            metadata.clone(),
-            hnsw_writer,
-        ));
-        let executor = ExecutorContext::new(
+        let executor = crate::test_support::keyed_executor_for_tests(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
             shared,
+            hnsw_writer,
             metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
+            dir.path(),
         )
         .with_caller_namespace(ns_id);
         let ctx = crate::test_support::ops_context_for_tests(executor, dir.path());
+        // The declarations these tests seed and assert belong to the caller's
+        // namespace, so the handle returned is that namespace's own store —
+        // not the shard store, which holds the registry and nothing a tenant
+        // owns.
+        let metadata = ctx
+            .executor
+            .tenant_store()
+            .expect("caller namespace store must open");
         (dir, ctx, metadata)
     }
 
@@ -276,17 +399,29 @@ mod tests {
         };
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let (tx, rx) = flume::unbounded::<crate::writer::SchemaFlagSweepJob>();
-        let mut real = crate::writer::RealWriterHandle::new(metadata.clone(), hnsw_writer);
+        // One keyed resolver, shared by this writer and the executor below: a
+        // second over the same shard root could not open the per-namespace
+        // file redb already holds.
+        let stores = crate::test_support::keyed_stores_for_tests(metadata.clone(), dir.path());
+        let mut real = crate::writer::RealWriterHandle::new(stores.clone(), hnsw_writer);
         real.set_schema_flag_sweep_sender(tx);
         let writer = Arc::new(real);
-        let executor = ExecutorContext::new(
+        let executor = crate::test_support::executor_sharing_stores(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
             shared,
-            metadata.clone(),
+            stores,
             writer as Arc<dyn WriterHandle>,
         )
         .with_caller_namespace(ns_id);
         let ctx = crate::test_support::ops_context_for_tests(executor, dir.path());
+        // The declarations these tests seed and assert belong to the caller's
+        // namespace, so the handle returned is that namespace's own store —
+        // not the shard store, which holds the registry and nothing a tenant
+        // owns.
+        let metadata = ctx
+            .executor
+            .tenant_store()
+            .expect("caller namespace store must open");
         (dir, ctx, metadata, rx)
     }
 
@@ -297,7 +432,13 @@ mod tests {
         let parsed = parse_schema(doc).unwrap();
         let validated = brain_protocol::schema::validate(&parsed).unwrap();
         let wtxn = metadata.write_txn().unwrap();
-        schema_upload(&wtxn, &validated, 1).unwrap();
+        schema_upload(
+            &wtxn,
+            &validated,
+            brain_metadata::tables::scope::SPACE_BASE,
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -307,12 +448,239 @@ mod tests {
             force_drop_existing: true,
             request_id: rid,
             act_as: None,
+            scope: brain_protocol::SchemaScope::Namespace,
         }
     }
 
     fn active(metadata: &SharedMetadataDb) -> Option<u32> {
         let rtxn = metadata.read_txn().unwrap();
-        schema_active(&rtxn, "acme").unwrap()
+        schema_active(&rtxn, brain_metadata::DeclScope::base("acme")).unwrap()
+    }
+
+    /// Seed one statement on `acme:prefers` so the replace gate has a row to
+    /// find before it can remove the predicate registry entry.
+    fn seed_prefers_statement(
+        metadata: &SharedMetadataDb,
+        ns_id: brain_core::NamespaceId,
+    ) -> brain_core::StatementId {
+        use brain_core::{
+            Entity, EntityId, EntityType, EvidenceRef, ExtractorId, SessionId, Statement,
+            StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
+        };
+        use brain_metadata::entity::ops::normalize_name;
+        use brain_metadata::schema::predicate::predicate_id_by_qname;
+        use brain_metadata::statement::crud::statement_create;
+        use brain_metadata::tables::scope::RowScope;
+
+        let scope = RowScope::from_bytes(ns_id.raw(), [0x11; 16]);
+        let subject = EntityId::new();
+        let wtxn = metadata.write_txn().unwrap();
+        let entity = Entity::new_active(
+            subject,
+            EntityType::PERSON_ID,
+            "Priya".into(),
+            normalize_name("Priya"),
+            1,
+        );
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &entity,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
+        let predicate =
+            predicate_id_by_qname(&wtxn, brain_metadata::DeclScope::base("acme"), "prefers")
+                .unwrap()
+                .expect("prefers declared by seed");
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Preference,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text("tea".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            1_700_000_000_000_000_000,
+            1,
+        );
+        let id = statement_create(
+            &wtxn,
+            scope,
+            SessionId::DEFAULT,
+            &statement,
+            1_700_000_000_000_000_000,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn a_replace_that_omits_a_predicate_rows_still_name_is_refused() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed_schema(&metadata, V1);
+        seed_prefers_statement(&metadata, ctx.executor.caller_namespace);
+        let err = handle_schema_replace(replace_req(V2, [31u8; 16]), &ctx)
+            .await
+            .expect_err("rows naming an omitted predicate must refuse replace");
+        assert!(
+            matches!(err, OpError::Conflict(ref message) if message.contains("prefers")),
+            "the conflict names the blocking predicate"
+        );
+        assert_eq!(
+            active(&metadata),
+            Some(1),
+            "a refused replace must not re-version"
+        );
+        let rtxn = metadata.read_txn().unwrap();
+        assert!(
+            brain_metadata::schema::predicate::predicate_lookup_by_qname(
+                &rtxn,
+                brain_metadata::DeclScope::base("acme"),
+                "prefers",
+            )
+            .unwrap()
+            .is_some(),
+            "the referenced predicate remains registered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replace_that_omits_an_unused_predicate_still_succeeds() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed_schema(&metadata, V1);
+        handle_schema_replace(replace_req(V2, [32u8; 16]), &ctx)
+            .await
+            .expect("an unused predicate may be replaced");
+        assert_eq!(
+            active(&metadata),
+            Some(2),
+            "an unblocked replace advances the version"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replace_that_restates_its_vocabulary_succeeds_with_rows_present_and_keeps_ids() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed_schema(&metadata, V1);
+        let sid = seed_prefers_statement(&metadata, ctx.executor.caller_namespace);
+        let before = {
+            let rtxn = metadata.read_txn().unwrap();
+            brain_metadata::schema::predicate::predicate_lookup_by_qname(
+                &rtxn,
+                brain_metadata::DeclScope::base("acme"),
+                "prefers",
+            )
+            .unwrap()
+            .unwrap()
+            .id
+        };
+        handle_schema_replace(replace_req(V1, [33u8; 16]), &ctx)
+            .await
+            .expect("an unchanged redeclaration preserves references");
+        let rtxn = metadata.read_txn().unwrap();
+        let after = brain_metadata::schema::predicate::predicate_lookup_by_qname(
+            &rtxn,
+            brain_metadata::DeclScope::base("acme"),
+            "prefers",
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+        assert_eq!(before, after, "redeclaring a predicate preserves its id");
+        let statement = brain_metadata::statement::crud::statement_get(&rtxn, sid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            statement.predicate, before,
+            "the existing statement keeps naming the preserved predicate id"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_predicate_whose_statements_are_all_tombstoned_is_still_in_use() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed_schema(&metadata, V1);
+        let sid = seed_prefers_statement(&metadata, ctx.executor.caller_namespace);
+        let wtxn = metadata.write_txn().unwrap();
+        brain_metadata::statement::tombstone::statement_tombstone(
+            &wtxn,
+            sid,
+            brain_core::TombstoneReason::UserRequest,
+            1_700_000_000_000_000_001,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let err = handle_schema_replace(replace_req(V2, [34u8; 16]), &ctx)
+            .await
+            .expect_err("tombstoned history still pins its predicate");
+        assert!(
+            matches!(err, OpError::Conflict(_)),
+            "history and soft-FORGET restore still need the predicate name"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_statement_in_another_namespace_still_pins_its_predicate() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed_schema(&metadata, V1);
+        let other = {
+            let wtxn = metadata.write_txn().unwrap();
+            let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "other", 0).unwrap();
+            wtxn.commit().unwrap();
+            id
+        };
+        seed_prefers_statement(&metadata, other);
+        let err = handle_schema_replace(replace_req(V2, [35u8; 16]), &ctx)
+            .await
+            .expect_err("a cross-namespace statement still pins its predicate");
+        assert!(
+            matches!(err, OpError::Conflict(_)),
+            "a row namespace need not match the coined namespace"
+        );
+    }
+
+    #[tokio::test]
+    async fn force_drop_existing_does_not_bypass_the_in_use_refusal() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed_schema(&metadata, V1);
+        seed_prefers_statement(&metadata, ctx.executor.caller_namespace);
+        let err = handle_schema_replace(replace_req(V2, [36u8; 16]), &ctx)
+            .await
+            .expect_err("force confirms replacement but cannot orphan rows");
+        assert!(
+            matches!(err, OpError::Conflict(_)),
+            "force is not permission to leave rows unable to name their type"
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_marks_the_extractor_registry_dirty() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed_schema(&metadata, V1);
+        assert!(!ctx
+            .extractors_dirty
+            .load(std::sync::atomic::Ordering::Acquire));
+
+        handle_schema_replace(replace_req(V2, [21u8; 16]), &ctx)
+            .await
+            .expect("replace");
+
+        assert!(
+            ctx.extractors_dirty
+                .load(std::sync::atomic::Ordering::Acquire),
+            "without the dirty flag, the shard would keep dispatching extractors \
+             the replace deleted"
+        );
     }
 
     #[tokio::test]

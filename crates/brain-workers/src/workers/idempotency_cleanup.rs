@@ -92,10 +92,11 @@ async fn do_cleanup_cycle(
     }
     let now_nanos = now_unix_nanos();
     let ttl_nanos = u64::try_from(worker.ttl.as_nanos()).unwrap_or(u64::MAX);
-    let metadata = ctx.ops.executor.metadata.clone();
     let started = Instant::now();
     let mut total_deleted = 0usize;
 
+    // Idempotency keys are per-shard replay state, not tenant rows.
+    let metadata = ctx.ops.executor.stores.shared();
     loop {
         if started.elapsed() >= cfg.max_runtime {
             break;

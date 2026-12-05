@@ -1,54 +1,80 @@
-# Brain — single-node deployment.
-#
-# This is the same artifact our own launch pins: `image:` points at a
-# released GHCR tag, never a local source build. Self-hosters run:
-#
-#   cp .env.example .env      # then set BRAIN__LLM__API_KEY
-#   docker compose up -d
-#
-# Pin a real version in production — `latest` is a moving target. Better
-# still, pin the digest from the GitHub Release (immutable):
-#   image: ghcr.io/arc-labs-ai/brain-db@sha256:...
-#
-# The in-image config lives at /etc/brain/config.toml; override single
-# fields with BRAIN__SECTION__FIELD env vars (see .env.example), or bind-
-# mount your own file over it. See DEPLOY.md for the full guide.
+# Brain single-node deployment.
+# Copy .env.example to .env and set both required keys.
+# Run docker compose up -d --build to build from source, or set BRAIN_IMAGE
+# to a released GHCR tag or digest and run docker compose up -d --no-build.
+# The image config is /etc/brain/config.toml. See DEPLOY.md for configuration.
+
+name: brain-db
 
 services:
   brain:
-    image: ghcr.io/arc-labs-ai/brain-db:${BRAIN_VERSION:-latest}
-    # io_uring (Glommio, thread-per-core) needs the io_uring syscalls the
-    # default Docker seccomp profile blocks. Unconfined is the documented
-    # requirement; a custom profile allowing io_uring_* works too.
+    container_name: brain
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-}
+    image: ${BRAIN_IMAGE:-brain:latest}
+    env_file:
+      - path: .env
+        required: false
+    # io_uring (Glommio, thread-per-core) needs two things from the runtime:
+    # the io_uring syscalls, which the default Docker seccomp profile blocks,
+    # and locked memory, because each shard's reactor pins its submission and
+    # completion rings. Unconfined seccomp is the documented requirement (a
+    # custom profile allowing io_uring_* works too); without the raised
+    # memlock limit no shard comes up at all.
     security_opt:
       - seccomp=unconfined
+    ulimits:
+      memlock: -1
     ports:
       # Data plane — the binary wire protocol (CBOR). SDKs connect here.
       - "${BRAIN_WIRE_PORT:-8080}:8080"
-      # Public HTTP — /healthz + /metrics only. The /v1/* admin plane stays
-      # loopback-inside-the-container (reach it via `docker compose exec`).
+      # Public HTTP — /healthz, /readyz and /metrics only. The /v1/* admin
+      # plane stays loopback-inside-the-container (reach it via
+      # `docker compose exec`).
       - "${BRAIN_HTTP_PORT:-9091}:9091"
     environment:
-      # REQUIRED — Brain refuses to boot without a valid provider key.
-      # Provider is derived from BRAIN__LLM__MODEL (default gpt-4o-mini →
-      # OpenAI). Set both in .env.
-      BRAIN__LLM__API_KEY: ${BRAIN__LLM__API_KEY:?set BRAIN__LLM__API_KEY in .env}
-      BRAIN__LLM__MODEL: ${BRAIN__LLM__MODEL:-gpt-4o-mini}
+      RUST_BACKTRACE: "1"
       # Operator admin secret gating the /v1/* admin plane (key mint,
-      # stats). The admin listener refuses to start without it — override
-      # the image placeholder here.
+      # stats). Required: brain-server refuses to boot without it.
       BRAIN__ADMIN__TOKEN: ${BRAIN__ADMIN__TOKEN:?set BRAIN__ADMIN__TOKEN in .env}
+      # The embedding provider key. `[embedder] key_env` names this variable
+      # and the server reads it at boot: it embeds frozen probe inputs, binds
+      # the arena to the vector space they measure, and refuses to start if
+      # the endpoint cannot be asked — an arena bound to a guess would accept
+      # another model's vectors for the life of the data set.
+      BRAIN_EMBED_OPENAI_KEY: ${BRAIN_EMBED_OPENAI_KEY:?set BRAIN_EMBED_OPENAI_KEY in .env}
     volumes:
-      # Durable state (WAL, arena, redb). Never bind this to a tmpfs.
+      # Durable state (WAL, arena, redb) and, under it, the keystore holding
+      # every space and subject key. Memory text is sealed with no plaintext
+      # fallback, so the keys and the rows they open ride one volume: keys
+      # lost while the rows survive leave every stored memory unreadable, and
+      # a boot that finds no keystore mints a fresh one rather than refusing.
+      # Never bind this to a tmpfs.
       - brain-data:/var/lib/brain/data
-      # The embedding model ships inside the image at /opt/brain/models and is
-      # never written at runtime, so it needs no volume. To use a different
-      # model, mount it here and set BRAIN_EMBED_MODEL_DIR to its path.
+      # The destruction log's replica. A destruction is recorded here before
+      # the key is destroyed and a keystore refuses to open behind it, so it
+      # is kept off the store's own volume — it is what still carries the
+      # proof when the store is gone. A second volume on this host is a
+      # development convenience, not separate custody: for that, bind this
+      # path to storage the engine can only append to.
+      - brain-destruction-log:/var/lib/brain/destruction-log
+      # The GLiNER classifier ships inside the image at /opt/brain/models and
+      # is never written at runtime, so it needs no volume. Embedding is a
+      # network call to the endpoint `[embedder]` names and carries no weights
+      # at all.
     restart: unless-stopped
-    # The image ships its own HEALTHCHECK (curl /healthz on 9091); compose
-    # surfaces it in `docker compose ps`. Stopping is graceful: tini
-    # forwards SIGTERM so brain-server flushes and shuts down cleanly.
+    # /readyz gates container health on shard readiness.
+    healthcheck:
+      retries: 3
+      timeout: 3s
+      interval: 10s
+      start_period: 30s
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9091/readyz"]
     stop_grace_period: 30s
 
 volumes:
   brain-data:
+  brain-destruction-log:

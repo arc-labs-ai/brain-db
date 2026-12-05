@@ -63,6 +63,14 @@ pub struct EntityUpdateRequest {
     pub attributes_blob: Vec<u8>,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
+    /// Effective identity this update runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    /// The update is scoped to the effective `(namespace, space)`: a foreign
+    /// tenant's entity id reads as `NotFound`, never across the boundary.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 /// `ENTITY_RENAME` (0x0133).
@@ -80,6 +88,12 @@ pub struct EntityRenameRequest {
     pub move_to_alias: bool,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
+    /// Effective identity this rename runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 /// `ENTITY_MERGE` (0x0134).
@@ -93,15 +107,28 @@ pub struct EntityMergeRequest {
     pub reason: String,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
+    /// Effective identity this merge runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 /// `ENTITY_UNMERGE` (0x0135).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// No longer `Copy`: the `act_as` selector owns two `String`s.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntityUnmergeRequest {
     #[serde(with = "serde_bytes")]
     pub merged_entity: WireUuid,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
+    /// Effective identity this unmerge runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 /// `ENTITY_RESOLVE` (0x0136).
@@ -128,7 +155,8 @@ pub struct EntityResolveRequest {
 /// `ENTITY_LIST` (0x0137).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntityListRequest {
-    /// `0` = no filter; otherwise an EntityTypeId.
+    /// The EntityTypeId to enumerate. Required: listing every type at once
+    /// is not offered in v1.0, and `0` is refused as an invalid request.
     pub entity_type_id: u32,
     /// Empty = no filter.
     pub name_prefix: String,
@@ -157,6 +185,14 @@ pub struct EntityTombstoneRequest {
     pub reason: String,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
+    /// Effective identity this tombstone runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    /// Scoped to the effective `(namespace, space)` — a foreign tenant's
+    /// entity id reads as `NotFound` rather than being tombstoned.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 #[cfg(test)]
@@ -219,13 +255,13 @@ mod tests {
         let view = EntityView {
             entity_id: sample_uuid(1),
             entity_type_id: 1,
-            canonical_name: "Alice".to_owned(),
-            normalized_name: "alice".to_owned(),
+            canonical_name: Some("Alice".to_owned()),
+            normalized_name: Some("alice".to_owned()),
             aliases: vec!["Alyss".to_owned()],
             attributes_blob: Vec::new(),
             mention_count: 3,
-            created_at_unix_nanos: 1,
-            updated_at_unix_nanos: 2,
+            created_at_unix_nanos: Some(1),
+            updated_at_unix_nanos: Some(2),
             merged_into: [0; 16],
             embedding_version: 1,
             flags: 0,
@@ -256,13 +292,19 @@ pub struct EntityView {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
-    pub canonical_name: String,
-    pub normalized_name: String,
+    /// The earliest readable mention's spelling. `None` when the entity is
+    /// unnamed — every subject who named it was erased, or its mentions are
+    /// archived. `Some("")` is a name that is empty; the two never coincide.
+    pub canonical_name: Option<String>,
+    /// `canonical_name` normalized; `None` exactly when it is.
+    pub normalized_name: Option<String>,
     pub aliases: Vec<String>,
     pub attributes_blob: Vec<u8>,
     pub mention_count: u32,
-    pub created_at_unix_nanos: u64,
-    pub updated_at_unix_nanos: u64,
+    /// The earliest and latest readable mention's `recorded_at`. `None` for
+    /// an unnamed entity: the identity row records no time.
+    pub created_at_unix_nanos: Option<u64>,
+    pub updated_at_unix_nanos: Option<u64>,
     /// `[0; 16]` when not merged (the wire form avoids `Option<[u8; 16]>`;
     /// consumers treat all-zero as None).
     #[serde(with = "serde_bytes")]
@@ -332,6 +374,11 @@ pub enum ResolutionOutcomeWire {
     Created = 2,
     Ambiguous = 3,
     NotFound = 4,
+    /// A resolver outcome this build cannot name reads as unknown; the
+    /// surrounding response still decodes, so a peer one version ahead can
+    /// describe an outcome this build does not know.
+    #[serde(other)]
+    Unknown = 255,
 }
 
 /// Reply to `ENTITY_RESOLVE`.
@@ -392,4 +439,49 @@ impl EntityListResponseFrame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntityTombstoneResponse {
     pub tombstoned_at_unix_nanos: u64,
+}
+
+// ============================================================
+// Entity type introspection
+// ============================================================
+
+/// `ENTITY_TYPE_LIST` (`0x0139`). The entity types the caller can use,
+/// each with the numeric id the rest of this API takes.
+///
+/// Every other entity op identifies a type by `entity_type_id`, a u32 the
+/// registry assigns. Nothing else reports it: a schema document names its
+/// types without ids, and a type the extractor coined is not in any
+/// document at all. A caller who read `acme:Device` off a recalled memory
+/// had no way to turn that name into the number `ENTITY_CREATE` and
+/// `ENTITY_LIST` demand, short of guessing integers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EntityTypeListRequest {
+    /// Effective identity this listing runs as. `None` means the
+    /// connection's own key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<crate::ActAs>,
+}
+
+/// One row in [`EntityTypeListResponseFrame`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EntityTypeListItem {
+    /// What every other entity op means by `entity_type_id`.
+    pub entity_type_id: u32,
+    /// `<namespace>:<Name>` — `brain:Person` for a built-in, the caller's
+    /// own namespace for a type they declared or the extractor coined.
+    pub type_qname: String,
+    /// False when the type was coined from a write rather than declared in
+    /// a schema document. Both are usable; only a declared type survives a
+    /// schema replace.
+    pub declared: bool,
+    pub created_at_unix_nanos: u64,
+}
+
+/// `ENTITY_TYPE_LIST_RESP` (`0x01B9`). Single-frame snapshot: the registry
+/// holds the built-ins plus whatever one tenant has declared or coined,
+/// which is bounded by a domain rather than by corpus size.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EntityTypeListResponseFrame {
+    pub items: Vec<EntityTypeListItem>,
+    pub total: u32,
 }

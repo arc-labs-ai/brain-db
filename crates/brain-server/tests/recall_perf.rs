@@ -29,7 +29,7 @@ use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 use brain_core::MemoryId;
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{
     GraphError, GraphQuery, GraphRetriever, GraphRetrieverConfig, IndexParams, LexicalError,
     LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId,
@@ -52,18 +52,29 @@ const WARMUP_ITERATIONS: usize = 10;
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
@@ -101,6 +112,7 @@ struct CannedLexical {
 impl LexicalRetriever for CannedLexical {
     fn retrieve(
         &self,
+        _namespace: brain_core::NamespaceId,
         _query: &LexicalQuery,
         _scope: LexicalScope,
         _config: &LexicalRetrieverConfig,
@@ -139,12 +151,23 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).expect("open metadata"));
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
+    // One resolver, keyed, shared by the writer and the executor. A keyless
+    // store provisions no space and admits no write, so an ENCODE through this
+    // fixture would be refused; the fixture sources are in-process material
+    // and prove nothing about key handling, which is what they are for.
+    let stores = brain_planner::executor::context::NamespaceStores::new(
+        metadata.clone(),
+        tempdir.path().to_path_buf(),
+    )
+    .with_key_sources(Arc::new(
+        brain_planner::executor::context::FixtureKeySources,
+    ));
+    let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
 
     let executor = ExecutorContext::new(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         shared,
-        metadata,
+        stores,
         writer as Arc<dyn WriterHandle>,
     );
 
@@ -244,6 +267,12 @@ fn recall_req(txn_id: Option<[u8; 16]>) -> RecallRequest {
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     }
 }
 

@@ -2,8 +2,8 @@
 //!
 //! Exercises the resolver path that fires when the embedding tier
 //! lands a candidate in the ambiguous band (`[PARTIAL_MATCH_FLOOR,
-//! EMBED_RESOLVE_THRESHOLD)`). The disambiguator is faked so the
-//! tests pin the resolver's *act on the verdict* behaviour:
+//! embed_threshold)`). The disambiguator is faked so the tests pin the
+//! resolver's *act on the verdict* behaviour:
 //!
 //! - `Confirmed` -> alias onto the existing entity, tier =
 //!   `Disambiguated`, no merge proposal.
@@ -12,7 +12,7 @@
 //! - `Uncertain` -> mint a fresh entity, tier = `Created`, merge
 //!   proposal enqueued (existing fallback).
 //!
-//! The fakes deliberately bypass `BrainLlmDisambiguator` and the
+//! The fakes deliberately bypass `EntityDisambiguator` and the
 //! `LlmCandidateView` views — the production resolver's
 //! single-candidate confirmation calls its own one-line prompt grammar
 //! (`YES <conf>` / `NO` / `UNCERTAIN`), so the fake `LlmClient` just
@@ -22,17 +22,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use brain_core::{Entity, EntityId, EntityType, EntityTypeId};
-use brain_embed::{Dispatcher, EmbedError};
+use brain_embed::Dispatcher;
 use brain_extractors::resolver::{
     resolve_or_create_with_deps, Disambiguation, EmbeddingDeps, EntityDisambiguator,
-    PrecomputedVerdicts, Resolution, ResolutionTier, StagedEntityVectors,
+    LlmCandidateView, MatchVerdict, PrecomputedVerdicts, Resolution, ResolutionTier,
+    StagedEntityVectors,
 };
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
 use brain_index::VECTOR_DIM;
 use brain_llm::client::LlmFuture;
 use brain_llm::types::{LlmRequest, LlmResponse};
 use brain_llm::LlmClient;
-use brain_metadata::entity::ops::{entity_get, entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_get, normalize_name};
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
 
@@ -42,6 +43,28 @@ fn test_scope() -> RowScope {
 }
 use parking_lot::RwLock;
 use tempfile::TempDir;
+
+/// The key source these tests name entities under: a fixed name-tag key, so a
+/// tag computed in one transaction matches one computed in the next, plus the
+/// fixture subject's data key.
+fn keys() -> brain_metadata::tables::entity_mention::InMemoryEntityKeys {
+    brain_metadata::tables::entity_mention::fixture_entity_keys()
+}
+
+/// The subject every surface form in these tests is attributed to, with the
+/// keys that read what it wrote. An entity row holds no name: every spelling
+/// is a mention sealed under one subject's data key, so a resolver pass names
+/// a subject or it records nothing.
+fn mctx(
+    k: &brain_metadata::tables::entity_mention::InMemoryEntityKeys,
+) -> brain_extractors::resolver::MentionContext<'_> {
+    brain_extractors::resolver::MentionContext {
+        keys: k,
+        subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        session: brain_core::SessionId::DEFAULT,
+        memory_id: brain_core::MemoryId::from_raw(1),
+    }
+}
 
 const NOW: u64 = 1_700_000_000_000_000_000;
 
@@ -54,29 +77,31 @@ const NOW: u64 = 1_700_000_000_000_000_000;
 /// counter so tests can assert the disambiguator actually fired.
 struct FakeDisambiguator {
     reply: String,
+    /// Provider spend the fake reports for each completion, so a test can
+    /// assert that the resolver carries a real charge out of the call.
+    cost_micro_usd: u64,
     calls: Mutex<u32>,
 }
 
 impl FakeDisambiguator {
-    fn confirming() -> Arc<Self> {
+    fn with_reply(reply: &str, cost_micro_usd: u64) -> Arc<Self> {
         Arc::new(Self {
-            reply: "YES 0.95".into(),
+            reply: reply.into(),
+            cost_micro_usd,
             calls: Mutex::new(0),
         })
+    }
+
+    fn confirming() -> Arc<Self> {
+        Self::with_reply("YES 0.95", 0)
     }
 
     fn rejecting() -> Arc<Self> {
-        Arc::new(Self {
-            reply: "NO".into(),
-            calls: Mutex::new(0),
-        })
+        Self::with_reply("NO", 0)
     }
 
     fn uncertain() -> Arc<Self> {
-        Arc::new(Self {
-            reply: "UNCERTAIN".into(),
-            calls: Mutex::new(0),
-        })
+        Self::with_reply("UNCERTAIN", 0)
     }
 
     fn call_count(&self) -> u32 {
@@ -88,6 +113,7 @@ impl LlmClient for FakeDisambiguator {
     fn complete<'a>(&'a self, _request: LlmRequest) -> LlmFuture<'a> {
         *self.calls.lock().unwrap() += 1;
         let content = self.reply.clone();
+        let cost_micro_usd = self.cost_micro_usd;
         Box::pin(async move {
             Ok(LlmResponse {
                 truncated: false,
@@ -96,7 +122,7 @@ impl LlmClient for FakeDisambiguator {
                 tokens_out: 0,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
-                cost_micro_usd: 0,
+                cost_micro_usd,
                 model_version: "fake-model".into(),
             })
         })
@@ -131,28 +157,39 @@ impl ScriptedEmbedder {
 }
 
 impl Dispatcher for ScriptedEmbedder {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        if let Some(v) = self.table.lock().unwrap().get(text).copied() {
-            return Ok(v);
-        }
-        let h = blake3::hash(text.as_bytes());
-        let axis = (u32::from_le_bytes([
-            h.as_bytes()[0],
-            h.as_bytes()[1],
-            h.as_bytes()[2],
-            h.as_bytes()[3],
-        ]) as usize
-            % (VECTOR_DIM - 64))
-            + 64;
-        let mut v = [0.0_f32; VECTOR_DIM];
-        v[axis] = 1.0;
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            if let Some(v) = self.table.lock().unwrap().get(text).copied() {
+                return Ok(v);
+            }
+            let h = blake3::hash(text.as_bytes());
+            let axis = (u32::from_le_bytes([
+                h.as_bytes()[0],
+                h.as_bytes()[1],
+                h.as_bytes()[2],
+                h.as_bytes()[3],
+            ]) as usize
+                % (VECTOR_DIM - 64))
+                + 64;
+            let mut v = [0.0_f32; VECTOR_DIM];
+            v[axis] = 1.0;
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
@@ -209,7 +246,17 @@ fn seed_entity(
         NOW,
     );
     let wtxn = db.write_txn().unwrap();
-    entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &ent).unwrap();
+    brain_metadata::entity::ops::entity_put_named(
+        &wtxn,
+        &keys(),
+        test_scope(),
+        &ent,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     hnsw.write().insert(id, &vector).unwrap();
     id
@@ -282,6 +329,7 @@ fn two_phase_resolve(
             let mut plan_staged = StagedEntityVectors::new();
             resolve_or_create_with_deps(
                 &plan_txn,
+                &mctx(&keys()),
                 test_scope(),
                 surface,
                 "brain:Person",
@@ -296,7 +344,9 @@ fn two_phase_resolve(
         }
         let mut v = PrecomputedVerdicts::new();
         for p in pending {
-            let verdict = futures_lite::future::block_on(dis.confirm(&p.view, &p.raw_surface));
+            let verdict =
+                futures_lite::future::block_on(dis.confirm("acme", &p.view, &p.raw_surface))
+                    .verdict;
             v.insert(p.norm_surface, p.candidate, verdict);
         }
         v
@@ -313,6 +363,7 @@ fn two_phase_resolve(
     let mut staged = StagedEntityVectors::new();
     let res = resolve_or_create_with_deps(
         &wtxn,
+        &mctx(&keys()),
         test_scope(),
         surface,
         "brain:Person",
@@ -344,7 +395,9 @@ fn auto_alias_rejected_by_disambiguator_creates_distinct_entity() {
     let seed_id = auto_alias_band_scenario(&mut db, &hnsw, &embedder);
 
     let backend = FakeDisambiguator::rejecting();
-    let disambiguator = Arc::new(EntityDisambiguator::new(backend.clone(), "fake-model"));
+    let disambiguator = Arc::new(EntityDisambiguator::new(Arc::new(
+        brain_llm::FixedResolver::new(backend.clone()),
+    )));
     let embed_deps = embed_deps_for(embedder, hnsw);
 
     let res = two_phase_resolve(&db, &embed_deps, Some(disambiguator.as_ref()), "Japan");
@@ -366,7 +419,7 @@ fn auto_alias_rejected_by_disambiguator_creates_distinct_entity() {
 
     // The seed must NOT have picked up the surface form as an alias.
     let rtxn = db.read_txn().unwrap();
-    let seed = entity_get(&rtxn, seed_id).unwrap().unwrap();
+    let seed = entity_get(&rtxn, &keys(), seed_id).unwrap().unwrap();
     assert!(
         !seed.aliases.iter().any(|a| a == "Japan"),
         "distinct entity wrongly aliased onto seed; got {:?}",
@@ -398,7 +451,9 @@ fn auto_alias_confirmed_by_disambiguator_still_merges() {
     let seed_id = auto_alias_band_scenario(&mut db, &hnsw, &embedder);
 
     let backend = FakeDisambiguator::confirming();
-    let disambiguator = Arc::new(EntityDisambiguator::new(backend.clone(), "fake-model"));
+    let disambiguator = Arc::new(EntityDisambiguator::new(Arc::new(
+        brain_llm::FixedResolver::new(backend.clone()),
+    )));
     let embed_deps = embed_deps_for(embedder, hnsw);
 
     let res = two_phase_resolve(&db, &embed_deps, Some(disambiguator.as_ref()), "Japan");
@@ -408,7 +463,7 @@ fn auto_alias_confirmed_by_disambiguator_still_merges() {
     assert_eq!(backend.call_count(), 1);
 
     let rtxn = db.read_txn().unwrap();
-    let seed = entity_get(&rtxn, seed_id).unwrap().unwrap();
+    let seed = entity_get(&rtxn, &keys(), seed_id).unwrap().unwrap();
     assert!(
         seed.aliases.iter().any(|a| a == "Japan"),
         "confirmed match must alias onto seed; got {:?}",
@@ -441,7 +496,9 @@ fn confirmed_verdict_aliases_onto_existing_entity() {
     let closer_id = ambiguous_band_scenario(&mut db, &hnsw, &embedder);
 
     let backend = FakeDisambiguator::confirming();
-    let disambiguator = Arc::new(EntityDisambiguator::new(backend.clone(), "fake-model"));
+    let disambiguator = Arc::new(EntityDisambiguator::new(Arc::new(
+        brain_llm::FixedResolver::new(backend.clone()),
+    )));
     let embed_deps = embed_deps_for(embedder, hnsw);
 
     let res = two_phase_resolve(
@@ -457,7 +514,7 @@ fn confirmed_verdict_aliases_onto_existing_entity() {
 
     // Alias landed on the existing entity.
     let rtxn = db.read_txn().unwrap();
-    let got = entity_get(&rtxn, closer_id).unwrap().unwrap();
+    let got = entity_get(&rtxn, &keys(), closer_id).unwrap().unwrap();
     assert!(
         got.aliases.iter().any(|a| a == "Acme Holdings"),
         "alias not written; got {:?}",
@@ -486,7 +543,9 @@ fn rejected_verdict_creates_fresh_entity_without_merge_proposal() {
     let closer_id = ambiguous_band_scenario(&mut db, &hnsw, &embedder);
 
     let backend = FakeDisambiguator::rejecting();
-    let disambiguator = Arc::new(EntityDisambiguator::new(backend.clone(), "fake-model"));
+    let disambiguator = Arc::new(EntityDisambiguator::new(Arc::new(
+        brain_llm::FixedResolver::new(backend.clone()),
+    )));
     let embed_deps = embed_deps_for(embedder, hnsw);
 
     let res = two_phase_resolve(
@@ -528,7 +587,9 @@ fn uncertain_verdict_falls_through_to_create_plus_merge_proposal() {
     let closer_id = ambiguous_band_scenario(&mut db, &hnsw, &embedder);
 
     let backend = FakeDisambiguator::uncertain();
-    let disambiguator = Arc::new(EntityDisambiguator::new(backend.clone(), "fake-model"));
+    let disambiguator = Arc::new(EntityDisambiguator::new(Arc::new(
+        brain_llm::FixedResolver::new(backend.clone()),
+    )));
     let embed_deps = embed_deps_for(embedder, hnsw);
 
     let res = two_phase_resolve(
@@ -559,4 +620,44 @@ fn uncertain_verdict_falls_through_to_create_plus_merge_proposal() {
     let proposal = &pending[0];
     assert_eq!(proposal.source_entity, res.entity_id.to_bytes());
     assert_eq!(proposal.candidate_entity, closer_id.to_bytes());
+}
+
+/// Every disambiguation call carries the provider's charge back out, including
+/// the calls whose answer the resolver cannot use.
+///
+/// The unparseable case is the one that matters most: the provider billed a
+/// completion, the resolver could not read it, and falling back to the
+/// cosine-only path does not make the charge go away. A verdict carrying no
+/// cost would leave every LLM judgement on the write path invisible to spend
+/// accounting.
+#[test]
+fn confirm_carries_provider_cost_even_when_the_reply_is_unusable() {
+    let view = LlmCandidateView {
+        entity_id: EntityId::new(),
+        canonical_name: "Tokyo".into(),
+        aliases: Vec::new(),
+        entity_type_name: "Person".into(),
+    };
+
+    let usable = FakeDisambiguator::with_reply("YES 0.95", 1_234);
+    let dis = EntityDisambiguator::new(Arc::new(brain_llm::FixedResolver::new(usable.clone())));
+    let outcome = futures_lite::future::block_on(dis.confirm("acme", &view, "Tokyo"));
+    assert!(
+        matches!(outcome.verdict, MatchVerdict::Confirmed { .. }),
+        "a parseable YES above the floor confirms the candidate",
+    );
+    assert_eq!(outcome.cost_micro_usd, 1_234, "spend follows the verdict");
+
+    let garbage = FakeDisambiguator::with_reply("I think they might be?", 777);
+    let dis = EntityDisambiguator::new(Arc::new(brain_llm::FixedResolver::new(garbage.clone())));
+    let outcome = futures_lite::future::block_on(dis.confirm("acme", &view, "Tokyo"));
+    assert!(
+        matches!(outcome.verdict, MatchVerdict::Skipped { .. }),
+        "an unparseable reply degrades to the no-disambiguator path",
+    );
+    assert_eq!(
+        outcome.cost_micro_usd, 777,
+        "a billed reply we could not parse is still spend",
+    );
+    assert_eq!(garbage.call_count(), 1);
 }

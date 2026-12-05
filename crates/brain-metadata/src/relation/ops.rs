@@ -21,6 +21,24 @@
 //! - Cardinality probes prefix-scan the unified table by
 //!   `(from, Typed(rel_type_id), *)` and filter on sidecar
 //!   `is_current = 1`.
+//!
+//! ## Every read here is the shape, never the payload
+//!
+//! A relation's properties are payload under the subject whose memory
+//! asserted it (§9a, §6b), and none of these read paths takes a key. So
+//! every [`Relation`] they return carries an **empty**
+//! `properties_blob`, with or without a key in reach. A caller that
+//! wants the properties opens them explicitly with
+//! [`crate::tables::relation::relation_properties`] or
+//! [`crate::tables::relation::relation_with_properties`], which refuse
+//! once the contributing subject's key is destroyed.
+//!
+//! That split is what keeps the row enumerable after an erasure: a
+//! listing of relations whose subject has been erased reads exactly like
+//! a listing of live ones, because erasure has to be able to find what
+//! to remove. A read that rendered the payload would instead have to
+//! choose between failing a whole page over one unreadable row and
+//! quietly returning it as if it had no properties.
 
 use brain_core::{canonical_pair, Relation};
 use brain_core::{
@@ -34,7 +52,8 @@ use crate::tables::edge::{
     self, derived_by, origin, EdgeData, EdgeKeyError, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
 use crate::tables::relation::{
-    metadata_from_relation, relation_from_metadata, RelationMetadata, RELATION_BY_EVIDENCE_TABLE,
+    metadata_from_relation, relation_from_metadata, RelationAttribution, RelationMetadata,
+    RelationPropertyError, RELATIONS_BY_SESSION_TABLE, RELATION_BY_EVIDENCE_TABLE,
     RELATION_METADATA_TABLE,
 };
 use crate::tables::scope::RowScope;
@@ -108,11 +127,29 @@ pub enum RelationOpError {
         actual: EntityTypeId,
     },
 
+    /// The declared refinement hierarchy refused the edge, or could not be
+    /// consulted. [`HierarchyError::WouldCloseCycle`] is the refusal a caller
+    /// acts on: a hierarchy must stay acyclic, because with a cycle every
+    /// object in it refines every other and the refinement rung decides at
+    /// random.
+    ///
+    /// [`HierarchyError::WouldCloseCycle`]: crate::schema::hierarchy::HierarchyError::WouldCloseCycle
+    #[error("hierarchy: {0}")]
+    Hierarchy(#[from] crate::schema::hierarchy::HierarchyError),
+
     #[error("relation type op: {0}")]
     RelationTypeOp(#[from] RelationTypeOpError),
 
     #[error("entity op: {0}")]
     EntityOp(#[from] EntityOpError),
+
+    /// The row's properties could not be sealed. Either the write named
+    /// no contributing subject to seal them under, or that subject's
+    /// data key is absent or destroyed. Both are refusals: a relation's
+    /// properties are payload, and this layer stores no plaintext
+    /// alternative.
+    #[error("relation properties: {0}")]
+    Properties(#[from] RelationPropertyError),
 }
 
 // ---------------------------------------------------------------------------
@@ -133,14 +170,14 @@ pub const DEFAULT_LIST_LIMIT: usize = 1_000;
 // Read paths.
 // ---------------------------------------------------------------------------
 
-/// Count non-tombstoned relation rows in `namespace_id` that key on
-/// `relation_type_id`, capped at `limit` (pass `usize::MAX` for an
-/// exact count). Used by `SCHEMA_DROP`'s in-use safety gate — dropping
-/// a relation_type that still has live relations requires the caller's
-/// explicit `force`.
-pub fn relation_live_count_by_type(
+/// Count relation metadata rows that name `relation_type_id`, capped at
+/// `limit` (pass `usize::MAX` for an exact count). The question is whether
+/// removing the registry row would leave a typed edge unable to name its
+/// relation type, so tombstoned relations count because their metadata still
+/// stamps the type id and remains part of history. The row namespace need not
+/// be the namespace that coined the type, so namespace filtering is unsafe.
+pub fn relation_reference_count_by_type(
     wtxn: &WriteTransaction,
-    namespace_id: u32,
     relation_type_id: RelationTypeId,
     limit: usize,
 ) -> Result<usize, RelationOpError> {
@@ -153,7 +190,7 @@ pub fn relation_live_count_by_type(
     for entry in t.iter()? {
         let (_, v) = entry?;
         let row: RelationMetadata = v.value();
-        if row.namespace_id == namespace_id && row.relation_type_id == want && row.tombstoned == 0 {
+        if row.relation_type_id == want {
             count += 1;
             if count >= limit {
                 break;
@@ -163,7 +200,9 @@ pub fn relation_live_count_by_type(
     Ok(count)
 }
 
-/// Fetch a relation by id. Returns `None` if absent.
+/// Fetch a relation's shape by id. Returns `None` if absent.
+///
+/// `properties_blob` comes back empty; see the module docs.
 pub fn relation_get(
     rtxn: &ReadTransaction,
     id: RelationId,
@@ -227,6 +266,66 @@ pub fn relation_list_to(
     filter: &RelationListFilter,
 ) -> Result<Vec<Relation>, RelationOpError> {
     list_directional(rtxn, scope, entity, filter, /* outgoing */ false)
+}
+
+/// List the relations extracted within one session, narrowed by
+/// `filter`'s row predicates (`relation_type`, `current_only`).
+///
+/// `session` names exactly one session. `SessionId::DEFAULT` selects the
+/// relations carrying no session and nothing else; every other value
+/// selects that session and nothing else. No value means "every session" —
+/// a caller wanting the whole space anchors on an endpoint via
+/// [`relation_list_from`] / [`relation_list_to`] instead.
+///
+/// Anchored on [`RELATIONS_BY_SESSION_TABLE`], so the walk visits one
+/// session's sidecars rather than every edge at an endpoint. Tombstoned
+/// relations are excluded unless `include_tombstoned`.
+pub fn relation_list_in_session(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    session: brain_core::SessionId,
+    filter: &RelationListFilter,
+    include_tombstoned: bool,
+) -> Result<Vec<Relation>, RelationOpError> {
+    let cap = if filter.limit == 0 {
+        DEFAULT_LIST_LIMIT
+    } else {
+        filter.limit.min(DEFAULT_LIST_LIMIT)
+    };
+    let ns = scope.namespace_id;
+    let ag = scope.space_id_bytes;
+    let want = session.raw();
+    let by_session = rtxn.open_table(RELATIONS_BY_SESSION_TABLE)?;
+    let sidecar = rtxn.open_table(RELATION_METADATA_TABLE)?;
+    let lo = (ns, ag, want, [0u8; 16]);
+    let hi = (ns, ag, want, [0xffu8; 16]);
+    let mut out = Vec::new();
+    for entry in by_session.range(lo..=hi)? {
+        let (k, _) = entry?;
+        let (_, _, _, id_bytes) = k.value();
+        let Some(meta) = sidecar.get(&id_bytes)?.map(|g| g.value()) else {
+            continue;
+        };
+        if meta.session_id != want || meta.namespace_id != ns || meta.space_id_bytes != ag {
+            continue;
+        }
+        if meta.is_tombstoned() && !include_tombstoned {
+            continue;
+        }
+        if filter.current_only && !meta.is_current() {
+            continue;
+        }
+        if let Some(want_type) = filter.relation_type {
+            if meta.relation_type_id != want_type.raw() {
+                continue;
+            }
+        }
+        out.push(relation_from_metadata(RelationId::from(id_bytes), &meta));
+        if out.len() >= cap {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn list_directional(
@@ -391,7 +490,7 @@ fn list_directional_page(
     let mut has_more = false;
     let mut last_key: Option<Vec<u8>> = None;
 
-    for entry in table.range::<&[u8]>((lo_bound, hi_bound))? {
+    for entry in table.range((lo_bound, hi_bound))? {
         let (k, v) = entry?;
         let raw = k.value();
         let key = edge::EdgeKey::decode(raw)?;
@@ -487,15 +586,29 @@ pub fn relations_with_evidence(
 
 /// Create a new relation.
 ///
+/// Both endpoints must reside in the caller's exact namespace and space.
+/// An absent or non-resident endpoint returns [`RelationOpError::UnknownEntity`]
+/// with the same id, so a refusal reveals no entity in another scope.
+/// Attribution and keying scope mismatches are refused before endpoint
+/// resolution, regardless of whether either endpoint exists.
+///
 /// Endpoints are validated against the entity types the relation type
 /// declares. An inverted relation — one whose endpoints are the exact
 /// mirror image of a concretely declared `from` / `to` pair — is
 /// corrected by exchanging them (and logged); any other violation is
 /// rejected with [`RelationOpError::EndpointTypeViolation`]. See
 /// `resolve_endpoint_direction`.
+///
+/// `attribution` names the subject whose memory asserted the relation.
+/// The row's properties are sealed under that subject's data key and the
+/// row joins that subject's erasure enumeration, so an erasure drops
+/// exactly the edges one subject asserted. A caller that cannot name a
+/// subject passes [`RelationAttribution::Unattributed`], and a
+/// properties blob then has no key to seal it under and is **refused**.
 pub fn relation_create(
     wtxn: &WriteTransaction,
     scope: RowScope,
+    attribution: &RelationAttribution<'_>,
     session: brain_core::SessionId,
     r: &Relation,
     now_unix_nanos: u64,
@@ -506,8 +619,10 @@ pub fn relation_create(
         ));
     }
 
-    let from_entity_type = require_entity_exists(wtxn, r.from_entity)?;
-    let to_entity_type = require_entity_exists(wtxn, r.to_entity)?;
+    require_attribution_scope(scope, attribution)?;
+
+    let from_entity_type = require_entity_exists(wtxn, scope, r.from_entity)?;
+    let to_entity_type = require_entity_exists(wtxn, scope, r.to_entity)?;
     let declared = lookup_type(wtxn, r.relation_type)?;
     let (cardinality, is_symmetric) = (declared.cardinality, declared.is_symmetric);
 
@@ -517,6 +632,26 @@ pub fn relation_create(
     // said. A relation type with no declared type (`Any`, or an
     // implicit-from-write type) constrains nothing.
     let direction = resolve_endpoint_direction(r, from_entity_type, to_entity_type, &declared)?;
+
+    // A hierarchy edge decides contradiction (§6a), and a cycle in the
+    // hierarchy makes everything refine everything. An edge of a
+    // hierarchy-flagged type whose target already reaches its source is
+    // refused. The test is unbounded reachability, not a depth probe: a cycle
+    // longer than the refinement cap is still a cycle, and a bounded probe
+    // would admit it one edge at a time.
+    if crate::schema::hierarchy::hierarchy_edge_closes_cycle(
+        wtxn,
+        scope,
+        r.relation_type,
+        r.from_entity,
+        r.to_entity,
+    )? {
+        return Err(crate::schema::hierarchy::HierarchyError::WouldCloseCycle {
+            from: r.from_entity,
+            to: r.to_entity,
+        }
+        .into());
+    }
 
     {
         let t = wtxn.open_table(RELATION_METADATA_TABLE)?;
@@ -562,18 +697,31 @@ pub fn relation_create(
     // Many tuples (different `from`/`to`) never match here, so legitimate
     // multi-values are preserved.
     if let Some(existing) = find_identical_active_relation(wtxn, scope, &to_insert)? {
+        // One row, several contributors: the fold is keyed on content
+        // with no subject in it, so this subject joins the existing
+        // row's enumeration rather than producing a second row. Its
+        // properties are the first contributor's and are not re-sealed.
+        attribute(wtxn, scope, existing, attribution)?;
         return Ok(existing);
     }
 
     let conflicting = find_cardinality_conflicts(wtxn, scope, &to_insert, cardinality)?;
     match conflicting.len() {
         0 => {
-            insert_new_relation(wtxn, scope, session, &to_insert, now_unix_nanos)?;
+            insert_new_relation(
+                wtxn,
+                scope,
+                attribution,
+                session,
+                &to_insert,
+                now_unix_nanos,
+            )?;
             Ok(to_insert.id)
         }
         1 => relation_supersede(
             wtxn,
             scope,
+            attribution,
             session,
             conflicting[0],
             &to_insert,
@@ -587,9 +735,19 @@ pub fn relation_create(
 }
 
 /// Supersede `old_id` with `new_relation`.
+///
+/// Both replacement endpoints must reside in the caller's exact scope;
+/// absent and non-resident endpoints return [`RelationOpError::UnknownEntity`].
+///
+/// `attribution` is the subject asserting the replacement, and the
+/// replacement's properties seal under it. The superseded row keeps its
+/// own subject and its own sealed properties — a supersession rewrites
+/// no payload.
+#[allow(clippy::too_many_arguments)]
 pub fn relation_supersede(
     wtxn: &WriteTransaction,
     scope: RowScope,
+    attribution: &RelationAttribution<'_>,
     session: brain_core::SessionId,
     old_id: RelationId,
     new_relation: &Relation,
@@ -615,6 +773,8 @@ pub fn relation_supersede(
     if scope != old.scope() {
         return Err(RelationOpError::NotFound(old_id));
     }
+    require_entity_exists(wtxn, scope, new_relation.from_entity)?;
+    require_entity_exists(wtxn, scope, new_relation.to_entity)?;
     if old.is_tombstoned() {
         return Err(RelationOpError::AlreadyTombstoned(old_id));
     }
@@ -662,7 +822,14 @@ pub fn relation_supersede(
         t.insert(&old_id.to_bytes(), &old)?;
     }
 
-    insert_new_relation(wtxn, scope, session, &new_to_insert, now_unix_nanos)?;
+    insert_new_relation(
+        wtxn,
+        scope,
+        attribution,
+        session,
+        &new_to_insert,
+        now_unix_nanos,
+    )?;
     Ok(new_to_insert.id)
 }
 
@@ -695,15 +862,58 @@ pub fn relation_tombstone(
 // Internal helpers.
 // ---------------------------------------------------------------------------
 
-/// Assert the endpoint entity exists and return its entity type.
+/// Refuse attribution and sealing modes that cannot own a row in `scope`.
+///
+/// Scope and keying refusals depend only on the request. Replay's ciphertext
+/// variant must also match whether the request names a contributing subject.
+fn require_attribution_scope(
+    scope: RowScope,
+    attribution: &RelationAttribution<'_>,
+) -> Result<(), RelationPropertyError> {
+    use crate::tables::entity_mention::{MentionKeyError, MentionSeal};
+
+    let knowledge = scope.is_knowledge_space();
+    if knowledge && attribution.subject().is_some() {
+        return Err(RelationPropertyError::SubjectInKnowledgeSpace);
+    }
+    match attribution {
+        RelationAttribution::Tenant { .. } if !knowledge => {
+            Err(RelationPropertyError::TenantOutsideKnowledgeSpace)
+        }
+        RelationAttribution::Sealed {
+            subject,
+            properties,
+        } => match (properties, subject) {
+            (Some(MentionSeal::Subject(_)), None) | (Some(MentionSeal::Space(_)), Some(_)) => {
+                Err(RelationPropertyError::Key(MentionKeyError::VariantMismatch))
+            }
+            (Some(MentionSeal::Space(_)), None) if !knowledge => {
+                Err(RelationPropertyError::TenantOutsideKnowledgeSpace)
+            }
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Return the type of an endpoint resident in the caller's exact scope.
+///
+/// Missing and non-resident ids receive the same refusal and id payload.
+/// An ordinary entity references the knowledge base through
+/// [`crate::tables::entity::EntityMetadata::kb_ref_bytes`]; that pointer does
+/// not make the knowledge-space entity a resident endpoint. A relation may
+/// name a knowledge-space endpoint only when it is itself in that space.
 fn require_entity_exists(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     id: EntityId,
 ) -> Result<EntityTypeId, RelationOpError> {
     use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
     let t = wtxn.open_table(ENTITIES_TABLE)?;
     let row: Option<EntityMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
-    let row = row.ok_or(RelationOpError::UnknownEntity(id))?;
+    let row = row
+        .filter(|row| row.scope() == scope)
+        .ok_or(RelationOpError::UnknownEntity(id))?;
     Ok(EntityTypeId::from(row.entity_type_id))
 }
 
@@ -878,7 +1088,7 @@ fn find_identical_active_relation(
 
     let table = wtxn.open_table(EDGES_TABLE)?;
     let sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
-    for entry in table.range::<&[u8]>(prefix.as_slice()..=hi.as_slice())? {
+    for entry in table.range(prefix.as_slice()..=hi.as_slice())? {
         let (k, _) = entry?;
         let key = edge::EdgeKey::decode(k.value())?;
         if key.from != anchor {
@@ -934,7 +1144,7 @@ fn collect_typed_conflicts(
         wtxn.open_table(EDGES_REVERSE_TABLE)?
     };
     let sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
-    for entry in table.range::<&[u8]>(prefix_with_kind.as_slice()..=hi.as_slice())? {
+    for entry in table.range(prefix_with_kind.as_slice()..=hi.as_slice())? {
         let (k, _) = entry?;
         let key = edge::EdgeKey::decode(k.value())?;
         if key.from != anchor {
@@ -967,6 +1177,25 @@ fn collect_typed_conflicts(
     Ok(())
 }
 
+/// Record the attributed subject in the erasure enumeration, if the
+/// write named one.
+///
+/// An unattributed row is deliberately absent from the index: an erasure
+/// of any subject must not drop a row nobody claimed to have asserted,
+/// and listing it under some default subject would make every erasure
+/// delete it.
+fn attribute(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    relation_id: RelationId,
+    attribution: &RelationAttribution<'_>,
+) -> Result<(), RelationOpError> {
+    if let Some(subject) = attribution.subject() {
+        crate::entity::lifecycle::relation_attribute_to_subject(wtxn, scope, relation_id, subject)?;
+    }
+    Ok(())
+}
+
 /// Insert a fresh relation row.
 ///
 /// Writes:
@@ -974,9 +1203,16 @@ fn collect_typed_conflicts(
 ///    `(from, Typed(rt_id), to, RelationId.bytes)`
 /// 2. one row to `RELATION_METADATA_TABLE`
 /// 3. one row to `RELATION_BY_EVIDENCE_TABLE` per evidence MemoryId
-fn insert_new_relation(
+/// 4. one row to `RELATIONS_BY_SESSION_TABLE` keyed on the relation's session
+/// 5. one row to `RELATIONS_BY_SUBJECT_TABLE` when the write names a
+///    contributing subject — the enumeration an erasure walks
+///
+/// This is the single writer of a new relation's row and every one of its
+/// indexes, used by both the live write path and WAL replay.
+pub(crate) fn insert_new_relation(
     wtxn: &WriteTransaction,
     scope: RowScope,
+    attribution: &RelationAttribution<'_>,
     session: brain_core::SessionId,
     r: &Relation,
     now_unix_nanos: u64,
@@ -1020,12 +1256,15 @@ fn insert_new_relation(
     // Sidecar — carries the owning scope + the per-utterance session
     // (stamped after building; the brain-core `Relation` has no session
     // slot). Session is a grouping column, never a key.
-    let mut m = metadata_from_relation(r, scope);
+    let mut m = metadata_from_relation(r, scope, attribution)?;
     m.session_id = session.raw();
     {
         let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
         t.insert(&r.id.to_bytes(), &m)?;
     }
+
+    // Erasure enumeration — present only when the write named a subject.
+    attribute(wtxn, scope, r.id, attribution)?;
 
     // Evidence reverse index.
     {
@@ -1043,6 +1282,21 @@ fn insert_new_relation(
         }
     }
 
+    // by_session — every relation, session 0 included. A row with no
+    // session is indexed under 0 so a scan for one session can never reach it.
+    {
+        let mut t = wtxn.open_table(RELATIONS_BY_SESSION_TABLE)?;
+        t.insert(
+            &(
+                scope.namespace_id,
+                scope.space_id_bytes,
+                m.session_id,
+                r.id.to_bytes(),
+            ),
+            &(),
+        )?;
+    }
+
     Ok(())
 }
 
@@ -1053,7 +1307,7 @@ fn insert_new_relation(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::entity::ops::{entity_put, normalize_name};
+    use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::relation::types::relation_type_intern;
     use brain_core::ExtractorId;
     use brain_core::{Entity, EntityType};
@@ -1069,6 +1323,13 @@ mod tests {
 
     fn make_entity(db: &mut crate::MetadataDb, name: &str) -> EntityId {
         let id = EntityId::new();
+        let wtxn = db.write_txn().unwrap();
+        put_entity_in_scope(&wtxn, test_scope(), id, name);
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn put_entity_in_scope(wtxn: &WriteTransaction, scope: RowScope, id: EntityId, name: &str) {
         let n = normalize_name(name);
         let e = Entity::new_active(
             id,
@@ -1077,10 +1338,22 @@ mod tests {
             n,
             1_700_000_000_000_000_000,
         );
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-        wtxn.commit().unwrap();
-        id
+        let subject = if scope.is_knowledge_space() {
+            None
+        } else {
+            Some(crate::tables::entity_mention::FIXTURE_SUBJECT)
+        };
+        entity_put_named(
+            wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &e,
+            subject,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
     }
 
     /// Insert an entity of an arbitrary entity type (the `make_entity`
@@ -1094,7 +1367,17 @@ mod tests {
         let n = normalize_name(name);
         let e = Entity::new_active(id, entity_type, name.into(), n, 1_700_000_000_000_000_000);
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        entity_put_named(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &e,
+            Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -1109,7 +1392,17 @@ mod tests {
         let n = normalize_name(name);
         let e = Entity::new_active(id, entity_type, name.into(), n, 1_700_000_000_000_000_000);
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        entity_put_named(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &e,
+            Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -1124,7 +1417,17 @@ mod tests {
             1_700_000_000_000_000_000,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        entity_put_named(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &e,
+            Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -1138,7 +1441,7 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         let id = relation_type_intern(
             &wtxn,
-            "test",
+            crate::tables::scope::DeclScope::base("test"),
             name,
             None,
             None,
@@ -1164,7 +1467,7 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         let id = relation_type_intern(
             &wtxn,
-            "test",
+            crate::tables::scope::DeclScope::base("test"),
             name,
             Some(from_type),
             Some(to_type),
@@ -1198,6 +1501,81 @@ mod tests {
         )
     }
 
+    fn create_in_session(
+        db: &mut crate::MetadataDb,
+        session: brain_core::SessionId,
+        relation: &Relation,
+    ) -> RelationId {
+        let wtxn = db.write_txn().unwrap();
+        let id = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            session,
+            relation,
+            0,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    #[test]
+    fn reference_count_by_type_counts_every_row_that_names_it() {
+        let (_dir, mut db) = open_db();
+        let from = make_entity(&mut db, "from");
+        let to = make_entity(&mut db, "to");
+        let relation_type = intern_type(&mut db, "owns", Cardinality::ManyToMany, false);
+        let unrelated = RelationTypeId::from(relation_type.raw() + 7);
+        let first = fresh_rel(relation_type, from, to, false);
+        let wtxn = db.write_txn().unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &first,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            relation_reference_count_by_type(&wtxn, relation_type, usize::MAX).unwrap(),
+            1,
+            "a relation metadata row names its type"
+        );
+        relation_tombstone(&wtxn, first.id, 1).unwrap();
+        assert_eq!(
+            relation_reference_count_by_type(&wtxn, relation_type, usize::MAX).unwrap(),
+            1,
+            "a tombstoned relation still names its type"
+        );
+        let other_scope = RowScope::from_bytes(test_scope().namespace_id + 1, [0xAB; 16]);
+        let other_from = EntityId::new();
+        let other_to = EntityId::new();
+        put_entity_in_scope(&wtxn, other_scope, other_from, "other-from");
+        put_entity_in_scope(&wtxn, other_scope, other_to, "other-to");
+        let second = fresh_rel(relation_type, other_from, other_to, false);
+        relation_create(
+            &wtxn,
+            other_scope,
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &second,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            relation_reference_count_by_type(&wtxn, relation_type, usize::MAX).unwrap(),
+            2,
+            "a row in another namespace still names the type"
+        );
+        assert_eq!(
+            relation_reference_count_by_type(&wtxn, unrelated, usize::MAX).unwrap(),
+            0,
+            "an unrelated type id has no references"
+        );
+    }
+
     #[test]
     fn create_asymmetric_round_trips() {
         let (_dir, mut db) = open_db();
@@ -1207,8 +1585,15 @@ mod tests {
         let r = fresh_rel(t, a, b, false);
 
         let wtxn = db.write_txn().unwrap();
-        let id =
-            relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        let id = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         assert_eq!(id, r.id);
 
@@ -1228,7 +1613,15 @@ mod tests {
         let r = fresh_rel(t, a, b, true);
 
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -1245,7 +1638,15 @@ mod tests {
         let t = intern_type(&mut db, "knows_self", Cardinality::ManyToMany, false);
         let r = fresh_rel(t, a, a, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -1256,8 +1657,15 @@ mod tests {
         let b = make_entity(&mut db, "b-ut");
         let r = fresh_rel(RelationTypeId::from(9999), a, b, false);
         let wtxn = db.write_txn().unwrap();
-        let err = relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0)
-            .unwrap_err();
+        let err = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap_err();
         assert!(matches!(err, RelationOpError::UnknownRelationType(_)));
     }
 
@@ -1267,9 +1675,391 @@ mod tests {
         let t = intern_type(&mut db, "knows_ue", Cardinality::ManyToMany, false);
         let r = fresh_rel(t, EntityId::new(), EntityId::new(), false);
         let wtxn = db.write_txn().unwrap();
-        let err = relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0)
-            .unwrap_err();
+        let err = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap_err();
         assert!(matches!(err, RelationOpError::UnknownEntity(_)));
+    }
+
+    #[test]
+    fn create_refuses_attribution_scope_mismatches_before_endpoint_resolution() {
+        use crate::tables::entity_mention::FIXTURE_SUBJECT;
+        use crate::tables::relation::seal_relation_properties;
+
+        let (_dir, db) = open_db();
+        let scope = test_scope();
+        let knowledge = RowScope::from_bytes(scope.namespace_id, scope.knowledge_space());
+        let keys = crate::tables::entity_mention::fixture_entity_keys();
+        let space_seal = seal_relation_properties(
+            knowledge,
+            RelationId::new(),
+            0,
+            b"tenant assertion",
+            &RelationAttribution::Tenant { keys: &keys },
+        )
+        .unwrap()
+        .unwrap();
+        let wtxn = db.write_txn().unwrap();
+
+        for (scope, attribution, expected) in [
+            (
+                scope,
+                RelationAttribution::Tenant { keys: &keys },
+                RelationPropertyError::TenantOutsideKnowledgeSpace,
+            ),
+            (
+                knowledge,
+                RelationAttribution::Subject {
+                    subject: FIXTURE_SUBJECT,
+                    keys: &keys,
+                },
+                RelationPropertyError::SubjectInKnowledgeSpace,
+            ),
+            (
+                knowledge,
+                RelationAttribution::Sealed {
+                    subject: Some(FIXTURE_SUBJECT),
+                    properties: None,
+                },
+                RelationPropertyError::SubjectInKnowledgeSpace,
+            ),
+            (
+                scope,
+                RelationAttribution::Sealed {
+                    subject: None,
+                    properties: Some(&space_seal),
+                },
+                RelationPropertyError::TenantOutsideKnowledgeSpace,
+            ),
+        ] {
+            for properties in [Vec::new(), b"assertion".to_vec()] {
+                let mut relation = fresh_rel(
+                    RelationTypeId::from(9999),
+                    EntityId::new(),
+                    EntityId::new(),
+                    false,
+                );
+                relation.properties_blob = properties;
+                let refusal = relation_create(
+                    &wtxn,
+                    scope,
+                    &attribution,
+                    brain_core::SessionId::DEFAULT,
+                    &relation,
+                    0,
+                )
+                .unwrap_err();
+                match refusal {
+                    RelationOpError::Properties(found) => assert_eq!(found, expected),
+                    other => panic!("expected {expected:?}, found {other:?}"),
+                }
+                assert!(wtxn
+                    .open_table(RELATION_METADATA_TABLE)
+                    .unwrap()
+                    .get(&relation.id.to_bytes())
+                    .unwrap()
+                    .is_none());
+            }
+        }
+        assert_eq!(
+            wtxn.open_table(EDGES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            wtxn.open_table(EDGES_REVERSE_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn kb_reference_does_not_admit_a_knowledge_space_relation_endpoint() {
+        use crate::entity::ops::entity_set_kb_ref;
+        use crate::tables::entity::ENTITIES_TABLE;
+
+        let (_dir, mut db) = open_db();
+        let local = make_entity(&mut db, "local identity");
+        let ty = intern_type(&mut db, "kb_reference", Cardinality::ManyToMany, false);
+        let scope = test_scope();
+        let knowledge = RowScope::from_bytes(scope.namespace_id, scope.knowledge_space());
+        let canonical = EntityId::new();
+        let wtxn = db.write_txn().unwrap();
+        put_entity_in_scope(&wtxn, knowledge, canonical, "canonical identity");
+        entity_set_kb_ref(&wtxn, local, Some(canonical)).unwrap();
+
+        let row = wtxn
+            .open_table(ENTITIES_TABLE)
+            .unwrap()
+            .get(&local.to_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_eq!(row.scope(), scope);
+        assert_eq!(row.kb_ref(), Some(canonical));
+
+        for (from, to) in [(local, canonical), (canonical, local)] {
+            let relation = fresh_rel(ty, from, to, false);
+            let refusal = relation_create(
+                &wtxn,
+                scope,
+                &RelationAttribution::Unattributed,
+                brain_core::SessionId::DEFAULT,
+                &relation,
+                0,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                refusal,
+                RelationOpError::UnknownEntity(id) if id == canonical
+            ));
+            assert!(wtxn
+                .open_table(RELATION_METADATA_TABLE)
+                .unwrap()
+                .get(&relation.id.to_bytes())
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(
+            wtxn.open_table(EDGES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            wtxn.open_table(EDGES_REVERSE_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn create_nonresident_endpoints_are_indistinguishable_from_unknown_ids() {
+        let (_dir, mut db) = open_db();
+        let local = make_entity(&mut db, "resident");
+        let ty = intern_type(&mut db, "residence", Cardinality::ManyToMany, false);
+        let scope = test_scope();
+        let nonresident_scopes = [
+            RowScope::from_bytes(scope.namespace_id, [0xCD; 16]),
+            RowScope::from_bytes(999, scope.space_id_bytes),
+            RowScope::from_bytes(scope.namespace_id, scope.knowledge_space()),
+        ];
+        let wtxn = db.write_txn().unwrap();
+
+        for endpoint_scope in nonresident_scopes {
+            for from_is_nonresident in [true, false] {
+                let endpoint = EntityId::new();
+                let relation = if from_is_nonresident {
+                    fresh_rel(ty, endpoint, local, false)
+                } else {
+                    fresh_rel(ty, local, endpoint, false)
+                };
+                let unknown = relation_create(
+                    &wtxn,
+                    scope,
+                    &RelationAttribution::Unattributed,
+                    brain_core::SessionId::DEFAULT,
+                    &relation,
+                    0,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    &unknown,
+                    RelationOpError::UnknownEntity(id) if *id == endpoint
+                ));
+
+                let name = if from_is_nonresident { "from" } else { "to" };
+                put_entity_in_scope(&wtxn, endpoint_scope, endpoint, name);
+                let nonresident = relation_create(
+                    &wtxn,
+                    scope,
+                    &RelationAttribution::Unattributed,
+                    brain_core::SessionId::DEFAULT,
+                    &relation,
+                    0,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    &nonresident,
+                    RelationOpError::UnknownEntity(id) if *id == endpoint
+                ));
+                assert_eq!(nonresident.to_string(), unknown.to_string());
+                assert_eq!(format!("{nonresident:?}"), format!("{unknown:?}"));
+                assert!(wtxn
+                    .open_table(RELATION_METADATA_TABLE)
+                    .unwrap()
+                    .get(&relation.id.to_bytes())
+                    .unwrap()
+                    .is_none());
+            }
+        }
+        assert_eq!(
+            wtxn.open_table(EDGES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            wtxn.open_table(EDGES_REVERSE_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn create_with_both_endpoints_in_knowledge_space_round_trips() {
+        let (_dir, mut db) = open_db();
+        let ty = intern_type(
+            &mut db,
+            "knowledge_relation",
+            Cardinality::ManyToMany,
+            false,
+        );
+        let scope = RowScope::from_bytes(test_scope().namespace_id, test_scope().knowledge_space());
+        let from = EntityId::new();
+        let to = EntityId::new();
+        let relation = fresh_rel(ty, from, to, false);
+        let wtxn = db.write_txn().unwrap();
+        put_entity_in_scope(&wtxn, scope, from, "knowledge-from");
+        put_entity_in_scope(&wtxn, scope, to, "knowledge-to");
+        let keys = crate::tables::entity_mention::fixture_entity_keys();
+        let stored = relation_create(
+            &wtxn,
+            scope,
+            &RelationAttribution::Tenant { keys: &keys },
+            brain_core::SessionId::DEFAULT,
+            &relation,
+            0,
+        )
+        .unwrap();
+        assert_eq!(stored, relation.id);
+        let row = wtxn
+            .open_table(RELATION_METADATA_TABLE)
+            .unwrap()
+            .get(&stored.to_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_eq!(row.scope(), scope);
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(relation_get(&rtxn, stored).unwrap(), Some(relation));
+    }
+
+    #[test]
+    fn supersede_refuses_nonresident_endpoints_without_changing_the_old_relation() {
+        let (_dir, mut db) = open_db();
+        let from = make_entity(&mut db, "supersede-from");
+        let to = make_entity(&mut db, "supersede-to");
+        let ty = intern_type(
+            &mut db,
+            "supersede_residence",
+            Cardinality::ManyToMany,
+            false,
+        );
+        let scope = test_scope();
+        let old = fresh_rel(ty, from, to, false);
+        let wtxn = db.write_txn().unwrap();
+        assert_eq!(
+            relation_create(
+                &wtxn,
+                scope,
+                &RelationAttribution::Unattributed,
+                brain_core::SessionId::DEFAULT,
+                &old,
+                0,
+            )
+            .unwrap(),
+            old.id
+        );
+
+        for endpoint_scope in [
+            RowScope::from_bytes(scope.namespace_id, [0xCD; 16]),
+            RowScope::from_bytes(scope.namespace_id, scope.knowledge_space()),
+        ] {
+            for from_is_nonresident in [true, false] {
+                let endpoint = EntityId::new();
+                let replacement = if from_is_nonresident {
+                    fresh_rel(ty, endpoint, to, false)
+                } else {
+                    fresh_rel(ty, from, endpoint, false)
+                };
+                let unknown = relation_supersede(
+                    &wtxn,
+                    scope,
+                    &RelationAttribution::Unattributed,
+                    brain_core::SessionId::DEFAULT,
+                    old.id,
+                    &replacement,
+                    1,
+                )
+                .unwrap_err();
+                let name = if from_is_nonresident { "from" } else { "to" };
+                put_entity_in_scope(&wtxn, endpoint_scope, endpoint, name);
+                let nonresident = relation_supersede(
+                    &wtxn,
+                    scope,
+                    &RelationAttribution::Unattributed,
+                    brain_core::SessionId::DEFAULT,
+                    old.id,
+                    &replacement,
+                    1,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    &unknown,
+                    RelationOpError::UnknownEntity(id) if *id == endpoint
+                ));
+                assert!(matches!(
+                    &nonresident,
+                    RelationOpError::UnknownEntity(id) if *id == endpoint
+                ));
+                assert_eq!(nonresident.to_string(), unknown.to_string());
+                assert_eq!(format!("{nonresident:?}"), format!("{unknown:?}"));
+                let table = wtxn.open_table(RELATION_METADATA_TABLE).unwrap();
+                let row = table.get(&old.id.to_bytes()).unwrap().unwrap().value();
+                assert_eq!(relation_from_metadata(old.id, &row), old);
+                assert!(table.get(&replacement.id.to_bytes()).unwrap().is_none());
+            }
+        }
+        assert_eq!(
+            wtxn.open_table(EDGES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(
+            wtxn.open_table(EDGES_REVERSE_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            1
+        );
     }
 
     // ----- Declared from / to entity type enforcement. -----
@@ -1289,7 +2079,7 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         let id = relation_type_intern(
             &wtxn,
-            "test",
+            crate::tables::scope::DeclScope::base("test"),
             name,
             from_type,
             to_type,
@@ -1318,7 +2108,15 @@ mod tests {
 
         let r = fresh_rel(t, person, org, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         // Conforming endpoints are stored exactly as supplied — the
@@ -1349,8 +2147,15 @@ mod tests {
         // Supplied backwards: (Organization, Person).
         let r = fresh_rel(t, org, person, false);
         let wtxn = db.write_txn().unwrap();
-        let id =
-            relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        let id = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         assert_eq!(id, r.id, "the swap keeps the caller's relation id");
 
@@ -1392,8 +2197,15 @@ mod tests {
 
         let r = fresh_rel(t, person, other_person, false);
         let wtxn = db.write_txn().unwrap();
-        let err = relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0)
-            .unwrap_err();
+        let err = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             RelationOpError::EndpointTypeViolation { side: "to", .. }
@@ -1419,8 +2231,15 @@ mod tests {
 
         let r = fresh_rel(t, place_a, place_b, false);
         let wtxn = db.write_txn().unwrap();
-        let err = relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0)
-            .unwrap_err();
+        let err = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap_err();
         match err {
             RelationOpError::EndpointTypeViolation {
                 side,
@@ -1455,8 +2274,15 @@ mod tests {
 
         let r = fresh_rel(t, org, person, false);
         let wtxn = db.write_txn().unwrap();
-        let err = relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0)
-            .unwrap_err();
+        let err = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             RelationOpError::EndpointTypeViolation { side: "from", .. }
@@ -1500,7 +2326,15 @@ mod tests {
         // Supplied backwards relative to the declaration.
         let r = fresh_rel(t, org, person, true);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -1524,8 +2358,15 @@ mod tests {
 
         let r = fresh_rel(t, org_as_from, org, false);
         let wtxn = db.write_txn().unwrap();
-        let err = relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0)
-            .unwrap_err();
+        let err = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap_err();
         match err {
             RelationOpError::EndpointTypeViolation {
                 side,
@@ -1556,8 +2397,15 @@ mod tests {
 
         let r = fresh_rel(t, person, other_person, false);
         let wtxn = db.write_txn().unwrap();
-        let err = relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0)
-            .unwrap_err();
+        let err = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             RelationOpError::EndpointTypeViolation { side: "to", .. }
@@ -1575,7 +2423,15 @@ mod tests {
 
         let r = fresh_rel(t, concept, place, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -1588,16 +2444,29 @@ mod tests {
         let person = make_entity(&mut db, "implicit-person");
         let t = {
             let wtxn = db.write_txn().unwrap();
-            let t =
-                crate::relation::types::relation_type_intern_or_get(&wtxn, "test", "coined", 0, 1)
-                    .unwrap();
+            let t = crate::relation::types::relation_type_intern_or_get(
+                &wtxn,
+                crate::tables::scope::DeclScope::base("test"),
+                "coined",
+                0,
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
             t
         };
 
         let r = fresh_rel(t, concept, person, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -1614,14 +2483,20 @@ mod tests {
 
         let (related_to, family_of) = {
             let rtxn = db.read_txn().unwrap();
-            let related =
-                crate::relation::types::relation_type_lookup_by_qname(&rtxn, "brain", "related_to")
-                    .unwrap()
-                    .expect("brain:related_to is seeded at open");
-            let family =
-                crate::relation::types::relation_type_lookup_by_qname(&rtxn, "brain", "family_of")
-                    .unwrap()
-                    .expect("brain:family_of is seeded at open");
+            let related = crate::relation::types::relation_type_lookup_by_qname(
+                &rtxn,
+                crate::tables::scope::DeclScope::base("brain"),
+                "related_to",
+            )
+            .unwrap()
+            .expect("brain:related_to is seeded at open");
+            let family = crate::relation::types::relation_type_lookup_by_qname(
+                &rtxn,
+                crate::tables::scope::DeclScope::base("brain"),
+                "family_of",
+            )
+            .unwrap()
+            .expect("brain:family_of is seeded at open");
             (related, family)
         };
         assert_eq!(related_to.from_type, None, "seeded Any stays unconstrained");
@@ -1630,13 +2505,29 @@ mod tests {
         // Any / Any accepts a Person → Place edge.
         let r = fresh_rel(related_to.id, person_a, place, related_to.is_symmetric);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         // Person / Person accepts two people.
         let r = fresh_rel(family_of.id, person_a, person_b, family_of.is_symmetric);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 1).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         // …and rejects a non-Person endpoint. `Person / Person` can
@@ -1644,8 +2535,15 @@ mod tests {
         // unreachable for the one seeded type that declares anything.
         let r = fresh_rel(family_of.id, person_a, place, family_of.is_symmetric);
         let wtxn = db.write_txn().unwrap();
-        let err = relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 2)
-            .unwrap_err();
+        let err = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            2,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             RelationOpError::EndpointTypeViolation { side: "to", .. }
@@ -1657,9 +2555,13 @@ mod tests {
         // the stored row proves the caller's direction survived intact.
         let reports_to = {
             let rtxn = db.read_txn().unwrap();
-            crate::relation::types::relation_type_lookup_by_qname(&rtxn, "brain", "reports_to")
-                .unwrap()
-                .expect("brain:reports_to is seeded at open")
+            crate::relation::types::relation_type_lookup_by_qname(
+                &rtxn,
+                crate::tables::scope::DeclScope::base("brain"),
+                "reports_to",
+            )
+            .unwrap()
+            .expect("brain:reports_to is seeded at open")
         };
         assert_eq!(reports_to.from_type, None);
         assert_eq!(reports_to.to_type, None);
@@ -1669,7 +2571,15 @@ mod tests {
         // declaration constrains nothing, so it must be stored verbatim.
         let r = fresh_rel(reports_to.id, place, person_b, reports_to.is_symmetric);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 3).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            3,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -1688,13 +2598,28 @@ mod tests {
 
         let r1 = fresh_rel(t, priya, alice, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r1, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r1,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let r2 = fresh_rel(t, priya, bob, false);
         let wtxn = db.write_txn().unwrap();
-        let result_id =
-            relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r2, 1).unwrap();
+        let result_id = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r2,
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -1715,14 +2640,29 @@ mod tests {
 
         let r1 = fresh_rel(t, priya, acme, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r1, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r1,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let new_employee = make_entity(&mut db, "new-employee");
         let r2 = fresh_rel(t, new_employee, acme, false);
         let wtxn = db.write_txn().unwrap();
-        let result_id =
-            relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r2, 1).unwrap();
+        let result_id = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r2,
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -1744,8 +2684,24 @@ mod tests {
         let r1 = fresh_rel(t, a, b, false);
         let r2 = fresh_rel(t, a, c, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r1, 0).unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r2, 1).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r1,
+            0,
+        )
+        .unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r2,
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -1770,16 +2726,30 @@ mod tests {
 
         let r1 = fresh_rel(t, a, b, false);
         let wtxn = db.write_txn().unwrap();
-        let id1 =
-            relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r1, 0).unwrap();
+        let id1 = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r1,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         // The retry: same tuple, different minted id.
         let r2 = fresh_rel(t, a, b, false);
         assert_ne!(r1.id, r2.id);
         let wtxn = db.write_txn().unwrap();
-        let id2 =
-            relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r2, 1).unwrap();
+        let id2 = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r2,
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         // No-op: the create returns the pre-existing id and never files r2.
@@ -1817,6 +2787,7 @@ mod tests {
             relation_create(
                 &wtxn,
                 test_scope(),
+                &RelationAttribution::Unattributed,
                 brain_core::SessionId::DEFAULT,
                 &r,
                 lsn as u64,
@@ -1851,7 +2822,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             let t = crate::relation::types::relation_type_intern_or_get(
                 &wtxn,
-                "brain",
+                crate::tables::scope::DeclScope::base("brain"),
                 "camped_at",
                 0,
                 1,
@@ -1867,6 +2838,7 @@ mod tests {
             relation_create(
                 &wtxn,
                 test_scope(),
+                &RelationAttribution::Unattributed,
                 brain_core::SessionId::DEFAULT,
                 &r,
                 lsn as u64,
@@ -1898,7 +2870,15 @@ mod tests {
         let r = fresh_rel(t, a, b, false);
 
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.write_txn().unwrap();
@@ -1929,7 +2909,15 @@ mod tests {
 
         let r1 = fresh_rel(t, priya, alice, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r1, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r1,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.write_txn().unwrap();
@@ -1938,7 +2926,15 @@ mod tests {
 
         let r2 = fresh_rel(t, priya, bob, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r2, 2).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r2,
+            2,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -1962,13 +2958,37 @@ mod tests {
         let r3 = fresh_rel(t, priya, c, false);
 
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r1, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r1,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r2, 1).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r2,
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r3, 2).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r3,
+            2,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -1990,8 +3010,24 @@ mod tests {
         let r1 = fresh_rel(t1, a, b, false);
         let r2 = fresh_rel(t2, a, b, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r1, 0).unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r2, 1).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r1,
+            0,
+        )
+        .unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r2,
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -2016,7 +3052,15 @@ mod tests {
         r.evidence = vec![mem];
 
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -2033,7 +3077,15 @@ mod tests {
 
         let r = fresh_rel(t, a, b, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -2041,6 +3093,120 @@ mod tests {
         let to_b = relation_list_to(&rtxn, test_scope(), b, &filter).unwrap();
         assert_eq!(to_b.len(), 1);
         assert_eq!(to_b[0].id, r.id);
+    }
+
+    #[test]
+    fn relation_session_round_trips_with_and_without_a_session() {
+        let (_dir, mut db) = open_db();
+        let a = make_entity(&mut db, "session-round-trip-a");
+        let b = make_entity(&mut db, "session-round-trip-b");
+        let c = make_entity(&mut db, "session-round-trip-c");
+        let t = intern_type(
+            &mut db,
+            "session_round_trip_type",
+            Cardinality::ManyToMany,
+            false,
+        );
+        // Distinct `to` endpoints: an identical active `(from, type, to)`
+        // tuple is deduplicated by `relation_create`, which would collapse
+        // the two sessions onto one row.
+        let seven = fresh_rel(t, a, b, false);
+        let none = fresh_rel(t, a, c, false);
+        let seven_id = create_in_session(&mut db, brain_core::SessionId(7), &seven);
+        let none_id = create_in_session(&mut db, brain_core::SessionId::DEFAULT, &none);
+        assert_ne!(seven_id, none_id);
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(RELATION_METADATA_TABLE).unwrap();
+        assert_eq!(
+            table
+                .get(&seven_id.to_bytes())
+                .unwrap()
+                .unwrap()
+                .value()
+                .session_id,
+            7
+        );
+        assert_eq!(
+            table
+                .get(&none_id.to_bytes())
+                .unwrap()
+                .unwrap()
+                .value()
+                .session_id,
+            0
+        );
+    }
+
+    #[test]
+    fn relation_session_filter_excludes_other_sessions_and_sessionless_rows() {
+        let (_dir, mut db) = open_db();
+        let a = make_entity(&mut db, "session-filter-a");
+        let b = make_entity(&mut db, "session-filter-b");
+        let c = make_entity(&mut db, "session-filter-c");
+        let d = make_entity(&mut db, "session-filter-d");
+        let t = intern_type(
+            &mut db,
+            "session_filter_type",
+            Cardinality::ManyToMany,
+            false,
+        );
+        // Distinct `to` endpoints keep the three rows from being
+        // deduplicated onto one `(from, type, to)` tuple.
+        let seven = fresh_rel(t, a, b, false);
+        let nine = fresh_rel(t, a, c, false);
+        let none = fresh_rel(t, a, d, false);
+        let seven_id = create_in_session(&mut db, brain_core::SessionId(7), &seven);
+        let nine_id = create_in_session(&mut db, brain_core::SessionId(9), &nine);
+        let none_id = create_in_session(&mut db, brain_core::SessionId::DEFAULT, &none);
+        assert_ne!(seven_id, nine_id);
+        assert_ne!(seven_id, none_id);
+        let rtxn = db.read_txn().unwrap();
+        let rows = relation_list_in_session(
+            &rtxn,
+            test_scope(),
+            brain_core::SessionId(7),
+            &RelationListFilter::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![seven_id]
+        );
+    }
+
+    #[test]
+    fn relation_sessionless_filter_excludes_session_tagged_rows() {
+        let (_dir, mut db) = open_db();
+        let a = make_entity(&mut db, "sessionless-filter-a");
+        let b = make_entity(&mut db, "sessionless-filter-b");
+        let c = make_entity(&mut db, "sessionless-filter-c");
+        let t = intern_type(
+            &mut db,
+            "sessionless_filter_type",
+            Cardinality::ManyToMany,
+            false,
+        );
+        // Distinct `to` endpoints keep the two rows from being deduplicated
+        // onto one `(from, type, to)` tuple.
+        let tagged = fresh_rel(t, a, b, false);
+        let untagged = fresh_rel(t, a, c, false);
+        let tagged_id = create_in_session(&mut db, brain_core::SessionId(7), &tagged);
+        let untagged_id = create_in_session(&mut db, brain_core::SessionId::DEFAULT, &untagged);
+        assert_ne!(tagged_id, untagged_id);
+        let rtxn = db.read_txn().unwrap();
+        let rows = relation_list_in_session(
+            &rtxn,
+            test_scope(),
+            brain_core::SessionId::DEFAULT,
+            &RelationListFilter::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![untagged_id]
+        );
     }
 
     #[test]
@@ -2054,7 +3220,15 @@ mod tests {
         let t = intern_type(&mut db, "xs_type", Cardinality::ManyToMany, false);
         let old = fresh_rel(t, a, b, false);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &old, 0).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &old,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let other_scope = RowScope::from_bytes(999, [0xCD; 16]);
@@ -2064,6 +3238,7 @@ mod tests {
         let err = relation_supersede(
             &wtxn,
             other_scope,
+            &RelationAttribution::Unattributed,
             brain_core::SessionId::DEFAULT,
             old.id,
             &new,
@@ -2081,4 +3256,13 @@ mod tests {
             "no replacement row may be stamped into the victim scope"
         );
     }
+
+    // -----------------------------------------------------------------
+    // Entity fixtures.
+    //
+    // An entity is created BY a mention: the identity row carries only
+    // the name tag, and the spelling is sealed under the writing
+    // subject's data key. A fixture needs a key source and a
+    // contributing subject even when all it wants is for an entity to
+    // exist.
 }

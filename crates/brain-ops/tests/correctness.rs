@@ -9,45 +9,56 @@
 
 use std::sync::Arc;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::run_in_glommio;
-use brain_ops::{dispatch, DispatchOutcome, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, DispatchOutcome, OpsContext};
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, RequestBody};
 use brain_protocol::envelope::response::{EncodeResponse, RecallResponseFrame, ResponseBody};
 
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        // The real embedder always L2-normalizes its output, and the
-        // HNSW (DistCosine) only yields cosine in [-1, 1] for unit
-        // input. The mock must honor that contract — otherwise a longer
-        // string's larger-magnitude vector dominates the raw dot product
-        // and wins every cue, so a memory never tops its own exact cue.
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for x in &mut v {
-                *x /= norm;
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
             }
-        }
-        Ok(v)
+            // The real embedder always L2-normalizes its output, and the
+            // HNSW (DistCosine) only yields cosine in [-1, 1] for unit
+            // input. The mock must honor that contract — otherwise a longer
+            // string's larger-magnitude vector dominates the raw dot product
+            // and wins every cue, so a memory never tops its own exact cue.
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for x in &mut v {
+                    *x /= norm;
+                }
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
     // The byte-additive mock has no asymmetric-retrieval model, so the
     // BGE query prefix would just be noise. Embed the bare text instead,
     // which is the mock-world equivalent of "query and passage of the
     // same surface are comparable".
-    fn embed_query(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        self.embed(text)
+    fn embed_query<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { self.embed(text).await })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
@@ -56,8 +67,7 @@ impl Dispatcher for MockDispatcher {
 
 struct Fixture {
     ctx: OpsContext,
-    tempdir: tempfile::TempDir,
-    metadata: SharedMetadataDb,
+    _tempdir: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -65,10 +75,8 @@ impl Fixture {
     /// corpus (no text-indexer worker runs in a unit test). Call after
     /// the last encode and before recall.
     fn reindex_lexical(&mut self) {
-        self.ctx.lexical_retriever = brain_ops::test_support::reindex_memory_lexical_for_tests(
-            self.tempdir.path(),
-            &self.metadata,
-        );
+        self.ctx.lexical_retriever =
+            brain_ops::test_support::reindex_memory_lexical_for_tests(&self.ctx);
     }
 }
 
@@ -77,17 +85,17 @@ fn build_fixture() -> Fixture {
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
+    let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
     Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests(executor, tempdir.path()),
-        tempdir,
-        metadata,
+        ctx,
+        _tempdir: tempdir,
     }
 }
 
@@ -145,6 +153,9 @@ async fn recall(fix: &Fixture, cue: &str, max_results: u32) -> RecallResponseFra
         request_id: None,
         txn_id: None,
         act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     match single_body(
         dispatch(

@@ -15,11 +15,11 @@
 //! entity-type target with `InvalidRequest`.
 //!
 //! Safety posture (mirrors `SCHEMA_REPLACE`'s explicit-confirmation
-//! contract for an irreversible operation): dropping a type that still
-//! has live (non-tombstoned) rows requires `force: true`. With live rows
-//! present and `force` unset the handler rejects with `Conflict` and
-//! mutates nothing. A type with no live rows drops without `force`. Rows
-//! on a dropped type stay as orphans — readable as plain memories, no
+//! contract for an irreversible operation): dropping a type that still has
+//! rows naming it, tombstoned included, requires `force: true`. With such
+//! rows present and `force` unset the handler rejects with `Conflict` and
+//! mutates nothing. A type with no rows naming it drops without `force`.
+//! Rows on a dropped type stay as orphans — readable as plain memories, no
 //! longer enriched from the typed-graph tables — exactly as under
 //! `SCHEMA_REPLACE`.
 //!
@@ -28,27 +28,29 @@
 //! OUTSIDE_ACTIVE_SCHEMA flag-sweep all follow the `SCHEMA_REPLACE`
 //! handler's shape.
 
+use crate::clock::now_unix_nanos;
 use brain_core::RequestId;
-use brain_metadata::relation::ops::relation_live_count_by_type;
+use brain_metadata::relation::ops::relation_reference_count_by_type;
 use brain_metadata::relation::types::relation_type_id_by_qname;
 use brain_metadata::schema::predicate::predicate_id_by_qname;
 use brain_metadata::schema::store::schema_active_row;
-use brain_metadata::statement::crud::statement_live_count_by_predicate;
-use brain_protocol::schema::{validate, Schema, SchemaItem};
+use brain_metadata::statement::crud::statement_reference_count_by_predicate;
+use brain_metadata::DeclScope;
+use brain_protocol::schema::{validate_with, Schema, SchemaItem};
 use brain_protocol::{schema_drop_target, SchemaDropRequest, SchemaDropResponse};
 
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::schema_scope;
+use crate::handlers::schema_wire;
 use crate::write::{Phase, PhaseAck, Write, WriteId};
 
-/// Cap on the in-use scan: the safety gate only needs to know "any live
-/// rows?", so it stops at the first hit rather than counting an entire
-/// namespace's statements. The reported `live_rows` is therefore `1` for
-/// any in-use type — enough to drive the force gate and the client
-/// message without an unbounded scan on the ack path.
-const LIVE_ROW_SCAN_CAP: usize = 1;
+/// Cap on the in-use scan: the gate asks whether any row still names the
+/// type, counting tombstoned rows because history and a soft-FORGET restore
+/// still have to name it.
+const REFERENCING_ROW_SCAN_CAP: usize = 1;
 
-/// Handle a `SCHEMA_DROP` request. Admin-only at the dispatch layer;
+/// Handle a `SCHEMA_DROP` request. Dispatch requires `SCHEMA_ADMIN`;
 /// this function trusts the caller to be authorised.
 pub async fn handle_schema_drop(
     req: SchemaDropRequest,
@@ -77,21 +79,23 @@ pub async fn handle_schema_drop(
     //    foreign tenant's vocabulary nor use the response as an existence
     //    oracle. The seeded `brain` system namespace is never a user's own
     //    name, so this also blocks narrowing the system schema.
-    let caller_name = crate::handlers::schema::caller_namespace_name(ctx)?;
+    let caller_name = schema_scope::caller_namespace_name(ctx)?;
     if req.namespace != caller_name {
         return Err(OpError::Unauthorized(format!(
             "schema_drop: caller in namespace {caller_name:?} cannot drop from namespace {:?}",
             req.namespace
         )));
     }
+    let target_name = normalize_target_name(&req.namespace, &req.target_name)?;
     let namespace = req.namespace.clone();
-    let caller_ns_id = ctx.executor.caller_namespace.raw();
+    // Resolved before any state-dependent step, as in `schema_upload`.
+    let space = schema_scope::declaration_space(ctx, req.scope)?;
 
     // 3. Read-only pre-checks against committed state. The actual narrow +
     //    re-version is then applied through the unified submit(Write) path so
     //    it is WAL-durable and replayed on recovery (the WAL is the source of
     //    truth; a redb-only mutation is lost if redb is ever rebuilt from it).
-    let now = crate::txn::now_unix_nanos_pub();
+    let now = now_unix_nanos();
 
     // 3a. Load the active schema document. No active version → nothing is
     //     declared, so the target cannot be dropped: a no-op success,
@@ -99,13 +103,13 @@ pub async fn handle_schema_drop(
     let (current_version, mut schema, prior_text): (u32, Schema, Option<String>) = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let Some(active_row) = schema_active_row(&rtxn, &namespace)
+        let Some(active_row) = schema_active_row(&rtxn, DeclScope::space(&namespace, space))
             .map_err(|e| OpError::Internal(format!("schema_active_row: {e}")))?
         else {
-            return Ok(not_declared_response(&req, 0));
+            return Ok(not_declared_response(&req, 0, target_name));
         };
         let schema: Schema = serde_json::from_slice(&active_row.source)
             .map_err(|e| OpError::Internal(format!("decode stored schema document: {e}")))?;
@@ -115,7 +119,6 @@ pub async fn handle_schema_drop(
     // 3b. Find the declared item in the document (the authority for "what is
     //     declared"). Absent → no-op success (idempotent re-drop).
     let target_kind = req.target_kind;
-    let target_name = req.target_name.as_str();
     let item_idx = schema
         .items
         .iter()
@@ -127,43 +130,48 @@ pub async fn handle_schema_drop(
             _ => false,
         });
     let Some(item_idx) = item_idx else {
-        return Ok(not_declared_response(&req, current_version));
+        return Ok(not_declared_response(&req, current_version, target_name));
     };
 
-    // 3c. In-use safety gate. Count live (non-tombstoned) rows keyed on the
-    //     target; reject if any exist and `force` is unset. These helpers take
+    // 3c. In-use safety gate. Count every row that names the target, including
+    //     tombstoned rows; reject if any exist and `force` is unset. These helpers take
     //     a write txn but only read — open one for the reads and drop it
     //     (rolling back, writing nothing) before submit opens its own.
     //     Single-writer-per-shard means no other writer runs in between, so the
     //     gate can't go stale.
-    let live_rows = {
+    let referencing_rows = {
         let wtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .write_txn()
             .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
         let n = match target_kind {
             schema_drop_target::PREDICATE => {
-                match predicate_id_by_qname(&wtxn, &namespace, target_name)
+                match predicate_id_by_qname(&wtxn, DeclScope::space(&namespace, space), target_name)
                     .map_err(|e| OpError::Internal(format!("predicate_id_by_qname: {e}")))?
                 {
-                    Some(pid) => statement_live_count_by_predicate(
-                        &wtxn,
-                        caller_ns_id,
-                        pid,
-                        LIVE_ROW_SCAN_CAP,
-                    )
-                    .map_err(|e| OpError::Internal(format!("live statement count: {e}")))?,
+                    Some(pid) => {
+                        statement_reference_count_by_predicate(&wtxn, pid, REFERENCING_ROW_SCAN_CAP)
+                            .map_err(|e| {
+                                OpError::Internal(format!("statement reference count: {e}"))
+                            })?
+                    }
                     None => 0,
                 }
             }
             schema_drop_target::RELATION_TYPE => {
-                match relation_type_id_by_qname(&wtxn, &namespace, target_name)
-                    .map_err(|e| OpError::Internal(format!("relation_type_id_by_qname: {e}")))?
+                match relation_type_id_by_qname(
+                    &wtxn,
+                    DeclScope::space(&namespace, space),
+                    target_name,
+                )
+                .map_err(|e| OpError::Internal(format!("relation_type_id_by_qname: {e}")))?
                 {
                     Some(rid) => {
-                        relation_live_count_by_type(&wtxn, caller_ns_id, rid, LIVE_ROW_SCAN_CAP)
-                            .map_err(|e| OpError::Internal(format!("live relation count: {e}")))?
+                        relation_reference_count_by_type(&wtxn, rid, REFERENCING_ROW_SCAN_CAP)
+                            .map_err(|e| {
+                                OpError::Internal(format!("relation reference count: {e}"))
+                            })?
                     }
                     None => 0,
                 }
@@ -174,10 +182,10 @@ pub async fn handle_schema_drop(
         drop(wtxn); // read-only: roll back, write nothing.
         n
     };
-    if live_rows > 0 && !req.force {
+    if referencing_rows > 0 && !req.force {
         return Err(OpError::Conflict(format!(
-            "schema_drop: {} {:?} still has {live_rows} live rows in namespace {namespace:?}; \
-             set force to drop it and leave those rows as orphans",
+            "schema_drop: {} {:?} still has {referencing_rows} rows naming it in \
+             namespace {namespace:?}; set force to drop it and leave those rows as orphans",
             target_kind_label(target_kind),
             target_name
         )));
@@ -196,36 +204,72 @@ pub async fn handle_schema_drop(
     // It used to be cleared, so every drop left a version with no source
     // text (a blank document to anyone reading or editing it).
     schema.source = narrowed_source(prior_text.as_deref(), &schema, target_kind, target_name);
-    let validated = validate(&schema).map_err(|errs| {
-        OpError::Internal(format!(
-            "schema_drop: narrowed document failed re-validation: {} error(s)",
-            errs.len()
-        ))
-    })?;
+    // A narrowed document that no longer validates is a REFUSAL carrying its
+    // reasons, not an internal fault.
+    //
+    // Dropping a predicate that a relation type still references leaves a
+    // document the validator rejects — caused by what the caller asked for,
+    // and answerable: `SchemaDropResponse.validation_errors` exists for
+    // exactly this and was never populated. Reporting it as `Internal`
+    // discarded the errors and surfaced at the edge as a bare 502
+    // `engine.error`, which tells a caller nothing about the drop they
+    // requested and sends whoever debugs it looking for an engine fault that
+    // is not there.
+    //
+    // `dropped: false` is the shape `not_declared_response` already uses for
+    // "I did not drop it"; this is the same answer with the reasons attached.
+    // Re-validate the narrowed document against the system schema — not
+    // against an empty context, and not against this namespace's active
+    // schema. `schema_scope::system_declared_context` carries the reasoning;
+    // the short version is that an empty context reported every shared entity
+    // type (`Person`, `Organization`, …) as undeclared, which made every drop
+    // in a namespace with one relation_type fail no matter what was targeted,
+    // and the active schema would resolve a reference to the very type being
+    // dropped and so never catch a dangling one.
+    let declared = schema_scope::system_declared_context(ctx)?;
+    let validated = match validate_with(&schema, &declared) {
+        Ok(v) => v,
+        Err(errs) => {
+            return Ok(SchemaDropResponse {
+                namespace,
+                schema_version: current_version,
+                target_kind,
+                target_name: target_name.to_owned(),
+                dropped: false,
+                live_rows: referencing_rows as u32,
+                validation_errors: schema_wire::validation_errors(errs.iter()),
+            });
+        }
+    };
     let narrowed_json = serde_json::to_vec(validated.as_schema())
         .map_err(|e| OpError::Internal(format!("encode narrowed schema: {e}")))?;
 
-    let real_writer = crate::handlers::link::downcast_writer_pub(ctx)?;
+    let real_writer = crate::handlers::writer_handle::real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
-    let request_hash = hash_schema_drop_request(&req);
+    let request_hash = hash_schema_drop_request(&req, target_name);
     let phase = Phase::UpsertSchema {
         namespace: namespace.clone(),
         version: current_version.saturating_add(1),
+        // The scope the caller named. The narrowing reaches exactly
+        // this scope's own declaration, so a space cannot drop a name
+        // it merely inherits from the tenant.
+        space,
         blob: narrowed_json,
         declared_predicates: Vec::new(),
         declared_relation_types: Vec::new(),
         declared_entity_types: Vec::new(),
         created_at_unix_nanos: now,
         replace_all: false,
-        drops: vec![(target_kind, req.target_name.clone())],
+        drops: vec![(target_kind, target_name.to_owned())],
     };
-    let write =
-        Write::single(write_id, ctx.executor.caller_space, phase).with_request_hash(request_hash);
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(request_hash);
     let ack = real_writer
         .submit(write)
         .await
-        .map_err(crate::handlers::schema::map_writer_err)?;
+        .map_err(schema_scope::map_writer_err)?;
     let (schema_version, dropped_n) = match ack.single_phase() {
         PhaseAck::UpsertedSchema {
             version, dropped, ..
@@ -233,17 +277,23 @@ pub async fn handle_schema_drop(
         other => {
             return Err(OpError::Internal(format!(
                 "submit(UpsertSchema) returned unexpected PhaseAck: {other:?}"
-            )))
+            )));
         }
     };
+
+    // The extractor registry is not invalidated here, unlike SCHEMA_REPLACE.
+    // A drop reaches only a declared predicate or relation_type — the two
+    // kinds this handler accepts — and the registry is derived from the
+    // extractor rows and the entity-type snapshot, neither of which a
+    // narrow touches. Nothing the worker would rebuild has moved.
 
     Ok(SchemaDropResponse {
         namespace,
         schema_version,
         target_kind,
-        target_name: req.target_name.clone(),
+        target_name: target_name.to_owned(),
         dropped: dropped_n > 0,
-        live_rows: live_rows as u32,
+        live_rows: referencing_rows as u32,
         validation_errors: Vec::new(),
     })
 }
@@ -251,15 +301,35 @@ pub async fn handle_schema_drop(
 /// A `SCHEMA_DROP` that matched no declared type: a success no-op. The
 /// version is left where it was and `dropped` is false, so a client can
 /// tell "nothing to do" from "narrowed to a new version".
-fn not_declared_response(req: &SchemaDropRequest, current_version: u32) -> SchemaDropResponse {
+fn not_declared_response(
+    req: &SchemaDropRequest,
+    current_version: u32,
+    target_name: &str,
+) -> SchemaDropResponse {
     SchemaDropResponse {
         namespace: req.namespace.clone(),
         schema_version: current_version,
         target_kind: req.target_kind,
-        target_name: req.target_name.clone(),
+        target_name: target_name.to_owned(),
         dropped: false,
         live_rows: 0,
         validation_errors: Vec::new(),
+    }
+}
+
+/// Resolve a local or own-namespace-qualified name to its bare name.
+/// Foreign namespace prefixes and multiple separators are refused.
+fn normalize_target_name<'a>(namespace: &str, target_name: &'a str) -> Result<&'a str, OpError> {
+    match target_name.split_once(':') {
+        None => Ok(target_name),
+        Some((_, name)) if name.contains(':') => Err(OpError::InvalidRequest(
+            "schema_drop: target_name must contain at most one ':'".into(),
+        )),
+        Some((prefix, _)) if prefix != namespace => Err(OpError::InvalidRequest(format!(
+            "schema_drop: target_name names foreign namespace {prefix:?}; \
+             expected namespace {namespace:?}"
+        ))),
+        Some((_, name)) => Ok(name),
     }
 }
 
@@ -274,14 +344,15 @@ fn target_kind_label(kind: u8) -> &'static str {
 /// BLAKE3 over the canonical SCHEMA_DROP request fields. Excludes
 /// `request_id` (the idempotency-table key). `force` folds in so a replay
 /// that flips the confirmation flag is treated as a distinct intent.
-fn hash_schema_drop_request(req: &SchemaDropRequest) -> [u8; 32] {
+/// `target_name` is the normalized bare name.
+fn hash_schema_drop_request(req: &SchemaDropRequest, target_name: &str) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"schema_drop:");
     h.update(req.namespace.as_bytes());
     h.update(b"\0");
     h.update(&[req.target_kind]);
     h.update(b"\0");
-    h.update(req.target_name.as_bytes());
+    h.update(target_name.as_bytes());
     h.update(b"\0");
     h.update(&[u8::from(req.force)]);
     *h.finalize().as_bytes()
@@ -433,24 +504,27 @@ mod narrow_text_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::schema::store::{schema_active, schema_upload as store_schema_upload};
     use brain_metadata::MetadataDb;
-    use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+    use brain_planner::SharedMetadataDb;
     use brain_protocol::schema::parse_schema;
     use std::sync::Arc;
 
     struct MockDispatcher;
     impl Dispatcher for MockDispatcher {
-        fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0; VECTOR_DIM])
+        fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect())
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect()) })
         }
-        fn embed_query(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0; VECTOR_DIM])
+        fn embed_query<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0xAB; 16]
@@ -477,18 +551,23 @@ mod tests {
             id
         };
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(crate::writer::RealWriterHandle::new(
-            metadata.clone(),
-            hnsw_writer,
-        ));
-        let executor = ExecutorContext::new(
+        let executor = crate::test_support::keyed_executor_for_tests(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
             shared,
+            hnsw_writer,
             metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
+            dir.path(),
         )
         .with_caller_namespace(ns_id);
         let ctx = crate::test_support::ops_context_for_tests(executor, dir.path());
+        // The declarations these tests seed and assert belong to the caller's
+        // namespace, so the handle returned is that namespace's own store —
+        // not the shard store, which holds the registry and nothing a tenant
+        // owns.
+        let metadata = ctx
+            .executor
+            .tenant_store()
+            .expect("caller namespace store must open");
         (dir, ctx, metadata)
     }
 
@@ -498,9 +577,18 @@ mod tests {
 
     fn seed(metadata: &SharedMetadataDb, doc: &str) {
         let parsed = parse_schema(doc).unwrap();
-        let validated = validate(&parsed).unwrap();
+        // The seed document declares its own types, so an empty context is
+        // right here — unlike the handler, which must resolve the shared
+        // system entity types.
+        let validated = brain_protocol::schema::validate(&parsed).unwrap();
         let wtxn = metadata.write_txn().unwrap();
-        store_schema_upload(&wtxn, &validated, 1).unwrap();
+        store_schema_upload(
+            &wtxn,
+            &validated,
+            brain_metadata::tables::scope::SPACE_BASE,
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -512,19 +600,56 @@ mod tests {
             force,
             request_id: rid,
             act_as: None,
+            scope: brain_protocol::SchemaScope::Namespace,
         }
     }
 
     fn active(metadata: &SharedMetadataDb) -> Option<u32> {
         let rtxn = metadata.read_txn().unwrap();
-        schema_active(&rtxn, "acme").unwrap()
+        schema_active(&rtxn, DeclScope::base("acme")).unwrap()
     }
 
     fn predicate_declared(metadata: &SharedMetadataDb, name: &str) -> bool {
         let wtxn = metadata.write_txn().unwrap();
-        let got = predicate_id_by_qname(&wtxn, "acme", name).unwrap();
+        let got = predicate_id_by_qname(&wtxn, DeclScope::base("acme"), name).unwrap();
         // read-only use of a wtxn; drop without commit
         got.is_some()
+    }
+
+    #[tokio::test]
+    async fn dropping_a_predicate_or_relation_type_leaves_the_extractor_registry_alone() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed(&metadata, DOC);
+
+        let predicate = handle_schema_drop(
+            drop_req(schema_drop_target::PREDICATE, "prefers", false, [22u8; 16]),
+            &ctx,
+        )
+        .await
+        .expect("drop predicate");
+        assert!(predicate.dropped, "the declared predicate must be dropped");
+
+        let relation_type = handle_schema_drop(
+            drop_req(
+                schema_drop_target::RELATION_TYPE,
+                "mentors",
+                false,
+                [23u8; 16],
+            ),
+            &ctx,
+        )
+        .await
+        .expect("drop relation_type");
+        assert!(
+            relation_type.dropped,
+            "the declared relation_type must be dropped"
+        );
+
+        assert!(
+            !ctx.extractors_dirty
+                .load(std::sync::atomic::Ordering::Acquire),
+            "neither droppable kind can change the extractor set, so a rebuild would be pure churn"
+        );
     }
 
     #[tokio::test]
@@ -557,10 +682,10 @@ mod tests {
         // it. A subsequent STATEMENT_CREATE with `acme:prefers` therefore
         // fails with `PredicateNotInSchema`.
         let rtxn = metadata.read_txn().unwrap();
-        let active_set = predicates_active_for_schema(&rtxn, "acme", 2).unwrap();
+        let active_set = predicates_active_for_schema(&rtxn, DeclScope::base("acme"), 2).unwrap();
         let dislikes_id = {
             let wtxn = metadata.write_txn().unwrap();
-            predicate_id_by_qname(&wtxn, "acme", "dislikes").unwrap()
+            predicate_id_by_qname(&wtxn, DeclScope::base("acme"), "dislikes").unwrap()
         }
         .expect("dislikes still declared");
         assert!(
@@ -571,11 +696,101 @@ mod tests {
         // gone, so it cannot appear.
         let prefers_id = {
             let wtxn = metadata.write_txn().unwrap();
-            predicate_id_by_qname(&wtxn, "acme", "prefers").unwrap()
+            predicate_id_by_qname(&wtxn, DeclScope::base("acme"), "prefers").unwrap()
         };
         assert!(
             prefers_id.is_none(),
             "dropped predicate no longer resolves — a write against it is rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_by_qualified_name_drops_the_declared_predicate() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed(&metadata, DOC);
+
+        let resp = handle_schema_drop(
+            drop_req(
+                schema_drop_target::PREDICATE,
+                "acme:prefers",
+                false,
+                [9u8; 16],
+            ),
+            &ctx,
+        )
+        .await
+        .expect("drop qualified predicate");
+
+        assert!(resp.dropped);
+        assert_eq!(resp.schema_version, 2);
+        assert_eq!(resp.target_name, "prefers");
+        assert!(!predicate_declared(&metadata, "prefers"));
+        assert!(predicate_declared(&metadata, "dislikes"));
+    }
+
+    #[tokio::test]
+    async fn dropping_with_a_foreign_namespace_prefix_is_refused() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed(&metadata, DOC);
+
+        let err = handle_schema_drop(
+            drop_req(
+                schema_drop_target::PREDICATE,
+                "brain:prefers",
+                false,
+                [10u8; 16],
+            ),
+            &ctx,
+        )
+        .await
+        .expect_err("foreign namespace prefix must be refused");
+
+        assert!(
+            matches!(&err, OpError::InvalidRequest(message) if message.contains("brain")),
+            "got {err:?}"
+        );
+        assert!(predicate_declared(&metadata, "prefers"));
+        assert_eq!(active(&metadata), Some(1));
+    }
+
+    #[tokio::test]
+    async fn dropping_with_multiple_namespace_separators_is_refused() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed(&metadata, DOC);
+
+        let err = handle_schema_drop(
+            drop_req(
+                schema_drop_target::PREDICATE,
+                "acme:prefers:extra",
+                false,
+                [11u8; 16],
+            ),
+            &ctx,
+        )
+        .await
+        .expect_err("multiple namespace separators must be refused");
+
+        assert!(matches!(err, OpError::InvalidRequest(_)), "got {err:?}");
+        assert!(predicate_declared(&metadata, "prefers"));
+        assert_eq!(active(&metadata), Some(1));
+    }
+
+    #[test]
+    fn both_spellings_of_one_name_hash_to_one_request() {
+        let bare = drop_req(schema_drop_target::PREDICATE, "prefers", false, [9u8; 16]);
+        let qualified = drop_req(
+            schema_drop_target::PREDICATE,
+            "acme:prefers",
+            false,
+            [9u8; 16],
+        );
+        let bare_name = normalize_target_name(&bare.namespace, &bare.target_name).unwrap();
+        let qualified_name =
+            normalize_target_name(&qualified.namespace, &qualified.target_name).unwrap();
+
+        assert_eq!(
+            hash_schema_drop_request(&bare, bare_name),
+            hash_schema_drop_request(&qualified, qualified_name),
         );
     }
 
@@ -593,7 +808,9 @@ mod tests {
 
         // The new active version's document must not declare `prefers`.
         let rtxn = metadata.read_txn().unwrap();
-        let row = schema_active_row(&rtxn, "acme").unwrap().unwrap();
+        let row = schema_active_row(&rtxn, DeclScope::base("acme"))
+            .unwrap()
+            .unwrap();
         let schema: Schema = serde_json::from_slice(&row.source).unwrap();
         let still_there = schema
             .items
@@ -628,7 +845,9 @@ mod tests {
         assert_eq!(resp.schema_version, 2);
 
         let rtxn = metadata.read_txn().unwrap();
-        let row = schema_active_row(&rtxn, "acme").unwrap().unwrap();
+        let row = schema_active_row(&rtxn, DeclScope::base("acme"))
+            .unwrap()
+            .unwrap();
         let schema: Schema = serde_json::from_slice(&row.source).unwrap();
         assert!(
             !schema
@@ -743,7 +962,7 @@ mod tests {
             Entity, EntityId, EntityType, EvidenceRef, ExtractorId, SessionId, Statement,
             StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
         };
-        use brain_metadata::entity::ops::{entity_put, normalize_name};
+        use brain_metadata::entity::ops::normalize_name;
         use brain_metadata::schema::predicate::predicate_id_by_qname;
         use brain_metadata::statement::crud::statement_create;
         use brain_metadata::tables::scope::RowScope;
@@ -758,8 +977,18 @@ mod tests {
             normalize_name("Priya"),
             1_700_000_000_000_000_000,
         );
-        entity_put(&wtxn, scope, SessionId::DEFAULT, &entity).unwrap();
-        let pred = predicate_id_by_qname(&wtxn, "acme", "prefers")
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &entity,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
+        let pred = predicate_id_by_qname(&wtxn, DeclScope::base("acme"), "prefers")
             .unwrap()
             .expect("prefers declared by seed");
         let s = Statement::new_root(
@@ -768,6 +997,9 @@ mod tests {
             SubjectRef::Entity(subject),
             pred,
             StatementObject::Value(StatementValue::Text("tea".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),

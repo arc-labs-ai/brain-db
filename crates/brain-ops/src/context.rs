@@ -4,27 +4,30 @@
 //! later addition that needs new shared state (txn store, subscribe
 //! broadcast) adds a field non-breakingly.
 //!
-//! `OpsContext` is transitively `!Send` because `ExecutorContext`
-//! holds `Arc<dyn WriterHandle>` and `WriterHandle` is no longer
-//! `Send + Sync`. The interior `Arc<...>` fields are kept (rather than
-//! swapping to `Rc<...>`) to avoid gratuitous test churn —
-//! single-threaded usage is enforced by the per-shard Glommio
-//! executor, not by the field types.
+//! `OpsContext` is transitively `!Send`, because `ExecutorContext`
+//! holds an `Arc<dyn WriterHandle>` and `WriterHandle` is not
+//! `Send + Sync`. Single-threaded use is enforced by the per-shard
+//! Glommio executor, not by the field types: the interior handles are
+//! `Arc`, so nothing in the type system stops a caller from moving one
+//! across threads.
 
+use crate::clock::now_unix_nanos;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use brain_extractors::{ClassifierConfig, ExtractorRegistry};
-use brain_index::{
-    EntityVectorIndex, GraphRetriever, LexicalRetriever, SemanticRetriever, TantivyShard,
-};
+use brain_index::{EntityVectorIndex, GraphRetriever, LexicalRetriever, SemanticRetriever};
 use brain_llm::LlmCredentialResolver;
 use brain_metadata::LlmCacheDb;
 use brain_planner::{ExecutorContext, PlannerContext};
 use brain_rerank::RerankService;
 use parking_lot::{Mutex, RwLock};
 
+use crate::embed_credential::{
+    EmbedKeyProbe, EmbedProviderRegistry, NoEmbedCredentialPolicy, TenantEmbedderResolver,
+};
+use crate::handlers::HypeCleanup;
 use crate::index::text_indexer::{MemoryTextDispatcher, StatementTextDispatcher};
 use crate::metrics::{QueryMetrics, RetrieverMetrics};
 use crate::state::access_buffer::AccessBuffer;
@@ -49,10 +52,9 @@ pub const DEFAULT_SUBSCRIBE_POLL_WINDOW: Duration = Duration::from_secs(5);
 /// to observe the drained stages.
 pub const DEFAULT_ENCODE_TRACE_DRAIN_WINDOW: Duration = Duration::from_secs(35);
 
-/// Per-shard cross-encoder slot. Replaces an earlier
-/// `Option<Arc<CrossEncoder>>` whose `None` conflated "model failed to
-/// load" with "operator turned this off" — two different failure modes
-/// the shard spawn path must keep distinct.
+/// Per-shard cross-encoder slot. The two variants keep "model failed to
+/// load" and "operator turned this off" apart, which a bare
+/// `Option<Arc<CrossEncoder>>` could not.
 ///
 /// The shard spawn path resolves which variant applies: an
 /// enabled-but-unloadable model is a spawn failure (an operator
@@ -97,6 +99,7 @@ impl CrossEncoderSlot {
 
 #[derive(Clone)]
 pub struct OpsContext {
+    hype_cleanup: Arc<HypeCleanup>,
     /// Inner executor context — embedder, index, metadata, writer.
     /// Handlers borrow this to call brain-planner's `execute_*`.
     pub executor: ExecutorContext,
@@ -108,6 +111,40 @@ pub struct OpsContext {
     /// it. All-zero means "no session" (in-process test path); a txn
     /// opened without a session imposes no ownership binding.
     pub caller_connection_id: [u8; 16],
+    /// The trust tier **this request's** identity may act and write at
+    /// (§12a), stamped per-request by `brain-ops::dispatch` from the
+    /// authenticated caller.
+    ///
+    /// Derived from provenance — the credential and whether the channel is
+    /// delegated — never from a request field, because a self-declared tier
+    /// is the first thing an attacker would set. The four operations that
+    /// move a claim's currency compare it against the highest tier present in
+    /// the contest. Defaults to `Observed`, the tier a delegated channel
+    /// gets, so a call site that forgets to stamp it cannot defeat an
+    /// `Asserted` or `Curated` claim.
+    pub caller_trust_tier: brain_core::TrustTier,
+    /// The writer channel **this request's** claims are keyed on (§6c
+    /// rung 3), stamped per-request by `brain-ops::dispatch` from the
+    /// authenticated caller's credential.
+    ///
+    /// Two claims in one `(subject, predicate)` cell from the same channel
+    /// are one source correcting itself; two channels are a dispute. The
+    /// default is the all-zero first-party channel, which a call site that
+    /// forgets to stamp it shares with every other such call site — so an
+    /// unstamped write reads as self-correction rather than as a dispute.
+    pub caller_writer_channel: brain_core::WriterChannel,
+    /// The subject whose mentions **this request's** entity writes belong
+    /// to (§3c), stamped per-request by `brain-ops::dispatch`.
+    ///
+    /// Every spelling of an entity's name lives on a mention sealed under
+    /// one subject's data key, so an entity write names a subject or it
+    /// does not happen. A delegated request carries the end user it acts
+    /// for, and this is the subject derived from it. `None` means this
+    /// request names none, and the entity handlers refuse rather than
+    /// attribute the mention to the credential that carried it: filing every
+    /// end user's mentions under the delegating key would put one identity
+    /// on all of them and take them all out of reach of any one erasure.
+    pub caller_subject: Option<brain_metadata::tables::entity_mention::SubjectId>,
     /// Planner-side config + budgets. Defaults are fine for v1; the
     /// builder is here so the server can override budgets at startup.
     pub planner_ctx: PlannerContext,
@@ -175,12 +212,28 @@ pub struct OpsContext {
     /// "unknown without I/O" and **admits** the write; a cold cache is not
     /// evidence of a missing key.
     pub llm_credential_resolver: Option<Arc<dyn LlmCredentialResolver>>,
-    /// Per-shard tantivy index handle. `None` until
-    /// the server's shard-spawn path wires it via
-    /// [`OpsContext::with_tantivy`]. The retriever and
-    /// indexer workers borrow through this field;
-    /// no-schema deployments leave it `None`.
-    pub tantivy: Option<Arc<TantivyShard>>,
+    /// Brain's own credential store, where a tenant's provider key lives.
+    ///
+    /// The resolver above reads through this same store; this field is the
+    /// write side, used by the LLM_CREDENTIAL ops. `None` on a deployment
+    /// with no store wired, which refuses those ops rather than pretending
+    /// to accept a key it cannot persist.
+    pub llm_credentials: Option<Arc<brain_metadata::llm_credential::LlmCredentialAccess>>,
+    /// The operator's embedding-provider registry, as the credential tier
+    /// reads it. `None` on a deployment with no hosted embedding providers
+    /// configured, which refuses the EMBED_CREDENTIAL ops rather than
+    /// accepting a key against a provider it cannot describe.
+    pub embed_provider_registry: Option<Arc<dyn EmbedProviderRegistry>>,
+    /// Exercises a candidate embedding key at registration. `None` leaves a
+    /// registration unproven — it is still subject to the vector-space
+    /// check, which is the safety-critical one.
+    pub embed_key_probe: Option<Arc<dyn EmbedKeyProbe>>,
+    /// Resolves the embedder a tenant's writes and reads run through.
+    /// `None` means every tenant embeds on the operator's key.
+    pub tenant_embedder_resolver: Option<Arc<dyn TenantEmbedderResolver>>,
+    /// What to do with a write whose tenant has registered no embedding
+    /// credential. The operator's call, because it decides who pays.
+    pub no_embed_credential_policy: NoEmbedCredentialPolicy,
     /// Memory text indexer dispatcher. `None` for
     /// no-schema deployments and tests that don't spawn the
     /// drain task. ENCODE / FORGET handlers check this slot
@@ -255,6 +308,60 @@ pub struct OpsContext {
 }
 
 impl OpsContext {
+    /// Returns the shard's cleanup worker, shared by all clones of this context.
+    pub fn hype_cleanup(&self) -> &HypeCleanup {
+        &self.hype_cleanup
+    }
+
+    /// Whether this request's writes land in the namespace's reserved
+    /// knowledge space ([`brain_metadata::knowledge_space`]).
+    ///
+    /// The space comes from the credential, never from the request, and no
+    /// space string derives its id — so a caller is in it because a key named
+    /// it, and never by accident.
+    #[must_use]
+    pub fn writes_to_knowledge_space(&self) -> bool {
+        <[u8; 16]>::from(self.executor.caller_space)
+            == brain_metadata::knowledge_space(self.executor.caller_namespace.raw())
+    }
+
+    /// The subject a memory this request writes is filed under (§3c).
+    ///
+    /// A first-party credential names itself: its identity is
+    /// namespace-stable and application-supplied, which is what §3c asks of
+    /// a subject, so erasing it reaches exactly the memories it wrote. A
+    /// delegated request names the end user its selector names, and the
+    /// memory is filed under that end user. A request that named none
+    /// answers `Ok(None)` — the memory is still written, because a channel
+    /// that recorded what an end user said has observed something (§12a),
+    /// but it carries no subject and its typed-graph half is refused
+    /// downstream rather than filed under the delegating credential.
+    ///
+    /// **A memory written into the reserved knowledge space names NO
+    /// subject, whoever wrote it.** Its content is true for the whole tenant
+    /// and has no contributing end user, so its text, write-artifact bundle
+    /// and embedding seal under the space-level payload key and no subject
+    /// erasure reaches them. Filing one under the writing credential's own
+    /// subject would let that one end user's erasure destroy a fact every
+    /// space in the namespace reads.
+    ///
+    /// The all-zero knowledge-base subject is refused rather than carried:
+    /// it means no contributing end user, so a memory filed under it is
+    /// content no erasure reaches.
+    pub fn memory_subject(
+        &self,
+    ) -> Result<Option<brain_metadata::tables::memory::MemorySubject>, crate::error::OpError> {
+        if self.writes_to_knowledge_space() {
+            return Ok(None);
+        }
+        match self.caller_subject {
+            None => Ok(None),
+            Some(s) => brain_metadata::tables::memory::MemorySubject::new(s)
+                .map(Some)
+                .map_err(|e| crate::error::OpError::InvalidRequest(e.to_string())),
+        }
+    }
+
     /// Build an `OpsContext` with all three retrievers wired up. Every
     /// production shard provides real impls (tantivy + brain-index
     /// HNSW + brain-index graph); tests build mock impls via
@@ -266,11 +373,32 @@ impl OpsContext {
         semantic_retriever: Arc<dyn SemanticRetriever>,
         graph_retriever: Arc<dyn GraphRetriever>,
     ) -> Self {
+        Self::new_with_hype_cleanup(
+            executor,
+            lexical_retriever,
+            semantic_retriever,
+            graph_retriever,
+            Arc::new(HypeCleanup::new()),
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_hype_cleanup(
+        executor: ExecutorContext,
+        lexical_retriever: Arc<dyn LexicalRetriever>,
+        semantic_retriever: Arc<dyn SemanticRetriever>,
+        graph_retriever: Arc<dyn GraphRetriever>,
+        hype_cleanup: Arc<HypeCleanup>,
+    ) -> Self {
         let events = Arc::new(EventBus::default());
         let subscriptions = Arc::new(SubscriptionRegistry::new(events.clone()));
         Self {
             executor,
+            hype_cleanup,
             caller_connection_id: [0u8; 16],
+            caller_trust_tier: brain_core::TrustTier::Observed,
+            caller_writer_channel: brain_core::WriterChannel::first_party(0),
+            caller_subject: None,
             planner_ctx: PlannerContext::default(),
             shard_count: 1,
             txn_store: Arc::new(TxnStore::new()),
@@ -284,7 +412,11 @@ impl OpsContext {
             classifier_config: Arc::new(ClassifierConfig::unloaded()),
             llm_cache: None,
             llm_credential_resolver: None,
-            tantivy: None,
+            embed_provider_registry: None,
+            embed_key_probe: None,
+            tenant_embedder_resolver: None,
+            no_embed_credential_policy: NoEmbedCredentialPolicy::FallbackToOperator,
+            llm_credentials: None,
             memory_text_dispatcher: None,
             statement_text_dispatcher: None,
             lexical_retriever,
@@ -421,13 +553,51 @@ impl OpsContext {
         self
     }
 
-    /// Install (or clear) the per-shard tantivy handle. The server
-    /// calls this once at shard startup with the
-    /// `TantivyShard` returned by `TantivyShard::open`. Tests
-    /// and no-schema deployments pass `None`.
+    /// Install (or clear) the operator's embedding-provider registry.
     #[must_use]
-    pub fn with_tantivy(mut self, tantivy: Option<Arc<TantivyShard>>) -> Self {
-        self.tantivy = tantivy;
+    pub fn with_embed_provider_registry(
+        mut self,
+        registry: Option<Arc<dyn EmbedProviderRegistry>>,
+    ) -> Self {
+        self.embed_provider_registry = registry;
+        self
+    }
+
+    /// Install (or clear) the probe that exercises a candidate embedding key
+    /// at registration.
+    #[must_use]
+    pub fn with_embed_key_probe(mut self, probe: Option<Arc<dyn EmbedKeyProbe>>) -> Self {
+        self.embed_key_probe = probe;
+        self
+    }
+
+    /// Install (or clear) the per-tenant embedder resolver.
+    #[must_use]
+    pub fn with_tenant_embedder_resolver(
+        mut self,
+        resolver: Option<Arc<dyn TenantEmbedderResolver>>,
+    ) -> Self {
+        self.tenant_embedder_resolver = resolver;
+        self
+    }
+
+    /// Set what happens to a write whose tenant has registered no embedding
+    /// credential.
+    #[must_use]
+    pub fn with_no_embed_credential_policy(mut self, policy: NoEmbedCredentialPolicy) -> Self {
+        self.no_embed_credential_policy = policy;
+        self
+    }
+
+    /// Install (or clear) the credential store the LLM_CREDENTIAL ops write
+    /// through. `None` refuses those ops: a deployment with no store cannot
+    /// persist a key a tenant registers.
+    #[must_use]
+    pub fn with_llm_credentials(
+        mut self,
+        credentials: Option<Arc<brain_metadata::llm_credential::LlmCredentialAccess>>,
+    ) -> Self {
+        self.llm_credentials = credentials;
         self
     }
 
@@ -455,7 +625,7 @@ impl OpsContext {
     }
 
     /// Replace the lexical retriever. Constructed mandatorily by
-    /// the server's shard spawn from the per-shard `TantivyShard`;
+    /// the server's shard spawn from the per-shard lexical registry;
     /// tests inject mocks via [`crate::test_support`].
     #[must_use]
     pub fn with_lexical_retriever(mut self, retriever: Arc<dyn LexicalRetriever>) -> Self {
@@ -556,8 +726,11 @@ impl OpsContext {
                 match ciborium::into_writer(&payload, &mut buf) {
                     Ok(()) => buf,
                     Err(e) => {
-                        tracing::warn!(error = %e, "CBOR encode of notification event failed; publishing bus-only");
-                        let _ = self.events.publish(make_envelope(0, payload));
+                        tracing::warn!(
+                            error = %e,
+                            "CBOR encode of notification event failed; publishing without a durable position; event cannot be replayed"
+                        );
+                        self.events.publish_prestamped(make_envelope(0, payload));
                         return;
                     }
                 }
@@ -573,7 +746,7 @@ impl OpsContext {
                 // CBOR body as a row and fail (kinds collide across the two
                 // record classes).
                 flags: brain_storage::wal::record::FLAG_SUBSCRIBE_EVENT,
-                timestamp_ns: now_unix_nanos_ctx(),
+                timestamp_ns: now_unix_nanos(),
                 space_id_lo64: 0,
                 payload: body,
             };
@@ -588,20 +761,20 @@ impl OpsContext {
                     lsn.raw()
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "notification event WAL append failed; bus-only publish");
-                    self.events.current_lsn().saturating_add(1)
+                    tracing::warn!(
+                        error = %e,
+                        "notification event WAL append failed; publishing without a durable position; event cannot be replayed"
+                    );
+                    0
                 }
             }
         } else {
-            // No sink wired — fall through to bus's allocator.
+            // Without a WAL sink the event has no durable position and cannot
+            // be replayed, so publish it with LSN 0.
             0
         };
         let env = make_envelope(lsn, payload);
-        if lsn == 0 {
-            self.events.publish(env);
-        } else {
-            self.events.publish_prestamped(env);
-        }
+        self.events.publish_prestamped(env);
     }
 
     /// Publish a `StageCompleted` event durably: WAL-append a
@@ -627,9 +800,10 @@ impl OpsContext {
         else {
             tracing::warn!(
                 "publish_stage_event: envelope missing stage_kind/stage_outcome/stage_payload; \
-                 publishing bus-only (not durable, replay can't recover this event)"
+                 publishing without a durable position; event cannot be replayed"
             );
-            self.events.publish(env);
+            env.lsn = 0;
+            self.events.publish_prestamped(env);
             return;
         };
         let body = brain_protocol::StageCompletedEventBody {
@@ -650,10 +824,6 @@ impl OpsContext {
         )
         .await;
     }
-}
-
-fn now_unix_nanos_ctx() -> u64 {
-    crate::clock::now_unix_nanos()
 }
 
 /// Whether a listing produced by one shard covers the whole deployment.

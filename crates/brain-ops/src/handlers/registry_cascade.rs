@@ -9,13 +9,14 @@
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::handlers::link::downcast_writer_pub;
+use crate::handlers::writer_handle::real_writer_handle;
 use crate::write::phase::TombstoneMode;
 use crate::write::{Phase, TombstoneTarget, Write, WriteId};
 use brain_core::MemoryId;
 use brain_metadata::tables::memory::{
     space_timeline_prefix_space, MEMORIES_BY_SPACE_TIMELINE_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
+use redb::ReadableTable;
 
 /// Map a writer error to an `OpError`.
 pub(super) fn writer_err(e: brain_planner::WriterError) -> OpError {
@@ -50,14 +51,14 @@ pub(super) async fn tombstone_space_memories(
     {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("cascade read: {e}")))?;
         let t = rtxn
             .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
             .map_err(|e| OpError::Internal(format!("open timeline: {e}")))?;
         for entry in t
-            .range::<&[u8]>((&start[..])..=(&end[..]))
+            .range((&start[..])..=(&end[..]))
             .map_err(|e| OpError::Internal(format!("timeline range: {e}")))?
         {
             let (k, _) = entry.map_err(|e| OpError::Internal(format!("timeline row: {e}")))?;
@@ -83,7 +84,7 @@ pub(super) async fn tombstone_space_memories(
     } else {
         TombstoneMode::Soft
     };
-    let writer = downcast_writer_pub(ctx)?;
+    let writer = real_writer_handle(ctx)?;
     let now = crate::clock::now_unix_nanos();
     let mut count = 0u64;
     for id in ids {

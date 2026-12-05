@@ -9,6 +9,7 @@ use brain_protocol::schema::ExtractorTarget;
 
 use super::gliner_label;
 use super::model::{ClassifiedSpan, ClassifierModel};
+use super::offload::ClassifierOffload;
 use crate::framework::extractor::{
     ExtractionContext, ExtractionFuture, ExtractionResult, ExtractionStatus, Extractor,
 };
@@ -29,9 +30,25 @@ pub struct ClassifierExtractor {
     /// entity-type registry. Empty → degraded (no labels = nothing
     /// to classify against).
     target_labels: Arc<Vec<String>>,
+    /// Where the batched forward pass runs. `None` runs it on the calling
+    /// thread, which is correct for a caller with no reactor to protect and
+    /// ruinous for one that has: see [`ClassifierOffload`].
+    offload: Option<Arc<dyn ClassifierOffload>>,
     /// Reason captured at construction time when the model couldn't
     /// load — surfaces in every degraded dispatch.
     degraded_reason: Option<String>,
+}
+
+/// Memories one forward pass carries.
+///
+/// The backbone has no amortisation left past the resolved width — a batched
+/// pass over it costs about what one memory costs alone, and beyond it the
+/// pass pads every row to the longest row's token count — so a wider
+/// micro-batch is split into passes of this size rather than run as one.
+/// Never zero: a pass over no memory classifies nothing.
+#[must_use]
+pub(super) fn pass_width(bounds: &brain_core::bounds::MachineBounds) -> usize {
+    bounds.classifier_batch.max(1)
 }
 
 impl ClassifierExtractor {
@@ -54,6 +71,7 @@ impl ClassifierExtractor {
             confidence_threshold,
             model: Some(model),
             target_labels,
+            offload: None,
             degraded_reason: None,
         }
     }
@@ -76,8 +94,21 @@ impl ClassifierExtractor {
             confidence_threshold,
             model: None,
             target_labels: Arc::new(Vec::new()),
+            offload: None,
             degraded_reason: Some(reason.into()),
         }
+    }
+
+    /// Attach the offloader the batched forward pass runs on.
+    ///
+    /// Separate from the constructors because which executor should carry the
+    /// pass is a property of the deployment, not of the extractor definition:
+    /// a shard supplies one to keep its reactor answering, a test or a
+    /// benchmark supplies `None` and the pass runs inline.
+    #[must_use]
+    pub fn with_offload(mut self, offload: Option<Arc<dyn ClassifierOffload>>) -> Self {
+        self.offload = offload;
+        self
     }
 
     /// True iff a model is wired in.
@@ -127,9 +158,7 @@ impl ClassifierExtractor {
         }
     }
 
-    /// The effective label set for a dispatch: the worker's per-cycle schema
-    /// snapshot (so a runtime `SCHEMA_UPLOAD`'s new entity types take effect on
-    /// the next batch) when present, else the labels baked in at construction.
+    /// The worker's schema snapshot takes precedence over the startup labels.
     fn effective_labels<'a>(&'a self, ctx: &'a ExtractionContext<'a>) -> &'a [String] {
         ctx.entity_type_labels.unwrap_or(&self.target_labels)
     }
@@ -249,9 +278,7 @@ fn is_non_referential_span(text: &str) -> bool {
 ///   the original mention is returned unchanged (the common single-name
 ///   path allocates nothing extra beyond the one-element Vec).
 ///
-/// Char offsets are best-effort: each part is located in the original
-/// span text and offset from the span start; a miss falls back to the
-/// whole span range.
+/// Each name keeps its own UTF-8 byte range within the source text.
 fn split_person_conjunction(m: EntityMention) -> Vec<EntityMention> {
     // First-colon split (`namespace:name`), consistent with every other qname
     // parse site; `name` is colon-free so this equals the last segment.
@@ -272,21 +299,17 @@ fn split_person_conjunction(m: EntityMention) -> Vec<EntityMention> {
     if parts.len() < 2 {
         return vec![m];
     }
+    let mention_address = m.text.as_ptr().addr();
     parts
         .into_iter()
         .map(|name| {
-            let (start, end) = match m.text.find(name) {
-                Some(byte_off) => {
-                    let start = m.start + m.text[..byte_off].chars().count();
-                    (start, start + name.chars().count())
-                }
-                None => (m.start, m.end),
-            };
+            // Each trimmed name is a slice of the original mention text.
+            let start = m.start + (name.as_ptr().addr() - mention_address);
             EntityMention {
                 entity_type_qname: m.entity_type_qname.clone(),
                 text: name.to_string(),
                 start,
-                end,
+                end: start + name.len(),
                 confidence: m.confidence,
                 extractor_id: m.extractor_id,
                 extractor_version: m.extractor_version,
@@ -356,7 +379,6 @@ impl Extractor for ClassifierExtractor {
                 tracing::debug!(
                     target: "brain_extractors::classifier",
                     label = %s.label,
-                    text = %s.text,
                     score = s.confidence,
                     threshold = self.confidence_threshold,
                     accepted = s.confidence >= self.confidence_threshold,
@@ -410,50 +432,77 @@ impl Extractor for ClassifierExtractor {
             }
 
             let (label_owned, qname_by_label) = self.resolve_labels(labels);
-            let label_refs: Vec<&str> = label_owned.iter().map(String::as_str).collect();
 
-            // Hold an owned String for each memory's text so the
-            // `&str` refs we hand to predict_batch outlive the call.
-            let texts: Vec<&str> = mems
-                .iter()
-                .map(|m| m.text.as_deref().unwrap_or(""))
-                .collect();
-            let batch_inputs: Vec<(&str, &[&str])> =
-                texts.iter().map(|t| (*t, label_refs.as_slice())).collect();
+            let pass_width = pass_width(brain_core::bounds::active());
 
-            let batched = match model.predict_batch(&batch_inputs) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::error!(
-                        target: "brain_extractors::classifier",
-                        error = %e,
-                        batch_size = mems.len(),
-                        "gliner predict_batch failed"
-                    );
-                    let msg = e.to_string();
-                    return mems
-                        .iter()
-                        .map(|_| ExtractionResult::failure(msg.clone(), at, at))
-                        .collect();
-                }
-            };
-
-            debug_assert_eq!(batched.len(), mems.len());
             let mut out = Vec::with_capacity(mems.len());
-            for spans in batched {
-                for s in &spans {
-                    tracing::debug!(
-                        target: "brain_extractors::classifier",
-                        label = %s.label,
-                        text = %s.text,
-                        score = s.confidence,
-                        threshold = self.confidence_threshold,
-                        accepted = s.confidence >= self.confidence_threshold,
-                        "gliner span"
-                    );
+            for pass in mems.chunks(pass_width) {
+                let texts: Vec<String> = pass
+                    .iter()
+                    .map(|m| m.text.as_deref().unwrap_or("").to_string())
+                    .collect();
+
+                // The forward pass is uninterruptible CPU work — 3.82 s per
+                // micro-batch, 97% of an extraction cycle — and this tier is
+                // driven from a worker that shares its shard's reactor thread
+                // with every request that shard serves. Run on that thread it
+                // stalls all of them: against a 1.80 ms median, two writes in a
+                // ten-second window took 3.93 s and 3.86 s, one per one-second
+                // tick. An offloader moves the pass to a thread the reactor does
+                // not wait on. With none attached — a test, a benchmark, an
+                // offline tool, none of which has a reactor to protect — the pass
+                // runs here, as the single-input path does.
+                let outcome = match &self.offload {
+                    Some(offload) => {
+                        offload
+                            .predict_batch(Arc::clone(model), texts, label_owned.clone())
+                            .await
+                    }
+                    None => {
+                        let label_refs: Vec<&str> =
+                            label_owned.iter().map(String::as_str).collect();
+                        let batch_inputs: Vec<(&str, &[&str])> = texts
+                            .iter()
+                            .map(|t| (t.as_str(), label_refs.as_slice()))
+                            .collect();
+                        model.predict_batch(&batch_inputs)
+                    }
+                };
+
+                // A failed pass fails only the memories that were inside it.
+                let batched = match outcome {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::error!(
+                            target: "brain_extractors::classifier",
+                            error = %e,
+                            batch_size = pass.len(),
+                            "gliner predict_batch failed"
+                        );
+                        let msg = e.to_string();
+                        out.extend(
+                            pass.iter()
+                                .map(|_| ExtractionResult::failure(msg.clone(), at, at)),
+                        );
+                        continue;
+                    }
+                };
+
+                debug_assert_eq!(batched.len(), pass.len());
+                for spans in batched {
+                    for s in &spans {
+                        tracing::debug!(
+                            target: "brain_extractors::classifier",
+                            label = %s.label,
+                            score = s.confidence,
+                            threshold = self.confidence_threshold,
+                            accepted = s.confidence >= self.confidence_threshold,
+                            "gliner span"
+                        );
+                    }
+                    let items = self.project_spans(spans, &qname_by_label);
+                    out.push(ExtractionResult::success(items, at, at));
                 }
-                let items = self.project_spans(spans, &qname_by_label);
-                out.push(ExtractionResult::success(items, at, at));
             }
             out
         })
@@ -488,7 +537,7 @@ mod conjunction_tests {
             entity_type_qname: qname.to_string(),
             text: text.to_string(),
             start: 0,
-            end: text.chars().count(),
+            end: text.len(),
             confidence: 0.9,
             extractor_id: 2,
             extractor_version: 1,
@@ -550,5 +599,21 @@ mod conjunction_tests {
         let out = split_person_conjunction(mention("brain:Person", "Alice and Carol"));
         assert_eq!((out[0].start, out[0].end), (0, 5)); // "Alice"
         assert_eq!((out[1].start, out[1].end), (10, 15)); // "Carol"
+    }
+
+    #[test]
+    fn offsets_track_each_occurrence_in_utf8_source() {
+        let source = "🙂 Met Élodie, 林, and Élodie.";
+        let mut input = mention("brain:Person", "Élodie, 林, and Élodie");
+        input.start = "🙂 Met ".len();
+        input.end += input.start;
+
+        let out = split_person_conjunction(input);
+
+        assert_eq!(out.len(), 3);
+        for (split, range) in out.iter().zip([9..16, 18..21, 27..34]) {
+            assert_eq!(split.start..split.end, range);
+            assert_eq!(source.get(range), Some(split.text.as_str()));
+        }
     }
 }

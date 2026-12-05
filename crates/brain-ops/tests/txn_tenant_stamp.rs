@@ -16,18 +16,21 @@
 
 #![cfg(target_os = "linux")]
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, DispatchOutcome, OpsContext, RealWriterHandle, RequestCaller};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
-use brain_protocol::envelope::request::{EncodeRequest, RequestBody};
+use brain_ops::{dispatch, DispatchOutcome, OpsContext, RequestCaller};
+use brain_planner::SharedMetadataDb;
+use brain_protocol::envelope::request::{
+    EdgeKindWire, EncodeRequest, LinkRequest, RequestBody, UnlinkRequest,
+};
 use brain_protocol::envelope::response::{
-    EncodeResponse, ResponseBody, TxnBeginResponse, TxnCommitResponse,
+    EncodeResponse, LinkResponse, ResponseBody, TxnBeginResponse, TxnCommitResponse, UnlinkResponse,
 };
 use brain_protocol::{
     MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
@@ -42,15 +45,26 @@ use brain_protocol::{
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
@@ -68,14 +82,13 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         embedder,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
     std::mem::forget(tempdir);
@@ -89,7 +102,7 @@ fn caller(namespace: &str, space_bytes: [u8; 16]) -> RequestCaller {
     RequestCaller::from_scope(
         space,
         [0u8; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         namespace.to_string(),
         brain_metadata::api_keys::bits::FULL,
     )
@@ -179,9 +192,12 @@ fn txn_committed_memory_is_stamped_with_caller_namespace() {
             .unwrap(),
         );
 
-        // (1) The stored row carries the caller namespace, not SYSTEM.
+        // (1) The stored row carries the caller namespace, not SYSTEM. Read
+        // acme's own store: the shard store holds the registry the intern
+        // above wrote and no tenant's rows.
         let id_bytes = memory_id.to_be_bytes();
-        let rtxn = fix.metadata.read_txn().unwrap();
+        let acme_store = brain_ops::test_support::tenant_store_for(&fix.ctx, acme_ns);
+        let rtxn = acme_store.read_txn().unwrap();
         let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
         let row: MemoryMetadata = t
             .get(&id_bytes)
@@ -228,8 +244,219 @@ fn txn_committed_memory_is_stamped_with_caller_namespace() {
             other => panic!("expected MemoryList, got {other:?}"),
         };
         assert!(
-            list.items.iter().any(|it| it.memory_id == id_bytes),
+            list.items.iter().any(|it| it.memory_id == memory_id),
             "same-tenant MEMORY_LIST must find the txn-committed memory"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The same tenant wall, inside a transaction.
+//
+// Both callers below carry ONE space id and differ only in namespace, which
+// is the shape that makes a space-only owner check look correct. TXN_COMMIT
+// threads the caller's namespace onto the committed `Write`, so the apply
+// guard sees both halves; the in-txn preview must answer on the same terms,
+// or `removed` becomes an oracle over another tenant's graph.
+// ---------------------------------------------------------------------------
+
+async fn begin(fix: &Fixture, who: RequestCaller, txn_id: [u8; 16]) {
+    let _ = unwrap_begin(
+        dispatch(
+            RequestBody::TxnBegin(TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 60,
+                act_as: None,
+            }),
+            who,
+            &fix.ctx,
+        )
+        .await
+        .unwrap(),
+    );
+}
+
+async fn commit(fix: &Fixture, who: RequestCaller, txn_id: [u8; 16]) {
+    let _ = unwrap_commit(
+        dispatch(
+            RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+            who,
+            &fix.ctx,
+        )
+        .await
+        .unwrap(),
+    );
+}
+
+async fn encode_in_txn(
+    fix: &Fixture,
+    who: RequestCaller,
+    txn_id: [u8; 16],
+    request_id: [u8; 16],
+    text: &str,
+) -> u128 {
+    match single_body(
+        dispatch(
+            RequestBody::Encode(EncodeRequest {
+                text: text.into(),
+                session_id: 1,
+                request_id,
+                txn_id: Some(txn_id),
+                occurred_at_unix_nanos: None,
+                act_as: None,
+                wait: brain_protocol::WaitMode::Ack,
+                allow_duplicates: false,
+            }),
+            who,
+            &fix.ctx,
+        )
+        .await
+        .unwrap(),
+    ) {
+        ResponseBody::Encode(EncodeResponse { memory_id, .. }) => memory_id,
+        other => panic!("expected Encode, got {other:?}"),
+    }
+}
+
+async fn link_in_txn(
+    fix: &Fixture,
+    who: RequestCaller,
+    txn_id: [u8; 16],
+    source: u128,
+    target: u128,
+    request_id: [u8; 16],
+) -> Result<LinkResponse, brain_ops::OpError> {
+    let outcome = dispatch(
+        RequestBody::Link(LinkRequest {
+            source,
+            target,
+            kind: EdgeKindWire::Caused,
+            weight: 0.5,
+            request_id,
+            txn_id: Some(txn_id),
+            act_as: None,
+        }),
+        who,
+        &fix.ctx,
+    )
+    .await?;
+    match single_body(outcome) {
+        ResponseBody::Link(r) => Ok(r),
+        other => panic!("expected Link, got {other:?}"),
+    }
+}
+
+async fn unlink_in_txn(
+    fix: &Fixture,
+    who: RequestCaller,
+    txn_id: [u8; 16],
+    source: u128,
+    target: u128,
+    request_id: [u8; 16],
+) -> UnlinkResponse {
+    match single_body(
+        dispatch(
+            RequestBody::Unlink(UnlinkRequest {
+                source,
+                target,
+                kind: EdgeKindWire::Caused,
+                request_id,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            who,
+            &fix.ctx,
+        )
+        .await
+        .unwrap(),
+    ) {
+        ResponseBody::Unlink(r) => r,
+        other => panic!("expected Unlink, got {other:?}"),
+    }
+}
+
+/// An edge belongs to the namespace whose memories it joins, so the read
+/// follows `source`'s own store rather than the shard store.
+fn edge_present(fix: &Fixture, namespace: &str, source: u128, target: u128) -> bool {
+    let store = brain_ops::test_support::tenant_store_named(&fix.ctx, namespace);
+    let rtxn = store.read_txn().unwrap();
+    brain_metadata::tables::edge::edge_get(
+        &rtxn,
+        brain_core::NodeRef::Memory(brain_core::MemoryId::from(source)),
+        brain_core::EdgeKindRef::Builtin(brain_core::EdgeKind::Caused),
+        brain_core::NodeRef::Memory(brain_core::MemoryId::from(target)),
+        brain_metadata::tables::edge::zero_disambiguator(),
+    )
+    .unwrap()
+    .is_some()
+}
+
+#[test]
+fn txn_link_and_unlink_stay_inside_the_owning_namespace() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        for ns in ["acme", "globex"] {
+            let wtxn = fix.metadata.write_txn().unwrap();
+            brain_metadata::namespace::namespace_intern_or_get(&wtxn, ns, 0).unwrap();
+            wtxn.commit().unwrap();
+        }
+        // One space id, two tenants.
+        let acme = || caller("acme", ACME_SPACE);
+        let globex = || caller("globex", ACME_SPACE);
+
+        // acme encodes two memories in a transaction.
+        begin(&fix, acme(), [1; 16]).await;
+        let m1 = encode_in_txn(&fix, acme(), [1; 16], [0x11; 16], "acme alpha").await;
+        let m2 = encode_in_txn(&fix, acme(), [1; 16], [0x12; 16], "acme beta").await;
+        commit(&fix, acme(), [1; 16]).await;
+
+        // acme links them in a transaction.
+        begin(&fix, acme(), [2; 16]).await;
+        link_in_txn(&fix, acme(), [2; 16], m1, m2, [0x21; 16])
+            .await
+            .expect("acme may link its own memories in a txn");
+        commit(&fix, acme(), [2; 16]).await;
+        assert!(
+            edge_present(&fix, "acme", m1, m2),
+            "the owner's in-txn LINK must create the edge"
+        );
+
+        // globex cannot link acme's memories: the endpoints read as absent.
+        begin(&fix, globex(), [3; 16]).await;
+        let err = link_in_txn(&fix, globex(), [3; 16], m1, m2, [0x31; 16])
+            .await
+            .expect_err("globex must not link acme's memories in a txn");
+        assert!(
+            matches!(err, brain_ops::OpError::NotFound { .. }),
+            "a foreign endpoint must read as absent, got {err:?}"
+        );
+        commit(&fix, globex(), [3; 16]).await;
+
+        // globex cannot unlink acme's edge, and the preview tells it only
+        // what it would be told about an edge that does not exist.
+        begin(&fix, globex(), [4; 16]).await;
+        let foreign = unlink_in_txn(&fix, globex(), [4; 16], m1, m2, [0x41; 16]).await;
+        assert!(
+            !foreign.removed,
+            "a foreign in-txn UNLINK must report nothing removed"
+        );
+        commit(&fix, globex(), [4; 16]).await;
+        assert!(
+            edge_present(&fix, "acme", m1, m2),
+            "TENANT BREACH: globex's in-txn UNLINK removed acme's edge"
+        );
+
+        // The owner tears its own edge down.
+        begin(&fix, acme(), [5; 16]).await;
+        let own = unlink_in_txn(&fix, acme(), [5; 16], m1, m2, [0x51; 16]).await;
+        assert!(
+            own.removed,
+            "the owner's in-txn UNLINK must remove the edge"
+        );
+        commit(&fix, acme(), [5; 16]).await;
+        assert!(
+            !edge_present(&fix, "acme", m1, m2),
+            "the owner's in-txn UNLINK must remove the edge"
         );
     });
 }

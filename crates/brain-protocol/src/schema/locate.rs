@@ -122,6 +122,9 @@ fn field_span(lines: &[&str], start: usize, end: usize, detail: &str) -> Option<
     if detail.starts_with("`symmetric") {
         return find_token_in_line_starting(lines, start + 1, end, "symmetric:", "symmetric");
     }
+    if detail.starts_with("`hierarchy") {
+        return find_token_in_line_starting(lines, start + 1, end, "hierarchy:", "hierarchy");
+    }
     if detail.starts_with("target ") {
         return at("target:");
     }
@@ -270,6 +273,14 @@ mod tests {
             spans(src),
             vec![(C::RelationCardinalitySymmetricInvalid, 7, 5, 9)]
         );
+    }
+
+    /// A hierarchy declared below `asserted` is refused, and the error points
+    /// at the `hierarchy:` line rather than at the definition.
+    #[test]
+    fn hierarchy_below_asserted_points_at_hierarchy() {
+        let src = "namespace acme\ndefine entity_type E { }\ndefine relation_type within {\n    from: E\n    to: E\n    cardinality: many-to-one\n    hierarchy: observed\n}\n";
+        assert_eq!(spans(src), vec![(C::RelationHierarchyTierTooLow, 7, 5, 9)]);
     }
 
     #[test]

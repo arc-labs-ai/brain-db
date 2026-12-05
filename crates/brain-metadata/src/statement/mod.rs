@@ -6,51 +6,64 @@
 //! txn; commit is the caller's responsibility, which keeps multi-table
 //! atomicity in the substrate's single-writer-per-shard discipline.
 //!
-//! The original `statement_ops.rs` is split here into four siblings:
-//!
 //! - [`crud`]: create / get + the shared invariant + index helpers.
 //! - [`supersede`]: supersession chain mechanics.
-//! - [`tombstone`]: soft-delete (`tombstone`) and v1 retract.
-//! - [`list`]: listing, history-walk, contradiction surface, filter
-//!   struct.
+//! - [`tombstone`]: soft-delete (`tombstone`) and retract.
+//! - [`list`]: listing, the cell read, history-walk, the contested-cell
+//!   surface, filter struct.
+//! - [`evidence`]: inline/overflow evidence packing and reclamation.
+//! - [`resolve`]: the truth ladder over a `(subject, predicate)` cell,
+//!   and the contest index a contested cell is read from.
+//! - [`embed_queue`]: statements awaiting an embedding.
+//! - [`embed_text`]: the canonical text the Statement HNSW embeds.
 
-pub mod contradiction;
 pub mod crud;
 pub mod embed_queue;
+pub mod embed_text;
 pub mod evidence;
 pub mod list;
+pub mod resolve;
 pub mod supersede;
 pub mod tombstone;
+pub mod vector_frames;
 
 // Flat re-exports so `brain_metadata::statement::*` covers the original
 // statement_ops API surface without consumers having to walk the
 // sub-modules.
-pub use contradiction::{contradiction_audit_list_pending, contradiction_audit_record};
 pub use crud::{
-    add_to_predicate_index, allocate_evidence_overflow, backfill_statement_id_indexes,
-    evidence_overflow_load, flip_by_subject_to_current, rekey_predicate_index,
-    remove_from_predicate_index, statement_create, statement_get,
+    add_to_predicate_index, allocate_evidence_overflow, cell_index_insert, cell_index_remove,
+    cell_index_resubject, cell_index_set_current, evidence_overflow_load,
+    flip_by_subject_to_current, rekey_predicate_index, remove_from_predicate_index,
+    remove_from_session_index, statement_create, statement_get,
 };
 pub use embed_queue::{
     statement_embed_queue_len, statement_embed_queue_peek, statement_embed_queue_remove,
     statement_embed_queue_remove_many, statement_embed_queue_seed_all_live,
 };
+pub use embed_text::{render_embed_text, render_statement_value};
 pub use evidence::{
-    pack_evidence_entries, pack_evidence_ids, read_evidence_entries_w, read_evidence_ids,
-    read_evidence_ids_w, reclaim_evidence_overflow,
+    evidence_overflow_put, pack_evidence_entries, pack_evidence_ids, read_evidence_entries_w,
+    read_evidence_ids, read_evidence_ids_w, reclaim_evidence_overflow,
 };
 pub use list::{
-    statement_history, statement_history_page, statement_list, statement_list_page,
-    statements_citing_memory, statements_contradicting, StatementHistoryPage, StatementListCursor,
-    StatementListFilter, StatementPage, StatementPageExtra, DEFAULT_LIST_LIMIT,
+    statement_cell_read, statement_history, statement_history_page, statement_list,
+    statement_list_accessed, statement_list_in_session, statement_list_page,
+    statements_citing_memory, statements_contesting, CellReadout, ListAccess, ListIndex,
+    StatementHistoryPage, StatementListCursor, StatementListFilter, StatementPage,
+    StatementPageExtra, DEFAULT_LIST_LIMIT,
+};
+pub use resolve::{
+    contest_audit_id, contest_claims, contest_list_open, contest_names, contest_record,
+    contest_resolve, contest_restore, contest_resubject, currency_from_byte, currency_to_byte,
+    ContestMoved,
 };
 pub use supersede::{
     statement_supersede, JudgeError, JudgeFuture, JudgeVerdict, StatementJudge,
     StatementSimilarityCandidate, StatementSimilaritySource,
 };
-pub use tombstone::{statement_retract, statement_tombstone};
+pub use tombstone::{statement_retract, statement_tombstone, tombstone_currency};
 
-use brain_core::{EntityId, EntityTypeId, StatementId, StatementKind};
+use brain_core::{EntityId, EntityTypeId, MemoryId, StatementId, StatementKind};
 
 // ---------------------------------------------------------------------------
 // Errors.
@@ -78,6 +91,10 @@ pub enum StatementOpError {
 
     #[error("subject {0:?} not registered")]
     UnknownSubject(EntityId),
+
+    /// Missing and non-resident memory references share one refusal.
+    #[error("evidence memory {0:?} not found")]
+    UnknownEvidenceMemory(MemoryId),
 
     #[error("object entity {0:?} not registered")]
     UnknownObjectEntity(EntityId),

@@ -1,13 +1,13 @@
-//! Admin handlers — internal-tooling surfaces that don't (yet) have
-//! dedicated wire opcodes. CLI / future admin protocol layers call into
-//! these directly. Each function builds a `Write` and submits through
-//! the unified writer path, so admin actions land in the WAL and audit
-//! tables the same way wire ops do.
+//! Admin handlers — operator surfaces for reconciliation.
+//! [`merge_review`] serves the merge-review queue through the three
+//! typed-graph admin opcodes for listing, approving, and rejecting proposals.
 //!
-//! Backfill control has no wire surface: `ADMIN_BACKFILL` /
-//! `ADMIN_BACKFILL_CANCEL` reject at dispatch (admin is HTTP-only),
-//! and the resumable BackfillWorker is driven from the HTTP admin
-//! listener (`/v1/backfill`), which reaches the per-shard worker
-//! handle through the shard message loop.
+//! A write it submits reaches the audit tables inside the writer's one
+//! transaction, but not the WAL: `Phase::ApproveMerge` and
+//! `Phase::RejectMerge` map to no WAL payload, so their durability
+//! rides the redb commit.
+//!
+//! The HTTP admin listener serves resumable backfill control at `/v1/backfill`
+//! through the per-shard worker handles.
 
 pub mod merge_review;

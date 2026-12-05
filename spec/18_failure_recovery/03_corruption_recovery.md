@@ -2,27 +2,33 @@
 
 How Brain handles data corruption — detection, mitigation, and recovery.
 
+> **redb holds authoritative memory rows and sealed payloads.** The arena
+> contains 64-byte metadata slots and cannot recover text, vectors or graph
+> content. Both boot and runtime memory-index rebuilds read redb.
+
 ## 1. The corruption types
 
-- **Arena corruption**: a vector slot is bad (vector contains nonsense or wrong checksum).
-- **WAL corruption**: a WAL record's CRC fails.
-- **Metadata corruption**: redb's internal checks detect inconsistency.
-- **HNSW corruption**: index references a non-existent memory; structure is malformed.
+- **Arena corruption**: a slot's metadata bytes are wrong. **Not detected** — see §2.
+- **WAL corruption**: a record's CRC fails. Detected on decode.
+- **Arena header corruption**: the file header's CRC fails. Detected on open.
+- **Metadata corruption**: redb's internal checks fail on open, or rkyv validation fails on a row read — which **panics**.
+- **HNSW corruption**: the index references a memory that is gone, or its structure is malformed. Not detected by any scan; detected by its symptoms.
 
 ## 2. Detection
 
 ### Arena
 
-Each slot has a CRC over the vector + metadata. Read path checks:
+Each 64-byte slot carries CRC32C at offset 40, computed over bytes `[0..40]`.
+The CRC field and 20-byte reserved tail are excluded. Writes refresh it,
+but `Slot::is_valid` has no production caller. Allocator reads of flags and
+versions do not validate it. No HNSW rebuild or by-slot lookup reads vectors
+from the arena.
 
-```rust
-let computed_crc = crc32c(slot_data);
-if computed_crc != slot.stored_crc {
-    return Err(Error::SlotCorruption);
-}
-```
-
-CRC mismatches are logged critical and the slot is treated as missing.
+Header CRC verification is separate and mandatory at open. It protects the
+format, dimension, stride and capacity fields. Slot corruption may affect
+bookkeeping or the hard-forget marker's version guard; it does not become
+an index embedding. Restart replays only the uncheckpointed tail and is not
+a complete arena verification or repair pass.
 
 ### WAL
 
@@ -30,45 +36,25 @@ Each WAL record has a CRC. Replay path checks per record. CRC mismatch halts rep
 
 ### Metadata (redb)
 
-redb has internal consistency checks. On open, redb verifies the database.
+redb verifies the database on open, and a failure there means the shard does not spawn.
 
-```rust
-match Database::open(path) {
-    Ok(db) => /* OK */,
-    Err(redb::Error::DatabaseError(...)) => /* corruption */,
-    Err(other) => /* other failure */,
-}
-```
+Row-level corruption behaves differently and the difference matters operationally: a `MemoryMetadata` row whose bytes fail rkyv validation **panics** rather than returning an error (`crates/brain-metadata/src/tables/memory.rs:605-614`). So corruption that redb's open-time checks miss surfaces as a crash on the read that touches it, not as an error to a caller — which is fail-stop, and preferable to serving the row, but it means a single bad row can crash-loop a shard on every attempt to read it.
 
-Corrupt redb files are quarantined; Brain refuses to use them.
+Brain does not move or rename a corrupt file; it refuses to use it. Preserving the corrupt state for forensics is the operator's step (§7).
 
 ### HNSW
 
-The index maintenance worker periodically validates:
+**There is no graph integrity checker.** The maintenance worker wakes on its interval, collects index statistics, and decides on **tombstone ratio** alone: it never walks the graph to check that each node references a live memory, that the graph is connected, or that degrees are in bounds. Its recall-estimate thresholds are dead too — the estimate is stamped at a constant and `brain_hnsw_recall_estimate` is never emitted (see [`../19_benchmarks/03_recall_quality.md`](../19_benchmarks/03_recall_quality.md) §8).
 
-- Each node references a valid memory.
-- The graph is connected.
-- Node degrees are within bounds.
-
-Issues trigger a rebuild.
+So a structurally corrupt HNSW is detected by its symptoms — implausible results, a node count diverging from the active memory count — and fixed by an operator-triggered rebuild, not by a scan that finds it.
 
 ## 3. Response: arena slot corruption
 
-When a slot's CRC fails:
-
-```
-1. Log critical.
-2. Mark the slot as corrupt in metadata (a flag).
-3. Treat operations on this memory as NotFound.
-4. Trigger an alert to the operator.
-```
-
-The corrupt slot is quarantined. Other slots continue to work.
-
-The operator decides:
-- Restore from backup if the data is critical.
-- Accept the loss if not.
-- Investigate the cause (hardware issue?).
+No automatic slot scrub or repair is implemented. Preserve the damaged file
+for investigation and use a compatible verified snapshot when restoration is
+necessary. An ANN rebuild reads redb and cannot repair arena metadata.
+Deleting the arena and running ordinary recovery is insufficient when the
+checkpoint skips older records or retention has pruned them.
 
 ## 4. Response: WAL corruption
 
@@ -102,34 +88,47 @@ redb's design makes corruption rare (it has internal checks). When it happens, r
 
 ## 6. Response: HNSW corruption
 
-If the integrity checker finds issues:
-
 ```
-1. Log warning (or error if severe).
-2. Trigger rebuild.
-3. The rebuild constructs a fresh HNSW from the metadata.
-4. After rebuild, the HNSW is healthy.
+1. Log.
+2. POST /v1/rebuild?index=<target>   (or /v1/rebuild-ann for the memory HNSW)
+3. The rebuild constructs a fresh index from the authoritative redb state.
+4. It is installed as a new epoch in one atomic swap.
 ```
 
-HNSW rebuild is much faster than restoring from backup. Most HNSW issues self-heal via rebuild.
+The swap is what makes this safe to run on a serving shard: the index lives behind a lock shared with the live retrievers, the write lock is taken only to install the finished replacement, and a rebuild that fails leaves the prior index in place (`crates/brain-server/src/shard/rebuild.rs:14-21`).
+
+A rebuild reads **redb, not the arena** (`crates/brain-server/src/shard/adapters.rs:179-193`). It is far cheaper than restoring a snapshot, and because the HNSW is derived state, most HNSW problems resolve this way with no data at risk.
 
 ## 7. Restoration from snapshot
 
-For severe corruption (arena or metadata):
+For severe corruption (arena or metadata). Restore is **per shard**, **destructive**, and **refuses to run against a live shard**:
 
 ```bash
-# Stop Brain
+# Find the snapshot. Ids are u64, not names; directories are <id:020>.
+curl -s http://127.0.0.1:9092/v1/snapshots
+# -> [{"shard":0,"id":1234,"taken_at_unix_nanos":...,"size_bytes":...}]
+
+# Preserve the corrupt state for forensics before anything overwrites it.
+cp -a /var/lib/brain/data /var/lib/brain/data-corrupt
+
+# Stop the shard. Restore places files and lets the next spawn recover;
+# it never hot-swaps a running mmap or an open redb file, so while the
+# shard is serving it answers 409 Conflict with that instruction.
 systemctl stop brain
-
-# Backup the current (corrupt) state for forensics
-mv /var/lib/brain/data /var/lib/brain/data-corrupt-2026-05-07
-
-# Start Brain so the admin listener comes up, then restore from snapshot
-systemctl start brain
-curl -s -X POST http://127.0.0.1:9092/v1/snapshots/<snapshot-name>/restore -d '{"confirm":true}'
 ```
 
-Data after the snapshot is lost. RPO is bounded by snapshot frequency.
+With the shard not serving, the call verifies the bundle and performs the swap. `shard` is required and `{"confirm":true}` is required — anything else is a `400`:
+
+```bash
+curl -s -X POST 'http://127.0.0.1:9092/v1/snapshots/1234/restore?shard=0' \
+  -d '{"confirm":true}'
+```
+
+Verification runs first and never touches the data directory: every bundle file is BLAKE3-checked against the manifest and the bundle's `shard_uuid` must equal the target shard's, so a corrupt or foreign bundle is rejected before anything is overwritten. Restore is same-shard only (`crates/brain-server/src/shard/restore.rs:1-17`). Then re-spawn the process; recovery replays the bundled WAL to the snapshot LSN and rebuilds the HNSW.
+
+One failure mode to know: a filesystem error *during* the file placement leaves the data directory partially overwritten. That is the one error the API reports as non-recoverable in place — do not re-spawn until the directory is repaired or another bundle is placed.
+
+Data after the snapshot is lost: restore overwrites `arena.bin`, `metadata.redb` **and** `wal/` with the bundle's. RPO is bounded by snapshot frequency.
 
 ## 8. The snapshot cadence
 
@@ -143,45 +142,19 @@ Snapshot cost (CPU, disk) is moderate; choose based on RPO requirements.
 
 ## 9. The "WAL replay over restored snapshot"
 
-A snapshot captures state at LSN N. After restoring:
+A snapshot bundle captures state at LSN N **and carries its own WAL segments**. Restore replaces the shard's `wal/` with the bundle's, so after a restore there is no post-snapshot WAL to decide about: the next spawn replays the bundled log to N and stops.
 
-- Some WAL records may exist with LSN > N.
-- These would be replayed — possibly continuing past the corruption point.
+That is the source of the RPO. Everything written after N is gone, including the records that described it — restore is not a point-in-time rewind that keeps later history available.
 
-Brain detects this:
+So recovering *past* a snapshot means not restoring it. Keeping the corrupt shard's own WAL and replaying it up to a chosen LSN — stopping short of the bad record — is offline data-file surgery against a stopped shard, outside the admin HTTP surface. **No tool ships for it.** Until one does, it is a manual, engineering-supervised procedure, and the trade it makes is explicit: everything from the bad record onward is lost.
 
-```
-After restore: snapshot at LSN 10000
-WAL exists with LSNs 10001-15000
-WAL record at LSN 12345 was the corrupt one
+## 10. The arena cannot rebuild the metadata store
 
-Replaying everything: hits the corruption again.
-Not replaying: loses data.
-```
-
-Operator decides:
-- Full replay (will hit corruption; manual intervention).
-- Partial replay (up to LSN 12344; data loss from 12345 onwards).
-
-Bounded replay is offline data-file surgery: the server is down, and the operator caps the LSN at which recovery stops (e.g. `--max-lsn 12344` against the shard's WAL). This runs outside the admin HTTP surface — an offline `brainctl` migration tool to drive it is future work; until then it is a manual, engineering-supervised procedure.
-
-For surgical recovery.
-
-## 10. The "rebuild from arena" fallback
-
-If metadata is corrupt but arena is intact:
-
-- The arena holds vectors with embedded slot metadata.
-- A specialized recovery procedure reads the arena and rebuilds metadata.
-
-This is offline data-file surgery against a stopped shard: it scans the shard's arena and reconstructs the redb metadata from the embedded slot metadata. It runs outside the admin HTTP surface — the offline `brainctl` migration tool that will drive it is future work; until then it is a slow, manual, engineering-supervised operation bounded by arena scan time.
-
-Useful when:
-- Metadata corruption is severe.
-- No usable snapshot.
-- The arena is intact.
-
-The recovery is best-effort; some metadata (text, edges) may not be reconstructable. Memories' vectors and slot metadata are.
+The arena contains slot flags, versions, fingerprints and timestamps only.
+It holds no plaintext or ciphertext embeddings, text, edges, statements,
+entities or relations. An intact arena is not a recovery copy of redb and
+cannot reconstruct its memory payloads. There is no from-arena recovery tool.
+Use a verified compatible snapshot and available WAL history instead.
 
 ## 11. The "rebuild from WAL"
 
@@ -190,16 +163,13 @@ If both metadata and arena are damaged but WAL is intact:
 - The WAL has records of every ENCODE.
 - A recovery procedure can rebuild metadata and arena from the WAL.
 
-This too is offline data-file surgery against a stopped shard: it re-applies the shard's WAL records to reconstruct both the arena and the redb metadata. Like the from-arena path, it runs outside the admin HTTP surface and awaits the offline `brainctl` migration tool; until then it is a manual, engineering-supervised operation, even slower than from-arena and bounded by WAL size.
+This is the more complete of the two, because the WAL records every write rather than the subset a past startup materialized — and it is what ordinary startup recovery already does, which is why the apply path for it exists and is tested. What does not ship is a tool to drive it against a damaged data directory with a chosen stopping point.
+
+So, like §10, it is offline data-file surgery against a stopped shard, outside the admin HTTP surface: a manual, engineering-supervised operation, bounded by available WAL size. Its reach is limited to the segments still on disk. The WAL has a compiled total-bytes checkpoint threshold of **1 GiB per shard**: `WAL_MAX_TOTAL_BYTES = 4 * WAL_SEGMENT_SIZE_BYTES`, with a hardcoded `WAL_SEGMENT_SIZE_BYTES = 256 MiB`. Both factors are hardcoded and the threshold is not configurable today. The live `[shard] wal_segment_size_bytes` setting controls rollover size independently. Rollover above the threshold forces a checkpoint; it is not a strict disk ceiling, and a failed checkpoint leaves the WAL over the threshold until a later retry succeeds. Retention deletes non-active segments whose last LSN is below `durable_lsn`, with `retention_extra_lsns = 0` in every deployment. The highest-sequence active segment is never deleted and remains indefinitely if no rollover occurs. This provides no guaranteed time window of recovery history.
 
 ## 12. The "no recovery" worst case
 
-If WAL, metadata, and arena are all damaged:
-
-- And no snapshot exists.
-- And no off-shard replication.
-
-Then data is lost.
+If WAL, metadata and arena are all damaged, and no snapshot exists, the data is lost. There is no fourth copy: **Brain does not replicate**, so "off-shard replication" is not among the defenses to check for.
 
 This is why backups matter. Brain's design provides multiple defenses; at least one must be intact.
 
@@ -210,22 +180,19 @@ For a single-region deployment:
 - Disaster (fire, etc.) destroys the data center.
 - All in-DC backups are also gone.
 
-For protection:
-- Off-site backups.
-- Cross-region replication (future versions).
+For protection, there is one mechanism: **off-site snapshots.** Cross-region replication is **not shipped and not planned**, so the staleness of an off-site copy is the snapshot interval plus its transfer time, and there is no continuous option.
 
-These are operational practices outside Brain's primary scope; Brain provides the snapshot mechanism, and operators ship snapshots off-site.
+Brain provides the snapshot and the restore; shipping bundles off-site and bringing a second machine into service are the operator's, with standard tools.
 
 ## 14. The audit-trail integrity
 
-Audit logs are critical for forensic investigation:
+The audit tables are append-only and time-ordered by their `AuditId`, which is a UUIDv7 — ordering comes from the key (`crates/brain-metadata/src/tables/audit.rs:1-6`).
 
-- Append-only.
-- Hash-chained (each entry includes the hash of the previous).
+**They are not hash-chained.** No row carries the previous row's hash, so the audit log detects nothing about its own tampering, and its integrity is whatever the redb file's integrity is. A forensic plan must not rely on a chain check.
 
-Tampering breaks the chain; auditors detect.
+What the tables cover is also narrower than "everything that happened": `extractor_audit` records extractions and `entity_resolution_audit` records resolutions. The data-plane write verbs leave WAL records, not audit rows.
 
-For long-term storage, audit logs go to immutable storage (S3 with object lock, etc.).
+For tamper-evident long-term retention, export through `GET /v1/audit/export` into storage that provides it — object-lock or equivalent. The property comes from that store, not from Brain.
 
 ## 15. The "post-corruption" investigation
 
@@ -247,10 +214,10 @@ After corruption is recovered:
 After a recovery from snapshot:
 
 - Run a consistency check across the shard.
-- Verify counters match expectations against the metrics listener (`curl -s http://127.0.0.1:9091/metrics | grep '^brain_'` — e.g. `brain_shards_total`, `brain_hnsw_node_count`), and check per-shard status via `curl -s http://127.0.0.1:9092/v1/shards`. (Database-wide counters are exposed via `GET /metrics` on the metrics listener; a dedicated JSON stats-summary route is not yet implemented.)
+- Verify counters against the metrics listener (`curl -s http://127.0.0.1:9091/metrics | grep '^brain_'` — e.g. `brain_hnsw_node_count` against the active memory count, and the `brain_arena_*` gauges). `GET /v1/shards` on the admin listener enumerates the configured shards and their ids and **reports no health**; readiness is `GET /readyz`, which is binary and whole-node (`{"ready":…,"shards":…,"alive":…}`). There is no JSON stats-summary route.
 - Test sample queries.
 
-The consistency check (arena/metadata/HNSW agreement plus a sample-query sanity pass) is **not exposed as a single dedicated admin route today** (planned, post-v1). Today an operator runs it as the steps above: compare the metrics-listener counters (`brain_hnsw_node_count`, `brain_shards_total`, storage gauges on `:9091`), check per-shard status via `GET /v1/shards` (`:9092`), and run sample queries. A shard that detects on-disk corruption fails its own CRC checks fail-stop (invariant #7) rather than relying on a periodic scan.
+The consistency check (arena/metadata/HNSW agreement plus a sample-query sanity pass) is **not exposed as a single dedicated admin route today** (planned, post-v1). Today an operator runs it as the steps above: compare the metrics-listener counters (`brain_hnsw_node_count`, `brain_shards_total`, storage gauges on `:9091`), check per-shard status via `GET /v1/shards` (`:9092`), and run sample queries. A shard that detects on-disk corruption fails its own CRC checks fail-stop rather than relying on a periodic scan.
 
 Verification gives confidence the recovery worked.
 
@@ -258,23 +225,24 @@ Verification gives confidence the recovery worked.
 
 After restoring metadata, the HNSW may be stale (if from-snapshot was used and the snapshot's HNSW is older).
 
-Trigger rebuild:
+Trigger a rebuild. The shard is a query parameter, not a body field:
 
 ```bash
-curl -s -X POST http://127.0.0.1:9092/v1/rebuild-ann -d '{"shard":"<shard-id>"}'
+curl -s -X POST 'http://127.0.0.1:9092/v1/rebuild-ann?shard=0'          # memory HNSW
+curl -s -X POST 'http://127.0.0.1:9092/v1/rebuild?index=<target>&shard=0'
 ```
 
-This ensures the HNSW matches the restored metadata.
+The rebuild reads the restored redb state, so the resulting index matches it by construction.
 
 ## 18. The corruption rate expectation
 
-In well-engineered systems:
+Published industry figures, not measurements of Brain:
 
-- Hardware corruption: ~10⁻¹² per byte read (with ECC).
-- Software bugs causing corruption: very rare (with good testing).
+- Hardware corruption: ~10⁻¹² per byte read, with ECC.
+- Software bugs causing corruption: rarer, and not quantifiable from a rate.
 - Operator-caused corruption: depends on practices.
 
-For a Brain shard with 100 GB of data, hardware corruption at 10⁻¹² implies one corrupt bit every ~10 PB read. For a busy shard reading ~10 GB/s, that's once every ~10 days.
+Working the first through: at 10⁻¹² a shard sees one corrupt bit per ~10 PB read, which for a shard reading ~10 GB/s is roughly once every ten days. Both terms are hypothetical — Brain has no measured read-bandwidth figure (see [`../19_benchmarks/02_performance_targets.md`](../19_benchmarks/02_performance_targets.md), Resource Targets §6), so treat the arithmetic as a sense of scale rather than a prediction.
 
 In practice, corruption is much rarer due to additional safeguards (filesystem CRCs, drive's own ECC).
 

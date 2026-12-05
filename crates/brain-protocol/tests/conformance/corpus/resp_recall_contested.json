@@ -1,0 +1,93 @@
+{
+  "shape": 2,
+  "shape_disposition": 2,
+  "cell": {
+    "subject": [
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68
+    ],
+    "predicate": "acme:sky_color"
+  },
+  "claims": [
+    {
+      "statement_id": [
+        85,
+        85,
+        85,
+        85,
+        85,
+        85,
+        85,
+        85,
+        85,
+        85,
+        85,
+        85,
+        85,
+        85,
+        85,
+        85
+      ],
+      "object_label": "blue",
+      "object_entity_id": null,
+      "state": 2,
+      "tier": 1,
+      "confidence": 0.8,
+      "valid_from_unix_nanos": 1710000000000000000,
+      "valid_to_unix_nanos": 0,
+      "evidence": [
+        33059591799037110662230
+      ]
+    },
+    {
+      "statement_id": [
+        51,
+        51,
+        51,
+        51,
+        51,
+        51,
+        51,
+        51,
+        51,
+        51,
+        51,
+        51,
+        51,
+        51,
+        51,
+        51
+      ],
+      "object_label": "grey",
+      "object_entity_id": null,
+      "state": 2,
+      "tier": 3,
+      "confidence": 0.6,
+      "valid_from_unix_nanos": 1710000000000000000,
+      "valid_to_unix_nanos": 0,
+      "evidence": [
+        33059591799037110662230
+      ]
+    }
+  ],
+  "claims_next_cursor": [],
+  "evidence_complete": false,
+  "memories": [],
+  "is_final": true,
+  "cumulative_count": 0,
+  "estimated_remaining": 0
+}

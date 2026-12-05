@@ -2,13 +2,12 @@
 //!
 //! Three public builders:
 //!
-//! - [`build_public`] — `/healthz` + `/metrics`. Safe to expose to
-//!   load balancers and Prometheus scrapers. Bound to `metrics_addr`.
-//! - [`build_admin`] — every `/v1/*` route. Operationally sensitive
-//!   (audit log, snapshots, worker control, config). Bound to
-//!   `admin_addr` — default loopback.
-//! - [`build_unified`] — both of the above on one router. Test-only
-//!   path so the existing harness can bring up a single listener.
+//! - [`build_public`] — `/healthz`, `/readyz`, `/metrics`. Safe to
+//!   expose to load balancers and Prometheus scrapers. Bound to
+//!   `metrics_addr`.
+//! - [`build_admin`] — authenticated `/v1/*` operator routes.
+//!   The shipped config binds `admin_addr` to loopback.
+//! - [`build_unified`] — both of the above on one router. Test-only.
 //!
 //! `with_state` and `with_state_prefix` hide the `Arc::clone`
 //! boilerplate that state injection requires when the router has no
@@ -22,20 +21,20 @@ use http::{Method, Request, Response};
 use hyper::body::Incoming;
 
 use crate::admin::handlers::{
-    api_keys, audit, backfill, config, diagnostics, extract, healthz, memory, metrics, readyz,
-    rebuild, schema, shard, snapshot, space, worker,
+    api_keys, audit, backfill, bounds, config, diagnostics, erasure, extract,
+    health::{healthz, readyz},
+    memory, metrics, rebuild, schema, shard, snapshot, worker,
 };
 use crate::admin::AdminState;
 
 /// `/healthz` + `/readyz` + `/metrics`. Operator-safe to expose.
+/// The health probes serve GET and HEAD.
 pub fn build_public(state: Arc<AdminState>) -> Router<Incoming> {
-    let r = Router::new();
-    let r = r.get("/healthz", healthz::handle);
-    let r = with_state(r, Method::GET, "/readyz", state.clone(), readyz::handle);
+    let r = attach_health_probes(Router::new(), state.clone());
     with_state(r, Method::GET, "/metrics", state, metrics::handle)
 }
 
-/// Every `/v1/*` admin route. Bind to loopback or front with mTLS.
+/// Build the authenticated `/v1/*` operator router.
 pub fn build_admin(state: Arc<AdminState>) -> Router<Incoming> {
     let r = Router::new();
     attach_v1_routes(r, state)
@@ -44,18 +43,16 @@ pub fn build_admin(state: Arc<AdminState>) -> Router<Incoming> {
 /// Test-only: register everything on one router. Production uses two
 /// separate routers via [`build_public`] + [`build_admin`].
 pub fn build_unified(state: Arc<AdminState>) -> Router<Incoming> {
-    let r = Router::new();
+    attach_v1_routes(build_public(state.clone()), state)
+}
 
-    // ──────── /healthz — string OK, no state ───────────────────────────
-    let r = r.get("/healthz", healthz::handle);
-
-    // ──────── /readyz — shard-liveness readiness probe ─────────────────
+/// Register the liveness and shard readiness probes.
+fn attach_health_probes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incoming> {
+    let r = r
+        .get("/healthz", healthz::handle)
+        .route(Method::HEAD, "/healthz", healthz::handle);
     let r = with_state(r, Method::GET, "/readyz", state.clone(), readyz::handle);
-
-    // ──────── /metrics — Prometheus text exposition ────────────────────
-    let r = with_state(r, Method::GET, "/metrics", state.clone(), metrics::handle);
-
-    attach_v1_routes(r, state)
+    with_state(r, Method::HEAD, "/readyz", state, readyz::handle)
 }
 
 /// True iff `req` presents the operator admin secret as
@@ -178,6 +175,9 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
     );
 
     // ──────── /v1/config ───────────────────────────────────────────────
+    // ──────── /v1/bounds — the resolved sizing table ──────────────────
+    let r = with_state(r, Method::GET, "/v1/bounds", state.clone(), bounds::get);
+
     let r = with_state(r, Method::GET, "/v1/config", state.clone(), config::get);
     let r = with_state(
         r,
@@ -221,20 +221,6 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
         api_keys::handle,
     );
 
-    // ──────── /v1/spaces ───────────────────────────────────────────────
-    let r = with_state(r, Method::GET, "/v1/spaces", state.clone(), space::list);
-    // /v1/spaces/{id} prefix handler dispatches GET vs DELETE internally.
-    // brain-http's match_route(MethodMismatch) handles wrong method;
-    // we register both methods on the same prefix so they hit `by_id`.
-    let r = with_state_prefix(r, Method::GET, "/v1/spaces/", state.clone(), space::by_id);
-    let r = with_state_prefix(
-        r,
-        Method::DELETE,
-        "/v1/spaces/",
-        state.clone(),
-        space::by_id,
-    );
-
     // ──────── /v1/memories ─────────────────────────────────────────────
     // POST /v1/memories/{id}/restore — un-tombstone a soft-forgotten
     // memory (FORGET soft-cascade revert). Prefix route; the handler
@@ -249,13 +235,41 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
 
     // ──────── /v1/shards ───────────────────────────────────────────────
     let r = with_state(r, Method::GET, "/v1/shards", state.clone(), shard::list);
-    let r = with_state(r, Method::POST, "/v1/shards", state.clone(), shard::create);
-    let r = with_state_prefix(
+
+    // ──────── /v1/erasure — §9a's subject erasure ──────────────────────
+    // Hold, then phase 1, then the receipt. A legal hold refuses the whole
+    // request and nothing is applied.
+    let r = with_state(
+        r,
+        Method::POST,
+        "/v1/erasure",
+        state.clone(),
+        erasure::erase,
+    );
+
+    // ──────── /v1/legal-holds — §8's hold ──────────────────────────────
+    // A hold is set on a scope, never on a row: a space, or a
+    // (space, subject). It refuses an erasure while it stands.
+    let r = with_state(
+        r,
+        Method::GET,
+        "/v1/legal-holds",
+        state.clone(),
+        erasure::holds_list,
+    );
+    let r = with_state(
+        r,
+        Method::POST,
+        "/v1/legal-holds",
+        state.clone(),
+        erasure::hold_set,
+    );
+    let r = with_state(
         r,
         Method::DELETE,
-        "/v1/shards/",
+        "/v1/legal-holds",
         state.clone(),
-        shard::delete,
+        erasure::hold_release,
     );
 
     // ──────── /v1/diagnostics ──────────────────────────────────────────

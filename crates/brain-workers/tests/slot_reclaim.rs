@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Slot reclamation worker tests.
 //!
 //! Guards the tombstone-grace contract: a memory tombstoned past the
@@ -8,21 +7,20 @@
 //! batch caps, custom grace, and that opposite-direction dangling edges
 //! are left for the edge-scrub worker rather than purged here.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::tables::edge::{
     derived_by, list_memory_edges_from, list_memory_edges_to, origin, zero_disambiguator, EdgeData,
     EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::MetadataDb;
 use brain_ops::test_support::single_body;
-use brain_ops::{dispatch, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, OpsContext};
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{EncodeRequest, ForgetMode, ForgetRequest, RequestBody};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_workers::{SlotReclamationWorker, Worker, WorkerConfig, WorkerContext};
@@ -37,15 +35,26 @@ const DAY_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
 
 struct MockDispatcher;
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, b) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, b) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xCD; 16]
@@ -53,25 +62,36 @@ impl Dispatcher for MockDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
-        Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+
+    build_fixture_at(tempdir, None)
+}
+
+fn build_fixture_at(
+    tempdir: tempfile::TempDir,
+    sink: Option<Arc<dyn brain_ops::writer::WalSink>>,
+) -> Fixture {
+    let parts = brain_workers::test_support::shard_parts(tempdir.path());
+    let mut writer = brain_ops::RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer);
+    if let Some(sink) = sink {
+        writer = writer.with_wal_sink(sink);
+    }
+    let executor = brain_workers::test_support::executor_over(
+        &parts.stores,
+        parts.index,
+        Arc::new(MockDispatcher),
+        Arc::new(writer),
     );
+    let metadata = brain_workers::test_support::tenant_store(&executor);
+
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
         _tempdir: tempdir,
     }
@@ -85,9 +105,7 @@ fn now_unix_nanos() -> u64 {
 }
 
 fn make_id(slot: u64) -> MemoryId {
-    let mut b = [0u8; 16];
-    b[8..16].copy_from_slice(&slot.to_be_bytes());
-    MemoryId::from_be_bytes(b)
+    MemoryId::pack(brain_core::NamespaceId::SYSTEM.raw(), slot, 1)
 }
 
 fn seed_memory(
@@ -106,6 +124,8 @@ fn seed_memory(
             SessionId(1),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             0.5,
@@ -139,8 +159,11 @@ fn seed_edge(metadata: &SharedMetadataDb, src: MemoryId, kind: EdgeKind, tgt: Me
     wtxn.commit().unwrap();
 }
 
+/// Aid vectors live in `aids.cache` (§2), a sibling file the namespace store
+/// opens beside itself, so they are seeded and read through that handle and
+/// never through the row store's transaction.
 fn seed_hype_vectors(metadata: &SharedMetadataDb, id: MemoryId, n: u8) {
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.aids().expect("aid cache").write_txn().unwrap();
     for i in 0..n {
         let mut v = [0.0f32; VECTOR_DIM];
         v[usize::from(i) % VECTOR_DIM] = 1.0;
@@ -150,7 +173,7 @@ fn seed_hype_vectors(metadata: &SharedMetadataDb, id: MemoryId, n: u8) {
 }
 
 fn has_hype_vectors(metadata: &SharedMetadataDb, id: MemoryId) -> bool {
-    let rtxn = metadata.read_txn().unwrap();
+    let rtxn = metadata.aids().expect("aid cache").read_txn().unwrap();
     brain_metadata::hype_has_vectors(&rtxn, id).unwrap()
 }
 
@@ -163,7 +186,8 @@ fn count_memories(metadata: &SharedMetadataDb) -> usize {
 fn memory_exists(metadata: &SharedMetadataDb, id: MemoryId) -> bool {
     let rtxn = metadata.read_txn().unwrap();
     let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
-    table.get(id.to_be_bytes()).unwrap().is_some()
+    let hit = table.get(id.to_be_bytes()).unwrap();
+    hit.is_some()
 }
 
 fn read_meta(metadata: &SharedMetadataDb, id: MemoryId) -> Option<MemoryMetadata> {
@@ -174,21 +198,21 @@ fn read_meta(metadata: &SharedMetadataDb, id: MemoryId) -> Option<MemoryMetadata
 
 fn edges_out_count(metadata: &SharedMetadataDb, src: MemoryId) -> usize {
     let rtxn = metadata.read_txn().unwrap();
-    list_memory_edges_from(&rtxn, src, None)
-        .map(|v| v.len())
+    list_memory_edges_from(&rtxn, src, None, 0)
+        .map(|p| p.rows.len())
         .unwrap_or(0)
 }
 
 fn edges_in_count(metadata: &SharedMetadataDb, tgt: MemoryId) -> usize {
     let rtxn = metadata.read_txn().unwrap();
-    list_memory_edges_to(&rtxn, tgt, None)
-        .map(|v| v.len())
+    list_memory_edges_to(&rtxn, tgt, None, 0)
+        .map(|p| p.rows.len())
         .unwrap_or(0)
 }
 
 async fn run_one(
     worker: &SlotReclamationWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -211,6 +235,107 @@ fn tombstoned_past_grace_is_reclaimed() {
         let processed = run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(processed, 1);
         assert!(!memory_exists(&fix.metadata, id));
+    });
+}
+
+#[test]
+fn worker_reclaim_survives_real_wal_recovery_over_an_older_snapshot() {
+    glommio_run(|| async {
+        use brain_core::NamespaceId;
+        use brain_storage::recovery::{MetadataSink, RecoverySinks, SinkRouteError};
+        use brain_storage::wal::payload::PhaseBodyRecord;
+        use brain_storage::wal::wal::Wal;
+
+        struct Snapshot(SharedMetadataDb);
+        impl RecoverySinks for Snapshot {
+            fn durable_lsn(&self) -> u64 {
+                0
+            }
+            fn namespace_sink(
+                &self,
+                namespace: NamespaceId,
+            ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+                assert_eq!(namespace, NamespaceId::SYSTEM);
+                Ok(self.0.clone())
+            }
+            fn shard_sink(&self) -> Arc<dyn MetadataSink> {
+                self.0.clone()
+            }
+            fn phase_body_namespace(
+                &self,
+                _: &PhaseBodyRecord,
+            ) -> Result<NamespaceId, SinkRouteError> {
+                panic!("reclaim test emits no opaque phase bodies")
+            }
+        }
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let wal_dir = tempdir.path().join("wal");
+        let uuid = [0xC3; 16];
+        let wal = Wal::create(&wal_dir, uuid).await.unwrap();
+        let (sink, drain) = brain_ops::writer::channel_wal_sink();
+        let fix = build_fixture_at(tempdir, Some(sink));
+        let ts = now_unix_nanos() - 8 * DAY_NS;
+        let id = seed_memory(&fix.metadata, 17, Some(ts));
+
+        // A checkpoint predating reclaim still holds the row and cache aids.
+        let snapshot = build_fixture();
+        assert_eq!(seed_memory(&snapshot.metadata, 17, Some(ts)), id);
+        seed_hype_vectors(&snapshot.metadata, id, 1);
+        let writer = fix
+            .ctx
+            .executor
+            .writer
+            .as_any()
+            .downcast_ref::<brain_ops::RealWriterHandle>()
+            .unwrap();
+        let barrier = async {
+            let msg = drain.recv_async().await.unwrap();
+            assert!(memory_exists(&fix.metadata, id));
+            assert_eq!(
+                msg.records[0].kind,
+                brain_storage::wal::kinds::WalRecordKind::Reclaim
+            );
+            let lsns = wal.append_many(msg.records).await.unwrap();
+            writer
+                .redb_committed_watermark()
+                .reserve(lsns[0].raw(), lsns[0].raw());
+            msg.reply.send(Ok(lsns)).unwrap();
+        };
+        let worker = SlotReclamationWorker::new();
+        let (processed, ()) =
+            futures_lite::future::zip(run_one(&worker, fix.ctx.clone()), barrier).await;
+        assert_eq!(processed.unwrap(), 1);
+        assert!(!memory_exists(&fix.metadata, id));
+        wal.shutdown().await.unwrap();
+
+        let mut arena = brain_storage::arena::file::ArenaFile::open(
+            snapshot._tempdir.path().join("arena.bin"),
+            uuid,
+            32,
+        )
+        .unwrap();
+        let sinks = Snapshot(snapshot.metadata.clone());
+        for _ in 0..2 {
+            brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sinks).unwrap();
+            assert!(!memory_exists(&snapshot.metadata, id));
+            assert!(!has_hype_vectors(&snapshot.metadata, id));
+            assert_eq!(
+                arena.slot(id.slot()).metadata.slot_version,
+                id.version() + 1
+            );
+            assert!(!arena.slot(id.slot()).is_occupied());
+            let txn = snapshot.metadata.read_txn().unwrap();
+            assert_eq!(
+                txn.open_table(brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE)
+                    .unwrap()
+                    .get(id.slot())
+                    .unwrap()
+                    .unwrap()
+                    .value(),
+                id.version() + 1
+            );
+        }
     });
 }
 

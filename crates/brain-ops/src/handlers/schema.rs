@@ -6,35 +6,34 @@
 //! 1. Validates wire-layer input (1 MiB cap on `schema_document`).
 //! 2. Parses via `brain_protocol::schema::parse_schema`.
 //! 3. Validates via `brain_protocol::schema::validate`.
-//! 4. For UPLOAD: opens a redb wtxn, calls
-//!    `brain_metadata::schema::store::schema_upload`, commits,
-//!    emits the `SchemaUpdated` subscription event.
+//! 4. For UPLOAD: submits a `Phase::UpsertSchema` through the unified
+//!    writer — apply re-parses the document and calls
+//!    `brain_metadata::schema::store::schema_upload` inside the write's
+//!    own transaction — then emits the `SchemaUpdated` subscription
+//!    event.
 //! 5. For GET / LIST / VALIDATE: opens an rtxn and reads.
 //!
 //! Parse/validate failures don't become `OpError`s — they ride in
 //! the response body's `validation_errors` field with
 //! `schema_version = 0`.
 
+use crate::clock::now_unix_nanos;
 use brain_core::{Cardinality, RequestId, StatementKind};
 use brain_metadata::entity::types::entity_type_lookup_rtxn;
 use brain_metadata::extractor::ops::extractor_lookup_by_qname;
 use brain_metadata::relation::types::relation_type_lookup_by_qname;
+use brain_metadata::DeclScope;
 // One encoding of an object declaration, shared with the apply path, so
 // the pre-flight can't classify a re-upload differently than apply does.
 use brain_metadata::schema::apply::{declared_object_entity_type, object_type_constraint_byte};
 use brain_metadata::schema::predicate::predicate_lookup_by_qname;
 use brain_metadata::schema::store::{
-    active_source_covers, declared_context, schema_active, schema_get, schema_list,
-    SchemaStoreError,
+    active_source_covers, declaring_scope, schema_active, schema_get, schema_list_resolved,
 };
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
-use brain_planner::WriterError;
 use brain_protocol::envelope::response::EventType;
 use brain_protocol::schema::render::render_schema_verified;
-use brain_protocol::schema::{
-    parse_schema, validate_located_with, validate_namespace, DeclaredContext, ParseError,
-    ValidationError,
-};
+use brain_protocol::schema::{parse_schema, validate_located_with, validate_namespace, ParseError};
 use brain_protocol::schema::{
     CardinalityAst, ExtractorKindAst, SchemaItem, StatementKindAst, SubjectTypeDecl,
     ValidatedSchema,
@@ -42,17 +41,19 @@ use brain_protocol::schema::{
 use brain_protocol::{
     GraphEventPayload, SchemaGetRequest, SchemaGetResponse, SchemaListItemWire, SchemaListRequest,
     SchemaListResponseFrame, SchemaUpdatedEvent, SchemaUploadRequest, SchemaUploadResponse,
-    SchemaValidateRequest, SchemaValidateResponse, SchemaValidationErrorWire,
+    SchemaValidateRequest, SchemaValidateResponse,
 };
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::handlers::entity::emit_graph_event;
-use crate::handlers::link::downcast_writer_pub;
+use crate::handlers::events::emit_graph_event;
+use crate::handlers::limits::{
+    check_byte_len, MERGED_SCHEMA_SOURCE_MAX_BYTES, SCHEMA_DOCUMENT_MAX_BYTES,
+};
+use crate::handlers::schema_scope;
+use crate::handlers::schema_wire;
+use crate::handlers::writer_handle::real_writer_handle;
 use crate::write::{Phase, PhaseAck, Write, WriteId};
-
-/// 1 MiB cap on the uploaded schema document.
-pub const MAX_SCHEMA_DOCUMENT_BYTES: usize = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // SCHEMA_UPLOAD
@@ -77,7 +78,7 @@ pub async fn handle_schema_upload(
         return Ok(SchemaUploadResponse {
             namespace: schema.namespace.clone(),
             schema_version: 0,
-            validation_errors: errs.iter().map(validation_error_to_wire).collect(),
+            validation_errors: schema_wire::validation_errors(errs.iter()),
             backward_compatible: true,
             migration_summary_blob: Vec::new(),
         });
@@ -92,18 +93,27 @@ pub async fn handle_schema_upload(
     //    is never a user's own name (dispatch refuses a caller that resolves
     //    to SYSTEM), so this also blocks writing the system schema.
     let namespace = schema.namespace.clone();
-    let caller_name = caller_namespace_name(ctx)?;
+    let caller_name = schema_scope::caller_namespace_name(ctx)?;
     if namespace != caller_name {
         return Err(OpError::Unauthorized(format!(
             "schema_upload: caller in namespace {caller_name:?} cannot declare schema for namespace {namespace:?}"
         )));
     }
 
+    // 2d. Resolve the scope this document declares at — the namespace base by
+    //     default, or an overlay at the caller's own effective space when the
+    //     request explicitly asks for one. Resolved here, straight after the
+    //     tenant binding and before any state-dependent step: the merge
+    //     pre-flight below has to ask its questions from the scope the upload
+    //     will land at, and a scope the caller has no space for is a refusal
+    //     that should cost nothing.
+    let space = schema_scope::declaration_space(ctx, req.scope)?;
+
     // 2a. Validate against what this document will MERGE INTO, not against
     //     the document alone. UPLOAD is additive, so naming a type an earlier
     //     upload (or the system schema) declared is legitimate — validating in
     //     isolation rejected it as "not a declared entity_type".
-    let declared = declared_context_for(ctx, &namespace)?;
+    let declared = schema_scope::merge_declared_context(ctx, &namespace, space)?;
 
     // 2b. Validate.
     let validated = match validate_located_with(&req.schema_document, &schema, &declared) {
@@ -112,7 +122,7 @@ pub async fn handle_schema_upload(
             return Ok(SchemaUploadResponse {
                 namespace,
                 schema_version: 0,
-                validation_errors: errs.iter().map(validation_error_to_wire).collect(),
+                validation_errors: schema_wire::validation_errors(errs.iter()),
                 backward_compatible: true,
                 migration_summary_blob: Vec::new(),
             });
@@ -127,22 +137,32 @@ pub async fn handle_schema_upload(
     //    operators can safely re-apply the same DSL).
     //
     //    Runs BEFORE the dry-run exit: a dry run must predict the real
-    //    upload, conflicts included. It used to return early here and
-    //    report a conflicting document as an accepted next version.
-    let merge_summary = classify_schema_merge(ctx, &validated)?;
+    //    upload, conflicts included. Returning early here would report a
+    //    conflicting document as an accepted next version.
+    let merge_summary = classify_schema_merge(ctx, &validated, space)?;
 
     // 3a. A document is only a no-op if the stored SOURCE already carries it
     //     too. `all_idempotent` is judged against the interned definitions
     //     alone, so without this a namespace whose source had been narrowed
     //     stayed narrowed forever: re-uploading the full schema was classified
     //     idempotent and skipped. An unchanged re-upload still short-circuits.
-    let source_covers = active_source_covers_for(ctx, &namespace, validated.as_schema())?;
+    let source_covers = active_source_covers_for(ctx, &namespace, space, validated.as_schema())?;
+
+    // 3b. SCHEMA_GET returns the whole merged document in one frame and takes
+    //     no limit, so the merged source is bounded here, at the only point a
+    //     client can still act on the refusal. A document the stored source
+    //     already carries adds nothing to that total, so only a growing upload
+    //     is projected against the cap.
+    if !source_covers {
+        check_merged_schema_source_cap(ctx, &namespace, space, req.schema_document.len())?;
+    }
+
     let is_no_op = merge_summary.all_idempotent && source_covers;
 
     // 4. Dry-run → don't persist. An all-idempotent document would not
     //    bump the version, so report the current one.
     if req.dry_run {
-        let current = current_active(ctx, &namespace)?;
+        let current = schema_scope::current_active(ctx, &namespace, space)?;
         let would_be = match (is_no_op, current) {
             (true, Some(version)) => version,
             _ => current.unwrap_or(0).saturating_add(1),
@@ -167,10 +187,10 @@ pub async fn handle_schema_upload(
     }
 
     // 5. Persist via the unified submit(Write) path.
-    let now = crate::txn::now_unix_nanos_pub();
-    let from_version = current_active(ctx, &namespace)?.unwrap_or(0);
+    let now = now_unix_nanos();
+    let from_version = schema_scope::current_active(ctx, &namespace, space)?.unwrap_or(0);
 
-    let real_writer = downcast_writer_pub(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_schema_upload_request(&req);
@@ -181,6 +201,10 @@ pub async fn handle_schema_upload(
         // (which calls next_version_in). Kept on the Phase for trace /
         // metric labels.
         version: from_version.saturating_add(1),
+        // Where the declarations land. Carried on the phase so the apply and
+        // the WAL body it feeds both read one value chosen here — see
+        // `Phase::UpsertSchema::space`.
+        space,
         // Source text — apply re-parses + re-validates. We deliberately
         // don't ship an rkyv-encoded ValidatedSchema through the Phase
         // because brain-ops doesn't carry the serde infrastructure;
@@ -194,15 +218,19 @@ pub async fn handle_schema_upload(
         replace_all: false,
         drops: Vec::new(),
     };
-    let write =
-        Write::single(write_id, ctx.executor.caller_space, phase).with_request_hash(request_hash);
-    let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(request_hash);
+    let ack = real_writer
+        .submit(write)
+        .await
+        .map_err(schema_scope::map_writer_err)?;
     let new_version = match ack.single_phase() {
         PhaseAck::UpsertedSchema { version, .. } => *version,
         other => {
             return Err(OpError::Internal(format!(
                 "submit(UpsertSchema) returned unexpected PhaseAck: {other:?}"
-            )))
+            )));
         }
     };
 
@@ -254,7 +282,7 @@ pub async fn handle_schema_get(
     // return the same `NotFound` a caller would see for a genuinely
     // absent schema, so the response can't distinguish "foreign namespace
     // exists" from "foreign namespace doesn't exist".
-    let caller_name = caller_namespace_name(ctx)?;
+    let caller_name = schema_scope::caller_namespace_name(ctx)?;
     // Omitting the namespace means "my own". It cannot widen access: it
     // resolves to the key's own binding, which is strictly narrower than
     // naming one. Rejecting it instead made the common case — a client that
@@ -275,13 +303,23 @@ pub async fn handle_schema_get(
     }
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
+    // The caller reads the schema it is operating under: its own space's
+    // document when that space declares one, otherwise the namespace's.
+    // Resolve the scope once and read both the version and the row from it,
+    // or an explicit version would be looked up in a scope that never
+    // declared it.
+    let caller_space: [u8; 16] = ctx.executor.caller_space.into();
+    let read_space = declaring_scope(&rtxn, DeclScope::space(&req.namespace, caller_space))
+        .map_err(schema_scope::map_schema_store_error)?
+        .unwrap_or(caller_space);
+
     let resolved_version = if req.version == 0 {
-        schema_active(&rtxn, &req.namespace)
-            .map_err(map_schema_store_error)?
+        schema_active(&rtxn, DeclScope::space(&req.namespace, read_space))
+            .map_err(schema_scope::map_schema_store_error)?
             .ok_or_else(|| OpError::NotFound {
                 what: "schema",
                 detail: format!("no active schema for namespace {:?}", req.namespace),
@@ -290,12 +328,16 @@ pub async fn handle_schema_get(
         req.version
     };
 
-    let row = schema_get(&rtxn, &req.namespace, resolved_version)
-        .map_err(map_schema_store_error)?
-        .ok_or_else(|| OpError::NotFound {
-            what: "schema",
-            detail: format!("namespace={:?} version={resolved_version}", req.namespace),
-        })?;
+    let row = schema_get(
+        &rtxn,
+        DeclScope::space(&req.namespace, read_space),
+        resolved_version,
+    )
+    .map_err(schema_scope::map_schema_store_error)?
+    .ok_or_else(|| OpError::NotFound {
+        what: "schema",
+        detail: format!("namespace={:?} version={resolved_version}", req.namespace),
+    })?;
 
     // `source_text` is the single document uploaded for this version. Since
     // UPLOAD became additive, that document is only a fragment of what the
@@ -314,7 +356,6 @@ pub async fn handle_schema_get(
         namespace: row.namespace,
         schema_version: row.version,
         schema_document,
-        source_blob: row.source,
         uploaded_at_unix_nanos: row.uploaded_at_unix_nanos,
         validator_version: row.validator_version,
     })
@@ -333,7 +374,7 @@ pub async fn handle_schema_list(
     // return the empty-list shape a caller would see for a namespace with
     // no declared schema, so the response can't be used as an existence
     // oracle for a foreign tenant's declarations.
-    let caller_name = caller_namespace_name(ctx)?;
+    let caller_name = schema_scope::caller_namespace_name(ctx)?;
     // As in `handle_schema_get`: an omitted namespace is "my own", not a
     // cross-tenant claim.
     let req = SchemaListRequest {
@@ -356,10 +397,12 @@ pub async fn handle_schema_list(
     let rows = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        schema_list(&rtxn, &req.namespace).map_err(map_schema_store_error)?
+        let caller_space: [u8; 16] = ctx.executor.caller_space.into();
+        schema_list_resolved(&rtxn, DeclScope::space(&req.namespace, caller_space))
+            .map_err(schema_scope::map_schema_store_error)?
     };
     let items: Vec<SchemaListItemWire> = if req.limit == 0 {
         rows.iter()
@@ -407,7 +450,7 @@ pub async fn handle_schema_validate(
             return Ok(SchemaValidateResponse {
                 namespace: String::new(),
                 would_be_version: 0,
-                validation_errors: vec![parse_error_to_wire(e)],
+                validation_errors: vec![schema_wire::parse_error(&e)],
             });
         }
     };
@@ -417,7 +460,7 @@ pub async fn handle_schema_validate(
         return Ok(SchemaValidateResponse {
             namespace: schema.namespace.clone(),
             would_be_version: 0,
-            validation_errors: errs.iter().map(validation_error_to_wire).collect(),
+            validation_errors: schema_wire::validation_errors(errs.iter()),
         });
     }
 
@@ -426,7 +469,7 @@ pub async fn handle_schema_validate(
     // consulted so neither `would_be_version` nor the merge context can serve
     // as an existence oracle for another tenant.
     let namespace = schema.namespace.clone();
-    let caller_name = caller_namespace_name(ctx)?;
+    let caller_name = schema_scope::caller_namespace_name(ctx)?;
     if namespace != caller_name {
         return Err(OpError::Unauthorized(format!(
             "schema_validate: caller in namespace {caller_name:?} cannot validate schema for namespace {namespace:?}"
@@ -434,12 +477,19 @@ pub async fn handle_schema_validate(
     }
     // VALIDATE must predict UPLOAD, so it resolves references against the
     // same merge target.
-    let declared = declared_context_for(ctx, &namespace)?;
+    let space = schema_scope::declaration_space(ctx, req.scope)?;
+    // VALIDATE predicts UPLOAD's merged-source refusal too, under the same
+    // "a covered document grows nothing" guard, so a dry run never reports a
+    // document the upload would reject.
+    if !active_source_covers_for(ctx, &namespace, space, &schema)? {
+        check_merged_schema_source_cap(ctx, &namespace, space, req.schema_document.len())?;
+    }
+    let declared = schema_scope::merge_declared_context(ctx, &namespace, space)?;
 
     match validate_located_with(&req.schema_document, &schema, &declared) {
         Ok(v) => {
             let namespace = v.as_schema().namespace.clone();
-            let would_be = current_active(ctx, &namespace)?
+            let would_be = schema_scope::current_active(ctx, &namespace, space)?
                 .unwrap_or(0)
                 .saturating_add(1);
             Ok(SchemaValidateResponse {
@@ -451,7 +501,7 @@ pub async fn handle_schema_validate(
         Err(errs) => Ok(SchemaValidateResponse {
             namespace: schema.namespace,
             would_be_version: 0,
-            validation_errors: errs.iter().map(validation_error_to_wire).collect(),
+            validation_errors: schema_wire::validation_errors(errs.iter()),
         }),
     }
 }
@@ -465,12 +515,24 @@ pub async fn handle_schema_validate(
 /// writer). `allow_breaking` folds in because flipping it counts as a
 /// different operator intent and should surface as `Conflict` on
 /// matching-request_id reuse.
+///
+/// `scope` folds in for the same reason, and more sharply: the same document
+/// declared at the namespace base and declared as a space overlay are two
+/// different writes landing in two different places. Leaving it out would let
+/// a retried request_id replay the first one's ack for the second one's
+/// intent, so the caller would be told its overlay landed when the base
+/// upload is what exists.
+///
+/// The hash takes the wire `scope`, not the resolved 16-byte space: the space
+/// is already pinned by the `WriteId`, which is keyed on
+/// `(request_id, caller_space)`.
 fn hash_schema_upload_request(req: &SchemaUploadRequest) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"schema_upload:");
     h.update(req.schema_document.as_bytes());
     h.update(b"\0");
     h.update(&[u8::from(req.allow_breaking)]);
+    h.update(&[req.scope as u8]);
     *h.finalize().as_bytes()
 }
 
@@ -480,47 +542,36 @@ fn check_document_cap(doc: &str) -> Result<(), OpError> {
             "schema_document must be non-empty".into(),
         ));
     }
-    if doc.len() > MAX_SCHEMA_DOCUMENT_BYTES {
-        return Err(OpError::InvalidRequest(format!(
-            "schema_document exceeds cap ({} > {MAX_SCHEMA_DOCUMENT_BYTES} bytes)",
-            doc.len()
-        )));
-    }
+    check_byte_len("schema_document", doc.len(), SCHEMA_DOCUMENT_MAX_BYTES)?;
     Ok(())
 }
 
-/// Map `WriterError` from `submit(UpsertSchema)` back into the wire
-/// taxonomy. Internal failures bubble as `OpError::Internal`; on a
-/// genuine conflict from idempotency we surface `OpError::Conflict`.
-/// Shared by the REPLACE / DROP handlers, which submit the same phase.
-pub(crate) fn map_writer_err(err: WriterError) -> OpError {
-    match err {
-        WriterError::Conflict(msg) => OpError::Conflict(msg),
-        WriterError::Overloaded => OpError::Overloaded("writer overloaded".into()),
-        WriterError::Internal(msg) => OpError::Internal(msg),
-    }
-}
-
-/// Resolve the authenticated caller's namespace id to its registered
-/// name, for comparison against a client-supplied namespace string. The
-/// caller namespace is interned at dispatch time, so a live request
-/// always has a registry row; a miss is an internal invariant break
-/// (surfaced as `Internal`, never as a client-visible authz bypass).
-pub(crate) fn caller_namespace_name(ctx: &OpsContext) -> Result<String, OpError> {
-    let caller = ctx.executor.caller_namespace;
+fn check_merged_schema_source_cap(
+    ctx: &OpsContext,
+    namespace: &str,
+    space: [u8; 16],
+    document_len: usize,
+) -> Result<(), OpError> {
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-    brain_metadata::namespace::namespace_name(&rtxn, caller)
-        .map_err(|e| OpError::Internal(format!("namespace_name lookup: {e}")))?
-        .ok_or_else(|| {
-            OpError::Internal(format!(
-                "caller namespace id {} has no registry row",
-                caller.raw()
-            ))
-        })
+    let current = schema_active(&rtxn, DeclScope::space(namespace, space))
+        .map_err(schema_scope::map_schema_store_error)?;
+    let stored_len = match current {
+        Some(version) => schema_get(&rtxn, DeclScope::space(namespace, space), version)
+            .map_err(schema_scope::map_schema_store_error)?
+            .map(|row| row.source.len())
+            .unwrap_or(0),
+        None => 0,
+    };
+    let projected = stored_len.saturating_add(document_len);
+    check_byte_len(
+        "merged schema source",
+        projected,
+        MERGED_SCHEMA_SOURCE_MAX_BYTES,
+    )
 }
 
 /// True when the client-supplied namespace is one the caller may read:
@@ -529,94 +580,30 @@ fn caller_may_read_namespace(caller_name: &str, requested: &str) -> bool {
     requested == caller_name || requested == SYSTEM_SCHEMA_NAMESPACE
 }
 
-pub(crate) fn current_active(ctx: &OpsContext, namespace: &str) -> Result<Option<u32>, OpError> {
-    let rtxn = ctx
-        .executor
-        .metadata
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-    schema_active(&rtxn, namespace).map_err(map_schema_store_error)
-}
-
-/// Type names an additive upload to `namespace` may reference without
-/// re-declaring: the namespace's active schema plus the system `brain` one.
-///
-/// Callers must have already bound the request to its own namespace — this
-/// reads persisted state for `namespace`.
-fn declared_context_for(ctx: &OpsContext, namespace: &str) -> Result<DeclaredContext, OpError> {
-    let rtxn = ctx
-        .executor
-        .metadata
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-    declared_context(&rtxn, namespace).map_err(map_schema_store_error)
-}
-
 /// Whether `namespace`'s stored source already declares everything in
 /// `schema` — the second half of the upload no-op test.
 fn active_source_covers_for(
     ctx: &OpsContext,
     namespace: &str,
+    space: [u8; 16],
     schema: &brain_protocol::schema::Schema,
 ) -> Result<bool, OpError> {
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-    active_source_covers(&rtxn, namespace, schema).map_err(map_schema_store_error)
-}
-
-fn map_schema_store_error(e: SchemaStoreError) -> OpError {
-    match e {
-        SchemaStoreError::VersionOverflow { namespace } => OpError::Conflict(format!(
-            "schema_version overflow for namespace {namespace:?}"
-        )),
-        other => OpError::Internal(other.to_string()),
-    }
+    active_source_covers(&rtxn, DeclScope::space(namespace, space), schema)
+        .map_err(schema_scope::map_schema_store_error)
 }
 
 fn parse_failed_upload_response(e: ParseError) -> SchemaUploadResponse {
     SchemaUploadResponse {
         namespace: String::new(),
         schema_version: 0,
-        validation_errors: vec![parse_error_to_wire(e)],
+        validation_errors: vec![schema_wire::parse_error(&e)],
         backward_compatible: true,
         migration_summary_blob: Vec::new(),
-    }
-}
-
-fn parse_error_to_wire(e: ParseError) -> SchemaValidationErrorWire {
-    let (code, line, col) = match &e {
-        ParseError::Syntax { line, col, .. } => ("Syntax", *line, *col),
-        ParseError::InvalidNumber { line, col, .. } => ("InvalidNumber", *line, *col),
-        ParseError::InvalidJson { line, col, .. } => ("InvalidJson", *line, *col),
-        ParseError::InvalidDuration { line, col, .. } => ("InvalidDuration", *line, *col),
-        ParseError::InvalidCost { line, col, .. } => ("InvalidCost", *line, *col),
-        ParseError::MissingField { line, col, .. } => ("MissingField", *line, *col),
-    };
-    SchemaValidationErrorWire {
-        code: code.to_string(),
-        message: e.to_string(),
-        line: line as u32,
-        column: col as u32,
-        length: 0,
-        severity: 2,
-    }
-}
-
-fn validation_error_to_wire(e: &ValidationError) -> SchemaValidationErrorWire {
-    let (line, column, length) = e
-        .source_span
-        .map(|s| (s.line, s.column, s.length))
-        .unwrap_or((0, 0, 0));
-    SchemaValidationErrorWire {
-        code: format!("{:?}", e.code),
-        message: e.message.clone(),
-        line,
-        column,
-        length,
-        severity: 2,
     }
 }
 
@@ -644,32 +631,43 @@ struct MergeSummary {
 /// Pre-flight entity-type lookup for a namespace that may not be
 /// registered yet. `None` namespace → no rows of its own; fall back to the
 /// shared system namespace so built-ins still classify as existing.
+///
+/// `space` is the scope the upload will land at, not a filter: the lookup
+/// walks `(ns, space) → (ns, base) → (system, base)` exactly as a reader
+/// will. The pre-flight exists to predict the real upload, so it has to ask
+/// the question from where the declaration is going — asking from the base
+/// while the document lands in a space would classify an existing overlay as
+/// absent and bump the namespace version on every re-upload of an unchanged
+/// overlay.
 fn lookup_entity_type(
     rtxn: &redb::ReadTransaction,
     namespace_id: Option<brain_core::NamespaceId>,
+    space: [u8; 16],
     name: &str,
 ) -> Result<Option<brain_metadata::tables::entity_type::EntityTypeDefinition>, OpError> {
     let ns = namespace_id
         .unwrap_or(brain_core::NamespaceId::SYSTEM)
         .raw();
-    entity_type_lookup_rtxn(rtxn, ns, name)
+    entity_type_lookup_rtxn(rtxn, brain_metadata::TypeScope::space(ns, space), name)
         .map_err(|err| OpError::Internal(format!("entity_type lookup: {err}")))
 }
 
 fn classify_schema_merge(
     ctx: &OpsContext,
     validated: &ValidatedSchema,
+    space: [u8; 16],
 ) -> Result<MergeSummary, OpError> {
     let schema = validated.as_schema();
     let namespace = schema.namespace.as_str();
 
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
-    let current_version = schema_active(&rtxn, namespace).map_err(map_schema_store_error)?;
+    let current_version = schema_active(&rtxn, DeclScope::space(namespace, space))
+        .map_err(schema_scope::map_schema_store_error)?;
 
     // Entity types are scoped per tenant, so the pre-flight must classify
     // against THIS namespace's registry. An unregistered namespace (a
@@ -683,7 +681,7 @@ fn classify_schema_merge(
     for item in &schema.items {
         match item {
             SchemaItem::EntityType(e) => {
-                let existing = lookup_entity_type(&rtxn, namespace_id, &e.name)
+                let existing = lookup_entity_type(&rtxn, namespace_id, space, &e.name)
                     .map_err(|err| OpError::Internal(format!("entity_type lookup: {err}")))?;
                 match existing {
                     None => all_idempotent = false,
@@ -704,8 +702,9 @@ fn classify_schema_merge(
                 }
             }
             SchemaItem::Predicate(p) => {
-                let existing = predicate_lookup_by_qname(&rtxn, namespace, &p.name)
-                    .map_err(|err| OpError::Internal(format!("predicate lookup: {err}")))?;
+                let existing =
+                    predicate_lookup_by_qname(&rtxn, DeclScope::space(namespace, space), &p.name)
+                        .map_err(|err| OpError::Internal(format!("predicate lookup: {err}")))?;
                 match existing {
                     None => all_idempotent = false,
                     Some(row) => {
@@ -716,7 +715,7 @@ fn classify_schema_merge(
                         // resolves to `0` there too, so the comparison
                         // stays exact.
                         let new_object_entity_type = match declared_object_entity_type(&p.object) {
-                            Some(name) => lookup_entity_type(&rtxn, namespace_id, name)
+                            Some(name) => lookup_entity_type(&rtxn, namespace_id, space, name)
                                 .map_err(|err| {
                                     OpError::Internal(format!("entity_type lookup: {err}"))
                                 })?
@@ -733,7 +732,7 @@ fn classify_schema_merge(
                         // silently discarded.
                         let new_subject_entity_type = match &p.subject {
                             Some(SubjectTypeDecl::Entity { entity_type }) => {
-                                lookup_entity_type(&rtxn, namespace_id, entity_type)
+                                lookup_entity_type(&rtxn, namespace_id, space, entity_type)
                                     .map_err(|err| {
                                         OpError::Internal(format!("entity_type lookup: {err}"))
                                     })?
@@ -741,13 +740,11 @@ fn classify_schema_merge(
                             }
                             Some(SubjectTypeDecl::Any) | None => 0,
                         };
-                        let new_description = p.description.as_deref().unwrap_or("");
                         let new_stateful = p.resolved_stateful();
                         if row.kind_constraint != new_kind
                             || row.object_type_constraint_byte != new_object
                             || row.object_entity_type_id != new_object_entity_type
                             || row.subject_entity_type_id != new_subject_entity_type
-                            || row.description != new_description
                             || row.is_stateful != new_stateful
                         {
                             let mut diff = Vec::new();
@@ -775,9 +772,6 @@ fn classify_schema_merge(
                                     row.subject_entity_type_id, new_subject_entity_type
                                 ));
                             }
-                            if row.description != new_description {
-                                diff.push("description differs".to_string());
-                            }
                             if row.is_stateful != new_stateful {
                                 diff.push(format!(
                                     "stateful: stored={} new={}",
@@ -795,8 +789,12 @@ fn classify_schema_merge(
                 }
             }
             SchemaItem::RelationType(r) => {
-                let existing = relation_type_lookup_by_qname(&rtxn, namespace, &r.name)
-                    .map_err(|err| OpError::Internal(format!("relation_type lookup: {err}")))?;
+                let existing = relation_type_lookup_by_qname(
+                    &rtxn,
+                    DeclScope::space(namespace, space),
+                    &r.name,
+                )
+                .map_err(|err| OpError::Internal(format!("relation_type lookup: {err}")))?;
                 match existing {
                     None => all_idempotent = false,
                     Some(row) => {
@@ -808,11 +806,7 @@ fn classify_schema_merge(
                         // ids, divergent declarations either trip here or
                         // get caught at apply time.
                         let new_cardinality = map_cardinality(r.cardinality);
-                        let new_description = r.description.as_deref().unwrap_or("");
-                        if row.cardinality != new_cardinality
-                            || row.is_symmetric != r.symmetric
-                            || row.description != new_description
-                        {
+                        if row.cardinality != new_cardinality || row.is_symmetric != r.symmetric {
                             let mut diff = Vec::new();
                             if row.cardinality != new_cardinality {
                                 diff.push(format!(
@@ -826,9 +820,6 @@ fn classify_schema_merge(
                                     row.is_symmetric, r.symmetric
                                 ));
                             }
-                            if row.description != new_description {
-                                diff.push("description differs".to_string());
-                            }
                             return Err(OpError::SchemaConflict {
                                 kind: "relation_type",
                                 name: r.name.clone(),
@@ -840,8 +831,9 @@ fn classify_schema_merge(
                 }
             }
             SchemaItem::Extractor(e) => {
-                let existing = extractor_lookup_by_qname(&rtxn, namespace, &e.name)
-                    .map_err(|err| OpError::Internal(format!("extractor lookup: {err}")))?;
+                let existing =
+                    extractor_lookup_by_qname(&rtxn, DeclScope::space(namespace, space), &e.name)
+                        .map_err(|err| OpError::Internal(format!("extractor lookup: {err}")))?;
                 match existing {
                     None => all_idempotent = false,
                     Some(row) => {
@@ -919,7 +911,6 @@ fn map_extractor_kind_byte(k: ExtractorKindAst) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_protocol::schema::{SourceSpan, ValidationErrorCode};
 
     // -----------------------------------------------------------------
     // Tenant-binding tests. These drive the handlers directly with a
@@ -928,26 +919,33 @@ mod tests {
     // -----------------------------------------------------------------
     mod tenant {
         use super::super::*;
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::schema::store::schema_upload;
         use brain_metadata::MetadataDb;
-        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+        use brain_planner::SharedMetadataDb;
         use brain_protocol::{
-            SchemaGetRequest, SchemaListRequest, SchemaUploadRequest, SchemaValidateRequest,
+            SchemaGetRequest, SchemaListRequest, SchemaScope, SchemaUploadRequest,
+            SchemaValidateRequest,
         };
         use std::sync::Arc;
 
         struct MockDispatcher;
         impl Dispatcher for MockDispatcher {
-            fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
             }
-            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect())
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect()) })
             }
-            fn embed_query(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed_query<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xAB; 16]
@@ -973,18 +971,22 @@ mod tests {
                 id
             };
             let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-            let writer = Arc::new(crate::writer::RealWriterHandle::new(
-                metadata.clone(),
-                hnsw_writer,
-            ));
-            let executor = ExecutorContext::new(
+            let executor = crate::test_support::keyed_executor_for_tests(
                 Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
                 shared,
+                hnsw_writer,
                 metadata.clone(),
-                writer as Arc<dyn WriterHandle>,
+                dir.path(),
             )
             .with_caller_namespace(ns_id);
             let ctx = crate::test_support::ops_context_for_tests(executor, dir.path());
+            // The declarations these tests seed and assert belong to the
+            // caller's namespace, so this is that namespace's own store and
+            // not the shard store that holds the registry.
+            let metadata = ctx
+                .executor
+                .tenant_store()
+                .expect("caller namespace store must open");
             (dir, ctx, metadata)
         }
 
@@ -994,7 +996,13 @@ mod tests {
             let parsed = parse_schema(doc).unwrap();
             let validated = brain_protocol::schema::validate(&parsed).unwrap();
             let wtxn = metadata.write_txn().unwrap();
-            schema_upload(&wtxn, &validated, 1).unwrap();
+            schema_upload(
+                &wtxn,
+                &validated,
+                brain_metadata::tables::scope::SPACE_BASE,
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
 
@@ -1005,6 +1013,7 @@ mod tests {
                 dry_run: false,
                 request_id: [1u8; 16],
                 act_as: None,
+                scope: SchemaScope::Namespace,
             }
         }
 
@@ -1017,6 +1026,45 @@ mod tests {
             assert!(resp.validation_errors.is_empty());
             assert_eq!(resp.namespace, "acme");
             assert!(resp.schema_version >= 1);
+        }
+
+        /// `scope: Space` from a caller with no effective space is refused,
+        /// and nothing is written.
+        ///
+        /// The tempting alternative is to fall back to the base, which is
+        /// what the caller's space would do on its own: an absent space is
+        /// `SpaceId::NIL`, byte-equal to `SPACE_BASE`, so the "private
+        /// overlay" would land where every space in the namespace reads it.
+        /// Refusing is the only answer that cannot be mistaken for the one
+        /// the caller asked for.
+        ///
+        /// Driven against the handler rather than through `dispatch`, because
+        /// `SpaceId::NIL` is dispatch's anonymous-request marker: a caller
+        /// with no space never reaches a tenant-bound schema handler, so the
+        /// refusal has no reachable path there to test.
+        #[tokio::test]
+        async fn space_scope_without_an_effective_space_is_refused() {
+            let (_dir, ctx, md) = build_ctx_for("acme");
+            let req = SchemaUploadRequest {
+                scope: SchemaScope::Space,
+                ..upload_req(ACME_V1)
+            };
+            let err = handle_schema_upload(req, &ctx)
+                .await
+                .expect_err("an overlay with no space to put it in");
+            match err {
+                OpError::InvalidRequest(msg) => assert!(
+                    msg.contains("effective space"),
+                    "the refusal should name what is missing, got {msg:?}"
+                ),
+                other => panic!("expected InvalidRequest, got {other:?}"),
+            }
+            let rtxn = md.read_txn().unwrap();
+            assert_eq!(
+                schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
+                None,
+                "a refused upload must not bump the namespace's schema version"
+            );
         }
 
         const ACME_TYPED_V1: &str = "namespace acme\n\
@@ -1098,9 +1146,9 @@ mod tests {
                 .expect("an unchanged re-upload must still succeed");
         }
 
-        /// A dry run must predict the real upload. It used to exit before the
-        /// merge pre-flight and report a conflicting document as an accepted
-        /// next version, which the real upload then refused.
+        /// A dry run must predict the real upload. Exiting before the merge
+        /// pre-flight would report a conflicting document as an accepted next
+        /// version, which the real upload then refuses.
         #[tokio::test]
         async fn dry_run_reports_the_same_conflict_the_upload_would() {
             let (_dir, ctx, _md) = build_ctx_for("acme");
@@ -1153,7 +1201,7 @@ mod tests {
             // No schema landed for the foreign namespace.
             let rtxn = metadata.read_txn().unwrap();
             assert_eq!(
-                schema_active(&rtxn, "other").unwrap(),
+                schema_active(&rtxn, DeclScope::base("other")).unwrap(),
                 None,
                 "a rejected cross-namespace upload must not create foreign schema"
             );
@@ -1284,6 +1332,7 @@ mod tests {
                 SchemaValidateRequest {
                     schema_document: OTHER_V1.into(),
                     act_as: None,
+                    scope: SchemaScope::Namespace,
                 },
                 &ctx,
             )
@@ -1302,6 +1351,7 @@ mod tests {
                 SchemaValidateRequest {
                     schema_document: ACME_V1.into(),
                     act_as: None,
+                    scope: SchemaScope::Namespace,
                 },
                 &ctx,
             )
@@ -1316,54 +1366,9 @@ mod tests {
     #[test]
     fn check_document_cap_rejects_empty_and_oversized() {
         assert!(check_document_cap("").is_err());
-        let big = "x".repeat(MAX_SCHEMA_DOCUMENT_BYTES + 1);
+        let big = "x".repeat(SCHEMA_DOCUMENT_MAX_BYTES + 1);
         assert!(check_document_cap(&big).is_err());
         assert!(check_document_cap("namespace acme").is_ok());
-    }
-
-    #[test]
-    fn parse_error_to_wire_carries_position() {
-        let wire = parse_error_to_wire(ParseError::Syntax {
-            line: 7,
-            col: 3,
-            message: "boom".into(),
-        });
-        assert_eq!(wire.code, "Syntax");
-        assert_eq!(wire.line, 7);
-        assert_eq!(wire.column, 3);
-        assert_eq!(wire.severity, 2);
-    }
-
-    #[test]
-    fn validation_error_to_wire_uses_span_when_present() {
-        let e = ValidationError {
-            code: ValidationErrorCode::DuplicateDefinition,
-            message: "dup".into(),
-            source_span: Some(SourceSpan {
-                line: 4,
-                column: 5,
-                length: 6,
-            }),
-        };
-        let wire = validation_error_to_wire(&e);
-        assert_eq!(wire.code, "DuplicateDefinition");
-        assert_eq!(wire.line, 4);
-        assert_eq!(wire.column, 5);
-        assert_eq!(wire.length, 6);
-        assert_eq!(wire.severity, 2);
-    }
-
-    #[test]
-    fn validation_error_to_wire_uses_zero_when_span_absent() {
-        let e = ValidationError {
-            code: ValidationErrorCode::NamespaceMissing,
-            message: "missing".into(),
-            source_span: None,
-        };
-        let wire = validation_error_to_wire(&e);
-        assert_eq!(wire.line, 0);
-        assert_eq!(wire.column, 0);
-        assert_eq!(wire.length, 0);
     }
 
     #[test]

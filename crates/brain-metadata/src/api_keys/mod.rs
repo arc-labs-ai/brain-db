@@ -7,13 +7,20 @@
 //!
 //! The store lives in its own redb file (`api_keys.redb`) — independent
 //! of the per-shard `MetadataDb` so the connection layer can resolve
-//! credentials before pinning a shard.
+//! credentials before pinning a shard. A bearer token is resolved by its
+//! hash alone, with no namespace in hand, which is why this one store
+//! answers for every tenant.
+//!
+//! It holds credentials and nothing else. The namespace a key names is a
+//! claim the key carries, not a registration: which namespaces exist, and
+//! what each one's id is, is the shard registry's answer and is never read
+//! from here.
 
 use std::path::{Path, PathBuf};
 
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 
-use crate::tables::api_keys::{permissions, ApiKeyRow, API_KEYS_BY_SPACE_TABLE, API_KEYS_TABLE};
+use crate::tables::api_keys::{ApiKeyRow, API_KEYS_BY_SPACE_TABLE, API_KEYS_TABLE};
 
 pub use crate::tables::api_keys::permissions as bits;
 
@@ -41,9 +48,6 @@ pub enum ApiKeyError {
 
     #[error("duplicate key hash on insert")]
     Duplicate,
-
-    #[error("namespace registry: {0}")]
-    Namespace(#[from] crate::namespace::NamespaceOpError),
 }
 
 /// Hash a raw secret into the lookup key (BLAKE3-256).
@@ -129,16 +133,6 @@ pub fn api_key_create(
     );
     row.may_act = may_act;
 
-    // Provision the tenant: interning the key's namespace makes it a
-    // real, resolvable owner so the dispatch path resolves it to a
-    // NamespaceId (rather than falling back to the system namespace).
-    // Idempotent — re-minting a key for an existing namespace is a no-op.
-    // An empty namespace ("no lock") is left un-interned. `brain` always
-    // resolves to NamespaceId::SYSTEM and is never created here.
-    if !row.namespace.is_empty() {
-        crate::namespace::namespace_intern_or_get(wtxn, &row.namespace, now_unix_nanos)?;
-    }
-
     let mut primary = wtxn.open_table(API_KEYS_TABLE)?;
     if primary.get(&key_hash)?.is_some() {
         return Err(ApiKeyError::Duplicate);
@@ -169,7 +163,8 @@ pub fn api_key_lookup_by_hash(
     key_hash: &[u8; 32],
 ) -> Result<Option<ApiKeyRow>, ApiKeyError> {
     let table = rtxn.open_table(API_KEYS_TABLE)?;
-    Ok(table.get(key_hash)?.map(|g| g.value()))
+    let row = table.get(key_hash)?.map(|g| g.value());
+    Ok(row)
 }
 
 /// Mark a key revoked. Idempotent — calling twice is a no-op. Returns
@@ -188,8 +183,10 @@ pub fn api_key_revoke(wtxn: &WriteTransaction, key_hash: &[u8; 32]) -> Result<bo
     Ok(true)
 }
 
-/// Update the `last_used_at_unix_nanos` watermark. Called from a
-/// background touch task off the AUTH hot path.
+/// Update the `last_used_at_unix_nanos` watermark, which only moves
+/// forward.
+///
+/// No production call site: nothing on the AUTH path records key use.
 pub fn api_key_touch_last_used(
     wtxn: &WriteTransaction,
     key_hash: &[u8; 32],
@@ -247,7 +244,7 @@ pub struct ResolvedScope {
     pub space_id: [u8; 16],
     pub permissions: u32,
     /// Allowlist of namespaces this scope may act *for* under the
-    /// [`permissions::ACT_AS`] grant. Carried verbatim from the key row so
+    /// [`bits::ACT_AS`] grant. Carried verbatim from the key row so
     /// the dispatch path can validate a request's `act_as` target against
     /// it. Empty for every non-`ACT_AS` key.
     pub may_act: Vec<String>,
@@ -265,22 +262,6 @@ impl ResolvedScope {
             space_id: row.space_id,
             permissions: row.permissions,
             may_act: row.may_act.clone(),
-        }
-    }
-
-    /// Permissive scope used when scope-binding is disabled (the v1.0
-    /// default). Carries the space the client claimed, full
-    /// permissions, no namespace lock, zero org/user.
-    #[must_use]
-    pub fn permissive(space_id: [u8; 16]) -> Self {
-        Self {
-            key_hash: [0u8; 32],
-            org_id: [0u8; 16],
-            user_id: [0u8; 16],
-            namespace: String::new(),
-            space_id,
-            permissions: permissions::FULL,
-            may_act: Vec::new(),
         }
     }
 
@@ -354,6 +335,37 @@ mod tests {
         assert!(api_key_lookup_by_secret(&rtxn, b"never-minted")
             .unwrap()
             .is_none());
+    }
+
+    /// Minting registers no namespace. Which namespaces exist, and what each
+    /// one's id is, is the shard registry's answer; a second registry here
+    /// would allocate ids from its own cursor and disagree with it.
+    #[test]
+    fn minting_a_key_writes_no_namespace_registry() {
+        use crate::tables::namespace::NAMESPACES_TABLE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = db(&dir);
+        let wtxn = store.write_txn().unwrap();
+        api_key_create(
+            &wtxn,
+            b"mints-no-namespace",
+            org(1),
+            [0u8; 16],
+            "acme".into(),
+            space(1),
+            bits::STANDARD_SPACE,
+            Vec::new(),
+            1_700_000_000_000_000_000,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = store.read_txn().unwrap();
+        assert!(
+            rtxn.open_table(NAMESPACES_TABLE).is_err(),
+            "the api-key store materialized a namespace registry",
+        );
     }
 
     #[test]
@@ -498,14 +510,5 @@ mod tests {
         let rtxn = store.read_txn().unwrap();
         let row = api_key_lookup_by_hash(&rtxn, &key_hash).unwrap().unwrap();
         assert_eq!(row.last_used_at_unix_nanos, 5_000);
-    }
-
-    #[test]
-    fn resolved_scope_permissive_grants_full() {
-        let scope = ResolvedScope::permissive(space(9));
-        assert!(scope.allows(bits::ENCODE));
-        assert!(scope.allows(bits::ADMIN));
-        assert!(scope.allows(bits::FULL));
-        assert_eq!(scope.space_id, space(9));
     }
 }

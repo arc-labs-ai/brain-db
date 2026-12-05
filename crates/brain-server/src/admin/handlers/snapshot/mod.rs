@@ -6,8 +6,9 @@
 //! - `GET  /v1/snapshots`                          → list across all shards
 //! - `DELETE /v1/snapshots/<id>[?shard=N]`         → delete
 //!
-//! One prefix-registered entry-point dispatches on `(method, path)`
-//! because all routes share the `/v1/snapshots*` family.
+//! One handler serves all four. It is registered on three prefixes
+//! (POST and GET `/v1/snapshots`, DELETE `/v1/snapshots/`) and
+//! dispatches on `(method, path)` internally.
 
 mod create;
 mod delete;
@@ -20,7 +21,7 @@ use brain_http::body::{read_to_bytes, ResponseBody, MAX_BODY_BYTES};
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 
-use crate::admin::util::text_response;
+use crate::admin::util::error_response;
 use crate::admin::AdminState;
 
 pub async fn handle(
@@ -51,7 +52,7 @@ pub async fn handle(
             return Ok(delete::handle(id_str, &query, &state).await);
         }
     }
-    Ok(text_response(
+    Ok(error_response(
         StatusCode::NOT_FOUND,
         "snapshot route not found\n",
     ))

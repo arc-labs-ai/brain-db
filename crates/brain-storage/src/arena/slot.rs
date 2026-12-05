@@ -1,72 +1,46 @@
-//! Arena slot byte layout.
+//! Metadata-only arena slots: one 64-byte cache line per slot.
+//!
+//! Embeddings remain sealed in redb during live writes and replay; the arena
+//! is part of the snapshot set and has no vector or payload region.
 //!
 //! ```text
-//! Slot (1600 bytes, 64-byte aligned):
-//!    0..1536    vector       384 × f32 LE
-//! 1536..1600    metadata     SlotMeta (64 bytes)
-//!
-//! SlotMeta (64 bytes, offsets within metadata):
-//!    0..4       slot_version              u32 LE
-//!    4..8       flags                     u32 LE
-//!    8..24      embedding_model_fp_short  [u8; 16]
-//!   24..32      created_at_unix_nanos     u64 LE
-//!   32..40      last_modified_at_unix_ns  u64 LE
-//!   40..44      metadata_crc32c           u32 LE
-//!   44..64      reserved                  [u8; 20]
+//!  0..4   slot_version              u32 LE
+//!  4..8   flags                     u32 LE
+//!  8..24  embedding_model_fp_short  [u8; 16]
+//! 24..32  created_at_unix_nanos     u64 LE
+//! 32..40  last_modified_at_unix_ns  u64 LE
+//! 40..44  metadata_crc32c           u32 LE
+//! 44..64  reserved                  [u8; 20]
 //! ```
 //!
-//! ## CRC coverage
-//!
-//! Byte 36 would split the `last_modified_at` u64 (which spans 32..40),
-//! so we cover `[0..40]` of the metadata — every field before
-//! `metadata_crc32c` itself — plus the 1536 vector bytes. This follows
-//! the general "CRC excludes only itself + reserved" pattern used
-//! elsewhere (arena header, WAL record footer).
-//!
-//! ## What's *not* in SlotMeta
-//!
-//! `space_id`, `session_id`, `kind`, `salience`, and `text` live in the
-//! metadata store (redb), not the arena. The arena holds the vector and
-//! the bookkeeping needed to validate it (version, flags, fp, timestamps,
-//! CRC).
-//!
-//! ## What's *not* enforced here
-//!
-//! - **Vector finiteness / L2 norm.** Bytemuck::Pod admits any
-//!   bit pattern; finite/normalized validation is a separate helper added
-//!   alongside the encode path.
-//! - **CRC freshness on read.** Computing `metadata_crc32c` on every read
-//!   would ruin the hot path; it's verified during scrubbing or when
-//!   recovery suspects a slot.
+//! CRC32C covers bytes 0..40, excluding itself and reserved bytes.
+//! Production reads currently do not verify the slot CRC.
 
 use core::mem::{align_of, offset_of, size_of};
 
-/// Vector length, in f32 elements, for the v1 BGE-small model.
-pub const VECTOR_DIM: usize = 384;
-
-/// Vector size in bytes (`VECTOR_DIM * 4`).
-pub const VECTOR_BYTES: usize = VECTOR_DIM * size_of::<f32>();
+/// Embedding dimension asserted by the arena header, independent of slot width.
+pub const VECTOR_DIM: usize = brain_core::VECTOR_DIM;
 
 /// Slot metadata size in bytes.
 pub const META_BYTES: usize = 64;
 
 /// Total slot size in bytes.
-pub const SLOT_SIZE: usize = VECTOR_BYTES + META_BYTES;
+pub const SLOT_SIZE: usize = META_BYTES;
 
 /// Slot alignment in bytes (— cache-line aligned).
 pub const SLOT_ALIGN: usize = 64;
 
 /// Byte offset of the metadata block within a slot.
-pub const META_OFFSET_IN_SLOT: usize = VECTOR_BYTES;
+pub const META_OFFSET_IN_SLOT: usize = 0;
 
 /// End of the CRC-covered region within metadata.
 ///
-/// CRC32C covers metadata bytes `[0..META_CRC_COVERAGE_END]` plus the full
-/// vector.2's literal "[0..36]" splits `last_modified_at` mid-field;
-/// `[0..40]` is the defensible reading.
+/// CRC32C covers metadata bytes `[0..META_CRC_COVERAGE_END]` — every
+/// field before `metadata_crc32c` itself, and none of the
+/// reserved tail.
 pub const META_CRC_COVERAGE_END: usize = 40;
 
-/// Bit-flag definitions for `SlotMeta::flags` (2).
+/// Bit-flag definitions for `SlotMeta::flags`.
 pub mod flags {
     /// Slot occupies a memory (1 = occupied, 0 = free).
     pub const OCCUPIED: u32 = 1 << 0;
@@ -74,7 +48,9 @@ pub mod flags {
     pub const TOMBSTONED: u32 = 1 << 1;
     /// Write is in progress (transient).
     pub const PENDING_WRITE: u32 = 1 << 2;
-    /// Vector was zeroed by hard-forget (informational).
+    /// A hard forget has run against this slot. Set together with
+    /// `TOMBSTONED` by `ArenaFile::hard_forget_slot`. Payload deletion happens
+    /// in the sealed row store; the arena carries only this marker.
     pub const HARD_FORGOTTEN: u32 = 1 << 3;
 
     /// Mask of bits that v1 leaves reserved (must be zero on write,
@@ -104,21 +80,15 @@ pub struct SlotMeta {
 unsafe impl bytemuck::Zeroable for SlotMeta {}
 unsafe impl bytemuck::Pod for SlotMeta {}
 
-/// One arena slot. 1600 bytes, 64-byte aligned, `#[repr(C)]`, no implicit
-/// padding.
+/// One metadata-only slot, exactly 64 bytes and 64-byte aligned.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct Slot {
-    pub vector: [f32; VECTOR_DIM],
     pub metadata: SlotMeta,
 }
 
-// SAFETY: Slot is `#[repr(C, align(64))]`, contains only `Pod` fields
-// (`[f32; 384]` and `SlotMeta`), and has no implicit padding (vector is
-// 1536 bytes = 192·8, then SlotMeta starts at an 8-aligned offset; total
-// 1600 = 25·64 is a multiple of the 64-byte alignment). All bit patterns
-// of every field are valid values (f32 admits NaN/Inf/subnormals as
-// representable bit patterns).
+// SAFETY: SlotMeta is Pod, has size 64, and fills the entire aligned Slot
+// without implicit padding. Every field admits all bit patterns.
 unsafe impl bytemuck::Zeroable for Slot {}
 unsafe impl bytemuck::Pod for Slot {}
 
@@ -171,21 +141,10 @@ impl Slot {
 
     /// Compute the CRC32C of this slot's covered region.
     ///
-    /// Coverage: vector bytes (1536) + metadata bytes `[0..40]`. Excludes
-    /// `metadata_crc32c` itself and the 20-byte `reserved` tail. See module
-    /// docs for the rationale.
+    /// Coverage: metadata bytes `[0..40]`, excluding the CRC and reserved tail.
     #[must_use]
     pub fn compute_crc(&self) -> u32 {
-        let bytes: &[u8] = bytemuck::bytes_of(self);
-        // First the vector, then the metadata prefix that the CRC covers.
-        // We chain via `crc32c_append` so the bytes are hashed contiguously
-        // from the hasher's perspective — same result as concatenating into
-        // one buffer, but without the allocation.
-        let crc_vec = crc32c::crc32c(&bytes[0..VECTOR_BYTES]);
-        crc32c::crc32c_append(
-            crc_vec,
-            &bytes[META_OFFSET_IN_SLOT..META_OFFSET_IN_SLOT + META_CRC_COVERAGE_END],
-        )
+        crc32c::crc32c(&bytemuck::bytes_of(self)[..META_CRC_COVERAGE_END])
     }
 
     /// Recompute and store `metadata.metadata_crc32c`. Call after every
@@ -197,6 +156,11 @@ impl Slot {
     /// Check whether the stored CRC matches the computed one. `true` for a
     /// freshly-`refresh_crc`'d slot; `false` if any covered byte was
     /// mutated without refreshing.
+    ///
+    /// No production call site. The arena's production readers are the
+    /// allocator's free-list rebuild and its alloc-time re-verification,
+    /// which read `flags` and `slot_version` without verifying the CRC, so
+    /// a corrupt slot is served, not rejected. Only tests call this.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.metadata.metadata_crc32c == self.compute_crc()
@@ -216,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_size_is_1600() {
+    fn slot_fits_one_cache_line() {
         assert_eq!(size_of::<Slot>(), SLOT_SIZE);
     }
 
@@ -226,8 +190,8 @@ mod tests {
     }
 
     #[test]
-    fn metadata_starts_at_byte_1536() {
-        assert_eq!(offset_of!(Slot, metadata), VECTOR_BYTES);
+    fn metadata_starts_at_byte_zero() {
+        assert_eq!(offset_of!(Slot, metadata), 0);
     }
 
     #[test]
@@ -246,10 +210,6 @@ mod tests {
 
     fn populated_slot() -> Slot {
         let mut s = Slot::zeroed();
-        // Fill the vector with a recognizable ramp.
-        for (i, x) in s.vector.iter_mut().enumerate() {
-            *x = (i as f32) * 0.001;
-        }
         s.metadata.slot_version = 7;
         s.metadata.flags = flags::OCCUPIED;
         s.metadata.embedding_model_fp_short = [0xAA; 16];
@@ -266,15 +226,6 @@ mod tests {
     }
 
     #[test]
-    fn vector_corruption_invalidates_crc() {
-        let mut s = populated_slot();
-        // Flip a bit in vector element 0's f32 representation.
-        let bytes = bytemuck::bytes_of_mut(&mut s);
-        bytes[0] ^= 0x01;
-        assert!(!s.is_valid());
-    }
-
-    #[test]
     fn metadata_corruption_in_covered_range_invalidates() {
         let mut s = populated_slot();
         // Flip the low byte of slot_version (covered by CRC).
@@ -286,7 +237,7 @@ mod tests {
     #[test]
     fn metadata_corruption_in_reserved_does_not_invalidate() {
         let mut s = populated_slot();
-        // Reserved spans metadata bytes 44..64 (slot bytes 1580..1600).
+        // Reserved spans metadata bytes 44..64 (slot bytes 44..64).
         let bytes = bytemuck::bytes_of_mut(&mut s);
         bytes[META_OFFSET_IN_SLOT + 50] ^= 0xFF;
         bytes[SLOT_SIZE - 1] ^= 0xFF;
@@ -352,7 +303,7 @@ mod tests {
         let mut s = Slot::zeroed();
         s.metadata.slot_version = 0x0102_0304;
         let bytes = bytemuck::bytes_of(&s);
-        // slot_version is at metadata-offset 0 = slot-offset 1536.
+        // slot_version is at metadata-offset 0 = slot-offset 0.
         assert_eq!(
             &bytes[META_OFFSET_IN_SLOT..META_OFFSET_IN_SLOT + 4],
             &[0x04, 0x03, 0x02, 0x01],
@@ -370,7 +321,7 @@ mod tests {
     proptest! {
         #[test]
         fn crc_invariant_under_uncovered_mutations(
-            // Mutate any of the 24 bytes in slot bytes 1576..1600
+            // Mutate any of the 24 bytes in slot bytes 40..64
             // (metadata_crc32c + reserved). `compute_crc` must not change.
             crc_field in any::<u32>(),
             reserved in any::<[u8; 20]>(),

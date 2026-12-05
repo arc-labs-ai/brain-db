@@ -49,7 +49,7 @@ use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
 use tracing::warn;
 
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 
 pub async fn handle(
@@ -59,11 +59,11 @@ pub async fn handle(
     let query_str = req.uri().query().unwrap_or("").to_owned();
     let selector = match parse_selector(&query_str) {
         Ok(s) => s,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
     let namespace = match parse_namespace_scope(&query_str, &selector) {
         Ok(ns) => ns,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
 
     let mut enqueued: u64 = 0;
@@ -92,7 +92,7 @@ pub async fn handle(
     if succeeded == 0 {
         // No shard accepted the backfill. Per-shard detail already logged;
         // keep it off the wire.
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "extraction backfill failed\n",
         ));
@@ -103,7 +103,7 @@ pub async fn handle(
     // if a shard errored it may have been the owner, so the partial-failure
     // path below reports that instead of a possibly-wrong 404.
     if namespace.is_some() && namespace_matched == 0 && shard_errors.is_empty() {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::NOT_FOUND,
             "no such memory in this namespace\n",
         ));

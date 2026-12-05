@@ -1,6 +1,6 @@
 # 05. Operations
 
-> **TL;DR.** The semantic contract of every public operation. Five core verbs (ENCODE, RECALL, PLAN, REASON, FORGET) plus LINK/UNLINK, TXN_*, SUBSCRIBE, ADMIN_*, MATERIALIZE_PROCEDURAL. Each is declarative — agents say what they want, Brain decides how. Per-operation atomicity, durability after ack, idempotency by RequestId, per-shard linearizability, eventual consistency for cross-shard reads. This section defines the meaning; the wire protocol defines the bytes.
+> **TL;DR.** The semantic contract of every public operation. Five core verbs (ENCODE, RECALL, PLAN, REASON, FORGET) plus LINK/UNLINK, the enumeration and inspection reads (MEMORY_LIST, MEMORY_INSPECT, GRAPH_FETCH), the space/session ops, TXN_*, SUBSCRIBE and MATERIALIZE_PROCEDURAL. Each is declarative — agents say what they want, Brain decides how. Per-operation atomicity, durability after ack, idempotency by RequestId, per-shard linearizability, and a write whose own memory is in the index before the ack returns. What is eventual is what the write *derives*, and each derivation announces its own completion. This section defines the meaning; the wire protocol defines the bytes.
 
 ## Status
 
@@ -19,14 +19,19 @@ The semantics of Brain's cognitive primitives — the high-level operations that
 These are:
 
 - **ENCODE** — store a memory.
-- **RECALL** — find memories similar to a cue.
+- **RECALL** — the primary read: ask the memory a question and get the answer, shaped by cardinality (Single / Many / None) rather than returned as a ranked candidate list.
 - **PLAN** — find paths through the graph from a starting state to a goal.
 - **REASON** — find supporting and contradicting memories for a query.
 - **FORGET** — delete a memory.
 - **LINK** / **UNLINK** — create or remove edges between memories.
+- **MEMORY_LIST** — enumerate what is stored, paginated, without ranking.
+- **MEMORY_INSPECT** — one memory's write-artifact bundle.
+- **GRAPH_FETCH** — paginated export of the typed graph.
+- **MATERIALIZE_PROCEDURAL** — render the space's standing `behavior_*` preferences as one system-prompt block.
+- **SPACE_CREATE / SPACE_LIST / SPACE_DELETE**, **SESSION_CREATE / SESSION_LIST / SESSION_DELETE** — tenancy, on the data plane.
 - **TXN_BEGIN** / **TXN_COMMIT** / **TXN_ABORT** — transactional bracket.
 - **SUBSCRIBE** — stream changes to memories.
-- **ADMIN_*** — operational primitives (snapshots, stats, maintenance triggers).
+- **The admin plane** — operational primitives (snapshots, stats, maintenance triggers), served as HTTP routes on the operator's listener rather than as wire opcodes. The twelve `ADMIN_*` request numbers that remain in the wire table are refused.
 
 This document specifies what each cognitive operation **means** — not how Brain implements it, but what the agent gets when it calls one.
 
@@ -49,7 +54,7 @@ This document specifies what each cognitive operation **means** — not how Brai
 Brain's value proposition centers on five cognitive primitives:
 
 - **ENCODE** — write memory.
-- **RECALL** — read by similarity.
+- **RECALL** — read by relevance, fusing three retrievers (semantic, lexical, graph).
 - **PLAN** — connect via the graph from a state to a goal.
 - **REASON** — find evidence for and against.
 - **FORGET** — delete.
@@ -59,9 +64,12 @@ These map roughly onto cognitive science vocabulary, though Brain doesn't claim 
 In addition to the five core primitives, Brain provides:
 
 - **LINK / UNLINK** — direct edge manipulation.
+- **MEMORY_LIST / MEMORY_INSPECT / GRAPH_FETCH** — enumeration and inspection reads that do not run the retrieval pipeline.
+- **MATERIALIZE_PROCEDURAL** — the procedural-memory render.
+- **SPACE_* / SESSION_*** — tenancy ops.
 - **TXN_*** — transactional brackets across multiple operations.
 - **SUBSCRIBE** — change streams.
-- **ADMIN_*** — administrative operations.
+- **The admin plane** — administrative operations, over HTTP.
 
 ## 2. The "declarative" framing
 
@@ -74,21 +82,21 @@ This is similar to SQL vs. low-level B-tree manipulation. Brain provides primiti
 A primitive should be callable in a single line of agent code. For example:
 
 ```
-memory_id = brain.encode(text="The user said hi", context="conversation_42")
+memory_id = brain.encode(text="The user said hi", session="conversation_42")
 results = brain.recall("user greeting")
 brain.forget(memory_id)
 ```
 
-No setup, no configuration, no parameters that the agent cares about. Brain's defaults are sensible for typical agent workloads.
+No setup, no configuration, no parameters that the agent cares about. The write router decides the mechanical choices — the memory's kind, its salience, which edges get wired — server-side; a client says what to remember, not how to file it.
 
 ## 4. The agent perspective
 
 From an agent's perspective:
 
-- **ENCODE returns immediately** with a stable identifier.
-- **RECALL returns within milliseconds** with similarity-scored results.
+- **ENCODE returns on the durable ack** with a stable identifier, and the memory's vector is already in the index.
+- **RECALL is interactive**, and returns an answer shaped by cardinality rather than a ranked candidate list. Every latency figure in this chapter is a design target; none has been measured as a percentile.
 - **PLAN and REASON take a bit longer** but are still interactive.
-- **FORGET returns quickly** even if the actual reclamation is delayed.
+- **FORGET returns quickly**; the slot's reclamation waits out the grace window.
 - **LINK is fast** and fits into the same write transactions as ENCODE.
 - **TXN_* brackets** are for agents that need atomic groups of operations.
 - **SUBSCRIBE** is for agents that want to react to memory changes.
@@ -100,15 +108,15 @@ For each operation, Brain promises:
 - **Atomicity** — within a single operation, all sub-steps either complete or none do.
 - **Durability** — after acknowledgment, the operation survives crashes.
 - **Idempotency** — for state-mutating ops, the same RequestId returns the same result.
-- **Eventual consistency for reads** — by default, reads may not see writes from the last few milliseconds.
-- **Read-after-write on demand** — reads can be marked to wait for the most recent writes.
+- **The written memory is in the index on ack** — the HNSW insert happens inside the write submission, before the ack. There is no publication lag to wait out and no read flag to set.
+- **What a write derives is eventual, and says so** — the lexical index entry rides a group commit, and the four post-ack derivation stages each publish a `StageCompleted` event. A caller waits for a named stage, never for a generic watermark.
 
 ## 6. The semantic boundaries
 
 Each primitive has clear semantic boundaries. Brain doesn't:
 
 - Magically infer what the agent meant beyond what was specified.
-- Apply context-aware modifications (e.g., automatic translation).
+- Apply session-aware modifications (e.g., automatic translation).
 - Filter results based on undocumented criteria.
 
 Determinism and explicitness are preferred over cleverness.
@@ -117,11 +125,11 @@ Determinism and explicitness are preferred over cleverness.
 
 Brain provides:
 
-- **Per-shard linearizability for writes.** Within a shard, writes happen in a clear order.
-- **Eventual consistency for reads by default.** Reads may not see the latest writes; bounded by ~10 ms.
-- **Read-after-write on demand.** A read can be tagged to wait for in-flight writes.
+- **Per-shard linearizability for writes.** Within a shard, writes happen in a clear order — the order their redb write transactions commit.
+- **The write's own memory is searchable on ack.** There is no `consistency` argument and no read-after-write mode: a read has nothing to wait for on the path such a flag was designed for.
+- **Derived state is eventual and self-announcing.** See [`07_consistency.md`](07_consistency.md) §3 for what lags and how long.
 
-For cross-shard operations, ordering is per-shard; cross-shard ordering isn't enforced (would require global timestamps).
+For cross-shard operations, ordering is per-shard; cross-shard ordering isn't enforced (would require global timestamps). The only reads that span shards are namespace-wide RECALLs, which are rank-merged and carry no ordering semantics.
 
 ## 8. The transactions story
 
@@ -134,15 +142,16 @@ A transaction (TXN_BEGIN/COMMIT) groups operations atomically:
 Limitations:
 
 - Single-shard only. Cross-shard transactions aren't supported.
-- Bounded duration (default 30 sec). Long-held transactions are aborted.
+- Bounded duration. `TXN_BEGIN` carries `timeout_seconds`: 30 s when unset, clamped to 1–300 s. A transaction that outlives it expires and is aborted.
+- At most 1000 buffered operations per transaction.
 
 ## 9. The subscribe story
 
 SUBSCRIBE delivers changes:
 
-- Each change is a record (memory created/updated/forgotten, edge added/removed).
-- Records arrive in WAL order.
-- Filters can narrow the stream (per agent, per context, etc.).
+- Each change is a record (memory encoded/forgotten/reclaimed/kind-changed, an edge added/removed/superseded, a typed-graph change, or one write stage completing).
+- Records arrive in WAL order (per shard) — strictly on replay; on the live tail a record arriving out of order ends the stream with `ERROR(Overloaded)` instead of being silently reordered.
+- Filters narrow the stream by session, memory kind, memory id, or similarity to a reference memory. The `spaces` dimension is not a narrowing filter — it must name the caller's own effective space, and it is required.
 
 Useful for: live agent dashboards, downstream consumers, audit logs.
 
@@ -154,7 +163,7 @@ Admin operations are typically:
 - Privileged (require admin auth).
 - Rare (called by operators, not agents).
 
-Examples: `ADMIN_STATS`, `ADMIN_REBUILD_ANN`, `ADMIN_CONTEXT_DELETE`.
+Examples: `GET /metrics`, `POST /v1/rebuild-ann`, `DELETE /v1/spaces/{id}`. They are HTTP routes on the operator's listener, not wire opcodes — see [`06_admin.md`](06_admin.md).
 
 ## 11. The compositional story
 
@@ -168,38 +177,39 @@ brain.link(memory, EdgeKind::SIMILAR_TO, related[0].id)
 
 Brain doesn't have higher-level operations like "encode-and-link". The composition is at the agent level. This keeps the primitive set small.
 
-For very common compositions, ENCODE accepts an inline `edges` parameter. This is a small ergonomic win that doesn't expand the primitive set.
+Text `ENCODE` carries no edge list: a client says what to remember, and the write router wires the edges it derives. `ENCODE_VECTOR_DIRECT` — the raw-vector variant, where the caller already owns the mechanical decisions — is the one write that accepts inline `edges`.
 
 ## 12. The "non-magical" rule
 
 Brain's primitives don't:
 
-- Call external LLMs unsolicited.
 - Pre-fetch related data the agent didn't ask for.
-- Auto-categorize memories beyond what the agent specifies.
 - Suggest related operations.
+- Return a candidate list for the agent to re-rank.
 
-The agent is in control. Brain just remembers.
-
-This is intentional — agents may have constraints (cost, privacy, quality) that Brain shouldn't second-guess. Adding a feature that Brain auto-LLM-summarizes memories crosses a line into agent-policy territory.
+What Brain *does* decide for itself is the mechanical part of a write. The router stamps the memory's kind and salience; the write path generates HyPE questions through the owning namespace's LLM credential on **every** write and the extractor's LLM tier runs over the text. Those are not opt-in — a namespace with no credential is refused at admission with `LlmCredentialMissing` rather than storing a memory with nothing indexed against it. The cost is the tenant's, billed to the tenant's own key; see [`02_write_pipeline.md`](02_write_pipeline.md) §17a-i.
 
 ## 13. The trade-off space
 
 Each primitive has design trade-offs:
 
-| Primitive | Trade-off |
-|---|---|
-| ENCODE | Latency vs throughput (group commit) |
-| RECALL | Recall vs latency (ef_search) |
-| PLAN | Depth vs cost (max_depth) |
-| REASON | Coverage vs latency (evidence count) |
-| FORGET | Soft vs hard (privacy vs storage) |
+| Primitive | Trade-off | Exposed as |
+|---|---|---|
+| ENCODE | Latency vs throughput (WAL group commit) | not a request field |
+| ENCODE | Ack-now vs the whole derivation timeline | `wait` (`ack` / `derived`) |
+| RECALL | Recall vs latency (`ef_search`, pool width) | not a request field — the planner derives both |
+| PLAN | Depth and breadth vs cost | `budget.max_steps`, `budget.max_branches_explored`, `budget.max_wall_time_ms` |
+| REASON | Coverage vs latency | `depth`, `max_inferences`, `budget_wall_time_ms` |
+| FORGET | Soft vs hard (recoverability vs erasure) | `mode` |
 
-Brain exposes the trade-offs as parameters with sensible defaults.
+Where a trade-off is not a request field, it is not a knob an operator tunes either: the planner derives the retrieval pool from the query, and the embedder's intra-op width from the machine.
 
 ## 14. The "small primitive set" virtue
 
-Brain has ~10 primitives. Each is documented in this spec.
+Brain's cognitive surface is around a dozen primitives, each documented in this
+chapter. The full wire verb set is larger — the typed-graph, schema and tenancy
+families each carry their own ops — and is enumerated once, in
+[04. Wire Protocol](../04_wire_protocol/03_opcodes.md).
 
 A small set:
 
@@ -208,7 +218,7 @@ A small set:
 - Has clear semantics.
 - Is stable across versions.
 
-Brain resist the urge to add primitives. New use cases should be expressible as compositions of existing primitives. If a use case really needs a new primitive, that's a major version event.
+Brain resists the urge to add primitives. New use cases should be expressible as compositions of existing primitives. If a use case really needs a new primitive, that's a major version event.
 
 ---
 

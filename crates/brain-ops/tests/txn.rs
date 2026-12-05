@@ -6,15 +6,17 @@
 //! - Read-your-writes (RECALL / PLAN / REASON within a txn see pending writes)
 //! - Validation + replay error paths
 
+use brain_ops::clock::TxnClock;
+use redb::ReadableTable;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_index::{IndexParams, PendingCapacity, SharedHnsw, Writer};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::run_in_glommio;
-use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
     EdgeKindWire, EncodeRequest, ForgetMode, ForgetRequest, LinkRequest, ObservationInput,
     PlanBudget, PlanRequest, PlanState, ReasonRequest, RecallRequest, RequestBody, TxnAbortRequest,
@@ -30,18 +32,60 @@ use brain_protocol::envelope::response::{
 // Mock dispatcher: deterministic per-text vector.
 // ---------------------------------------------------------------------------
 
+struct TestClock {
+    now: std::sync::Mutex<Instant>,
+    unix: std::sync::atomic::AtomicU64,
+}
+
+impl TestClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now: std::sync::Mutex::new(Instant::now()),
+            unix: std::sync::atomic::AtomicU64::new(1_000_000_000_000),
+        })
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.now.lock().unwrap() += by;
+    }
+
+    fn set_unix(&self, unix: u64) {
+        self.unix.store(unix, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl TxnClock for TestClock {
+    fn monotonic_now(&self) -> Instant {
+        *self.now.lock().unwrap()
+    }
+    fn unix_nanos(&self) -> u64 {
+        self.unix.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
@@ -53,9 +97,9 @@ impl Dispatcher for MockDispatcher {
 // ---------------------------------------------------------------------------
 
 struct Fixture {
+    clock: Arc<TestClock>,
     ctx: OpsContext,
-    tempdir: tempfile::TempDir,
-    metadata: SharedMetadataDb,
+    _tempdir: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -64,29 +108,34 @@ impl Fixture {
     /// test). Call after the writes are committed and before the recall.
     /// In-txn pending writes are not in redb, so this does not affect them.
     fn reindex_lexical(&mut self) {
-        self.ctx.lexical_retriever = brain_ops::test_support::reindex_memory_lexical_for_tests(
-            self.tempdir.path(),
-            &self.metadata,
-        );
+        self.ctx.lexical_retriever =
+            brain_ops::test_support::reindex_memory_lexical_for_tests(&self.ctx);
     }
 }
 
 fn build_fixture() -> Fixture {
+    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    build_fixture_with_index(shared, hnsw_writer)
+}
+
+fn build_fixture_with_index(shared: SharedHnsw, hnsw_writer: Writer) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
+    let clock = TestClock::new();
+    let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path())
+        .with_txn_store(Arc::new(brain_ops::TxnStore::with_clock(clock.clone())));
     Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests(executor, tempdir.path()),
-        tempdir,
-        metadata,
+        ctx,
+        _tempdir: tempdir,
+        clock,
     }
 }
 
@@ -172,6 +221,9 @@ fn recall_req(cue: &str, max_results: u32, txn: Option<[u8; 16]>) -> RecallReque
         request_id: None,
         txn_id: txn,
         act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     }
 }
 
@@ -182,7 +234,7 @@ fn plan_req(start: u128, goal: u128, max_depth: u32, txn: Option<[u8; 16]>) -> P
         budget: PlanBudget {
             max_steps: max_depth,
             max_wall_time_ms: 1000,
-            max_branches_explored: 256,
+            max_branches_explored: 32,
         },
         strategy_hint: None,
         session_filter: None,
@@ -409,7 +461,7 @@ fn expired_txn_swept_on_next_op() {
         let fix = build_fixture();
         let txn = [5; 16];
         let _ = begin(&fix, txn, 1).await; // 1-sec timeout.
-        std::thread::sleep(Duration::from_millis(1100));
+        fix.clock.advance(Duration::from_secs(1));
         // Now an in-txn encode must fail with TxnExpired.
         let err = dispatch(
             RequestBody::Encode(encode_req([99; 16], "x", Some(txn))),
@@ -477,6 +529,56 @@ fn commit_makes_buffered_writes_visible() {
             .unwrap(),
         );
         assert!(frame.memories.iter().any(|r| r.memory_id == mid));
+    })
+}
+
+#[test]
+fn txn_pending_capacity_refusal_can_retry_same_id() {
+    run_in_glommio(|| async {
+        let capacity = PendingCapacity::new(1).unwrap();
+        let (index, writer) =
+            SharedHnsw::new_with_pending_capacity(IndexParams::default_v1(), capacity).unwrap();
+        let reservation = writer.try_reserve(1).unwrap();
+        let fix = build_fixture_with_index(index.clone(), writer);
+        let txn_id = [22; 16];
+        begin(&fix, txn_id, 60).await;
+        let mid =
+            brain_core::MemoryId::from(encode(&fix, [23; 16], "retry commit", Some(txn_id)).await);
+        let store = brain_ops::test_support::store_of_memory(&fix.ctx, mid);
+        let row_exists = || {
+            let rtxn = store.read_txn().unwrap();
+            let table = rtxn
+                .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                .unwrap();
+            let hit = table.get(mid.to_be_bytes()).unwrap();
+            hit.is_some()
+        };
+
+        let err = dispatch(
+            RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::Overloaded);
+        assert!(!row_exists());
+        assert!(!index.contains(mid));
+
+        drop(reservation);
+        let committed = commit(&fix, txn_id).await;
+        assert_eq!(committed.txn_id, txn_id);
+        assert_eq!(committed.operations_applied, 1);
+        assert!(row_exists());
+        assert!(index.contains(mid));
+
+        let replay = commit(&fix, txn_id).await;
+        assert_eq!(replay.txn_id, committed.txn_id);
+        assert_eq!(replay.operations_applied, committed.operations_applied);
+        assert_eq!(
+            replay.committed_at_unix_nanos,
+            committed.committed_at_unix_nanos
+        );
     })
 }
 
@@ -864,18 +966,15 @@ fn txn_extends_on_each_op_inside_window() {
     run_in_glommio(|| async {
         let fix = build_fixture();
         let txn = [140; 16];
-        // 1 s window. Without activity extension, two encodes spaced
-        // ~600 ms apart would push the second past the original
-        // deadline. With extension, every encode resets the clock.
+        // Each encode refreshes the one-second idle window.
         let _ = begin(&fix, txn, 1).await;
         let _ = encode(&fix, [141; 16], "a", Some(txn)).await;
-        glommio::timer::sleep(std::time::Duration::from_millis(600)).await;
+        fix.clock.advance(Duration::from_millis(600));
         let _ = encode(&fix, [142; 16], "b", Some(txn)).await;
-        glommio::timer::sleep(std::time::Duration::from_millis(600)).await;
+        fix.clock.advance(Duration::from_millis(600));
         let _ = encode(&fix, [143; 16], "c", Some(txn)).await;
-        glommio::timer::sleep(std::time::Duration::from_millis(600)).await;
-        // ~1.8 s total wall-clock since begin, but the last reset
-        // was ~600 ms ago — commit must still succeed.
+        fix.clock.advance(Duration::from_millis(600));
+        // The last activity was 600 ms ago, within the refreshed deadline.
         let resp = commit(&fix, txn).await;
         assert_eq!(resp.operations_applied, 3);
     })
@@ -888,8 +987,8 @@ fn txn_expires_after_idle_window() {
         let txn = [150; 16];
         let _ = begin(&fix, txn, 1).await;
         let _ = encode(&fix, [151; 16], "alive", Some(txn)).await;
-        // Sleep past the idle window with no activity.
-        glommio::timer::sleep(std::time::Duration::from_millis(1500)).await;
+        // Advance to the exact idle cutoff with no activity.
+        fix.clock.advance(Duration::from_secs(1));
         // Commit must report expired.
         let err = dispatch(
             RequestBody::TxnCommit(TxnCommitRequest { txn_id: txn }),
@@ -1456,5 +1555,92 @@ fn foreign_connection_cannot_commit_or_abort_txn() {
             .unwrap(),
         );
         assert_eq!(c.operations_applied, 1);
+    })
+}
+
+#[test]
+fn txn_dispatch_replay_retention_uses_monotonic_cutoff() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let committed_id = [201; 16];
+        let aborted_id = [202; 16];
+        let begun = begin(&fix, committed_id, 1).await;
+        assert_eq!(begun.started_at_unix_nanos, fix.clock.unix_nanos());
+        fix.clock.set_unix(0);
+        fix.clock.advance(Duration::from_nanos(999_999_999));
+        let committed = commit(&fix, committed_id).await;
+        assert_eq!(committed.committed_at_unix_nanos, 0);
+        let _ = begin(&fix, aborted_id, 1).await;
+        let aborted = abort(&fix, aborted_id).await;
+        fix.clock.set_unix(u64::MAX);
+        fix.clock.advance(Duration::from_nanos(29_999_999_999));
+        let replay = commit(&fix, committed_id).await;
+        assert_eq!(
+            replay.committed_at_unix_nanos,
+            committed.committed_at_unix_nanos
+        );
+        assert_eq!(replay.operations_applied, committed.operations_applied);
+        assert_eq!(
+            abort(&fix, aborted_id).await.operations_discarded,
+            aborted.operations_discarded
+        );
+        fix.clock.set_unix(1);
+        fix.clock.advance(Duration::from_nanos(1));
+        for request in [
+            RequestBody::TxnCommit(TxnCommitRequest {
+                txn_id: committed_id,
+            }),
+            RequestBody::TxnAbort(TxnAbortRequest { txn_id: aborted_id }),
+        ] {
+            assert!(matches!(
+                dispatch(request, brain_ops::RequestCaller::for_tests(), &fix.ctx).await,
+                Err(OpError::TxnNotFound)
+            ));
+        }
+    })
+}
+
+#[test]
+fn txn_idle_cutoff_is_independent_of_wall_clock() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let txn = [203; 16];
+        let _ = begin(&fix, txn, 1).await;
+        fix.clock.set_unix(u64::MAX);
+        fix.clock.advance(Duration::from_nanos(999_999_999));
+        let _ = encode(&fix, [204; 16], "refresh", Some(txn)).await;
+        fix.clock.set_unix(0);
+        fix.clock.advance(Duration::from_nanos(999_999_999));
+        let _ = encode(&fix, [205; 16], "refresh again", Some(txn)).await;
+        fix.clock.set_unix(u64::MAX);
+        fix.clock.advance(Duration::from_secs(1));
+        let err = dispatch(
+            RequestBody::TxnCommit(TxnCommitRequest { txn_id: txn }),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, OpError::TxnExpired));
+        fix.clock.advance(Duration::from_nanos(29_999_999_999));
+        assert!(matches!(
+            dispatch(
+                RequestBody::TxnCommit(TxnCommitRequest { txn_id: txn }),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx
+            )
+            .await,
+            Err(OpError::TxnExpired)
+        ));
+        fix.clock.advance(Duration::from_nanos(1));
+        assert!(matches!(
+            dispatch(
+                RequestBody::TxnCommit(TxnCommitRequest { txn_id: txn }),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx
+            )
+            .await,
+            Err(OpError::TxnNotFound)
+        ));
     })
 }

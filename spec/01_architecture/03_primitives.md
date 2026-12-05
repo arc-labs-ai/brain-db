@@ -23,7 +23,7 @@ The supporting operations:
 
 ## 1. ENCODE
 
-**Form:** `ENCODE(text, context, salience_hint?, request_id) → memory_id`
+**Form:** `ENCODE(text, session, salience_hint?, request_id) → memory_id`
 
 The agent commits a piece of content to memory.
 
@@ -31,17 +31,19 @@ The agent commits a piece of content to memory.
 
 1. Tokenizes the text and runs the embedding model to produce a 384-dim `f32` vector.
 2. L2-normalizes the vector (so cosine similarity is the same as dot product).
-3. Allocates a slot in the vector arena.
-4. Writes a WAL record (the durability barrier).
+3. Reserves a fresh `memory_id` from the shard's monotonic slot counter. Reserving writes nothing; an id whose write never commits is simply skipped.
+4. Writes a WAL record and group-commits it — the recoverability barrier.
 5. Inserts the vector into the HNSW index.
-6. Stores metadata (context, timestamp, initial salience, edges).
+6. Stores the memory row, its text, its vector and the idempotency stamp in one redb transaction, and commits — the acknowledgement barrier.
 7. Returns the `memory_id`.
+
+The vector's durable home is sealed redb; the arena carries slot metadata only. Boot and runtime HNSW rebuilds read redb ([`04_layers.md`](04_layers.md) §L5).
 
 ### 1.2 Idempotency
 
 The `request_id` is a client-supplied 16-byte identifier (UUIDv7 recommended) used for idempotency. Retrying an `ENCODE` with the same `request_id` is a no-op: the server returns the existing `memory_id` without re-encoding.
 
-The idempotency horizon is configurable (default: 5 minutes). Retries delayed beyond the horizon may be treated as new operations. See [08. Storage: Arena & WAL](../08_storage/00_purpose.md) §4.4.2 for the deduplication mechanism.
+The idempotency horizon is **24 hours**, and it is a constant rather than a knob — one window for every operation, substrate and typed-graph alike. The write path stamps that TTL on every row; what an operator can tune is `workers.idempotency_cleanup_interval_sec`, how often expired rows are swept, not how long a row is honoured. Retries delayed beyond the horizon may be treated as new operations. The record is durable: the idempotency row commits in the same transaction as the write it describes, so a restart between the two is unreachable and a replay after it still returns the original response. A small in-memory cache fronts the table to keep same-shard replays cheap; a miss there falls through to the durable row. Bulk eviction of expired rows is a background worker's job. See [08. Storage: Arena & WAL](../08_storage/00_purpose.md) §4.4.2 for the deduplication mechanism.
 
 ### 1.3 Salience hint
 
@@ -53,9 +55,9 @@ The optional `salience_hint` lets the agent signal importance. It's a number in 
 
 - Embedding inference: 5–10 ms (CPU), <1 ms (GPU, batched).
 - WAL append (group-committed): 0.05–0.5 ms.
-- Arena slot write: <0.001 ms.
+- Slot-id reservation: <0.001 ms (one atomic bump; no I/O).
 - HNSW insert: 0.1–1 ms (scales with `log(N)`).
-- Metadata write: 0.005–0.02 ms.
+- Metadata write: 0.005–0.02 ms — the memory row, its text and its vector, in one transaction.
 
 Total p50: ~12 ms (CPU), ~3 ms (GPU). p99: ~25 ms (CPU), ~8 ms (GPU). Embedding dominates; everything else is in the noise.
 
@@ -69,7 +71,7 @@ This is intentional: by concentrating mutations into one well-defined primitive,
 
 ## 2. RECALL
 
-**Form:** `RECALL(cue_text, context?, top_k, confidence?, age_bound?, filters?) → [(memory_id, content, score, metadata)]`
+**Form:** `RECALL(cue_text, session?, top_k, confidence?, age_bound?, filters?) → [(memory_id, content, score, metadata)]`
 
 The agent asks for memories relevant to a cue.
 
@@ -80,7 +82,7 @@ The agent asks for memories relevant to a cue.
    - **Retrieval** (default) — ANN + lexical + memory-edge graph fused via RRF.
    - **Schemaless** — fast vector-only similarity.
 3. Executes the strategy.
-4. Filters by context, age, kind, and other criteria.
+4. Filters by session, age, kind, and other criteria.
 5. Computes confidence scores.
 6. Returns the top-k results, ranked.
 7. Asynchronously updates salience for accessed memories (fire-and-forget).
@@ -105,15 +107,15 @@ For small `top_k` (≤ 10), Brain may emit all results in a single frame. Client
 
 ### 2.5 Latency
 
-Latency budget (CPU):
+Cost composition (CPU):
 
-- Embedding the cue: 5–10 ms (cache hit: <0.001 ms).
+- Embedding the cue — the dominant term, and the only one above a millisecond. A cue cache hit removes it outright (<0.001 ms).
 - Strategy selection: <0.001 ms.
 - HNSW search: 0.1–1 ms.
 - Filtering and ranking: 0.005–0.05 ms.
 - Response framing: 0.005–0.02 ms.
 
-Total p50: ~8 ms (CPU). p99: ~20 ms. Embedding remains the dominant cost; cue caches help significantly for repeated queries.
+No total is quoted here, because the dominant term does not carry across deployments: a single-text BGE-small pass is set by the host's CPU, by the cue's token count — attention is quadratic in it — and by the intra-op width the machine derives from `cores ÷ shards`, which is one thread per shard at the default shard count. The measured reference figures and the harness that produces them are in [`../07_embedding/02_inference_pipeline.md`](../07_embedding/02_inference_pipeline.md) §18–§19; every percentile named for this path elsewhere in the spec is a design target, not a measurement. The cue cache is the one lever that changes the composition rather than the constant.
 
 ### 2.6 Position in the architecture
 
@@ -236,22 +238,23 @@ The agent explicitly removes a memory.
 
 The `mode` parameter selects between two semantics:
 
-**Soft forget** — the slot is tombstoned: hidden from queries, eligible for reuse but recoverable until consolidation. The slot's `version` increments when reused, so old `memory_id` references won't accidentally point to the new occupant. Soft forget is the default.
+**Soft forget** — the memory is tombstoned: hidden from queries, but its content is kept and the forget stays reversible for a grace window (seven days by default). Reversing it is an admin-plane operation; it is refused only if the forget was hard or the window has closed. When the window closes, a reclamation worker deletes the memory for good. Soft forget is the default.
 
-**Hard forget** — the slot is overwritten with zeros, removed from the index, and the original content is unrecoverable. Used for compliance scenarios (GDPR right-to-erasure, removal of secrets accidentally encoded). Hard forget is destructive and cannot be undone.
+**Hard forget** — the text, the stored embedding and the derived graph are deleted at once, the memory's at-rest vector copy is zeroed, and an irreversibility flag goes on the row so no restore can resurrect it. Used for compliance scenarios (GDPR right-to-erasure, removal of secrets accidentally encoded). Hard forget is destructive and cannot be undone.
 
 ### 5.2 What Brain does
 
 For both modes:
 
-1. Validates that the `memory_id` exists and is owned by the requesting agent.
+1. Validates that the `memory_id` exists and is owned by the requesting agent. Ownership is checked inside the write transaction against the row's own space id, so a memory belonging to another tenant is indistinguishable from a missing one.
 2. Writes a `FORGET` record to the WAL.
-3. Removes the memory from the HNSW index.
-4. Marks (soft) or clears (hard) the slot in the arena.
-5. Updates metadata in redb.
-6. Acknowledges to the client.
+3. Tombstones the memory's node in the HNSW index, and drops its lexical-index and hypothetical-question rows.
+4. Stamps the tombstone on the memory row in redb, clears its active flag, removes its timeline-index entry, and evicts its deduplication fingerprint — all in one transaction.
+5. Acknowledges to the client.
 
-For hard forget, additional zeroing passes are performed on the arena slot to ensure the data is truly gone (not just removed from the active index).
+The slot itself is not reclaimed at this point: reclamation is a later, separate step that runs once the grace period passes.
+
+Hard forget adds the irreversibility and the purge. It sets a hard-forgotten flag on the row — which is what lets a restore refuse to resurrect the memory — and, in the same transaction, drops the memory's stored text, its derived-graph artifacts and its stored embedding. Once the write commits, a matching occupied arena slot is marked hard-forgotten under a version check. Replay applies the same flags; there is no arena embedding to zero.
 
 ### 5.3 Idempotency
 
@@ -259,11 +262,11 @@ Like `ENCODE`, `FORGET` carries a `request_id` for idempotent retry. Retrying `F
 
 ### 5.4 Edges and forgetting
 
-When a memory is forgotten, its outgoing edges are gone (they're owned by the source memory). Incoming edges (from other memories pointing to this one) are eagerly invalidated when the slot is reclaimed; until reclamation, edges to a tombstoned memory are filtered during traversal.
+When a memory is forgotten, its outgoing edges are gone (they're owned by the source memory). Edges to a tombstoned memory are filtered during traversal. Reclamation then deletes the edge-index rows adjacent to the memory — its outgoing entries and the incoming entries that name it as a target. Dangling entries in the other direction are left to the edge-scrub worker, so edge cleanup finishes asynchronously rather than at the instant of reclamation.
 
 ### 5.5 Decay vs FORGET
 
-`FORGET` is explicit, agent-initiated removal. There is also a *passive* form of forgetting — **decay** — handled by background workers without agent intervention. Decay lowers salience over time according to the Ebbinghaus forgetting curve; memories below a threshold are eligible for eviction during consolidation.
+`FORGET` is explicit, agent-initiated removal, and it is the **only** thing that removes a memory. There is also a *passive* form of forgetting — **decay** — handled by background workers without agent intervention. Decay lowers salience over time according to the Ebbinghaus forgetting curve, but it clamps at a floor and deletes nothing: a decayed memory stays queryable at the floor indefinitely. No threshold makes a memory eligible for removal, and consolidation never retires its sources.
 
 Decay is not a cognitive primitive — the agent doesn't trigger it — but it is part of Brain's behavior. Documented in [15. Background Workers](../15_background_workers/00_purpose.md).
 
@@ -280,7 +283,7 @@ These operations manage the client-server connection. They're not cognitive prim
 - **`HELLO`** (client → server) — first frame after TCP and TLS. Declares client identity, protocol version range, requested features.
 - **`WELCOME`** (server → client) — confirms the session, returns server identity, negotiated protocol version, session_id.
 - **`AUTH`** (client → server) — authentication credentials (token, mTLS, etc.).
-- **`AUTH_OK`** (server → client) — confirms auth, binds the session to an `agent_id`.
+- **`AUTH_OK`** (server → client) — confirms auth, binds the session to an `space_id`.
 - **`PING` / `PONG`** (bidirectional) — liveness check, RTT measurement, keepalive against load balancers.
 - **`BYE`** (bidirectional) — graceful close.
 
@@ -305,7 +308,7 @@ The agent registers interest in events matching a filter; Brain pushes notificat
 
 A subscription's filter can specify:
 
-- Contexts to include.
+- Sessions to include.
 - Memory kinds (Episodic / Semantic / Consolidated).
 - Similarity threshold to a reference memory.
 - Specific memory ids to include — the narrowest dimension, useful for watching a single write's derivation (see §7.1).
@@ -348,15 +351,17 @@ Transactions are local to a single shard. Cross-shard transactions are not suppo
 
 ## 9. Admin Operations
 
-A small set of operations for administrative use, typically invoked via a CLI tool rather than from the agent's hot path.
+A small set of operations for administrative use, never on the agent's hot path.
 
-- **`ADMIN_SNAPSHOT`** — take a consistent backup of one or more shards.
-- **`ADMIN_RESTORE`** — restore a shard from a snapshot.
-- **`ADMIN_STATS`** — current statistics: memory counts, salience distribution, throughput, etc.
-- **`ADMIN_INTEGRITY_CHECK`** — full or partial integrity verification.
-- **`ADMIN_MIGRATE_EMBEDDINGS`** — re-embed all memories with a new model.
+**Administration is a separate plane.** Operator actions use the HTTP admin listener. The retired substrate admin opcodes are reserved and return `BadOpcode` without closing the connection.
 
-These require elevated permissions (see [17. Observability](../17_observability/00_purpose.md) for the permission model). They are invoked over the same protocol as operations, just with different opcodes.
+The admin operations served on the wire are the merge-review trio — `ADMIN_LIST_MERGE_PROPOSALS` (`0x0170` / `0x01F0`), `ADMIN_APPROVE_MERGE` (`0x0171` / `0x01F1`) and `ADMIN_REJECT_MERGE` (`0x0172` / `0x01F2`) — and the pending-contradiction listing (`0x0178` / `0x01F8`). All four are admin-gated like the rest but answered inline. Each decides or reads a shard's own reconciliation state — the entity-ambiguity queue and the contradiction audit — rather than acting on the deployment, which is why they sit with the typed-graph opcodes and not behind the admin listener.
+
+The reason to split them off rather than gate them is that the two surfaces want different shapes. An agent's connection is long-lived, authenticated once, and carries cognitive operations; an operator's request is a one-shot, externally routable call that belongs behind whatever already fronts the deployment's operational endpoints. Keeping them on one socket would mean one authorization surface protecting two very different blast radii.
+
+The administrative surface covers snapshot and restore, index rebuilds, extraction backfill, worker control, configuration read and reload, audit query and export, API-key and space management, per-memory restore, shard listing and creation, and runtime diagnostics. The routes, their permission model, and the authorization boundary are specified in [17. Observability](../17_observability/00_purpose.md).
+
+Re-embedding every memory under a new model has no wire operation or HTTP admin route. The model-fingerprint machinery is described in [07. Embedding Layer](../07_embedding/00_purpose.md).
 
 ---
 
@@ -371,7 +376,7 @@ These require elevated permissions (see [17. Observability](../17_observability/
 | `FORGET` | Write | No | Yes | ~3 ms |
 | `SUBSCRIBE` | Read | Yes | No | ~1 ms (setup) |
 | `TXN_*` | Both | No | Yes (on commit) | ~5 ms |
-| `ADMIN_*` | Both | Varies | Varies | Varies |
+| `ADMIN_*` | — | — | — | Four typed-graph admin ops are served, admin-gated (`0x0170`–`0x0172`, `0x0178`; 04.09). The substrate admin opcodes are retired and return `BadOpcode` (04.03 §3). Operator actions use HTTP (`05.06`). |
 
 ---
 

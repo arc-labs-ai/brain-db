@@ -11,24 +11,26 @@
 //! alignment factor produces the expected multiplicative effect when
 //! the base set is meaningful).
 
+use brain_metadata::DeclScope;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use brain_core::{
-    EdgeKind, EdgeKindRef, Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId,
-    MemoryId, MemoryKind, NodeRef, PredicateId, SessionId, SpaceId, Statement, StatementId,
-    StatementKind, StatementObject, SubjectRef,
+    EdgeKind, EdgeKindRef, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
+    MemoryKind, NodeRef, Polarity, PredicateId, SessionId, SpaceId, Statement, StatementId,
+    StatementKind, StatementObject, SubjectRef, TrustTier, WriterChannel,
 };
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::IndexParams;
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_put, MentionWrite};
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::statement_create;
 use brain_metadata::tables::edge::{link, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
+use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::{MetadataDb, RowScope};
 use brain_planner::executor::analogical::{ANALOGICAL_FIT_MAX, ANALOGICAL_FIT_MIN};
+use brain_planner::executor::context::FixtureKeySources;
 use brain_planner::plan::path::{EvidenceResponseStep, ScoringStep, TraversalStep};
 use brain_planner::plan::reason::AggregationStep as ReasonAggregation;
 use brain_planner::{
@@ -50,16 +52,24 @@ fn test_scope() -> RowScope {
 /// its id.
 fn make_test_entity(metadata: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
-    let normalized = normalize_name(name);
-    let e = Entity::new_active(
+    let wtxn = metadata.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        metadata
+            .entity_keys()
+            .expect("the fixture attaches key sources"),
+        test_scope(),
         id,
         EntityType::PERSON_ID,
-        name.to_string(),
-        normalized,
-        1_700_000_000_000_000_000,
-    );
-    let wtxn = metadata.write_txn().unwrap();
-    entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        &MentionWrite::named(
+            FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            MemoryId::from(0u128),
+            1_700_000_000_000_000_000,
+            name,
+        ),
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -69,7 +79,7 @@ fn make_test_predicate(metadata: &MetadataDb, name: &str) -> PredicateId {
     let wtxn = metadata.write_txn().unwrap();
     let id = predicate_intern(
         &wtxn,
-        "test",
+        DeclScope::base("test"),
         name,
         Some(StatementKind::Fact),
         /* object: Entity */ 1,
@@ -100,6 +110,9 @@ fn make_test_statement(
         SubjectRef::Entity(subject),
         predicate,
         StatementObject::Entity(object),
+        Polarity::Affirmed,
+        TrustTier::Asserted,
+        WriterChannel::first_party(1),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),
@@ -108,6 +121,7 @@ fn make_test_statement(
     );
     let entry = EvidenceEntry::from_parts(
         evidence_memory,
+        brain_core::SourceGroup::from_group_id(1),
         0.9,
         1_700_000_000_000_000_000,
         ExtractorId::from(0),
@@ -164,11 +178,20 @@ impl TableDispatcher {
 }
 
 impl Dispatcher for TableDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok(self.table.get(text).copied().unwrap_or([0.0; VECTOR_DIM]))
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok(self.table.get(text).copied().unwrap_or([0.0; VECTOR_DIM])) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
@@ -191,6 +214,7 @@ struct NopWriter;
 impl WriterHandle for NopWriter {
     fn reserve_memory_id<'a>(
         &'a self,
+        _namespace: brain_core::NamespaceId,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<MemoryId, brain_planner::WriterError>> + 'a>,
     > {
@@ -232,8 +256,28 @@ fn build_fixture(
     dispatcher: TableDispatcher,
 ) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata = MetadataDb::open(&db_path).unwrap();
+    let shard_store: SharedMetadataDb =
+        Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
+
+    let (shared, hnsw_writer) = {
+        let idx = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        brain_index::SharedHnsw::from_index(idx)
+    };
+    let ctx = ExecutorContext::new(
+        Arc::new(dispatcher) as Arc<dyn Dispatcher>,
+        shared,
+        brain_planner::executor::context::NamespaceStores::new(
+            shard_store,
+            tempdir.path().to_path_buf(),
+        )
+        .with_key_sources(Arc::new(FixtureKeySources)),
+        Arc::new(NopWriter) as Arc<dyn WriterHandle>,
+    );
+
+    // The executors read the CALLER'S store, which is a different database from
+    // the shard store the registry lives in. Seeding the shard store would
+    // leave every executor reading an empty namespace.
+    let metadata = ctx.tenant_store().expect("tenant store");
 
     let space = SpaceId(Uuid::nil());
     let mut ids = Vec::with_capacity(n_memories);
@@ -251,6 +295,8 @@ fn build_fixture(
                 SessionId(7),
                 (i + 1) as u64,
                 1,
+                None,
+                brain_core::TrustTier::Observed,
                 MemoryKind::Episodic,
                 [0x11; 16],
                 0.5,
@@ -259,12 +305,19 @@ fn build_fixture(
             );
             mem_table.insert(id.to_be_bytes(), meta).unwrap();
         }
+        drop(mem_table);
 
-        let mut text_table = wtxn.open_table(TEXTS_TABLE).unwrap();
+        // Sealed against the rows written just above: these fixture memories
+        // name no subject, so the text goes under the space-level payload key
+        // (§3c) rather than in the clear.
         for (i, t) in texts {
-            text_table
-                .insert(ids[*i].to_be_bytes(), t.as_bytes())
-                .unwrap();
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &wtxn,
+                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                ids[*i],
+                t.as_bytes(),
+            )
+            .unwrap();
         }
 
         let mut edge_table = wtxn.open_table(EDGES_TABLE).unwrap();
@@ -290,19 +343,6 @@ fn build_fixture(
     }
     wtxn.commit().unwrap();
 
-    let (shared, hnsw_writer) = {
-        let idx = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
-        brain_index::SharedHnsw::from_index(idx)
-    };
-    let metadata: SharedMetadataDb = Arc::new(metadata);
-    let writer = Arc::new(NopWriter) as Arc<dyn WriterHandle>;
-    let ctx = ExecutorContext::new(
-        Arc::new(dispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
-        writer,
-    );
-
     Fixture {
         ctx,
         ids,
@@ -323,6 +363,7 @@ fn path_plan_capped(
     max_paths: usize,
 ) -> PathPlan {
     PathPlan {
+        session_scope: Default::default(),
         start: PlanState::ByMemoryId(start.into()),
         goal: PlanState::ByMemoryId(goal.into()),
         budget: PlanBudget {
@@ -351,6 +392,7 @@ fn path_plan_capped(
 
 fn reason_plan(observation_id: MemoryId, max_inferences: u32) -> ReasonPlan {
     ReasonPlan {
+        session_scope: Default::default(),
         observation: ObservationInput::ByMemoryId(observation_id.into()),
         depth: 2,
         confidence_threshold: 0.0,
@@ -997,13 +1039,31 @@ async fn reason_analogical_fit_bounded_nudge_favors_matching_predicate() {
     let edges = vec![(0, EdgeKind::Supports, 1), (0, EdgeKind::Supports, 2)];
     let fix = build_fixture(3, &[], &edges, dispatcher);
 
-    attach_statement(&fix.ctx.metadata, fix.ids[0], "Alice", "works_at", "Acme");
+    attach_statement(
+        &fix.ctx.tenant_store().expect("tenant store"),
+        fix.ids[0],
+        "Alice",
+        "works_at",
+        "Acme",
+    );
     // Same predicate as the observation — this is the "X works_at Acme"
     // / "Y works_at ?" analogy shape.
-    attach_statement(&fix.ctx.metadata, fix.ids[1], "Bob", "works_at", "Stripe");
+    attach_statement(
+        &fix.ctx.tenant_store().expect("tenant store"),
+        fix.ids[1],
+        "Bob",
+        "works_at",
+        "Stripe",
+    );
     // Different predicate — no structural axis to compare against, so
     // this item must stay exactly neutral.
-    attach_statement(&fix.ctx.metadata, fix.ids[2], "Carol", "lives_in", "Berlin");
+    attach_statement(
+        &fix.ctx.tenant_store().expect("tenant store"),
+        fix.ids[2],
+        "Carol",
+        "lives_in",
+        "Berlin",
+    );
 
     let plan = reason_plan(fix.ids[0], 16);
     let res = execute_reason(plan, &fix.ctx, true).await.unwrap();
@@ -1104,8 +1164,20 @@ async fn reason_analogical_fit_never_resurrects_a_floor_dropped_item() {
     let edges = vec![(0, EdgeKind::Supports, 1), (1, EdgeKind::Supports, 2)];
     let fix = build_fixture(3, &[], &edges, dispatcher);
 
-    attach_statement(&fix.ctx.metadata, fix.ids[0], "Alice", "works_at", "Acme");
-    attach_statement(&fix.ctx.metadata, fix.ids[2], "Dave", "works_at", "Globex");
+    attach_statement(
+        &fix.ctx.tenant_store().expect("tenant store"),
+        fix.ids[0],
+        "Alice",
+        "works_at",
+        "Acme",
+    );
+    attach_statement(
+        &fix.ctx.tenant_store().expect("tenant store"),
+        fix.ids[2],
+        "Dave",
+        "works_at",
+        "Globex",
+    );
 
     let mut plan = reason_plan(fix.ids[0], 16);
     plan.confidence_threshold = 0.4;
@@ -1150,8 +1222,20 @@ async fn reason_analogical_fit_retags_step_when_it_moves_confidence_materially()
     let edges = vec![(0, EdgeKind::Supports, 1), (0, EdgeKind::Contradicts, 3)];
     let fix = build_fixture(4, &[], &edges, dispatcher);
 
-    attach_statement(&fix.ctx.metadata, fix.ids[0], "Alice", "works_at", "Acme");
-    attach_statement(&fix.ctx.metadata, fix.ids[1], "Bob", "works_at", "Stripe");
+    attach_statement(
+        &fix.ctx.tenant_store().expect("tenant store"),
+        fix.ids[0],
+        "Alice",
+        "works_at",
+        "Acme",
+    );
+    attach_statement(
+        &fix.ctx.tenant_store().expect("tenant store"),
+        fix.ids[1],
+        "Bob",
+        "works_at",
+        "Stripe",
+    );
 
     let plan = reason_plan(fix.ids[0], 16);
     let res = execute_reason(plan, &fix.ctx, false).await.unwrap();

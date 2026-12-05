@@ -10,9 +10,24 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+pub(super) fn parse_snapshot_id(name: &str) -> Option<u64> {
+    if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    name.parse().ok()
+}
+
+pub(super) fn staging_dir(final_dir: &Path) -> PathBuf {
+    final_dir.with_extension("tmp")
+}
+
+pub(super) fn parse_staging_snapshot_id(name: &str) -> Option<u64> {
+    parse_snapshot_id(name.strip_suffix(".tmp")?)
+}
 
 /// Filename of the manifest inside a snapshot directory.
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -49,9 +64,33 @@ pub struct SnapshotManifest {
     /// Per-bundle-file size + BLAKE3 digest, keyed by path relative to
     /// the snapshot directory.
     pub files: BTreeMap<String, FileDigest>,
+    memory_graph_present: bool,
 }
 
 impl SnapshotManifest {
+    pub(super) fn new(
+        snapshot_lsn: u64,
+        checkpoint_id: u64,
+        shard_uuid: String,
+        taken_at_unix_nanos: u64,
+        files: BTreeMap<String, FileDigest>,
+        memory_graph_present: bool,
+    ) -> Self {
+        Self {
+            snapshot_lsn,
+            checkpoint_id,
+            shard_uuid,
+            taken_at_unix_nanos,
+            files,
+            memory_graph_present,
+        }
+    }
+
+    /// Whether the bundle contains a published memory HNSW graph.
+    pub fn memory_graph_present(&self) -> bool {
+        self.memory_graph_present
+    }
+
     /// Serialize to pretty JSON and write to `path`.
     ///
     /// # Errors
@@ -125,6 +164,7 @@ mod tests {
             shard_uuid: "ff".repeat(16),
             taken_at_unix_nanos: 1_700_000_000_000_000_000,
             files,
+            memory_graph_present: true,
         };
 
         m.write_to(&path).expect("write_to");

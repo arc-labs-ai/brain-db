@@ -16,21 +16,20 @@ tracing.workspace = true
 blake3.workspace = true
 crc32c.workspace = true
 parking_lot.workspace = true
-# Lock-free epoch publication for SharedHnsw's two-tier main/pending
-# model: reads against the published main HNSW never block on writes.
+# Lock-free publication for SharedHnsw's two-tier main/pending model:
+# reads against the published main HNSW never block on writes.
 arc-swap = { workspace = true }
-crossbeam-epoch = { workspace = true }
-# Phase 22.1 — lexical retrieval. tantivy provides the BM25
-# index used by the LexicalRetriever (§23/02) and laid out per
-# §26/01. Schema-version stamping uses serde_json on the
-# tantivy IndexMeta payload.
+flume = { workspace = true }
+# Lexical retrieval. tantivy provides the BM25 index used by the
+# LexicalRetriever, with a per-shard on-disk layout. Indexed-form
+# stamping uses serde_json on the tantivy IndexMeta payload.
 tantivy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# Phase 22.2 — brain-side analyzer (URL + code-ID preservation
-# + Porter English stemming + NFC normalization). Registered
-# under tantivy's `"default"` analyzer name so 22.1's schemas
-# pick it up without a schema-version bump.
+# Brain-side analyzer (URL + code-ID preservation + Porter English
+# stemming + NFC normalization). Registered under tantivy's `"default"`
+# analyzer name. The indexed-form stamp is derived from the analyzer's term
+# output, so adopting or changing an analyzer moves it automatically.
 regex = { workspace = true }
 rust-stemmers = { workspace = true }
 unicode-normalization = { workspace = true }
@@ -41,4 +40,12 @@ criterion.workspace = true
 
 [[bench]]
 name = "lexical_retrieve"
+harness = false
+
+[[bench]]
+name = "graph_walk"
+harness = false
+
+[[bench]]
+name = "erase_batch"
 harness = false

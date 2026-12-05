@@ -1,127 +1,135 @@
-//! `GET /v1/diagnostics/debug-snapshot?shard=N` — partial snapshot of
-//! per-shard runtime state.
-//!
-//! v1 populates:
-//! - `workers` from `scheduler_snapshot()`,
-//! - `pending_requests` from the shard's dispatch-queue depth
-//!   (`ShardHandle::queue_depth`), and
-//! - `in_memory_state_summary` from `hnsw_snapshot()` + `storage_stats()`.
-//!
-//! The remaining spec'd fields (`active_tasks`, `recent_errors`) are
-//! flagged in `deferred[]` — see the module doc for why.
+//! Per-shard operator diagnostics. Unavailable sources are represented by null.
 
-use std::fmt::Write as _;
+use std::future::Future;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_http::body::ResponseBody;
 use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
+use serde_json::json;
+use tokio::time::{timeout_at, Instant};
 use tracing::warn;
 
-use crate::admin::handlers::diagnostics::DEFERRED_FIELDS;
 use crate::admin::query;
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
+use crate::shard::ShardError;
+
+const COLLECTION_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub async fn debug_snapshot(
     req: Request<Incoming>,
     state: Arc<AdminState>,
 ) -> brain_http::Result<Response<ResponseBody>> {
-    let query_str = req.uri().query().unwrap_or("").to_owned();
-    let shard_id = match query::shard_required(&query_str) {
+    let query_str = req.uri().query().unwrap_or("");
+    let shard_id = match query::shard_required(query_str) {
         Ok(id) => id,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
     let Some(shard) = state.shards.get(shard_id) else {
-        return Ok(text_response(StatusCode::NOT_FOUND, "shard out of range\n"));
+        return Ok(error_response(
+            StatusCode::NOT_FOUND,
+            "shard out of range\n",
+        ));
     };
+
     let captured_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |duration| duration.as_secs());
+    let deadline = Instant::now() + COLLECTION_TIMEOUT;
+    let pending_requests = shard.queue_depth();
+    let active_tasks = shard.active_tasks();
+    let recent_errors = state.recent_errors(shard.shard_id());
 
-    let mut body = String::with_capacity(512);
-    write!(
-        &mut body,
-        "{{\"shard\":{shard_id},\"captured_at_unix\":{captured_at},\"partial\":true,\"deferred\":["
-    )
-    .expect("string write");
-    for (i, field) in DEFERRED_FIELDS.iter().enumerate() {
-        if i > 0 {
-            body.push(',');
+    let (derivation, hnsw, storage, workers) = tokio::join!(
+        collect(
+            shard_id,
+            "derivation_queue",
+            deadline,
+            shard.extraction_backlog()
+        ),
+        collect(shard_id, "hnsw", deadline, shard.hnsw_snapshot()),
+        collect(shard_id, "storage", deadline, shard.storage_stats()),
+        collect(shard_id, "workers", deadline, shard.scheduler_snapshot()),
+    );
+
+    let derivation_queue = derivation
+        .flatten()
+        .filter(|backlog| backlog.is_complete())
+        .map(|backlog| {
+            json!({
+                "depth": backlog.depth,
+                "oldest_age_seconds": backlog.oldest_age_secs,
+            })
+        });
+    let in_memory_state_summary = hnsw.zip(storage).map(|(hnsw, storage)| {
+        json!({
+            "hnsw": {
+                "node_count": hnsw.node_count,
+                "tombstone_count": hnsw.tombstone_count,
+            },
+            "arena": {
+                "capacity_bytes": storage.arena_capacity_bytes,
+                "used_bytes": storage.arena_used_bytes,
+                "slots_used": storage.arena_slots_used,
+                "slots_free": storage.arena_slots_free,
+            },
+            "wal": {
+                "size_bytes": storage.wal_size_bytes,
+                "segments": storage.wal_segments,
+            },
+            "metadata": { "size_bytes": storage.metadata_size_bytes },
+        })
+    });
+    let workers = workers.map(|mut snapshots| {
+        snapshots.sort_by_key(|(name, _, _)| *name);
+        snapshots
+            .into_iter()
+            .map(|(name, _, snapshot)| {
+                json!({
+                    "name": name,
+                    "cycles": snapshot.cycles_total,
+                    "processed": snapshot.processed_total,
+                    "errors": snapshot.errors_total,
+                    "last_run_unix": snapshot.last_run_unix_secs,
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let partial = derivation_queue.is_none()
+        || in_memory_state_summary.is_none()
+        || workers.is_none()
+        || recent_errors.is_none();
+    let body = json!({
+        "shard": shard_id,
+        "captured_at_unix": captured_at,
+        "partial": partial,
+        "pending_requests": pending_requests,
+        "active_tasks": active_tasks,
+        "derivation_queue": derivation_queue,
+        "in_memory_state_summary": in_memory_state_summary,
+        "workers": workers,
+        "recent_errors": recent_errors,
+    });
+    Ok(json_response(StatusCode::OK, format!("{body}\n")))
+}
+
+async fn collect<T>(
+    shard_id: usize,
+    source: &'static str,
+    deadline: Instant,
+    read: impl Future<Output = Result<T, ShardError>>,
+) -> Option<T> {
+    match timeout_at(deadline, read).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(error)) => {
+            warn!(shard_id, source, error = %error, "debug snapshot read failed");
+            None
         }
-        write!(&mut body, "\"{field}\"").expect("string write");
+        Err(_) => {
+            warn!(shard_id, source, "debug snapshot read timed out");
+            None
+        }
     }
-    body.push(']');
-
-    // pending_requests: dispatch-queue depth (requests queued on the
-    // shard's request channel, not yet drained by the executor).
-    write!(&mut body, ",\"pending_requests\":{}", shard.queue_depth()).expect("string write");
-
-    // in_memory_state_summary: HNSW node/tombstone counts + arena / WAL /
-    // metadata footprint. Both reads round-trip through the executor; on
-    // failure (shard disconnected mid-scrape) we emit `null` and warn,
-    // rather than fail the whole snapshot.
-    body.push_str(",\"in_memory_state_summary\":");
-    let hnsw = shard.hnsw_snapshot().await;
-    let storage = shard.storage_stats().await;
-    match (hnsw, storage) {
-        (Ok(h), Ok(s)) => {
-            write!(
-                &mut body,
-                "{{\"hnsw\":{{\"node_count\":{hn},\"tombstone_count\":{ht}}},\
-                 \"arena\":{{\"capacity_bytes\":{ac},\"used_bytes\":{au},\
-                 \"slots_used\":{asu},\"slots_free\":{asf}}},\
-                 \"wal\":{{\"size_bytes\":{ws},\"segments\":{wg}}},\
-                 \"metadata\":{{\"size_bytes\":{ms}}}}}",
-                hn = h.node_count,
-                ht = h.tombstone_count,
-                ac = s.arena_capacity_bytes,
-                au = s.arena_used_bytes,
-                asu = s.arena_slots_used,
-                asf = s.arena_slots_free,
-                ws = s.wal_size_bytes,
-                wg = s.wal_segments,
-                ms = s.metadata_size_bytes,
-            )
-            .expect("string write");
-        }
-        (hnsw_res, storage_res) => {
-            if let Err(e) = hnsw_res {
-                warn!(shard = shard_id, error = %e, "hnsw_snapshot failed");
-            }
-            if let Err(e) = storage_res {
-                warn!(shard = shard_id, error = %e, "storage_stats failed");
-            }
-            body.push_str("null");
-        }
-    }
-
-    body.push_str(",\"workers\":[");
-
-    match shard.scheduler_snapshot().await {
-        Ok(mut snaps) => {
-            snaps.sort_by_key(|(name, _, _)| *name);
-            for (i, (name, _kind, snap)) in snaps.iter().enumerate() {
-                if i > 0 {
-                    body.push(',');
-                }
-                write!(
-                    &mut body,
-                    "{{\"name\":\"{name}\",\"cycles\":{c},\"processed\":{p},\"errors\":{e},\"last_run_unix\":{lr}}}",
-                    c = snap.cycles_total,
-                    p = snap.processed_total,
-                    e = snap.errors_total,
-                    lr = snap.last_run_unix_secs,
-                )
-                .expect("string write");
-            }
-        }
-        Err(e) => {
-            warn!(shard = shard_id, error = %e, "scheduler_snapshot failed");
-        }
-    }
-    body.push_str("]}\n");
-    Ok(json_response(StatusCode::OK, body))
 }

@@ -1,6 +1,8 @@
 # 18. Failure Modes + Recovery
 
-> **TL;DR.** What can go wrong and how Brain handles it. Crash recovery replays the WAL deterministically. CRCs on every WAL record and arena slot catch corruption; mismatches halt rather than return wrong data. Soft failures self-recover, hard failures follow documented runbooks, catastrophic failures use snapshots and external backups. Priority order: data integrity > durability > availability > performance. RPO is zero for committed writes; RTO is 1-30 minutes per shard. Chaos tests exercise kill-during-operation scenarios.
+> **TL;DR.** What can go wrong and how Brain handles it. Crash recovery replays the WAL deterministically. Every WAL record's CRC is verified on decode and the arena file's header CRC on open; a mismatch refuses rather than returning wrong data. **The arena's per-slot CRC is written but never checked** — `Slot::is_valid` has no production call site, so a corrupt slot is served (§2 of [`03_corruption_recovery.md`](03_corruption_recovery.md)) — and redb's own rkyv validation **panics** rather than returning an error. Soft failures self-recover, hard failures follow documented procedures, catastrophic failures use snapshots and external backups. Priority order: data integrity > durability > availability > performance. RPO is zero for committed writes; the RTO figures are **targets**, not measured recovery times. Rust integration tests exercise kill-during-operation, torn-write and bit-flip scenarios.
+>
+> **Brain is a single node.** Clustering, replication, follower promotion and cross-node failover are **not shipped and not planned**, so every recovery path here is a single-machine path, and redundancy is the operator's: snapshots shipped off-site, and a second machine that restores them.
 
 ## Status
 
@@ -40,7 +42,7 @@ This spec consolidates the cross-cutting failure-mode story.
 Brain's failure model:
 
 - **Soft failures** (transient, self-recovering): network blips, brief overload, transient I/O errors. Brain handles automatically; operations complete.
-- **Hard failures** (require intervention): crashes, corruption, hardware failure. Recovery procedures restore the system.
+- **Hard failures** (require intervention): crashes, corruption, hardware failure. Recovery procedures restore the system. A crash is the one Brain handles without an operator, because a supervisor restarts the process and WAL replay runs at startup; corruption and hardware failure are not.
 - **Catastrophic failures** (data loss possible): multiple concurrent failures, attacker corruption. DR procedures mitigate.
 
 ## 2. The "no silent corruption" principle
@@ -75,28 +77,28 @@ Operators should never face "Brain is broken; Brain does not know what to do".
 
 ## 5. The "failure budget" framing
 
-Even with strong design, failures happen. The question is the rate:
+Even with strong design, failures happen. The question is the rate, and these are order-of-magnitude expectations rather than observed rates — Brain has no deployment history to draw them from:
 
-- Crash recovery: maybe once per month per node (~1 in 10⁷ requests).
-- Corruption: very rare (<1 in 10⁹ requests).
-- Catastrophic: extremely rare (per-deployment, not per-request).
+- Crash recovery: on the order of once a month per node.
+- Corruption: rarer by orders of magnitude, and dominated by the hardware rather than by Brain.
+- Catastrophic: per-deployment, not per-request.
 
-Brain is designed so that the rare events are recoverable.
+What the design commits to is not a rate but recoverability: each of the three has a procedure in this chapter.
 
 ## 6. The "RPO" and "RTO"
 
 For DR:
 
-- **RPO (Recovery Point Objective)**: how much data can be lost? Brain's design: zero data loss for committed writes (WAL is durable).
-- **RTO (Recovery Time Objective)**: how fast can recovery complete? Per-shard: 1-5 minutes for small shards; 10-30 minutes for large.
+- **RPO (Recovery Point Objective)**: how much data can be lost? Brain's design: zero data loss for committed writes. The WAL is durable, and the per-shard durable watermark — a contiguous committed prefix, never a maximum — is what keeps recovery from skipping a record whose metadata commit had not yet run.
+- **RTO (Recovery Time Objective)**: how fast can recovery complete? Per-shard target: 1-5 minutes for small shards, 10-30 minutes for large. These are targets; no recovery has been timed on reference hardware.
 
-For deployments with strict RTO/RPO, snapshots and standby nodes reduce both.
+An HNSW snapshot shortens the index-rebuild part of startup, which is the part that scales with memory count. There is no standby-node mechanism to shorten the rest: a second machine helps only as a place to restore a shipped snapshot, and bringing it into service is a traffic switch the operator performs, not a failover Brain performs.
 
 ## 7. The classification
 
 The failure modes are classified along axes:
 
-- **Locality**: single shard / multi-shard / cluster-wide.
+- **Locality**: single shard / multi-shard / whole process. There is no cluster-wide tier — the process is the outermost boundary.
 - **Recoverability**: automatic / operator-assisted / DR.
 - **Data impact**: none / transient / lost (within recovery window) / lost permanent.
 - **Detection**: automatic / by metrics / by user impact.
@@ -106,7 +108,7 @@ The failure modes are classified along axes:
 When something goes wrong, Brain:
 
 - Detects (via invariants, error codes).
-- Logs the issue (structured, with context).
+- Logs the issue (structured, with session).
 - Acts within its capability (auto-recover, fail-fast).
 - Surfaces to operators (metrics, alerts).
 
@@ -115,8 +117,8 @@ When something goes wrong, Brain:
 When something goes wrong, the operator:
 
 - Identifies the issue (alerts, logs, dashboards).
-- Follows the runbook (where one exists).
-- Escalates if outside runbook scope.
+- Follows the procedure for that failure, where this chapter gives one.
+- Escalates where this chapter gives no procedure.
 - Investigates root cause after recovery.
 
 ## 10. The "failures Brain does not recover from"
@@ -157,10 +159,10 @@ Brain's design isn't perfect; post-mortems improve it. Brain's audit logs and me
 Before production:
 
 - Simulate failures in staging.
-- Practice recovery procedures.
-- Validate runbooks.
+- Practice the recovery procedures in this chapter.
+- Validate them against your own deployment.
 
-Brain ships with chaos-testing tools (see [`07_chaos_testing.md`](07_chaos_testing.md)) for this.
+Brain ships chaos **tests**, not a chaos tool: a set of Rust integration tests that kill, truncate, bit-flip and fault-inject against real on-disk state inside the ordinary `cargo test` sweep. There is no harness that drives load against a running node and injects failures into it. [`07_chaos_testing.md`](07_chaos_testing.md) lists what each test covers and what is uncovered.
 
 ## 14. The "blast radius" awareness
 
@@ -179,7 +181,7 @@ Worst-case failures combine multiple events:
 - Disk failure + recent backup not yet replicated → data loss.
 - Crash during recovery + corruption → recovery failure.
 
-Brain's design handles single failures well. Cumulative failures are where careful operations matter (frequent backups, redundant replication, etc.).
+Brain's design handles single failures well. Cumulative failures are where careful operations matter — frequent snapshots, more than one off-site destination, and verified restores. Replication is not among the options: Brain does not provide it.
 
 ## 16. The reliability engineering process
 
@@ -188,7 +190,7 @@ Reliability isn't just spec'd; it's engineered:
 - Code review focuses on failure-handling.
 - Tests include failure injection.
 - Observability surfaces failures quickly.
-- Runbooks are exercised (game days).
+- Recovery procedures are exercised in staging.
 
 This document is part of that process.
 

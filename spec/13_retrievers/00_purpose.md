@@ -1,6 +1,6 @@
 # 13. Retrievers
 
-> **TL;DR.** Three retrievers — Semantic (HNSW over memory/statement embeddings), Lexical (tantivy BM25), Graph (entity-joined traversal) — run in parallel and produce ranked lists. Reciprocal Rank Fusion with `k=60` and per-retriever weights merges them into a single ranking. A filter chain (type, time, confidence, tombstone) trims the result. The query router classifies each query and picks which lanes to run; defaults to Semantic + Lexical for ambiguous text-only queries.
+> **TL;DR.** Three retrievers — Semantic (HNSW over memory/statement embeddings), Lexical (tantivy BM25), Graph (entity-joined traversal) — run in parallel and produce ranked lists. Reciprocal Rank Fusion with per-retriever weights and an adaptive smoothing constant merges them into a single ranking. A filter chain (type, time, confidence, tombstone) trims the result. The query router classifies each query and picks which lanes to run; defaults to Semantic + Lexical for ambiguous text-only queries.
 
 ## Status
 
@@ -14,7 +14,9 @@
 
 ## What this spec defines
 
-The retrieval surface activated when a schema is declared. Three retrievers (semantic, lexical, graph) run in parallel; their ranked outputs are fused with weighted Reciprocal Rank Fusion (RRF, k=60). A cross-encoder reranker (bge-reranker-base) then reorders the top-K — always-on whenever the model is loaded, gated only by the deploy-time `config.rerank.enabled` switch, with no per-request flag. A rule-based query router decides per-query which retrievers to invoke and with what weights.
+The retrieval surface. It is wired on every shard from byte zero — declaring a schema does not activate it, and does not change the fan-out, fusion or filter chain; it only widens the predicate vocabulary writes may use. Three retrievers (semantic, lexical, graph) run in parallel; their ranked outputs are fused with weighted Reciprocal Rank Fusion, whose smoothing constant `k` is chosen from the candidate-pool size rather than fixed (see [`01_rrf_fusion.md`](01_rrf_fusion.md)).
+
+**There is no reranker in this release.** The `[rerank] enabled` switch exists and defaults to `false`, but no cross-encoder model ships: the image carries the embedding model and the NER model and nothing else. Setting `enabled = true` without a cross-encoder on disk is a **fatal boot error** — the shard refuses to start rather than fall back to RRF behind the operator's back. So reranking is not merely disabled; there is nothing to enable. There is no per-request flag either. A rule-based query router decides per-query which retrievers to invoke and with what weights.
 
 `RECALL` — Brain's sole client read verb — runs this engine on every request. It
 does not return the raw fused ranking; it shapes the fused-and-filtered pool into
@@ -45,7 +47,7 @@ The typed-graph retrieval surface is a multi-retriever architecture. Three retri
                                  ▼
                    ┌─────────────────────────────────────┐
                    │       RRF Fusion                    │
-                   │  k=60, weighted per-retriever       │
+                   │  adaptive k, weighted per-retriever │
                    └──────────────┬──────────────────────┘
                                   │
                                   ▼
@@ -85,7 +87,7 @@ struct RankedItem<I, S> {
 }
 ```
 
-All retrievers produce items with ranks. Scores are retriever-internal (cosine for semantic, BM25 for lexical, graph proximity for graph) and are not directly comparable across retrievers — fusion uses rank, not score.
+All retrievers produce items with ranks. Scores are retriever-internal (cosine for semantic, BM25 for lexical, graph proximity for graph) and are not directly comparable across retrievers — the shipped fusion method uses rank, not score. Two score-aware fusion methods exist behind a deploy-time switch and do read the magnitudes, after per-query normalization; see [`./01_rrf_fusion.md`](./01_rrf_fusion.md) §"Score-aware fusion methods".
 
 ## SemanticRetriever
 
@@ -106,7 +108,7 @@ Returns: ranked items with cosine scores.
 Uses tantivy for BM25.
 
 Two indexes:
-- **Memory text index**: every memory's text is indexed. Fields: `text`, `agent_id`, `kind`, `created_at`.
+- **Memory text index**: every memory's text is indexed. Fields: `text`, `space_id`, `kind`, `created_at`.
 - **Statement text index**: statements' textual representation indexed (predicate + object value + subject canonical_name). Fields: `predicate`, `object_text`, `subject_name`, `kind`.
 
 BM25 parameters: `k1 = 1.2`, `b = 0.75` (tantivy defaults; configurable).
@@ -136,10 +138,14 @@ Three modes:
 
 3. **Subgraph**: entity → entire k-hop neighborhood. Returns set of entities, relations, statements.
 
-Configuration:
-- max_depth (default 3, capped at 5).
+Configuration (`crates/brain-index/src/graph_retriever.rs:12-24,156-165`):
+- max_depth (default 3, hard cap 5).
+- max_branching (default 200, per-node child cap).
+- top_k (default 64).
 - direction (outgoing, incoming, both).
 - relation_type_filter (optional whitelist).
+
+The deeper `RELATION_TRAVERSE` op is a separate mechanism with its own, wider bounds (default branching 1 000, cap 10 000) — see [`./06_post_processing.md`](./06_post_processing.md) §"Traversal".
 
 Performance: 1-2 hops are fast (O(log N) per hop). 3+ hops can be expensive if branching factor is high; the planner caps result count and depth.
 
@@ -182,7 +188,7 @@ The router (§13/05) classifies and picks. Defaults to Semantic + Lexical for am
 ## Failure modes
 
 - **Empty corpus for a retriever**: returns empty list. Fusion degrades gracefully.
-- **Retriever times out**: cancelled, returns partial or empty. Fusion proceeds with what arrived. Operator sees a metric.
+- **Retriever exceeds its budget**: the budget is a **soft** deadline, not a cancellation. The lane is recorded as `Timeout` and a warning is emitted, but in-flight work is not killed and a late result still flows through fusion (`crates/brain-planner/src/retrieval/planner/logic.rs:55-65`). The planned budget is 1 s per retriever, chosen so the semantic lane's embed step fits inside it; the per-retriever config defaults are 50 ms and the plan overrides them.
 - **Index out of date**: results may miss recent writes. The worker pipeline keeps indexes within seconds of writes. Eventual consistency is acceptable.
 - **All retrievers empty**: query returns empty. The router can suggest "did you mean..." based on related entities.
 

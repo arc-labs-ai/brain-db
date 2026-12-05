@@ -20,15 +20,19 @@ Checkpointing bounds recovery time. After a checkpoint, recovery can skip everyt
 A checkpoint is a record in the metadata store:
 
 ```rust
-struct Checkpoint {
-    checkpoint_id: u64,                  // Monotonic counter
-    durable_lsn: u64,                    // All records up to and including this LSN are durable in arena+metadata
-    arena_capacity_at_checkpoint: u64,
-    metadata_version_at_checkpoint: u64,
-    started_at: u64,                     // unix nanoseconds
-    completed_at: u64,
+pub struct CheckpointMeta {
+    pub checkpoint_id: u64,                   // monotonic counter
+    pub durable_lsn: u64,                     // highest contiguous prefix accounted for in metadata
+    pub arena_capacity_at_checkpoint: u64,
+    pub metadata_version_at_checkpoint: u64,
+    pub started_at_unix_nanos: u64,
+    pub completed_at_unix_nanos: u64,
 }
 ```
+
+`durable_lsn` is the shard's published durable watermark, clamped to the WAL tail sampled at `CHECKPOINT_BEGIN`. It is *not* the WAL-appended tail. The watermark only advances past a record once that record's redb transaction has committed, so everything at or below `durable_lsn` is genuinely reflected in metadata and recovery may skip it; a record that is WAL-durable but not yet committed sits strictly above and is replayed.
+
+The clamp is there because the watermark is read after `CHECKPOINT_BEGIN`: the watermark is always ≤ the true WAL tail, but a commit concurrent with the checkpoint could push it past the tail that was sampled, and `min` keeps the checkpoint consistent with the WAL bundled alongside it.
 
 The metadata store has a singleton table holding the most recent checkpoint:
 
@@ -42,45 +46,134 @@ Multiple checkpoints can exist; Brain keeps the most recent one as the recovery 
 
 ## 3. The checkpoint procedure
 
-A checkpoint is initiated by the checkpoint worker (a background task):
+A checkpoint is initiated by the snapshot worker, as the opening of a snapshot
+(`crates/brain-server/src/shard/adapters.rs:549`). §4 says why there is no
+separate checkpoint worker to initiate one.
 
-1. **Begin.** Write a `CHECKPOINT_BEGIN` WAL record. Note the current LSN as `target_lsn`.
-2. **Drain.** Wait for all in-flight writes to complete. Brain stops accepting new writes briefly (or buffers them in a "pending" queue).
-3. **Sync arena.** Issue `msync(MS_SYNC)` on the arena. This ensures all dirty pages are written back.
-4. **Sync metadata.** redb's flush-on-commit means metadata is durable record-by-record; the checkpoint just verifies the redb log is fully synced.
-5. **Sync HNSW state.** The HNSW index is in-memory; "syncing" means dumping a serialized form of it to a checkpoint file. Optional; if not done, recovery rebuilds from arena + metadata.
-6. **End.** Write a `CHECKPOINT_END` WAL record with `durable_lsn = target_lsn`. Update the checkpoint table in the metadata store.
-7. **Resume.** Resume accepting normal writes.
+1. **Begin.** Write a `CHECKPOINT_BEGIN` WAL record. Sample the WAL tail (`next_lsn - 1`) as `target_lsn_hint`.
+2. **Sync arena.** Issue `msync(MS_SYNC)` on the arena. This ensures all dirty pages are written back. The arena borrow is held only across this synchronous call, never across an await.
+3. **Read the watermark.** `durable_lsn = min(published_watermark, target_lsn_hint)`.
+4. **End.** Write a `CHECKPOINT_END` WAL record carrying `durable_lsn` and the arena capacity observed at step 2. Recovery picks the new checkpoint up via `apply(CheckpointEnd)` rather than having it pushed at runtime, which avoids a window in which the sink and the WAL disagree.
 
-Steps 2–6 are typically completed in tens of milliseconds — fast enough that operators don't notice the brief drain.
+A Reclaim LSN remains outstanding until the shared primary teardown and the
+separate aid-cache cleanup both succeed. A cancelled submit or failed apply
+MUST NOT abandon a durable Reclaim reservation. Later commits cannot move the
+checkpoint across that gap; restart/replay completes the decision. A snapshot
+with a lower watermark remains valid, but recovery must replay that tail.
+
+Metadata needs no separate sync step: redb flushes on commit, so every write that the watermark counts is already durable in the metadata file.
+
+The HNSW index is in-memory and is not dumped as part of this sequence — the `CHECKPOINT_BEGIN`/`CHECKPOINT_END` pair carries no index step at all. The dump happens after `CHECKPOINT_END`, as part of the same snapshot bundle; see [09.06 Index Persistence & Recovery](../09_indexing/06_persistence.md).
+
+## 3a. Checkpoints do not pause writes
+
+There is no drain and no write stall. The shard keeps accepting and committing writes throughout the sequence above.
+
+The watermark is what makes a drain unnecessary. A write whose records are in the WAL but whose redb commit has not run sits strictly above the published frontier, so step 3 does not claim it and recovery replays it. A write that commits concurrently with the checkpoint either lands below the clamp (and is claimed, correctly, because it committed) or above it (and is replayed). Both outcomes are consistent with the WAL bundled alongside.
+
+A drain would buy nothing the watermark does not already guarantee, and would cost a stall on every checkpoint.
+
+If step 2 fails, `CHECKPOINT_END` is not written. The next recovery sees a `CHECKPOINT_BEGIN` with no matching `END` and ignores it; the previous checkpoint stays the recovery target.
 
 ## 4. Checkpoint frequency
 
-The checkpoint worker runs on a schedule:
+There is no checkpoint worker and no checkpoint-only cadence. The
+`CHECKPOINT_BEGIN` → arena `msync` → `CHECKPOINT_END` sequence of §3 runs only
+as the opening of a snapshot, inlined in the snapshot path
+(`crates/brain-server/src/shard/adapters.rs:563`, `:586`, `:620`, with the
+snapshot bundle laid out from `:638`). A checkpoint therefore happens exactly
+when a snapshot happens, and the snapshot worker's cadence is the whole of the
+answer.
 
-- **Time-based:** every 10 minutes by default.
-- **Size-based:** after 1 GiB of new WAL has been written.
+Three things take a snapshot, and so three things write a checkpoint:
 
-Whichever comes first triggers a checkpoint. These intervals are configurable.
+- **The snapshot worker, on its configured cadence.** The worker adopts
+  `WorkerKind::Snapshot`'s defaults at construction
+  (`crates/brain-workers/src/workers/snapshot.rs:177`), and the scheduler loop
+  reads the interval **once** when the loop starts and sleeps on it
+  (`crates/brain-workers/src/scheduler.rs:377`, `:462`). The worker skips its
+  first tick (`snapshot.rs:211`), so a shard's first checkpoint lands one
+  interval after spawn rather than at spawn. A cycle whose vector index is
+  empty returns without checkpointing (`snapshot.rs:235`), so a shard that has
+  never taken an encode never writes a checkpoint record at all.
+- **Graceful shutdown**, once, after the worker scheduler has drained and
+  under the same non-empty-index condition
+  (`crates/brain-server/src/shard/mod.rs:5237`). This is the fast-restart path
+  of §11.
+- **An operator**, on demand, through `POST /v1/snapshots?shard=N`
+  (`crates/brain-server/src/admin/handlers/snapshot/create.rs:21`) and the
+  shard request it dispatches (`crates/brain-server/src/shard/mod.rs:1395`,
+  `:4809`). The manual path does not apply the empty-index condition.
 
-The trade-off:
+### The cadence is configurable, and the shipped files set it to an hour
+
+`[workers] snapshot_interval_sec` reaches the worker. The path:
+
+1. The key is parsed as an optional override
+   (`crates/brain-server/src/config/mod.rs:587`) and, when set, validated as
+   non-zero at boot.
+2. `WorkersConfig::maintenance_worker_configs` resolves it against
+   `WorkerKind::Snapshot`'s built-in default of 3600 s
+   (`crates/brain-workers/src/config.rs:186`) and returns it as one of eleven
+   `(kind, config)` pairs (`crates/brain-server/src/config/mod.rs:658`,
+   `:692`).
+3. Production ferries that array into the shard's spawn config
+   (`crates/brain-server/src/lib.rs:762`).
+4. Registration applies it: the `register_tuned!` macro reads the kind off the
+   worker instance, finds the matching pair, and calls `with_config`
+   (`crates/brain-server/src/shard/mod.rs:2723`, `:2750`). Reading the kind
+   from the instance rather than from the call site is what stops a cadence
+   being paired with the wrong worker.
+
+The shipped configuration files both set `snapshot_interval_sec = 3600`
+(`config/dev.toml:106`, `config/docker.toml:155`), which is also the built-in
+default — so a shipped deployment checkpoints hourly, and it does so *because
+the file says so*.
+
+There is no `[workers.snapshot]` sub-section; the single key is the whole
+surface. The scheduler reads a worker's interval once when its loop starts, so
+a change takes effect at the next **restart**, not live: the admin surface
+offers pause, resume and run-now, and nothing that rewrites a cadence
+(`crates/brain-workers/src/scheduler.rs:185`, `:197`, `:214`). To shorten the
+window without a restart, drive `POST /v1/snapshots` on a schedule of your own.
+
+### No size trigger
+
+Nothing counts bytes. Neither the worker cycle nor the checkpoint-and-bundle
+sequence it drives consults WAL size, segment count or arena growth. A
+checkpoint is a function of elapsed time, of shutdown, or of an operator, and
+of nothing else. WAL volume is the reason a checkpoint matters — §6 — but it is
+not an input to when one is taken.
+
+### The trade-off
 
 - **Frequent checkpoints:** low recovery time, more checkpoint overhead.
 - **Infrequent checkpoints:** high recovery time on crash, low overhead.
 
-10 min / 1 GiB is conservative — recovery from such a checkpoint should take under a minute. For latency-critical deployments, more frequent checkpoints reduce worst-case recovery time.
+The interval is the replay tail a crash exposes, and the restart cost scales
+with whatever that interval accumulated. The snapshot bundle holds the cost
+down in practice, because the vector graph loads from its dump instead of
+rebuilding (see
+[09.06 Index Persistence & Recovery](../09_indexing/06_persistence.md)), but
+the WAL written since the last checkpoint is replayed regardless.
+
+Shortening it is not free: a checkpoint is the opening of a **snapshot**, so a
+shorter interval means more bundles — more reflinks or full copies, more BLAKE3
+hashing of the arena and metadata files, and more disk for every bundle kept
+(§9, [`06_snapshots.md`](06_snapshots.md) §8). There is no way to checkpoint
+more often without snapshotting more often.
 
 ## 5. Concurrency during checkpoint
 
-Brain aims for checkpoints to be non-blocking:
+Checkpoints are non-blocking:
 
-- The drain in step 2 waits for in-flight writes to complete (a few hundred microseconds typically).
-- New writes after the drain are buffered briefly (during steps 3–6).
-- The buffered writes are appended to the WAL after the checkpoint completes, with LSNs starting from `target_lsn + 1`.
+- Writes in flight at `CHECKPOINT_BEGIN` keep running; nothing waits for them.
+- Writes arriving during the sequence are appended and committed normally.
+- Whether a given write is covered by this checkpoint is decided by the watermark at step 3, not by when it arrived.
 
-Total stall time: typically 10–50 ms. For workloads that can tolerate a brief pause, this is fine. For workloads that can't, Brain offers a "non-blocking checkpoint" mode (more complex; uses snapshot semantics).
+The checkpoint's own two records compete for the group-commit window like any other append, and the arena `msync` is a synchronous call that holds the shard's core for its duration — so the shard is not *idle* during a checkpoint, but it is never closed to writes.
 
-The brief stall is the default. Non-blocking is an open question ([`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md)).
+The checkpoint path appends its records directly rather than through the writer, and those records are deliberately never reserved against the watermark: they mutate no redb state, so a reservation nothing could resolve would hold the frontier down for the life of the shard.
 
 ## 6. WAL retention
 
@@ -88,37 +181,46 @@ After a checkpoint completes, WAL segments containing only records older than `d
 
 Retention reasons:
 
-1. **SUBSCRIBE clients.** A client subscribed from an old LSN needs the records still available. Brain tracks the oldest active SUBSCRIBE LSN and won't delete segments containing records newer than it.
-2. **Backup window.** Operators may want a few minutes/hours of WAL retained to support point-in-time recovery from snapshots.
-3. **Debugging.** Operators may want to retain WAL for forensics.
+1. **SUBSCRIBE clients.** A client subscribed from an old LSN needs those records still on disk.
+2. **Backup window.** Operators may want some hours of WAL retained to support point-in-time recovery from snapshots.
+3. **Debugging.** Operators may want WAL retained for forensics.
 
-The retention horizon (oldest LSN Brain promises to keep) is the maximum of:
+Those are the reasons retention *matters*. Only the first is partly honoured, and not by tracking subscribers — see below.
 
-- The checkpoint's `durable_lsn` (Brain does not need anything older for recovery).
-- The oldest active SUBSCRIBE's LSN.
-- A configurable time-based floor (default: keep at least 1 hour of WAL).
-- A configurable LSN-based floor (default: keep at least 1 GiB of WAL).
+What the shipped sweep actually computes is narrower than those three reasons together. `WalRetentionWorker` deletes a segment when **both** hold:
 
-Brain periodically runs a retention sweep:
+- It is **not** the highest-sequence segment. The active segment is never eligible, whatever its reported `last_lsn`.
+- Its **true** `last_lsn` is strictly below `durable_lsn - retention_extra_lsns`.
 
-```rust
-let oldest_kept_lsn = compute_retention_horizon();
+Two safety rails are built into that, both about never losing data silently:
 
-for segment in wal_segments() {
-    if segment.last_lsn < oldest_kept_lsn {
-        delete_segment(segment);
-    }
-}
-```
+- **Straddlers stay.** The comparison uses the segment's true last LSN, which the source derives as the *next* segment's `starting_lsn - 1` — exact, because the reader enforces a contiguous range. A segment straddling the cutoff still holds records that live only in the WAL, so it is kept. An under-reported last LSN would wrongly delete one.
+- **The active segment stays.** Records appended since the last checkpoint live only there, and the source cannot know its true last LSN from on-disk headers alone; it reports `durable_lsn` as a safe floor, and the worker never deletes it anyway.
 
-## 7. The retention horizon and LsnTooOld
+What is **not** in the computation:
 
-When a SUBSCRIBE client requests `from_lsn` older than the retention horizon, the server returns `LsnTooOld`. The client must either:
+- **No SUBSCRIBE-LSN input.** Nothing tracks the oldest active subscriber and nothing feeds it to the sweep. A segment covered by the checkpoint is deleted whether or not a subscriber is still reading it; that subscriber then gets `SubscriptionLsnTooOld` (§7).
+- **No time floor and no size floor.** Neither exists.
+- **`retention_extra_lsns` is 0.** The field is settable on the worker and **no production path sets it**, so the cutoff is the checkpoint's `durable_lsn` exactly.
+
+The WAL's total-bytes checkpoint threshold is **1 GiB per shard**, compiled as `WAL_MAX_TOTAL_BYTES = 4 * WAL_SEGMENT_SIZE_BYTES` with `WAL_SEGMENT_SIZE_BYTES = 256 MiB`. Both factors are hardcoded and the threshold is not configurable today. The live `[shard] wal_segment_size_bytes` setting controls segment rollover size independently. Rollover above the threshold forces a checkpoint; it is not a strict disk ceiling, and a failed checkpoint leaves the WAL over the threshold until a later retry succeeds. The sweep deletes only non-active segments whose last LSN is below `durable_lsn`, with the zero margin above. The highest-sequence active segment is never deleted and remains indefinitely if no rollover occurs.
+
+The source is wired in production (`WalDirRetentionSource`): `current_checkpoint` reads the metadata store's in-memory `durable_lsn`, `list_segments` opens a fresh reader to enumerate headers, and `delete_segment` is a `remove_file` that treats a missing file as success so a retry is idempotent.
+
+## 7. The retention horizon and SubscriptionLsnTooOld
+
+A subscription that asks for history — an explicit `from_lsn`, or `include_history`, which anchors at LSN 0 — is validated against the **oldest segment still on disk** when it opens. A `from_lsn` below that oldest segment's `starting_lsn` is refused with `SubscriptionLsnTooOld`, carrying the oldest LSN the server still has, so the client learns it up front rather than mid-stream. `from_lsn = 0` means "everything still retained" and is never an error.
+
+A live-tail subscription (no `from_lsn`, no `include_history`) does not read the WAL at all and cannot hit this: it rides the shard's event bus.
+
+What the missing subscriber input (§6) costs is a client **in the middle of a replay**: because the sweep does not consult subscribers, a segment it has not yet reached can be deleted once the checkpoint covers it, and the replay then fails on a read rather than with this error. A client that needs a wide replay window must take it quickly, or hold its own copy.
+
+A refused client must either:
 
 - Restart from the current LSN (losing the gap).
 - Restore from a snapshot at an older point and replay forward.
 
-The retention horizon is reported in `ADMIN_STATS` so operators can monitor it.
+The horizon itself is **not exposed.** What `GET /metrics` carries is the WAL's size and segment count per shard — `brain_wal_size_bytes` and `brain_wal_segments` — from which an operator can see the log shrinking after a sweep but cannot read the cutoff LSN. There is no `wal_oldest_lsn` and no retention-target series.
 
 ## 8. Checkpoint corruption
 
@@ -138,16 +240,18 @@ Detailed snapshot procedure is in [`06_snapshots.md`](06_snapshots.md).
 
 ## 10. Checkpoint observability
 
-Brain exposes checkpoint metrics:
+**There are no checkpoint metrics.** No series counts checkpoints, times them, or names the last one — not `checkpoint_count`, not `last_checkpoint_at`, not `last_checkpoint_duration_ms`, and not a retention-target LSN.
 
-- `checkpoint_count` — total checkpoints since startup.
-- `last_checkpoint_at` — timestamp of the most recent checkpoint.
-- `last_checkpoint_duration_ms` — how long the most recent took.
-- `wal_size_bytes` — current size of all WAL segments.
-- `wal_oldest_lsn` — the LSN of the oldest record still on disk.
-- `wal_retention_target_lsn` — the LSN below which Brain deletes on next sweep.
+What the storage layer does expose per shard on `GET /metrics`:
 
-Available via `ADMIN_STATS`. Operators monitor these to understand recovery times and disk usage.
+- `brain_wal_size_bytes` — total size of the shard's WAL segments.
+- `brain_wal_segments` — segment count.
+- `brain_arena_capacity_bytes` — `capacity_slots × 64`.
+- `brain_arena_used_bytes`, `brain_arena_slots_used`, `brain_arena_slots_free` — derived from the **metadata store's memory-row count**, not from the arena header's `slot_count_in_use` (always 0) and not from the slot allocator (which never advances in production).
+
+The same figures appear per shard in `GET /v1/diagnostics/debug-snapshot`.
+
+So a checkpoint is observable only indirectly: the WAL's size and segment count drop after the retention sweep that follows one. An operator who needs to know when the last checkpoint happened has to list snapshots (`GET /v1/snapshots`), since a checkpoint happens exactly when a snapshot does (§4).
 
 ## 11. The "fast restart" path
 
@@ -162,17 +266,21 @@ For ungraceful shutdown (kill -9, OOM), no final checkpoint happens. Recovery us
 
 ### 12.1 Disk full during checkpoint
 
-Steps 3–4 sync data to disk. If the disk is full, sync fails. The checkpoint aborts:
+The arena `msync` in step 2 and the two WAL appends sync data to disk. If the disk is full, a sync fails. The checkpoint aborts:
 
 - The CHECKPOINT_BEGIN record is in the WAL.
 - No CHECKPOINT_END record is written.
 - The previous checkpoint remains the active recovery target.
 
-When disk space is freed, a future checkpoint may complete. Brain logs the failure and retries on schedule.
+When disk space is freed, a future checkpoint may complete — on the next worker tick, or on an operator's `POST /v1/snapshots`.
 
-### 12.2 Drain timeout
+A failed WAL append is the harsher case: a durability failure latches the shard's terminal WAL fault, after which every write on the shard is refused until the process restarts ([`02_wal.md`](02_wal.md) §9 under Durability). A checkpoint that cannot append is a symptom of that, not a separate condition to recover from.
 
-If in-flight writes take too long to complete (a slow disk, an unusual workload), the drain in step 2 may time out. Brain logs the warning, aborts the checkpoint, and retries on schedule.
+### 12.2 Watermark behind the WAL tail
+
+A checkpoint whose watermark lags far behind the WAL tail still succeeds; it simply claims less. Recovery then replays more records than strictly necessary, which costs startup time and nothing else.
+
+This is the honest outcome of a long-running write or a stalled commit, and it is why the checkpoint reads the watermark rather than the tail: claiming the tail would be faster to recover from and wrong.
 
 ### 12.3 Metadata commit failure
 
@@ -185,15 +293,19 @@ In all failure cases, Brain is left with a valid (older) checkpoint as the recov
 For shards with many memories (10M+), the per-checkpoint work scales:
 
 - Arena msync: proportional to the number of dirty pages. Most pages aren't dirty between checkpoints (only pages of recently-modified slots), so this is bounded.
-- HNSW dump (optional): proportional to the number of memories. For 10M memories, ~30-60 seconds.
+- The two WAL appends and the watermark read: constant.
 
-Operators of large shards may disable HNSW dumps and accept a longer recovery time, or schedule checkpoints during low-traffic windows.
+The checkpoint sequence does not scale with memory count. Index persistence does — a graph snapshot for 10M memories is ~30-60 seconds — but it falls outside the `CHECKPOINT_BEGIN`/`CHECKPOINT_END` pair, running after `CHECKPOINT_END` as part of the same snapshot bundle ([09.06](../09_indexing/06_persistence.md)).
+
+Operators of large shards may schedule index snapshots during low-traffic windows, or accept the full-rebuild fallback and its longer recovery time.
 
 ## 14. The reverse: very small shards
 
-For very small shards (a few hundred memories), checkpointing is fast (milliseconds). Frequent checkpoints (every minute) become viable, ensuring near-zero recovery time.
+For a shard holding a few hundred memories the `CHECKPOINT_BEGIN` → `msync` → `CHECKPOINT_END` sequence is cheap, and more frequent checkpoints would cost almost nothing while bringing recovery time near zero.
 
-This is a workload-specific tuning. The default 10 min / 1 GiB works for typical mid-size shards.
+Shortening the interval is the lever, and `[workers] snapshot_interval_sec` is the knob (§4) — but it is a restart-time change, and it buys a shorter replay tail at the cost of a snapshot bundle per tick. There is no size-based trigger, so a small shard cannot ask for "a checkpoint per N megabytes of WAL". A shard that wants a shorter window without more bundles has no option but `POST /v1/snapshots` on its own schedule.
+
+A shard that has never taken an encode writes no checkpoint record at all, because the worker returns early on an empty vector index.
 
 ---
 

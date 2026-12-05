@@ -8,7 +8,9 @@
 //! side). An `arena: Arc<Arena>` field may be added later if a caller
 //! needs raw arena access — current executors don't.
 
-use std::collections::{HashMap, HashSet};
+use redb::ReadableTable;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -16,10 +18,145 @@ use brain_core::{
     BackfillId, BackfillProgress, BackfillRequest, EdgeKind, MemoryId, MemoryKind, SessionId,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{SharedHnsw, SpaceVectorSource};
-use brain_metadata::MetadataDb;
+use brain_index::{SemanticRetriever, SharedHnsw, SpaceVectorSource};
+use brain_metadata::{EntityKeys, MetadataDb, SpaceKeys};
 
 use super::writer::WriterHandle;
+
+/// The two key sources one namespace's rows are written under.
+///
+/// Resolved together because they are one key tree: the space key a
+/// [`SpaceKeys`] mints is the key a [`EntityKeys`] derives its name-tag MAC
+/// from and wraps its subject data keys under. A store holding one without the
+/// other could provision a space it cannot then write an entity into.
+pub struct NamespaceKeys {
+    /// What the entity graph computes name tags with and seals mentions under.
+    pub entity: Arc<dyn EntityKeys + Send + Sync>,
+    /// What space provisioning mints from and a purge destroys first.
+    pub space: Arc<dyn SpaceKeys + Send + Sync>,
+}
+
+/// Prints shape only. A `Debug` that rendered either source would put key
+/// material in any log line that formats the pair.
+impl std::fmt::Debug for NamespaceKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NamespaceKeys").finish_non_exhaustive()
+    }
+}
+
+/// Why a namespace's key sources could not be produced.
+///
+/// Opaque by design. The deployment key ring, the keystore replica and the
+/// destruction-log signer all live above this crate, so their error types
+/// cannot be named here, and a planner has nothing to do with a key failure
+/// beyond refusing the write and saying why.
+#[derive(Debug, thiserror::Error)]
+#[error("no key sources for namespace {namespace}: {reason}")]
+pub struct NamespaceKeyError {
+    /// The tenant's globally unique name, which is how key material is
+    /// addressed.
+    pub namespace: String,
+    pub reason: String,
+}
+
+impl NamespaceKeyError {
+    #[must_use]
+    pub fn new(namespace: &str, reason: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.to_string(),
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Resolves a namespace to the key sources its store writes under.
+///
+/// Injected into [`NamespaceStores`] at construction, because the sources
+/// cannot be built here: they need the deployment [`KeyRing`], a log verifier
+/// and the destruction-log signer, none of which belong in a planner. The
+/// implementor holds those; this crate holds only the point at which a store
+/// asks for them.
+///
+/// **A namespace is addressed, never numbered, at this boundary.** The key
+/// material behind it belongs to the deployment, while the interned
+/// [`brain_core::NamespaceId`] is allocated by one shard's own registry and
+/// starts again at `1` in every other shard, so two tenants routed to
+/// different shards carry the same id. The namespace's storage address — the
+/// uuid its directory is named by, allocated once in the shard's
+/// `namespaces.catalog` — is unique across the deployment and does not move
+/// when the tenant is renamed, so it is what key material hangs under.
+///
+/// One call per namespace per process: [`NamespaceStores::get`] attaches the
+/// result to the store it opens and caches the store, so an implementation may
+/// do real work (unwrapping a keystore, verifying a log) without a hot path
+/// paying for it.
+///
+/// Both sources are bound to a `(namespace, space)` in production, and the
+/// space dimension lives in the key id rather than in the handle: [`SpaceKeys`]
+/// takes the scope on every call, and a store serving several of a namespace's
+/// spaces needs an [`EntityKeys`] that spans them.
+///
+/// [`KeyRing`]: https://docs.rs/brain-crypto
+pub trait NamespaceKeySources: Send + Sync {
+    /// The key sources for the namespace whose directory is `namespace`.
+    ///
+    /// A namespace's key material lives inside that directory, so this carries
+    /// the whole address rather than a name: the implementor opens the
+    /// keystore under it and keys its cache on the directory's uuid.
+    ///
+    /// # Errors
+    /// [`NamespaceKeyError`] when the deployment holds no key material for this
+    /// namespace, or when the keystore refuses. The store then opens with no
+    /// sources attached, which refuses every write rather than operating blind.
+    fn key_sources(
+        &self,
+        namespace: &brain_storage::NamespacePaths,
+    ) -> Result<NamespaceKeys, NamespaceKeyError>;
+}
+
+/// A [`NamespaceKeySources`] that hands every namespace the in-process fixture
+/// key sources.
+///
+/// **A test fixture, not a key source**, in the same sense as
+/// [`brain_metadata::InMemoryEntityKeys`] and
+/// [`brain_metadata::registry::keys::InMemorySpaceKeys`] that it is built from:
+/// the material is held in process, so a destruction here is not a destruction
+/// record and proves nothing. It exists because a keyless store refuses every
+/// write, which is correct — and a test that needs a write to land therefore
+/// has to supply something, rather than the resolver inventing a key when none
+/// was attached.
+///
+/// Each namespace gets its own pair, and the entity half **mints a data key at
+/// a subject's first seal**, which is what production's own key source does.
+/// It previously admitted only
+/// [`brain_metadata::tables::entity_mention::FIXTURE_SUBJECT`] and refused
+/// every other subject — a claim that a mention sealed under any other subject
+/// "is refused exactly as it would be in production", which was false: a real
+/// deployment mints at the first seal. Once a memory's TEXT is a sealed payload
+/// that refusal reached every write by a second credential, so the fixture now
+/// models the minting instead of being stricter than the thing it stands in
+/// for.
+///
+/// It is weaker than production in one stated respect: the pairs share
+/// `fixture_entity_keys`' fixed tag key, so a tag computed in one namespace
+/// equals the same name's tag in another. That is deliberate — a test that
+/// computes an expected tag with `fixture_entity_keys` out of band has to get
+/// the same answer — and it means this fixture proves nothing about
+/// cross-namespace tag isolation.
+#[derive(Debug, Default)]
+pub struct FixtureKeySources;
+
+impl NamespaceKeySources for FixtureKeySources {
+    fn key_sources(
+        &self,
+        _namespace: &brain_storage::NamespacePaths,
+    ) -> Result<NamespaceKeys, NamespaceKeyError> {
+        Ok(NamespaceKeys {
+            entity: Arc::new(brain_metadata::tables::entity_mention::MintingFixtureKeys::new()),
+            space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
+        })
+    }
+}
 
 /// Shared handle to the per-shard `MetadataDb`. Both reads and writes
 /// flow through `&self` — redb's MVCC lets unbounded readers share
@@ -29,6 +166,385 @@ use super::writer::WriterHandle;
 /// in `Arc<Mutex<...>>` previously serialised readers against
 /// readers for no real safety win.
 pub type SharedMetadataDb = Arc<MetadataDb>;
+
+/// Resolves a namespace to the metadata store holding its rows.
+///
+/// **Every namespace resolves to its OWN database file**, under
+/// `<root>/ns/<uuid>/` — the directory named by the address the shard's
+/// `namespaces.catalog` allocated for it. The two accessors below are
+/// therefore NOT interchangeable, and confusing them is the most common defect
+/// this crate has produced: a row written through one is invisible through the
+/// other, with no
+/// error — the read simply finds nothing, or opens a table that store never
+/// materialised. It has been found in six places across five crates, in
+/// production code as often as in fixtures.
+///
+/// This doc previously said every namespace resolved to one shared database and
+/// that "behaviour is identical", describing a split as a later phase. The split
+/// has happened. That sentence is what made every one of those mix-ups look safe
+/// to write, so it is recorded here rather than quietly deleted.
+///
+/// The seam exists because redb serialises writes *per database*: one store per
+/// shard queued every tenant's writes behind every other tenant's.
+///
+/// Two accessors, and the difference is load-bearing:
+///
+/// - [`Self::get`] is for a **tenant's rows** — memories, entities, relations,
+///   statements — and opens that namespace's own file. A worker sweeping
+///   `sweep_targets()` visits these and NEVER the shared store.
+/// - [`Self::shared`] is for **shard-level state that must never be split**:
+///   the namespace name→id registry above all, since a store cannot be chosen
+///   before the name is resolved, plus worker checkpoints and anything else a
+///   boot must read before it knows which namespaces exist. Splitting the
+///   registry would create a chicken-and-egg that the on-disk namespace
+///   catalog (`spec/08_storage/00_purpose.md` §3a) exists to avoid.
+///
+/// Resolution is fallible, and deliberately so: a namespace whose database
+/// cannot be opened yields an error, never another namespace's database.
+/// Serving one tenant out of a different tenant's store is the single outcome
+/// this type exists to make impossible, so there is no fallback path to audit.
+#[derive(Clone)]
+pub struct NamespaceStores {
+    shared: SharedMetadataDb,
+    per_namespace: Arc<std::sync::RwLock<BTreeMap<brain_core::NamespaceId, OpenNamespaceStore>>>,
+    catalog: Arc<brain_storage::NamespaceCatalog>,
+    open: Arc<std::sync::Mutex<()>>,
+    /// What supplies each namespace's key sources, injected by whoever holds
+    /// the deployment key material.
+    ///
+    /// `None` is the keyless state, and it **refuses** rather than defaulting:
+    /// a store opened without sources computes no name tag, mints no space key
+    /// and therefore admits no entity write. Nothing here invents a key for a
+    /// store that was handed none — a name tag is only an index key for as long
+    /// as every write in the space computes the same one.
+    keys: Option<Arc<dyn NamespaceKeySources>>,
+}
+
+struct OpenNamespaceStore {
+    store: SharedMetadataDb,
+    paths: brain_storage::NamespacePaths,
+}
+
+/// Prints shape only, including **whether** key sources are attached — the one
+/// thing worth seeing in a log line, since a keyless store refuses every write.
+/// Printing the sources themselves would put key material in that line.
+impl std::fmt::Debug for NamespaceStores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NamespaceStores")
+            .field("shard_root", &self.catalog.shard_root())
+            .field(
+                "open_namespaces",
+                &self.per_namespace.read().map(|m| m.len()).ok(),
+            )
+            .field("has_key_sources", &self.keys.is_some())
+            .finish()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum NamespaceStoresError {
+    #[error("namespace registry read failed")]
+    Registry(#[source] redb::Error),
+    #[error("namespace catalog activation failed")]
+    Catalog(#[source] brain_storage::NamespaceCatalogError),
+}
+
+impl NamespaceStores {
+    /// `shared` keeps the namespace registry and anything else a boot must read
+    /// before it knows which namespaces exist; `shard_root` is the shard
+    /// directory whose per-namespace layout `brain_storage` defines.
+    ///
+    /// # Panics
+    /// If the registry cannot be read or the shard catalog cannot be reconciled.
+    #[must_use]
+    pub fn new(shared: SharedMetadataDb, shard_root: std::path::PathBuf) -> Self {
+        Self::try_new(shared, &shard_root).unwrap_or_else(|error| {
+            panic!(
+                "reconcile namespace catalog at {}: {error}",
+                shard_root.display()
+            )
+        })
+    }
+
+    /// Resolve the registry and its durable catalog before opening tenant stores.
+    pub fn try_new(
+        shared: SharedMetadataDb,
+        shard_root: &std::path::Path,
+    ) -> Result<Self, NamespaceStoresError> {
+        use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
+        use redb::ReadableTable;
+
+        let registry = (|| -> Result<_, redb::Error> {
+            let txn = shared.read_txn()?;
+            let table = txn.open_table(NAMESPACE_BY_NAME_TABLE)?;
+            let mut registry = Vec::new();
+            for row in table.iter()? {
+                let (name, id) = row?;
+                registry.push((id.value(), name.value().to_owned()));
+            }
+            Ok(registry)
+        })()
+        .map_err(NamespaceStoresError::Registry)?;
+        let catalog = brain_storage::NamespaceCatalog::reconcile(shard_root, &registry)
+            .map_err(NamespaceStoresError::Catalog)?;
+        Ok(Self::from_catalog(shared, catalog))
+    }
+
+    /// Build the store resolver over the shard's reconciled catalog.
+    #[must_use]
+    pub fn from_catalog(
+        shared: SharedMetadataDb,
+        catalog: Arc<brain_storage::NamespaceCatalog>,
+    ) -> Self {
+        Self {
+            shared,
+            per_namespace: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+            catalog,
+            open: Arc::new(std::sync::Mutex::new(())),
+            keys: None,
+        }
+    }
+
+    /// The catalog shared by all stores on this shard.
+    #[must_use]
+    pub fn catalog(&self) -> &Arc<brain_storage::NamespaceCatalog> {
+        &self.catalog
+    }
+
+    /// Inject what supplies each namespace's key sources. Called once, by
+    /// whoever holds the deployment key material — shard activation.
+    ///
+    /// Without it every store this resolver opens is keyless, and a keyless
+    /// store refuses: it provisions no space and admits no entity write. That
+    /// is the state to be in rather than one to discover later, so there is no
+    /// fallback and no test-only default.
+    #[must_use]
+    pub fn with_key_sources(mut self, keys: Arc<dyn NamespaceKeySources>) -> Self {
+        // The open-store cache is shared with every clone of this resolver, so
+        // a store already opened keyless is not re-keyed by this call and
+        // cannot be: redb refuses a second open of the same file. Attaching
+        // late therefore leaves some namespaces refusing writes while others
+        // accept them, which is worth a line in the log.
+        let already_open = self
+            .per_namespace
+            .read()
+            .map(|map| map.len())
+            .unwrap_or_default();
+        if already_open > 0 {
+            tracing::warn!(
+                already_open,
+                "key sources attached after namespace stores were opened; those stores stay \
+                 keyless and keep refusing writes",
+            );
+        }
+        self.keys = Some(keys);
+        self
+    }
+
+    /// Whether a store this resolver opens can write. `false` means every
+    /// entity write and every space provisioning in every namespace refuses.
+    #[must_use]
+    pub fn has_key_sources(&self) -> bool {
+        self.keys.is_some()
+    }
+
+    /// The store holding `namespace`'s rows, opened on first use and cached.
+    ///
+    /// Returns an owned handle, which is what lets a call site write
+    /// `get(ns)?.read_txn()` in one expression: a redb transaction outlives the
+    /// handle it came from, pinned by
+    /// `brain_metadata::transaction_ownership::a_read_txn_outliving_its_arc_handle`.
+    pub fn get(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        if let Some(store) = self.open_store(namespace) {
+            return Ok(store);
+        }
+        let _guard = self
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(store) = self.open_store(namespace) {
+            return Ok(store);
+        }
+        let paths = self.catalog.resolve(namespace)?;
+        brain_storage::ensure_namespace_dirs_at(&paths)
+            .map_err(brain_storage::NamespaceCatalogError::from)?;
+        let path = paths.metadata_db();
+        let mut db = brain_metadata::MetadataDb::open(&path)?;
+        // §2's `aids.cache`, beside the row store it was taken out of. Opened
+        // here because this is the one place a namespace's store comes into
+        // existence, so no derivation worker has to remember to do it.
+        //
+        // A cache that will not open is NOT a reason to refuse the store: the
+        // aids are a cache (§4a), nothing an answer depends on is in them, and
+        // a store without one answers every read slightly worse ordered. That
+        // is the one place this file gets a "missing is fine" branch, and it is
+        // a cold cache rather than a compatibility fallback — there is no
+        // second place to read an aid from.
+        match brain_metadata::AidsCache::open_beside(&path) {
+            Ok(aids) => db.set_aids(Arc::new(aids)),
+            Err(error) => tracing::warn!(
+                namespace = namespace.raw(),
+                %error,
+                "aids.cache would not open; this namespace runs with a cold retrieval-aid \
+                 cache, which costs ranking and no answer",
+            ),
+        }
+        // The store is keyed here, at the one place a namespace's database comes
+        // into existence, so no write path has to remember to do it. A store
+        // that cannot be keyed is left keyless and refuses every write; it is
+        // never given another namespace's sources and never given invented
+        // ones.
+        if let Some(factory) = self.keys.as_deref() {
+            match factory.key_sources(&paths) {
+                Ok(keys) => {
+                    db.set_entity_keys(keys.entity);
+                    db.set_space_keys(keys.space);
+                }
+                Err(error) => {
+                    tracing::error!(
+                        namespace = %paths.uuid(),
+                        %error,
+                        "namespace store opened with no key sources; every entity write and \
+                         every space provisioning in it will refuse",
+                    );
+                }
+            }
+        } else {
+            tracing::warn!(
+                namespace = namespace.raw(),
+                "no key-source factory is attached to this resolver; the namespace store \
+                 refuses every entity write and every space provisioning",
+            );
+        }
+        let opened = OpenNamespaceStore {
+            store: Arc::new(db),
+            paths,
+        };
+        let mut map = self
+            .per_namespace
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = Arc::clone(&opened.store);
+        map.insert(namespace, opened);
+        Ok(store)
+    }
+
+    fn open_store(&self, namespace: brain_core::NamespaceId) -> Option<SharedMetadataDb> {
+        self.per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&namespace)
+            .map(|opened| Arc::clone(&opened.store))
+    }
+
+    /// The directory `namespace` owns on this shard, and the address that
+    /// names it.
+    ///
+    /// Every store, index and keystore a namespace owns hangs off this one
+    /// path, so a caller that must reach one of them by itself asks here
+    /// rather than spelling `ns/` a second time.
+    ///
+    /// # Errors
+    /// When the shard's `namespaces.catalog` cannot be read or written. A
+    /// namespace whose address is unknown has no directory, and this refuses
+    /// rather than naming one by the interned id, which repeats on every other
+    /// shard.
+    pub fn namespace_paths(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<brain_storage::NamespacePaths, brain_metadata::MetadataDbError> {
+        if let Some(opened) = self
+            .per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&namespace)
+        {
+            return Ok(opened.paths.clone());
+        }
+        Ok(self.catalog.resolve(namespace)?)
+    }
+
+    /// The shard-level store: the namespace registry and anything else that
+    /// must be readable before a namespace is known. Never per-namespace.
+    #[must_use]
+    pub fn shared(&self) -> &SharedMetadataDb {
+        &self.shared
+    }
+
+    /// The stores open on this shard, in namespace ID order.
+    pub fn sweep_targets(&self) -> Vec<SharedMetadataDb> {
+        self.per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(|opened| Arc::clone(&opened.store))
+            .collect()
+    }
+
+    /// The stores open on this shard and the namespaces that own them.
+    pub fn sweep_namespaces(&self) -> Vec<(brain_core::NamespaceId, SharedMetadataDb)> {
+        self.per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(&namespace, opened)| (namespace, Arc::clone(&opened.store)))
+            .collect()
+    }
+
+    /// Cataloged namespaces whose stores have yet to open.
+    pub fn unopened(&self) -> Vec<brain_core::NamespaceId> {
+        let stores = self
+            .per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.catalog
+            .snapshot()
+            .keys()
+            .copied()
+            .filter(|namespace| !stores.contains_key(namespace))
+            .collect()
+    }
+
+    /// Upper namespace ID among the stores published on this shard.
+    pub fn last_open_namespace(&self) -> Option<brain_core::NamespaceId> {
+        let stores = self
+            .per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stores.last_key_value().map(|(&namespace, _)| namespace)
+    }
+
+    /// First published store in the requested bounds and its canonical paths.
+    /// This lookup opens no store and reads no catalog.
+    pub fn next_open_namespace(
+        &self,
+        lower: Bound<brain_core::NamespaceId>,
+        through: brain_core::NamespaceId,
+    ) -> Option<(
+        brain_core::NamespaceId,
+        SharedMetadataDb,
+        brain_storage::NamespacePaths,
+    )> {
+        match lower {
+            Bound::Included(namespace) if namespace > through => return None,
+            Bound::Excluded(namespace) if namespace >= through => return None,
+            _ => {}
+        }
+        let stores = self
+            .per_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stores
+            .range((lower, Bound::Included(through)))
+            .next()
+            .map(|(&namespace, opened)| {
+                (namespace, Arc::clone(&opened.store), opened.paths.clone())
+            })
+    }
+}
 
 /// Read-your-writes snapshot of an in-flight transaction.
 /// RECALL/PLAN/REASON within a txn must see the buffer's pending
@@ -66,9 +582,9 @@ pub struct PendingMemorySnapshot {
 /// dependency graph, so the concrete worker can't be named here. The
 /// shard registers one worker in its scheduler and threads the *same*
 /// `Arc` onto the executor context as this trait object, giving the
-/// dispatch path (`ADMIN_BACKFILL` / `ADMIN_BACKFILL_CANCEL`) a way to
-/// submit and cancel resumable runs without a back-dependency on
-/// `brain-workers`.
+/// HTTP backfill routes (`/v1/backfill`), via the shard's message loop,
+/// a way to submit and cancel resumable runs without a back-dependency
+/// on `brain-workers`.
 ///
 /// The worker's `submit` / `cancel` / `progress` are all `&self` over
 /// interior state (single-writer-per-shard; no new lock on a hot
@@ -89,7 +605,16 @@ pub trait BackfillControl {
 pub struct ExecutorContext {
     pub embedder: Arc<dyn Dispatcher>,
     pub index: SharedHnsw,
-    pub metadata: SharedMetadataDb,
+    /// Namespace→store resolver. **The only way to reach a metadata store from
+    /// here**, deliberately: there is no bare `metadata` field any more.
+    ///
+    /// A bare handle could not say whether an access was on behalf of one
+    /// tenant or of the shard, so a new tenant-scoped read could silently take
+    /// the shard store and nothing would complain. Now the choice is forced at
+    /// the call site: [`Self::tenant_store`] for a caller's rows,
+    /// [`NamespaceStores::shared`] for the namespace registry and shard paths,
+    /// [`NamespaceStores::sweep_targets`] for a background sweep.
+    pub stores: NamespaceStores,
     pub writer: Arc<dyn WriterHandle>,
     /// `Some` only inside the request scope of a txn-flagged op. Carries
     /// the in-flight buffer so the executor's edge / memory lookups can
@@ -126,28 +651,52 @@ pub struct ExecutorContext {
     /// `!Send` — already true of the whole dispatch path (`OpsContext`),
     /// so no new constraint. `Clone` still holds (`Rc: Clone`).
     pub space_vectors: Option<Rc<dyn SpaceVectorSource>>,
+    semantic: Option<Arc<dyn SemanticRetriever>>,
     /// Per-shard backfill worker handle, wired at shard construction
     /// from the registered `BackfillWorker` `Arc`. `None` on contexts
     /// that didn't provision the worker (unit tests, non-shard callers);
-    /// the `ADMIN_BACKFILL` dispatch arm returns a clean "backfill worker
+    /// a backfill request to the shard returns a clean "backfill worker
     /// not provisioned" error rather than panicking in that case. Held
     /// as `Arc<dyn BackfillControl>` (not the concrete type) to avoid a
     /// back-dependency on `brain-workers`.
-    pub backfill_handle: Option<Arc<dyn BackfillControl>>,
+    pub backfill_handle: Option<Rc<dyn BackfillControl>>,
 }
 
 impl ExecutorContext {
+    /// The store holding the authenticated caller's rows.
+    ///
+    /// Use this for any access made on behalf of one tenant: it follows the
+    /// caller's namespace to that namespace's own database. A shard-level read
+    /// — the namespace registry, worker checkpoints — uses `stores.shared()`
+    /// deliberately, and the two are not interchangeable.
+    pub fn tenant_store(&self) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.stores.get(self.caller_namespace)
+    }
+
+    /// The `(namespace, space)` scope every row this request may read or write
+    /// belongs to.
+    ///
+    /// Scope comes from the key, never the request (**I5**), and this is where
+    /// the authenticated pair becomes the value a sealed payload's associated
+    /// data is bound to: a payload read under another scope fails to open
+    /// rather than decrypting as this caller's content.
+    #[must_use]
+    pub fn caller_scope(&self) -> brain_metadata::RowScope {
+        brain_metadata::RowScope::new(self.caller_namespace, self.caller_space)
+    }
+
+    /// Reads through the supplied activated namespace stores without opening any stores.
     #[must_use]
     pub fn new(
         embedder: Arc<dyn Dispatcher>,
         index: SharedHnsw,
-        metadata: SharedMetadataDb,
+        stores: NamespaceStores,
         writer: Arc<dyn WriterHandle>,
     ) -> Self {
         Self {
             embedder,
             index,
-            metadata,
+            stores,
             writer,
             txn: None,
             caller_space: brain_core::SpaceId::default(),
@@ -155,13 +704,31 @@ impl ExecutorContext {
             caller_space_string: String::new(),
             space_vectors: None,
             backfill_handle: None,
+            semantic: None,
         }
+    }
+
+    /// Sets the retriever used by PLAN and REASON text searches.
+    #[must_use]
+    pub fn with_semantic_retriever(mut self, semantic: Arc<dyn SemanticRetriever>) -> Self {
+        self.semantic = Some(semantic);
+        self
+    }
+
+    /// Returns the retriever used by PLAN and REASON text searches, or
+    /// `ExecError::Unsupported` when no retriever is configured.
+    pub fn semantic_retriever(&self) -> Result<&dyn SemanticRetriever, super::error::ExecError> {
+        self.semantic
+            .as_deref()
+            .ok_or(super::error::ExecError::Unsupported(
+                "semantic retriever not provisioned",
+            ))
     }
 
     /// Wire the per-shard backfill worker handle. Called once at shard
     /// construction with the same `Arc` registered in the scheduler.
     #[must_use]
-    pub fn with_backfill_handle(mut self, handle: Arc<dyn BackfillControl>) -> Self {
+    pub fn with_backfill_handle(mut self, handle: Rc<dyn BackfillControl>) -> Self {
         self.backfill_handle = Some(handle);
         self
     }
@@ -215,23 +782,377 @@ impl ExecutorContext {
     /// any read error returns `false` (deny), never a wrong-tenant true.
     #[must_use]
     pub fn memory_in_caller_scope(&self, id: MemoryId) -> bool {
-        let Ok(rtxn) = self.metadata.read_txn() else {
+        let Ok(store) = self.tenant_store() else {
+            return false;
+        };
+        let Ok(rtxn) = store.read_txn() else {
             return false;
         };
         let Ok(table) = rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE) else {
             return false;
         };
-        match table.get(&id.to_be_bytes()) {
-            Ok(Some(guard)) => {
-                let row = guard.value();
-                row.namespace_id == self.caller_namespace.raw()
-                    && row.space_id_bytes == <[u8; 16]>::from(self.caller_space)
-            }
-            _ => false,
-        }
+        let Ok(Some(guard)) = table.get(&id.to_be_bytes()) else {
+            return false;
+        };
+        let row = guard.value();
+        row.namespace_id == self.caller_namespace.raw()
+            && row.space_id_bytes == <[u8; 16]>::from(self.caller_space)
     }
 }
 
 // ExecutorContext is intentionally `!Send + !Sync`: WriterHandle is
 // per-shard (single-writer-per-shard). The per-shard Glommio executor
 // is the containment boundary; no cross-thread sharing is required.
+
+#[cfg(test)]
+mod namespace_stores_tests {
+    use super::*;
+    use brain_core::NamespaceId;
+
+    /// A shard holding one interned tenant per name, with that tenant's
+    /// directories on disk.
+    ///
+    /// Returns the guard alongside the handle: redb holds the file open, so the
+    /// `TempDir` must outlive the store rather than being leaked. The ids come
+    /// back because the registry allocates them, and a tenant without a
+    /// registry row has no name to address key material by.
+    ///
+    /// Keyless, as a resolver with no factory attached is. The key-source tests
+    /// below attach one.
+    fn shard(
+        names: &[&str],
+    ) -> (
+        tempfile::TempDir,
+        NamespaceStores,
+        SharedMetadataDb,
+        Vec<NamespaceId>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).expect("open"));
+        let mut ids = Vec::with_capacity(names.len());
+        {
+            let wtxn = shared.write_txn().expect("registry txn");
+            for name in names {
+                ids.push(
+                    brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 1)
+                        .expect("intern"),
+                );
+            }
+            wtxn.commit().expect("registry commit");
+        }
+        let stores = NamespaceStores::new(Arc::clone(&shared), dir.path().to_path_buf());
+        (dir, stores, shared, ids)
+    }
+
+    /// Every write in a namespace store seals under that store's key sources,
+    /// so a resolver that opens one without attaching them hands back a store
+    /// that cannot write. Asserted on both halves of the key tree, because a
+    /// store with one and not the other provisions a space it then cannot write
+    /// an entity into.
+    #[test]
+    fn a_namespace_store_is_opened_with_both_halves_of_its_key_tree_attached() {
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
+        let stores = stores.with_key_sources(Arc::new(FixtureKeySources));
+        let store = stores.get(ids[0]).expect("open acme");
+
+        assert!(
+            store.entity_keys().is_ok(),
+            "no entity key source: every name tag and every mention seal refuses"
+        );
+        assert!(
+            store
+                .space_keys()
+                .mint_space_key("1", "default")
+                .expect("a mint reaches the attached source"),
+            "no space key source: no space is provisioned, so no write has a space to land in"
+        );
+    }
+
+    /// A resolver with no factory refuses rather than defaulting. The failure
+    /// has to be a refusal at the key boundary and not an invented key: a name
+    /// tag is only an index key for as long as every write in the space
+    /// computes the same one, so a store that guessed would corrupt the index
+    /// it was writing.
+    #[test]
+    fn a_store_opened_without_key_sources_refuses_every_write() {
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
+        assert!(!stores.has_key_sources());
+        let store = stores.get(ids[0]).expect("open acme");
+
+        assert!(
+            store.entity_keys().is_err(),
+            "a keyless store must refuse to compute a tag, not compute a wrong one"
+        );
+        assert!(
+            store.space_keys().mint_space_key("1", "default").is_err(),
+            "a keyless store must mint no space key"
+        );
+    }
+
+    /// Key sources are resolved per namespace under that namespace's storage
+    /// ADDRESS, so one tenant's store is never handed another tenant's
+    /// sources — including a tenant on another shard holding the same interned
+    /// id, whose address its own shard's catalog allocated.
+    #[test]
+    fn each_namespace_is_keyed_under_its_own_address() {
+        #[derive(Debug, Default)]
+        struct Recording {
+            asked: std::sync::Mutex<Vec<String>>,
+        }
+        impl NamespaceKeySources for Recording {
+            fn key_sources(
+                &self,
+                namespace: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                self.asked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(namespace.uuid().to_string());
+                FixtureKeySources.key_sources(namespace)
+            }
+        }
+
+        let (_dir, stores, _shared, ids) = shard(&["acme", "globex"]);
+        let recorder = Arc::new(Recording::default());
+        let stores = stores.with_key_sources(Arc::clone(&recorder) as Arc<dyn NamespaceKeySources>);
+
+        let _ = stores.get(ids[0]).expect("open acme");
+        let _ = stores.get(ids[1]).expect("open globex");
+        // Cached, so no second ask.
+        let _ = stores.get(ids[0]).expect("reopen acme");
+
+        let asked = recorder
+            .asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let expected: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                stores
+                    .namespace_paths(*id)
+                    .expect("address")
+                    .uuid()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            asked, expected,
+            "one ask per namespace, each under its own address"
+        );
+        assert_ne!(asked[0], asked[1], "and no two namespaces share one");
+    }
+
+    /// A namespace the registry cannot name is still addressed by something no
+    /// other namespace holds.
+    ///
+    /// The interned id is allocated per shard and repeats in every other one,
+    /// so it never addresses deployment-wide key material. The shard catalog's
+    /// address does, and it exists whether or not the registry has a row — so
+    /// a store with no registry row opens keyed to a tree of its own rather
+    /// than sharing a neighbour's.
+    #[test]
+    fn a_namespace_with_no_registry_row_is_keyed_under_an_address_of_its_own() {
+        #[derive(Debug, Default)]
+        struct Recording {
+            asked: std::sync::Mutex<Vec<String>>,
+        }
+        impl NamespaceKeySources for Recording {
+            fn key_sources(
+                &self,
+                namespace: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                self.asked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(namespace.uuid().to_string());
+                FixtureKeySources.key_sources(namespace)
+            }
+        }
+
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
+        let recorder = Arc::new(Recording::default());
+        let stores = stores.with_key_sources(Arc::clone(&recorder) as Arc<dyn NamespaceKeySources>);
+
+        let _ = stores.get(ids[0]).expect("open acme");
+        let _ = stores
+            .get(NamespaceId::from(4_242u32))
+            .expect("the store still opens");
+
+        let asked = recorder
+            .asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(asked.len(), 2, "one ask per namespace");
+        assert_ne!(
+            asked[0], asked[1],
+            "a namespace with no registry row must not be handed another's key tree"
+        );
+    }
+
+    /// A factory that cannot produce a namespace's sources leaves the store
+    /// keyless, which refuses. It must not fall through to another namespace's
+    /// sources and must not invent one.
+    #[test]
+    fn a_key_source_failure_leaves_the_store_refusing_rather_than_writing_blind() {
+        #[derive(Debug)]
+        struct Unavailable;
+        impl NamespaceKeySources for Unavailable {
+            fn key_sources(
+                &self,
+                namespace: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                Err(NamespaceKeyError::new(
+                    &namespace.uuid().to_string(),
+                    "no keystore in this test",
+                ))
+            }
+        }
+
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
+        let stores = stores.with_key_sources(Arc::new(Unavailable));
+        let store = stores.get(ids[0]).expect("the store still opens");
+
+        assert!(store.entity_keys().is_err());
+        assert!(store.space_keys().mint_space_key("1", "default").is_err());
+    }
+
+    /// Two namespaces resolve to two different databases. This is the whole
+    /// point of the type: if it ever passes by resolving both to one handle,
+    /// every tenant-scoped read in the tree is reading a shared store.
+    #[test]
+    fn two_namespaces_resolve_to_two_different_databases() {
+        let (_dir, stores, _shared, ids) = shard(&["acme", "globex"]);
+        let one = stores.get(ids[0]).expect("open acme");
+        let two = stores.get(ids[1]).expect("open globex");
+        assert!(
+            !Arc::ptr_eq(&one, &two),
+            "two namespaces must not share one database"
+        );
+        assert_ne!(one.path(), two.path(), "each namespace owns its own file");
+    }
+
+    /// Resolving the same namespace twice reuses the open database rather than
+    /// opening the file again — redb would refuse the second open.
+    #[test]
+    fn resolving_a_namespace_twice_reuses_the_open_database() {
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
+        let first = stores.get(ids[0]).expect("open");
+        let second = stores.get(ids[0]).expect("reopen");
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    /// The shard-level accessor is a different database from any tenant's — it
+    /// holds the registry, which cannot live inside the thing it resolves.
+    #[test]
+    fn the_shared_store_is_not_any_namespaces_store() {
+        let (_dir, stores, shared, ids) = shard(&["acme"]);
+        let tenant = stores.get(ids[0]).expect("open");
+        assert!(Arc::ptr_eq(stores.shared(), &shared));
+        assert!(!Arc::ptr_eq(&tenant, &shared));
+    }
+
+    #[test]
+    fn a_sweep_uses_only_open_stores_even_without_the_catalog_file() {
+        let (dir, stores, shared, ids) = shard(&["acme", "globex", "initech"]);
+        let opened = stores.get(ids[0]).unwrap();
+        let targets = stores.sweep_targets();
+        assert_eq!(targets.len(), 1);
+        assert!(Arc::ptr_eq(&targets[0], &opened));
+        assert_eq!(stores.unopened(), [NamespaceId::SYSTEM, ids[1], ids[2]]);
+
+        let second = stores.get(ids[1]).unwrap();
+        let system = stores.get(NamespaceId::SYSTEM).unwrap();
+        let catalog = brain_storage::ShardPaths::at(dir.path()).namespace_catalog();
+        std::fs::remove_file(catalog).unwrap();
+        let targets = stores.sweep_targets();
+        assert_eq!(targets.len(), 3);
+        assert!(Arc::ptr_eq(&targets[0], &system));
+        assert!(Arc::ptr_eq(&targets[1], &opened));
+        assert!(Arc::ptr_eq(&targets[2], &second));
+        assert!(targets.iter().all(|target| !Arc::ptr_eq(target, &shared)));
+    }
+
+    #[test]
+    fn concurrent_first_access_returns_the_same_store() {
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
+        let namespace = ids[0];
+        let start = std::sync::Barrier::new(4);
+        let opened = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        stores.get(namespace).unwrap()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(opened.iter().all(|store| Arc::ptr_eq(store, &opened[0])));
+    }
+
+    #[test]
+    fn an_open_namespace_sweep_never_races_first_access() {
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let names: Vec<_> = (0..32).map(|index| format!("tenant-{index}")).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let (_dir, stores, _shared, ids) = shard(&names);
+
+        for namespace in ids {
+            let lookup = || stores.next_open_namespace(Bound::Included(namespace), namespace);
+            assert!(
+                lookup().is_none(),
+                "a cataloged directory alone does not publish a store"
+            );
+
+            let opened = thread::scope(|scope| {
+                let first_access = scope.spawn(|| stores.get(namespace));
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let _ = lookup();
+                    if first_access.is_finished() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "first access did not finish");
+                }
+                first_access.join().expect("first access panicked")
+            })
+            .expect("first access can open the store during a sweep");
+
+            let (published_id, published, paths) =
+                lookup().expect("first access publishes the store");
+            assert_eq!(published_id, namespace);
+            assert!(Arc::ptr_eq(&opened, &published));
+            assert_eq!(opened.path(), paths.metadata_db().as_path());
+        }
+    }
+
+    /// A namespace the shard has never seen gets its own empty store — never
+    /// the shard store, and never another namespace's. This is the invariant
+    /// the type exists for: the failure mode worth preventing is answering out
+    /// of someone else's database, not refusing an unknown id.
+    #[test]
+    fn an_unseen_namespace_gets_its_own_store_not_someone_elses() {
+        let (_dir, stores, shared, ids) = shard(&["acme"]);
+        let known = stores.get(ids[0]).expect("open acme");
+        let unseen = stores
+            .get(NamespaceId::from(u32::MAX))
+            .expect("an authenticated namespace always has a store");
+        assert!(
+            !Arc::ptr_eq(&unseen, &shared),
+            "an unseen namespace must not be served the shard store"
+        );
+        assert!(
+            !Arc::ptr_eq(&unseen, &known),
+            "an unseen namespace must not be served another namespace's store"
+        );
+        assert_ne!(unseen.path(), known.path());
+    }
+}

@@ -47,15 +47,19 @@ pub fn statement_embed_queue_peek(
     Ok(out)
 }
 
-/// Total queued statement count. Used by metrics + the worker's
-/// "is there work?" check.
+/// Total queued statement count.
+///
+/// No production call site: the statement-embed worker decides whether
+/// there is work from [`statement_embed_queue_peek`].
 pub fn statement_embed_queue_len(rtxn: &ReadTransaction) -> Result<u64, StatementOpError> {
     let t = rtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)?;
     Ok(t.len()?)
 }
 
-/// Remove the queue row for `id`. No-op if the row is absent (already
-/// drained, or the statement was tombstoned after the worker peeked).
+/// Remove the queue row for `id`. No-op if the row is absent.
+///
+/// No production call site: the worker drains with
+/// [`statement_embed_queue_remove_many`].
 pub fn statement_embed_queue_remove(
     wtxn: &WriteTransaction,
     id: StatementId,

@@ -15,7 +15,7 @@
 //! itself still succeeds — the LLM tier's miss never propagates
 //! to the client.
 //!
-//! Live-provider runs that set `BRAIN__LLM__API_KEY` ahead of this
+//! Live-provider runs that set `BRAIN_LIVE_LLM_API_KEY` ahead of this
 //! test would observe a wired extractor instead; we don't fence
 //! that here.
 
@@ -32,33 +32,7 @@ use brain_protocol::{ExtractorListRequest, SchemaUploadRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
@@ -165,12 +139,13 @@ fn upload_request(source: &str) -> RequestBody {
         allow_breaking: false,
         request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
+        scope: brain_protocol::SchemaScope::Namespace,
     })
 }
 
 // User schema declaring an LLM extractor. `cost_budget` and
 // `cache_*` left off so the materializer takes the no-router
-// degraded path (CI has no `BRAIN__LLM__API_KEY`).
+// degraded path (CI has no `BRAIN_LIVE_LLM_API_KEY`).
 // The caller's own namespace ("test", the default token's namespace) — a caller
 // may only upload schema for its own namespace (tenant binding).
 const USER_LLM_SCHEMA: &str = "namespace test\n\
@@ -216,7 +191,7 @@ async fn schema_upload_registers_llm_extractor_in_list() {
     let (opcode, body) = round_trip(
         &mut client,
         3,
-        RequestBody::ExtractorList(ExtractorListRequest {}),
+        RequestBody::ExtractorList(ExtractorListRequest { act_as: None }),
     )
     .await;
     assert_eq!(opcode, Opcode::ExtractorListResp.as_u16());

@@ -6,12 +6,12 @@
 
 use std::sync::Arc;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
     EdgeKindWire, EdgeRequest, EncodeVectorDirectRequest, MemoryKindWire, RequestBody,
 };
@@ -26,18 +26,29 @@ const MOCK_FP: [u8; 16] = [0xAB; 16];
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         MOCK_FP
     }
@@ -58,11 +69,14 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor =
-        ExecutorContext::new(embedder, shared, metadata, writer as Arc<dyn WriterHandle>);
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
+        embedder,
+        shared,
+        hnsw_writer,
+        metadata.clone(),
+        tempdir.path(),
+    );
 
     Fixture {
         ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor),
@@ -70,7 +84,7 @@ fn build_fixture() -> Fixture {
     }
 }
 
-/// Build a unit-norm 384-d vector with a single 1.0 at the requested
+/// Build a unit-norm `VECTOR_DIM`-d vector with a single 1.0 at the requested
 /// index. Deterministic, trivially normalised, distinct per `slot`.
 fn unit_vector(slot: usize) -> Vec<f32> {
     let mut v = vec![0.0f32; VECTOR_DIM];
@@ -90,6 +104,7 @@ fn vector_direct_req(request_id: [u8; 16], slot: usize) -> EncodeVectorDirectReq
         request_id,
         txn_id: None,
         deduplicate: false,
+        act_as: None,
     }
 }
 
@@ -189,7 +204,7 @@ fn vector_direct_wrong_dim_rejected() {
     run_in_glommio(|| async {
         let fix = build_fixture();
         let mut req = vector_direct_req([4; 16], 7);
-        req.vector = vec![1.0f32]; // length 1, not 384.
+        req.vector = vec![1.0f32]; // length 1, not VECTOR_DIM.
 
         let err = dispatch(
             RequestBody::EncodeVectorDirect(req),

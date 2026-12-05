@@ -56,14 +56,17 @@ use brain_metadata::cascade::{
     UndoWriteCtx,
 };
 use brain_metadata::tables::forget_undo::FORGET_UNDO_LOG_TABLE;
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::relation::{
     RelationMetadata, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
 };
 use brain_metadata::tables::statement::{
     tombstone_reason, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
 };
+use brain_metadata::DeclScope;
+use brain_metadata::RelationAttribution;
 use brain_metadata::{
-    entity_put, normalize_name, pack_evidence_ids, predicate_intern, relation_create,
+    entity_put_named, normalize_name, pack_evidence_ids, predicate_intern, relation_create,
     relation_type_intern, statement_create, MetadataDb, RowScope,
 };
 use proptest::prelude::*;
@@ -98,14 +101,53 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
     (dir, md)
 }
 
+/// Create the evidence pool with memory rows and scope membership committed together.
+fn put_memories(db: &MetadataDb, count: usize) -> Vec<MemoryId> {
+    let sc = scope();
+    let wtxn = db.write_txn().unwrap();
+    let mems = (0..count)
+        .map(|i| {
+            let id = MemoryId::pack(
+                u16::try_from(i.checked_add(1).unwrap()).unwrap().into(),
+                SessionId::DEFAULT.into(),
+                0,
+            );
+            let memory = MemoryMetadata::new_active(
+                id,
+                sc.namespace_id.into(),
+                sc.space_id_bytes.into(),
+                SessionId::DEFAULT,
+                id.slot(),
+                id.version(),
+                None,
+                brain_core::TrustTier::Observed,
+                brain_core::MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                0,
+                NOW,
+            );
+            {
+                let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                memories.insert(&id.to_be_bytes(), &memory).unwrap();
+            }
+            memory_scope_index_put(&wtxn, sc.namespace_id, sc.space_id_bytes, id.to_be_bytes())
+                .unwrap();
+            id
+        })
+        .collect();
+    wtxn.commit().unwrap();
+    mems
+}
+
 /// Insert a fresh Person entity; return its id.
 fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
     let wtxn = db.write_txn().unwrap();
-    entity_put(
+    entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
-        SessionId::DEFAULT,
         &Entity::new_active(
             id,
             EntityType::PERSON_ID,
@@ -113,6 +155,10 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
             normalize_name(name),
             NOW,
         ),
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        NOW,
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -126,7 +172,7 @@ fn intern_fact_pred(db: &MetadataDb, name: &str) -> brain_core::PredicateId {
     let wtxn = db.write_txn().unwrap();
     let id = predicate_intern(
         &wtxn,
-        "test",
+        DeclScope::base("test"),
         name,
         Some(StatementKind::Fact),
         /* object: Value */ 2u8,
@@ -146,7 +192,7 @@ fn intern_rel_type(db: &MetadataDb, name: &str) -> RelationTypeId {
     let wtxn = db.write_txn().unwrap();
     let id = relation_type_intern(
         &wtxn,
-        "test",
+        DeclScope::base("test"),
         name,
         None,
         None,
@@ -170,14 +216,25 @@ fn create_fact(
     evidence: &[MemoryId],
 ) -> StatementId {
     let wtxn = db.write_txn().unwrap();
-    let ev =
-        pack_evidence_ids(&wtxn, evidence.to_vec(), EV_CONF, NOW, ExtractorId::from(0)).unwrap();
+    let ev = pack_evidence_ids(
+        &wtxn,
+        scope(),
+        evidence.to_vec(),
+        brain_core::SourceGroup::from_group_id(1),
+        EV_CONF,
+        NOW,
+        ExtractorId::from(0),
+    )
+    .unwrap();
     let s = Statement::new_root(
         StatementId::new(),
         StatementKind::Fact,
         SubjectRef::Entity(subject),
         pred,
         StatementObject::Value(StatementValue::Text(object.into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         EV_CONF,
         ev,
         ExtractorId::from(0),
@@ -211,7 +268,15 @@ fn create_relation(
     r.is_symmetric = false;
     let id = r.id;
     let wtxn = db.write_txn().unwrap();
-    relation_create(&wtxn, scope(), SessionId::DEFAULT, &r, NOW).unwrap();
+    relation_create(
+        &wtxn,
+        scope(),
+        &RelationAttribution::Unattributed,
+        SessionId::DEFAULT,
+        &r,
+        NOW,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -239,7 +304,7 @@ fn hard_forget(db: &MetadataDb, mem: MemoryId) {
 /// Replay the undo log for `mem` and return the summary.
 fn revert(db: &MetadataDb, mem: MemoryId) -> RevertSummary {
     let wtxn = db.write_txn().unwrap();
-    let s = cascade_revert_forget(&wtxn, mem, NOW, BATCH).unwrap();
+    let s = cascade_revert_forget(&wtxn, scope(), mem, NOW, BATCH).unwrap();
     wtxn.commit().unwrap();
     s
 }
@@ -274,13 +339,15 @@ struct RelObs {
 fn stmt_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
     let rtxn = db.read_txn().unwrap();
     let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
-    t.get(&id.to_bytes()).unwrap().unwrap().value()
+    let guard = t.get(&id.to_bytes()).unwrap().unwrap();
+    guard.value()
 }
 
 fn rel_meta(db: &MetadataDb, id: RelationId) -> RelationMetadata {
     let rtxn = db.read_txn().unwrap();
     let t = rtxn.open_table(RELATION_METADATA_TABLE).unwrap();
-    t.get(&id.to_bytes()).unwrap().unwrap().value()
+    let guard = t.get(&id.to_bytes()).unwrap().unwrap();
+    guard.value()
 }
 
 fn stmt_obs(db: &MetadataDb, id: StatementId, all_mems: &[MemoryId]) -> StmtObs {
@@ -350,8 +417,8 @@ fn rel_obs(db: &MetadataDb, id: RelationId, all_mems: &[MemoryId]) -> RelObs {
 fn undo_rows(db: &MetadataDb, mem: MemoryId) -> usize {
     let rtxn = db.read_txn().unwrap();
     let t = rtxn.open_table(FORGET_UNDO_LOG_TABLE).unwrap();
-    let lo = (mem.to_be_bytes(), [0u8; 16]);
-    let hi = (mem.to_be_bytes(), [0xFFu8; 16]);
+    let (lo, hi) =
+        brain_metadata::tables::forget_undo::forget_undo_memory_bounds(scope(), mem.to_be_bytes());
     t.range(lo..=hi).unwrap().count()
 }
 
@@ -410,9 +477,7 @@ fn build_graph(
     db: &MetadataDb,
     spec: &GraphSpec,
 ) -> (Vec<MemoryId>, Vec<StatementId>, Vec<RelationId>, MemoryId) {
-    let mems: Vec<MemoryId> = (0..spec.n_mem)
-        .map(|i| MemoryId::pack(i as u16 + 1, SessionId::DEFAULT.into(), 0))
-        .collect();
+    let mems = put_memories(db, spec.n_mem);
     let subject = put_entity(db, "subject");
     let pred = intern_fact_pred(db, "cites");
     let rel_type = intern_rel_type(db, "linked");
@@ -510,9 +575,7 @@ proptest! {
         extra in proptest::collection::vec(arb_mask_dyn(), 0..=3),
     ) {
         let (_dir, db) = open_db();
-        let mems: Vec<MemoryId> = (0..n_mem)
-            .map(|i| MemoryId::pack(i as u16 + 1, SessionId::DEFAULT.into(), 0))
-            .collect();
+        let mems = put_memories(&db, n_mem);
         let forget = mems[0];
         let subject = put_entity(&db, "subject");
         let pred = intern_fact_pred(&db, "cites");
@@ -634,9 +697,7 @@ proptest! {
 #[test]
 fn known_mixed_graph_round_trips() -> Result<(), TestCaseError> {
     let (_dir, db) = open_db();
-    let mems: Vec<MemoryId> = (0..3)
-        .map(|i| MemoryId::pack(i as u16 + 1, SessionId::DEFAULT.into(), 0))
-        .collect();
+    let mems = put_memories(&db, 3);
     let forget = mems[0];
     let subject = put_entity(&db, "priya");
     let pred = intern_fact_pred(&db, "cites");
@@ -685,3 +746,11 @@ fn known_mixed_graph_round_trips() -> Result<(), TestCaseError> {
     let _ = s_untouched;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Entity fixtures.
+//
+// An entity is created BY a mention: the identity row carries only the
+// name tag, and the spelling is sealed under the writing subject's data
+// key. A fixture therefore needs a key source and a contributing
+// subject, even when all it wants is for an entity to exist.

@@ -1,11 +1,37 @@
 //! RECALL handler.
 //!
 //! RECALL is one verb, one code path: every request walks the same
-//! plan → fan-out → fuse → filter → enrich → project pipeline. Shards
-//! always wire all three retrievers (semantic + lexical + graph) at
-//! spawn — there is no "substrate-only" fallback. A schema upload does
-//! not gate retrieval; it only narrows what STATEMENT_CREATE /
-//! RELATION_CREATE / predicate filters accept.
+//! plan → fan-out → fuse → filter → enrich → project pipeline, and then
+//! hands the pool to `brain_planner::resolution::resolve`. Shards always wire
+//! all three retrievers (semantic + lexical + graph) at spawn — there is no
+//! "substrate-only" fallback. A schema upload does not gate retrieval; it only
+//! narrows what STATEMENT_CREATE / RELATION_CREATE / predicate filters accept.
+//!
+//! **Retrieval produces candidates; it does not produce an answer.** Nothing
+//! in this file decides a shape. The pool reaches
+//! `brain_planner::resolution::resolve` as ids in fused-rank order — no score,
+//! nothing to re-sort — and the shape comes back from the cell index. The
+//! RECALL wire carries no predicate, so no RECALL can declare a cell: the
+//! shape is `PASSAGES`, bounded by `passage_limit`, and the plan records that
+//! it was not DECLARED rather than that nothing matched.
+//!
+//! A filter, an `exclude`, the budget, the diversity penalty and a declining
+//! lane each change the EVIDENCE and none of them changes the SHAPE. A
+//! retrieval shortfall therefore cannot answer "there is no such fact".
+//!
+//! **Attribution is one of those filters.** Retrieval answers what is
+//! topically near the cue; it does not answer whose fact a candidate carries,
+//! and the two come apart whenever two people share a topic. When the caller
+//! declares a subject that resolves to a PERSON, each candidate's recorded
+//! roles are read and a candidate the store says is about someone else is
+//! dropped from the membership set, with the drop ledgered so
+//! `evidence_complete` goes false. The gate FAILS OPEN — an unresolvable
+//! name, a non-person anchor, an un-extracted store and a candidate with no
+//! recorded roles all ADMIT — so the guarantee is BEST-EFFORT: it reduces
+//! misattribution and does not eliminate it. It is not the tenant wall:
+//! scope decides which rows the caller may read at all and comes from the
+//! key, while attribution decides which subject WITHIN that scope a readable
+//! row is about.
 //!
 //! In-txn reads: when the caller passes `req.txn_id`, the per-txn
 //! buffer is overlaid on the committed result so RECALL inside a
@@ -13,37 +39,52 @@
 //! Tombstoned ids from the txn buffer are dropped from the committed
 //! side before the merge.
 
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use brain_core::{EntityId, MemoryId, SessionId, Slot, SubjectRef};
+use brain_core::{EntityId, MemoryId, SessionId};
 use brain_index::RankedItemId;
+use brain_index::SemanticQuery;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::TextReader;
 use brain_planner::retrieval::executor::{
     execute as retrieval_execute, ExecutionError, QueryMetadata, QueryResult, RerankOutcome,
     RetrievalExecutorContext, RetrieverStatus,
 };
+use brain_planner::retrieval::filters::FilterError;
+use brain_planner::retrieval::fusion::FusedItem;
 use brain_planner::retrieval::planner::{plan as retrieval_plan, PlanError};
 use brain_planner::retrieval::router::{
     QueryRequest as PlannerQueryRequest, Retriever, RetrieverSelection,
 };
 use brain_protocol::envelope::request::{MemoryKindWire, RecallRequest, RecallScopeWire};
 use brain_protocol::envelope::response::{
-    AnswerKindWire, MemoryResult, RankedItemKindWire, RecallResponseFrame, RecallTrace,
-    RecallTraceCandidate, RecallTraceDroppedId, RecallTraceFilterChain, RecallTraceFusion,
-    RecallTraceFusionItem, RecallTraceRerank, RecallTraceRetriever, RecallTraceRetrieverStatus,
+    AnswerShapeWire, ClaimStateWire, ClaimView, EmptyReasonWire, MemoryResult, RankedItemKindWire,
+    RecallResponseFrame, RecallTrace, RecallTraceAssembly, RecallTraceCandidate,
+    RecallTraceDropReason, RecallTraceDroppedId, RecallTraceEmbed, RecallTraceFilterChain,
+    RecallTraceFusion, RecallTraceFusionItem, RecallTraceGap, RecallTraceProjectorDrop,
+    RecallTraceProjectorDropCause, RecallTraceRerank, RecallTraceResolution,
+    RecallTraceResolutionOutcome, RecallTraceRetriever, RecallTraceRetrieverStatus,
+    RecallTraceStatementSource,
 };
 use brain_protocol::RetrieverNameWire;
 
+use brain_metadata::attribution::{
+    attribution_admits, memory_binding, person_anchors, AttributionVerdict, MemoryBinding,
+};
+use brain_planner::resolution::{
+    DisplacingState, DropReason, EmptyReason, EvidenceGap, Shape, ShapeOutcome,
+};
+
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::grounded::{
-    grounded_answer_walk, project_statement_slot, AnswerKind, GroundedAnswer, GroundedValue,
-    SLOT_PROJECTION_STRONG_FLOOR,
-};
+use crate::handlers::graph_enrichment::fetch_enrichment_for;
 use crate::metrics::{QueryOutcome, RetrieverKind};
 use crate::txn::BufferedEncode;
+
+/// Candidates removed after fusion, with why — an evidence gap each.
+type PostFusionDrops = Vec<(RankedItemId, DropReason)>;
 
 /// Upper bound on the safety cap for returned items (`max_results`).
 /// Bounds the fan-out + result-buffer allocation so a crafted request
@@ -51,21 +92,21 @@ use crate::txn::BufferedEncode;
 /// list cap (`LIST_LIMIT_MAX`).
 pub const MAX_RECALL_RESULTS: u32 = 1000;
 
-/// Server default applied when `max_results == 0`. The cap is a safety
-/// bound, not a ranking knob — the grounded answer's shape comes from
-/// the data, and the episodic path is similarity-ordered, so a generous
-/// default keeps "I didn't ask for a count" working sensibly.
+/// Server default applied when `max_results == 0`. A safety bound, never a
+/// response size: the engine's own `passage_limit` bounds the `PASSAGES`
+/// shape, and `max_results` can only narrow it. A value above
+/// `passage_limit` therefore never binds.
 pub const DEFAULT_RECALL_RESULTS: u32 = 50;
 
-/// Candidate-pool budget fed to the retrieval executor and the projection loop,
-/// decoupled from `max_results` (the answer-size safety cap). The membership
-/// band in `build_membership` must decide the answer over the FULL filtered
-/// pool — not a window pre-truncated to the caller's cap — or a genuine answer
-/// ranked below that window would be invisible to the band (the top-K trap this
-/// removes). The pool is still bounded: the per-lane `top_n` clamps cap the
-/// fused set well under this ceiling, and `max_results` caps the returned
-/// members after the band runs. Sized to the hard allocation guard so the
-/// executor never truncates a realistic per-space fused pool.
+/// Candidate-pool budget fed to the retrieval executor and the projection
+/// loop, decoupled from `max_results` (the caller's safety cap).
+///
+/// `candidate_limit` and `passage_limit` are two quantities and never one:
+/// this bounds how deep CANDIDATE GENERATION runs, and it never appears in a
+/// response. The pool is still bounded in practice — the per-lane `top_n`
+/// clamps cap the fused set well under this ceiling — and this value is the
+/// hard allocation guard, so the executor never truncates a realistic
+/// per-space fused pool.
 pub const RECALL_CANDIDATE_POOL: u32 = MAX_RECALL_RESULTS;
 
 /// Upper bound on the entry count of any one recall filter list
@@ -76,44 +117,66 @@ pub const RECALL_CANDIDATE_POOL: u32 = MAX_RECALL_RESULTS;
 /// legitimate scoping need.
 pub const MAX_RECALL_FILTER_ENTRIES: usize = 1024;
 
-/// Upper bound on the number of subject candidates resolved from a single
-/// cue. Each candidate costs a few redb point lookups plus a grounded
-/// scan; capping bounds the per-call work so a cue packed with proper-noun
-/// surfaces can't fan out unboundedly. Generous — real cues name a handful
-/// of subjects at most.
-pub const MAX_SUBJECT_CANDIDATES: usize = 8;
-
-/// Upper bound on the number of DISTINCT surfaces mined from a cue that are
-/// handed to the (heavy) entity resolver. `MAX_SUBJECT_CANDIDATES` bounds the
-/// resolver's OUTPUT; this bounds its INVOCATIONS. Without it a cue-only RECALL
-/// (empty `subject_name`) calls `entity_resolve_scored` once per distinct token
-/// — a heavy trigram scan over every entity type — so a multi-megabyte cue of
-/// distinct non-resolving tokens (the wire cap is 16 MiB) would starve the
-/// single-writer shard core with resolver calls even though few or none
-/// resolve. Real cues name a handful of subjects; 32 is generous headroom while
-/// keeping the per-call resolver work strictly bounded.
-pub const MAX_CUE_SURFACES: usize = 32;
-
-/// Upper bound on how many whitespace tokens of the cue are SCANNED while
-/// mining surfaces. Bounds the token walk itself so a cue that is millions of
-/// copies of a handful of distinct tokens (which would never fill
-/// `MAX_CUE_SURFACES` and so never trip that cap) still can't force an O(cue)
-/// scan on the shard core. Far above any real cue length.
-pub const MAX_CUE_TOKENS_SCANNED: usize = 256;
-
 /// The read-scope width this request runs under, as the centralized
-/// [`brain_metadata::ScopeMode`] the `admits` predicate takes. `Space` (the
-/// default) pins reads to the caller's single `(namespace, space)`;
-/// `Namespace` widens the space half within the caller's own namespace.
+/// [`brain_metadata::ScopeMode`] the `admits` predicate takes.
 ///
-/// While `handle_recall` still refuses `scope = Namespace` at the door (the
-/// cross-shard fan-out lands in a later phase), this is the single point
-/// that maps the wire scope onto the retrieval mode, so the whole read path
-/// is already threaded for when the gate lifts.
+/// A space-scoped RECALL reads the caller's own space FUSED WITH the
+/// namespace's reserved knowledge space ([`brain_metadata::knowledge_space`]):
+/// a fact true for the whole tenant answers from every space in it, including
+/// one that holds nothing of its own. No other sibling space is reached.
+/// `Namespace` widens the space half across the caller's whole namespace, and
+/// reaches a shard only through the cross-shard gather
+/// ([`recall_gather_namespace`]) — `handle_recall` refuses that wire value
+/// because one shard sees only its own spaces.
+///
+/// This is the single point that maps the wire scope onto the retrieval mode.
 fn recall_scope_mode(req: &RecallRequest) -> brain_metadata::ScopeMode {
     match req.scope {
         RecallScopeWire::Namespace => brain_metadata::ScopeMode::Namespace,
-        RecallScopeWire::Space => brain_metadata::ScopeMode::Space,
+        RecallScopeWire::Space => brain_metadata::ScopeMode::SpaceAndKnowledge,
+    }
+}
+
+/// The spaces a RECALL probes, narrowest first.
+///
+/// The order is the precedence the answer carries: the caller's own space is
+/// the specific answer and the knowledge space is the general one, so a row
+/// from the caller's own space outranks a knowledge-space row that fused
+/// alongside it. Empty means "every space the caller owns", which only a
+/// namespace-wide read asks for.
+///
+/// The knowledge space is named only once the namespace HAS one. Its registry
+/// row is its existence proof, so a namespace that never had a knowledge-space
+/// write probes exactly the one space it always did. This narrows what the
+/// lanes probe and never what the answer admits: the projector re-checks every
+/// row against [`brain_metadata::RowScope::admits`], which is what makes the
+/// widening safe.
+///
+/// A store or registry read that fails names the knowledge space anyway — a
+/// read that cannot prove a space empty must not answer as though it were.
+fn recall_spaces(req: &RecallRequest, ctx: &OpsContext) -> Vec<brain_core::SpaceId> {
+    let caller_space = ctx.executor.caller_space;
+    match recall_scope_mode(req) {
+        brain_metadata::ScopeMode::Space => vec![caller_space],
+        brain_metadata::ScopeMode::SpaceAndKnowledge => {
+            let namespace_id = ctx.executor.caller_namespace.raw();
+            let knowledge = brain_metadata::knowledge_space(namespace_id);
+            let provisioned = ctx
+                .executor
+                .tenant_store()
+                .ok()
+                .and_then(|store| store.read_txn().ok())
+                .and_then(|rtxn| brain_metadata::space_get(&rtxn, namespace_id, knowledge).ok())
+                .is_none_or(|row| row.is_some());
+            // A caller acting IN the knowledge space names it once: it is its
+            // own space, and the fused read adds nothing to it.
+            if provisioned && <[u8; 16]>::from(caller_space) != knowledge {
+                vec![caller_space, brain_core::SpaceId::from(knowledge)]
+            } else {
+                vec![caller_space]
+            }
+        }
+        brain_metadata::ScopeMode::Namespace => Vec::new(),
     }
 }
 
@@ -122,210 +185,429 @@ pub async fn handle_recall(
     ctx: &OpsContext,
 ) -> Result<RecallResponseFrame, OpError> {
     // Namespace-wide recall (scope = Namespace) requires cross-shard fan-out +
-    // global merge at the connection layer (spec §"Recall scope"). A single
-    // shard's handler cannot serve it — it would see only this shard's spaces —
-    // so it is refused here until that fan-out path lands. Single-space recall
-    // (the default) is unaffected. Lifts when the router-level fan-out is wired.
+    // global merge at the connection layer. A single shard's handler cannot
+    // serve it — it would see only this shard's spaces — so it is refused here
+    // until that fan-out path lands.
     if matches!(req.scope, RecallScopeWire::Namespace) {
         return Err(OpError::InvalidRequest(
             "namespace-wide recall (scope=Namespace) is not yet supported".into(),
         ));
     }
 
-    // End-to-end wall clock for the query metric family. One `Instant`
-    // per recall (cheap), covering the whole read — fan-out, grounding
-    // overlay, membership shaping, and abstention — not just the
-    // executor's fan-out window. Recorded once, at each return point.
+    // End-to-end wall clock for the query metric family, covering the whole
+    // read and not just the executor's fan-out window.
     let recall_started = Instant::now();
-    // Did the caller ask for a specific result count? `0` means "no count, use
-    // the server default"; any non-zero value is an explicit caller cap. We
-    // capture this BEFORE normalising `max_results` below, because the keyed
-    // (exact-anchor) path must not clip the intrinsic belonging set to the fuzzy
-    // default window when the caller never asked for a count — and the
-    // normalisation overwrites `0` with the default, erasing the distinction.
-    let client_requested_count = req.max_results != 0;
     normalize_recall_request(&mut req)?;
 
-    // Brain is a memory database: a recall returns one memory, an array of
-    // memories, or none — never raw retrieval lanes. There is ONE unified read
-    // path, no flag:
+    // RECALL names a cue and never a cell. The wire carries `cue_text` and a
+    // subject NAME; it carries no predicate, so no RECALL request can declare
+    // the `(subject, predicate)` a claim shape is a claim about. The engine
+    // does not supply the missing half: matching a cue against predicate
+    // embeddings puts the right predicate top-1 3.1% of the time, and a
+    // confident answer about the wrong predicate is worse than the list it
+    // replaces. So a RECALL resolves to PASSAGES, and the plan records that
+    // the shape was not DECLARED rather than that nothing matched.
     //
-    //   1. Associative fan-out (semantic + lexical), RRF-fused — the recall
-    //      base. Robust at any scale; owns "find the relevant memories".
-    //   2. Typed-graph grounding overlay — ALWAYS consulted (no flag). The
-    //      cue is embedded once and matched by cosine against the resolved
-    //      subject's stored predicates/relations (purely semantic, no string
-    //      heuristics). A confident match BOOSTS its source memory to the top
-    //      of the combined results (and prepends it when the fan-out missed
-    //      it), but NEVER replaces the fan-out — a wrong grounded match costs
-    //      ordering, never the real answer. This is why the typed graph can be
-    //      always-on without the subject-dump flooding that sinks recall.
-    //   3. The answer's shape (Single / Many / None) follows the count.
-
-    // The read runs in two composable stages so namespace-wide RECALL reuses the
-    // EXACT same shaping as single-space RECALL (no second copy of the answer
-    // logic). `gather_recall` is the associative + typed-graph fan-out over the
-    // caller's read scope, producing a raw candidate pool; `shape_recall` turns a
-    // pool into the shaped answer (grounding overlay + membership + abstention).
-    // A single-space recall runs both here on one shard. A namespace-wide recall
-    // fans `gather_recall` out to every shard (`recall_gather_namespace`), merges
-    // the pools at the connection layer, and runs `shape_recall` once over the
-    // merged pool on the bound shard (`recall_shape_namespace`).
+    // The read runs in two composable stages so namespace-wide RECALL reuses
+    // the same resolution as single-space RECALL: `gather_recall` produces a
+    // candidate pool, `resolve_gathered` resolves one.
     let gathered = gather_recall(&req, ctx).await?;
-    shape_recall(gathered, &req, ctx, client_requested_count, recall_started)
+    resolve_gathered(gathered, &req, ctx, recall_started)
 }
 
-/// The raw candidate pool a single shard produced for a recall, plus the
-/// per-request shaping signals it computed locally (`grounded`, `hype_scores`).
-/// For namespace-wide recall the connection layer collects one of these per
-/// shard and merges all three signals ([`merge_recall_pools`] for the pool,
-/// plus the HyPE union and best-grounded pick) before a single global shaping
-/// pass — so a grounded commit and the HyPE answer-lead work ACROSS shards, not
-/// just on the coordinator.
+/// A passage query normalized for the exact space read owner.
+pub struct ResidentRecall {
+    request: RecallRequest,
+    query_vector: Option<([u8; 16], [f32; brain_embed::VECTOR_DIM])>,
+}
+
+impl ResidentRecall {
+    pub async fn prepare(
+        mut req: RecallRequest,
+        caller: &crate::RequestCaller,
+        ctx: &OpsContext,
+    ) -> Result<Self, OpError> {
+        if req.scope != RecallScopeWire::Space {
+            return Err(OpError::InvalidRequest(
+                "recall requires exactly one space".into(),
+            ));
+        }
+        normalize_recall_request(&mut req)?;
+        if req.txn_id.is_some() {
+            return Err(OpError::InvalidRequest(
+                "space recall requires committed records".into(),
+            ));
+        }
+        if req.include_graph
+            || !req.subject_name.is_empty()
+            || req.resolved_cell.is_some()
+            || !req.claims_cursor.is_empty()
+            || req.trace
+        {
+            return Err(OpError::InvalidRequest(
+                "space passage recall requires a cue without graph, claim, or trace options".into(),
+            ));
+        }
+        let embedder = crate::handlers::embed_credential::embedder_for(
+            ctx,
+            &caller.namespace,
+            caller.space_id.into(),
+        );
+        let query_vector = if !req.cue_text.is_empty() {
+            embed_or_report(&embedder, &req.cue_text, EmbedStage::Query)
+                .await
+                .map(|vector| (embedder.fingerprint(), vector))
+        } else {
+            None
+        };
+        Ok(Self {
+            request: req,
+            query_vector,
+        })
+    }
+
+    pub fn execute<K: brain_metadata::SubjectDataKeys>(
+        self,
+        resident: &brain_planner::executor::ResidentSpaceUse,
+        keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
+    ) -> Result<RecallResponseFrame, OpError> {
+        use brain_planner::executor::{ResidentSpaceRecordsError, SpaceMemoryQuery};
+
+        let req = self.request;
+        let limit = std::num::NonZeroUsize::new(req.max_results as usize).unwrap();
+        let query = SpaceMemoryQuery::new(
+            &req.cue_text,
+            self.query_vector
+                .as_ref()
+                .map(|(model, vector)| (*model, vector)),
+            limit,
+            req.confidence_threshold,
+            req.include_edges,
+        );
+        let matches = resident
+            .search_memories(
+                query,
+                |row| {
+                    row.salience >= req.salience_floor
+                        && passes_age_bound(
+                            req.age_bound_unix_nanos,
+                            row.occurred_at_unix_nanos,
+                            row.created_at_unix_nanos,
+                        )
+                        && req
+                            .as_of_record_time_unix_nanos
+                            .is_none_or(|at| row.created_at_unix_nanos <= at)
+                        && req
+                            .session_filter
+                            .as_ref()
+                            .is_none_or(|filter| filter.contains(&row.session_id))
+                        && req.kind_filter.as_ref().is_none_or(|filter| {
+                            row.kind()
+                                .is_ok_and(|kind| filter.contains(&MemoryKindWire::from(kind)))
+                        })
+                },
+                keys,
+            )
+            .map_err(|error| match error {
+                ResidentSpaceRecordsError::SearchBudget { .. } => {
+                    OpError::QuotaExceeded(error.to_string())
+                }
+                _ => OpError::NamespaceStorageUnavailable {
+                    detail: error.to_string(),
+                },
+            })?;
+        let mut ids = Vec::with_capacity(matches.len());
+        let mut memories = Vec::with_capacity(matches.len());
+        for hit in matches {
+            let (row, text, ranking, edges) = hit.into_parts();
+            let kind = row
+                .kind()
+                .map_err(|_| OpError::Internal("invalid memory kind".into()))?;
+            let similarity = ranking
+                .contributing
+                .iter()
+                .find(|entry| entry.retriever == Retriever::Semantic)
+                .map_or(0.0, |entry| entry.raw_score);
+            ids.push(ranking.id);
+            memories.push(MemoryResult {
+                memory_id: row.memory_id().raw(),
+                text,
+                similarity_score: similarity,
+                confidence: similarity,
+                salience: row.salience,
+                kind: kind.into(),
+                space_id: row.space_id_bytes,
+                session_id: row.session_id,
+                created_at_unix_nanos: row.created_at_unix_nanos,
+                last_accessed_at_unix_nanos: row.last_accessed_at_unix_nanos,
+                edges: edges.map(|page| {
+                    page.rows
+                        .into_iter()
+                        .map(
+                            |(kind, peer, data)| brain_protocol::envelope::response::EdgeView {
+                                target: peer.into(),
+                                kind: kind.into(),
+                                weight: data.weight,
+                            },
+                        )
+                        .collect()
+                }),
+                graph: None,
+                contributing_retrievers: ranking
+                    .contributing
+                    .iter()
+                    .map(|entry| retriever_to_wire_name(entry.retriever))
+                    .collect(),
+                fused_score: ranking.fused_score as f32,
+                rerank_score: None,
+                salience_initial: row.salience_initial,
+                access_count: row.access_count,
+                lsn: row.encoded_at_lsn,
+                flags: row.flags,
+                consolidated_at_unix_nanos: row.consolidated_at_unix_nanos,
+                occurred_at_unix_nanos: row.occurred_at_unix_nanos,
+                edges_out_count: row.edges_out_count,
+                edges_in_count: row.edges_in_count,
+            });
+        }
+        let answer = crate::resolution::resolve_passages(
+            &ids,
+            Some(limit.get()),
+            crate::clock::now_unix_nanos(),
+            &[],
+        )?;
+        Ok(recall_frame(memories, &answer, None, None))
+    }
+}
+
+/// The raw candidate pool a single shard produced for a recall.
+///
+/// It carries candidates and nothing that decides an answer. A pool is a
+/// retrieval artifact: merging two shards' pools must not be able to change a
+/// shape, which is why there is nothing here to merge but candidates.
 struct RecallGathered {
     memories: Vec<MemoryResult>,
-    trace: Option<RecallTrace>,
+    /// Candidates removed after fusion, with the stage that removed
+    /// them. A drop changes what the answer cites, so it travels with the
+    /// pool: resolution turns each entry into an evidence gap and that is
+    /// what makes `evidence_complete` false. Dropping a candidate without
+    /// recording it here would report a complete answer over a thinned set.
+    post_fusion_drops: PostFusionDrops,
+    trace: Option<Box<RecallTrace>>,
     metric_sample: RecallMetricSample,
-    cue_vec: Option<[f32; brain_embed::VECTOR_DIM]>,
-    anchor: Option<EntityId>,
-    /// The typed-graph grounded answer computed on this shard (over its own
-    /// spaces). `NoAnswer` when no cue vector, or no subject/predicate cleared
-    /// the match floor here.
-    grounded: GroundedOutcome,
-    /// HyPE answer-lead scores (memory_id → best question-bridge cosine) from
-    /// this shard's HyPE index. Empty when no cue vector.
-    hype_scores: HashMap<u128, f32>,
 }
 
-/// Stage 1 — the associative (semantic + lexical) + typed-graph fan-out over the
-/// caller's read scope, RRF-fused and reranked into a raw candidate pool. No
-/// membership shaping happens here, so the pool is safe to merge with other
-/// shards' pools before a single global shaping pass.
+/// Stage 1 — the associative (semantic + lexical) + typed-graph fan-out over
+/// the caller's read scope, RRF-fused and reranked into a raw candidate pool.
 async fn gather_recall(req: &RecallRequest, ctx: &OpsContext) -> Result<RecallGathered, OpError> {
-    // Embed the cue once for the grounding overlay. A failed embed degrades to
-    // the plain fan-out — grounding is an overlay, never a reason to fail the
-    // read.
-    let cue_vec = ctx.executor.embedder.embed(&req.cue_text).ok();
-    // The entity-graph traversal lane is anchored on the cue's resolved subject;
-    // `retrieve_memories` cue-conditions the graph candidates so the structural
-    // walk can't re-introduce the subject-dump flood.
-    let anchor = resolve_graph_anchor(req, ctx);
-    let (memories, trace, metric_sample) =
-        retrieve_memories(req, ctx, anchor, cue_vec.as_ref()).await?;
-    // Compute the grounding overlay + HyPE answer-lead HERE (per shard), not in
-    // `shape_recall`, so a namespace-wide fan-out can gather each shard's local
-    // signals and merge them — letting the grounded commit and the HyPE ordering
-    // reflect the whole namespace, not just the coordinator's spaces.
-    let (grounded, hype_scores) = compute_grounding(req, ctx, cue_vec.as_ref())?;
-    Ok(RecallGathered {
-        memories,
-        trace,
-        metric_sample,
-        cue_vec,
-        anchor,
-        grounded,
-        hype_scores,
-    })
-}
-
-/// Compute the typed-graph grounded answer + the HyPE answer-lead scores for a
-/// cue on THIS shard (over its own spaces). Factored out of the read stages so
-/// both the single-shard gather and any future re-computation share one
-/// definition. Returns `(NoAnswer, empty)` when there is no cue vector.
-fn compute_grounding(
-    req: &RecallRequest,
-    ctx: &OpsContext,
-    cue_vec: Option<&[f32; brain_embed::VECTOR_DIM]>,
-) -> Result<(GroundedOutcome, HashMap<u128, f32>), OpError> {
-    let Some(cue_vec) = cue_vec else {
-        return Ok((GroundedOutcome::NoAnswer, HashMap::new()));
+    // The cue embeds on the credential the caller's namespace registered, at
+    // the narrowest scope holding one. A namespace with none embeds on the
+    // operator's key whatever the no-credential policy says about writes: a
+    // read refused for a missing credential would deny a tenant the memories
+    // it already stored.
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    // The embed stage is timed only for a traced recall; an untraced one takes
+    // no clock reading.
+    let cue_started = req.trace.then(Instant::now);
+    let cue_vec = embed_or_report(&embedder, &req.cue_text, EmbedStage::Cue).await;
+    let cue_latency_ms = elapsed_ms(cue_started);
+    // A provider that embeds both sides of a text alike answers one vector
+    // for the cue and the query, so the cue's vector IS the query's and the
+    // second embed is not issued. One that marks its query side answers
+    // false and both sides are embedded.
+    let query_reused_cue = embedder.query_is_symmetric();
+    let query_started = (req.trace && !query_reused_cue).then(Instant::now);
+    let query_vec = if query_reused_cue {
+        cue_vec
+    } else {
+        embed_or_report(&embedder, &req.cue_text, EmbedStage::Query).await
     };
-    let grounded = best_grounded_for_cue(req, ctx, cue_vec)?;
-    // HyPE questions are stored query-side (embed_query, BGE query prefix), so
-    // the cue must be embedded the SAME way for the answer-lead cosine to be
-    // in-distribution; fall back to the plain cue if the prefixed embed fails.
-    let hype_cue_vec = ctx
-        .executor
-        .embedder
-        .embed_query(&req.cue_text)
-        .unwrap_or(*cue_vec);
-    let hype_scores: HashMap<u128, f32> = ctx
-        .semantic_retriever
-        .hype_scores_for_query(&hype_cue_vec, RECALL_CANDIDATE_POOL as usize)
-        .into_iter()
-        .map(|(id, s)| (id.raw(), s))
-        .collect();
-    Ok((grounded, hype_scores))
+    let embed = RecallTraceEmbed {
+        cue_latency_ms,
+        query_latency_ms: elapsed_ms(query_started),
+        query_reused_cue,
+    };
+    // The anchors THIS handler hands the planner are the subject the caller
+    // DECLARED, never one mined from the cue: an unanchored structural walk
+    // re-introduces the subject-dump flood. They seed two rank-side stages and
+    // nothing else: the entity-graph traversal lane, which `retrieve_memories`
+    // cue-conditions, and the attribution gate, which decides which subject
+    // within the caller's scope a candidate is about.
+    //
+    // The executor's graph expansion resolves anchors of its own from the cue
+    // text and is not bound by this; what it finds reaches fusion without
+    // passing through here.
+    let anchors = resolve_cue_anchors(req, ctx);
+    retrieve_memories(req, ctx, &anchors, cue_vec.as_ref(), query_vec, embed).await
 }
 
-/// Stage 2 — turn a candidate pool (this shard's, or the cross-shard merge)
-/// into the shaped answer: typed-graph grounding overlay, the membership set,
-/// and the two abstention gates. Cross-shard members degrade gracefully — the
-/// per-shard signals (`vector_for`, grounding, HyPE) simply miss for a member
-/// owned by another shard and fall back to the score already on the
-/// `MemoryResult`, so the merged answer is coherent without those refinements.
-fn shape_recall(
+/// Milliseconds since a stage's start reading. A stage with no reading was not
+/// timed, which only a traced recall takes, and reports zero.
+fn elapsed_ms(started: Option<Instant>) -> f64 {
+    started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Which of a recall's two embeds a refusal came from.
+#[derive(Debug, Clone, Copy)]
+enum EmbedStage {
+    /// The cue vector, which probes the memory and statement vector indexes.
+    Cue,
+    /// The separately embedded query side, issued only by a provider whose
+    /// query vectors are not its document vectors.
+    Query,
+}
+
+impl EmbedStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cue => "cue",
+            Self::Query => "query",
+        }
+    }
+}
+
+/// Embed one side of a recall, recording a refusal instead of discarding it.
+///
+/// A cue the embedder refuses leaves the vector lanes with no probe, so the
+/// recall is answered by the term lanes alone — a narrower candidate set than
+/// the plan asked for, carrying none of the paraphrase reach the vector lanes
+/// provide. The refusal is recorded at WARN with the provider's own message,
+/// because nothing in the response separates an answer assembled without the
+/// vector lanes from one whose vector lanes ran and matched nothing: the
+/// shape, the memories and `evidence_complete` read the same either way.
+async fn embed_or_report(
+    embedder: &std::sync::Arc<dyn brain_embed::Dispatcher>,
+    text: &str,
+    stage: EmbedStage,
+) -> Option<[f32; brain_embed::VECTOR_DIM]> {
+    let embedded = match stage {
+        EmbedStage::Cue => crate::embedding::embed_reactor_safe(embedder, text).await,
+        EmbedStage::Query => crate::embedding::embed_query_reactor_safe(embedder, text).await,
+    };
+    match embedded {
+        Ok(vector) => Some(vector),
+        Err(e) => {
+            tracing::warn!(
+                target: "brain_ops::recall",
+                stage = stage.as_str(),
+                error = %e,
+                "cue embedding refused; recall answers from the term lanes alone",
+            );
+            None
+        }
+    }
+}
+
+/// Stage 2 — resolve a candidate pool (this shard's, or the cross-shard merge)
+/// into a shaped answer.
+///
+/// Resolution is `brain_planner::resolution::resolve` and nothing else. The
+/// pool reaches it as ids in fused-rank order: no score, nothing to re-sort,
+/// and no local decision that could move the shape. With no declared cell the
+/// shape is `PASSAGES` bounded by `passage_limit`, and `max_results` can only
+/// narrow that bound — it is a caller cap, never a response size the caller
+/// sets.
+fn resolve_gathered(
     gathered: RecallGathered,
     req: &RecallRequest,
     ctx: &OpsContext,
-    client_requested_count: bool,
     recall_started: Instant,
 ) -> Result<RecallResponseFrame, OpError> {
     let RecallGathered {
         memories,
-        trace,
+        post_fusion_drops,
+        mut trace,
         metric_sample,
-        cue_vec,
-        anchor,
-        grounded,
-        hype_scores,
     } = gathered;
 
-    let Some(cue_vec) = cue_vec else {
-        // No cue embedding → no grounding overlay, so no committed shape; the
-        // answer cardinality falls back to the member count.
-        let frame = recall_frame(memories, None, trace);
-        record_recall_metrics(ctx, recall_started, &metric_sample, frame.answer_kind);
-        return Ok(frame);
+    let candidates: Vec<RankedItemId> = memories
+        .iter()
+        .map(|m| RankedItemId::Memory(MemoryId::from_raw(m.memory_id)))
+        .collect();
+    // No `want` and no cell on the wire. An omitted `want` resolves to
+    // PASSAGES and the plan says the shape was NOT DECLARED — which is the one
+    // thing a caller can act on that "nothing matched" does not tell it.
+    //
+    // Post-fusion drops ride in as upstream drops. For PASSAGES the
+    // candidate set IS the evidence, so one drop makes `evidence_complete`
+    // false and the gap names the stage that caused it. The shape does not
+    // move: a thinned candidate set changes what is CITED and never what is
+    // TRUE (I10).
+    let answer = crate::resolution::resolve_passages(
+        &candidates,
+        Some(req.max_results as usize),
+        crate::clock::now_unix_nanos(),
+        &post_fusion_drops,
+    )?;
+
+    // The returned rows are the resolution's rows, in the resolution's order.
+    // Taking the order from the pool instead would let a member the resolution
+    // dropped come back, which is the whole point of resolving.
+    let answered: Vec<u128> = match &answer.shape {
+        Shape::Passages(items) => items
+            .iter()
+            .filter_map(|i| match i {
+                RankedItemId::Memory(m) => Some(m.raw()),
+                _ => None,
+            })
+            .collect(),
+        // Every other shape is a claim about a cell, and RECALL declares none.
+        _ => Vec::new(),
     };
+    let mut by_id: HashMap<u128, MemoryResult> =
+        memories.into_iter().map(|m| (m.memory_id, m)).collect();
+    let out: Vec<MemoryResult> = answered
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect();
 
-    // `grounded` + `hype_scores` are supplied by the gather stage (single shard),
-    // or merged across shards for a namespace-wide read — shaping never
-    // recomputes them, so the grounded commit + HyPE ordering are global.
+    // The order resolution was handed, and what resolution did with it. A
+    // traced recall carries both: `order_into_resolution` is the order the
+    // returned rows are drawn from, and the gap ledger is what explains
+    // `evidence_complete` on the frame.
+    if let Some(trace) = trace.as_mut() {
+        trace.assembly.order_into_resolution = memory_ids_wire(&candidates);
+        trace.resolution = RecallTraceResolution {
+            outcome: resolution_outcome_wire(answer.reason.outcome),
+            gaps: answer.gaps.iter().map(gap_wire).collect(),
+        };
+    }
 
-    // MEMBERSHIP MODEL — recall is the SET of memories that belong to this cue,
-    // unioning the typed-graph grounded answer (S_struct) with the associative
-    // fan-out cut at its natural score cliff (S_sem). The answer SHAPE is the
-    // grounded commit's shape when one fired, else it follows the set's
-    // cardinality: 0 → None, 1 → Single, N → Many.
-    let (membership, committed_shape, any_belongs) = build_membership(
-        memories,
-        &grounded,
-        req,
-        ctx,
-        &cue_vec,
-        anchor,
-        client_requested_count,
-        &hype_scores,
-    );
+    // An untraced recall still accounts for a short answer, in the log: the
+    // frame says THAT the evidence is short and the ledger that says which
+    // rows and which stage reaches a caller only through `trace = true`.
+    if !answer.evidence_complete {
+        tracing::debug!(
+            target: "brain_ops::recall_trace",
+            gaps = answer.gaps.len(),
+            post_fusion_drops = post_fusion_drops.len(),
+            outcome = ?answer.reason.outcome,
+            "recall evidence is short of what the answer cites",
+        );
+    }
 
-    // ── ABSTENTION PIPELINE ─────────────────────────────────────────────────
-    // Two structural abstention gates keyed on the cue having no real anchor for
-    // its answer. In-txn reads are exempt from BOTH (read-your-writes: a pending
-    // write carries no retrieval-lane confirmation only because it isn't indexed
-    // yet, so abstaining it would break the guarantee).
-    let membership = if req.txn_id.is_some() {
-        membership
-    } else {
-        // 1. No subject resolved at all.
-        let membership = apply_anchor_abstention(membership, anchor, &grounded, any_belongs);
-        // 2. Subject resolved but no fact of the matching KIND/role for it.
-        apply_kind_presence_abstention(membership, anchor, &grounded, any_belongs)
-    };
-
-    let frame = recall_frame(membership, committed_shape, trace);
-    record_recall_metrics(ctx, recall_started, &metric_sample, frame.answer_kind);
+    let frame = recall_frame(out, &answer, req.resolved_cell.clone(), trace);
+    record_recall_metrics(ctx, recall_started, &metric_sample, &answer.shape);
     Ok(frame)
+}
+
+/// Reject a gate value that is not a probability.
+///
+/// `max_results` is clamped rather than refused because `0` is its documented
+/// "use the server default" sentinel and the cap is a safety bound. A
+/// threshold has no such sentinel: every value in `[0, 1]` is meaningful, so
+/// anything outside it is a mistake rather than a shorthand.
+fn validate_probability(field: &str, value: f32) -> Result<(), OpError> {
+    if value.is_nan() || !(0.0..=1.0).contains(&value) {
+        return Err(OpError::InvalidRequest(format!(
+            "recall: {field} {value} is not a probability in [0, 1]"
+        )));
+    }
+    Ok(())
 }
 
 /// Normalise a recall request in place: clamp the safety cap into
@@ -335,6 +617,41 @@ fn shape_recall(
 /// apply identical bounds. Capture `client_requested_count = req.max_results
 /// != 0` BEFORE calling this — it overwrites a `0` cap.
 fn normalize_recall_request(req: &mut RecallRequest) -> Result<(), OpError> {
+    // Both of these gate results by a probability, so a value outside [0, 1]
+    // cannot express an intent: above 1 nothing can ever pass and the caller
+    // gets an empty answer that looks exactly like "nothing matched", below 0
+    // it admits everything the floor was meant to exclude. Refusing names the
+    // caller's mistake instead of answering a question they did not ask.
+    validate_probability("confidence_threshold", req.confidence_threshold)?;
+    validate_probability("salience_floor", req.salience_floor)?;
+
+    // The cue is trimmed once, here, before anything reads it. A client that
+    // appends a newline asks the same question as one that does not, and
+    // trimming at the boundary is what makes that ONE question: the cache key,
+    // the text the model is handed, the lexical lane's query and the trace all
+    // see the same bytes. Nothing else is folded — case, internal whitespace
+    // and punctuation each change what the model is handed, and the index this
+    // cue is matched against was built from un-folded text.
+    let trimmed = req.cue_text.trim();
+    if trimmed.len() != req.cue_text.len() {
+        req.cue_text = trimmed.to_owned();
+    }
+
+    // A declared shape is honoured, refused, or displaced with the state
+    // named — never approximated (I10). This handler resolves no declared
+    // cell yet, so it refuses the three claim-side wants and names `PASSAGES`
+    // as what it can serve instead. Answering `PASSAGES` to a caller that
+    // asked `SINGULAR` would be exactly the silent approximation the shape
+    // contract exists to forbid.
+    if let Some(want) = req.want {
+        if want != brain_protocol::WantWire::Passages {
+            return Err(OpError::InvalidRequest(format!(
+                "recall: want {want:?} needs a cell resolution this build does not run; \
+                 omit want (or ask Passages) for bounded memories"
+            )));
+        }
+    }
+
     if req.max_results == 0 {
         req.max_results = DEFAULT_RECALL_RESULTS;
     }
@@ -368,48 +685,53 @@ fn normalize_recall_request(req: &mut RecallRequest) -> Result<(), OpError> {
 //      pool (its own spaces, widened by Phase B's namespace read scope).
 //   2. `merge_recall_pools` at the connection layer → one global pool (RRF by
 //      within-shard rank, deduped, bounded).
-//   3. `recall_shape_namespace` on the bound (coordinator) shard → the single
-//      global shaping pass over the merged pool, reusing the identical
-//      `shape_recall` used by single-space RECALL.
-// The per-shard gather never shapes, so no shard decides Single/Many/None over
-// a partial view; the shape is decided once, globally. The `handle_recall`
+//   3. `recall_resolve_namespace` on the bound (coordinator) shard → the one
+//      global resolution pass over the merged pool, reusing the identical
+//      `resolve_gathered` single-space RECALL uses.
+// The per-shard gather never resolves, so no shard decides a shape over a
+// partial view; the shape is decided once, globally. The `handle_recall`
 // door still refuses `scope = Namespace` — a single shard cannot serve it — so
 // this path is only ever reached through the connection-layer fan-out.
 // ---------------------------------------------------------------------------
 
-/// RRF smoothing constant for the cross-shard merge. Matches the intra-shard
-/// fusion `k` so a rank-1 hit from one shard and a rank-1 hit from another are
-/// weighted identically.
+/// RRF smoothing constant for the cross-shard merge.
+///
+/// This is a second, UNWEIGHTED pass, distinct from the planner's
+/// per-retriever fusion: every hit scores `1 / (k + rank)` on its
+/// within-shard rank, so a rank-1 hit counts the same whichever shard
+/// produced it. The planner's own `k` is adaptive in the pool size, so
+/// this value coincides with it only on the largest pools.
 const CROSS_SHARD_RRF_K: f32 = 60.0;
 
-/// One shard's namespace-wide gather partial: its raw candidate pool plus the
-/// shaping signals it computed locally (the grounded answer over its spaces, its
-/// HyPE answer-lead scores, and the graph anchor it resolved). The connection
-/// layer collects one per shard and merges them ([`merge_namespace_partials`]);
-/// brain-server holds these opaquely and never inspects the fields.
+/// One shard's namespace-wide gather partial: its raw candidate pool, and
+/// nothing else.
+///
+/// A pool is a retrieval artifact and a shape is a truth assertion, so there
+/// is nothing here to merge but candidates — which is what keeps the shard
+/// that happens to hold a subject's rows from deciding the answer's shape.
 pub struct NamespaceRecallPartial {
     memories: Vec<MemoryResult>,
-    grounded: GroundedOutcome,
-    hype_scores: HashMap<u128, f32>,
-    anchor: Option<EntityId>,
+    /// This shard's post-fusion drops. They travel with the partial because
+    /// the coordinator shard resolves the merged pool and never projects this
+    /// shard's rows, so a drop left behind here would be a drop the answer
+    /// never reports.
+    post_fusion_drops: PostFusionDrops,
 }
 
-/// The merged cross-shard shaping inputs for a namespace-wide recall: the global
-/// candidate pool plus the winning grounded answer, unioned HyPE scores, and the
-/// anchor from the shard that produced the grounded answer. Fed to
-/// [`recall_shape_namespace`] for the single global shaping pass. Opaque to
-/// brain-server.
+/// The merged cross-shard candidate pool for a namespace-wide recall, fed to
+/// [`recall_resolve_namespace`] for the single global resolution pass. Opaque
+/// to brain-server.
 pub struct MergedNamespaceRecall {
     memories: Vec<MemoryResult>,
-    grounded: GroundedOutcome,
-    hype_scores: HashMap<u128, f32>,
-    anchor: Option<EntityId>,
+    /// Every shard's post-fusion drops, concatenated. A drop is a fact about
+    /// one row, so the union is the answer's drop ledger — there is nothing
+    /// here to rank or to bound.
+    post_fusion_drops: PostFusionDrops,
 }
 
-/// Phase-C/D stage 1 (per shard): produce this shard's namespace-wide gather
-/// partial — its raw candidate pool AND the grounding/HyPE signals it computed
-/// over its own spaces. Normalises the request and forces the widened read
-/// scope, then runs the shared `gather_recall` (no shaping).
+/// Stage 1 (per shard): produce this shard's namespace-wide gather partial.
+/// Normalises the request and forces the widened read scope, then runs the
+/// shared `gather_recall`.
 pub async fn recall_gather_namespace(
     mut req: RecallRequest,
     ctx: &OpsContext,
@@ -421,119 +743,47 @@ pub async fn recall_gather_namespace(
     let gathered = gather_recall(&req, ctx).await?;
     Ok(NamespaceRecallPartial {
         memories: gathered.memories,
-        grounded: gathered.grounded,
-        hype_scores: gathered.hype_scores,
-        anchor: gathered.anchor,
+        post_fusion_drops: gathered.post_fusion_drops,
     })
 }
 
-/// Merge every shard's namespace-wide gather partial into one set of global
-/// shaping inputs:
-///   - **pool**: [`merge_recall_pools`] (RRF by within-shard rank, deduped, bounded);
-///   - **HyPE**: union of the per-shard score maps (a memory is owned by exactly
-///     one shard, so the keys are disjoint) — the answer-lead is now global;
-///   - **grounded**: the best-scoring `GroundedOutcome::Answer` across shards
-///     (a namespace-wide subject typically resolves on one shard), preferring an
-///     anchor-scoped answer on a near-tie — so a grounded commit fires even when
-///     the subject's facts live on a shard other than the coordinator.
+/// Merge every shard's gather partial into one global candidate pool
+/// ([`merge_recall_pools`]: RRF by within-shard rank, deduped, bounded).
 ///
-/// The anchor travels with the winning grounded answer's shard.
+/// The drop ledgers concatenate rather than merge: the merge ranks and bounds
+/// CANDIDATES, and a drop is not a candidate.
 pub fn merge_namespace_partials(partials: Vec<NamespaceRecallPartial>) -> MergedNamespaceRecall {
+    let mut post_fusion_drops: PostFusionDrops = Vec::new();
     let mut pools: Vec<Vec<MemoryResult>> = Vec::with_capacity(partials.len());
-    let mut hype_scores: HashMap<u128, f32> = HashMap::new();
-    // Best grounded answer across shards, with the anchor from the same shard.
-    let mut best_grounded: GroundedOutcome = GroundedOutcome::NoAnswer;
-    let mut best_score = f32::NEG_INFINITY;
-    let mut best_anchor: Option<EntityId> = None;
-    // A Some anchor from any shard, used as a fallback when no shard grounded.
-    let mut fallback_anchor: Option<EntityId> = None;
-
-    for p in partials {
-        pools.push(p.memories);
-        for (id, s) in p.hype_scores {
-            // Disjoint keys across shards; `max` is a harmless tie-break if a
-            // memory ever appeared under two shards' HyPE maps.
-            hype_scores
-                .entry(id)
-                .and_modify(|cur| {
-                    if s > *cur {
-                        *cur = s;
-                    }
-                })
-                .or_insert(s);
-        }
-        if fallback_anchor.is_none() {
-            fallback_anchor = p.anchor;
-        }
-        if let GroundedOutcome::Answer(ref answer, anchor_scoped) = p.grounded {
-            let score = grounded_answer_score(answer);
-            // Prefer a strictly higher score; on a near-tie prefer an
-            // anchor-scoped answer (it is the one allowed to COMMIT the lead).
-            let take = score > best_score + GROUNDED_MERGE_TIE_EPS
-                || ((score - best_score).abs() <= GROUNDED_MERGE_TIE_EPS
-                    && anchor_scoped
-                    && !matches!(best_grounded, GroundedOutcome::Answer(_, true)));
-            if take {
-                best_score = score;
-                best_anchor = p.anchor;
-                best_grounded = p.grounded;
-            }
-        }
+    for partial in partials {
+        post_fusion_drops.extend(partial.post_fusion_drops);
+        pools.push(partial.memories);
     }
-
-    let anchor = if matches!(best_grounded, GroundedOutcome::Answer(..)) {
-        best_anchor
-    } else {
-        fallback_anchor
-    };
     MergedNamespaceRecall {
         memories: merge_recall_pools(pools),
-        grounded: best_grounded,
-        hype_scores,
-        anchor,
+        post_fusion_drops,
     }
 }
 
-/// Phase-C/D stage 3 (coordinator shard): shape the MERGED cross-shard inputs
-/// into the final answer, reusing the identical `shape_recall` single-space
-/// RECALL uses. The cue vector is recomputed here (deterministic); the grounded
-/// answer, HyPE scores, and anchor come pre-merged from every shard, so the
-/// grounded commit + answer-lead reflect the whole namespace. Members owned by
-/// other shards still degrade gracefully in `shape_recall`'s per-member
-/// `vector_for` re-score (they fall back to the score on the `MemoryResult`).
-pub async fn recall_shape_namespace(
+/// Stage 3 (coordinator shard): resolve the MERGED cross-shard pool, through
+/// the identical `resolve_gathered` single-space RECALL uses.
+pub async fn recall_resolve_namespace(
     merged: MergedNamespaceRecall,
     mut req: RecallRequest,
     ctx: &OpsContext,
 ) -> Result<RecallResponseFrame, OpError> {
     let recall_started = Instant::now();
-    let client_requested_count = req.max_results != 0;
     normalize_recall_request(&mut req)?;
     req.scope = RecallScopeWire::Namespace;
-    let cue_vec = ctx.executor.embedder.embed(&req.cue_text).ok();
     let gathered = RecallGathered {
         memories: merged.memories,
+        post_fusion_drops: merged.post_fusion_drops,
         // Per-shard trace/metrics don't compose across a fan-out; the merged
-        // answer records a minimal sample (namespace-wide observability is a
-        // follow-up).
+        // answer records a minimal sample.
         trace: None,
         metric_sample: RecallMetricSample::empty(),
-        cue_vec,
-        anchor: merged.anchor,
-        grounded: merged.grounded,
-        hype_scores: merged.hype_scores,
     };
-    shape_recall(gathered, &req, ctx, client_requested_count, recall_started)
-}
-
-/// Near-tie epsilon for picking the best grounded answer across shards. Mirrors
-/// the intra-shard `TIE_EPS` used by `best_grounded_for_cue`.
-const GROUNDED_MERGE_TIE_EPS: f32 = 1e-4;
-
-/// The comparable score of a grounded answer — its top value's match cosine,
-/// the same key `best_grounded_for_cue` ranks candidates by within a shard.
-fn grounded_answer_score(answer: &GroundedAnswer) -> f32 {
-    answer.values.first().map(|v| v.match_score).unwrap_or(0.0)
+    resolve_gathered(gathered, &req, ctx, recall_started)
 }
 
 /// Merge per-shard candidate pools into one global pool for namespace-wide
@@ -546,9 +796,8 @@ fn grounded_answer_score(answer: &GroundedAnswer) -> f32 {
 /// pool budget so the downstream shaping pass stays bounded regardless of the
 /// shard count.
 ///
-/// This ordering primarily bounds and assembles the pool; `shape_recall`
-/// re-scores members by cue cosine, so the exact merge order only decides the
-/// no-cue fast path and the truncation cut.
+/// This ordering bounds and assembles the pool. It is a rank, so it decides
+/// which candidates are CONSIDERED and never which value is returned.
 pub fn merge_recall_pools(pools: Vec<Vec<MemoryResult>>) -> Vec<MemoryResult> {
     let mut best: HashMap<u128, (MemoryResult, f32)> = HashMap::new();
     for pool in pools {
@@ -654,15 +903,6 @@ fn retriever_kind(retriever: Retriever) -> RetrieverKind {
     }
 }
 
-/// Map the wire answer shape onto the query-metric outcome label.
-fn query_outcome(answer_kind: AnswerKindWire) -> QueryOutcome {
-    match answer_kind {
-        AnswerKindWire::Single => QueryOutcome::Single,
-        AnswerKindWire::Many => QueryOutcome::Many,
-        AnswerKindWire::None => QueryOutcome::None,
-    }
-}
-
 /// Record the read-path metrics for one served recall. Runs on EVERY
 /// recall (both return paths), post-hoc: a handful of atomic adds plus
 /// a per-lane and two query histogram observes. No lock, no allocation
@@ -671,7 +911,7 @@ fn record_recall_metrics(
     ctx: &OpsContext,
     started: Instant,
     sample: &RecallMetricSample,
-    answer_kind: AnswerKindWire,
+    shape: &Shape,
 ) {
     for &(kind, elapsed_ms, candidates) in &sample.per_lane {
         ctx.retriever_metrics.record(kind, elapsed_ms, candidates);
@@ -681,1024 +921,36 @@ fn record_recall_metrics(
         latency_ms,
         sample.effective_fusion_k,
         sample.rerank_invoked,
-        query_outcome(answer_kind),
+        query_outcome(shape),
     );
 }
 
-/// Honest abstention by structural anchor — unconditional, no flag/knob (FIX C).
-/// This gate owns the NO-ANCHOR case: the cue resolved no subject entity and the
-/// grounded layer produced no answer. It drops to an empty (None) answer when NO
-/// surviving member belongs (`!any_belongs`) — i.e. no member carries a belonging
-/// signal beyond the raw passage cosine (strong HyPE / lexical / graph /
-/// grounded). When some member does, the facts ship: the read never emits an
-/// empty answer over corroborated belonging. Substrate-safe: a stored subject's
-/// own memory is confirmed by a real lane (lexical/graph/grounded), so it belongs
-/// and this never fires; it triggers only when the cue's answer is nowhere in the
-/// store and only a lone passage-cosine echo remains.
-fn apply_anchor_abstention(
-    members: Vec<MemoryResult>,
-    anchor: Option<EntityId>,
-    grounded: &GroundedOutcome,
-    any_belongs: bool,
-) -> Vec<MemoryResult> {
-    if anchor.is_some() || matches!(grounded, GroundedOutcome::Answer(..)) {
-        return members;
-    }
-    if any_belongs {
-        members
-    } else {
-        Vec::new()
-    }
-}
-
-/// Kind-presence abstention — the adversarial-question gate (FIX C). This gate
-/// owns the SUBJECT-RESOLVED case: the cue resolved a subject (`anchor`) but the
-/// grounded typed-graph layer produced NO fact of the matching kind/role for it
-/// (`GroundedOutcome::NoAnswer`). The honest answer is often `None`, not a
-/// loosely-related memory. Two traps this closes:
-///   * subject-mismatch — "when did MELANIE run a race" when only Caroline did:
-///     the topical race memory is about Caroline, never linked to Melanie.
-///   * wrong-kind — the subject has facts, but none of the kind the cue asks
-///     for, so its own memories don't actually answer the question.
+/// Map a resolved shape onto the three-valued query-metric outcome label.
 ///
-/// Keyed on `any_belongs`: the set is KEPT whenever some surviving member carries
-/// a belonging signal beyond the raw passage cosine (strong HyPE / lexical /
-/// graph / grounded), and ABSTAINS (→ `None`) only when none does. A truly
-/// adversarial cue — a resolved subject whose only surfaced memories are off-cue
-/// buried facts (no lexical/graph lane, no grounded source, no strong HyPE, only
-/// a lone passage cosine) — does not belong and abstains; a real episodic answer
-/// grounded simply hadn't extracted lands in some independent lane, so it belongs
-/// and is kept.
-///
-/// Never fires when the grounded layer DID answer (the typed graph has the
-/// fact) or when no subject resolved (that is [`apply_anchor_abstention`]'s
-/// job). Pure: unit-testable.
-fn apply_kind_presence_abstention(
-    members: Vec<MemoryResult>,
-    anchor: Option<EntityId>,
-    grounded: &GroundedOutcome,
-    any_belongs: bool,
-) -> Vec<MemoryResult> {
-    // Only the "subject resolved, but no matching-kind fact" case is ours.
-    if anchor.is_none() || matches!(grounded, GroundedOutcome::Answer(..)) {
-        return members;
-    }
-    if any_belongs {
-        members
-    } else {
-        Vec::new()
-    }
-}
-
-/// Unique multi-lane consensus collapse (model-free, no per-read model). Uses the
-/// per-lane contributions the fan-out already recorded: a memory found by MORE
-/// independent lanes (semantic / lexical / graph) is a stronger belonging signal.
-///
-/// Collapse the set to a crisp Single ONLY when BOTH agree:
-///   * exactly one member has the maximum lane count, and that maximum is ≥ 2
-///     (a unique multi-lane consensus), AND
-///   * that same member is the highest-belonging member (`top_member_id`).
-///
-/// Requiring both is what protects recall on paraphrase / lexical cues: a lexical
-/// term-matcher can hit two cheap lanes and win the lane count while NOT being the
-/// real answer; without the score-agreement guard the collapse would discard the
-/// true answer. When the two signals disagree (or there is no unique consensus, or
-/// the max is a single lane), the full set is returned unchanged — recall is never
-/// reduced. Pure (no `ctx`): unit-testable.
-fn consensus_collapse(
-    mut out: Vec<MemoryResult>,
-    top_member_id: Option<u128>,
-) -> Vec<MemoryResult> {
-    let lanes = |m: &MemoryResult| m.contributing_retrievers.len();
-    if out.is_empty() {
-        return out;
-    }
-    let max_lanes = out.iter().map(&lanes).max().unwrap_or(0);
-    if max_lanes < 2 {
-        return out;
-    }
-    let consensus: Vec<usize> = out
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| lanes(m) == max_lanes)
-        .map(|(i, _)| i)
-        .collect();
-    if consensus.len() == 1
-        && out
-            .get(consensus[0])
-            .is_some_and(|m| Some(m.memory_id) == top_member_id)
-    {
-        let m = out.swap_remove(consensus[0]);
-        out.clear();
-        out.push(m);
-    }
-    out
-}
-
-/// The support count at which a memory is CROSS-LANE CORROBORATED — two or more
-/// independent lanes agree it belongs to the cue. This is the single
-/// corroboration gate the grounded commit (FIX B) requires before a value may
-/// lead: grounded alone (support 1) is not enough; a second independent lane
-/// (semantic / lexical / graph / HyPE) must confirm it.
-const SUPPORT_CORROBORATED: u8 = 2;
-
-/// Belonging-cosine floor at which the SEMANTIC lane counts as corroborating
-/// [`support`] — deliberately far above the membership band's `MEMBERSHIP_ABS_FLOOR`
-/// (0.20). The band floor is a junk cutoff for RECALL (which passages to keep);
-/// this is a PRECISION cutoff for ABSTENTION (which passages actually *confirm*
-/// belonging). They must differ because BGE-small cosines are compressed: an
-/// off-topic cue scores ~0.45 against everything, clearing the recall floor but
-/// confirming nothing. Set at the grounded strong-match sibling (`0.6`) so a
-/// nonsense cue's ~0.45 top no longer counts as support (→ `None`) while a real
-/// cue's strong top (or its HyPE / lexical / graph lane) still does. Calibrated
-/// against the read fixtures; NOT independently tuned per corpus (see the
-/// full-eval follow-up).
-const STRONG_SEMANTIC_SUPPORT: f32 = 0.6;
-
-/// HyPE answer-lead floor at which the HyPE lane counts as corroborating
-/// [`support`]. HyPE cosine is cue↔hypothetical-question and suffers the same BGE
-/// compression as the passage lane: an off-topic cue still matches *some*
-/// generated question at ~0.5, so — once the semantic lane was strong-gated —
-/// a loose HyPE match was the remaining signal keeping the abstention gate from
-/// ever reaching `None`. Only a genuinely strong lead now CORROBORATES (blocks
-/// abstention / feeds a grounded commit). This refines the original "every lane's
-/// bar is loose; trust agreement across lanes" design for the COSINE lanes only:
-/// under BGE compression a loose cosine lane is not real evidence, whereas the
-/// discrete lanes (lexical / graph / grounded) still corroborate at their natural
-/// bar. Answer-relevance ORDERING is unaffected — it sorts by raw HyPE score with
-/// no floor. Same value as the semantic bar (one compressed-cosine problem);
-/// calibrated against the read fixtures, full-eval sweep is the follow-up.
-const STRONG_HYPE_SUPPORT: f32 = 0.6;
-
-/// The cosine gap below which BGE-small cannot reliably distinguish two
-/// passages (or two cue↔hypothetical-question matches). BGE-small cosines are
-/// compressed, so a corpus of near-duplicate passages that differ only in one
-/// exact token scores within a hair on cosine (measured ~0.727–0.739 across a
-/// 50-way near-duplicate probe). Ordering such a set by that cosine alone is
-/// query-independent and strands the one document the cue's exact token
-/// matches. `order_by_answer_relevance` therefore quantises the two cosine-
-/// scale signals (HyPE answer-relevance, passage cosine) at this resolution:
-/// members within half a bucket of the best are treated as indistinguishable,
-/// and the RRF `fused_score` — which carries the lexical / graph evidence a
-/// cosine cannot — breaks the tie. A genuine cosine gap (larger than this)
-/// still decides, so a real topical / answer signal is never overridden by
-/// lexical coverage. Not per-corpus tuned: it is the model's discriminative
-/// floor, comfortably above the observed near-duplicate spread.
-const TOPICAL_COSINE_RESOLUTION: f32 = 0.05;
-
-/// Count the INDEPENDENT lanes that confirm a memory belongs to the cue — the
-/// ONE unifying corroboration signal the read path keys its belonging decisions
-/// on (FIX A/B/C). Each lane is a distinct, independently-computed source of
-/// evidence, so a memory two of them agree on is corroborated in a way no single
-/// lane (however strong) can be:
-///   * semantic — a STRONG semantic match (`strong_semantic`): the belonging
-///     cosine clears `STRONG_SEMANTIC_SUPPORT`, NOT merely the membership band's
-///     junk floor. This is deliberate. The old rule counted any band member or
-///     any Semantic fan-out lane, both true above the 0.20 floor — but BGE-small
-///     cosines are compressed, so an off-topic cue still scores ~0.45 against
-///     everything and would count as "supported", defeating the abstention gate
-///     (a nonsense cue could never fall to `None`). Requiring a strong cosine
-///     makes the semantic lane a real belonging signal; genuinely answerable
-///     paraphrase cues that sit below the strong bar are caught by the HyPE
-///     answer-lead / lexical / graph lanes below, which are unchanged.
-///   * lexical  — a Lexical fan-out lane (keyword / paraphrase surface match);
-///   * graph    — a Graph fan-out lane (reached by the entity-graph walk);
-///   * grounded — the memory is a source of the grounded typed-graph answer;
-///   * HyPE     — its write-time hypothetical question answers the cue with a
-///     STRONG lead (`hype >= STRONG_HYPE_SUPPORT`), for the same reason.
-///
-/// `lanes` MUST be the REAL fan-out contributions, not the synthetic `Graph`
-/// lane that structured / anchor-direct hydration stamps on a row it fabricated
-/// — otherwise the graph lane would double-count the grounded signal. The caller
-/// (`build_membership`) passes `by_id`'s real lanes and leaves `lanes` empty for
-/// a hydrate-only row, so such a row is supported only by its grounded / HyPE /
-/// strong-semantic signals. Pure: unit-testable.
-fn support(
-    id: u128,
-    lanes: &[RetrieverNameWire],
-    strong_semantic: bool,
-    grounded_sources: &HashSet<u128>,
-    hype: &HashMap<u128, f32>,
-) -> u8 {
-    let has = |want: RetrieverNameWire| lanes.contains(&want);
-    let mut n = 0u8;
-    if strong_semantic {
-        n += 1;
-    }
-    if has(RetrieverNameWire::Lexical) {
-        n += 1;
-    }
-    if has(RetrieverNameWire::Graph) {
-        n += 1;
-    }
-    if grounded_sources.contains(&id) {
-        n += 1;
-    }
-    if hype.get(&id).copied().unwrap_or(0.0) >= STRONG_HYPE_SUPPORT {
-        n += 1;
-    }
-    n
-}
-
-/// Order the membership set by ANSWER RELEVANCE, unconditionally (Phase 1).
-///
-/// The two signals the read conflates are distinct: `cos` (passage↔cue cosine)
-/// measures TOPICAL adjacency ("is this memory about the topic"), while `hype`
-/// (the best cosine between the cue and any hypothetical question generated FROM
-/// the memory at write time) measures ANSWER RELEVANCE ("does this memory ANSWER
-/// the cue"). The dominant read failure was a topically-adjacent memory LEADING
-/// the list while the answering memory sat below it. So answer-relevance is the
-/// PRIMARY sort key and topical cosine only the SECONDARY tiebreak — always, not
-/// conditionally.
-///
-/// Membership is never changed: this only reorders the members already admitted,
-/// so recall is untouched. When the HyPE signal is ABSENT or FLAT (no member's
-/// answer-lead discriminates it from any other — e.g. no HyPE index, or a purely
-/// lexical / paraphrase cue the question-bridge doesn't separate) there is no
-/// answer-relevance signal to order by, so the existing (cosine / assembly) order
-/// is kept verbatim — no regression on those cues. Pure: unit-testable.
-fn order_by_answer_relevance(
-    mut out: Vec<MemoryResult>,
-    hype: &HashMap<u128, f32>,
-    cos: &HashMap<u128, f32>,
-) -> Vec<MemoryResult> {
-    if out.len() < 2 {
-        return out;
-    }
-    let h = |m: &MemoryResult| hype.get(&m.memory_id).copied().unwrap_or(0.0);
-    let c = |m: &MemoryResult| {
-        cos.get(&m.memory_id)
-            .copied()
-            .unwrap_or_else(|| m.similarity_score.max(0.0))
-    };
-    let f = |m: &MemoryResult| m.fused_score;
-
-    // ── EXACT-TOKEN LEAD ────────────────────────────────────────────────────
-    // A UNIQUE original-query lexical hit — exactly one member carries the cue's
-    // exact token — is a high-precision exact-match signal that neither cosine,
-    // HyPE, nor even the RRF fused_score reliably surfaces. On a dense near-
-    // duplicate corpus the one document carrying the cue's exact token scores
-    // within a hair of its neighbours on cosine (measured: 50 near-duplicates all
-    // at ~0.73), its HyPE is sub-floor noise, and the semantic-rank spread buries
-    // its small lexical bump in fused_score — yet it is the ONE document that
-    // answers the cue. Lead with it, then the RRF fused order, then cosine.
-    //
-    // Three guards confine this to the genuine exact-match case so diverse
-    // corpora never regress:
-    //   * UNIQUENESS — a low-specificity term matches many members (all tagged
-    //     Lexical), so `sole` is `None` and this path is skipped; PRF-expanded
-    //     lexical tags are already stripped from `contributing_retrievers`, so
-    //     only a genuine original-query match counts.
-    //   * NO STANDOUT ANSWER-LEAD — no member's HyPE clearly leads the rest. This
-    //     is measured as FLATNESS (top HyPE minus second-best HyPE below the
-    //     resolution), NOT magnitude: BGE-small cosines are so compressed that
-    //     even a random nonce cue scores ≥ the support floor against SOME
-    //     generated question, so an absolute floor would never engage. A genuine
-    //     answerable cue instead makes one member's answer-lead STAND OUT from
-    //     the pack; when it does, the standard answer-relevance ordering below
-    //     leads with that member instead.
-    //   * TOPICALLY COMPETITIVE — the unique hit's own passage cosine is within
-    //     BGE's discriminative resolution of the best member, so a real topical
-    //     answer that clearly out-cosines a stray one-word lexical coincidence
-    //     still wins (the coverage-bias guard), computed per-member rather than
-    //     on the whole set's spread (robust to a few low-cosine members).
-    let best_c = out.iter().map(&c).fold(f32::NEG_INFINITY, f32::max);
-    let (best_h, second_h) = {
-        let (mut b, mut s) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for m in &out {
-            let v = h(m);
-            if v > b {
-                s = b;
-                b = v;
-            } else if v > s {
-                s = v;
-            }
-        }
-        (b, s)
-    };
-    let answer_lead_stands_out = (best_h - second_h) >= TOPICAL_COSINE_RESOLUTION;
-    if !answer_lead_stands_out {
-        let lexical_members: Vec<u128> = out
-            .iter()
-            .filter(|m| {
-                m.contributing_retrievers
-                    .contains(&RetrieverNameWire::Lexical)
-            })
-            .map(|m| m.memory_id)
-            .collect();
-        if let [sole] = lexical_members.as_slice() {
-            let sole = *sole;
-            let sole_cos = out
-                .iter()
-                .find(|m| m.memory_id == sole)
-                .map(c)
-                .unwrap_or(0.0);
-            if (best_c - sole_cos) < TOPICAL_COSINE_RESOLUTION {
-                out.sort_by(|a, b| {
-                    // The unique exact-token match (`true`) ranks first.
-                    (b.memory_id == sole)
-                        .cmp(&(a.memory_id == sole))
-                        .then_with(|| f(b).partial_cmp(&f(a)).unwrap_or(std::cmp::Ordering::Equal))
-                        .then_with(|| c(b).partial_cmp(&c(a)).unwrap_or(std::cmp::Ordering::Equal))
-                });
-                return out;
-            }
-        }
-        // No qualifying unique lexical hit — fall through to standard ordering.
-    }
-
-    // ── STANDARD ANSWER-RELEVANCE ORDERING ──────────────────────────────────
-    // Answer-relevance (HyPE) is the PRIMARY key, topical cosine the SECONDARY
-    // tiebreak. Flat / absent HyPE carries no answer-relevance signal, so the
-    // incoming (cosine / assembly) order is preserved verbatim — the
-    // lexical/paraphrase no-regression guarantee.
-    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    for m in &out {
-        let v = h(m);
-        lo = lo.min(v);
-        hi = hi.max(v);
-    }
-    if (hi - lo) <= f32::EPSILON {
-        return out;
-    }
-    // Stable sort: equal (hype, cos) members keep their incoming relative order.
-    out.sort_by(|a, b| {
-        h(b).partial_cmp(&h(a))
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| c(b).partial_cmp(&c(a)).unwrap_or(std::cmp::Ordering::Equal))
-    });
-    out
-}
-
-/// The strong-match floor a grounded typed-graph value must clear before it may
-/// be COMMITTED as the answer lead — deliberately above the grounded overlay's
-/// loose `GROUNDED_MATCH_FLOOR` (0.5). At the floor a grounded match is close
-/// enough to BOOST ordering but far too loose to lead the answer: it is the
-/// cosine-vs-predicate-name match that once hijacked whole benchmarks. Requiring
-/// 0.6 means only a clearly-answering typed-graph value takes the lead.
-const GROUNDED_SINGLE_STRONG_MATCH: f32 = 0.6;
-
-/// The lead the grounded answer commits: the source-memory ids that constitute
-/// the answer, in grounded order (Single → one; Set → each distinct member, most
-/// recent first), and the answer SHAPE they set.
-struct CommitLead {
-    ids: Vec<u128>,
-    shape: AnswerKindWire,
-}
-
-/// Decide whether the grounded typed-graph answer should be COMMITTED as the
-/// lead (Phase 2/3), returning the ordered lead ids and the answer shape, or
-/// `None` to fall through to plain answer-relevance ordering.
-///
-/// The old `grounded_single_collapse` required full sem-lane consensus (the
-/// grounded and semantic lanes agreeing on the same top-belonging memory) — a
-/// deliberately conservative guard against the grounded-first regression (recall
-/// 0.75→0.10, a loose predicate-name match on the WRONG subject hijacking the
-/// answer with no episodic fallback). Two things make an aggressive commit safe
-/// now and both are preserved:
-///   1. ANCHOR-SCOPE — the grounded answer's subject is a resolved NAMED anchor
-///      (`GroundedOutcome::Answer(_, anchor_scoped=true)`; see the enum doc). A
-///      wrong-subject / self-loose match is never anchor-scoped, so it can never
-///      commit.
-///   2. EPISODIC RETENTION — the caller keeps the full membership list appended
-///      BELOW the committed lead (see `apply_grounded_commit`). A wrong commit
-///      can only MIS-ORDER; it can never drop the real answer from the set.
-///
-/// Together with the ≥0.6 strong-match floor AND the corroboration gate below,
-/// these replace the sem-lane consensus gate: grounded commits often enough to
-/// raise crisp-answer coverage, but only for a value an independent lane also
-/// confirms, so a lone topical neighbor can never hijack the lead.
-///
-/// FIX B — CORROBORATION-GATED COMMIT. The ≥0.6 match floor is a NECESSARY floor,
-/// not the whole gate: a grounded value may lead only when its source memory is
-/// cross-lane CORROBORATED (`support >= SUPPORT_CORROBORATED`, i.e. grounded plus
-/// at least one independent lane). `support_of` is the unifying [`support`]
-/// lookup the caller passes; grounded itself already contributes one lane, so
-/// this demands a second. This demotes a lone topical-cosine neighbor (grounded-
-/// only, support 1) to the answer-relevance-ordered list while a genuinely-
-/// answering fact multiple lanes agree on still commits — preserving the
-/// `other` / `single_hop` gains, which are corroborated by construction.
-///
-/// Shapes:
-///   * `AnswerKind::Single` (or a lone Set member) whose value clears 0.6 with a
-///     real, corroborated source memory → commit that ONE memory, shape `Single`.
-///   * `AnswerKind::Set` whose representative clears 0.6 and at least one member
-///     is corroborated → commit ALL distinct source memories, shape `Many`. This
-///     is the enumeration-completeness case ("what did X research?" → both facts).
-///
-/// Pure (no `ctx`): unit-testable.
-fn grounded_commit(
-    grounded: &GroundedOutcome,
-    support_of: &impl Fn(u128) -> u8,
-) -> Option<CommitLead> {
-    let GroundedOutcome::Answer(a, anchor_scoped) = grounded else {
-        return None;
-    };
-    // The WS-B subject-scope guard: only a value about the resolved named anchor
-    // may lead.
-    if !*anchor_scoped {
-        return None;
-    }
-    match a.kind {
-        AnswerKind::None => None,
-        AnswerKind::Single => {
-            let v = a.values.first()?;
-            if v.match_score < GROUNDED_SINGLE_STRONG_MATCH {
-                return None;
-            }
-            let raw = v.source_memory?.raw();
-            if raw == 0 {
-                return None;
-            }
-            // FIX B: the one source must be cross-lane corroborated to lead.
-            if support_of(raw) < SUPPORT_CORROBORATED {
-                return None;
-            }
-            Some(CommitLead {
-                ids: vec![raw],
-                shape: AnswerKindWire::Single,
-            })
-        }
-        AnswerKind::Set => {
-            // The representative (recency head) must clear the strong floor; the
-            // whole set shares one match_score, so this gates the group.
-            let head = a.values.first()?;
-            if head.match_score < GROUNDED_SINGLE_STRONG_MATCH {
-                return None;
-            }
-            let mut ids: Vec<u128> = Vec::new();
-            let mut seen: HashSet<u128> = HashSet::new();
-            for v in &a.values {
-                if let Some(mid) = v.source_memory {
-                    let raw = mid.raw();
-                    if raw != 0 && seen.insert(raw) {
-                        ids.push(raw);
-                    }
-                }
-            }
-            if ids.is_empty() {
-                return None;
-            }
-            // FIX B: at least one member of the set must be cross-lane
-            // corroborated. A whole set of grounded-only neighbors (none confirmed
-            // by another lane) must not lead; a set the answer lanes agree on does.
-            if !ids.iter().any(|id| support_of(*id) >= SUPPORT_CORROBORATED) {
-                return None;
-            }
-            Some(CommitLead {
-                ids,
-                shape: AnswerKindWire::Many,
-            })
-        }
-    }
-}
-
-/// Apply a grounded commit: the committed lead memories move to the FRONT (in
-/// grounded order), and the rest of the membership is answer-relevance ordered
-/// and RETAINED below — never cleared. This is the standing-guardrail contract:
-/// the grounded value leads, but a wrong commit can only mis-order because the
-/// real answer is still somewhere in the retained set. Pure: unit-testable.
-fn apply_grounded_commit(
-    out: Vec<MemoryResult>,
-    lead: &CommitLead,
-    hype: &HashMap<u128, f32>,
-    cos: &HashMap<u128, f32>,
-) -> Vec<MemoryResult> {
-    let lead_set: HashSet<u128> = lead.ids.iter().copied().collect();
-    let (mut leads, rest): (Vec<MemoryResult>, Vec<MemoryResult>) = out
-        .into_iter()
-        .partition(|m| lead_set.contains(&m.memory_id));
-    // Leads in grounded (recency) order: index into `lead.ids`.
-    leads.sort_by_key(|m| {
-        lead.ids
-            .iter()
-            .position(|id| *id == m.memory_id)
-            .unwrap_or(usize::MAX)
-    });
-    let mut result = leads;
-    result.extend(order_by_answer_relevance(rest, hype, cos));
-    result
-}
-
-/// Build the membership set for a cue: `S_struct ∪ S_sem`, deduped by memory id,
-/// then ORDERED and (optionally) LED by the grounded commit.
-///
-/// Decision order (documented once, the single source of truth — every belonging
-/// decision keys on the ONE unifying [`support`] signal):
-///   0. Assemble the union — intersection (both lanes) ∪ structured-only
-///      (hydrated) ∪ verified-semantic — then graph-anchor injection for
-///      buried-fact recall. This fixes MEMBERSHIP (which memories belong) and is
-///      never reduced downstream: recall is untouched.
-///   1. COMPUTE SUPPORT — for every member, count the independent lanes that
-///      confirm it (semantic / lexical / graph / grounded / HyPE) via `support_of`
-///      over the REAL fan-out lanes. This single count drives steps 2 and the
-///      caller's abstention (FIX C).
-///   2. GROUNDED COMMIT (FIX B): if the grounded answer is anchor-scoped, clears
-///      the strong floor, AND its source memory is cross-lane corroborated
-///      (`support >= SUPPORT_CORROBORATED`), its value(s) become the LEAD and set
-///      the answer SHAPE — Single (one source, FIX A keeps it Single) or a
-///      cue-scoped Set (FIX A: distinct on-cue objects). An uncorroborated
-///      grounded value does NOT commit; the set falls to answer-relevance
-///      ordering. The rest of the membership is RETAINED below, never cleared (the
-///      standing guardrail: a wrong commit can only mis-order, never drop the
-///      real answer).
-///   3. ANSWER-RELEVANCE ordering: the remaining / episodic members are ordered by
-///      the HyPE answer-lead (PRIMARY) with passage cosine (SECONDARY) — the
-///      answering memory leads over a topical neighbor. When no commit fires this
-///      orders the whole set, then the lane-consensus collapse may crisp it.
-///   4. Episodic is ALWAYS retained below the committed lead.
-///   5. ABSTENTION (FIX C, applied by the caller): abstain only when the max
-///      support across members is 0 — hence this returns that scalar.
-///
-/// Returns `(members, committed_shape, any_belongs)`: `committed_shape` is `Some`
-/// only when a grounded commit fired; `any_belongs` is true when at least one
-/// returned member carries a non-passage-cosine belonging signal (strong HyPE,
-/// lexical, graph, or grounded) — the corroboration the caller's abstention gates
-/// key on. A lone semantic-cosine member does NOT set it.
-#[allow(clippy::too_many_arguments)]
-fn build_membership(
-    ranked: Vec<MemoryResult>,
-    grounded: &GroundedOutcome,
-    req: &RecallRequest,
-    ctx: &OpsContext,
-    cue_vec: &[f32; brain_embed::VECTOR_DIM],
-    anchor: Option<EntityId>,
-    client_requested_count: bool,
-    hype_scores: &HashMap<u128, f32>,
-) -> (Vec<MemoryResult>, Option<AnswerKindWire>, bool) {
-    // Membership = candidates within the query-relative cosine band of the best
-    // match. Recall-safe; shape-loose on dense single-subject corpora and cannot
-    // abstain (BGE cosines too compressed). A reliable belonging/abstention
-    // signal must NOT depend on a per-read model (cross-encoder = latency) — it
-    // has to come from structure already computed in the fan-out; tracked below.
-    let mut scored: Vec<(MemoryResult, f32)> = ranked
-        .into_iter()
-        .map(|m| {
-            // Belonging score = the STRONGER of the direct passage cosine and the
-            // score the fan-out already assigned this hit. The fan-out score
-            // carries signals the raw passage vector does NOT: a HyPE question-
-            // vector match (the cue matched a hypothetical question generated FROM
-            // this memory — the paraphrase bridge), the best-of-lanes union, and
-            // the in-txn overlay cosine. Re-scoring on the passage vector alone
-            // would discard those and drop a paraphrase-/lexical-surfaced answer
-            // below the membership band (measured: passage cosine ~0.5 on indirect
-            // cues while HyPE surfaced the gold). Taking the max keeps such a hit
-            // in the set and leaves direct-cosine hits unchanged.
-            //
-            // A pending in-txn write isn't in the HNSW yet (`vector_for` misses),
-            // so its score comes entirely from `similarity_score` — preserving the
-            // read-your-writes guarantee.
-            let passage = ctx
-                .semantic_retriever
-                .vector_for(MemoryId::from_raw(m.memory_id))
-                .map(|v| cosine(cue_vec, &v).max(0.0))
-                .unwrap_or(0.0);
-            let cos = passage.max(m.similarity_score.max(0.0));
-            (m, cos)
-        })
-        .collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Per-member belonging cosine — the SECONDARY key for answer-relevance
-    // ordering (Phase 1). Captured before `scored` is consumed into `by_id`.
-    let cos_by_id: HashMap<u128, f32> = scored.iter().map(|(m, c)| (m.memory_id, *c)).collect();
-
-    let top = scored.first().map(|(_, c)| *c).unwrap_or(0.0);
-    let band = top * MEMBERSHIP_REL_BAND;
-    let mut s_sem: Vec<MemoryResult> = Vec::new();
-    let mut sem_ids: HashSet<u128> = HashSet::new();
-    if top >= MEMBERSHIP_ABS_FLOOR {
-        for (m, c) in &scored {
-            if *c >= MEMBERSHIP_ABS_FLOOR && *c >= band {
-                sem_ids.insert(m.memory_id);
-                s_sem.push(m.clone());
-            }
-        }
-    }
-    // Snapshot the VERIFIED-SEMANTIC set (the cosine-band members only) before the
-    // lexical/graph loop widens `sem_ids` for membership assembly. The [`support`]
-    // signal's semantic lane must count only a genuine semantic-band confirmation,
-    // never a member that entered the membership set on a lexical/graph lane — that
-    // lane is counted on its own, so mixing it in here would double-count.
-    let verified_sem_ids = sem_ids.clone();
-    // Lexical / graph belonging. A hit independently confirmed by a
-    // non-semantic lane — it surfaced in the lexical or graph fan-out, or in
-    // two lanes at once — belongs to the cue even when its embedding cosine
-    // sits below the semantic floor. Keyword and paraphrase cues match
-    // lexically at a low cosine; the fan-out already did that matching, so the
-    // membership set must not discard it. This is the same cross-lane
-    // confirmation the abstention gate trusts, applied here at construction so
-    // a real lexical hit survives to be returned instead of being gated out by
-    // the cosine floor.
-    for (m, _c) in &scored {
-        if sem_ids.contains(&m.memory_id) {
-            continue;
-        }
-        let lane_confirmed = m.contributing_retrievers.len() >= 2
-            || m.contributing_retrievers
-                .iter()
-                .any(|r| !matches!(r, RetrieverNameWire::Semantic));
-        if lane_confirmed {
-            sem_ids.insert(m.memory_id);
-            s_sem.push(m.clone());
-        }
-    }
-    let by_id: HashMap<u128, MemoryResult> =
-        scored.into_iter().map(|(m, _)| (m.memory_id, m)).collect();
-
-    // S_struct: the precise typed-graph answer — grounded value source memories.
-    let mut struct_ids: Vec<MemoryId> = Vec::new();
-    let mut struct_seen: HashSet<u128> = HashSet::new();
-    if let GroundedOutcome::Answer(answer, _) = grounded {
-        for v in &answer.values {
-            if let Some(mid) = v.source_memory {
-                if mid.raw() != 0 && struct_seen.insert(mid.raw()) {
-                    struct_ids.push(mid);
-                }
-            }
-        }
-    }
-
-    let mut out: Vec<MemoryResult> = Vec::new();
-    let mut placed: HashSet<u128> = HashSet::new();
-
-    // 1. Intersection: structured sources the verified-semantic lane also kept —
-    //    both signals agree, strongest confirmation.
-    for mid in &struct_ids {
-        let raw = mid.raw();
-        if sem_ids.contains(&raw) {
-            if let Some(m) = by_id.get(&raw) {
-                if placed.insert(raw) {
-                    out.push(m.clone());
-                }
-            }
-        }
-    }
-    // 2. Structured-only: precise answer the verification band dropped or the
-    //    fan-out missed. Hydrate it — the typed graph reaching a memory the
-    //    vector lane missed is the whole point.
-    let mut hydrate_missing: Vec<MemoryId> = Vec::new();
-    for mid in &struct_ids {
-        let raw = mid.raw();
-        if placed.contains(&raw) {
-            continue;
-        }
-        match by_id.get(&raw) {
-            Some(m) => {
-                if placed.insert(raw) {
-                    out.push(m.clone());
-                }
-            }
-            None => hydrate_missing.push(*mid),
-        }
-    }
-    if !hydrate_missing.is_empty() {
-        if let Ok(rtxn) = ctx.executor.metadata.read_txn() {
-            if let Ok(extra) = hydrate_memories_by_id(&rtxn, &hydrate_missing, req, ctx) {
-                for e in extra {
-                    if placed.insert(e.memory_id) {
-                        out.push(e);
-                    }
-                }
-            }
-        }
-    }
-    // 3. Verified-semantic-only, in cosine-descending order.
-    for m in s_sem {
-        if placed.insert(m.memory_id) {
-            out.push(m);
-        }
-    }
-
-    // ── GRAPH-ANCHORED INJECTION (buried-fact recall) ──────────────────────
-    // When the cue resolved to a real subject entity, pull that entity's OWN
-    // facts directly — bypassing the cosine cutoff that governs S_sem. A buried
-    // fact is one whose stored phrasing is semantically distant from the cue's
-    // phrasing: it never enters any lane's top-K, and (when its predicate also
-    // fails the grounded match floor) S_struct never reaches it either, so it
-    // can't be recalled at all. But if the cue's subject is correctly resolved,
-    // every fact ABOUT that subject is a candidate answer regardless of cosine —
-    // belonging here is decided by the graph edge, not the embedding distance.
-    //
-    // Two direct sources, both via existing accessors (no new tables):
-    //   * the subject's current statements → their first evidence memory, and
-    //   * memories with a Mentions edge to the subject (Memory→Entity, so we
-    //     walk it in reverse from the entity).
-    // Hydration reuses `hydrate_memories_by_id`, which re-applies the same
-    // space/kind/context/salience/age/tombstone filters as every other path, so
-    // this never leaks a memory the caller couldn't otherwise see.
-    //
-    // Strictly additive and bounded: only ids NOT already placed are appended,
-    // and the pull is capped at the per-read result scale before the safety
-    // ceiling below trims the whole set. It can only ADD recall — it runs BEFORE
-    // ordering so an injected buried fact that genuinely answers the cue is
-    // answer-relevance ordered up rather than stranded at the tail. It never
-    // reorders or drops an existing member.
-    if let Some(anchor) = anchor {
-        let already: HashSet<u128> = placed.clone();
-        if let Some(extra) = anchor_direct_memories(anchor, &already, req, ctx) {
-            for e in extra {
-                if placed.insert(e.memory_id) {
-                    out.push(e);
-                }
-            }
-        }
-    }
-
-    // ── SUPPORT (the one unifying corroboration signal) ─────────────────────
-    // For any memory id, count the INDEPENDENT lanes confirming it. Computed over
-    // the REAL fan-out lanes (`by_id`) — NOT the synthetic `Graph` lane that
-    // structured / anchor-direct hydration stamps on rows it fabricated — plus the
-    // verified-semantic band, the grounded sources, and the HyPE answer-lead. This
-    // is the single seam FIX B (commit corroboration) and FIX C (abstention) both
-    // key on. A hydrate-only row is absent from `by_id`, so its lanes are empty and
-    // it is supported only by its grounded / HyPE / semantic-band signals.
-    let grounded_sources = &struct_seen;
-    let support_of = |id: u128| -> u8 {
-        let lanes: &[RetrieverNameWire] = by_id
-            .get(&id)
-            .map(|b| b.contributing_retrievers.as_slice())
-            .unwrap_or(&[]);
-        // Semantic counts as SUPPORT only when the belonging cosine is genuinely
-        // strong — not merely inside the recall band. `verified_sem_ids` admits
-        // anything above the 0.20 junk floor, which BGE compression makes true
-        // even for an off-topic cue; gating on `STRONG_SEMANTIC_SUPPORT` here is
-        // what lets the abstention gate reach `None`. Membership (recall) is
-        // untouched: the member still belongs; it just doesn't *corroborate*.
-        let strong_semantic = verified_sem_ids.contains(&id)
-            && cos_by_id.get(&id).copied().unwrap_or(0.0) >= STRONG_SEMANTIC_SUPPORT;
-        support(id, lanes, strong_semantic, grounded_sources, hype_scores)
-    };
-
-    // ── LEAD + ORDER (grounded commit, then answer-relevance) ───────────────
-    // Grounded commit decides the lead + shape when it fires; otherwise the whole
-    // set is answer-relevance ordered and the lane-consensus collapse may crisp
-    // it. In BOTH branches the episodic set is retained below the lead — recall is
-    // never discarded (the standing grounded-first tripwire).
-    let no_commit = |out: Vec<MemoryResult>| -> (Vec<MemoryResult>, Option<AnswerKindWire>) {
-        let out = order_by_answer_relevance(out, hype_scores, &cos_by_id);
-        // The lane-consensus collapse keys on the NEW answer-relevance leader
-        // (out[0] after ordering), so it only crisps to a Single when the
-        // best-answering member is also the unique multi-lane consensus.
-        let top_member_id = out.first().map(|m| m.memory_id);
-        (consensus_collapse(out, top_member_id), None)
-    };
-    // FIX B: `grounded_commit` now enforces corroboration internally (a lead
-    // source must clear `SUPPORT_CORROBORATED`), so an uncorroborated grounded
-    // value returns `None` here and falls through to `no_commit`.
-    let (mut out, committed_shape, committed_lead_count) =
-        match grounded_commit(grounded, &support_of) {
-            // Honor the commit only when at least one lead memory is actually present
-            // in the visible set: a grounded source filtered out by the visibility
-            // pass (space/kind/context/tombstone) must not set a shape with no backing
-            // member. Otherwise fall through to plain answer-relevance ordering.
-            Some(lead) if lead.ids.iter().any(|id| placed.contains(id)) => {
-                let shape = lead.shape;
-                let lead_n = lead.ids.iter().filter(|id| placed.contains(id)).count();
-                (
-                    apply_grounded_commit(out, &lead, hype_scores, &cos_by_id),
-                    Some(shape),
-                    lead_n,
-                )
-            }
-            _ => {
-                let (out, shape) = no_commit(out);
-                (out, shape, 0)
-            }
-        };
-
-    // ── EXACT-PATH INTRINSIC CARDINALITY ───────────────────────────────────
-    // Ablatable block (revert by deleting it and keeping the plain
-    // `membership_ceiling` truncation below): for a KEYED query — one whose cue
-    // resolved to a subject anchor OR produced a grounded answer — the exact set
-    // (grounded source memories ∪ anchor-direct statements/mentions) IS the
-    // answer, with its own intrinsic size. Clipping it to the fuzzy
-    // `DEFAULT_RECALL_RESULTS` window would drop true belonging-set members, so
-    // the keyed ceiling is the hard allocation guard (`MAX_RECALL_RESULTS`),
-    // honouring an explicit client `max_results` only when the caller actually
-    // asked for one. A KEYLESS query has no exact key, so it keeps the fuzzy
-    // default window unchanged.
-    let keyed = anchor.is_some() || matches!(grounded, GroundedOutcome::Answer(..));
-    let ceiling = if keyed {
-        keyed_membership_ceiling(req, client_requested_count)
-    } else {
-        membership_ceiling(req)
-    };
-    // Safety ceiling only — never the answer size on the keyed path; on the
-    // keyless path the verification band already bounds the set and this guards
-    // a pathological flat distribution.
-    out.truncate(ceiling as usize);
-
-    tracing::debug!(
-        target: "brain_ops::recall_trace",
-        cue = %req.cue_text,
-        path = "membership_cosine",
-        top_cosine = top,
-        structured = struct_ids.len(),
-        semantic = sem_ids.len(),
-        members = out.len(),
-        committed_shape = ?committed_shape,
-        "recall: membership set"
-    );
-
-    // FIX C: the caller abstains only when NO returned member has any cross-lane
-    // support. Compute the max support over the FINAL member set with the same
-    // corroboration seam the commit used (real fan-out lanes, not synthetic).
-    // Belonging for the abstention decision: a member belongs to the cue only
-    // when it carries evidence BEYOND the raw passage cosine. Under BGE-small
-    // compression an off-topic / nonsense cue still passage-cosines a doc into
-    // the low 0.6s — indistinguishable by magnitude from a genuinely weak-but-
-    // real hit — so a LONE semantic lane cannot establish belonging no matter how
-    // strong it looks. A non-passage signal must corroborate: a strong HyPE
-    // answer-lead (the write-time question bridge), an ORIGINAL-query lexical hit
-    // (the query's own terms matched — PRF echoes were already stripped from
-    // `contributing_retrievers`), a graph hit, or a grounded typed-graph fact.
-    // This is the structural discriminator the data shows (real cues corroborate
-    // across independent lanes; nonsense gets one lone cosine), and it needs no
-    // corpus-specific cosine bar.
-    let belongs_of = |id: u128| -> bool {
-        let lanes: &[RetrieverNameWire] = by_id
-            .get(&id)
-            .map(|b| b.contributing_retrievers.as_slice())
-            .unwrap_or(&[]);
-        let strong_hype = hype_scores.get(&id).copied().unwrap_or(0.0) >= STRONG_HYPE_SUPPORT;
-        strong_hype
-            || lanes.contains(&RetrieverNameWire::Lexical)
-            || lanes.contains(&RetrieverNameWire::Graph)
-            || grounded_sources.contains(&id)
-    };
-    let any_belongs = out.iter().any(|m| belongs_of(m.memory_id));
-
-    // ── PRECISION DECISION ──────────────────────────────────────────────────
-    // Calibrated selective shaping over the assembled set: commit a Single/Many
-    // only when the lead is corroborated enough, else abstain with an honest None;
-    // keep a committed Many minimal. The confidence signal is the SAME cross-lane
-    // `support` the commit and abstention gates already use — the one signal that
-    // separates correct from wrong answers; retrieval score is deliberately not an
-    // input. Defaults are no-ops (commit_min_support = many_min_support = 0), so an
-    // uncalibrated deploy reproduces the prior shape and abstention exactly; a
-    // fitted `[precision]` calibration is what makes None reachable and Many tight.
-    //
-    // In-txn reads are EXEMPT — exactly as the caller's `any_belongs` abstention
-    // is. An in-txn read is read-your-writes: a write the caller just made isn't
-    // indexed yet, so it carries no cross-lane support and would be wrongly
-    // abstained. The precision decision therefore never runs on the txn path.
-    let (out, committed_shape) = if req.txn_id.is_some() {
-        (out, committed_shape)
-    } else {
-        let supports: Vec<u8> = out.iter().map(|m| support_of(m.memory_id)).collect();
-        let decision = crate::precision::decide(
-            &crate::precision::DecisionInput {
-                supports: &supports,
-                committed_shape,
-                committed_lead_count,
-            },
-            brain_core::PrecisionTuning::active(),
-        );
-        // Observability: emit the decision + every member's support (leads first) so
-        // a calibration can be fit from a single eval run's logs — no threshold
-        // sweep needed. This is the raw material for choosing the thresholds offline.
-        tracing::debug!(
-            target: "brain_ops::precision",
-            cue = %req.cue_text,
-            lead_support = supports.first().copied().unwrap_or(0),
-            shape = ?decision.shape,
-            lead_count = decision.lead_count,
-            abstained = decision.abstained,
-            members = out.len(),
-            support_hist = ?supports,
-            "recall: precision decision"
-        );
-        match decision.shape {
-            // Calibrated abstention: drop the set so `recall_frame` yields an
-            // explicit None. Only reachable when a `commit_min_support` is set.
-            AnswerKindWire::None => (Vec::new(), None),
-            shape => {
-                // Minimal-Many trim: for an UNCOMMITTED decision, drop the members
-                // below the committed lead set so a `Many` returns only its tight
-                // answer (fewer, higher-consensus memories). Guarded: grounded
-                // commits keep their full retained tail (their guardrail is that a
-                // wrong commit can only mis-order); and with the default
-                // many_min_support = 0 lead_count == out.len(), so nothing is
-                // dropped. Only fires when an operator calibrates a trim.
-                let out = if committed_shape.is_none() && decision.lead_count < out.len() {
-                    out.into_iter().take(decision.lead_count).collect()
-                } else {
-                    out
-                };
-                (out, Some(shape))
-            }
-        }
-    };
-    let any_belongs = any_belongs && !out.is_empty();
-
-    (out, committed_shape, any_belongs)
-}
-
-/// Runaway guard on the anchor-direct EXACT pull (entity→statements +
-/// incoming Mentions). The exact path is keyed: when the cue resolves to a
-/// subject entity, every fact ABOUT that subject belongs to the answer, so its
-/// size is INTRINSIC (single value / list / range) — it must not be clipped to
-/// the fuzzy `DEFAULT_RECALL_RESULTS` window the associative lane uses. The only
-/// bound here is the same hard allocation ceiling that bounds every other path
-/// ([`MAX_RECALL_RESULTS`]), so a hub entity with thousands of mentions still
-/// can't blow up the candidate set or the latency budget. This is the runaway
-/// guard, NOT the answer size.
-const ANCHOR_DIRECT_PULL_CAP: usize = MAX_RECALL_RESULTS as usize;
-
-/// Collect memories that are DIRECTLY about the resolved subject entity, for the
-/// graph-anchored injection in [`build_membership`]: the first evidence memory
-/// of each of the subject's current statements, plus memories that mention the
-/// subject via a `Mentions` edge. Ids already in `exclude` are skipped before
-/// any redb work. The collected ids are hydrated through
-/// [`hydrate_memories_by_id`] so they carry the same visibility filters as the
-/// rest of the set. Returns `None` only when the read txn can't be opened —
-/// degrading silently to the fan-out, never failing the read.
-fn anchor_direct_memories(
-    anchor: EntityId,
-    exclude: &HashSet<u128>,
-    req: &RecallRequest,
-    ctx: &OpsContext,
-) -> Option<Vec<MemoryResult>> {
-    use brain_core::NodeRef;
-    use brain_metadata::tables::edge::walk_incoming;
-    use brain_metadata::{statement_list, StatementListFilter};
-
-    let rtxn = ctx.executor.metadata.read_txn().ok()?;
-
-    let mut ids: Vec<MemoryId> = Vec::new();
-    let mut seen: HashSet<u128> = HashSet::new();
-    let mut push = |mid: MemoryId, ids: &mut Vec<MemoryId>| {
-        let raw = mid.raw();
-        if raw != 0 && !exclude.contains(&raw) && seen.insert(raw) {
-            ids.push(mid);
-        }
-    };
-
-    // 1. The subject's own current statements → their first evidence memory.
-    let scope =
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    if let Ok(stmts) = statement_list(
-        &rtxn,
-        scope,
-        &StatementListFilter {
-            subject: Some(anchor),
-            current_only: true,
-            limit: ANCHOR_DIRECT_PULL_CAP,
-            ..Default::default()
+/// The metric family has one label per cardinality and the shapes do not fit
+/// it: `EMPTY` and an empty `PASSAGES` both land on `none` although only the
+/// first is a statement about the store, and `CONTESTED` has no label at all
+/// and is counted as `many`. §13 asks for how often the engine says "nothing"
+/// and how often it was right, which this family cannot answer and which is
+/// why the shape is carried this far rather than a count.
+fn query_outcome(shape: &Shape) -> QueryOutcome {
+    match shape {
+        Shape::Empty(_) => QueryOutcome::None,
+        Shape::Singular(_) | Shape::Scalar { .. } => QueryOutcome::Single,
+        Shape::Contested(_) => QueryOutcome::Many,
+        Shape::Set { claims, .. } => match claims.len() {
+            0 => QueryOutcome::None,
+            1 => QueryOutcome::Single,
+            _ => QueryOutcome::Many,
         },
-    ) {
-        for s in stmts {
-            if let brain_core::EvidenceRef::Inline(ev) = &s.evidence {
-                if let Some(first) = ev.first() {
-                    push(first.memory_id, &mut ids);
-                    if ids.len() >= ANCHOR_DIRECT_PULL_CAP {
-                        break;
-                    }
-                }
-            }
-        }
+        Shape::Passages(items) => match items.len() {
+            0 => QueryOutcome::None,
+            1 => QueryOutcome::Single,
+            _ => QueryOutcome::Many,
+        },
     }
-
-    // 2. Memories that mention the subject. The Mentions edge is Memory→Entity,
-    //    so the mentioning memories are the anchor's INCOMING Mentions edges.
-    if ids.len() < ANCHOR_DIRECT_PULL_CAP {
-        if let Ok(rows) = walk_incoming(
-            &rtxn,
-            NodeRef::Entity(anchor),
-            Some(brain_core::EdgeKindRef::Mentions),
-        ) {
-            for (_, from, _, _) in rows {
-                if let NodeRef::Memory(mid) = from {
-                    push(mid, &mut ids);
-                    if ids.len() >= ANCHOR_DIRECT_PULL_CAP {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if ids.is_empty() {
-        return Some(Vec::new());
-    }
-    hydrate_memories_by_id(&rtxn, &ids, req, ctx).ok()
 }
 
-/// Low junk floor: cue↔memory cosine below this is clearly irrelevant. NOT an
-/// abstention mechanism — BGE-small cosines are too compressed for that (see
-/// `build_membership`); robust abstention needs a cross-encoder verifier.
-const MEMBERSHIP_ABS_FLOOR: f32 = 0.20;
-
-/// A memory belongs only if its cue cosine is within this fraction of the best
-/// match's — query-relative, so a lone strong match → Single and a co-relevant
-/// cluster → Many. "Within ~15% of the best." Principled default, not tuned.
-const MEMBERSHIP_REL_BAND: f32 = 0.85;
-
-/// Internal safety ceiling on the membership set size for the KEYLESS (fuzzy)
-/// path. Not a ranking knob and not caller intent — the adaptive gap decides the
-/// real set; this only caps a degenerate flat-distribution result so the
-/// response can't balloon.
 /// Whether a memory passes the `age_bound` filter. `age_bound` is an
 /// event-time lower bound: a memory passes iff its event time
 /// (`occurred_at`, falling back to `created_at` when unset) is at or after
@@ -1710,58 +962,64 @@ fn passes_age_bound(bound: Option<u64>, occurred_at: Option<u64>, created_at: u6
     }
 }
 
-fn membership_ceiling(req: &RecallRequest) -> u32 {
-    let cap = if req.max_results == 0 {
-        DEFAULT_RECALL_RESULTS
-    } else {
-        req.max_results
-    };
-    cap.min(MAX_RECALL_RESULTS)
-}
-
-/// Ceiling for the KEYED (exact-anchor / grounded) path. The belonging set has
-/// an intrinsic cardinality, so when the caller did NOT ask for a count
-/// (`client_requested_count == false`, the common "I didn't ask for a count"
-/// case) the set is NOT clipped to the fuzzy default-50 window — it is bounded
-/// only by the hard allocation guard. An explicit client `max_results` is still
-/// honoured as a caller cap. This is the runaway guard, never the answer size.
+/// Build the response frame from a resolved answer.
 ///
-/// `req.max_results` has already been normalised by the time this runs (a `0`
-/// became [`DEFAULT_RECALL_RESULTS`]), which is exactly why the caller's original
-/// intent is threaded in separately as `client_requested_count`.
-fn keyed_membership_ceiling(req: &RecallRequest, client_requested_count: bool) -> u32 {
-    if client_requested_count {
-        req.max_results.min(MAX_RECALL_RESULTS)
-    } else {
-        MAX_RECALL_RESULTS
-    }
-}
-
-/// Build the response frame from the router's chosen memories.
+/// **The frame carries the shape, not a cardinality.** `claims` is the answer
+/// the resolution ladder read out of a cell and `memories` is the evidence for
+/// it; a `PASSAGES` answer has no claim and its memories ARE the answer. The
+/// three distinctions a count cannot carry — `EMPTY` against an empty
+/// `PASSAGES`, `CONTESTED` against a `SET`, and why a cell is empty — each have
+/// their own field here.
 ///
-/// The answer SHAPE is `committed_shape` when a grounded commit fired — the
-/// committed value LEADS the list and sets the shape (Single / Many-as-Set),
-/// while the full retained membership still ships beneath it (episodic is never
-/// discarded). Otherwise the shape is derived from the member count: none / one /
-/// many. An empty list is always `None`, whatever the commit intended (abstention
-/// only ever empties a set the grounded layer did not answer, so this is a
-/// defensive belt-and-braces rather than a live path).
+/// `cell` is `None` because RECALL's wire carries no `want` and no cell, so
+/// every answer on this path is `PASSAGES` with the outcome `NotDeclared`:
+/// the shape is the omission rule's, never something the engine worked out
+/// about the cue (§5b measured that derivation and it does not work). The
+/// claim arms below are the encoding for a declared cell, which this request
+/// type cannot yet declare.
 fn recall_frame(
     memories: Vec<MemoryResult>,
-    committed_shape: Option<AnswerKindWire>,
-    trace: Option<RecallTrace>,
+    answer: &brain_planner::resolution::Answer,
+    declared_cell: Option<brain_protocol::envelope::response::ResolvedCell>,
+    trace: Option<Box<RecallTrace>>,
 ) -> RecallResponseFrame {
-    let answer_kind = if memories.is_empty() {
-        AnswerKindWire::None
-    } else {
-        committed_shape.unwrap_or(match memories.len() {
-            1 => AnswerKindWire::Single,
-            _ => AnswerKindWire::Many,
-        })
+    let shape = &answer.shape;
+    let (claims, claims_next_cursor) = match shape {
+        Shape::Singular(claim) => (vec![claim_view(claim)], Vec::new()),
+        Shape::Set { claims, cursor } => (
+            claims.iter().map(claim_view).collect(),
+            cursor.clone().unwrap_or_default(),
+        ),
+        Shape::Contested(claims) => (claims.iter().map(claim_view).collect(), Vec::new()),
+        // A scalar is a number over a filter set and an empty cell has no
+        // claim to report; passages are memories and carry no claim at all.
+        Shape::Scalar { .. } | Shape::Empty(_) | Shape::Passages(_) => (Vec::new(), Vec::new()),
+    };
+    let empty_reason = match shape {
+        Shape::Empty(EmptyReason::NoSuchCell) => Some(EmptyReasonWire::NoCell),
+        Shape::Empty(EmptyReason::State(_)) => Some(EmptyReasonWire::NoCurrentClaim),
+        Shape::Empty(EmptyReason::NotInForce) => Some(EmptyReasonWire::NotInForce),
+        _ => None,
+    };
+    // Only `NoCurrentClaim` names a state: nothing was ever claimed in a cell
+    // that does not exist, and time eligibility is not a stored state (I7).
+    let emptied_by_state = match shape {
+        Shape::Empty(EmptyReason::State(currency)) => Some(ClaimStateWire::from(*currency)),
+        _ => None,
     };
     let cumulative_count = u32::try_from(memories.len()).unwrap_or(u32::MAX);
     RecallResponseFrame {
-        answer_kind,
+        shape: shape_wire(shape),
+        shape_disposition: disposition_wire(answer.reason.outcome),
+        empty_reason,
+        emptied_by_state,
+        // The caller's own pair, echoed. A cell this handler invented would
+        // read as one the engine chose, and §5b measured that derivation and
+        // found it does not work.
+        cell: declared_cell,
+        claims,
+        claims_next_cursor,
+        evidence_complete: answer.evidence_complete,
         memories,
         is_final: true,
         cumulative_count,
@@ -1770,784 +1028,231 @@ fn recall_frame(
     }
 }
 
-/// Result of the grounded attempt: either a confident precise answer, or
-/// none — in which case the unified read path degrades to episodic.
-enum GroundedOutcome {
-    /// A confident precise answer (`Single`/`Set`). The bool records whether the
-    /// answer is ANCHOR-SCOPED — its subject is a resolved NAMED (non-self)
-    /// anchor. Only an anchor-scoped answer may be COMMITTED as the lead
-    /// (`grounded_commit`): this is the WS-B subject-scope guard that makes the
-    /// aggressive commit safe. A loose match on the WRONG subject (the old
-    /// grounded-first regression, recall 0.75→0.10) can never hijack the lead
-    /// because its subject is not the resolved anchor, so it never commits.
-    Answer(GroundedAnswer, bool),
-    /// No confident grounded answer (no subject resolved, or no predicate
-    /// cleared the match floor).
-    NoAnswer,
-}
-
-/// Resolve candidate subject entities from the cue text and pick a grounded
-/// answer across them. The grounded match is SEMANTIC — `cue_vec` cosine
-/// against each subject's stored predicate / relation-type embeddings (see
-/// `grounded_answer`).
-///
-/// We pick the **globally best-scoring** match across ALL candidates, not the
-/// first candidate that clears the floor. First-match-wins was a bug: the space
-/// self-entity is always candidate[0], and a loose self-predicate (e.g. the
-/// space's `usually_reviews` against "who does Niraj report to") could clear the
-/// floor and short-circuit before the actually-named subject's exact predicate
-/// (`reports_to`, a far higher cosine) was ever tried. Comparing all candidates
-/// by cosine lets the strong, specific match win. On a near-tie we prefer a
-/// named (non-self) subject, since a cue that names someone is asking about
-/// them, not the writer.
-/// How many statement-question hits to probe for the slot-projection overlay.
-/// A handful is plenty: the best hit that clears the floor and can project its
-/// slot wins; the small window lets a strong-but-unanswerable hit (e.g. a Time
-/// slot on a statement whose `event_at` is absent) yield to the next candidate.
-const SLOT_PROJECTION_PROBE_K: usize = 8;
-
-/// Whether a slot-projection candidate's subject is inside the cue's resolved
-/// anchor scope.
-///
-/// The statement-question bridge index is GLOBAL — it is not partitioned by
-/// subject, so a probe with the cue vector can match a question generated from
-/// ANY person's fact. Without this check a "when did Melanie run a charity
-/// race" cue would happily match a `Slot::Time` question generated from
-/// CAROLINE's event and project Caroline's race time as the confident answer
-/// (which also defeats abstention, since a spurious `Answer` switches the
-/// gates off).
-///
-/// Keyed strictly on `EntityId` equality: coreference fragmentation (Mel vs
-/// Melanie stored as separate nodes) is fixed at the data layer, and once those
-/// merge `subject == anchor` holds naturally — this code needs no nickname
-/// knowledge. An EMPTY anchor set means the cue named no subject (only the
-/// always-present self fallback resolved, e.g. "when was the trip"): there is
-/// nothing to check against, so the projection stays global (its historical
-/// behavior). A non-`Entity` subject (`Memory` / `Pending`) can never equal a
-/// named anchor, so it survives only under an empty scope.
-fn statement_subject_in_scope(subject: SubjectRef, anchors: &HashSet<EntityId>) -> bool {
-    if anchors.is_empty() {
-        return true;
+/// The resolved shape, one for one. A shape is never widened to a neighbouring
+/// one: `CONTESTED` reported as `SET` is what makes §6c unreachable from a
+/// read.
+fn shape_wire(shape: &Shape) -> AnswerShapeWire {
+    match shape {
+        Shape::Singular(_) => AnswerShapeWire::Singular,
+        Shape::Set { .. } => AnswerShapeWire::Set,
+        Shape::Contested(_) => AnswerShapeWire::Contested,
+        Shape::Scalar { .. } => AnswerShapeWire::Scalar,
+        Shape::Empty(_) => AnswerShapeWire::Empty,
+        Shape::Passages(_) => AnswerShapeWire::Passages,
     }
-    matches!(subject, SubjectRef::Entity(id) if anchors.contains(&id))
 }
 
-/// Whether a slot-projection hit may be returned as a grounded answer, given
-/// the resolved anchor scope. Combines the subject-scope check with the
-/// no-anchor Time-safety policy.
-///
-/// A subjectless `Slot::Time` hit is REFUSED. When the cue resolved no named
-/// subject (`anchors` empty), the global bridge probe can confidently project an
-/// unrelated statement's event time — e.g. a "when was the trip" cue matching a
-/// `Slot::Time` question generated from some OTHER person's trip and returning
-/// their date as the answer. A "when" with no grounded subject cannot be
-/// answered safely, so it falls through to the episodic path rather than risk a
-/// wrong-answer. `Slot::Object` / `Slot::Subject` may still project globally
-/// (they resolve a value the cue named directly and must still clear the strong
-/// floor), so only Time is gated here; with a named anchor the ordinary
-/// subject-scope check governs every slot.
-fn slot_hit_projectable(slot: Slot, subject: SubjectRef, anchors: &HashSet<EntityId>) -> bool {
-    if anchors.is_empty() && matches!(slot, Slot::Time) {
-        return false;
+/// Whether the caller asked for this shape, and whether the truth state
+/// displaced what it asked for. `Displaced` names the state through `shape`
+/// itself, so the state carried in the planner's outcome needs no second slot.
+fn disposition_wire(
+    outcome: ShapeOutcome,
+) -> brain_protocol::envelope::response::ShapeDispositionWire {
+    use brain_protocol::envelope::response::ShapeDispositionWire as D;
+    match outcome {
+        ShapeOutcome::NotDeclared => D::NotDeclared,
+        ShapeOutcome::Honoured => D::Honoured,
+        ShapeOutcome::Displaced(_) => D::Displaced,
     }
-    statement_subject_in_scope(subject, anchors)
 }
 
-/// Whether a statement id belongs to the caller's `(namespace, space)` scope.
+/// Project one claim onto the wire.
 ///
-/// The statement-question bridge index probed by the slot-projection path is
-/// shard-GLOBAL — it carries no tenant partition, so a probe with the caller's
-/// cue vector can match a question generated from ANY tenant's fact. Loading the
-/// hit's row via `statement_get` does NOT re-check scope (the `Statement` value
-/// carries no scope), so without this guard a foreign-space statement whose
-/// object/subject-slot question matched could project as a confident answer AND
-/// (worse) flip the abstention gates off (a spurious `Answer` disables both
-/// `apply_anchor_abstention` and `apply_kind_presence_abstention`). The
-/// predicate walk is immune because it reads scope-prefixed secondary indexes;
-/// this restores the same isolation for the global bridge probe by loading the
-/// primary row's stamped scope and comparing it to the caller's.
-///
-/// A missing row is out of scope (`false`) — never fabricate an answer.
-fn statement_in_caller_scope(
-    rtxn: &redb::ReadTransaction,
-    sid: brain_core::StatementId,
-    caller_scope: brain_metadata::RowScope,
-) -> Result<bool, OpError> {
-    use brain_metadata::tables::statement::STATEMENTS_TABLE;
-    let table = rtxn
-        .open_table(STATEMENTS_TABLE)
-        .map_err(|e| OpError::Internal(format!("slot-projection scope open: {e}")))?;
-    let row = table
-        .get(&sid.to_bytes())
-        .map_err(|e| OpError::Internal(format!("slot-projection scope get: {e}")))?;
-    Ok(matches!(row, Some(guard) if guard.value().scope() == caller_scope))
-}
-
-/// Build the cue-scoped OBJECT set for a `Slot::Object` slot-projection match
-/// (FIX A). The set is the DISTINCT objects of the statement-question bridge
-/// hits that (a) probe the Object slot, (b) clear the strong floor against THIS
-/// cue, (c) are current (not tombstoned / superseded), (d) are about a resolved
-/// anchor (see [`slot_hit_projectable`]), and (e) project to a meaningful value.
-///
-/// This REPLACES `(subject, predicate)` enumeration: it is PRECISE (a member is
-/// included only when its own slot-question is cue-relevant, so unrelated
-/// neighborhood facts are dropped) and COMPLETE across predicates (the bridge
-/// hits span predicates, so a synonym / related predicate folds into the same
-/// set). Deduped by object; score-descending, so the strongest, most cue-relevant
-/// member heads the set. Reads only current, visible rows — never fabricates.
-fn cue_scoped_object_set(
-    rtxn: &redb::ReadTransaction,
-    hits: &[(brain_core::StatementId, Slot, f32)],
-    anchors: &HashSet<EntityId>,
-    caller_scope: brain_metadata::RowScope,
-) -> Result<Vec<GroundedValue>, OpError> {
-    let mut values: Vec<GroundedValue> = Vec::new();
-    for &(sid, slot, score) in hits {
-        // Hits arrive globally score-descending; once below the floor nothing
-        // later can qualify, on any slot.
-        if score < SLOT_PROJECTION_STRONG_FLOOR {
-            break;
-        }
-        if !matches!(slot, Slot::Object) {
-            continue;
-        }
-        // Tenant isolation for the GLOBAL bridge probe: drop any hit whose
-        // statement is not in the caller's scope before it can become a member.
-        if !statement_in_caller_scope(rtxn, sid, caller_scope)? {
-            continue;
-        }
-        let Some(statement) = brain_metadata::statement_get(rtxn, sid)
-            .map_err(|e| OpError::Internal(format!("cue-scoped object set statement_get: {e}")))?
-        else {
-            continue;
-        };
-        if statement.tombstoned || statement.superseded_by.is_some() {
-            continue;
-        }
-        if !slot_hit_projectable(Slot::Object, statement.subject, anchors) {
-            continue;
-        }
-        let Some(v) = project_statement_slot(rtxn, &statement, Slot::Object, score)
-            .map_err(|e| OpError::Internal(format!("cue-scoped object set project: {e}")))?
-        else {
-            continue;
-        };
-        // Dedup by object — the same object asserted by two statements is one
-        // member.
-        if values.iter().any(|e| e.object == v.object) {
-            continue;
-        }
-        values.push(v);
+/// `object_entity_id` is carried separately from `object_label` because a
+/// label alone cannot answer "is this an entity?", and guessing from the text
+/// invents a link for every literal whose text equals an entity's name. An
+/// entity object's canonical NAME is not rendered here: a name lives on a
+/// mention sealed under the writing subject's key, so reading one is a keyed
+/// store read that this projection does not take, and inventing a label from
+/// the id would be worse than an empty one.
+fn claim_view(claim: &brain_core::Statement) -> ClaimView {
+    use brain_core::{StatementObject, StatementValue};
+    let (object_label, object_entity_id) = match &claim.object {
+        StatementObject::Entity(id) => (String::new(), Some(id.to_bytes())),
+        StatementObject::Value(value) => (
+            match value {
+                StatementValue::Text(t) => t.clone(),
+                StatementValue::Integer(i) => i.to_string(),
+                StatementValue::Float(f) => f.to_string(),
+                StatementValue::Bool(b) => b.to_string(),
+                StatementValue::UnixNanos(n) => n.to_string(),
+                // Opaque by definition: its length is the only thing a reader
+                // can be told without claiming to have decoded it.
+                StatementValue::Blob(bytes) => format!("<{} bytes>", bytes.len()),
+            },
+            None,
+        ),
+        StatementObject::Memory(_) => (String::new(), None),
+        StatementObject::Statement(_) => (String::new(), None),
+    };
+    ClaimView {
+        statement_id: claim.id.to_bytes(),
+        object_label,
+        object_entity_id,
+        state: ClaimStateWire::from(claim.currency),
+        tier: claim.tier as u8,
+        confidence: claim.confidence,
+        valid_from_unix_nanos: claim.valid_from_unix_nanos.unwrap_or(0),
+        valid_to_unix_nanos: claim.valid_to_unix_nanos.unwrap_or(0),
+        evidence: Vec::new(),
     }
-    Ok(values)
 }
 
-/// Reified slot-projection grounded answer.
+/// What the cue's DECLARED subject name resolved to, in the two roles a
+/// resolved name may legally play.
 ///
-/// Probes the per-statement question-bridge index with the cue vector, then, in
-/// descending score order, loads the first CURRENT statement whose matched slot
-/// projects to a value, clears [`SLOT_PROJECTION_STRONG_FLOOR`], AND is about one
-/// of the resolved `anchors` (see [`statement_subject_in_scope`]). The result is
-/// a grounded value (or, for the OBJECT slot, a cue-scoped SET — see
-/// [`cue_scoped_object_set`]) carrying the projected slot (object / event time /
-/// subject name). Returns `None` when no hit clears the floor, is subject-scoped
-/// out, or fails to project — the caller then falls through to the
-/// predicate-embedding walk, so this never fabricates an answer and never
-/// regresses the episodic fallback.
-fn slot_projection_grounded(
-    rtxn: &redb::ReadTransaction,
-    ctx: &OpsContext,
-    cue_vec: &[f32; brain_embed::VECTOR_DIM],
-    anchors: &HashSet<EntityId>,
-    caller_scope: brain_metadata::RowScope,
-    req: &RecallRequest,
-) -> Result<Option<GroundedAnswer>, OpError> {
-    let hits = ctx
-        .semantic_retriever
-        .statement_slot_hits_for_query(cue_vec, SLOT_PROJECTION_PROBE_K);
-
-    // Compact top-hit summary for the grounded trace. Built once and logged
-    // once (never per-hit) so a large probe window can't spam the log: the first
-    // few (statement, slot, score) triples the bridge returned, strongest first.
-    let hit_summary: Vec<String> = hits
-        .iter()
-        .take(3)
-        .map(|(sid, slot, score)| format!("{sid:?}/{slot:?}@{score:.3}"))
-        .collect();
-
-    for &(sid, slot, score) in &hits {
-        // Hits arrive descending by score; once below the floor nothing later
-        // can clear it, so stop rather than scan the tail.
-        if score < SLOT_PROJECTION_STRONG_FLOOR {
-            break;
-        }
-        // Tenant isolation for the GLOBAL bridge probe: a hit whose statement is
-        // not in the caller's scope must never project — it would both leak a
-        // foreign fact AND, as a spurious `Answer`, disable the abstention gates
-        // (`apply_anchor_abstention` / `apply_kind_presence_abstention`). Checked
-        // BEFORE loading/projecting so a foreign row can produce nothing.
-        if !statement_in_caller_scope(rtxn, sid, caller_scope)? {
-            continue;
-        }
-        let Some(statement) = brain_metadata::statement_get(rtxn, sid)
-            .map_err(|e| OpError::Internal(format!("slot projection statement_get: {e}")))?
-        else {
-            continue;
-        };
-        // A superseded / tombstoned fact must never surface as the answer.
-        if statement.tombstoned || statement.superseded_by.is_some() {
-            continue;
-        }
-        // Subject-scope the GLOBAL bridge probe: when the cue named a subject the
-        // projected statement MUST be about one of the resolved anchors, so a
-        // hit generated from a different person's fact can't answer here. Empty
-        // scope (no named subject) leaves Object/Subject projections global but
-        // REFUSES a subjectless Time projection (a "when" with no resolved
-        // subject cannot be grounded safely — see `slot_hit_projectable`).
-        if !slot_hit_projectable(slot, statement.subject, anchors) {
-            continue;
-        }
-        let projected: Option<GroundedValue> =
-            project_statement_slot(rtxn, &statement, slot, score)
-                .map_err(|e| OpError::Internal(format!("slot projection: {e}")))?;
-        if let Some(value) = projected {
-            // FIX A — CUE-SCOPED SET MEMBERSHIP. For the OBJECT slot the answer's
-            // SET is built from the SQ Object hits that themselves clear the strong
-            // floor against THIS cue (see `cue_scoped_object_set`), NOT by
-            // enumerating every current statement sharing the matched fact's
-            // (subject, predicate). That old enumeration was over-broad (it pulled
-            // unrelated neighborhood facts) AND incomplete (it missed members
-            // stored under a related predicate). Cue-scoped is PRECISE — a member
-            // is included only when its own slot-question is cue-relevant — and
-            // COMPLETE — the bridge hits span predicates, so a synonym / related
-            // predicate folds into one set. Distinct on-cue objects → Set; one
-            // distinct object → Single. Time/Subject slots stay Single (a fact has
-            // one event time / one subject).
-            let answer = if matches!(slot, Slot::Object) {
-                let mut values = cue_scoped_object_set(rtxn, &hits, anchors, caller_scope)?;
-                // The chosen hit projected, so its object is always a member; keep
-                // it as the sole member if the scan somehow produced nothing.
-                if values.is_empty() {
-                    values.push(value);
-                }
-                let kind = if values.len() > 1 {
-                    AnswerKind::Set
-                } else {
-                    AnswerKind::Single
-                };
-                GroundedAnswer { kind, values }
-            } else {
-                GroundedAnswer {
-                    kind: AnswerKind::Single,
-                    values: vec![value],
-                }
-            };
-            tracing::info!(
-                target: "brain_ops::grounded_trace",
-                cue = %req.cue_text,
-                anchors = anchors.len(),
-                hits = ?hit_summary,
-                chosen_statement = ?sid,
-                chosen_slot = ?slot,
-                chosen_score = score,
-                subject_scoped = !anchors.is_empty(),
-                event_at_present = statement.event_at_unix_nanos.is_some(),
-                answer_kind = ?answer.kind,
-                members = answer.values.len(),
-                outcome = "answer",
-                "grounded: slot-projection answer"
-            );
-            return Ok(Some(answer));
-        }
-        // Slot couldn't project (e.g. Time with no event_at) — try the next hit.
-    }
-    tracing::info!(
-        target: "brain_ops::grounded_trace",
-        cue = %req.cue_text,
-        anchors = anchors.len(),
-        hits = ?hit_summary,
-        outcome = "no_slot_projection",
-        "grounded: slot-projection produced no answer"
-    );
-    Ok(None)
+/// Both roles are rank-side. A declared NAME may seed a lane and may never
+/// address a cell: two entities can share a name, so a name that reached the
+/// cell index would resolve to one of them silently.
+///
+/// The cue TEXT is not read for either role. A subject is an id, so one
+/// inferred from prose may seed a walk — or anchor an attribution judgement —
+/// on a different subject than the question is about. A caller that names no
+/// subject gets no graph seed and no anchors, and the graph lane contributes
+/// whatever its other inputs reach while the attribution gate stays inactive.
+///
+/// Resolution is the exact tier only (`score >= 0.9`: exact, alias, or an
+/// unambiguous partial name — never trigram-fuzzy), and the space self-entity
+/// is refused in both roles: everything the space ever said connects to it, so
+/// it is not a selector, and a cue naming the caller carries no second person.
+///
+/// **Both roles still resolve a NAME.** The wire carries
+/// `subject_name: String` and no subject id, so the caller cannot hand over
+/// the id §5b says it declares; the engine closes that gap with a lookup it can
+/// get wrong when two entities share a name. The honest fix is a subject id on
+/// the request, which is brain-protocol's to add — and until it lands the
+/// attribution gate's anchor set is exactly as good as that lookup and no
+/// better, which is one of the reasons its guarantee is best-effort.
+struct CueAnchors {
+    /// The best-resolved entity, seeding the entity-graph traversal lane.
+    graph: Option<EntityId>,
+    /// Every resolved entity the store types as a PERSON — the anchor set the
+    /// attribution gate compares a candidate's recorded roles against. An
+    /// anchor that is a place, an event or a concept is excluded because it
+    /// offers no second person to be confused with, and an empty set leaves
+    /// the gate inactive, which ADMITS every candidate.
+    attribution: std::collections::HashSet<EntityId>,
 }
 
-fn best_grounded_for_cue(
-    req: &RecallRequest,
-    ctx: &OpsContext,
-    cue_vec: &[f32; brain_embed::VECTOR_DIM],
-) -> Result<GroundedOutcome, OpError> {
-    let rtxn = ctx
-        .executor
-        .metadata
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("recall grounded read_txn: {e}")))?;
-
-    // Resolve subject candidates FIRST — the slot-projection overlay below must
-    // be scoped to them. `subject_candidates_from_cue` always yields the caller
-    // self-entity as candidate[0]; the NAMED subjects mined from the cue are the
-    // remaining (non-self) ids. Those named subjects are the anchor scope: a
-    // cue that names someone is asking about them, so the global bridge probe
-    // must not project a different person's fact (see `slot_projection_grounded`
-    // / `statement_subject_in_scope` for the wrong-subject trap this closes).
-    // When the cue names no subject (only the self fallback resolves, e.g. "when
-    // was the trip") the scope is empty and the projection stays global — it
-    // can't subject-check, but there is no named anchor to check against.
-    let candidates = subject_candidates_from_cue(&rtxn, req, ctx)?;
+/// Resolve the declared subject name once, for both anchor roles.
+///
+/// Every failure — no declared name, an unopenable store, a resolution that
+/// clears nothing, an entity row that will not decode — yields an empty
+/// attribution set, which leaves the attribution gate inactive. A name the
+/// engine could not resolve must widen what a recall returns, never narrow it.
+///
+/// A name that resolves to SEVERAL people above the floor anchors on all of
+/// them. Resolution that cannot decide is a conflict and not a choice, so the
+/// gate admits a candidate bound to any of the candidates rather than picking
+/// one and refusing the rest.
+///
+/// The caller's own space-self entity is never an anchor: a cue naming the
+/// caller carries no second person, and excluding it leaves the gate inactive.
+///
+/// Resolution reads the caller's own space and NOT the namespace's reserved
+/// knowledge space, matching the graph lane an anchor seeds: a name only the
+/// knowledge space holds resolves to nothing, which leaves the attribution
+/// gate inactive — the fail-open direction.
+fn resolve_cue_anchors(req: &RecallRequest, ctx: &OpsContext) -> CueAnchors {
+    let inactive = CueAnchors {
+        graph: None,
+        attribution: std::collections::HashSet::new(),
+    };
+    let declared = req.subject_name.trim();
+    if declared.is_empty() {
+        return inactive;
+    }
+    let Ok(store) = ctx.executor.tenant_store() else {
+        return inactive;
+    };
+    let Ok(keys) = store.entity_keys() else {
+        return inactive;
+    };
+    let Ok(rtxn) = store.read_txn() else {
+        return inactive;
+    };
     let self_id = EntityId::from(ctx.executor.caller_space.0.into_bytes());
-    let anchors: HashSet<EntityId> = candidates
-        .iter()
-        .copied()
+    let scope =
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+    let Ok(scored) = brain_metadata::entity_resolve_scored(&rtxn, keys, scope, declared, 5) else {
+        return inactive;
+    };
+    let resolved: Vec<EntityId> = scored
+        .into_iter()
+        .filter(|(_, score)| *score >= DECLARED_SUBJECT_RESOLVE_FLOOR)
+        .map(|(id, _)| id)
         .filter(|id| *id != self_id)
         .collect();
-
-    // Reified slot-projection overlay: probe the per-statement question-bridge
-    // index directly with the cue and project the matched slot of the best
-    // (statement, slot) hit that clears the strong floor AND is about a resolved
-    // anchor. The slot tag names EXACTLY which slot the question asked for —
-    // object, event time, or subject — so a "when …" / "who …" cue is answered
-    // by the fact's time / subject slot. This is a SINGLE-HOP (depth-0)
-    // projection about the anchor by construction; we keep it as a candidate but
-    // do NOT return early, so a genuine multi-hop walk answer can override it
-    // below (a shallow slot answer must not short-circuit a real chain).
-    let caller_scope =
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    let slot_answer = slot_projection_grounded(&rtxn, ctx, cue_vec, &anchors, caller_scope, req)?;
-
-    // Captured before the loop consumes `candidates`, for the decision trace.
-    let candidate_count = candidates.len();
-
-    // Multi-hop walk over the resolved subjects: a bounded depth-discounted beam
-    // walk running the 1-hop matcher at every reachable node (nearest answer wins
-    // unless a deeper one out-scores the per-hop discount). Reduces to the 1-hop
-    // answer (depth 0) when no edge embeds close to the cue, so single-hop
-    // questions are unaffected — no read LLM. The chosen hop DEPTH is tracked so
-    // a genuine chain (depth >= 1) can be told apart from a shallow answer.
-    // Near-tie band (`TIE_EPS`) within which we prefer a named subject over self.
-    const TIE_EPS: f32 = 0.02;
-    // (answer, score, is_self, depth)
-    let mut best: Option<(GroundedAnswer, f32, bool, usize)> = None;
-    for subject in candidates {
-        let grounded_scope =
-            brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-        let (answer, depth) = grounded_answer_walk(&rtxn, grounded_scope, subject, cue_vec)
-            .map_err(|e| OpError::Internal(format!("recall grounded walk: {e}")))?;
-        if matches!(answer.kind, AnswerKind::None) {
-            continue;
-        }
-        let score = answer.values.first().map(|v| v.match_score).unwrap_or(0.0);
-        let is_self = subject == self_id;
-        let take = match &best {
-            None => true,
-            Some((_, best_score, best_is_self, _)) => {
-                score > *best_score + TIE_EPS
-                    || ((score - *best_score).abs() <= TIE_EPS && *best_is_self && !is_self)
-            }
-        };
-        if take {
-            best = Some((answer, score, is_self, depth));
-        }
+    let all: std::collections::HashSet<EntityId> = resolved.iter().copied().collect();
+    CueAnchors {
+        graph: resolved.first().copied(),
+        attribution: person_anchors(&rtxn, &all),
     }
-
-    // Prefer a genuine MULTI-HOP walk answer over the shallow slot projection.
-    // The slot projection is always a single-hop (depth-0) statement about the
-    // anchor; when the walk DESCENDED to a deeper node (`depth >= 1`) AND that
-    // deep answer is itself a STRONG grounded match (its depth-discounted score
-    // clears the same strong floor the slot projection required,
-    // `SLOT_PROJECTION_STRONG_FLOOR`), it expresses a chain the projection
-    // structurally cannot — so it wins. This never fires for a single-hop cue:
-    // the walk only returns `depth >= 1` when a deeper node out-competed the
-    // anchor's own answer after the per-hop discount, which a single-hop cue
-    // (strongest at the anchor) never produces. The two score scales
-    // (question-bridge cosine vs predicate cosine) are never compared against
-    // each other — the deep walk answer must independently clear the strong floor
-    // before it may override. When the walk found nothing deep-and-strong the
-    // slot projection is used unchanged; when neither fired the read falls
-    // through to episodic, leaving the answers grounded simply hadn't extracted
-    // untouched.
-    // ANCHOR-SCOPE flag for the commit guard (`grounded_commit`). An answer is
-    // anchor-scoped when its subject is a resolved NAMED (non-self) anchor:
-    //   * the slot projection was subject-scoped to a named anchor iff the cue
-    //     resolved one (`!anchors.is_empty()`); a subjectless/self projection is
-    //     NOT a named anchor and must not aggressively commit.
-    //   * a walk answer is anchor-scoped iff the winning subject was not self
-    //     (`!is_self`).
-    // Only an anchor-scoped answer may be COMMITTED as the lead — a self / loose
-    // match can still BOOST via S_struct but never hijacks the answer shape.
-    let slot_scoped = !anchors.is_empty();
-    let outcome = match (slot_answer, best) {
-        (Some(slot), Some((answer, score, is_self, depth))) => {
-            if depth >= 1 && score >= SLOT_PROJECTION_STRONG_FLOOR {
-                tracing::info!(
-                    target: "brain_ops::grounded_trace",
-                    cue = %req.cue_text,
-                    anchors = anchors.len(),
-                    candidates = candidate_count,
-                    score,
-                    depth,
-                    outcome = "walk_override_slot",
-                    "grounded: multi-hop walk overrides shallow slot projection"
-                );
-                GroundedOutcome::Answer(answer, !is_self)
-            } else {
-                // The slot projection already traced its own answer.
-                GroundedOutcome::Answer(slot, slot_scoped)
-            }
-        }
-        (Some(slot), None) => GroundedOutcome::Answer(slot, slot_scoped),
-        (None, Some((answer, score, is_self, depth))) => {
-            tracing::info!(
-                target: "brain_ops::grounded_trace",
-                cue = %req.cue_text,
-                anchors = anchors.len(),
-                candidates = candidate_count,
-                score,
-                depth,
-                outcome = "answer",
-                "grounded: predicate-walk decision"
-            );
-            GroundedOutcome::Answer(answer, !is_self)
-        }
-        (None, None) => {
-            tracing::info!(
-                target: "brain_ops::grounded_trace",
-                cue = %req.cue_text,
-                anchors = anchors.len(),
-                candidates = candidate_count,
-                outcome = "no_answer",
-                "grounded: predicate-walk decision"
-            );
-            GroundedOutcome::NoAnswer
-        }
-    };
-    Ok(outcome)
 }
 
-/// Hydrate `MemoryResult`s straight from `MEMORIES_TABLE` (+ `TEXTS_TABLE`
-/// when `include_text`) for a set of memory ids — the structured branch's
-/// projector, which answers from stored ids rather than a retrieval result.
-/// Applies the same post-filters as the fan-out projector (space scope, kind,
-/// context, salience, age, tombstone) so a structured answer never leaks a
-/// memory the caller could not otherwise see. A structured hit carries no
-/// retrieval score; its `similarity_score`/`confidence`/`fused_score` are
-/// `1.0` (an exact stored match) and its contributing lane is `Graph`.
-fn hydrate_memories_by_id(
-    rtxn: &redb::ReadTransaction,
-    ids: &[MemoryId],
-    req: &RecallRequest,
-    ctx: &OpsContext,
-) -> Result<Vec<MemoryResult>, OpError> {
-    use brain_metadata::tables::memory::MEMORIES_TABLE as MEM_T;
-
-    // Space scope of the structured projector. The namespace (tenant) wall is
-    // applied separately and unconditionally on every row below; this is only
-    // the inner space narrowing. Space-scoped recall pins the caller's own
-    // space; namespace-wide recall drops it (`None` = any space the caller
-    // owns within its namespace), so a namespace-wide answer spans the
-    // caller's spaces but never crosses the namespace wall.
-    let space_scope: Option<HashSet<[u8; 16]>> = match recall_scope_mode(req) {
-        brain_metadata::ScopeMode::Space => Some(
-            [<[u8; 16]>::from(ctx.executor.caller_space)]
-                .into_iter()
-                .collect(),
-        ),
-        brain_metadata::ScopeMode::Namespace => None,
-    };
-    let kind_filter: Option<HashSet<MemoryKindWire>> = req
-        .kind_filter
-        .as_ref()
-        .map(|v| v.iter().copied().collect());
-    let session_filter: Option<HashSet<u64>> = req
-        .session_filter
-        .as_ref()
-        .map(|v| v.iter().copied().collect());
-
-    let table = rtxn
-        .open_table(MEM_T)
-        .map_err(|e| OpError::Internal(format!("structured recall open MEMORIES_TABLE: {e}")))?;
-    let texts_table =
-        if req.include_text {
-            Some(rtxn.open_table(TEXTS_TABLE).map_err(|e| {
-                OpError::Internal(format!("structured recall open TEXTS_TABLE: {e}"))
-            })?)
-        } else {
-            None
-        };
-
-    let mut out: Vec<MemoryResult> = Vec::with_capacity(ids.len());
-    for &memory_id in ids {
-        let row = match table.get(&memory_id.to_be_bytes()) {
-            Ok(Some(guard)) => guard.value(),
-            Ok(None) => continue,
-            Err(e) => {
-                return Err(OpError::Internal(format!(
-                    "structured recall MEMORIES_TABLE get: {e}"
-                )))
-            }
-        };
-        if row.is_tombstoned() {
-            continue;
-        }
-        // Namespace (tenant) wall — unconditional. A caller can never see
-        // another namespace's memories; space scope only ever narrows further
-        // WITHIN the caller's own namespace.
-        if row.namespace_id != ctx.executor.caller_namespace.raw() {
-            continue;
-        }
-        if let Some(ref scope) = space_scope {
-            if !scope.contains(&row.space_id_bytes) {
-                continue;
-            }
-        }
-        let kind = match row.kind() {
-            Ok(k) => k,
-            Err(_) => continue,
-        };
-        let wire_kind: MemoryKindWire = kind.into();
-        if let Some(allowed) = &kind_filter {
-            if !allowed.contains(&wire_kind) {
-                continue;
-            }
-        }
-        if let Some(allowed) = &session_filter {
-            if !allowed.contains(&row.session().raw()) {
-                continue;
-            }
-        }
-        if row.salience < req.salience_floor {
-            continue;
-        }
-        if !passes_age_bound(
-            req.age_bound_unix_nanos,
-            row.occurred_at_unix_nanos,
-            row.created_at_unix_nanos,
-        ) {
-            continue;
-        }
-
-        let text = if let Some(texts) = texts_table.as_ref() {
-            match texts.get(&memory_id.to_be_bytes()) {
-                Ok(Some(guard)) => std::str::from_utf8(guard.value())
-                    .map(str::to_owned)
-                    .map_err(|e| {
-                        OpError::Internal(format!(
-                            "structured recall TEXTS_TABLE non-UTF-8 for {memory_id:?}: {e}"
-                        ))
-                    })?,
-                Ok(None) => String::new(),
-                Err(e) => {
-                    return Err(OpError::Internal(format!(
-                        "structured recall TEXTS_TABLE get: {e}"
-                    )))
-                }
-            }
-        } else {
-            String::new()
-        };
-
-        out.push(MemoryResult {
-            memory_id: memory_id.raw(),
-            text,
-            similarity_score: 1.0,
-            confidence: 1.0,
-            salience: row.salience,
-            kind: wire_kind,
-            space_id: row.space_id_bytes,
-            session_id: SessionId(row.session_id).into(),
-            created_at_unix_nanos: row.created_at_unix_nanos,
-            last_accessed_at_unix_nanos: row.last_accessed_at_unix_nanos,
-            edges: if req.include_edges {
-                Some(Vec::new())
-            } else {
-                None
-            },
-            graph: None,
-            contributing_retrievers: vec![RetrieverNameWire::Graph],
-            fused_score: 1.0,
-            rerank_score: None,
-            salience_initial: row.salience_initial,
-            access_count: row.access_count,
-            lsn: row.encoded_at_lsn,
-            flags: row.flags,
-            consolidated_at_unix_nanos: row.consolidated_at_unix_nanos,
-            occurred_at_unix_nanos: row.occurred_at_unix_nanos,
-            edges_out_count: row.edges_out_count,
-            edges_in_count: row.edges_in_count,
-        });
-        ctx.access_buffer.record(memory_id);
-    }
-    Ok(out)
-}
-
-/// Derive candidate subject entities from the cue alone — no client
-/// `subject_name` required. Language-general by construction: every
-/// candidate surface is resolved through the exact canonical-name index
-/// (`entity_resolve_canonical_all_types`, which NFC-normalizes), so common
-/// words simply fail to resolve and are harmless. There is no hardcoded
-/// pronoun / stopword list.
+/// Whether the attribution gate removes this candidate from the membership set.
 ///
-/// Sources, in order:
-///   1. The caller's space self-entity — covers every first-person
-///      "what are my X" query with zero pronoun parsing.
-///   2. An explicit `subject_name`, when the client did pass one.
-///   3. Surfaces mined from the cue: capitalized multi-word runs (Latin
-///      proper nouns) and individual whitespace tokens of length ≥ 2
-///      (catches CJK single-token names and lowercase entity names).
+/// `Some` only when the store KNOWS whom the memory is about and it is not one
+/// of the cue's anchors. Every other verdict ADMITS, and the arms are written
+/// out rather than collapsed to [`AttributionVerdict::admits`] so the fail-open
+/// direction is on the page: an unanchored cue admits, a binding that names an
+/// anchor admits, and a binding the store has not recorded yet admits.
 ///
-/// Deduped and capped at `MAX_SUBJECT_CANDIDATES` to bound the per-call
-/// grounded work (each candidate is a few redb point lookups).
-/// The cue's subject entity, used as the always-on graph-lane anchor. We take
-/// the strongest NON-self candidate — the space self-entity is too broad to
-/// anchor a walk (everything the space ever said connects to it). `None` when
-/// nothing resolves, in which case the graph lane simply has no seed.
-fn resolve_graph_anchor(req: &RecallRequest, ctx: &OpsContext) -> Option<EntityId> {
-    let rtxn = ctx.executor.metadata.read_txn().ok()?;
-    let self_id = EntityId::from(ctx.executor.caller_space.0.into_bytes());
-    subject_candidates_from_cue(&rtxn, req, ctx)
-        .ok()?
-        .into_iter()
-        .find(|id| *id != self_id)
+/// The reason is `Filter` because this is a post-fusion filter step: it removes
+/// a row from the EVIDENCE and can never move the SHAPE (I10).
+fn attribution_drop(
+    anchors: &std::collections::HashSet<EntityId>,
+    binding: &MemoryBinding,
+) -> Option<DropReason> {
+    match attribution_admits(binding, anchors) {
+        AttributionVerdict::MisAttributed => Some(DropReason::Filter),
+        AttributionVerdict::NoAnchor
+        | AttributionVerdict::BoundToAnchor
+        | AttributionVerdict::UnknownBinding => None,
+    }
 }
 
-fn subject_candidates_from_cue(
-    rtxn: &redb::ReadTransaction,
-    req: &RecallRequest,
-    ctx: &OpsContext,
-) -> Result<Vec<EntityId>, OpError> {
-    let mut out: Vec<EntityId> = Vec::new();
-    let mut seen: HashSet<EntityId> = HashSet::new();
-    let push = |id: EntityId, out: &mut Vec<EntityId>, seen: &mut HashSet<EntityId>| {
-        if seen.insert(id) {
-            out.push(id);
-        }
-    };
+/// The resolve score a declared subject name must clear to seed the graph
+/// lane: exact, alias, or an unambiguous partial name. Trigram-fuzzy sits
+/// below it, deliberately — a loosely matched seed walks a neighbourhood the
+/// caller did not name.
+const DECLARED_SUBJECT_RESOLVE_FLOOR: f32 = 0.9;
 
-    // 1. Space self-entity (same derivation as MATERIALIZE_PROCEDURAL).
-    push(
-        EntityId::from(ctx.executor.caller_space.0.into_bytes()),
-        &mut out,
-        &mut seen,
-    );
-
-    // The surfaces to resolve against the canonical-name index. DISTINCT and
-    // capped at `MAX_CUE_SURFACES` so the resolver (heavy per call) runs a
-    // bounded number of times regardless of cue length (see `mine_cue_surfaces`).
-    let surfaces = mine_cue_surfaces(&req.subject_name, &req.cue_text);
-
-    for surface in surfaces {
-        if out.len() >= MAX_SUBJECT_CANDIDATES {
-            break;
-        }
-        // A short cue ("Niraj") must reach the entity stored under its full
-        // name ("Niraj Georgian"): the scored resolver's partial-name tier maps
-        // an unambiguous token-subset to the full entity at 0.9, so a short cue
-        // anchors the full subject's whole graph even when write-time coref left
-        // the forms as separate nodes. Take exact + alias + partial-name matches
-        // (score >= 0.9); trigram-fuzzy is too loose for a grounded anchor (a
-        // wrong subject yields a wrong fact).
-        let scope =
-            brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-        let ids = brain_metadata::entity_resolve_scored(rtxn, scope, &surface, 5)
-            .map_err(OpError::from)?
-            .into_iter()
-            .filter(|(_, score)| *score >= 0.9)
-            .map(|(id, _)| id);
-        for id in ids {
-            push(id, &mut out, &mut seen);
-            if out.len() >= MAX_SUBJECT_CANDIDATES {
-                break;
-            }
-        }
-    }
-
-    out.truncate(MAX_SUBJECT_CANDIDATES);
-    Ok(out)
-}
-
-/// Mine the DISTINCT candidate surfaces to resolve against the canonical-name
-/// index, bounded so the (heavy) entity resolver runs a strictly bounded number
-/// of times regardless of cue length.
+/// Move every candidate no cue-driven lane surfaced behind every candidate one
+/// did, scaling its score by the cue's relevance to it.
 ///
-/// When the client passed an explicit `subject_name` it is the sole surface.
-/// Otherwise surfaces are mined from the cue: capitalized proper-noun runs
-/// first (the strongest anchors), then individual whitespace tokens of length
-/// ≥ 2 (CJK single-token names, lowercase entity names). Deduped, the token walk
-/// clamped to `MAX_CUE_TOKENS_SCANNED`, and the whole set capped at
-/// `MAX_CUE_SURFACES`. A normal-length cue is unaffected (it names far fewer than
-/// `MAX_CUE_SURFACES` distinct surfaces); a pathological multi-megabyte cue can
-/// no longer drive an unbounded number of resolver calls on the shard core.
-fn mine_cue_surfaces(subject_name: &str, cue_text: &str) -> Vec<String> {
-    let subject = subject_name.trim();
-    if !subject.is_empty() {
-        // Explicit subject still works — single surface, no mining.
-        return vec![subject.to_string()];
-    }
-
-    let mut surfaces: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    // Capitalized proper-noun runs first — the strongest anchors, so they get
-    // the scarce surface budget before generic tokens.
-    for run in capitalized_runs(cue_text) {
-        if surfaces.len() >= MAX_CUE_SURFACES {
-            return surfaces;
-        }
-        if seen.insert(run.clone()) {
-            surfaces.push(run);
-        }
-    }
-
-    // Then individual tokens, with the token walk itself clamped so a cue that
-    // is millions of copies of a few distinct tokens can't force an O(cue) scan.
-    for tok in cue_text.split_whitespace().take(MAX_CUE_TOKENS_SCANNED) {
-        if surfaces.len() >= MAX_CUE_SURFACES {
-            break;
-        }
-        if tok.chars().count() < 2 {
+/// `demoted` collects the candidates that moved, in the order they were
+/// reached. `None` collects nothing, which is what an untraced recall asks
+/// for.
+fn demote_graph_only(
+    items: Vec<FusedItem>,
+    relevance_of: &impl Fn(MemoryId) -> f32,
+    mut demoted: Option<&mut Vec<MemoryId>>,
+) -> Vec<FusedItem> {
+    let mut flagged: Vec<(bool, FusedItem)> = Vec::with_capacity(items.len());
+    for mut item in items {
+        let RankedItemId::Memory(mid) = item.id else {
+            flagged.push((false, item));
+            continue;
+        };
+        let graph_only = !item.contributing.is_empty()
+            && item
+                .contributing
+                .iter()
+                .all(|c| matches!(c.retriever, Retriever::Graph));
+        if !graph_only {
+            flagged.push((false, item));
             continue;
         }
-        if seen.insert(tok.to_string()) {
-            surfaces.push(tok.to_string());
+        item.fused_score *= f64::from(relevance_of(mid));
+        if let Some(demoted) = demoted.as_deref_mut() {
+            demoted.push(mid);
         }
+        flagged.push((true, item));
     }
-
-    surfaces
-}
-
-/// Extract capitalized multi-word (or single-word) runs from the cue —
-/// Latin proper-noun surfaces like "NeuraCorp" or "Web Summit". A run is a
-/// maximal sequence of whitespace-split tokens whose first character is
-/// uppercase. Possessive `'s` and surrounding punctuation are trimmed so
-/// "NeuraCorp's" resolves as "NeuraCorp". This is a candidate generator,
-/// not a parser: a surface that isn't a real entity simply fails to
-/// resolve.
-fn capitalized_runs(cue: &str) -> Vec<String> {
-    let mut runs: Vec<String> = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-    let flush = |current: &mut Vec<&str>, runs: &mut Vec<String>| {
-        if !current.is_empty() {
-            runs.push(current.join(" "));
-            current.clear();
-        }
-    };
-    // Bound the token walk (see `MAX_CUE_TOKENS_SCANNED`) so a pathological
-    // multi-megabyte cue can't force an O(cue) scan on the shard core.
-    for raw in cue.split_whitespace().take(MAX_CUE_TOKENS_SCANNED) {
-        // Trim leading/trailing punctuation and a trailing possessive so
-        // the surface matches the stored canonical name.
-        let trimmed = raw
-            .trim_matches(|c: char| !c.is_alphanumeric())
-            .trim_end_matches("'s")
-            .trim_end_matches("’s");
-        let starts_upper = trimmed.chars().next().is_some_and(char::is_uppercase);
-        if starts_upper {
-            current.push(trimmed);
-        } else {
-            flush(&mut current, &mut runs);
-        }
-    }
-    flush(&mut current, &mut runs);
-    runs
+    // Stable: within "kept" and within "demoted" the pipeline order holds.
+    flagged.sort_by_key(|(demoted, _)| *demoted);
+    flagged.into_iter().map(|(_, item)| item).collect()
 }
 
 /// The retrieval engine — plan → fan-out (semantic / lexical / graph) →
@@ -2558,22 +1263,25 @@ fn capitalized_runs(cue: &str) -> Vec<String> {
 async fn retrieve_memories(
     req: &RecallRequest,
     ctx: &OpsContext,
-    entity_anchor: Option<EntityId>,
+    anchors: &CueAnchors,
     cue_vec: Option<&[f32; brain_embed::VECTOR_DIM]>,
-) -> Result<(Vec<MemoryResult>, Option<RecallTrace>, RecallMetricSample), OpError> {
-    let planner_req = build_planner_request(req, ctx.executor.caller_space, entity_anchor);
+    query_vec: Option<[f32; brain_embed::VECTOR_DIM]>,
+    embed: RecallTraceEmbed,
+) -> Result<RecallGathered, OpError> {
+    let planner_req = build_planner_request(req, ctx, anchors.graph);
 
     let plan = retrieval_plan(&planner_req).map_err(map_plan_error)?;
     let exec_ctx = RetrievalExecutorContext {
         semantic: ctx.semantic_retriever.clone(),
         lexical: ctx.lexical_retriever.clone(),
         graph: ctx.graph_retriever.clone(),
-        metadata: ctx.executor.metadata.clone(),
+        metadata: ctx.executor.tenant_store()?.clone(),
         caller_namespace: ctx.executor.caller_namespace.raw(),
         caller_space: ctx.executor.caller_space,
         scope_mode: recall_scope_mode(req),
         cross_encoder: ctx.cross_encoder.as_arc().cloned(),
         space_vectors: ctx.executor.space_vectors.clone(),
+        semantic_query: query_vec.map(|v| SemanticQuery::Vector(Box::new(v))),
     };
     // The statement corpus (statement HNSW + statements.tantivy) is ALWAYS
     // searched — it is a cue-driven lane like memory semantic/lexical (it
@@ -2586,9 +1294,12 @@ async fn retrieve_memories(
     // opt-in knob for full per-stage observability, so the caller that asked
     // for a `RecallTrace` at all is the same caller who wants the per-item
     // detail inside it. The fast (untraced) default pays nothing extra.
-    let mut result = retrieval_execute(&plan, &planner_req, true, req.trace, &exec_ctx)
-        .await
-        .map_err(map_execution_error)?;
+    let (result, space_reads) = crate::index::read_trace::capture(
+        req.trace,
+        retrieval_execute(&plan, &planner_req, true, req.trace, &exec_ctx),
+    )
+    .await;
+    let mut result = result.map_err(map_execution_error)?;
 
     // Cue-condition the entity-graph lane. A candidate reached ONLY by the
     // structural graph walk (not also by the semantic/lexical lanes) is kept
@@ -2599,31 +1310,61 @@ async fn retrieve_memories(
     // lets the entity-graph lane be always-on without the subject-dump flood —
     // items the semantic/lexical lanes also surfaced are already cue-relevant,
     // so they are left untouched. Skipped only when the cue failed to embed.
+    //
+    // The demotion is applied as a STABLE PARTITION, not a re-sort, and that
+    // distinction is the whole point. `result.items` arrives in the order the
+    // retrieval pipeline decided — fusion, then the MMR diversity pass. With
+    // no cross-encoder loaded (the shipped default), MMR's relevance term is
+    // `normalize(fused_score)` and nothing else, so re-sorting by
+    // `fused_score` here recovers exactly the order MMR was handed and throws
+    // its spread away. The stage computed a spread and the next line undid it:
+    // for a set question ("what pottery did they make") that is the difference
+    // between returning distinct members and returning paraphrases of the most
+    // salient one.
+    //
+    // Partitioning keeps the pipeline's order inside each group and still puts
+    // every demoted graph-only item behind every surviving one, which is what
+    // the flood guard is for. It trades the old graded demotion — score scaled
+    // by cue cosine, then globally re-sorted — for a binary one. That is the
+    // deliberate half of the change: the guard's stated job is keeping
+    // graph-only noise out of the head, and a demoted item that lands at the
+    // tail satisfies it as well as one that merely sinks.
+    // The candidates the guard moved, for a traced recall. They are removed
+    // from the head of the answer and nothing else in the trace accounts for
+    // it: the demotion happens past the post-fusion capture.
+    let mut graph_only_demoted: Vec<MemoryId> = Vec::new();
     if let Some(cue) = cue_vec {
-        for item in &mut result.items {
-            let mid = match item.id {
-                RankedItemId::Memory(m) => m,
-                _ => continue,
-            };
-            let graph_only = !item.contributing.is_empty()
-                && item
-                    .contributing
-                    .iter()
-                    .all(|c| matches!(c.retriever, Retriever::Graph));
-            if graph_only {
-                let relevance = ctx
-                    .semantic_retriever
-                    .vector_for(mid)
-                    .map(|v| cosine(cue, &v).max(0.0))
-                    .unwrap_or(0.0);
-                item.fused_score *= f64::from(relevance);
+        // Three answers, and each is handled where the demotion is decided
+        // rather than collapsed inside the retriever. An absent embedding and
+        // one that will not open both leave the candidate with no
+        // cue-relevance signal, so both demote — but the refusal is
+        // ATTRIBUTED here, as a refusal, instead of arriving as a missing
+        // value the caller has to guess the meaning of.
+        let relevance_of = |mid| match ctx.semantic_retriever.vector_for(mid) {
+            Ok(Some(v)) => cosine(cue, &v).max(0.0),
+            // Nothing stored and nothing to reconstruct one from: the
+            // candidate carries no relevance signal and is demoted on the
+            // same terms as an off-topic neighbour.
+            Ok(None) => 0.0,
+            // Present and would not open — what a destroyed subject key
+            // looks like from a read. The candidate is demoted on a refusal
+            // the caller saw, not on an absence it inferred.
+            Err(error) => {
+                tracing::warn!(
+                    target: "brain_ops::recall",
+                    memory_id = ?mid,
+                    %error,
+                    "a graph-only candidate's stored embedding did not open; demoted on a \
+                     refusal rather than on an absence",
+                );
+                0.0
             }
-        }
-        result.items.sort_by(|a, b| {
-            b.fused_score
-                .partial_cmp(&a.fused_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        };
+        result.items = demote_graph_only(
+            std::mem::take(&mut result.items),
+            &relevance_of,
+            req.trace.then_some(&mut graph_only_demoted),
+        );
     }
 
     // Per-lane contribution trace: how many fused items each retriever lane
@@ -2655,7 +1396,7 @@ async fn retrieve_memories(
             target: "brain_ops::recall_trace",
             cue = %req.cue_text,
             statements_searched = true,
-            anchor = ?entity_anchor,
+            anchor = ?anchors.graph,
             fused_total = result.items.len(),
             items_memory = n_mem,
             items_statement = n_stmt,
@@ -2672,15 +1413,22 @@ async fn retrieve_memories(
     // survivor counts, rerank outcome, total wall-time) for its own
     // observability; without `req.trace` we drop it exactly as before, so the
     // common path pays nothing. When asked, we hand it to the final frame.
-    let trace = if req.trace {
-        Some(build_recall_trace(
+    let mut trace = if req.trace {
+        Some(Box::new(build_recall_trace(
             &result.metadata,
             ctx,
             recall_scope_mode(req),
-        )?)
+            req.session_filter.as_deref(),
+            &graph_only_demoted,
+            embed,
+        )?))
     } else {
         None
     };
+
+    if let Some(trace) = trace.as_mut() {
+        trace.space_reads = space_reads;
+    }
 
     // Always-on read-path metric sample. Extracted from the same
     // `result.metadata` the executor already produced (per-lane
@@ -2690,25 +1438,25 @@ async fn retrieve_memories(
     // once the answer shape is known.
     let metric_sample = RecallMetricSample::from_metadata(&result.metadata);
 
-    let memory_results = project_memory_results(&result, req, ctx)?;
+    let (memory_results, post_fusion_drops) = project_memory_results(
+        &result,
+        req,
+        ctx,
+        &anchors.attribution,
+        trace.as_mut().map(|t| &mut t.assembly),
+    )?;
 
     // In-txn read-your-writes: overlay the txn's pending ENCODE
     // buffer on top of the committed retrieval result. Without this,
     // an in-txn RECALL would never see writes the same transaction
     // has buffered but not yet committed.
+    //
+    // A buffered ENCODE has not been extracted, so it carries no roles and no
+    // mentions: the attribution gate would admit it unjudged, and the overlay
+    // therefore adds rows the gate never sees without changing what the gate
+    // would have decided.
     let memory_results = if let Some(txn_id) = req.txn_id {
-        overlay_txn_buffer(memory_results, txn_id, req, ctx)?
-    } else {
-        memory_results
-    };
-
-    // Autocut: adapt the returned count to the score distribution rather
-    // than a constant. A tight score cluster keeps the whole window; a sharp
-    // cliff cuts at the cliff — so a tiny store returns its few real hits
-    // without phantom neighbours, and a huge store isn't truncated above the
-    // answer. Gated default-off (changes the returned count) until measured.
-    let memory_results = if autocut_enabled() {
-        apply_autocut(memory_results)
+        overlay_txn_buffer(memory_results, txn_id, req, ctx).await?
     } else {
         memory_results
     };
@@ -2717,7 +1465,12 @@ async fn retrieve_memories(
         ctx.access_buffer.record(MemoryId::from_raw(r.memory_id));
     }
 
-    Ok((memory_results, trace, metric_sample))
+    Ok(RecallGathered {
+        memories: memory_results,
+        post_fusion_drops,
+        trace,
+        metric_sample,
+    })
 }
 
 /// Structure the executor's `QueryMetadata` into the wire `RecallTrace` the
@@ -2735,10 +1488,30 @@ async fn retrieve_memories(
 /// empty `Vec`s when the executor ran with `trace_detail = false`, so this
 /// degrades to the count-only shape automatically — it never has to guess
 /// which mode produced `meta`.
+///
+/// `session_filter` is the request's session scope, carried here because the
+/// trace renders candidate CONTENT. A candidate a lane admitted is always
+/// listed — the trace is an account of what the engine considered, so its
+/// candidate list matches the count beside it — but a candidate's text is
+/// disclosed only within the caller's `(namespace, space)` scope and, for
+/// statements, only within the sessions the caller asked for. `None` (no
+/// session filter) discloses every session inside the caller's own scope.
+/// `graph_only_demoted` is what the cue-relevance guard moved to the tail
+/// after the executor returned, and `embed` is what the cue cost to vectorise
+/// before any lane ran. Both happen outside the executor, so neither is in
+/// `meta`.
+///
+/// The assembly block's remaining fields and the resolution block are filled
+/// by the stages that produce them: the projector records what it dropped and
+/// what a statement hit surfaced, and `resolve_gathered` records the order
+/// resolution received and the outcome and gap ledger it produced.
 fn build_recall_trace(
     meta: &QueryMetadata,
     ctx: &OpsContext,
     mode: brain_metadata::ScopeMode,
+    session_filter: Option<&[u64]>,
+    graph_only_demoted: &[MemoryId],
+    embed: RecallTraceEmbed,
 ) -> Result<RecallTrace, OpError> {
     let latency_of = |r: Retriever| -> f64 {
         meta.retriever_latencies_ms
@@ -2790,11 +1563,18 @@ fn build_recall_trace(
             .iter()
             .any(|(id, _)| !matches!(id, RankedItemId::Memory(_)))
     });
-    let typed_rtxn = if has_typed {
-        ctx.executor.metadata.read_txn().ok()
+    // The store is bound first: the entity keys borrow from it, and a typed
+    // candidate's label is what a mention spells — there is no name column.
+    let typed_store = if has_typed {
+        ctx.executor.tenant_store().ok()
     } else {
         None
     };
+    let typed_rtxn = typed_store.as_ref().and_then(|s| s.read_txn().ok());
+    let typed_keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys> = typed_store
+        .as_ref()
+        .and_then(|s| s.entity_keys().ok())
+        .map(|k| k as _);
 
     let retrievers = meta
         .retriever_outcomes
@@ -2818,7 +1598,9 @@ fn build_recall_trace(
                         .map(|(id, score)| {
                             candidate_from_ranked(
                                 typed_rtxn.as_ref(),
+                                typed_keys,
                                 caller_scope,
+                                session_filter,
                                 id,
                                 *score,
                                 &candidate_texts,
@@ -2857,25 +1639,36 @@ fn build_recall_trace(
         dropped_by_limit: dropped_ids_wire(&s.dropped_by_limit),
     };
 
-    let rerank = meta.rerank.as_ref().map(|r| {
-        let (applied, candidates, latency_ms) = match r {
-            RerankOutcome::Applied {
-                candidates,
-                latency_ms,
-            } => (
-                true,
-                u32::try_from(*candidates).unwrap_or(u32::MAX),
-                *latency_ms,
-            ),
-            RerankOutcome::SkippedNoCandidates => (false, 0, 0.0),
-        };
-        RecallTraceRerank {
-            applied,
+    // The post-fusion reorder report, emitted on every traced recall.
+    //
+    // `before_order` / `after_order` bracket the whole post-fusion region —
+    // recency, cross-encoder rerank, diversity — so a shard that loads no
+    // cross-encoder still has a reorder to account for, and the block carries
+    // it. Any difference between the two vectors is a reorder the fused ranks
+    // alone cannot explain.
+    //
+    // `applied` is the cross-encoder's own verdict and nothing wider: `true`
+    // only when it re-sorted the fused list. It does not distinguish a shard
+    // that loads no cross-encoder from one that loaded it and found no
+    // candidate with fetchable text — both moved nothing and cost nothing.
+    // `GET /v1/capabilities` reports `rerank` for whether the shard loads one.
+    let (applied, candidates, latency_ms) = match meta.rerank.as_ref() {
+        Some(RerankOutcome::Applied {
             candidates,
             latency_ms,
-            before_order: memory_ids_wire(&meta.rerank_before_order),
-            after_order: memory_ids_wire(&meta.rerank_after_order),
-        }
+        }) => (
+            true,
+            u32::try_from(*candidates).unwrap_or(u32::MAX),
+            *latency_ms,
+        ),
+        Some(RerankOutcome::SkippedNoCandidates) | None => (false, 0, 0.0),
+    };
+    let rerank = Some(RecallTraceRerank {
+        applied,
+        candidates,
+        latency_ms,
+        before_order: memory_ids_wire(&meta.rerank_before_order),
+        after_order: memory_ids_wire(&meta.rerank_after_order),
     });
 
     // Full-detail mode only: per-fused-item lane-score breakdown. `None`
@@ -2906,11 +1699,65 @@ fn build_recall_trace(
 
     Ok(RecallTrace {
         retrievers,
+        space_reads: Vec::new(),
         filter_chain,
         rerank,
         total_latency_ms: meta.total_latency_ms,
         fusion,
+        assembly: RecallTraceAssembly {
+            graph_only_demoted: graph_only_demoted
+                .iter()
+                .copied()
+                .map(MemoryId::raw)
+                .collect(),
+            statement_sourced: Vec::new(),
+            projector_dropped: Vec::new(),
+            order_into_resolution: Vec::new(),
+        },
+        resolution: RecallTraceResolution {
+            outcome: RecallTraceResolutionOutcome::NotDeclared,
+            gaps: Vec::new(),
+        },
+        embed,
     })
+}
+
+/// How the requested shape fared, on the wire. Unlike the frame's
+/// `shape_disposition`, a displacement names the state that caused it.
+fn resolution_outcome_wire(outcome: ShapeOutcome) -> RecallTraceResolutionOutcome {
+    use RecallTraceResolutionOutcome as O;
+    match outcome {
+        ShapeOutcome::NotDeclared => O::NotDeclared,
+        ShapeOutcome::Honoured => O::Honoured,
+        ShapeOutcome::Displaced(DisplacingState::Contested) => O::DisplacedContested,
+        ShapeOutcome::Displaced(DisplacingState::Empty(EmptyReason::NoSuchCell)) => {
+            O::DisplacedEmptyNoCell
+        }
+        ShapeOutcome::Displaced(DisplacingState::Empty(EmptyReason::State(_))) => {
+            O::DisplacedEmptyNoCurrentClaim
+        }
+        ShapeOutcome::Displaced(DisplacingState::Empty(EmptyReason::NotInForce)) => {
+            O::DisplacedEmptyNotInForce
+        }
+        ShapeOutcome::Displaced(DisplacingState::OneCurrentClaim) => O::DisplacedOneCurrentClaim,
+        ShapeOutcome::Displaced(DisplacingState::MultiValued) => O::DisplacedMultiValued,
+    }
+}
+
+/// One evidence gap on the wire. A gap with no reason is a row no stage
+/// recorded removing — the lanes never surfaced it — and stays reasonless
+/// here.
+fn gap_wire(gap: &EvidenceGap) -> RecallTraceGap {
+    RecallTraceGap {
+        item: dropped_id_wire(gap.item),
+        reason: gap.reason.map(|reason| match reason {
+            DropReason::Filter => RecallTraceDropReason::Filter,
+            DropReason::Exclude => RecallTraceDropReason::Exclude,
+            DropReason::Budget => RecallTraceDropReason::Budget,
+            DropReason::Diversity => RecallTraceDropReason::Diversity,
+            DropReason::LaneDeclined => RecallTraceDropReason::LaneDeclined,
+        }),
+    }
 }
 
 /// Filter a filter-chain / rerank-order list of the union `RankedItemId`
@@ -2937,26 +1784,29 @@ fn memory_ids_wire(ids: &[RankedItemId]) -> Vec<u128> {
 /// tagged `RecallTraceDroppedId` so the wire trace can tell a dropped
 /// statement from a dropped memory.
 fn dropped_ids_wire(ids: &[RankedItemId]) -> Vec<RecallTraceDroppedId> {
-    ids.iter()
-        .map(|id| match id {
-            RankedItemId::Memory(mid) => RecallTraceDroppedId {
-                kind: RankedItemKindWire::Memory,
-                id: mid.raw(),
-            },
-            RankedItemId::Statement(sid) => RecallTraceDroppedId {
-                kind: RankedItemKindWire::Statement,
-                id: sid.0.as_u128(),
-            },
-            RankedItemId::Entity(eid) => RecallTraceDroppedId {
-                kind: RankedItemKindWire::Entity,
-                id: eid.0.as_u128(),
-            },
-            RankedItemId::Relation(rid) => RecallTraceDroppedId {
-                kind: RankedItemKindWire::Relation,
-                id: rid.0.as_u128(),
-            },
-        })
-        .collect()
+    ids.iter().copied().map(dropped_id_wire).collect()
+}
+
+/// One ranked item as its kind-tagged wire id.
+fn dropped_id_wire(id: RankedItemId) -> RecallTraceDroppedId {
+    match id {
+        RankedItemId::Memory(mid) => RecallTraceDroppedId {
+            kind: RankedItemKindWire::Memory,
+            id: mid.raw(),
+        },
+        RankedItemId::Statement(sid) => RecallTraceDroppedId {
+            kind: RankedItemKindWire::Statement,
+            id: sid.0.as_u128(),
+        },
+        RankedItemId::Entity(eid) => RecallTraceDroppedId {
+            kind: RankedItemKindWire::Entity,
+            id: eid.0.as_u128(),
+        },
+        RankedItemId::Relation(rid) => RecallTraceDroppedId {
+            kind: RankedItemKindWire::Relation,
+            id: rid.0.as_u128(),
+        },
+    }
 }
 
 /// Fetch stored text for a set of memory ids in one batched redb read,
@@ -2973,9 +1823,16 @@ fn dropped_ids_wire(ids: &[RankedItemId]) -> Vec<RecallTraceDroppedId> {
 /// memory-only fast path). Every lookup is best-effort — a missing row degrades
 /// to an empty/partial label rather than dropping the candidate, so the count
 /// shown in the pipeline always matches the list.
+///
+/// A statement's label additionally requires the statement's own session to be
+/// one the caller asked for: a session-scoped recall sees the statement ids its
+/// lanes admitted, and the text of none but its own sessions'. An absent
+/// `session_filter` asks for every session in the caller's scope.
 fn candidate_from_ranked(
     typed_rtxn: Option<&redb::ReadTransaction>,
+    typed_keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
     caller_scope: brain_metadata::RowScope,
+    session_filter: Option<&[u64]>,
     id: &RankedItemId,
     score: f32,
     memory_texts: &HashMap<MemoryId, String>,
@@ -2999,8 +1856,9 @@ fn candidate_from_ranked(
             kind: RecallCandidateKind::Entity,
             text: typed_rtxn
                 .filter(|r| entity_in_caller_scope(r, *eid, caller_scope))
-                .and_then(|r| brain_metadata::entity_get(r, *eid).ok().flatten())
-                .map(|e| e.canonical_name)
+                .zip(typed_keys)
+                .and_then(|(r, k)| brain_metadata::entity_get(r, k, *eid).ok().flatten())
+                .map(|e| entity_display_name(e.canonical_name))
                 .unwrap_or_default(),
             score,
         },
@@ -3009,7 +1867,7 @@ fn candidate_from_ranked(
             kind: RecallCandidateKind::Relation,
             text: typed_rtxn
                 .filter(|r| relation_in_caller_scope(r, *rid, caller_scope))
-                .map(|r| render_relation_label(r, *rid))
+                .and_then(|r| typed_keys.map(|k| render_relation_label(r, k, *rid)))
                 .unwrap_or_default(),
             score,
         },
@@ -3017,18 +1875,48 @@ fn candidate_from_ranked(
             item_id: u128::from_be_bytes(sid.to_bytes()),
             kind: RecallCandidateKind::Statement,
             text: typed_rtxn
-                .filter(|r| statement_in_caller_scope(r, *sid, caller_scope).unwrap_or(false))
-                .map(|r| render_statement_label(r, *sid))
+                .filter(|r| statement_label_in_caller_view(r, *sid, caller_scope, session_filter))
+                .and_then(|r| typed_keys.map(|k| render_statement_label(r, k, *sid)))
                 .unwrap_or_default(),
             score,
         },
     }
 }
 
+/// Whether statement `sid`'s text may be rendered into the trace for this
+/// caller: its row must carry the caller's `(namespace, space)` scope and,
+/// when the request named sessions, one of those sessions. `None` asks for
+/// every session in the caller's own scope; session `0` is the selectable
+/// "carries no session" value, disclosed only when a filter names it.
+/// Fail-closed: a missing row or read error denies, so a foreign / vanished
+/// statement never renders its text into the trace.
+fn statement_label_in_caller_view(
+    rtxn: &redb::ReadTransaction,
+    sid: brain_core::StatementId,
+    caller_scope: brain_metadata::RowScope,
+    session_filter: Option<&[u64]>,
+) -> bool {
+    use brain_metadata::tables::statement::STATEMENTS_TABLE;
+    let Ok(table) = rtxn.open_table(STATEMENTS_TABLE) else {
+        return false;
+    };
+    let Some(guard) = table.get(&sid.to_bytes()).ok().flatten() else {
+        return false;
+    };
+    let row = guard.value();
+    if row.scope() != caller_scope {
+        return false;
+    }
+    match session_filter {
+        None => true,
+        Some(sessions) => sessions.contains(&row.session_id),
+    }
+}
+
 /// Whether entity `eid`'s row belongs to the caller's `(namespace, space)`
 /// scope, read on the shared trace txn. Fail-closed: a missing row or read
 /// error denies, so a foreign / vanished entity never renders its canonical
-/// name into the trace. Mirrors [`statement_in_caller_scope`] for the graph
+/// name into the trace. Mirrors [`statement_in_caller_view`] for the graph
 /// lane's entity candidates.
 fn entity_in_caller_scope(
     rtxn: &redb::ReadTransaction,
@@ -3062,15 +1950,19 @@ fn relation_in_caller_scope(
 
 /// "From —namespace:name→ To" for a relation candidate; partial when a lookup
 /// misses.
-fn render_relation_label(rtxn: &redb::ReadTransaction, rid: brain_core::RelationId) -> String {
+fn render_relation_label(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
+    rid: brain_core::RelationId,
+) -> String {
     let Ok(Some(rel)) = brain_metadata::relation_get(rtxn, rid) else {
         return String::new();
     };
     let name = |eid| {
-        brain_metadata::entity_get(rtxn, eid)
+        brain_metadata::entity_get(rtxn, keys, eid)
             .ok()
             .flatten()
-            .map(|e| e.canonical_name)
+            .map(|e| entity_display_name(e.canonical_name))
             .unwrap_or_default()
     };
     let pred = brain_metadata::relation_type_get(rtxn, rel.relation_type)
@@ -3086,18 +1978,31 @@ fn render_relation_label(rtxn: &redb::ReadTransaction, rid: brain_core::Relation
     )
 }
 
+/// How these trace labels show an entity's rendered name. An unnamed entity
+/// (`None`) shows as `(unnamed)`: a placeholder chosen here, at the display
+/// boundary, in the style of this file's `(memory)` and `(blob)`. The
+/// projection itself carries the absence, never a stand-in. A missing row is
+/// a different case, and each label below keeps it as an empty part.
+fn entity_display_name(name: Option<String>) -> String {
+    name.unwrap_or_else(|| "(unnamed)".to_owned())
+}
+
 /// "Subject predicate Object" for a statement candidate; partial when a lookup
 /// misses.
-fn render_statement_label(rtxn: &redb::ReadTransaction, sid: brain_core::StatementId) -> String {
+fn render_statement_label(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
+    sid: brain_core::StatementId,
+) -> String {
     use brain_core::nodes::statement::{StatementObject, StatementValue, SubjectRef};
     let Ok(Some(st)) = brain_metadata::statement_get(rtxn, sid) else {
         return String::new();
     };
     let ent_name = |eid| {
-        brain_metadata::entity_get(rtxn, eid)
+        brain_metadata::entity_get(rtxn, keys, eid)
             .ok()
             .flatten()
-            .map(|e| e.canonical_name)
+            .map(|e| entity_display_name(e.canonical_name))
             .unwrap_or_default()
     };
     let subject = match st.subject {
@@ -3135,14 +2040,16 @@ fn fetch_candidate_texts(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rtxn = ctx
-        .executor
-        .metadata
+    let store = ctx.executor.tenant_store()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("recall trace read_txn: {e}")))?;
-    let texts_table = rtxn
-        .open_table(TEXTS_TABLE)
-        .map_err(|e| OpError::Internal(format!("recall trace open TEXTS_TABLE: {e}")))?;
+    // Each text is sealed under its memory's own subject's data key, and
+    // namespace-wide RECALL admits rows from several of the caller's spaces —
+    // so the tenant wall is `caller_scope.admits` below and the payload is
+    // keyed by the row's own scope, which is the one it was sealed under.
+    let texts = TextReader::open(&rtxn, store.subject_keys(), caller_scope)
+        .map_err(|e| OpError::Internal(format!("recall trace open texts: {e}")))?;
     // The memory table carries each row's owner scope; the text table is keyed
     // by global id with no scope, so text is fetched only after the row's
     // `(namespace, space)` clears the caller's scope. A foreign / missing row
@@ -3154,36 +2061,31 @@ fn fetch_candidate_texts(
 
     let mut out = HashMap::with_capacity(ids.len());
     for &id in ids {
-        let in_scope = match memories_table.get(&id.to_be_bytes()) {
+        let row = match memories_table.get(&id.to_be_bytes()) {
             Ok(Some(guard)) => {
                 let row = guard.value();
-                caller_scope.admits(row.namespace_id, &row.space_id_bytes, mode)
+                if caller_scope.admits(row.namespace_id, &row.space_id_bytes, mode) {
+                    Some(row)
+                } else {
+                    None
+                }
             }
-            Ok(None) => false,
+            Ok(None) => None,
             Err(e) => {
                 return Err(OpError::Internal(format!(
                     "recall trace MEMORIES_TABLE get: {e}"
                 )));
             }
         };
-        if !in_scope {
-            continue;
-        }
-        let text = match texts_table.get(&id.to_be_bytes()) {
-            Ok(Some(guard)) => std::str::from_utf8(guard.value())
-                .map(str::to_owned)
-                .map_err(|e| {
-                    OpError::Internal(format!(
-                        "recall trace TEXTS_TABLE non-UTF-8 for {id:?}: {e}"
-                    ))
-                })?,
-            Ok(None) => String::new(),
-            Err(e) => {
-                return Err(OpError::Internal(format!(
-                    "recall trace TEXTS_TABLE get: {e}"
-                )));
-            }
-        };
+        let Some(row) = row else { continue };
+        // A memory with no text renders empty, as before. A text that exists
+        // and does not open fails the trace rather than rendering blank.
+        let text = texts
+            .get_string_of_row(&row)
+            .map_err(|e| {
+                OpError::Internal(format!("recall trace text unreadable for {id:?}: {e}"))
+            })?
+            .unwrap_or_default();
         out.insert(id, text);
     }
     Ok(out)
@@ -3198,56 +2100,11 @@ fn retriever_name_wire(r: Retriever) -> RetrieverNameWire {
     }
 }
 
-/// Deploy-time gate for autocut (`[retrieval] autocut`). Default OFF.
-/// Sourced from the parsed config installed at boot.
-fn autocut_enabled() -> bool {
-    brain_core::RetrievalTuning::active().autocut
-}
-
-/// Smallest count autocut will ever return when there is at least one hit —
-/// below this the "distribution" is too small to read a meaningful cliff, so
-/// we never cut into the very top.
-const AUTOCUT_MIN_KEEP: usize = 1;
-
-/// Relative-drop threshold: a consecutive `fused_score` ratio at or below
-/// this (the next hit scores ≤ 55% of the current one) is a cliff — autocut
-/// stops the result list there. Conservative so it only fires on a real gap.
-const AUTOCUT_CLIFF_RATIO: f32 = 0.55;
-
-/// Cut the ranked results at the first sharp relative drop in `fused_score`
-/// after `AUTOCUT_MIN_KEEP` hits. Results arrive ranked (descending); a cut
-/// keeps the head up to and including the hit before the cliff. No cut when
-/// the list is short, the scores are flat, or no cliff is found — autocut
-/// only ever trims a clearly-separated tail, never the answer.
-fn apply_autocut(mut results: Vec<MemoryResult>) -> Vec<MemoryResult> {
-    if results.len() <= AUTOCUT_MIN_KEEP {
-        return results;
-    }
-    let mut cut_at: Option<usize> = None;
-    for i in AUTOCUT_MIN_KEEP..results.len() {
-        let prev = results[i - 1].fused_score;
-        let cur = results[i].fused_score;
-        // Only reason about positive, ordered scores; a non-positive or
-        // out-of-order score is no signal, so leave the tail intact.
-        if prev <= 0.0 || cur <= 0.0 || cur > prev {
-            continue;
-        }
-        if cur / prev <= AUTOCUT_CLIFF_RATIO {
-            cut_at = Some(i);
-            break;
-        }
-    }
-    if let Some(i) = cut_at {
-        results.truncate(i);
-    }
-    results
-}
-
 /// Merge the txn's pending writes into the committed retrieval result.
 /// Drops tombstoned ids on the committed side, scores each pending
 /// encode against the cue, applies the post-filters (kind, context,
 /// salience, age), then re-sorts by score and trims to `top_k`.
-fn overlay_txn_buffer(
+async fn overlay_txn_buffer(
     committed: Vec<MemoryResult>,
     txn_id: [u8; 16],
     req: &RecallRequest,
@@ -3272,15 +2129,18 @@ fn overlay_txn_buffer(
     if pending.is_empty() {
         // No buffered writes to overlay — committed result (minus
         // tombstoned) feeds membership. Bound by the candidate pool, not the
-        // answer cap; `build_membership` applies `max_results` after the band.
+        // answer cap; resolution bounds the answer afterwards.
         merged.truncate(RECALL_CANDIDATE_POOL as usize);
         return Ok(merged);
     }
 
-    let cue_vec = ctx
-        .executor
-        .embedder
-        .embed_query(&req.cue_text)
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    let cue_vec = crate::embedding::embed_query_reactor_safe(&embedder, &req.cue_text)
+        .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::EmbedFailed(e)))?;
 
     let kind_filter: Option<HashSet<MemoryKindWire>> = req
@@ -3292,6 +2152,9 @@ fn overlay_txn_buffer(
         .as_ref()
         .map(|v| v.iter().copied().collect());
 
+    // Where the committed pool ends. Everything pushed after this is a
+    // buffered write, and the two are ordered differently below.
+    let committed_len = merged.len();
     for p in &pending {
         if tombstoned.contains(&p.memory_id) {
             continue;
@@ -3331,14 +2194,7 @@ fn overlay_txn_buffer(
         merged.push(pending_to_memory_result(p, req, score));
     }
 
-    // Re-sort by similarity_score descending; pending hits are
-    // exact-cosine and committed hits carry semantic_score (also
-    // exact cosine) so the scale is consistent.
-    merged.sort_by(|a, b| {
-        b.similarity_score
-            .partial_cmp(&a.similarity_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    order_overlay(&mut merged, committed_len);
     // Candidate pool for membership, not the answer cap (applied downstream).
     merged.truncate(RECALL_CANDIDATE_POOL as usize);
     Ok(merged)
@@ -3357,6 +2213,53 @@ fn overlay_txn_buffer(
 /// unset at `0.0`), which `salience >= 0.0` reproduces.
 fn pending_clears_confidence(salience: f32, confidence_threshold: f32) -> bool {
     salience >= confidence_threshold
+}
+
+/// Order the overlay: the committed pool keeps the fused order it arrived in,
+/// and each buffered write takes the place its cosine earns among the committed
+/// rows the semantic lane actually scored.
+///
+/// The committed pool is NOT re-ranked. `similarity_score` carries the semantic
+/// lane's own score, which is 0.0 for any hit that lane did not contribute, so
+/// sorting the whole pool by it puts every lexical-only and graph-only
+/// committed hit behind every semantic one whatever its fused rank. The overlay
+/// inserts writes; it does not re-rank what fusion already ranked.
+///
+/// A write whose cosine no committed row can be compared against — every
+/// committed row scoring 0.0 — goes after the committed pool rather than ahead
+/// of rows it was never measured against.
+fn order_overlay(merged: &mut Vec<MemoryResult>, committed_len: usize) {
+    if merged.len() <= committed_len {
+        return;
+    }
+    let committed: Vec<f32> = merged[..committed_len]
+        .iter()
+        .map(|m| m.similarity_score)
+        .collect();
+    let mut keyed: Vec<(f32, MemoryResult)> = merged
+        .drain(..)
+        .enumerate()
+        .map(|(i, m)| {
+            let key = if i < committed_len {
+                // A committed row keeps its arrival rank.
+                i as f32
+            } else {
+                // A write lands just ahead of the first committed row its
+                // cosine beats, among the rows carrying a comparable cosine.
+                committed
+                    .iter()
+                    .position(|cos| *cos > 0.0 && *cos <= m.similarity_score)
+                    .map_or(committed_len as f32, |at| at as f32 - 0.5)
+            };
+            (key, m)
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.memory_id.cmp(&b.1.memory_id))
+    });
+    *merged = keyed.into_iter().map(|(_, m)| m).collect();
 }
 
 fn pending_to_memory_result(p: &BufferedEncode, req: &RecallRequest, score: f32) -> MemoryResult {
@@ -3416,318 +2319,22 @@ fn cosine(a: &[f32; brain_embed::VECTOR_DIM], b: &[f32; brain_embed::VECTOR_DIM]
     sum
 }
 
-/// Per-hit opaque-body enrichment populated when the request
-/// carries `include_graph = true`. One redb read txn serves all
-/// hits; per hit we issue a small handful of point/range reads.
-/// Schema-gating is by table presence + edge presence: if
-/// `STATEMENTS_BY_EVIDENCE_TABLE` doesn't exist AND the hit has no
-/// `Mentions` edges, the result is `None` (memory wasn't through
-/// extractors). Otherwise the lists may be empty — "extracted, found
-/// nothing" is a distinct state from "not extracted."
-///
-/// Caps:
-///   * entities  — first 16 mentioned (mention order)
-///   * statements — top 5 by `confidence` desc, tombstoned skipped
-///   * relations  — top 5 by `created_at_unix_nanos` desc, both
-///     incoming and outgoing typed edges incident to mentioned
-///     entities
-pub(crate) fn fetch_enrichment_for(
-    memory_ids: &[MemoryId],
-    scope: brain_metadata::RowScope,
-    session_filter: Option<&HashSet<u64>>,
-    rtxn: &redb::ReadTransaction,
-) -> Result<Vec<brain_protocol::envelope::response::GraphEnrichment>, OpError> {
-    use brain_core::{EdgeKindRef, NodeRef};
-    use brain_core::{EntityId, StatementId, SubjectRef};
-    use brain_metadata::entity::ops::entity_get;
-    use brain_metadata::relation::types::relation_type_get;
-    use brain_metadata::schema::predicate::predicate_get;
-    use brain_metadata::tables::edge::{walk_incoming, walk_outgoing};
-    use brain_metadata::tables::entity_type::ENTITY_TYPES_TABLE;
-    use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
-    use brain_metadata::tables::statement::{
-        statement_from_metadata, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
-    };
-    use brain_protocol::envelope::response::{
-        EnrichedEntity, EnrichedRelation, EnrichedStatement, GraphEnrichment,
-    };
-
-    const ENTITY_CAP: usize = 16;
-    const STATEMENT_CAP: usize = 5;
-    const RELATION_CAP: usize = 5;
-    let entity_types = rtxn.open_table(ENTITY_TYPES_TABLE).ok();
-    let evidence_table = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).map_err(|e| {
-        OpError::Internal(format!(
-            "include_graph: open STATEMENTS_BY_EVIDENCE_TABLE: {e}"
-        ))
-    })?;
-    // The statement/relation sidecars carry the per-utterance `session_id`;
-    // read them directly so `session_filter` (already applied to memories)
-    // also gates the graph rows — "session N" shows its memories AND its
-    // graph. Session is a grouping column, never a key.
-    let statements_table = rtxn
-        .open_table(STATEMENTS_TABLE)
-        .map_err(|e| OpError::Internal(format!("include_graph: open STATEMENTS_TABLE: {e}")))?;
-    let relation_meta_table = rtxn.open_table(RELATION_METADATA_TABLE).map_err(|e| {
-        OpError::Internal(format!("include_graph: open RELATION_METADATA_TABLE: {e}"))
-    })?;
-
-    let mut out: Vec<GraphEnrichment> = Vec::with_capacity(memory_ids.len());
-    for &memory_id in memory_ids {
-        // 1. Mentioned entities (walk Mentions edges from memory).
-        let mention_rows = walk_outgoing(
-            rtxn,
-            NodeRef::Memory(memory_id),
-            Some(EdgeKindRef::Mentions),
-        )
-        .map_err(|e| OpError::Internal(format!("include_graph: walk_outgoing(Mentions): {e}")))?;
-        let entity_ids: Vec<EntityId> = mention_rows
-            .iter()
-            .filter_map(|(_, to, _, _)| match to {
-                NodeRef::Entity(eid) => Some(*eid),
-                _ => None,
-            })
-            .collect();
-
-        let mut enriched_entities: Vec<EnrichedEntity> =
-            Vec::with_capacity(entity_ids.len().min(ENTITY_CAP));
-        for eid in entity_ids.iter().take(ENTITY_CAP) {
-            let Some(ent) = entity_get(rtxn, *eid)
-                .map_err(|e| OpError::Internal(format!("include_graph: entity_get: {e}")))?
-            else {
-                continue;
-            };
-            let type_name = entity_types
-                .as_ref()
-                .and_then(|t| t.get(&ent.entity_type.raw()).ok().flatten())
-                .map(|g| g.value().name)
-                .unwrap_or_default();
-            enriched_entities.push(EnrichedEntity {
-                id: eid.to_bytes(),
-                name: ent.canonical_name,
-                type_qname: type_name,
-            });
-        }
-
-        // 2. Statements sourced by this memory. STATEMENTS_BY_EVIDENCE
-        // keys are `(MemoryId.to_be_bytes(), StatementId.to_bytes())`.
-        let mut enriched_statements: Vec<EnrichedStatement> = Vec::new();
-        {
-            let mid = memory_id.to_be_bytes();
-            // STATEMENTS_BY_EVIDENCE is now scoped: the key is
-            // `(namespace_id, space_id_bytes, MemoryId, StatementId)`.
-            // Restrict the range to the caller's scope so the evidence
-            // scan can never cross the tenant boundary.
-            let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
-            let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
-            let mut stmts: Vec<brain_core::Statement> = Vec::new();
-            for entry in evidence_table
-                .range(lo..=hi)
-                .map_err(|e| OpError::Internal(format!("include_graph: evidence range: {e}")))?
-            {
-                let (k, _v) = entry
-                    .map_err(|e| OpError::Internal(format!("include_graph: evidence row: {e}")))?;
-                let (_ns, _space, _mem_bytes, sid_bytes) = k.value();
-                let sid = StatementId::from_bytes(sid_bytes);
-                let row: Option<StatementMetadata> = statements_table
-                    .get(&sid.to_bytes())
-                    .map_err(|e| OpError::Internal(format!("include_graph: statement row: {e}")))?
-                    .map(|g| g.value());
-                let Some(m) = row else {
-                    continue;
-                };
-                // Session coherence: drop statements outside the requested
-                // session(s) so a session-scoped read's graph matches its
-                // memories.
-                if let Some(sf) = session_filter {
-                    if !sf.contains(&m.session_id) {
-                        continue;
-                    }
-                }
-                if let Some(stmt) = statement_from_metadata(&m) {
-                    if !stmt.tombstoned {
-                        stmts.push(stmt);
-                    }
-                }
-            }
-            stmts.sort_by(|a, b| {
-                b.confidence
-                    .partial_cmp(&a.confidence)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            for stmt in stmts.into_iter().take(STATEMENT_CAP) {
-                let subject_name = match stmt.subject {
-                    SubjectRef::Entity(eid) => entity_get(rtxn, eid)
-                        .ok()
-                        .flatten()
-                        .map(|e| e.canonical_name)
-                        .unwrap_or_default(),
-                    _ => "(ambiguous)".to_string(),
-                };
-                let predicate = predicate_get(rtxn, stmt.predicate)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.canonical())
-                    .unwrap_or_default();
-                let object_label = match &stmt.object {
-                    brain_core::StatementObject::Entity(eid) => entity_get(rtxn, *eid)
-                        .ok()
-                        .flatten()
-                        .map(|e| e.canonical_name)
-                        .unwrap_or_default(),
-                    // Render the inner value, not its Debug form: a bare
-                    // `Text("acceptance")` wrapper must never leak into the
-                    // client-facing enrichment label (or the eval report).
-                    brain_core::StatementObject::Value(v) => match v {
-                        brain_core::StatementValue::Text(s) => s.clone(),
-                        brain_core::StatementValue::Integer(n) => n.to_string(),
-                        brain_core::StatementValue::Float(f) => f.to_string(),
-                        brain_core::StatementValue::Bool(b) => b.to_string(),
-                        brain_core::StatementValue::UnixNanos(t) => t.to_string(),
-                        brain_core::StatementValue::Blob(b) => format!("<{} bytes>", b.len()),
-                    },
-                    brain_core::StatementObject::Memory(mid) => {
-                        format!("memory:{:x?}", mid.to_be_bytes())
-                    }
-                    brain_core::StatementObject::Statement(sid) => {
-                        format!("statement:{:x?}", sid.to_bytes())
-                    }
-                };
-                // The object's identity, not just its rendering. A literal
-                // stays `None` even when its text equals an entity's name.
-                let object_entity_id = match &stmt.object {
-                    brain_core::StatementObject::Entity(eid) => Some(eid.to_bytes()),
-                    _ => None,
-                };
-                enriched_statements.push(EnrichedStatement {
-                    id: stmt.id.to_bytes(),
-                    subject_name,
-                    predicate,
-                    object_label,
-                    object_entity_id,
-                    confidence: stmt.confidence,
-                    event_at_unix_nanos: stmt.event_at_unix_nanos,
-                });
-            }
-        }
-
-        // 3. Typed relations incident to any mentioned entity. Both
-        // directions; top RELATION_CAP by created_at desc across the
-        // pool. A relation whose BOTH endpoints are mentioned by this
-        // memory is reachable twice — once as an outgoing edge from one
-        // endpoint, once as an incoming edge to the other — so dedup on
-        // the edge identity `(from, type, to)` to emit each relation once.
-        let mut all_rels: Vec<(u64, EnrichedRelation)> = Vec::new();
-        let mut seen_rels: std::collections::HashSet<([u8; 16], u32, [u8; 16])> =
-            std::collections::HashSet::new();
-        for eid in &entity_ids {
-            for outgoing in [true, false] {
-                let rows = if outgoing {
-                    walk_outgoing(rtxn, NodeRef::Entity(*eid), None)
-                } else {
-                    walk_incoming(rtxn, NodeRef::Entity(*eid), None)
-                }
-                .map_err(|e| OpError::Internal(format!("include_graph: walk relation: {e}")))?;
-                for (kind, other, disamb, data) in rows {
-                    let typed_id = match kind {
-                        EdgeKindRef::Typed(rt_id) => rt_id,
-                        _ => continue,
-                    };
-                    let other_entity = match other {
-                        NodeRef::Entity(oid) => oid,
-                        _ => continue,
-                    };
-                    // Session coherence: the typed-edge disambiguator is the
-                    // relation id, keying its sidecar (which carries the
-                    // per-utterance session). Drop relations outside the
-                    // requested session(s) so a session-scoped read's graph
-                    // matches its memories.
-                    if let Some(sf) = session_filter {
-                        let sidecar: Option<RelationMetadata> = relation_meta_table
-                            .get(&disamb)
-                            .map_err(|e| {
-                                OpError::Internal(format!("include_graph: relation sidecar: {e}"))
-                            })?
-                            .map(|g| g.value());
-                        match sidecar {
-                            Some(rm) if sf.contains(&rm.session_id) => {}
-                            // Drop both a foreign-session relation and one
-                            // whose sidecar is missing (can't prove it belongs).
-                            _ => continue,
-                        }
-                    }
-                    let Some(rt) = relation_type_get(rtxn, typed_id).map_err(|e| {
-                        OpError::Internal(format!("include_graph: relation_type_get: {e}"))
-                    })?
-                    else {
-                        continue;
-                    };
-                    let (from_id, to_id) = if outgoing {
-                        (*eid, other_entity)
-                    } else {
-                        (other_entity, *eid)
-                    };
-                    // Skip the mirror image of a relation already recorded
-                    // from its other endpoint.
-                    if !seen_rels.insert((from_id.to_bytes(), typed_id.raw(), to_id.to_bytes())) {
-                        continue;
-                    }
-                    let from_name = entity_get(rtxn, from_id)
-                        .ok()
-                        .flatten()
-                        .map(|e| e.canonical_name)
-                        .unwrap_or_default();
-                    let to_name = entity_get(rtxn, to_id)
-                        .ok()
-                        .flatten()
-                        .map(|e| e.canonical_name)
-                        .unwrap_or_default();
-                    all_rels.push((
-                        data.created_at_unix_nanos,
-                        EnrichedRelation {
-                            from_name,
-                            predicate: rt.canonical(),
-                            to_name,
-                        },
-                    ));
-                }
-            }
-        }
-        all_rels.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
-        let enriched_relations: Vec<EnrichedRelation> = all_rels
-            .into_iter()
-            .take(RELATION_CAP)
-            .map(|(_, r)| r)
-            .collect();
-
-        out.push(GraphEnrichment {
-            entities: enriched_entities,
-            statements: enriched_statements,
-            relations: enriched_relations,
-        });
-    }
-    Ok(out)
-}
-
 fn build_planner_request(
     req: &RecallRequest,
-    caller_space: brain_core::SpaceId,
+    ctx: &OpsContext,
     entity_anchor: Option<EntityId>,
 ) -> PlannerQueryRequest {
     // Space scope of the front-gate prefilter. In the default (space-scoped)
-    // recall this pins retrieval to the calling space — every row belongs to
-    // exactly one space and there is no client-supplied space filter on the
-    // wire, so a key can never reach another space's memories. Under a
-    // namespace-wide recall the space filter is left EMPTY, which the
-    // retrievers read as "any space"; the namespace wall is enforced
-    // separately and unconditionally on every lane (semantic
-    // `namespace_id`, graph `admits`, and the projector post-filters), so
-    // an empty space filter widens across the caller's own spaces without
-    // ever crossing namespaces.
-    let space_filter: Vec<brain_core::SpaceId> = match recall_scope_mode(req) {
-        brain_metadata::ScopeMode::Space => vec![caller_space],
-        brain_metadata::ScopeMode::Namespace => Vec::new(),
-    };
+    // recall this pins retrieval to the calling space and the namespace's
+    // reserved knowledge space — every row belongs to exactly one space and
+    // there is no client-supplied space filter on the wire, so a key can
+    // never reach another space's memories. Under a namespace-wide recall the
+    // space filter is left EMPTY, which the retrievers read as "any space";
+    // the namespace wall is enforced separately and unconditionally on every
+    // lane (semantic `namespace_id`, graph `admits`, and the projector
+    // post-filters), so an empty space filter widens across the caller's own
+    // spaces without ever crossing namespaces.
+    let space_filter = recall_spaces(req, ctx);
 
     PlannerQueryRequest {
         text: Some(req.cue_text.clone()),
@@ -3751,20 +2358,34 @@ fn build_planner_request(
         include_tombstoned: false,
         include_superseded: false,
         as_of_record_time_unix_nanos: req.as_of_record_time_unix_nanos,
-        // Candidate budget, NOT the answer cap. Feed the full pool so the
-        // membership band (not a top-K cut) decides the answer; `max_results`
-        // bounds the returned members afterwards in `build_membership`.
+        // Candidate budget, NOT the answer cap: `candidate_limit` and
+        // `passage_limit` are two quantities. Feed the full pool so a genuine
+        // answer ranked below the caller's cap is still CONSIDERED;
+        // resolution bounds what is RETURNED.
         limit: RECALL_CANDIDATE_POOL,
         retrievers: RetrieverSelection::Auto,
         fusion_config: None,
     }
 }
 
+/// Hydrate the fused candidates into wire rows, applying the per-candidate
+/// post-filters, and return the survivors alongside the post-fusion drop
+/// ledger.
+///
+/// `attribution_anchors` is the cue's PERSON anchors. An empty set leaves the
+/// gate inactive and every candidate is admitted.
+///
+/// `assembly` collects what this stage did to the fused order: which
+/// candidates it removed and why, and which returned rows a statement hit
+/// surfaced rather than a memory lane. `None` collects nothing, which is what
+/// an untraced recall asks for.
 fn project_memory_results(
     result: &QueryResult,
     req: &RecallRequest,
     ctx: &OpsContext,
-) -> Result<Vec<MemoryResult>, OpError> {
+    attribution_anchors: &HashSet<EntityId>,
+    mut assembly: Option<&mut RecallTraceAssembly>,
+) -> Result<(Vec<MemoryResult>, PostFusionDrops), OpError> {
     // Pre-extract substrate post-filters from the request — the
     // fused list is small (≤ planner top_n), so we iterate once
     // collecting only Memory hits.
@@ -3777,24 +2398,33 @@ fn project_memory_results(
         .as_ref()
         .map(|v| v.iter().copied().collect());
 
-    let rtxn = ctx
-        .executor
-        .metadata
+    let store = ctx.executor.tenant_store()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("retrieval recall read_txn: {e}")))?;
     let table = rtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| OpError::Internal(format!("retrieval recall open MEMORIES_TABLE: {e}")))?;
     // Opening the texts table costs a redb seek; only do it when the
-    // caller asked for text, so the common ids-only path stays cheap.
-    let texts_table =
-        if req.include_text {
-            Some(rtxn.open_table(TEXTS_TABLE).map_err(|e| {
-                OpError::Internal(format!("retrieval recall open TEXTS_TABLE: {e}"))
-            })?)
-        } else {
-            None
-        };
+    // caller asked for text, so the common ids-only path stays cheap. Each
+    // text is sealed under its memory's own subject's data key, so this is
+    // also where the key source is required: a store with none returns no
+    // text rather than returning it in the clear.
+    let texts = if req.include_text {
+        Some(
+            brain_metadata::TextReader::open(
+                &rtxn,
+                store.subject_keys(),
+                brain_metadata::RowScope::new(
+                    ctx.executor.caller_namespace,
+                    ctx.executor.caller_space,
+                ),
+            )
+            .map_err(|e| OpError::Internal(format!("retrieval recall open texts: {e}")))?,
+        )
+    } else {
+        None
+    };
 
     // Pre-fetch opaque-body enrichment in one pass if requested.
     // The retrieval path already holds a read txn open for the row hydration
@@ -3812,18 +2442,24 @@ fn project_memory_results(
             .collect();
         let scope =
             brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-        let enriched = fetch_enrichment_for(&ids, scope, session_filter.as_ref(), &rtxn)?;
+        let enrich_store = ctx.executor.tenant_store()?;
+        let enrich_keys = enrich_store.entity_keys()?;
+        let enriched =
+            fetch_enrichment_for(&ids, scope, session_filter.as_ref(), &rtxn, enrich_keys)?;
         Some(ids.into_iter().zip(enriched).collect())
     } else {
         None
     };
 
     let mut out: Vec<MemoryResult> = Vec::with_capacity(result.items.len());
+    // A post-fusion drop must reach the answer's gap list, or the answer
+    // claims completeness over evidence it no longer includes.
+    let mut post_fusion_drops: PostFusionDrops = Vec::new();
     // A memory may be reached directly AND via a statement that cites it;
     // keep only its first (highest-ranked) appearance so the answer set has
     // no duplicate memories.
     let mut seen: HashSet<MemoryId> = HashSet::new();
-    for fused in &result.items {
+    for (fused_rank, fused) in result.items.iter().enumerate() {
         // Resolve the fused item to the memory it answers with. A memory hit
         // is itself; a statement hit surfaces its first evidence memory (the
         // memory-DB contract — a statement is provenance, the memory is the
@@ -3835,18 +2471,58 @@ fn project_memory_results(
             // provenance, the memory is the answer). Entity / relation hits
             // carry no memory and are dropped.
             RankedItemId::Statement(sid) => match statement_evidence_memory(&rtxn, sid)? {
-                Some(mid) => mid,
-                None => continue,
+                Some(mid) => {
+                    // The memory inherits the statement's fused position, so a
+                    // traced recall records which statement put it there.
+                    if let Some(assembly) = assembly.as_deref_mut() {
+                        assembly.statement_sourced.push(RecallTraceStatementSource {
+                            memory_id: mid.raw(),
+                            statement_id: sid.to_bytes(),
+                            fused_rank: u32::try_from(fused_rank).unwrap_or(u32::MAX),
+                            #[allow(clippy::cast_possible_truncation)]
+                            fused_score: fused.fused_score as f32,
+                        });
+                    }
+                    mid
+                }
+                None => {
+                    record_projector_drop(
+                        assembly.as_deref_mut(),
+                        fused.id,
+                        RecallTraceProjectorDropCause::StatementHasNoEvidenceMemory,
+                    );
+                    continue;
+                }
             },
-            _ => continue,
+            _ => {
+                record_projector_drop(
+                    assembly.as_deref_mut(),
+                    fused.id,
+                    RecallTraceProjectorDropCause::NotMemoryBacked,
+                );
+                continue;
+            }
         };
         if !seen.insert(memory_id) {
+            record_projector_drop(
+                assembly.as_deref_mut(),
+                RankedItemId::Memory(memory_id),
+                RecallTraceProjectorDropCause::DuplicateMemory,
+            );
             continue;
         }
 
         let row = match table.get(&memory_id.to_be_bytes()) {
             Ok(Some(guard)) => guard.value(),
-            Ok(None) => continue, // Tombstoned between fusion and projection — drop.
+            // A deleted row no longer exists as evidence and leaves no gap.
+            Ok(None) => {
+                record_projector_drop(
+                    assembly.as_deref_mut(),
+                    RankedItemId::Memory(memory_id),
+                    RecallTraceProjectorDropCause::MemoryRowMissing,
+                );
+                continue;
+            }
             Err(e) => {
                 return Err(OpError::Internal(format!(
                     "retrieval recall MEMORIES_TABLE get: {e}",
@@ -3855,6 +2531,12 @@ fn project_memory_results(
         };
 
         if row.is_tombstoned() {
+            // A deleted row no longer exists as evidence and leaves no gap.
+            record_projector_drop(
+                assembly.as_deref_mut(),
+                RankedItemId::Memory(memory_id),
+                RecallTraceProjectorDropCause::MemoryTombstoned,
+            );
             continue;
         }
 
@@ -3877,25 +2559,40 @@ fn project_memory_results(
             &row.space_id_bytes,
             recall_scope_mode(req),
         ) {
+            // Rows outside the caller's scope are not their missing evidence;
+            // the gap list must not disclose their ids. The trace accounts for
+            // the refusal as an opaque id with no content, which is the same
+            // boundary its candidate rendering holds.
+            record_projector_drop(
+                assembly.as_deref_mut(),
+                RankedItemId::Memory(memory_id),
+                RecallTraceProjectorDropCause::OutOfCallerScope,
+            );
             continue;
         }
 
         let kind = match row.kind() {
             Ok(k) => k,
-            Err(_) => continue,
+            Err(_) => {
+                post_fusion_drops.push((RankedItemId::Memory(memory_id), DropReason::Filter));
+                continue;
+            }
         };
         let wire_kind: MemoryKindWire = kind.into();
         if let Some(allowed) = &kind_filter {
             if !allowed.contains(&wire_kind) {
+                post_fusion_drops.push((RankedItemId::Memory(memory_id), DropReason::Filter));
                 continue;
             }
         }
         if let Some(allowed) = &session_filter {
             if !allowed.contains(&row.session().raw()) {
+                post_fusion_drops.push((RankedItemId::Memory(memory_id), DropReason::Filter));
                 continue;
             }
         }
         if row.salience < req.salience_floor {
+            post_fusion_drops.push((RankedItemId::Memory(memory_id), DropReason::Filter));
             continue;
         }
         if !passes_age_bound(
@@ -3903,27 +2600,65 @@ fn project_memory_results(
             row.occurred_at_unix_nanos,
             row.created_at_unix_nanos,
         ) {
+            post_fusion_drops.push((RankedItemId::Memory(memory_id), DropReason::Filter));
             continue;
         }
 
-        let text = if let Some(texts) = texts_table.as_ref() {
-            match texts.get(&memory_id.to_be_bytes()) {
-                Ok(Some(guard)) => std::str::from_utf8(guard.value())
-                    .map(str::to_owned)
-                    .map_err(|e| {
-                        OpError::Internal(format!(
-                            "retrieval recall TEXTS_TABLE non-UTF-8 for {memory_id:?}: {e}",
-                        ))
-                    })?,
-                Ok(None) => String::new(),
-                Err(e) => {
-                    return Err(OpError::Internal(format!(
-                        "retrieval recall TEXTS_TABLE get: {e}",
-                    )));
-                }
+        // Attribution — whose fact this is. A cue's anchors name the subject
+        // the question is about; the typed roles the extractor wrote name the
+        // subject each candidate is about. Where the store knows both and they
+        // disagree, the candidate is not this caller's answer and is removed
+        // from the membership set. A MENTION is not aboutness: across the
+        // evidence turns behind 404 twin-pair questions, 30.2% also name the
+        // other party as a vocative or an aside, so a mention cannot overrule
+        // a role that says otherwise.
+        //
+        // This is NOT the tenant wall above. Scope decides which rows the
+        // caller may read at all and comes from the key; attribution decides
+        // which SUBJECT WITHIN that scope a readable row is about. A drop here
+        // is never an authorisation failure and is never reported as one.
+        //
+        // The gate FAILS OPEN, and the guarantee it offers is therefore
+        // BEST-EFFORT: it reduces misattribution and does not eliminate it.
+        // An anchor set with no person in it, a store whose extractor has not
+        // run and a candidate whose roles are unknown all ADMIT. A gate that
+        // refused on absent evidence would make an un-extracted store answer
+        // nothing, which is worse than the leak it prevents.
+        if !attribution_anchors.is_empty() {
+            // The binding is read in the ROW's own scope, not the caller's:
+            // under a namespace-wide recall the row may sit in a sibling space
+            // of the same namespace, and reading its statements under the
+            // caller's space would find none and admit it unjudged.
+            let binding = memory_binding(
+                &rtxn,
+                brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+                memory_id,
+            );
+            if let Some(reason) = attribution_drop(attribution_anchors, &binding) {
+                tracing::debug!(
+                    target: "brain_ops::recall_trace",
+                    memory_id = ?memory_id,
+                    "a candidate's recorded roles name a different subject than the cue's \
+                     declared one; removed from the membership set",
+                );
+                post_fusion_drops.push((RankedItemId::Memory(memory_id), reason));
+                continue;
             }
-        } else {
-            String::new()
+        }
+
+        // A memory with no text answers empty. A text that exists and does
+        // not open refuses the recall: returning the row with a blank body
+        // would report an erased subject's memory as present and contentless.
+        let text = match texts.as_ref() {
+            Some(texts) => texts
+                .get_string_of_row(&row)
+                .map_err(|e| {
+                    OpError::Internal(format!(
+                        "retrieval recall text unreadable for {memory_id:?}: {e}"
+                    ))
+                })?
+                .unwrap_or_default(),
+            None => String::new(),
         };
 
         // similarity_score on the retrieval path is the semantic
@@ -4025,13 +2760,60 @@ fn project_memory_results(
         }
     }
 
-    Ok(out)
+    rank_own_space_first(
+        &mut out,
+        recall_scope_mode(req),
+        ctx.executor.caller_space.into(),
+    );
+    Ok((out, post_fusion_drops))
+}
+
+/// Record a candidate the projector removed on a traced recall. These are the
+/// removals the answer's gap ledger does not carry: none of them is evidence
+/// the caller is missing.
+fn record_projector_drop(
+    assembly: Option<&mut RecallTraceAssembly>,
+    item: RankedItemId,
+    cause: RecallTraceProjectorDropCause,
+) {
+    if let Some(assembly) = assembly {
+        assembly.projector_dropped.push(RecallTraceProjectorDrop {
+            item: dropped_id_wire(item),
+            cause,
+        });
+    }
+}
+
+/// PRECEDENCE: where the caller's own space and the namespace's knowledge
+/// space both answer, the caller's own space wins.
+///
+/// A knowledge-space row states what is true for the whole tenant; a row in
+/// the caller's own space states what is true for this app. The specific
+/// beats the general, so every row the caller's own space contributed
+/// outranks every knowledge-space row, whatever the fused or reranked score
+/// said — the two spaces answer different questions and their scores are not
+/// comparable as a single ranking.
+///
+/// Within each of the two groups the retrieval order is preserved, so this
+/// decides precedence and nothing else. It is a no-op outside
+/// [`brain_metadata::ScopeMode::SpaceAndKnowledge`]: a single-space read has
+/// one space and a namespace-wide read has no precedence to express.
+fn rank_own_space_first(
+    out: &mut [MemoryResult],
+    mode: brain_metadata::ScopeMode,
+    caller_space: [u8; 16],
+) {
+    if mode != brain_metadata::ScopeMode::SpaceAndKnowledge {
+        return;
+    }
+    // Stable, so the fused / reranked order inside each group is untouched.
+    out.sort_by_key(|m| u8::from(m.space_id != caller_space));
 }
 
 /// Resolve a statement hit to the memory that is its answer: the first
-/// evidence memory of the (current, non-tombstoned) statement. Returns
-/// `None` when the statement is gone, tombstoned, or carries no inline
-/// evidence — in which case the statement hit contributes no memory.
+/// inline evidence memory of a non-tombstoned statement, even if superseded.
+/// Returns `None` when the statement is gone, tombstoned, or carries no
+/// inline evidence — in which case the statement hit contributes no memory.
 fn statement_evidence_memory(
     rtxn: &redb::ReadTransaction,
     sid: brain_core::StatementId,
@@ -4063,6 +2845,11 @@ fn map_plan_error(e: PlanError) -> OpError {
 
 fn map_execution_error(e: ExecutionError) -> OpError {
     match e {
+        // A filter that refuses the request is the caller's to fix, not a
+        // fault: it must not reach them as an internal error.
+        ExecutionError::Filter(FilterError::InvalidRequest { field, message }) => {
+            OpError::InvalidRequest(format!("{field}: {message}"))
+        }
         ExecutionError::Filter(inner) => OpError::Internal(format!("retrieval filter: {inner}")),
         ExecutionError::Recency(inner) => OpError::Internal(format!("recency ranking: {inner}")),
     }
@@ -4088,6 +2875,7 @@ fn retriever_to_wire_name(r: brain_planner::retrieval::router::Retriever) -> Ret
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_metadata::DeclScope;
     use brain_planner::retrieval::router::Retriever;
 
     /// Minimal `MemoryResult` for merge tests — only `memory_id` matters to the
@@ -4122,6 +2910,129 @@ mod tests {
 
     fn ids(pool: &[MemoryResult]) -> Vec<u128> {
         pool.iter().map(|m| m.memory_id).collect()
+    }
+
+    /// A committed hit the semantic lane did not contribute to keeps its fused
+    /// rank through the overlay.
+    ///
+    /// `similarity_score` carries the semantic lane's own score and is 0.0 for
+    /// a lexical-only or graph-only hit, so ordering the pool by that field put
+    /// such a hit behind every semantic one whatever its fused rank. The
+    /// overlay inserts buffered writes; the committed pool arrived ranked and
+    /// leaves in the same order.
+    #[test]
+    fn a_lexical_only_committed_hit_keeps_its_fused_rank_through_the_overlay() {
+        let mut merged = vec![
+            MemoryResult {
+                similarity_score: 0.0,
+                fused_score: 0.9,
+                ..mr_min(1)
+            },
+            MemoryResult {
+                similarity_score: 0.8,
+                fused_score: 0.5,
+                ..mr_min(2)
+            },
+        ];
+        order_overlay(&mut merged, 2);
+        assert_eq!(
+            ids(&merged),
+            vec![1, 2],
+            "the committed pool arrived in fused order and must leave in it",
+        );
+    }
+
+    /// A buffered write takes the place its cosine earns, and takes it WITHOUT
+    /// reordering the committed rows around it.
+    ///
+    /// The write beats the semantic row's cosine so it goes ahead of that row.
+    /// It carries no comparison against the lexical-only row at all, so that
+    /// row keeps its fused lead rather than being overtaken by a score it was
+    /// never measured against.
+    #[test]
+    fn a_buffered_write_is_inserted_without_re_ranking_the_committed_pool() {
+        let mut merged = vec![
+            MemoryResult {
+                similarity_score: 0.0,
+                fused_score: 0.9,
+                ..mr_min(1)
+            },
+            MemoryResult {
+                similarity_score: 0.8,
+                fused_score: 0.5,
+                ..mr_min(2)
+            },
+            MemoryResult {
+                similarity_score: 0.95,
+                fused_score: 0.0,
+                ..mr_min(3)
+            },
+        ];
+        order_overlay(&mut merged, 2);
+        assert_eq!(ids(&merged), vec![1, 3, 2]);
+    }
+
+    // ── Precedence: the caller's own space beats the knowledge space ───────
+
+    fn mr_in_space(id: u128, space: [u8; 16]) -> MemoryResult {
+        MemoryResult {
+            space_id: space,
+            ..mr_min(id)
+        }
+    }
+
+    const OWN_SPACE: [u8; 16] = [0x11; 16];
+
+    #[test]
+    fn the_callers_own_space_ranks_ahead_of_the_knowledge_space() {
+        let kb = brain_metadata::knowledge_space(7);
+        let mut pool = vec![
+            mr_in_space(1, kb),
+            mr_in_space(2, OWN_SPACE),
+            mr_in_space(3, kb),
+            mr_in_space(4, OWN_SPACE),
+        ];
+        rank_own_space_first(
+            &mut pool,
+            brain_metadata::ScopeMode::SpaceAndKnowledge,
+            OWN_SPACE,
+        );
+        assert_eq!(
+            ids(&pool),
+            vec![2, 4, 1, 3],
+            "own-space rows must lead, and each group must keep its retrieval order"
+        );
+    }
+
+    #[test]
+    fn precedence_is_a_no_op_outside_the_fused_mode() {
+        let kb = brain_metadata::knowledge_space(7);
+        for mode in [
+            brain_metadata::ScopeMode::Space,
+            brain_metadata::ScopeMode::Namespace,
+        ] {
+            let mut pool = vec![mr_in_space(1, kb), mr_in_space(2, OWN_SPACE)];
+            rank_own_space_first(&mut pool, mode, OWN_SPACE);
+            assert_eq!(ids(&pool), vec![1, 2], "mode {mode:?} reordered the pool");
+        }
+    }
+
+    /// The wire's space scope is the FUSED read: a caller that asks for its
+    /// own space is answered from its own space and the namespace's knowledge
+    /// space, and from no other.
+    #[test]
+    fn the_space_wire_scope_maps_to_the_fused_mode() {
+        let mut req = req_with_max(10);
+        req.scope = RecallScopeWire::Space;
+        assert_eq!(
+            recall_scope_mode(&req),
+            brain_metadata::ScopeMode::SpaceAndKnowledge
+        );
+        req.scope = RecallScopeWire::Namespace;
+        assert_eq!(
+            recall_scope_mode(&req),
+            brain_metadata::ScopeMode::Namespace
+        );
     }
 
     #[test]
@@ -4173,123 +3084,292 @@ mod tests {
 
     // ---- merge_namespace_partials (Phase D: cross-shard grounded + HyPE) ----
 
-    use brain_core::{StatementObject, StatementValue};
+    // ---- the attribution gate ----
+    //
+    // The gate decides WHOSE FACT a candidate carries. These tests assert the
+    // mechanism and not the outcome: that a role disagreement is what drops a
+    // candidate, that an absent binding admits one, and that a drop reaches
+    // `evidence_complete`. The store-backed halves — `person_anchors` and
+    // `memory_binding`, both of which need a redb transaction — are exercised
+    // from the integration suite, not here.
 
-    fn grounded(score: f32, anchor_scoped: bool) -> GroundedOutcome {
-        GroundedOutcome::Answer(
-            GroundedAnswer {
-                kind: crate::grounded::AnswerKind::Single,
-                values: vec![GroundedValue {
-                    predicate: "brain:x".into(),
-                    object: StatementObject::Value(StatementValue::Text("v".into())),
-                    confidence: 1.0,
-                    source_memory: None,
-                    match_score: score,
-                    recency: 0,
-                }],
-            },
-            anchor_scoped,
+    fn anchor_set(ids: &[EntityId]) -> HashSet<EntityId> {
+        ids.iter().copied().collect()
+    }
+
+    /// A binding as the store would have recorded it. `had_statements` and
+    /// `had_mentions` follow from the sets, because "nothing written yet" and
+    /// "written and naming nobody relevant" are the two cases the gate treats
+    /// differently.
+    fn binding_of(
+        subject: &[EntityId],
+        object: &[EntityId],
+        mentions: &[EntityId],
+    ) -> MemoryBinding {
+        MemoryBinding {
+            subject_roles: subject.iter().copied().collect(),
+            object_roles: object.iter().copied().collect(),
+            mentions: mentions.iter().copied().collect(),
+            had_statements: !subject.is_empty() || !object.is_empty(),
+            had_mentions: !mentions.is_empty(),
+        }
+    }
+
+    fn melanie() -> EntityId {
+        EntityId::from_bytes([0xA1; 16])
+    }
+
+    fn caroline() -> EntityId {
+        EntityId::from_bytes([0xC2; 16])
+    }
+
+    /// The property the gate exists for. One memory, two cues, opposite
+    /// verdicts: the asymmetry IS the assertion, so both halves live in one
+    /// test.
+    ///
+    /// The shape is the measured one — Caroline's bowl, in a turn that names
+    /// Melanie as a vocative. 30.2% of the twin-pair evidence turns look like
+    /// this, so a gate that let a mention overrule a role would admit the
+    /// common case rather than the edge.
+    #[test]
+    fn a_cue_naming_one_person_does_not_return_the_others_fact() {
+        let bowl = binding_of(&[caroline()], &[], &[caroline(), melanie()]);
+
+        assert_eq!(
+            attribution_drop(&anchor_set(&[caroline()]), &bowl),
+            None,
+            "the subject's own cue must keep her own fact"
+        );
+        assert_eq!(
+            attribution_drop(&anchor_set(&[melanie()]), &bowl),
+            Some(DropReason::Filter),
+            "a cue naming the other party must not return this fact"
+        );
+    }
+
+    /// An OBJECT role is involvement, not misattribution: "what did Caroline
+    /// tell Melanie" must not lose its own evidence.
+    #[test]
+    fn an_object_role_is_not_a_misattribution() {
+        let told = binding_of(&[caroline()], &[melanie()], &[]);
+        assert_eq!(attribution_drop(&anchor_set(&[melanie()]), &told), None);
+    }
+
+    /// The fail-open direction, asserted explicitly rather than inferred from
+    /// the absence of a drop elsewhere. Extraction is asynchronous, so a
+    /// memory with no roles and no mentions is routine — and a store whose
+    /// extractor has never run is every row. Refusing here would make an
+    /// un-extracted store answer nothing.
+    #[test]
+    fn an_unknown_binding_is_admitted_not_refused() {
+        let unknown = MemoryBinding::default();
+        assert_eq!(
+            attribution_admits(&unknown, &anchor_set(&[melanie()])),
+            AttributionVerdict::UnknownBinding,
+            "silence is not denial"
+        );
+        assert_eq!(attribution_drop(&anchor_set(&[melanie()]), &unknown), None);
+    }
+
+    /// The other fail-open direction: an empty anchor set. A cue that declared
+    /// no subject, a name that resolved to nothing, a name that resolved only
+    /// to things rather than to people, and a store that would not open all
+    /// arrive here — and every one of them leaves the gate inactive.
+    #[test]
+    fn an_empty_anchor_set_leaves_the_gate_inactive() {
+        let known = binding_of(&[melanie()], &[], &[melanie()]);
+        assert_eq!(
+            attribution_admits(&known, &HashSet::new()),
+            AttributionVerdict::NoAnchor
+        );
+        assert_eq!(attribution_drop(&HashSet::new(), &known), None);
+    }
+
+    /// A name that resolves to two people anchors on BOTH. Resolution that
+    /// cannot decide is a conflict and not a choice, so the gate admits a
+    /// candidate bound to either rather than picking one and refusing the rest.
+    #[test]
+    fn an_ambiguous_name_anchors_on_every_candidate() {
+        let hers = binding_of(&[caroline()], &[], &[caroline()]);
+        assert_eq!(
+            attribution_drop(&anchor_set(&[melanie(), caroline()]), &hers),
+            None
+        );
+    }
+
+    /// The gate drops exactly what the verdict refuses and nothing else. This
+    /// pins the mapping itself, so a new verdict cannot quietly default to
+    /// dropping.
+    #[test]
+    fn the_gate_drops_exactly_what_the_verdict_refuses() {
+        let cases = [
+            (HashSet::new(), binding_of(&[melanie()], &[], &[melanie()])),
+            (
+                anchor_set(&[melanie()]),
+                binding_of(&[melanie()], &[], &[melanie()]),
+            ),
+            (anchor_set(&[melanie()]), MemoryBinding::default()),
+            (
+                anchor_set(&[melanie()]),
+                binding_of(&[caroline()], &[], &[caroline()]),
+            ),
+            (
+                anchor_set(&[melanie()]),
+                binding_of(&[], &[], &[caroline()]),
+            ),
+        ];
+        for (anchors, binding) in &cases {
+            let verdict = attribution_admits(binding, anchors);
+            assert_eq!(
+                attribution_drop(anchors, binding).is_none(),
+                verdict.admits(),
+                "the gate disagreed with {verdict:?}"
+            );
+        }
+    }
+
+    /// A drop changes the answer, so the answer says so. `evidence_complete`
+    /// goes false and the gap NAMES the stage, which is what makes a short
+    /// answer diagnosable rather than merely short.
+    ///
+    /// The shape does not move: a thinned candidate set changes what is CITED
+    /// and never what is TRUE (I10).
+    #[test]
+    fn an_attribution_drop_flips_evidence_complete() {
+        let kept = RankedItemId::Memory(MemoryId::from_raw(11));
+        let dropped = RankedItemId::Memory(MemoryId::from_raw(22));
+
+        let whole = crate::resolution::resolve_passages(&[kept], Some(10), 0, &[])
+            .expect("resolve with no drops");
+        assert!(
+            whole.evidence_complete,
+            "nothing was dropped, so nothing is missing"
+        );
+        assert!(whole.gaps.is_empty());
+
+        let short = crate::resolution::resolve_passages(
+            &[kept],
+            Some(10),
+            0,
+            &[(dropped, DropReason::Filter)],
         )
-    }
-
-    fn part(
-        memories: Vec<MemoryResult>,
-        grounded: GroundedOutcome,
-        hype: &[(u128, f32)],
-        anchor: Option<EntityId>,
-    ) -> NamespaceRecallPartial {
-        NamespaceRecallPartial {
-            memories,
-            grounded,
-            hype_scores: hype.iter().copied().collect(),
-            anchor,
-        }
-    }
-
-    #[test]
-    fn merge_partials_picks_highest_scoring_grounded_answer() {
-        let a1 = EntityId::new();
-        let a2 = EntityId::new();
-        let merged = merge_namespace_partials(vec![
-            part(vec![mr_min(1)], grounded(0.60, true), &[], Some(a1)),
-            part(vec![mr_min(2)], grounded(0.80, true), &[], Some(a2)),
-        ]);
-        match &merged.grounded {
-            GroundedOutcome::Answer(ans, _) => {
-                assert!(
-                    (grounded_answer_score(ans) - 0.80).abs() < 1e-6,
-                    "kept the 0.80 answer"
-                );
-            }
-            GroundedOutcome::NoAnswer => panic!("expected an Answer"),
-        }
+        .expect("resolve with one attribution drop");
+        assert!(
+            !short.evidence_complete,
+            "a dropped candidate must make the evidence incomplete"
+        );
+        assert_eq!(short.gaps.len(), 1);
+        assert_eq!(short.gaps[0].item, dropped);
         assert_eq!(
-            merged.anchor,
-            Some(a2),
-            "anchor travels with the winning shard"
+            short.gaps[0].reason,
+            Some(DropReason::Filter),
+            "the gap must attribute the drop, not merely count it"
+        );
+        match &short.shape {
+            Shape::Passages(items) => {
+                assert_eq!(items, &[kept], "the dropped candidate must not come back");
+            }
+            other => panic!("RECALL declares no cell, so the shape is PASSAGES: {other:?}"),
+        }
+    }
+
+    // ---- the attribution functions that had no caller anywhere ----
+
+    /// `statement_admits` reads a CLAIM's own roles, where the memory gate
+    /// reads a memory's. Subject and object both bind; an unanchored cue
+    /// admits everything, which is the same no-op direction the memory gate
+    /// takes.
+    ///
+    /// Until this test it had no caller and no test in the tree, so nothing
+    /// had ever exercised it from outside its own module.
+    #[test]
+    fn statement_admits_reads_the_claims_own_roles() {
+        use brain_core::{
+            EvidenceRef, ExtractorId, Polarity, PredicateId, Statement, StatementId, StatementKind,
+            StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+        };
+        use brain_metadata::attribution::statement_admits;
+
+        let about_caroline = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Attribute,
+            SubjectRef::Entity(caroline()),
+            PredicateId::from(42),
+            StatementObject::Value(StatementValue::Text("hand-painted bowl".into())),
+            Polarity::Affirmed,
+            TrustTier::Asserted,
+            WriterChannel::first_party(1),
+            0.95,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            0,
+            1,
+        );
+        assert!(statement_admits(
+            &about_caroline,
+            &anchor_set(&[caroline()])
+        ));
+        assert!(!statement_admits(
+            &about_caroline,
+            &anchor_set(&[melanie()])
+        ));
+        assert!(
+            statement_admits(&about_caroline, &HashSet::new()),
+            "an unanchored cue admits every claim"
+        );
+
+        let told_melanie = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Attribute,
+            SubjectRef::Entity(caroline()),
+            PredicateId::from(43),
+            StatementObject::Entity(melanie()),
+            Polarity::Affirmed,
+            TrustTier::Asserted,
+            WriterChannel::first_party(1),
+            0.95,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            0,
+            1,
+        );
+        assert!(
+            statement_admits(&told_melanie, &anchor_set(&[melanie()])),
+            "an entity OBJECT is a role, so it binds"
         );
     }
 
+    /// `subject_is_entity` separates a RESOLVED subject from one that is not an
+    /// entity at all. Only a resolved subject can carry the aboutness
+    /// comparison: a memory-subject claim is about its source memory, and a
+    /// pending one is a resolution that could not decide.
+    ///
+    /// Until this test it had no caller and no test in the tree.
     #[test]
-    fn merge_partials_prefers_anchor_scoped_on_tie() {
-        let a_scoped = EntityId::new();
-        let a_unscoped = EntityId::new();
-        // Unscoped answer arrives FIRST at an equal score; the anchor-scoped one
-        // must still win (only an anchor-scoped answer may commit the lead).
-        let merged = merge_namespace_partials(vec![
-            part(
-                vec![mr_min(1)],
-                grounded(0.70, false),
-                &[],
-                Some(a_unscoped),
-            ),
-            part(vec![mr_min(2)], grounded(0.70, true), &[], Some(a_scoped)),
-        ]);
-        match merged.grounded {
-            GroundedOutcome::Answer(_, anchor_scoped) => {
-                assert!(anchor_scoped, "anchor-scoped wins the tie")
-            }
-            GroundedOutcome::NoAnswer => panic!("expected an Answer"),
+    fn subject_is_entity_separates_a_resolved_subject_from_one_that_is_not() {
+        use brain_core::SubjectRef;
+        use brain_metadata::attribution::subject_is_entity;
+
+        assert!(subject_is_entity(SubjectRef::Entity(melanie())));
+        assert!(!subject_is_entity(SubjectRef::Memory(MemoryId::from_raw(
+            7
+        ))));
+    }
+
+    /// Only a PERSON anchor can carry the comparison the gate makes. A place,
+    /// an event or a concept offers no second person to be confused with, so
+    /// `person_anchors` keeps person-typed anchors and nothing else — and an
+    /// anchor set emptied that way leaves the gate inactive.
+    #[test]
+    fn only_a_person_anchor_can_carry_the_comparison() {
+        use brain_core::nodes::entity::EntityType;
+        use brain_core::EntityTypeId;
+        use brain_metadata::attribution::type_is_person;
+
+        assert!(type_is_person(EntityType::PERSON_ID));
+        for not_a_person in [EntityTypeId(2), EntityTypeId(3), EntityTypeId(4)] {
+            assert!(!type_is_person(not_a_person));
         }
-        assert_eq!(merged.anchor, Some(a_scoped));
-    }
-
-    #[test]
-    fn merge_partials_unions_hype_scores_across_shards() {
-        let merged = merge_namespace_partials(vec![
-            part(
-                vec![mr_min(1)],
-                GroundedOutcome::NoAnswer,
-                &[(1, 0.5)],
-                None,
-            ),
-            part(
-                vec![mr_min(2)],
-                GroundedOutcome::NoAnswer,
-                &[(2, 0.9)],
-                None,
-            ),
-        ]);
-        assert_eq!(merged.hype_scores.get(&1), Some(&0.5));
-        assert_eq!(merged.hype_scores.get(&2), Some(&0.9));
-        assert_eq!(merged.hype_scores.len(), 2);
-    }
-
-    #[test]
-    fn merge_partials_no_grounded_uses_first_some_anchor() {
-        let a = EntityId::new();
-        let merged = merge_namespace_partials(vec![
-            part(vec![mr_min(1)], GroundedOutcome::NoAnswer, &[], None),
-            part(vec![mr_min(2)], GroundedOutcome::NoAnswer, &[], Some(a)),
-        ]);
-        assert!(matches!(merged.grounded, GroundedOutcome::NoAnswer));
-        assert_eq!(
-            merged.anchor,
-            Some(a),
-            "falls back to a resolved anchor when no shard grounded"
-        );
-        // Pools still merged across both shards.
-        assert_eq!(merged.memories.len(), 2);
     }
 
     // ---- merge_recall_pools property invariants (Phase E hardening) ----
@@ -4420,74 +3500,6 @@ mod tests {
         assert!(dropped_ids_wire(&[]).is_empty());
     }
 
-    #[test]
-    fn capitalized_runs_extracts_proper_noun_surfaces() {
-        // Single capitalized token.
-        assert_eq!(capitalized_runs("who founded NeuraCorp"), vec!["NeuraCorp"]);
-        // Multi-word run joined; lowercase token breaks the run.
-        assert_eq!(
-            capitalized_runs("did they speak at Web Summit last year"),
-            vec!["Web Summit"]
-        );
-        // Possessive and surrounding punctuation trimmed.
-        assert_eq!(
-            capitalized_runs("what is NeuraCorp's mission?"),
-            vec!["NeuraCorp"]
-        );
-        // Two separate runs.
-        assert_eq!(capitalized_runs("Alice met Bob"), vec!["Alice", "Bob"]);
-        // No capitalized surface → empty (lowercase / CJK handled by the
-        // token path, not this one).
-        assert!(capitalized_runs("what are my allergies").is_empty());
-        assert!(capitalized_runs("李明 去 哪里").is_empty());
-    }
-
-    #[test]
-    fn slot_hit_no_anchor_time_not_projected() {
-        // A subjectless "when" cue must NOT project a Time slot: with no resolved
-        // subject the global bridge probe could return an unrelated statement's
-        // date, so the hit falls through to episodic instead.
-        let empty: HashSet<EntityId> = HashSet::new();
-        let subj = SubjectRef::Entity(EntityId::new());
-        assert!(!slot_hit_projectable(Slot::Time, subj, &empty));
-    }
-
-    #[test]
-    fn slot_hit_no_anchor_object_and_subject_still_project() {
-        // Object/Subject slots may still project globally with no named anchor —
-        // they resolve a value the cue named directly and still must clear the
-        // strong floor upstream, so only Time is refused here.
-        let empty: HashSet<EntityId> = HashSet::new();
-        let subj = SubjectRef::Entity(EntityId::new());
-        assert!(slot_hit_projectable(Slot::Object, subj, &empty));
-        assert!(slot_hit_projectable(Slot::Subject, subj, &empty));
-    }
-
-    #[test]
-    fn slot_hit_with_anchor_scopes_every_slot() {
-        // With a named anchor the subject-scope check governs ALL slots: an
-        // in-scope subject projects (Time included); an out-of-scope one never
-        // does, on any slot.
-        let id = EntityId::new();
-        let other = EntityId::new();
-        let anchors: HashSet<EntityId> = [id].into_iter().collect();
-        assert!(slot_hit_projectable(
-            Slot::Time,
-            SubjectRef::Entity(id),
-            &anchors
-        ));
-        assert!(!slot_hit_projectable(
-            Slot::Time,
-            SubjectRef::Entity(other),
-            &anchors
-        ));
-        assert!(!slot_hit_projectable(
-            Slot::Object,
-            SubjectRef::Entity(other),
-            &anchors
-        ));
-    }
-
     /// Minimal `RecallRequest` for ceiling-logic tests. Only `max_results`
     /// matters here; everything else is a benign zero/empty value.
     fn req_with_max(max_results: u32) -> RecallRequest {
@@ -4509,42 +3521,58 @@ mod tests {
             txn_id: None,
             trace: false,
             act_as: None,
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
         }
     }
 
     #[test]
-    fn keyed_ceiling_uses_intrinsic_set_not_fuzzy_window() {
-        // KEYED + no caller count → bounded only by the hard guard, NOT the
-        // fuzzy default-50 window. This is the core of the change: the exact
-        // belonging set keeps its intrinsic cardinality.
-        let normalized = req_with_max(DEFAULT_RECALL_RESULTS); // 0 → default at the gate
-        assert_eq!(
-            keyed_membership_ceiling(&normalized, false),
-            MAX_RECALL_RESULTS,
-            "keyed path with no caller count must not clip to the fuzzy default window"
-        );
+    fn a_threshold_outside_zero_to_one_is_refused() {
+        // Above 1 nothing can pass, so the caller would get an empty answer
+        // indistinguishable from "nothing matched".
+        for field_value in [1.5_f32, -0.1_f32, f32::NAN] {
+            let mut req = req_with_max(10);
+            req.confidence_threshold = field_value;
+            let err = normalize_recall_request(&mut req).expect_err("must refuse");
+            assert!(
+                matches!(err, OpError::InvalidRequest(ref m) if m.contains("confidence_threshold")),
+                "confidence_threshold {field_value} gave {err:?}"
+            );
 
-        // KEYED + explicit caller count → honour the caller's cap.
-        let explicit = req_with_max(7);
-        assert_eq!(
-            keyed_membership_ceiling(&explicit, true),
-            7,
-            "an explicit max_results is still a caller cap on the keyed path"
-        );
+            let mut req = req_with_max(10);
+            req.salience_floor = field_value;
+            let err = normalize_recall_request(&mut req).expect_err("must refuse");
+            assert!(
+                matches!(err, OpError::InvalidRequest(ref m) if m.contains("salience_floor")),
+                "salience_floor {field_value} gave {err:?}"
+            );
+        }
+    }
 
-        // KEYED + explicit count above the hard guard → clamped to the guard.
-        let huge = req_with_max(MAX_RECALL_RESULTS + 100);
-        assert_eq!(keyed_membership_ceiling(&huge, true), MAX_RECALL_RESULTS);
+    #[test]
+    fn the_whole_probability_range_is_accepted() {
+        for field_value in [0.0_f32, 0.5_f32, 1.0_f32] {
+            let mut req = req_with_max(10);
+            req.confidence_threshold = field_value;
+            req.salience_floor = field_value;
+            normalize_recall_request(&mut req)
+                .unwrap_or_else(|e| panic!("{field_value} must be accepted: {e:?}"));
+        }
+    }
 
-        // KEYLESS (fuzzy) path is unchanged: a no-count request keeps the
-        // default-50 window — the fuzzy fallback is never widened.
-        assert_eq!(
-            membership_ceiling(&normalized),
-            DEFAULT_RECALL_RESULTS,
-            "keyless path must keep the fuzzy default window"
-        );
-        // And a keyless explicit cap is honoured (clamped to the guard).
-        assert_eq!(membership_ceiling(&req_with_max(12)), 12);
+    #[test]
+    fn max_results_is_clamped_not_refused() {
+        // `0` is the documented "use the server default" sentinel and the cap
+        // is a safety bound, so neither end is an error — unlike a threshold,
+        // which has no sentinel and every valid value inside [0, 1].
+        let mut req = req_with_max(0);
+        normalize_recall_request(&mut req).expect("0 is the default sentinel");
+        assert_eq!(req.max_results, DEFAULT_RECALL_RESULTS);
+
+        let mut req = req_with_max(MAX_RECALL_RESULTS + 1);
+        normalize_recall_request(&mut req).expect("over-cap clamps");
+        assert_eq!(req.max_results, MAX_RECALL_RESULTS);
     }
 
     #[test]
@@ -4570,932 +3598,136 @@ mod tests {
     // `GroundedOutcome`, `MemoryResult`, `MemoryKindWire`, `RetrieverNameWire`
     // are all in scope via `use super::*`.
 
-    /// Minimal `MemoryResult` for membership-logic tests: only `memory_id` and
-    /// the contributing-retriever lanes matter; everything else is benign.
-    fn mr(id: u128, lanes: &[RetrieverNameWire]) -> MemoryResult {
-        MemoryResult {
-            memory_id: id,
-            text: String::new(),
-            similarity_score: 0.0,
-            confidence: 0.0,
-            salience: 0.0,
-            kind: MemoryKindWire::Episodic,
-            space_id: [0u8; 16],
-            session_id: 0,
-            created_at_unix_nanos: 0,
-            last_accessed_at_unix_nanos: 0,
-            edges: None,
-            graph: None,
-            contributing_retrievers: lanes.to_vec(),
-            fused_score: 0.0,
-            rerank_score: None,
-            salience_initial: 0.0,
-            access_count: 0,
-            lsn: 0,
-            flags: 0,
-            consolidated_at_unix_nanos: None,
-            occurred_at_unix_nanos: None,
-            edges_out_count: 0,
-            edges_in_count: 0,
-        }
-    }
-
-    /// Like [`mr`] but with an explicit RRF `fused_score` — for the ordering
-    /// tests that exercise the fused tiebreak within a cosine bucket.
-    fn mr_fused(id: u128, lanes: &[RetrieverNameWire], fused: f32) -> MemoryResult {
-        MemoryResult {
-            fused_score: fused,
-            ..mr(id, lanes)
-        }
-    }
-
-    use RetrieverNameWire::{Graph, Lexical, Semantic};
-
-    #[test]
-    fn collapse_fires_only_when_unique_consensus_is_also_top() {
-        // A is the unique 2-lane consensus AND the top-belonging member → collapse.
-        let out = vec![mr(1, &[Semantic, Lexical]), mr(2, &[Semantic])];
-        let got = consensus_collapse(out, Some(1));
-        assert_eq!(got.len(), 1, "unique consensus that is also top → Single");
-        assert_eq!(got[0].memory_id, 1);
-    }
-
-    #[test]
-    fn no_collapse_when_consensus_is_not_top() {
-        // A is the unique 2-lane consensus but B is the top-belonging member.
-        // The lane winner is not the score winner → keep the full set so the real
-        // answer (B) is never discarded. This is the paraphrase/lexical guard.
-        let out = vec![mr(1, &[Semantic, Lexical]), mr(2, &[Semantic])];
-        let got = consensus_collapse(out, Some(2));
-        assert_eq!(
-            got.len(),
-            2,
-            "consensus≠top must not collapse the answer away"
-        );
-    }
-
-    #[test]
-    fn no_collapse_on_tied_max_lane_count() {
-        // Two members share the max lane count (2) → no UNIQUE consensus → keep both.
-        let out = vec![mr(1, &[Semantic, Lexical]), mr(2, &[Semantic, Graph])];
-        let got = consensus_collapse(out, Some(1));
-        assert_eq!(got.len(), 2, "tied consensus → full set preserved");
-    }
-
-    #[test]
-    fn no_collapse_when_max_is_single_lane() {
-        // Every member has one lane → no multi-lane consensus → keep the set.
-        let out = vec![mr(1, &[Semantic]), mr(2, &[Lexical])];
-        let got = consensus_collapse(out, Some(1));
-        assert_eq!(got.len(), 2, "single-lane max never collapses");
-    }
-
-    #[test]
-    fn collapse_empty_in_empty_out() {
-        assert!(consensus_collapse(Vec::new(), None).is_empty());
-        // top_member_id None can never equal a real id → never collapses.
-        let out = vec![mr(1, &[Semantic, Lexical]), mr(2, &[Semantic])];
-        assert_eq!(consensus_collapse(out, None).len(), 2);
-    }
-
-    #[test]
-    fn anchor_abstention_keeps_set_when_anchor_present() {
-        // A resolved anchor is the OTHER gate's domain → this gate is a no-op,
-        // regardless of support.
-        let members = vec![mr(1, &[Semantic])];
-        let kept = apply_anchor_abstention(
-            members,
-            Some(brain_core::EntityId::new()),
-            &GroundedOutcome::NoAnswer,
-            false,
-        );
-        assert_eq!(kept.len(), 1, "a resolved anchor suppresses this gate");
-    }
-
-    #[test]
-    fn anchor_abstention_abstains_only_on_zero_support() {
-        // No anchor, grounded NoAnswer, and NO member has any cross-lane support
-        // (max_support == 0) → abstain (FIX C).
-        let members = vec![mr(1, &[Semantic]), mr(2, &[Semantic])];
-        let kept = apply_anchor_abstention(members, None, &GroundedOutcome::NoAnswer, false);
-        assert!(
-            kept.is_empty(),
-            "nothing belongs (lone passage cosine) → abstain"
-        );
-    }
-
-    #[test]
-    fn anchor_abstention_keeps_supported_set() {
-        // Any support (>=1) means the facts ship — FIX C never empties a set that
-        // has real support, even without an anchor or a grounded answer.
-        let members = vec![mr(1, &[Semantic]), mr(2, &[Semantic])];
-        let kept = apply_anchor_abstention(members, None, &GroundedOutcome::NoAnswer, true);
-        assert_eq!(
-            kept.len(),
-            2,
-            "supported members are returned, never emptied"
-        );
-    }
-
     // ── Kind-presence abstention (adversarial questions) ────────────────────
 
-    #[test]
-    fn kind_presence_keeps_set_when_grounded_answered() {
-        // The typed graph has the fact → never our gate's business, even at 0.
-        let members = vec![mr(1, &[Semantic])];
-        let g = GroundedOutcome::Answer(
-            GroundedAnswer {
-                kind: AnswerKind::Single,
-                values: Vec::new(),
-            },
-            true,
-        );
-        let kept =
-            apply_kind_presence_abstention(members, Some(brain_core::EntityId::new()), &g, false);
-        assert_eq!(kept.len(), 1, "grounded answer present → keep");
+    // ── Attribution gate (whose fact is this) ───────────────────────────────
+    // Verdicts are INJECTED rather than read from a live redb: the rule itself
+    // (`attribution_admits`) has its own 8 tests in brain-metadata, so what is
+    // under test here is the set surgery — what is dropped, what is exempt, and
+    // what happens to `placed`.
+
+    // ---- lead_belongs ------------------------------------------------------
+
+    // ---- demote_graph_only -------------------------------------------------
+
+    fn fi(id: u128, score: f64, lanes: &[Retriever]) -> FusedItem {
+        use brain_planner::retrieval::fusion::RetrieverContribution;
+        FusedItem {
+            id: RankedItemId::Memory(MemoryId::from(id)),
+            fused_score: score,
+            contributing: lanes
+                .iter()
+                .map(|r| RetrieverContribution {
+                    retriever: *r,
+                    rank: 1,
+                    raw_score: 1.0,
+                })
+                .collect(),
+            rerank_score: None,
+        }
     }
 
-    #[test]
-    fn kind_presence_keeps_set_without_anchor() {
-        // No subject resolved → the other gate handles it, not this one.
-        let members = vec![mr(1, &[Semantic])];
-        let kept = apply_kind_presence_abstention(members, None, &GroundedOutcome::NoAnswer, false);
-        assert_eq!(kept.len(), 1, "no anchor → this gate is a no-op");
+    fn fids(items: &[FusedItem]) -> Vec<u128> {
+        items
+            .iter()
+            .map(|i| match i.id {
+                RankedItemId::Memory(m) => u128::from(m),
+                _ => 0,
+            })
+            .collect()
     }
 
+    /// The regression lock for the ordering bug.
+    ///
+    /// The pipeline hands these over in MMR's order, which is deliberately NOT
+    /// `fused_score` order — that is what a diversity spread IS. Re-sorting by
+    /// `fused_score` here recovers the order MMR was given and discards its
+    /// work, because with no cross-encoder loaded MMR's relevance term is
+    /// `normalize(fused_score)` and nothing else.
     #[test]
-    fn kind_presence_abstains_on_zero_support() {
-        // Subject resolved, grounded NoAnswer, and NO member has any cross-lane
-        // support (max_support == 0) → the adversarial case → None. The member's
-        // own lanes are irrelevant; the gate keys on the corroboration scalar.
-        let members = vec![mr(1, &[Semantic])];
-        let kept = apply_kind_presence_abstention(
-            members,
-            Some(brain_core::EntityId::new()),
-            &GroundedOutcome::NoAnswer,
-            false,
-        );
-        assert!(
-            kept.is_empty(),
-            "subject resolved but nothing supports the cue → None"
-        );
-    }
-
-    #[test]
-    fn kind_presence_keeps_supported_answer() {
-        // A supported member (max_support >= 1) is a real answer grounded simply
-        // hadn't extracted → keep. FIX C never emits an empty answer over support.
-        let members = vec![mr(1, &[Graph, Semantic]), mr(2, &[Semantic])];
-        let kept = apply_kind_presence_abstention(
-            members,
-            Some(brain_core::EntityId::new()),
-            &GroundedOutcome::NoAnswer,
-            true,
-        );
-        assert_eq!(kept.len(), 2, "a belonging member → keep the set");
-    }
-
-    // ── Slot-projection subject scoping (wrong-subject rejection) ────────────
-
-    #[test]
-    fn slot_projection_rejects_wrong_subject_when_anchor_resolved() {
-        // "when did Melanie run a charity race" resolves anchor = {Melanie}. The
-        // GLOBAL question-bridge probe can surface a Slot::Time question that was
-        // generated from CAROLINE's event — that hit must be REJECTED so it can
-        // never project Caroline's time as Melanie's answer.
-        let melanie = EntityId::new();
-        let caroline = EntityId::new();
-        let anchors: HashSet<EntityId> = [melanie].into_iter().collect();
-
-        assert!(
-            !statement_subject_in_scope(SubjectRef::Entity(caroline), &anchors),
-            "a fact about a different named subject must not project"
-        );
-        assert!(
-            statement_subject_in_scope(SubjectRef::Entity(melanie), &anchors),
-            "the anchored subject's own fact projects"
-        );
-        // A memory-subject (temporal Event) or a pending subject can never equal
-        // a named anchor, so both are rejected under a non-empty scope.
-        assert!(!statement_subject_in_scope(
-            SubjectRef::Memory(MemoryId::from_raw(1)),
-            &anchors
-        ));
-    }
-
-    #[test]
-    fn slot_projection_global_when_no_named_anchor() {
-        // "when was the trip" resolves no named subject (only the always-present
-        // self fallback), so the anchor scope is empty and the projection stays
-        // global — historical behavior, since there is no named anchor to check
-        // a hit against.
-        let empty: HashSet<EntityId> = HashSet::new();
-        assert!(statement_subject_in_scope(
-            SubjectRef::Entity(EntityId::new()),
-            &empty
-        ));
-        assert!(statement_subject_in_scope(
-            SubjectRef::Memory(MemoryId::from_raw(9)),
-            &empty
-        ));
-    }
-
-    #[test]
-    fn abstention_stays_honest_after_wrong_subject_rejection() {
-        // Because the wrong-subject Time hit is rejected (test above),
-        // `best_grounded_for_cue` returns NoAnswer instead of a spurious Caroline
-        // Answer. With the anchor resolved (Melanie) but grounded NoAnswer, the
-        // kind-presence gate abstains when NO surviving member is supported — the
-        // sole survivor is an off-cue buried fact with zero cross-lane support
-        // (max_support == 0) — restoring honest abstention rather than merely
-        // reordering.
-        let members = vec![mr(1, &[])];
-        let kept = apply_kind_presence_abstention(
-            members,
-            Some(EntityId::new()),      // Melanie resolved
-            &GroundedOutcome::NoAnswer, // no spurious wrong-subject answer
-            false,                      // nothing belongs (lone off-cue fact)
-        );
-        assert!(
-            kept.is_empty(),
-            "no wrong-subject Answer + zero support → honest abstention"
-        );
-    }
-
-    // ── Phase 1: answer-relevance is the PRIMARY ordering key ───────────────
-
-    #[test]
-    fn answer_relevance_leads_over_higher_cosine_topical_neighbor() {
-        // The dominant failure: a topically-adjacent memory (id 1) has the higher
-        // passage cosine but does NOT answer the cue, while the answering memory
-        // (id 2) has the higher HyPE answer-lead. Answer-relevance is primary, so
-        // id 2 must lead. Membership is unchanged — both survive.
-        let out = vec![mr(1, &[Semantic]), mr(2, &[Semantic]), mr(3, &[Semantic])];
-        let hype: HashMap<u128, f32> = [(1u128, 0.30), (2u128, 0.80), (3u128, 0.25)]
-            .into_iter()
-            .collect();
-        let cos: HashMap<u128, f32> = [(1u128, 0.90), (2u128, 0.50), (3u128, 0.40)]
-            .into_iter()
-            .collect();
-        let got = order_by_answer_relevance(out, &hype, &cos);
-        assert_eq!(got.len(), 3, "recall untouched — only order changes");
+    fn the_pipeline_order_survives_when_nothing_is_demoted() {
+        use brain_planner::retrieval::router::Retriever as R;
+        let items = vec![
+            fi(1, 0.20, &[R::Semantic]),
+            fi(2, 0.90, &[R::Lexical]),
+            fi(3, 0.50, &[R::Semantic, R::Lexical]),
+        ];
+        let out = demote_graph_only(items, &|_| 1.0, None);
         assert_eq!(
-            got[0].memory_id, 2,
-            "the answering memory leads over the higher-cosine topical neighbor"
-        );
-    }
-
-    #[test]
-    fn answer_relevance_flat_hype_falls_back_to_cosine_order() {
-        // No HyPE signal (empty map) → no answer-relevance discrimination, so the
-        // members order by topical cosine: distinct cosines (gaps well beyond one
-        // bucket) decide, so the highest-cosine member leads.
-        let out = vec![mr(1, &[Semantic]), mr(2, &[Semantic]), mr(3, &[Semantic])];
-        let cos: HashMap<u128, f32> = [(1u128, 0.90), (2u128, 0.70), (3u128, 0.40)]
-            .into_iter()
-            .collect();
-        let got = order_by_answer_relevance(out, &HashMap::new(), &cos);
-        assert_eq!(
-            got.iter().map(|m| m.memory_id).collect::<Vec<_>>(),
+            fids(&out),
             vec![1, 2, 3],
-            "empty HyPE → order by topical cosine when the gaps are real"
-        );
-
-        // A present-but-FLAT HyPE (all equal) is equally non-discriminating → the
-        // incoming (assembly) order is preserved verbatim (the lexical/paraphrase
-        // no-regression guarantee); this is NOT the exact-token regime (the cosine
-        // gap is real, so the flat-corpus path does not engage).
-        let out = vec![mr(3, &[Semantic]), mr(1, &[Semantic])];
-        let flat: HashMap<u128, f32> = [(3u128, 0.5), (1u128, 0.5)].into_iter().collect();
-        let got = order_by_answer_relevance(out, &flat, &cos);
-        assert_eq!(
-            got.iter().map(|m| m.memory_id).collect::<Vec<_>>(),
-            vec![3, 1],
-            "flat HyPE + real cosine gap → incoming order preserved"
+            "a spread that is not fused_score-ordered must survive intact"
         );
     }
 
     #[test]
-    fn answer_relevance_near_duplicate_cosine_defers_to_fused_lexical() {
-        // The exact-token regression at the unit level: three near-duplicate
-        // passages whose cosines sit within one bucket (0.727–0.739, BGE-small
-        // compression) and whose HyPE is flat. Pure-cosine ordering is query-
-        // independent and strands the exact-token match. Because all three tie on
-        // both the answer-relevance and topical-cosine buckets, the RRF
-        // `fused_score` — which carries the lexical rank-1 exact match — decides.
-        // Only id 2 was surfaced by the lexical lane (its nonce), so it leads even
-        // though it does NOT have the highest raw cosine.
-        let out = vec![
-            mr_fused(1, &[Semantic], 0.016),
-            mr_fused(2, &[Semantic, Lexical], 0.048),
-            mr_fused(3, &[Semantic], 0.015),
+    fn a_graph_only_item_is_demoted_behind_every_survivor() {
+        use brain_planner::retrieval::router::Retriever as R;
+        let items = vec![
+            fi(1, 0.90, &[R::Graph]),
+            fi(2, 0.20, &[R::Semantic]),
+            fi(3, 0.10, &[R::Lexical]),
         ];
-        let flat: HashMap<u128, f32> = [(1u128, 0.31), (2u128, 0.30), (3u128, 0.32)]
-            .into_iter()
-            .collect();
-        let cos: HashMap<u128, f32> = [(1u128, 0.739), (2u128, 0.727), (3u128, 0.733)]
-            .into_iter()
-            .collect();
-        let got = order_by_answer_relevance(out, &flat, &cos);
+        // Cue does not reach the graph-only hit.
+        let out = demote_graph_only(items, &|_| 0.0, None);
         assert_eq!(
-            got[0].memory_id, 2,
-            "within a cosine bucket the exact lexical (fused) match must lead",
-        );
-    }
-
-    #[test]
-    fn answer_relevance_unique_lexical_leads_within_flat_bucket() {
-        // The exact-token known-answer case, faithful to the live measurement: a
-        // dense near-duplicate corpus where every member sits in one cosine bucket
-        // (~0.73) with flat HyPE, and the target's RRF `fused_score` is NOT the
-        // highest (the semantic-rank spread buries the small lexical bump). The
-        // target is the UNIQUE original-query lexical hit, so it must lead within
-        // the bucket even though a Semantic-only neighbour has a higher fused
-        // score.
-        let out = vec![
-            mr_fused(1, &[Semantic], 0.141),
-            mr_fused(2, &[Semantic], 0.118),
-            mr_fused(3, &[Semantic, Lexical], 0.108), // target, lower fused
-            mr_fused(4, &[Semantic], 0.107),
-        ];
-        let flat: HashMap<u128, f32> = [(1u128, 0.30), (2u128, 0.30), (3u128, 0.30), (4u128, 0.30)]
-            .into_iter()
-            .collect();
-        let cos: HashMap<u128, f32> = [
-            (1u128, 0.738),
-            (2u128, 0.735),
-            (3u128, 0.733),
-            (4u128, 0.735),
-        ]
-        .into_iter()
-        .collect();
-        let got = order_by_answer_relevance(out, &flat, &cos);
-        assert_eq!(
-            got[0].memory_id, 3,
-            "the unique exact-token lexical match leads within the flat cosine bucket",
-        );
-    }
-
-    #[test]
-    fn answer_relevance_non_unique_lexical_does_not_hijack() {
-        // Precision guard: when a low-specificity term matches MANY members (all
-        // tagged Lexical), the exact-match key is inert — no unique hit — so
-        // ordering falls back to fused_score within the bucket. id 1 (highest
-        // fused) leads; the several lexical hits do not collectively hijack.
-        let out = vec![
-            mr_fused(1, &[Semantic], 0.141),
-            mr_fused(2, &[Semantic, Lexical], 0.118),
-            mr_fused(3, &[Semantic, Lexical], 0.108),
-        ];
-        let flat: HashMap<u128, f32> = [(1u128, 0.30), (2u128, 0.30), (3u128, 0.30)]
-            .into_iter()
-            .collect();
-        let cos: HashMap<u128, f32> = [(1u128, 0.738), (2u128, 0.735), (3u128, 0.733)]
-            .into_iter()
-            .collect();
-        let got = order_by_answer_relevance(out, &flat, &cos);
-        assert_eq!(
-            got[0].memory_id, 1,
-            "non-unique lexical coverage must not hijack the lead over the top fused member",
-        );
-    }
-
-    #[test]
-    fn answer_relevance_unique_lexical_yields_to_real_cosine_gap() {
-        // The exact-match tiebreak sits BELOW the cosine bucket: a genuine topical
-        // gap (a better cosine bucket) still wins over a unique lexical hit in a
-        // worse bucket. id 1 (cos 0.80) leads over the unique-lexical id 2 (0.55).
-        let out = vec![
-            mr_fused(1, &[Semantic], 0.10),
-            mr_fused(2, &[Semantic, Lexical], 0.20),
-        ];
-        let cos: HashMap<u128, f32> = [(1u128, 0.80), (2u128, 0.55)].into_iter().collect();
-        let got = order_by_answer_relevance(out, &HashMap::new(), &cos);
-        assert_eq!(
-            got[0].memory_id, 1,
-            "a real cosine gap outranks a unique lexical hit in a worse bucket",
-        );
-    }
-
-    #[test]
-    fn answer_relevance_real_cosine_gap_beats_fused_coverage() {
-        // Guard against coverage bias: a genuine topical-cosine gap (larger than
-        // one bucket) must NOT be overridden by a lexical coverage hit. id 1 is the
-        // clear topical answer (cos 0.80); id 2 is a distractor a common term
-        // surfaced lexically (higher fused) but with a much lower cosine (0.55).
-        // The cosine bucket separates them, so id 1 leads — the lexical signal only
-        // breaks ties, it never overrides a real topical gap.
-        let out = vec![
-            mr_fused(1, &[Semantic], 0.016),
-            mr_fused(2, &[Semantic, Lexical], 0.048),
-        ];
-        let cos: HashMap<u128, f32> = [(1u128, 0.80), (2u128, 0.55)].into_iter().collect();
-        let got = order_by_answer_relevance(out, &HashMap::new(), &cos);
-        assert_eq!(
-            got[0].memory_id, 1,
-            "a real cosine gap wins over higher lexical-coverage fused_score",
-        );
-    }
-
-    #[test]
-    fn answer_relevance_cosine_breaks_hype_ties() {
-        // When HyPE varies overall (so ordering runs) but two members tie on the
-        // answer-lead, passage cosine is the SECONDARY tiebreak.
-        let out = vec![mr(1, &[Semantic]), mr(2, &[Semantic]), mr(3, &[Semantic])];
-        let hype: HashMap<u128, f32> = [(1u128, 0.80), (2u128, 0.80), (3u128, 0.40)]
-            .into_iter()
-            .collect();
-        let cos: HashMap<u128, f32> = [(1u128, 0.30), (2u128, 0.60), (3u128, 0.90)]
-            .into_iter()
-            .collect();
-        let got = order_by_answer_relevance(out, &hype, &cos);
-        assert_eq!(
-            got.iter().map(|m| m.memory_id).collect::<Vec<_>>(),
-            vec![2, 1, 3],
-            "equal answer-lead → higher cosine first; the low-lead member stays last"
-        );
-    }
-
-    // ── Phase 2/3: grounded commit ──────────────────────────────────────────
-
-    use crate::grounded::GroundedValue;
-
-    /// One grounded value over a text object, with a chosen source memory and
-    /// match score. Confidence / recency are benign — only object, source, and
-    /// score drive the commit.
-    fn gv(text: &str, src: u128, match_score: f32) -> GroundedValue {
-        GroundedValue {
-            predicate: "brain:works_at".to_string(),
-            object: brain_core::StatementObject::Value(brain_core::StatementValue::Text(
-                text.to_string(),
-            )),
-            confidence: 1.0,
-            source_memory: Some(MemoryId::from_raw(src)),
-            match_score,
-            recency: 0,
-        }
-    }
-
-    fn outcome(
-        kind: AnswerKind,
-        values: Vec<GroundedValue>,
-        anchor_scoped: bool,
-    ) -> GroundedOutcome {
-        GroundedOutcome::Answer(GroundedAnswer { kind, values }, anchor_scoped)
-    }
-
-    /// A [`support`] lookup for the commit tests: the listed ids are cross-lane
-    /// CORROBORATED (support `SUPPORT_CORROBORATED` = grounded + one lane); every
-    /// other id is grounded-only (support 1, below the gate).
-    fn sup(corroborated: &[u128]) -> impl Fn(u128) -> u8 + '_ {
-        move |id| {
-            if corroborated.contains(&id) {
-                SUPPORT_CORROBORATED
-            } else {
-                1
-            }
-        }
-    }
-
-    #[test]
-    fn grounded_commit_fires_on_corroborated_anchor_scoped_strong_single() {
-        // FIX B: anchor-scoped Single clearing the strong floor AND cross-lane
-        // corroborated (support >= 2) → commit that one source memory, shape Single.
-        let g = outcome(AnswerKind::Single, vec![gv("OpenAI", 7, 0.7)], true);
-        let lead = grounded_commit(&g, &sup(&[7])).expect("corroborated strong single commits");
-        assert_eq!(lead.ids, vec![7]);
-        assert_eq!(lead.shape, AnswerKindWire::Single);
-    }
-
-    #[test]
-    fn grounded_commit_declines_uncorroborated_single() {
-        // FIX B: the SAME strong, anchor-scoped value but grounded-only (support 1,
-        // no independent lane) → NO commit. A lone topical-cosine neighbor may not
-        // lead; it falls to the answer-relevance-ordered list instead.
-        let g = outcome(AnswerKind::Single, vec![gv("OpenAI", 7, 0.7)], true);
-        assert!(
-            grounded_commit(&g, &sup(&[])).is_none(),
-            "an uncorroborated grounded value must not commit"
-        );
-    }
-
-    #[test]
-    fn grounded_commit_declines_unscoped_answer() {
-        // NOT anchor-scoped (self / loose match) → no commit even when corroborated.
-        // The standing grounded-first tripwire: a wrong-subject match can never
-        // hijack the lead.
-        let g = outcome(AnswerKind::Single, vec![gv("OpenAI", 7, 0.7)], false);
-        assert!(
-            grounded_commit(&g, &sup(&[7])).is_none(),
-            "an unscoped grounded value must not commit"
-        );
-    }
-
-    #[test]
-    fn grounded_commit_declines_weak_match() {
-        // 0.55 clears the loose grounded floor (0.5) but not the strong-commit bar
-        // (0.6), even anchor-scoped + corroborated → no commit (floor is necessary).
-        let g = outcome(AnswerKind::Single, vec![gv("OpenAI", 7, 0.55)], true);
-        assert!(
-            grounded_commit(&g, &sup(&[7])).is_none(),
-            "a floor-grazing match must not commit"
-        );
-    }
-
-    #[test]
-    fn grounded_commit_declines_no_answer() {
-        assert!(grounded_commit(&GroundedOutcome::NoAnswer, &sup(&[])).is_none());
-    }
-
-    #[test]
-    fn grounded_commit_set_commits_when_a_member_is_corroborated() {
-        // A Set whose representative clears 0.6 and at least one member is
-        // corroborated → commit the whole SET (both source memories lead), shape
-        // Many. "what did X research?" → both facts. The `other`/`single_hop`
-        // gains are preserved: a genuinely-answering set the lanes agree on commits.
-        let g = outcome(
-            AnswerKind::Set,
-            vec![gv("topology", 4, 0.7), gv("category theory", 9, 0.7)],
-            true,
-        );
-        let lead = grounded_commit(&g, &sup(&[4])).expect("corroborated strong set commits");
-        assert_eq!(lead.ids, vec![4, 9], "both members lead, in grounded order");
-        assert_eq!(lead.shape, AnswerKindWire::Many);
-    }
-
-    #[test]
-    fn grounded_commit_declines_uncorroborated_set() {
-        // FIX B: a whole set of grounded-only neighbors (no member confirmed by an
-        // independent lane) must NOT lead — it falls to answer-relevance ordering.
-        let g = outcome(
-            AnswerKind::Set,
-            vec![gv("topology", 4, 0.7), gv("category theory", 9, 0.7)],
-            true,
-        );
-        assert!(
-            grounded_commit(&g, &sup(&[])).is_none(),
-            "an uncorroborated set must not commit"
-        );
-    }
-
-    #[test]
-    fn apply_grounded_commit_leads_and_retains_episodic_below() {
-        // The standing guardrail: the committed lead is FIRST, and the rest of the
-        // membership is RETAINED below it — never cleared. Here the lead is id 2;
-        // the episodic remainder (ids 1, 3) is answer-relevance ordered beneath.
-        let out = vec![mr(1, &[Semantic]), mr(2, &[Semantic]), mr(3, &[Semantic])];
-        let lead = CommitLead {
-            ids: vec![2],
-            shape: AnswerKindWire::Single,
-        };
-        // Among the remainder, id 3 answers better than id 1 → 3 before 1.
-        let hype: HashMap<u128, f32> = [(1u128, 0.20), (3u128, 0.70)].into_iter().collect();
-        let cos: HashMap<u128, f32> = [(1u128, 0.90), (3u128, 0.40)].into_iter().collect();
-        let got = apply_grounded_commit(out, &lead, &hype, &cos);
-        assert_eq!(
-            got.iter().map(|m| m.memory_id).collect::<Vec<_>>(),
+            fids(&out),
             vec![2, 3, 1],
-            "committed lead first, then the answer-relevance-ordered episodic set"
+            "the graph-only hit goes behind the survivors, which keep their order"
         );
     }
 
     #[test]
-    fn apply_grounded_commit_set_lead_keeps_grounded_order() {
-        // A Set commit puts every member at the front in grounded order, episodic
-        // retained below.
-        let out = vec![
-            mr(1, &[Semantic]),
-            mr(4, &[Semantic]),
-            mr(9, &[Semantic]),
-            mr(2, &[Semantic]),
+    fn demoted_items_keep_their_relative_order() {
+        use brain_planner::retrieval::router::Retriever as R;
+        let items = vec![
+            fi(1, 0.90, &[R::Graph]),
+            fi(2, 0.50, &[R::Semantic]),
+            fi(3, 0.80, &[R::Graph]),
         ];
-        let lead = CommitLead {
-            ids: vec![9, 4],
-            shape: AnswerKindWire::Many,
-        };
-        let got = apply_grounded_commit(out, &lead, &HashMap::new(), &HashMap::new());
-        assert_eq!(
-            got.iter().map(|m| m.memory_id).take(2).collect::<Vec<_>>(),
-            vec![9, 4],
-            "set members lead in grounded order"
-        );
-        assert_eq!(got.len(), 4, "episodic members 1 and 2 retained below");
+        let out = demote_graph_only(items, &|_| 0.0, None);
+        assert_eq!(fids(&out), vec![2, 1, 3], "stable within each group");
     }
 
-    // ── Support: the one unifying corroboration signal ──────────────────────
-
+    /// A traced recall is told WHICH candidates the guard moved, in the order
+    /// it reached them. The returned order alone cannot say: a demoted item
+    /// and an item that merely ranked low are in the same place.
     #[test]
-    fn support_counts_each_independent_lane_once() {
-        let none: HashSet<u128> = HashSet::new();
-        let no_hype: HashMap<u128, f32> = HashMap::new();
-        // No lanes, not a strong semantic match, not grounded, no HyPE → 0.
-        assert_eq!(support(1, &[], false, &none, &no_hype), 0);
-        // A STRONG semantic match alone → 1.
-        assert_eq!(support(1, &[], true, &none, &no_hype), 1);
-        // A Semantic fan-out lane WITHOUT a strong cosine no longer counts → 0.
-        // This is the abstention fix: a weak (below-strong-bar) semantic hit —
-        // the BGE-compression case a nonsense cue produces — corroborates nothing.
-        assert_eq!(support(1, &[Semantic], false, &none, &no_hype), 0);
-        // Strong semantic; the Semantic lane doesn't double-count → 1.
-        assert_eq!(support(1, &[Semantic], true, &none, &no_hype), 1);
-        // Lexical + Graph are real lanes; a non-strong Semantic lane adds nothing → 2.
-        assert_eq!(
-            support(1, &[Semantic, Lexical, Graph], false, &none, &no_hype),
-            2
-        );
-        // With a strong semantic match, all three lanes count → 3.
-        assert_eq!(
-            support(1, &[Semantic, Lexical, Graph], true, &none, &no_hype),
-            3
-        );
-    }
-
-    #[test]
-    fn support_counts_grounded_and_hype_lanes() {
-        let grounded: HashSet<u128> = [1u128].into_iter().collect();
-        let no_grounded: HashSet<u128> = HashSet::new();
-        let at_strong: HashMap<u128, f32> = [(1u128, STRONG_HYPE_SUPPORT)].into_iter().collect();
-        // A weak lead below the strong support bar (the old 0.5 ordering floor).
-        let weak: HashMap<u128, f32> = [(1u128, STRONG_HYPE_SUPPORT - 0.1)].into_iter().collect();
-        let empty: HashMap<u128, f32> = HashMap::new();
-        // Grounded source alone → 1.
-        assert_eq!(support(1, &[], false, &grounded, &empty), 1);
-        // HyPE at/above the STRONG support bar alone → 1. A weak lead (at the
-        // looser ordering floor, below the strong bar) corroborates nothing → 0:
-        // this is the HyPE half of the abstention fix.
-        assert_eq!(support(1, &[], false, &no_grounded, &at_strong), 1);
-        assert_eq!(support(1, &[], false, &no_grounded, &weak), 0);
-        // Grounded + one independent lane = corroborated. A real Lexical lane
-        // corroborates; a non-strong Semantic lane would NOT (it must clear the
-        // strong-support bar), so this uses Lexical to express the invariant.
-        assert!(support(1, &[Lexical], false, &grounded, &empty) >= SUPPORT_CORROBORATED);
-        // Grounded + a STRONG semantic match also corroborates.
-        assert!(support(1, &[], true, &grounded, &empty) >= SUPPORT_CORROBORATED);
-    }
-
-    #[test]
-    fn support_grounded_only_is_not_corroborated() {
-        // The FIX B invariant: a grounded-only source (no independent lane) is
-        // support 1 — below the corroboration bar, so it cannot commit.
-        let grounded: HashSet<u128> = [5u128].into_iter().collect();
-        let no_hype: HashMap<u128, f32> = HashMap::new();
-        assert_eq!(support(5, &[], false, &grounded, &no_hype), 1);
-        assert!(support(5, &[], false, &grounded, &no_hype) < SUPPORT_CORROBORATED);
-    }
-
-    // ── FIX A: cue-scoped object set membership ──────────────────────────────
-
-    #[test]
-    fn cue_scoped_object_set_folds_cross_predicate_scopes_and_dedups() {
-        use brain_core::{
-            Entity, EntityType, EvidenceRef, Statement, StatementKind, StatementObject,
-            StatementValue, SubjectRef,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let db = brain_metadata::MetadataDb::open(dir.path().join("m.redb")).unwrap();
-        let scope =
-            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xC1; 16]);
-        let x = EntityId::new();
-        let y = EntityId::new();
-        let wtxn = db.write_txn().unwrap();
-        for (id, name) in [(x, "X"), (y, "Y")] {
-            brain_metadata::entity::ops::entity_put(
-                &wtxn,
-                scope,
-                brain_core::SessionId::DEFAULT,
-                &Entity::new_active(id, EntityType::PERSON_ID, name.into(), name.into(), 1),
-            )
-            .unwrap();
-        }
-        let p_plays = brain_metadata::schema::predicate::predicate_intern_or_get(
-            &wtxn, "test", "plays", 0, 1,
-        )
-        .unwrap();
-        let p_enjoys = brain_metadata::schema::predicate::predicate_intern_or_get(
-            &wtxn, "test", "enjoys", 0, 1,
-        )
-        .unwrap();
-        let mk = |subject: EntityId, pid, obj: &str| {
-            Statement::new_root(
-                brain_core::StatementId::new(),
-                StatementKind::Fact,
-                SubjectRef::Entity(subject),
-                pid,
-                StatementObject::Value(StatementValue::Text(obj.into())),
-                0.9,
-                EvidenceRef::default(),
-                brain_core::ExtractorId::from(0),
-                1,
-                1,
-            )
-        };
-        let s_soccer = mk(x, p_plays, "soccer"); // on-cue
-        let s_tennis = mk(x, p_enjoys, "tennis"); // on-cue, DIFFERENT predicate
-        let s_soccer_dup = mk(x, p_plays, "soccer"); // duplicate object
-        let s_chess = mk(x, p_plays, "chess"); // off-cue (its hit is below the floor)
-        let s_cricket = mk(y, p_plays, "cricket"); // WRONG subject (Y, not the anchor)
-        for s in [&s_soccer, &s_tennis, &s_soccer_dup, &s_chess, &s_cricket] {
-            brain_metadata::statement::crud::statement_create(
-                &wtxn,
-                scope,
-                brain_core::SessionId::DEFAULT,
-                s,
-                1,
-            )
-            .unwrap();
-        }
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let anchors: HashSet<EntityId> = [x].into_iter().collect();
-        // Hits arrive score-descending. cricket (0.90) is highest but WRONG subject
-        // → scoped out; chess (0.40) is below the strong floor → dropped;
-        // soccer_dup shares soccer's object → deduped.
-        let hits = vec![
-            (s_cricket.id, Slot::Object, 0.90),
-            (s_soccer.id, Slot::Object, 0.80),
-            (s_tennis.id, Slot::Object, 0.72),
-            (s_soccer_dup.id, Slot::Object, 0.70),
-            (s_chess.id, Slot::Object, 0.40),
+    fn the_demoted_candidates_are_collected_for_a_trace() {
+        use brain_planner::retrieval::router::Retriever as R;
+        let items = vec![
+            fi(1, 0.90, &[R::Graph]),
+            fi(2, 0.50, &[R::Semantic]),
+            fi(3, 0.80, &[R::Graph, R::Lexical]),
+            fi(4, 0.70, &[R::Graph]),
         ];
-        let values = cue_scoped_object_set(&rtxn, &hits, &anchors, scope).unwrap();
-        let objs: Vec<String> = values
-            .iter()
-            .filter_map(|v| match &v.object {
-                StatementObject::Value(StatementValue::Text(t)) => Some(t.clone()),
-                _ => None,
-            })
-            .collect();
+        let mut demoted: Vec<MemoryId> = Vec::new();
+        let out = demote_graph_only(items, &|_| 0.0, Some(&mut demoted));
+        assert_eq!(fids(&out), vec![2, 3, 1, 4]);
         assert_eq!(
-            objs,
-            vec!["soccer".to_string(), "tennis".to_string()],
-            "cross-predicate on-cue folds in; off-cue (below floor), wrong-subject, and duplicate excluded"
+            demoted
+                .iter()
+                .copied()
+                .map(MemoryId::raw)
+                .collect::<Vec<_>>(),
+            vec![1, 4],
+            "every candidate the guard moved is named, and one a cue-driven \
+             lane also surfaced is not",
         );
     }
 
-    // ── R1: bounded cue-token surface mining (resolver-invocation DoS) ──────
-
+    /// Documents the deliberate half of the change: demotion is now binary.
+    /// A graph-only item the cue DOES reach still moves behind the survivors,
+    /// where previously a high cosine could keep it near the head.
     #[test]
-    fn mine_cue_surfaces_caps_pathological_cue() {
-        // A cue of many DISTINCT non-resolving tokens must not fan out into an
-        // unbounded number of resolver surfaces — each surface is one heavy
-        // `entity_resolve_scored` call on the shard core.
-        let cue: String = (0..10_000)
-            .map(|i| format!("tok{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let surfaces = mine_cue_surfaces("", &cue);
+    fn a_graph_only_item_is_demoted_even_when_the_cue_reaches_it() {
+        use brain_planner::retrieval::router::Retriever as R;
+        let items = vec![fi(1, 0.90, &[R::Graph]), fi(2, 0.10, &[R::Semantic])];
+        let out = demote_graph_only(items, &|_| 1.0, None);
+        assert_eq!(fids(&out), vec![2, 1]);
         assert!(
-            surfaces.len() <= MAX_CUE_SURFACES,
-            "distinct-token cue mined {} surfaces, cap is {}",
-            surfaces.len(),
-            MAX_CUE_SURFACES
-        );
-    }
-
-    #[test]
-    fn mine_cue_surfaces_caps_repeated_token_cue() {
-        // A cue that is millions of copies of a few distinct tokens fills the
-        // dedup set slowly, so the surface cap alone wouldn't stop the scan; the
-        // token-scan clamp keeps it bounded regardless.
-        let cue = "alpha beta ".repeat(1_000_000);
-        let surfaces = mine_cue_surfaces("", &cue);
-        assert!(surfaces.len() <= MAX_CUE_SURFACES);
-        // Only two distinct tokens exist, so we resolve at most two surfaces.
-        assert!(surfaces.contains(&"alpha".to_string()));
-        assert!(surfaces.contains(&"beta".to_string()));
-        assert_eq!(surfaces.len(), 2);
-    }
-
-    #[test]
-    fn mine_cue_surfaces_keeps_normal_cue() {
-        // A realistic cue still yields its named subject as a surface, unchanged.
-        let surfaces = mine_cue_surfaces("", "who does Niraj report to");
-        assert!(
-            surfaces.contains(&"Niraj".to_string()),
-            "normal cue must still surface its named subject: {surfaces:?}"
-        );
-        // Explicit subject_name bypasses mining entirely.
-        assert_eq!(
-            mine_cue_surfaces("Niraj Georgian", "irrelevant cue text"),
-            vec!["Niraj Georgian".to_string()]
-        );
-    }
-
-    // ── R2: slot-projection tenant scoping (cross-space answer leak) ─────────
-
-    #[allow(clippy::type_complexity)]
-    fn scoped_statement_fixture() -> (
-        tempfile::TempDir,
-        brain_metadata::MetadataDb,
-        brain_metadata::RowScope, // scope A (caller)
-        brain_metadata::RowScope, // scope B (foreign)
-        brain_core::StatementId,  // A's statement
-        brain_core::StatementId,  // B's statement
-    ) {
-        use brain_core::{
-            Entity, EntityType, EvidenceRef, Statement, StatementKind, StatementObject,
-            StatementValue, SubjectRef,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let db = brain_metadata::MetadataDb::open(dir.path().join("m.redb")).unwrap();
-        let scope_a =
-            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16]);
-        let scope_b =
-            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xB2; 16]);
-        let subj_a = EntityId::new();
-        let subj_b = EntityId::new();
-        let wtxn = db.write_txn().unwrap();
-        for (scope, id, name) in [(scope_a, subj_a, "Alice"), (scope_b, subj_b, "Bob")] {
-            brain_metadata::entity::ops::entity_put(
-                &wtxn,
-                scope,
-                brain_core::SessionId::DEFAULT,
-                &Entity::new_active(id, EntityType::PERSON_ID, name.into(), name.into(), 1),
-            )
-            .unwrap();
-        }
-        let pid = brain_metadata::schema::predicate::predicate_intern_or_get(
-            &wtxn, "test", "plays", 0, 1,
-        )
-        .unwrap();
-        let mk = |subject: EntityId, obj: &str| {
-            Statement::new_root(
-                brain_core::StatementId::new(),
-                StatementKind::Fact,
-                SubjectRef::Entity(subject),
-                pid,
-                StatementObject::Value(StatementValue::Text(obj.into())),
-                0.9,
-                EvidenceRef::default(),
-                brain_core::ExtractorId::from(0),
-                1,
-                1,
-            )
-        };
-        let s_a = mk(subj_a, "soccer");
-        let s_b = mk(subj_b, "cricket");
-        let (id_a, id_b) = (s_a.id, s_b.id);
-        brain_metadata::statement::crud::statement_create(
-            &wtxn,
-            scope_a,
-            brain_core::SessionId::DEFAULT,
-            &s_a,
-            1,
-        )
-        .unwrap();
-        brain_metadata::statement::crud::statement_create(
-            &wtxn,
-            scope_b,
-            brain_core::SessionId::DEFAULT,
-            &s_b,
-            1,
-        )
-        .unwrap();
-        wtxn.commit().unwrap();
-        (dir, db, scope_a, scope_b, id_a, id_b)
-    }
-
-    #[test]
-    fn statement_in_caller_scope_drops_foreign_and_missing() {
-        let (_dir, db, scope_a, scope_b, id_a, id_b) = scoped_statement_fixture();
-        let rtxn = db.read_txn().unwrap();
-        assert!(statement_in_caller_scope(&rtxn, id_a, scope_a).unwrap());
-        assert!(!statement_in_caller_scope(&rtxn, id_b, scope_a).unwrap());
-        assert!(statement_in_caller_scope(&rtxn, id_b, scope_b).unwrap());
-        // A missing row is out of scope, never an answer source.
-        assert!(
-            !statement_in_caller_scope(&rtxn, brain_core::StatementId::new(), scope_a).unwrap()
-        );
-    }
-
-    #[test]
-    fn cue_scoped_object_set_drops_foreign_space_hit_with_empty_anchors() {
-        // The regression: with NO resolved subject (anchors empty) the old
-        // `slot_hit_projectable` let Object hits from ANY tenant through, so a
-        // space-B statement whose object-slot question matched a space-A caller's
-        // cue would project (and, upstream, disable abstention). The row-load
-        // scope check must drop the foreign hit while keeping the same-space one.
-        use brain_core::{StatementObject, StatementValue};
-        let (_dir, db, scope_a, _scope_b, id_a, id_b) = scoped_statement_fixture();
-        let rtxn = db.read_txn().unwrap();
-        let anchors: HashSet<EntityId> = HashSet::new(); // cue resolved no subject
-        let hits = vec![
-            (id_b, Slot::Object, 0.90), // foreign (space B), strongest
-            (id_a, Slot::Object, 0.80), // same space (A)
-        ];
-        let values = cue_scoped_object_set(&rtxn, &hits, &anchors, scope_a).unwrap();
-        let objs: Vec<String> = values
-            .iter()
-            .filter_map(|v| match &v.object {
-                StatementObject::Value(StatementValue::Text(t)) => Some(t.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            objs,
-            vec!["soccer".to_string()],
-            "foreign-space object must be dropped; same-space object still projects"
+            (out[1].fused_score - 0.90).abs() < 1e-9,
+            "its score is still scaled by the cue cosine, only its slot changed"
         );
     }
 
@@ -5539,20 +3771,32 @@ mod tests {
         let ent_b = EntityId::new();
         let wtxn = db.write_txn().unwrap();
         for (scope, id, name) in [(scope_a, ent_a, "Alice"), (scope_b, ent_b, "Bob")] {
-            brain_metadata::entity::ops::entity_put(
+            brain_metadata::entity::ops::entity_put_named(
                 &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 scope,
-                brain_core::SessionId::DEFAULT,
                 &Entity::new_active(id, EntityType::PERSON_ID, name.into(), name.into(), 1),
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
             )
             .unwrap();
         }
         let pid = brain_metadata::schema::predicate::predicate_intern_or_get(
-            &wtxn, "test", "plays", 0, 1,
+            &wtxn,
+            DeclScope::base("test"),
+            "plays",
+            0,
+            1,
         )
         .unwrap();
         let rtid = brain_metadata::relation::types::relation_type_intern_or_get(
-            &wtxn, "test", "knows", 0, 1,
+            &wtxn,
+            DeclScope::base("test"),
+            "knows",
+            0,
+            1,
         )
         .unwrap();
         let mk_stmt = |subject: EntityId, obj: &str| {
@@ -5562,6 +3806,9 @@ mod tests {
                 brain_core::SubjectRef::Entity(subject),
                 pid,
                 StatementObject::Value(StatementValue::Text(obj.into())),
+                brain_core::Polarity::Affirmed,
+                brain_core::TrustTier::Asserted,
+                brain_core::WriterChannel::first_party(1),
                 0.9,
                 EvidenceRef::default(),
                 brain_core::ExtractorId::from(0),
@@ -5602,6 +3849,7 @@ mod tests {
             brain_metadata::relation::ops::relation_create(
                 &wtxn,
                 scope,
+                &brain_metadata::tables::relation::RelationAttribution::Unattributed,
                 brain_core::SessionId::DEFAULT,
                 r,
                 1,
@@ -5645,8 +3893,17 @@ mod tests {
             scoped_trace_fixture();
         let rtxn = db.read_txn().unwrap();
         let empty_texts: HashMap<MemoryId, String> = HashMap::new();
-        let render =
-            |id: RankedItemId| candidate_from_ranked(Some(&rtxn), scope_a, &id, 0.5, &empty_texts);
+        let render = |id: RankedItemId| {
+            candidate_from_ranked(
+                Some(&rtxn),
+                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                scope_a,
+                None,
+                &id,
+                0.5,
+                &empty_texts,
+            )
+        };
 
         // Same-space typed items render their full label.
         let c_ea = render(RankedItemId::Entity(ent_a));
@@ -5689,6 +3946,196 @@ mod tests {
         );
     }
 
+    // ── T2: trace statement-text session wall ───────────────────────────────
+    //
+    // Session is a grouping column INSIDE the `(namespace, space)` tenant
+    // wall, so two of a caller's own statements can belong to different
+    // conversations. The trace renders a statement's full subject-predicate-
+    // object text, and a lane that does not narrow on session puts its
+    // tenant's other conversations into the pre-fusion set. These pin the
+    // disclosure rule: the candidate stays listed (the trace is an honest
+    // account of what the lane admitted) and only the text is withheld.
+
+    /// Three statements in ONE scope, in sessions 7, 9 and the default (0),
+    /// distinguishable only by their session column.
+    #[allow(clippy::type_complexity)]
+    fn sessioned_statement_trace_fixture() -> (
+        tempfile::TempDir,
+        brain_metadata::MetadataDb,
+        brain_metadata::RowScope,
+        brain_core::StatementId, // session 7
+        brain_core::StatementId, // session 9
+        brain_core::StatementId, // session 0 (carries no session)
+    ) {
+        use brain_core::{
+            Entity, EntityType, EvidenceRef, SessionId, Statement, StatementKind, StatementObject,
+            StatementValue,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = brain_metadata::MetadataDb::open(dir.path().join("m.redb")).unwrap();
+        let scope =
+            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16]);
+        let subject = EntityId::new();
+        let wtxn = db.write_txn().unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &Entity::new_active(
+                subject,
+                EntityType::PERSON_ID,
+                "Alice".into(),
+                "Alice".into(),
+                1,
+            ),
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
+        let pid = brain_metadata::schema::predicate::predicate_intern_or_get(
+            &wtxn,
+            DeclScope::base("test"),
+            "plays",
+            0,
+            1,
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        for (session, obj) in [(7u64, "soccer"), (9u64, "cricket"), (0u64, "chess")] {
+            let st = Statement::new_root(
+                brain_core::StatementId::new(),
+                StatementKind::Fact,
+                brain_core::SubjectRef::Entity(subject),
+                pid,
+                StatementObject::Value(StatementValue::Text(obj.into())),
+                brain_core::Polarity::Affirmed,
+                brain_core::TrustTier::Asserted,
+                brain_core::WriterChannel::first_party(1),
+                0.9,
+                EvidenceRef::default(),
+                brain_core::ExtractorId::from(0),
+                1,
+                1,
+            );
+            brain_metadata::statement::crud::statement_create(
+                &wtxn,
+                scope,
+                SessionId::from(session),
+                &st,
+                1,
+            )
+            .unwrap();
+            ids.push(st.id);
+        }
+        wtxn.commit().unwrap();
+        (dir, db, scope, ids[0], ids[1], ids[2])
+    }
+
+    #[test]
+    fn trace_statement_text_stays_inside_the_asked_session() {
+        let (_dir, db, scope, s7, s9, s0) = sessioned_statement_trace_fixture();
+        let rtxn = db.read_txn().unwrap();
+        let empty_texts: HashMap<MemoryId, String> = HashMap::new();
+        let render = |sessions: Option<&[u64]>, sid: brain_core::StatementId| {
+            candidate_from_ranked(
+                Some(&rtxn),
+                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                scope,
+                sessions,
+                &RankedItemId::Statement(sid),
+                0.5,
+                &empty_texts,
+            )
+        };
+
+        // Scoped to session 7: only session 7's text renders.
+        let c7 = render(Some(&[7]), s7);
+        assert_eq!(
+            c7.text, "Alice test:plays soccer",
+            "the asked session's statement renders in full"
+        );
+        for (sid, label) in [(s9, "session 9"), (s0, "the default session")] {
+            let c = render(Some(&[7]), sid);
+            assert_eq!(
+                c.item_id,
+                u128::from_be_bytes(sid.to_bytes()),
+                "{label}'s candidate stays listed"
+            );
+            assert!(
+                c.text.is_empty(),
+                "{label}'s text must not cross into a session-7 trace, got {:?}",
+                c.text
+            );
+        }
+        // Two sessions asked, both render; the third still does not.
+        assert!(!render(Some(&[7, 9]), s7).text.is_empty());
+        assert!(!render(Some(&[7, 9]), s9).text.is_empty());
+        assert!(render(Some(&[7, 9]), s0).text.is_empty());
+    }
+
+    #[test]
+    fn trace_default_session_is_selectable_not_a_wildcard() {
+        let (_dir, db, scope, s7, s9, s0) = sessioned_statement_trace_fixture();
+        let rtxn = db.read_txn().unwrap();
+        let empty_texts: HashMap<MemoryId, String> = HashMap::new();
+        let render = |sessions: Option<&[u64]>, sid: brain_core::StatementId| {
+            candidate_from_ranked(
+                Some(&rtxn),
+                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                scope,
+                sessions,
+                &RankedItemId::Statement(sid),
+                0.5,
+                &empty_texts,
+            )
+        };
+
+        // Asking for session 0 selects the statements carrying no session, and
+        // nothing else.
+        assert_eq!(render(Some(&[0]), s0).text, "Alice test:plays chess");
+        assert!(render(Some(&[0]), s7).text.is_empty());
+        assert!(render(Some(&[0]), s9).text.is_empty());
+
+        // No filter discloses every session in the caller's own scope.
+        for sid in [s7, s9, s0] {
+            assert!(
+                !render(None, sid).text.is_empty(),
+                "an unfiltered trace discloses every session in the caller's scope"
+            );
+        }
+
+        // A session nobody wrote to discloses nothing, and reports no error.
+        for sid in [s7, s9, s0] {
+            assert!(render(Some(&[999]), sid).text.is_empty());
+        }
+    }
+
+    #[test]
+    fn trace_session_wall_never_widens_the_tenant_wall() {
+        // Session scoping narrows WITHIN `(namespace, space)`; it never admits
+        // another tenant's statement, whatever session that statement carries.
+        let (_dir, db, scope_a, _scope_b, .., sid_b, _, _) = scoped_trace_fixture();
+        let rtxn = db.read_txn().unwrap();
+        let empty_texts: HashMap<MemoryId, String> = HashMap::new();
+        for sessions in [None, Some(&[0u64][..]), Some(&[7u64][..])] {
+            let c = candidate_from_ranked(
+                Some(&rtxn),
+                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                scope_a,
+                sessions,
+                &RankedItemId::Statement(sid_b),
+                0.5,
+                &empty_texts,
+            );
+            assert!(
+                c.text.is_empty(),
+                "a foreign tenant's statement stays walled for {sessions:?}"
+            );
+        }
+    }
+
     #[test]
     fn candidate_from_ranked_memory_renders_only_walled_map() {
         // The memory scope wall lives in `fetch_candidate_texts` (which only
@@ -5702,9 +4149,25 @@ mod tests {
         let scope =
             brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16]);
 
-        let c_in = candidate_from_ranked(None, scope, &RankedItemId::Memory(mid_in), 0.5, &texts);
+        let c_in = candidate_from_ranked(
+            None,
+            None,
+            scope,
+            None,
+            &RankedItemId::Memory(mid_in),
+            0.5,
+            &texts,
+        );
         assert_eq!(c_in.text, "in-scope body");
-        let c_out = candidate_from_ranked(None, scope, &RankedItemId::Memory(mid_out), 0.5, &texts);
+        let c_out = candidate_from_ranked(
+            None,
+            None,
+            scope,
+            None,
+            &RankedItemId::Memory(mid_out),
+            0.5,
+            &texts,
+        );
         assert_eq!(c_out.item_id, mid_out.raw());
         assert!(
             c_out.text.is_empty(),
@@ -5720,25 +4183,26 @@ mod tests {
         use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
         use brain_metadata::tables::text::TEXTS_TABLE;
         use brain_metadata::MetadataDb;
-        use brain_planner::{ExecutorContext, WriterHandle};
         use std::sync::Arc;
 
         struct ZeroDispatcher;
         impl brain_embed::Dispatcher for ZeroDispatcher {
-            fn embed(
-                &self,
-                _text: &str,
-            ) -> Result<[f32; brain_embed::VECTOR_DIM], brain_embed::EmbedError> {
-                Ok([0.0; brain_embed::VECTOR_DIM])
+            fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; brain_embed::VECTOR_DIM]) })
             }
-            fn embed_batch(
-                &self,
-                texts: &[&str],
-            ) -> Result<Vec<[f32; brain_embed::VECTOR_DIM]>, brain_embed::EmbedError> {
-                Ok(texts
-                    .iter()
-                    .map(|_| [0.0; brain_embed::VECTOR_DIM])
-                    .collect())
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    Ok(texts
+                        .iter()
+                        .map(|_| [0.0; brain_embed::VECTOR_DIM])
+                        .collect())
+                })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xAB; 16]
@@ -5748,13 +4212,31 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let metadata: Arc<MetadataDb> =
             Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
+        // Key material is addressed by the namespace NAME, so a namespace with
+        // no registry row opens keyless and seals nothing. The caller is the
+        // system tenant, whose row every store carries; the foreign tenant is
+        // interned under its own name and holds the id the registry allocates
+        // it.
+        let foreign_ns = {
+            let wtxn = metadata.write_txn().unwrap();
+            let id =
+                brain_metadata::namespace::namespace_intern_or_get(&wtxn, "bob-tenant", 1).unwrap();
+            wtxn.commit().unwrap();
+            id
+        };
+        assert_ne!(
+            foreign_ns,
+            NamespaceId::SYSTEM,
+            "the foreign tenant must be a second namespace, or the wall is between a space \
+             and itself",
+        );
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(crate::RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+        let executor = crate::test_support::keyed_executor_for_tests(
             Arc::new(ZeroDispatcher) as Arc<dyn brain_embed::Dispatcher>,
             shared,
+            hnsw_writer,
             metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
+            tempdir.path(),
         );
         let ctx = crate::test_support::ops_context_for_tests(executor, tempdir.path());
 
@@ -5764,14 +4246,19 @@ mod tests {
         let space_b = SpaceId::from([0xB2; 16]);
         let mid_a = MemoryId::pack(1, 7, 1);
         let mid_b = MemoryId::pack(1, 8, 1);
-        let wtxn = metadata.write_txn().unwrap();
-        {
-            let mut mt = wtxn.open_table(MEMORIES_TABLE).unwrap();
-            let mut tt = wtxn.open_table(TEXTS_TABLE).unwrap();
-            for (ns, space, mid, body) in [
-                (NamespaceId::SYSTEM, space_a, mid_a, "alice private note"),
-                (NamespaceId::from(2u32), space_b, mid_b, "bob private note"),
-            ] {
+        // Each row goes into ITS OWN namespace's store, which is where the
+        // read under test resolves it. Seeding the shard store leaves both
+        // rows in a file `fetch_candidate_texts` never opens, and the wall
+        // then looks like it holds for a reason it does not.
+        for (ns, space, mid, body) in [
+            (NamespaceId::SYSTEM, space_a, mid_a, "alice private note"),
+            (foreign_ns, space_b, mid_b, "bob private note"),
+        ] {
+            let store = crate::test_support::tenant_store_for(&ctx, ns);
+            let wtxn = store.write_txn().unwrap();
+            {
+                let mut mt = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                let tt = wtxn.open_table(TEXTS_TABLE).unwrap();
                 let m = MemoryMetadata::new_active(
                     mid,
                     ns,
@@ -5779,6 +4266,8 @@ mod tests {
                     SessionId(0),
                     mid.slot(),
                     1,
+                    None,
+                    brain_core::TrustTier::Observed,
                     MemoryKind::Episodic,
                     [0xAB; 16],
                     0.5,
@@ -5786,10 +4275,20 @@ mod tests {
                     1_700_000_000_000_000_000,
                 );
                 mt.insert(&mid.to_be_bytes(), &m).unwrap();
-                tt.insert(&mid.to_be_bytes(), body.as_bytes()).unwrap();
+                // Both tables closed: the payload seals against the memory
+                // row, so it opens MEMORIES itself.
+                drop(mt);
+                drop(tt);
+                brain_metadata::tables::memory_payload::put_text_self_scoped(
+                    &wtxn,
+                    store.subject_keys(),
+                    mid,
+                    body.as_bytes(),
+                )
+                .unwrap();
             }
+            wtxn.commit().unwrap();
         }
-        wtxn.commit().unwrap();
 
         let scope_a = brain_metadata::RowScope::new(NamespaceId::SYSTEM, space_a);
         let ids: HashSet<MemoryId> = [mid_a, mid_b].into_iter().collect();
@@ -5807,6 +4306,141 @@ mod tests {
         );
         // Belt-and-suspenders: B's body never appears in any value.
         assert!(texts.values().all(|t| !t.contains("bob")));
+    }
+
+    /// The knowledge space's text is readable under the fused mode and refused
+    /// under the strict one.
+    ///
+    /// Text is sealed against the keying its OWN row implies, so this also
+    /// proves the payload of a row in a space the caller is not acting in
+    /// opens at all — the half of the fused read that the admission predicate
+    /// alone does not answer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fetch_candidate_texts_opens_the_knowledge_space_only_in_the_fused_mode() {
+        use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
+        use brain_index::{IndexParams, SharedHnsw};
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+        use brain_metadata::MetadataDb;
+        use std::sync::Arc;
+
+        struct ZeroDispatcher;
+        impl brain_embed::Dispatcher for ZeroDispatcher {
+            fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; brain_embed::VECTOR_DIM]) })
+            }
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    Ok(texts
+                        .iter()
+                        .map(|_| [0.0; brain_embed::VECTOR_DIM])
+                        .collect())
+                })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0xAB; 16]
+            }
+        }
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: Arc<MetadataDb> =
+            Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
+        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let executor = crate::test_support::keyed_executor_for_tests(
+            Arc::new(ZeroDispatcher) as Arc<dyn brain_embed::Dispatcher>,
+            shared,
+            hnsw_writer,
+            metadata.clone(),
+            tempdir.path(),
+        );
+        let ctx = crate::test_support::ops_context_for_tests(executor, tempdir.path());
+
+        let ns = NamespaceId::SYSTEM;
+        let own = SpaceId::from([0xA1; 16]);
+        let knowledge = SpaceId::from(brain_metadata::knowledge_space(ns.raw()));
+        let sibling = SpaceId::from([0xC3; 16]);
+        let mid_own = MemoryId::pack(0, 7, 1);
+        let mid_kb = MemoryId::pack(0, 8, 1);
+        let mid_sibling = MemoryId::pack(0, 9, 1);
+
+        let store = crate::test_support::tenant_store_for(&ctx, ns);
+        for (space, mid, body) in [
+            (own, mid_own, "this app's own note"),
+            (knowledge, mid_kb, "the tenant-wide note"),
+            (sibling, mid_sibling, "another app's note"),
+        ] {
+            let wtxn = store.write_txn().unwrap();
+            {
+                let mut mt = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                let m = MemoryMetadata::new_active(
+                    mid,
+                    ns,
+                    space,
+                    SessionId(0),
+                    mid.slot(),
+                    1,
+                    None,
+                    brain_core::TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0xAB; 16],
+                    0.5,
+                    body.len() as u32,
+                    1_700_000_000_000_000_000,
+                );
+                mt.insert(&mid.to_be_bytes(), &m).unwrap();
+                drop(mt);
+                brain_metadata::tables::memory_payload::put_text_self_scoped(
+                    &wtxn,
+                    store.subject_keys(),
+                    mid,
+                    body.as_bytes(),
+                )
+                .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        let scope = brain_metadata::RowScope::new(ns, own);
+        let ids: HashSet<MemoryId> = [mid_own, mid_kb, mid_sibling].into_iter().collect();
+
+        let fused = fetch_candidate_texts(
+            &ids,
+            scope,
+            brain_metadata::ScopeMode::SpaceAndKnowledge,
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            fused.get(&mid_own).map(String::as_str),
+            Some("this app's own note")
+        );
+        assert_eq!(
+            fused.get(&mid_kb).map(String::as_str),
+            Some("the tenant-wide note"),
+            "the knowledge space's text must open under the fused read",
+        );
+        assert!(
+            !fused.contains_key(&mid_sibling),
+            "a sibling app space is not the knowledge space and must stay walled out",
+        );
+
+        let strict =
+            fetch_candidate_texts(&ids, scope, brain_metadata::ScopeMode::Space, &ctx).unwrap();
+        assert_eq!(
+            strict.get(&mid_own).map(String::as_str),
+            Some("this app's own note")
+        );
+        assert!(
+            !strict.contains_key(&mid_kb),
+            "the strict mode must refuse the knowledge space",
+        );
+        assert!(!strict.contains_key(&mid_sibling));
     }
 
     // ── R4: in-txn read-your-writes confidence semantics ────────────────────

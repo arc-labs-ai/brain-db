@@ -1,25 +1,25 @@
 //! Integration tests for `handle_recall`.
 //!
 //! Drives the full pipeline:
-//!   dispatcher → handle_recall → plan_recall_inner → execute_recall
-//!   → wire RecallResponseFrame
+//!   dispatcher → `handle_recall` → wire `RecallResponseFrame`
 //!
 //! Pre-populates the index by calling ENCODE through the dispatcher
 //! first, then runs RECALL against it.
 
 use std::sync::Arc;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, DispatchOutcome, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, DispatchOutcome, OpsContext};
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
     EncodeRequest, MemoryKindWire, RecallRequest, RecallScopeWire, RequestBody,
 };
 use brain_protocol::envelope::response::{
-    EncodeResponse, RankedItemKindWire, RecallResponseFrame, ResponseBody,
+    EncodeResponse, RankedItemKindWire, RecallResponseFrame, RecallTraceDropReason,
+    RecallTraceResolutionOutcome, ResponseBody,
 };
 use brain_protocol::{
     EntityCreateRequest, EntityCreateResponse, EvidenceRefWire, StatementCreateRequest,
@@ -33,18 +33,29 @@ use brain_protocol::{
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
@@ -56,8 +67,7 @@ impl Dispatcher for MockDispatcher {
 
 struct Fixture {
     ctx: OpsContext,
-    tempdir: tempfile::TempDir,
-    metadata: SharedMetadataDb,
+    _tempdir: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -68,10 +78,8 @@ impl Fixture {
     /// last encode and before recall; the read path's structural
     /// abstention needs a stored memory's own words to confirm it.
     fn reindex_lexical(&mut self) {
-        self.ctx.lexical_retriever = brain_ops::test_support::reindex_memory_lexical_for_tests(
-            self.tempdir.path(),
-            &self.metadata,
-        );
+        self.ctx.lexical_retriever =
+            brain_ops::test_support::reindex_memory_lexical_for_tests(&self.ctx);
     }
 }
 
@@ -85,19 +93,18 @@ fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         embedder,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
 
+    let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
     Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests(executor, tempdir.path()),
-        tempdir,
-        metadata,
+        ctx,
+        _tempdir: tempdir,
     }
 }
 
@@ -136,6 +143,9 @@ fn recall_req(cue: &str, max_results: u32) -> RecallRequest {
         request_id: None,
         txn_id: None,
         act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     }
 }
 
@@ -209,19 +219,32 @@ fn recall_cue_hit_returns_member_with_fields_plumbed() {
             .unwrap(),
         );
         assert!(frame.is_final);
-        // Recall returns the membership set, not a top-k pile. The cue
-        // "alpha" is the one memory both the semantic and lexical lanes
-        // agree on, so the cross-lane consensus collapses to that crisp
-        // Single — "beta"/"gamma" are at most single-lane noise.
+        // CHANGED ASSERTION. This used to require exactly ONE memory back —
+        // "the cross-lane consensus collapses to a crisp Single". That
+        // collapse was the old shaping path, and it is gone: a cue that
+        // declares no cell resolves to `PASSAGES`, which is the one shape
+        // with a bound, so what the read owes a caller here is the bound,
+        // the order and the shape — not a membership verdict. Asserting a
+        // count of one again would mean reviving the machinery.
         assert_eq!(
-            frame.memories.len(),
-            1,
-            "unique cross-lane consensus → Single"
+            frame.shape,
+            brain_protocol::envelope::response::AnswerShapeWire::Passages,
+            "a cue declaring no cell has no claim shape to take"
+        );
+        assert_eq!(
+            frame.shape_disposition,
+            brain_protocol::envelope::response::ShapeDispositionWire::NotDeclared,
+            "the shape is the omission rule's, never something inferred from the cue"
+        );
+        assert!(
+            frame.memories.len() <= 2,
+            "PASSAGES is bounded by max_results, got {}",
+            frame.memories.len()
         );
         assert_eq!(frame.cumulative_count as usize, frame.memories.len());
         assert_eq!(
             frame.memories[0].memory_id, alpha,
-            "the confirmed member is the alpha memory"
+            "the cue's own memory must rank first"
         );
         // Fields plumbed through.
         let top = &frame.memories[0];
@@ -679,63 +702,6 @@ fn recall_include_text_true_returns_stored_text() {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Real-embedder gated test. Skips when env var is unset.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn recall_with_real_embedder_end_to_end() {
-    run_in_glommio(|| async {
-        let Ok(model_dir) = std::env::var("BRAIN_EMBED_MODEL_DIR") else {
-            eprintln!("BRAIN_EMBED_MODEL_DIR unset; skipping BGE end-to-end test");
-            return;
-        };
-
-        let model_dir = std::path::PathBuf::from(model_dir);
-        let handle = brain_embed::ModelHandle::load(&brain_embed::EmbedderConfig::new(model_dir))
-            .expect("BGE model loads");
-        let dispatcher = brain_embed::CpuDispatcher::new(handle);
-        let mut fix = build_fixture_with_embedder(Arc::new(dispatcher) as Arc<dyn Dispatcher>);
-
-        let cats_id = encode(
-            &fix,
-            [0x70; 16],
-            "the cat sat on the mat",
-            MemoryKindWire::Episodic,
-        )
-        .await;
-        let _physics_id = encode(
-            &fix,
-            [0x71; 16],
-            "quantum entanglement collapses on observation",
-            MemoryKindWire::Episodic,
-        )
-        .await;
-        fix.reindex_lexical();
-
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall_req("a cat resting on a rug", 2)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        // The physics memory shares no words and is semantically distant,
-        // so it does not belong to a cat cue. The cat memory is the one
-        // member — and it leads the answer.
-        assert!(
-            !frame.memories.is_empty(),
-            "the cat cue must recall the cat memory"
-        );
-        assert_eq!(
-            frame.memories[0].memory_id, cats_id,
-            "the cat memory must lead the membership set"
-        );
-    })
-}
-
-// ---------------------------------------------------------------------------
 // 9. handle_recall routing — no txn fuses through the retrieval lanes.
 //
 // RECALL is one verb with one server-side rule: a txn forces the substrate
@@ -933,6 +899,90 @@ fn recall_trace_populated_when_requested() {
             fusion.items.iter().any(|i| !i.lane_scores.is_empty()),
             "at least one fused item must carry a per-lane score breakdown",
         );
+
+        // The cue is vectorised before any lane runs. This provider marks its
+        // query side, so two embeds were issued and the trace times both.
+        assert!(
+            !trace.embed.query_reused_cue,
+            "a provider that marks its query side issues a second embed",
+        );
+        assert!(
+            trace.embed.cue_latency_ms > 0.0,
+            "the cue embed is timed; got {}",
+            trace.embed.cue_latency_ms,
+        );
+        assert!(
+            trace.embed.query_latency_ms > 0.0,
+            "the query embed is timed; got {}",
+            trace.embed.query_latency_ms,
+        );
+
+        // The rows handed to resolution are the rows the answer is drawn from.
+        assert!(
+            !trace.assembly.order_into_resolution.is_empty(),
+            "a recall that answered must report the order resolution received",
+        );
+        assert_eq!(
+            trace.assembly.order_into_resolution.len(),
+            frame.memories.len(),
+            "every returned row comes out of the order resolution received",
+        );
+    })
+}
+
+/// The post-fusion reorder report reaches a client on a shard that loads no
+/// cross-encoder, which is the shipping default. The block is the only place
+/// `before_order` / `after_order` surface, and those two vectors are the only
+/// account of a reorder that happens after fusion — recency, rerank, diversity
+/// — so dropping the block whenever the cross-encoder is absent left every such
+/// reorder invisible to the caller.
+///
+/// This fixture carries neither a temporal cue nor list intent and loads no
+/// cross-encoder, so nothing after fusion reorders it: the pair agreeing is the
+/// correct reading, and the claim under test is that the pair is THERE.
+#[test]
+fn recall_trace_rerank_block_survives_a_shard_with_no_cross_encoder() {
+    run_in_glommio(|| async {
+        let mut fix = build_fixture();
+        encode(&fix, [0xD0; 16], "delta", MemoryKindWire::Episodic).await;
+        encode(&fix, [0xD1; 16], "delta epsilon", MemoryKindWire::Episodic).await;
+        fix.reindex_lexical();
+
+        let mut req = recall_req("delta", 5);
+        req.trace = true;
+        let frame = unwrap_recall_resp(
+            dispatch(
+                RequestBody::Recall(req),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let trace = frame
+            .trace
+            .expect("trace=true must populate the frame trace");
+        let rerank = trace
+            .rerank
+            .expect("the post-fusion reorder block is emitted with or without a cross-encoder");
+
+        // No cross-encoder is loaded here, so it re-sorted nothing and cost
+        // nothing. `applied` is its verdict alone and says nothing about
+        // whether one is loaded.
+        assert!(!rerank.applied, "no cross-encoder re-sorted this list");
+        assert_eq!(rerank.candidates, 0);
+        assert_eq!(rerank.latency_ms, 0.0);
+
+        // The bracket itself: both ends reach the client.
+        assert!(
+            !rerank.before_order.is_empty(),
+            "the order entering the post-fusion region must reach the client",
+        );
+        assert_eq!(
+            rerank.before_order, rerank.after_order,
+            "nothing after fusion reorders this fixture, so the pair must agree",
+        );
     })
 }
 
@@ -973,6 +1023,7 @@ async fn create_statement(
     subject: [u8; 16],
     predicate: &str,
     value: &str,
+    evidence: Vec<[u8; 16]>,
 ) -> [u8; 16] {
     let req = StatementCreateRequest {
         kind: StatementKindWire::Fact,
@@ -980,7 +1031,7 @@ async fn create_statement(
         predicate: predicate.to_string(),
         object: StatementObjectWire::Value(StatementValueWire::Text(value.to_string())),
         confidence: 0.95,
-        evidence: EvidenceRefWire::Inline(Vec::new()),
+        evidence: EvidenceRefWire::Inline(evidence),
         extractor_id: 0,
         valid_from_unix_nanos: 0,
         valid_to_unix_nanos: 0,
@@ -1022,7 +1073,15 @@ fn recall_trace_dropped_by_as_of_kind_tags_statement_drop() {
             .as_nanos() as u64;
 
         let acme = create_entity(&fix, [0xD0; 16], "Acme Corp").await;
-        let stmt_id = create_statement(&fix, [0xD1; 16], acme, "app:worksAt", "engineering").await;
+        let stmt_id = create_statement(
+            &fix,
+            [0xD1; 16],
+            acme,
+            "app:worksAt",
+            "engineering",
+            Vec::new(),
+        )
+        .await;
 
         // Anchor the graph lane directly on the entity via `subject_name`
         // (bypassing cue-text surface mining) so the walk is deterministic.
@@ -1061,6 +1120,357 @@ fn recall_trace_dropped_by_as_of_kind_tags_statement_drop() {
             RankedItemKindWire::Statement,
             "the dropped id must be kind-tagged Statement, not silently discarded or \
              mistagged as Memory",
+        );
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 11. The read-assembly stages between the post-fusion capture and the
+//     returned rows. Three of them reorder or remove rows — the cue-relevance
+//     guard, the projector's statement→evidence mapping, and resolution's gap
+//     ledger — and `rerank.before_order` / `after_order` bracket none of them.
+// ---------------------------------------------------------------------------
+
+/// A provider that embeds a passage and refuses a query, so the semantic lane
+/// has no probe vector and declines while the cue-relevance guard still has a
+/// cue vector to judge with. That is the one shape in which a candidate can be
+/// reached by the entity-graph walk and by nothing else.
+struct PassageOnlyDispatcher;
+
+impl Dispatcher for PassageOnlyDispatcher {
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        MockDispatcher.embed(text)
+    }
+
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        MockDispatcher.embed_batch(texts)
+    }
+
+    fn embed_query<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            Err(brain_embed::EmbedError::NumericFailure(
+                "this provider serves no query side".into(),
+            ))
+        })
+    }
+
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    fn fingerprint(&self) -> [u8; 16] {
+        [0xAB; 16]
+    }
+}
+
+/// A graph lane that surfaces exactly one memory, whatever the walk asks for.
+struct OneMemoryGraphLane(u128);
+
+impl brain_index::GraphRetriever for OneMemoryGraphLane {
+    fn retrieve(
+        &self,
+        _query: &brain_index::GraphQuery,
+        _config: &brain_index::GraphRetrieverConfig,
+    ) -> Result<Vec<brain_index::RankedItem>, brain_index::GraphError> {
+        Ok(vec![brain_index::RankedItem {
+            id: brain_index::RankedItemId::Memory(brain_core::MemoryId::from_raw(self.0)),
+            rank: 1,
+            score: 1.0,
+            snippet: None,
+        }])
+    }
+}
+
+async fn encode_occurring_at(
+    fix: &Fixture,
+    request_id: [u8; 16],
+    text: &str,
+    occurred_at_unix_nanos: u64,
+) -> u128 {
+    let mut req = encode_req(request_id, text, MemoryKindWire::Episodic);
+    req.occurred_at_unix_nanos = Some(occurred_at_unix_nanos);
+    let outcome = dispatch(
+        RequestBody::Encode(req),
+        brain_ops::RequestCaller::for_tests(),
+        &fix.ctx,
+    )
+    .await
+    .unwrap();
+    match single_body(outcome) {
+        ResponseBody::Encode(EncodeResponse { memory_id, .. }) => memory_id,
+        other => panic!("expected Encode response, got {other:?}"),
+    }
+}
+
+/// A fixture in which exactly one candidate is reachable only by the
+/// entity-graph walk: the semantic lane declines for want of a query vector,
+/// the lexical lane does not match the graph-only memory's words, and the
+/// graph lane surfaces it alone.
+///
+/// Returns the graph-only memory and the memory a cue-driven lane surfaced.
+async fn graph_only_fixture(fix: &mut Fixture) -> (u128, u128) {
+    let graph_only = encode(
+        fix,
+        [0xE0; 16],
+        "pottery kiln neighbour",
+        MemoryKindWire::Episodic,
+    )
+    .await;
+    let lexical_hit = encode(fix, [0xE1; 16], "beta cue words", MemoryKindWire::Episodic).await;
+    fix.reindex_lexical();
+    create_entity(fix, [0xE2; 16], "Acme Corp").await;
+    fix.ctx.graph_retriever = Arc::new(OneMemoryGraphLane(graph_only));
+    (graph_only, lexical_hit)
+}
+
+/// A recall the entity-graph walk alone reaches a candidate in reports that
+/// candidate as demoted, and nothing else in the trace accounts for it: the
+/// guard runs past the post-fusion capture, so `before_order` / `after_order`
+/// both carry the candidate in the slot its fused score earned, and only
+/// `assembly.graph_only_demoted` says the slot was taken away.
+#[test]
+fn recall_trace_reports_the_graph_only_candidates_the_guard_demoted() {
+    run_in_glommio(|| async {
+        let mut fix = build_fixture_with_embedder(Arc::new(PassageOnlyDispatcher));
+        let (graph_only, lexical_hit) = graph_only_fixture(&mut fix).await;
+
+        let mut req = recall_req("beta", 5);
+        req.subject_name = "Acme Corp".to_string();
+        req.trace = true;
+        let frame = unwrap_recall_resp(
+            dispatch(
+                RequestBody::Recall(req),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let trace = frame
+            .trace
+            .expect("trace=true must populate the frame trace");
+        assert_eq!(
+            trace.assembly.graph_only_demoted,
+            vec![graph_only],
+            "the candidate only the graph walk surfaced must be named as demoted",
+        );
+        let returned: Vec<u128> = frame.memories.iter().map(|m| m.memory_id).collect();
+        assert_eq!(
+            returned.first(),
+            Some(&lexical_hit),
+            "a demoted candidate never holds the head; got {returned:?}",
+        );
+        assert_ne!(
+            returned.first(),
+            Some(&graph_only),
+            "the demoted candidate must not be returned first",
+        );
+    })
+}
+
+/// The same fixture with `trace = false` carries no trace at all, so none of
+/// the assembly or resolution reporting is on the wire and none of it was
+/// collected.
+#[test]
+fn recall_trace_assembly_is_absent_when_not_requested() {
+    run_in_glommio(|| async {
+        let mut fix = build_fixture_with_embedder(Arc::new(PassageOnlyDispatcher));
+        let (_graph_only, lexical_hit) = graph_only_fixture(&mut fix).await;
+
+        let mut req = recall_req("beta", 5);
+        req.subject_name = "Acme Corp".to_string();
+        let frame = unwrap_recall_resp(
+            dispatch(
+                RequestBody::Recall(req),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+
+        assert!(
+            frame.memories.iter().any(|m| m.memory_id == lexical_hit),
+            "the untraced recall must still answer",
+        );
+        assert!(
+            frame.trace.is_none(),
+            "trace=false must leave the frame trace unpopulated, assembly and \
+             resolution included",
+        );
+    })
+}
+
+/// A memory reached ONLY through a statement hit is returned carrying the
+/// STATEMENT's fused position, and is absent from the post-fusion order
+/// entirely — the order brackets the fused items, and the item that carried
+/// this row was a statement.
+///
+/// `confidence_threshold` is what makes the path exclusive here: the
+/// confidence step cuts a memory by its salience and a statement by its own
+/// confidence, so a floor above the write router's default salience removes
+/// every memory-lane hit while the statement survives to be projected.
+#[test]
+fn recall_trace_reports_a_memory_a_statement_hit_surfaced() {
+    run_in_glommio(|| async {
+        let mut fix = build_fixture();
+        let evidence = encode(
+            &fix,
+            [0xF0; 16],
+            "the engineering rota for the quarter",
+            MemoryKindWire::Episodic,
+        )
+        .await;
+        fix.reindex_lexical();
+
+        let acme = create_entity(&fix, [0xF1; 16], "Acme Corp").await;
+        let stmt = create_statement(
+            &fix,
+            [0xF2; 16],
+            acme,
+            "app:worksAt",
+            "engineering",
+            vec![evidence.to_be_bytes()],
+        )
+        .await;
+
+        let mut req = recall_req("engineering", 5);
+        req.subject_name = "Acme Corp".to_string();
+        req.trace = true;
+        // Above the write router's default memory salience (0.5) and below the
+        // statement's own confidence (0.95).
+        req.confidence_threshold = 0.9;
+        let frame = unwrap_recall_resp(
+            dispatch(
+                RequestBody::Recall(req),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let trace = frame
+            .trace
+            .expect("trace=true must populate the frame trace");
+        let sourced = trace
+            .assembly
+            .statement_sourced
+            .iter()
+            .find(|s| s.memory_id == evidence)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the statement-sourced row must be reported; got {:?}",
+                    trace.assembly.statement_sourced
+                )
+            });
+        assert_eq!(
+            sourced.statement_id, stmt,
+            "the reported source must be the statement that surfaced the row",
+        );
+
+        let returned = frame
+            .memories
+            .iter()
+            .find(|m| m.memory_id == evidence)
+            .expect("the statement's evidence memory must be returned");
+        assert_eq!(
+            sourced.fused_score, returned.fused_score,
+            "the returned row carries the statement's fused score as its own",
+        );
+        assert!(
+            sourced.fused_score > 0.0,
+            "a fused statement hit scores above zero; got {}",
+            sourced.fused_score,
+        );
+
+        // The claim this pins: the row the caller received is in no
+        // post-fusion order, because the fused item that carried it was a
+        // statement and the order lists memories.
+        let rerank = trace
+            .rerank
+            .expect("the post-fusion reorder block is emitted on every traced recall");
+        assert!(
+            !rerank.after_order.contains(&evidence),
+            "a statement-sourced row is absent from the post-fusion order; got {:?}",
+            rerank.after_order,
+        );
+        assert!(
+            trace.assembly.order_into_resolution.contains(&evidence),
+            "the order handed to resolution must carry the row that was returned",
+        );
+    })
+}
+
+/// A short answer now says WHY on the wire. The frame has always carried
+/// `evidence_complete`; the per-stage ledger that explains it reaches a traced
+/// caller as `resolution.gaps`, naming the row and the stage that took it.
+#[test]
+fn recall_trace_reports_the_gap_ledger_behind_a_short_answer() {
+    run_in_glommio(|| async {
+        let mut fix = build_fixture();
+        // An event time far below any age bound a caller would set.
+        let ancient = encode_occurring_at(&fix, [0xA8; 16], "delta one", 1_000_000_000).await;
+        let current = encode(&fix, [0xA9; 16], "delta two", MemoryKindWire::Episodic).await;
+        fix.reindex_lexical();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos() as u64;
+
+        let mut req = recall_req("delta", 5);
+        req.trace = true;
+        // One hour back: the ancient row's event time fails it, the current
+        // row's does not.
+        req.age_bound_unix_nanos = Some(now - 3_600_000_000_000);
+        let frame = unwrap_recall_resp(
+            dispatch(
+                RequestBody::Recall(req),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+
+        assert!(
+            frame.memories.iter().any(|m| m.memory_id == current),
+            "the row inside the age bound must be returned",
+        );
+        assert!(
+            !frame.evidence_complete,
+            "a filtered row makes the evidence short of what the answer cites",
+        );
+
+        let trace = frame
+            .trace
+            .expect("trace=true must populate the frame trace");
+        assert!(
+            !trace.resolution.gaps.is_empty(),
+            "a short answer must now carry the ledger that explains it",
+        );
+        let gap = trace
+            .resolution
+            .gaps
+            .iter()
+            .find(|g| g.item.id == ancient)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the filtered row must be named in the ledger; got {:?}",
+                    trace.resolution.gaps
+                )
+            });
+        assert_eq!(gap.item.kind, RankedItemKindWire::Memory);
+        assert_eq!(
+            gap.reason,
+            Some(RecallTraceDropReason::Filter),
+            "the ledger must name the stage that took the row",
+        );
+        assert_eq!(
+            trace.resolution.outcome,
+            RecallTraceResolutionOutcome::NotDeclared,
+            "a RECALL declares no cell, so its shape is the omission rule's",
         );
     })
 }

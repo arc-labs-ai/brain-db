@@ -2,8 +2,8 @@
 //! which is the plan-time failure mode.
 //!
 //! Each variant maps to a wire-protocol error code at the server
-//! boundary. The executor surfaces these through `execute_recall`
-//! / `execute_reason` / `execute_path`; the unified write path
+//! boundary. The executor surfaces these through `execute_reason`
+//! / `execute_path`; the unified write path
 //! (brain-ops `submit(Write)`) raises its own `WriterError` and the
 //! handlers wrap it here.
 
@@ -52,4 +52,13 @@ pub enum ExecError {
     /// The writer's backpressure surfaces here.
     #[error("writer rejected: {0}")]
     WriterFailed(#[from] WriterError),
+}
+
+/// A namespace's store failing to open is a metadata access failure. It is
+/// never answered with another namespace's store, so this is the only way the
+/// condition can reach a caller.
+impl From<brain_metadata::MetadataDbError> for ExecError {
+    fn from(error: brain_metadata::MetadataDbError) -> Self {
+        Self::MetadataReadFailed(error.to_string())
+    }
 }

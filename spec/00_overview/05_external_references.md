@@ -12,18 +12,18 @@ This file collects external sources (academic papers, RFC documents, library doc
 - **IVF + Product Quantization** — Jégou, Douze, Schmid (2010). *Product quantization for nearest neighbor search*. IEEE TPAMI.
 - **GLiNER (zero-shot NER)** — Zaratiana et al. (2024). *GLiNER: Generalist Model for Named Entity Recognition using Bidirectional Transformer*. https://arxiv.org/abs/2311.08526
 - **BGE-small-en-v1.5** — BAAI (2023). Model card: https://huggingface.co/BAAI/bge-small-en-v1.5
-- **bge-reranker-base** — BAAI (2023). 110M parameters, MIT-licensed. Model card: https://huggingface.co/BAAI/bge-reranker-base
+- **bge-reranker-base** — BAAI (2023). 110M parameters, MIT-licensed. Model card: https://huggingface.co/BAAI/bge-reranker-base — the cross-encoder a reranker would load. **No cross-encoder ships**: the image carries only the embedding model and the NER model, and enabling rerank without a model on disk is a fatal boot error.
 - **CRC32C** — Castagnoli et al. (1993). Used in Brain's frame headers and WAL records.
 - **BLAKE3** — O'Connor, Aumasson, Neves, Wilcox-O'Hearn (2020). Used for content-hash fingerprints. https://github.com/BLAKE3-team/BLAKE3
-- **UUIDv7** — RFC 9562. Time-ordered UUIDs used for `AgentId`, `RequestId`, `EntityId`, `StatementId`, `RelationId`, `AuditId`.
+- **UUIDv5** — RFC 9562. Name-based UUIDs. `SpaceId` is `UUIDv5(namespace, space_string)`, which is why it is non-invertible and why the `spaces` registry row is the only place the original string survives.
+- **UUIDv7** — RFC 9562. Time-ordered UUIDs used for `RequestId`, `EntityId`, `StatementId`, `RelationId`, `AuditId`, and shard storage UUIDs. **Not for `SpaceId`.**
 
 ## Memory-layer evaluations
 
 - **LongMemEval** (ICLR 2025) — Temporal-reasoning benchmark for agent memory systems. https://github.com/xiaowu0162/LongMemEval
-- **LoCoMo** — Long-Conversation Memory benchmark.
-- **DMR (Dialogue Memory Recall)** — Zep's headline benchmark.
-- **Mem0 production audit (32-day)** — 97.8% of stored memories were junk (hash duplicates, hallucinated profiles, feedback-loop contamination).
-- **Harvard D3 research** — Findings on aggressive pre-store filtering being essential for memory-system quality.
+- **LoCoMo** — Long-conversation memory benchmark; the corpus Brain's own evaluation harness ingests. No canonical URL is recorded here; cite it from the harness rather than from this page.
+- **DMR (Dialogue Memory Recall)** — Zep's headline benchmark, described in the Zep / Graphiti paper listed under *Memory-system field background*.
+- **Harvard D3** — arXiv:2505.16067. On pre-store filtering and memory-system quality. https://arxiv.org/abs/2505.16067
 
 ## Storage and concurrency
 
@@ -31,13 +31,12 @@ This file collects external sources (academic papers, RFC documents, library doc
 - **tantivy** — Full-text search library; per-shard inverted indexes in Brain. https://github.com/quickwit-oss/tantivy
 - **Glommio** — Thread-per-core async runtime over io_uring. https://github.com/DataDog/glommio
 - **candle** — Rust ML framework; Brain runs BGE-small inference via candle. https://github.com/huggingface/candle
-- **arc-swap** — Atomic pointer swap for lock-free config + index handoff.
-- **crossbeam-epoch** — Epoch-based memory reclamation.
+- **arc-swap** — Atomic pointer swap for lock-free config + index handoff. https://github.com/vorner/arc-swap
 - **io_uring** — Linux async I/O. https://kernel.dk/io_uring.pdf
 
 ## Wire format
 
-- **rkyv** — Zero-copy archived serialization (internal on-disk storage). https://github.com/rkyv/rkyv
+- **rkyv** — Archived serialization for internal on-disk storage. Brain writes rkyv archives and **deserializes them on read**; it does not take rkyv's zero-copy access path. https://github.com/rkyv/rkyv
 - **bytemuck** — Plain-old-data type casts for raw vector payloads. https://github.com/Lokathor/bytemuck
 - **RFC 2119** — Key words for use in requirements (MUST / SHOULD / MAY).
 

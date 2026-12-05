@@ -21,12 +21,13 @@
 use brain_metadata::tables::memory::{
     memory_timeline_page, MemoryMetadata, MemoryTimelineFilter, SPACE_TIMELINE_KEY_LEN,
 };
-use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::RowScope;
+use brain_metadata::TextReader;
 use brain_protocol::{
     MemoryListDirWire, MemoryListItem, MemoryListRequest, MemoryListResponseFrame,
     MemoryListSortWire, MemoryListTimeAxisWire,
 };
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
@@ -94,9 +95,8 @@ pub async fn handle_memory_list(
 
     let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
 
-    let rtxn = ctx
-        .executor
-        .metadata
+    let store = ctx.executor.tenant_store()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -110,16 +110,17 @@ pub async fn handle_memory_list(
     )
     .map_err(|e| OpError::Internal(format!("memory timeline scan: {e}")))?;
 
-    let texts = rtxn
-        .open_table(TEXTS_TABLE)
+    let texts = TextReader::open(&rtxn, store.subject_keys(), scope)
         .map_err(|e| OpError::Internal(format!("open texts: {e}")))?;
 
     let mut items: Vec<MemoryListItem> = Vec::with_capacity(page.rows.len());
     for row in &page.rows {
+        // An unreadable text refuses the page. A listing that rendered an
+        // erased subject's memory with an empty body would report the row as
+        // present and contentless, which is not what a destroyed key means.
         let text = texts
-            .get(&row.memory_id_bytes)
+            .get_string(brain_core::MemoryId::from_be_bytes(row.memory_id_bytes))
             .map_err(|e| OpError::Internal(format!("text read: {e}")))?
-            .and_then(|g| String::from_utf8(g.value().to_vec()).ok())
             .unwrap_or_default();
         let (statement_count, entity_count, relation_count) =
             graph_counts(&rtxn, scope, row.memory_id_bytes);
@@ -228,7 +229,7 @@ fn build_filter(req: &MemoryListRequest) -> MemoryTimelineFilter {
 
 fn row_to_item(row: &MemoryMetadata, text: String) -> MemoryListItem {
     MemoryListItem {
-        memory_id: row.memory_id_bytes,
+        memory_id: u128::from_be_bytes(row.memory_id_bytes),
         space_id: row.space_id_bytes,
         session_id: row.session_id,
         text,
@@ -242,9 +243,8 @@ fn row_to_item(row: &MemoryMetadata, text: String) -> MemoryListItem {
         // v1: memory rows don't persist the originating request id, so
         // there is no cheap way to surface it here.
         source_request_id: [0u8; 16],
-        // v1: reverse evidence index (statement/relation → source memory)
-        // is not yet wired, and a per-memory forward scan would be O(N);
-        // the drawer fetches these lazily via the typed-graph LIST ops.
+        // The page loop fills these from the evidence indexes once the row's
+        // text is in hand.
         statement_count: 0,
         entity_count: 0,
         relation_count: 0,

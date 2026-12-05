@@ -6,8 +6,14 @@
 //! input hash, indexed three ways (by-memory / by-extractor / by-time).
 
 use crate::impl_redb_rkyv_value;
+use crate::tables::entity_mention::{
+    push_hex, MentionKeyError, RowAad, SubjectDataKeys, SubjectId,
+};
+use crate::RowScope;
 use brain_core::{AuditId, EntityId, MemoryId};
+use brain_crypto::SealedSecret;
 use redb::TableDefinition;
+use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------------------
 // Stable byte tables.
@@ -17,10 +23,13 @@ use redb::TableDefinition;
 /// Discriminants match `brain_extractors::ExtractionStatus::as_u8()`
 /// byte-for-byte so the extractors crate and metadata crate share
 /// the same wire-equivalent enum.
+///
+/// Byte 3 is unassigned and stays unassigned. These bytes are positional
+/// on disk, so handing an unassigned byte to a new meaning would silently
+/// give every row already carrying it that new meaning.
 pub mod extraction_status {
     pub const SUCCESS: u8 = 1;
     pub const FAILURE: u8 = 2;
-    pub const SKIPPED_BUDGET: u8 = 3;
     pub const SKIPPED_FILTER: u8 = 4;
     pub const SKIPPED_DUPLICATE: u8 = 5;
     pub const SKIPPED_DISABLED: u8 = 6;
@@ -34,8 +43,9 @@ pub mod output_kind {
     pub const ENTITY_MENTION: u8 = 4;
 }
 
-/// Per-row cap on `outputs.len` Q9 —
-/// overflow handling (follow-on rows) is post-v1.
+/// Per-row cap on `outputs.len`. A write carrying more outputs is
+/// rejected with `AuditOpError::OutputsOverCap`; there is no follow-on
+/// row.
 pub const OUTPUTS_CAP: usize = 64;
 
 // ---------------------------------------------------------------------------
@@ -83,6 +93,14 @@ pub struct ExtractionAudit {
     /// BLAKE3 of `memory.text` (32 bytes). The idempotency probe uses
     /// this to detect text edits.
     pub input_hash: [u8; 32],
+    /// The namespace name this extraction is billed to, matching the key the
+    /// `llm_spend` ledger uses for the same tenant. A namespace's durable model
+    /// spend is this field's `cost_micro_usd` summed with that ledger, so the
+    /// two must name the tenant identically.
+    ///
+    /// Empty when the writer did not attribute the row. An unattributed row is
+    /// counted toward no namespace rather than toward a guessed one.
+    pub namespace: String,
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +146,7 @@ impl ExtractionAudit {
             cost_micro_usd: 0,
             model_metadata: Vec::new(),
             input_hash,
+            namespace: String::new(),
         }
     }
 
@@ -162,6 +181,7 @@ impl ExtractionAudit {
             cost_micro_usd: 0,
             model_metadata: Vec::new(),
             input_hash,
+            namespace: String::new(),
         }
     }
 
@@ -173,6 +193,13 @@ impl ExtractionAudit {
     #[must_use]
     pub fn memory_id(&self) -> MemoryId {
         MemoryId::from_be_bytes(self.memory_id_bytes)
+    }
+
+    /// Attribute this row to the namespace being billed for the extraction.
+    #[must_use]
+    pub fn with_namespace(mut self, namespace: String) -> Self {
+        self.namespace = namespace;
+        self
     }
 
     /// True iff `status == SUCCESS`.
@@ -195,8 +222,11 @@ impl_redb_rkyv_value!(OutputRef, "brain_metadata::OutputRef");
 // entity_resolution_audit
 // ---------------------------------------------------------------------------
 
-pub const ENTITY_RESOLUTION_AUDIT_TABLE: TableDefinition<'static, [u8; 16], ResolutionAudit> =
-    TableDefinition::new("entity_resolution_audit");
+pub const ENTITY_RESOLUTION_AUDIT_TABLE: TableDefinition<
+    'static,
+    (u32, [u8; 16], [u8; 16]),
+    ResolutionAudit,
+> = TableDefinition::new("entity_resolution_audit");
 
 /// `ResolutionAudit::outcome` byte values. Mirrors the resolver tiers.
 /// Tier 5 (Created) is a side-effect, not a tier; included here for
@@ -211,16 +241,34 @@ pub mod resolution_outcome {
     pub const NOT_RESOLVED: u8 = 6;
     /// The entity was tombstoned by the entity-GC sweeper because it had
     /// no inbound references past the grace period (`EntityGcEligible`).
-    /// Additive byte value: the `outcome` field is a `u8`, so appending a
-    /// new discriminant does not renumber any existing value and old rows
-    /// still decode unchanged.
     pub const TOMBSTONED_ENTITY_GC: u8 = 7;
 }
+
+/// The surface form a resolution was asked about, sealed under the data key
+/// of the subject whose memory supplied it.
+///
+/// Sealed for the same reason a mention's spelling is: an erasure destroys
+/// that key, and with it every copy of the subject's words — including this
+/// one — without the erasure having to find and delete the row. A plaintext
+/// copy here would outlive the erasure for as long as the row is retained.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct SealedCandidate {
+    /// The subject whose data key opens `sealed`.
+    pub subject_bytes: [u8; 16],
+    pub sealed: SealedSecret,
+}
+
+/// AAD purpose for a resolution audit's sealed candidate.
+const RESOLUTION_AUDIT_CANDIDATE_PURPOSE: &str = "resolution_audit.candidate";
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct ResolutionAudit {
     pub audit_id_bytes: [u8; 16],
-    pub candidate_name: String,
+    /// The surface form resolution was asked about, sealed — see
+    /// [`SealedCandidate`]. `None` on a row that records no surface: one no
+    /// resolution produced (an entity-GC sweep), or one whose subject's key
+    /// could not seal it. Read it through [`ResolutionAudit::open_candidate`].
+    pub candidate: Option<SealedCandidate>,
     pub entity_type_id: u32,
     pub resolved_entity_bytes: Option<[u8; 16]>,
     pub outcome: u8,
@@ -235,7 +283,6 @@ impl ResolutionAudit {
     #[must_use]
     pub fn new(
         audit_id: AuditId,
-        candidate_name: String,
         entity_type_id: u32,
         outcome: u8,
         confidence: f32,
@@ -243,7 +290,7 @@ impl ResolutionAudit {
     ) -> Self {
         Self {
             audit_id_bytes: audit_id.to_bytes(),
-            candidate_name,
+            candidate: None,
             entity_type_id,
             resolved_entity_bytes: None,
             outcome,
@@ -262,6 +309,69 @@ impl ResolutionAudit {
     pub fn resolved_entity(&self) -> Option<EntityId> {
         self.resolved_entity_bytes.map(EntityId::from)
     }
+
+    /// Record `surface` as this row's candidate, sealed under `subject`'s data
+    /// key and bound to this row: its scope and its `audit_id`.
+    ///
+    /// `scope` must be the scope the row is written under, because the open
+    /// re-derives the binding from the row's key.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSubjectKey`] when the subject's key is absent or
+    /// destroyed; the row is then left without a candidate rather than given a
+    /// plaintext one.
+    pub fn seal_candidate(
+        &mut self,
+        keys: &dyn SubjectDataKeys,
+        scope: RowScope,
+        subject: SubjectId,
+        surface: &str,
+    ) -> Result<(), MentionKeyError> {
+        let aad = self.candidate_aad(scope);
+        let sealed = keys.seal_subject_payload(subject, &aad, surface.as_bytes())?;
+        self.candidate = Some(SealedCandidate {
+            subject_bytes: subject.to_bytes(),
+            sealed,
+        });
+        Ok(())
+    }
+
+    /// This row's candidate surface, opened. `Ok(None)` when the row records
+    /// none.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSubjectKey`] once the subject is erased — the
+    /// guarantee working, not a fault; [`MentionKeyError::Unreadable`] for a
+    /// wrong key, a tampered row, or a seal made for another row.
+    pub fn open_candidate(
+        &self,
+        keys: &dyn SubjectDataKeys,
+        scope: RowScope,
+    ) -> Result<Option<Zeroizing<String>>, MentionKeyError> {
+        let Some(c) = &self.candidate else {
+            return Ok(None);
+        };
+        let aad = self.candidate_aad(scope);
+        let bytes =
+            keys.open_subject_payload(SubjectId::from_bytes(c.subject_bytes), &aad, &c.sealed)?;
+        String::from_utf8(bytes.to_vec())
+            .map(|s| Some(Zeroizing::new(s)))
+            .map_err(|_| MentionKeyError::Unreadable)
+    }
+
+    /// The binding a candidate seal is made against: the row's scope and its
+    /// id, so a sealed candidate moved to another row or scope fails to open.
+    fn candidate_aad(&self, scope: RowScope) -> RowAad {
+        let mut row = String::with_capacity(65);
+        push_hex(&mut row, &scope.space_id_bytes);
+        row.push(':');
+        push_hex(&mut row, &self.audit_id_bytes);
+        RowAad::new(
+            scope.namespace_id.to_string(),
+            row,
+            RESOLUTION_AUDIT_CANDIDATE_PURPOSE,
+        )
+    }
 }
 
 impl_redb_rkyv_value!(ResolutionAudit, "brain_metadata::ResolutionAudit");
@@ -272,6 +382,7 @@ mod tests {
     use crate::tables::fresh_db;
     use brain_core::MemoryId;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     #[test]
     fn extraction_round_trip() {
@@ -354,10 +465,20 @@ mod tests {
         // These bytes are part of the on-disk format. Never renumber.
         assert_eq!(extraction_status::SUCCESS, 1);
         assert_eq!(extraction_status::FAILURE, 2);
-        assert_eq!(extraction_status::SKIPPED_BUDGET, 3);
         assert_eq!(extraction_status::SKIPPED_FILTER, 4);
         assert_eq!(extraction_status::SKIPPED_DUPLICATE, 5);
         assert_eq!(extraction_status::SKIPPED_DISABLED, 6);
+
+        // Byte 3 is unassigned: no status constant may hand it a meaning.
+        for b in [
+            extraction_status::SUCCESS,
+            extraction_status::FAILURE,
+            extraction_status::SKIPPED_FILTER,
+            extraction_status::SKIPPED_DUPLICATE,
+            extraction_status::SKIPPED_DISABLED,
+        ] {
+            assert_ne!(b, 3);
+        }
 
         assert_eq!(output_kind::ENTITY, 1);
         assert_eq!(output_kind::STATEMENT, 2);
@@ -372,7 +493,6 @@ mod tests {
         let id = AuditId::new();
         let mut row = ResolutionAudit::new(
             id,
-            "Priya".into(),
             1,
             resolution_outcome::TIER_2_FUZZY,
             0.81,
@@ -380,7 +500,7 @@ mod tests {
         );
         let resolved = EntityId::new();
         row.resolved_entity_bytes = Some(resolved.to_bytes());
-        let key = row.audit_id_bytes;
+        let key = (7u32, [3u8; 16], row.audit_id_bytes);
 
         let wtxn = db.begin_write().unwrap();
         {
@@ -394,5 +514,46 @@ mod tests {
         let got = t.get(&key).unwrap().unwrap().value();
         assert_eq!(got, row);
         assert_eq!(got.resolved_entity(), Some(resolved));
+    }
+
+    /// The candidate surface is sealed under the mentioning subject's key:
+    /// readable while that key lives, unreadable once the subject is erased,
+    /// bound to its own row, and never stored in the clear.
+    #[test]
+    fn a_candidate_is_sealed_to_its_subject_and_dies_with_the_key() {
+        use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+
+        let scope = RowScope::from_bytes(7, [3u8; 16]);
+        let mut keys = fixture_entity_keys();
+        let mut row = ResolutionAudit::new(AuditId::new(), 1, resolution_outcome::CREATED, 1.0, 1);
+        row.seal_candidate(&keys, scope, FIXTURE_SUBJECT, "Priya Patel")
+            .unwrap();
+
+        // Readable through the key, and absent from the stored bytes.
+        let opened = row.open_candidate(&keys, scope).unwrap().unwrap();
+        assert_eq!(opened.as_str(), "Priya Patel");
+        let stored = rkyv::to_bytes::<rkyv::rancor::Error>(&row).unwrap();
+        assert!(
+            !stored.windows(5).any(|w| w == b"Priya"),
+            "the surface must not appear in the row's bytes"
+        );
+
+        // Bound to its row: another scope does not open it.
+        let elsewhere = RowScope::from_bytes(7, [4u8; 16]);
+        assert!(matches!(
+            row.open_candidate(&keys, elsewhere),
+            Err(MentionKeyError::Unreadable)
+        ));
+
+        // Erasure destroys the key, and with it this copy.
+        keys.destroy_subject(FIXTURE_SUBJECT);
+        assert!(matches!(
+            row.open_candidate(&keys, scope),
+            Err(MentionKeyError::NoSubjectKey)
+        ));
+
+        // A row that records no surface says so, rather than failing.
+        let bare = ResolutionAudit::new(AuditId::new(), 1, resolution_outcome::CREATED, 1.0, 1);
+        assert!(bare.open_candidate(&keys, scope).unwrap().is_none());
     }
 }

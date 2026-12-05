@@ -2,8 +2,8 @@
 //!
 //! Routes:
 //! - `POST /v1/rebuild-ann[?shard=N]` → 201 +
-//!   `{"entries":N,"elapsed_ms":N,"shard":N}` — memory-HNSW alias,
-//!   kept for back-compat.
+//!   `{"entries":N,"elapsed_ms":N,"shard":N}` — rebuilds the memory
+//!   HNSW; the same work as `?index=memory_hnsw`.
 //! - `POST /v1/rebuild?index=<target>[&shard=N]` → 201 +
 //!   `{"index":"<target>","entries":N,"elapsed_ms":N,"shard":N}` —
 //!   rebuild any derived index from authoritative redb state. Unknown
@@ -22,11 +22,12 @@ use hyper::body::Incoming;
 use tracing::warn;
 
 use crate::admin::query;
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 use crate::shard::rebuild::RebuildTarget;
 
-/// `POST /v1/rebuild-ann` — memory-HNSW alias (back-compat).
+/// `POST /v1/rebuild-ann` — rebuild the memory HNSW. Same work as
+/// `POST /v1/rebuild?index=memory_hnsw`.
 pub async fn handle(
     req: Request<Incoming>,
     state: Arc<AdminState>,
@@ -34,10 +35,13 @@ pub async fn handle(
     let query_str = req.uri().query().unwrap_or("").to_owned();
     let shard_id = match query::shard_required(&query_str) {
         Ok(id) => id,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
     let Some(shard) = state.shards.get(shard_id) else {
-        return Ok(text_response(StatusCode::NOT_FOUND, "shard out of range\n"));
+        return Ok(error_response(
+            StatusCode::NOT_FOUND,
+            "shard out of range\n",
+        ));
     };
     match shard.rebuild_hnsw().await {
         Ok(report) => {
@@ -51,7 +55,7 @@ pub async fn handle(
         Err(e) => {
             // Log the internal detail; return a generic client-safe message.
             warn!(error = %e, "rebuild-ann failed");
-            Ok(text_response(
+            Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "index rebuild failed\n",
             ))
@@ -81,13 +85,13 @@ pub async fn handle_index(
 ) -> brain_http::Result<Response<ResponseBody>> {
     let query_str = req.uri().query().unwrap_or("").to_owned();
     let Some(index_raw) = index_param(&query_str) else {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "missing required ?index= parameter\n",
         ));
     };
     let Some(target) = RebuildTarget::from_query(index_raw) else {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "unknown index: expected one of memory_hnsw, entity_hnsw, \
              hype_hnsw, statement_question_hnsw, all, tantivy_memory, \
@@ -96,10 +100,13 @@ pub async fn handle_index(
     };
     let shard_id = match query::shard_required(&query_str) {
         Ok(id) => id,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
     let Some(shard) = state.shards.get(shard_id) else {
-        return Ok(text_response(StatusCode::NOT_FOUND, "shard out of range\n"));
+        return Ok(error_response(
+            StatusCode::NOT_FOUND,
+            "shard out of range\n",
+        ));
     };
     match shard.rebuild_index(target).await {
         Ok(report) => {
@@ -113,7 +120,7 @@ pub async fn handle_index(
         }
         Err(e) => {
             warn!(error = %e, index = index_raw, "rebuild failed");
-            Ok(text_response(
+            Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "index rebuild failed\n",
             ))

@@ -30,6 +30,8 @@
 //!   decisions but it doesn't gate query correctness. A missed sweep
 //!   degrades observability, not data.
 
+use brain_metadata::DeclScope;
+use redb::ReadableTable;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -219,15 +221,46 @@ impl SchemaMigrationWorker {
             return;
         }
 
-        let metadata = ctx.ops.executor.metadata.as_ref();
         let writer = ctx.ops.executor.writer.as_ref();
         let mut enqueued = 0usize;
         let mut skipped = 0usize;
+        let mut unreadable = 0usize;
         for id_bytes in &stats.stale_memories {
             if ctx.is_shutdown() {
                 break;
             }
-            match memory_text_for_reextraction(metadata, *id_bytes) {
+            // A text that does not open is counted and named, not folded into
+            // `skipped`. A migration that reported a clean pass over memories
+            // it could not read would be the silent half of this seal.
+            let mut refused: Option<String> = None;
+            let text = ctx
+                .ops
+                .executor
+                .stores
+                .sweep_targets()
+                .into_iter()
+                .find_map(
+                    |store| match memory_text_for_reextraction(&store, *id_bytes) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            refused = Some(e);
+                            None
+                        }
+                    },
+                );
+            if let Some(e) = refused {
+                if text.is_none() {
+                    unreadable += 1;
+                    tracing::warn!(
+                        target: "brain_workers::schema_migration",
+                        memory_id = ?MemoryId::from_be_bytes(*id_bytes),
+                        error = %e,
+                        "re-extraction skipped: memory text did not open",
+                    );
+                    continue;
+                }
+            }
+            match text {
                 Some(text) => {
                     if writer.enqueue_for_extraction(MemoryId::from_be_bytes(*id_bytes), &text) {
                         enqueued += 1;
@@ -250,6 +283,7 @@ impl SchemaMigrationWorker {
             new_version,
             enqueued,
             skipped,
+            unreadable,
             "re-extraction enqueued for memories outside the new schema",
         );
     }
@@ -259,61 +293,88 @@ impl SchemaMigrationWorker {
         ctx: &WorkerContext,
         job: &SchemaFlagSweepJob,
     ) -> Result<SweepStats, WorkerError> {
-        let metadata = ctx.ops.executor.metadata.as_ref();
-
-        // Read phase: snapshot the active vocabulary for the namespace
-        // + version the upload just committed. The wtxn we'll open
-        // shortly sees the same state because the upload's wtxn
-        // committed before this enqueue.
-        let active = {
-            let rtxn = metadata
-                .read_txn()
-                .map_err(|e| WorkerError::Internal(format!("flag_sweep rtxn: {e}")))?;
-            predicates_active_for_schema(&rtxn, &job.namespace, job.new_version)
+        let mut total = SweepStats::default();
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            // Read phase: snapshot the active vocabulary for the namespace
+            // + version the upload just committed. The wtxn we'll open
+            // shortly sees the same state because the upload's wtxn
+            // committed before this enqueue.
+            let active = {
+                let rtxn = metadata
+                    .read_txn()
+                    .map_err(|e| WorkerError::Internal(format!("flag_sweep rtxn: {e}")))?;
+                predicates_active_for_schema(
+                    &rtxn,
+                    DeclScope::base(&job.namespace),
+                    job.new_version,
+                )
                 .map_err(|e| WorkerError::Internal(format!("flag_sweep active vocab: {e}")))?
-        };
+            };
 
-        // Write phase: a single scan of the namespace's statements that
-        // both flips flag bits to match `active` and tallies the exact
-        // per-direction transition counts. This replaces the previous
-        // approach that derived counts from a before/after net diff
-        // (which mis-attributes a mixed pass — a "+5 gained / -3 lost"
-        // sweep collapses to "+2 flagged / 0 cleared") and ran two extra
-        // full-table scans on top of the sweep's own scan.
-        let wtxn = metadata
-            .write_txn()
-            .map_err(|e| WorkerError::Internal(format!("flag_sweep wtxn: {e}")))?;
-        let stats = sweep_and_count(&wtxn, &job.namespace, &active)?;
-        wtxn.commit()
-            .map_err(|e| WorkerError::Internal(format!("flag_sweep commit: {e}")))?;
+            // Write phase: a single scan of the namespace's statements that
+            // both flips flag bits to match `active` and tallies the exact
+            // per-direction transition counts. This replaces the previous
+            // approach that derived counts from a before/after net diff
+            // (which mis-attributes a mixed pass — a "+5 gained / -3 lost"
+            // sweep collapses to "+2 flagged / 0 cleared") and ran two extra
+            // full-table scans on top of the sweep's own scan.
+            let wtxn = metadata
+                .write_txn()
+                .map_err(|e| WorkerError::Internal(format!("flag_sweep wtxn: {e}")))?;
+            let stats = sweep_and_count(&wtxn, &job.namespace, &active)?;
+            wtxn.commit()
+                .map_err(|e| WorkerError::Internal(format!("flag_sweep commit: {e}")))?;
 
-        Ok(stats)
+            total.rows_flagged += stats.rows_flagged;
+            total.rows_cleared += stats.rows_cleared;
+            total.stale_memories.extend(stats.stale_memories);
+        }
+        total.stale_memories.sort_unstable();
+        total.stale_memories.dedup();
+        Ok(total)
     }
 }
 
-/// Resolve a memory's text for re-extraction, or `None` when there is
-/// nothing to re-extract from.
+/// Resolve a memory's text for re-extraction.
 ///
-/// Applies the same skip rules as the admin `EXTRACT_BACKFILL` path — an
-/// inactive or hard-forgotten memory, a missing text row, or non-UTF-8
-/// bytes are all "skip", never an error. Re-extraction is best-effort
-/// maintenance; one unreadable row must not abort the batch.
+/// `Ok(None)` applies the same skip rules as the admin `EXTRACT_BACKFILL`
+/// path — an inactive or hard-forgotten memory, or no text row. Those are
+/// skips, never errors: re-extraction is best-effort maintenance.
+///
+/// A text that exists and **cannot be opened** is an `Err`. It was a `.ok()?`
+/// skip while the text was plaintext, and leaving it one would quietly mark
+/// every memory of an erased subject as "nothing to re-extract from" and
+/// complete the migration as if the corpus had been covered.
 fn memory_text_for_reextraction(
     metadata: &brain_metadata::MetadataDb,
     memory_id_bytes: [u8; 16],
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
-    use brain_metadata::tables::text::TEXTS_TABLE;
 
-    let rtxn = metadata.read_txn().ok()?;
-    let memories = rtxn.open_table(MEMORIES_TABLE).ok()?;
-    let row = memories.get(&memory_id_bytes).ok()??.value();
+    let rtxn = metadata
+        .read_txn()
+        .map_err(|e| format!("reextraction read_txn: {e}"))?;
+    let memories = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| format!("open MEMORIES: {e}"))?;
+    let Some(row) = memories
+        .get(&memory_id_bytes)
+        .map_err(|e| format!("MEMORIES get: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let row = row.value();
     if !row.is_active() || row.is_hard_forgotten() {
-        return None;
+        return Ok(None);
     }
-    let texts = rtxn.open_table(TEXTS_TABLE).ok()?;
-    let guard = texts.get(&memory_id_bytes).ok()??;
-    std::str::from_utf8(guard.value()).ok().map(str::to_owned)
+    brain_metadata::TextReader::open(
+        &rtxn,
+        metadata.subject_keys(),
+        brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+    )
+    .map_err(|e| format!("open texts: {e}"))?
+    .get_string_of_row(&row)
+    .map_err(|e| format!("text unreadable: {e}"))
 }
 
 /// One-pass flag-sweep over `namespace`'s statements. Flips the
@@ -450,8 +511,9 @@ impl Worker for SchemaMigrationWorker {
 }
 
 #[cfg(test)]
-#[allow(clippy::arc_with_non_send_sync)]
 mod tests {
+    use redb::ReadableTable;
+    use std::rc::Rc;
     fn __ts() -> brain_metadata::RowScope {
         brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
     }
@@ -465,16 +527,17 @@ mod tests {
         EntityId, ExtractorId, MemoryId, PredicateId, SessionId, SpaceId, StatementId,
         StatementKind,
     };
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-    use brain_index::{IndexParams, SharedHnsw};
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
+
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::schema::predicate::predicate_intern_or_get;
     use brain_metadata::schema::store::schema_upload;
     use brain_metadata::statement::statement_create;
+    use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use brain_metadata::tables::statement::{statement_flags, STATEMENTS_TABLE};
-    use brain_metadata::MetadataDb;
+
     use brain_ops::RealWriterHandle;
-    use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+    use brain_planner::{SharedMetadataDb, WriterHandle};
     use brain_protocol::schema::{parse_schema, validate, ValidatedSchema};
 
     use std::sync::atomic::AtomicBool;
@@ -484,11 +547,14 @@ mod tests {
 
     struct MockDispatcher;
     impl Dispatcher for MockDispatcher {
-        fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0; VECTOR_DIM])
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            texts.iter().map(|_| Ok([0.0; VECTOR_DIM])).collect()
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { texts.iter().map(|_| Ok([0.0; VECTOR_DIM])).collect() })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0x55; 16]
@@ -505,22 +571,20 @@ mod tests {
 
     fn build_fixture() -> Fixture {
         let tempdir = tempfile::tempdir().unwrap();
-        let db_path = tempdir.path().join("metadata.redb");
-        let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
 
         let (tx, rx) = flume::unbounded::<SchemaFlagSweepJob>();
         let metrics = Arc::new(SchemaMigrationMetrics::new());
         let worker = SchemaMigrationWorker::new(rx).with_metrics(metrics);
 
-        let executor = ExecutorContext::new(
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
         );
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -554,23 +618,66 @@ mod tests {
     }
 
     fn put_subject(metadata: &SharedMetadataDb, space: SpaceId) -> EntityId {
-        let _ = space;
         let id = EntityId::new();
+        // The canonical name has to follow `space`, not be a constant: entity
+        // names are unique within a scope, so a test needing two subjects got a
+        // duplicate-name refusal from the second call and panicked in setup
+        // rather than reaching its assertion. Callers passing the default space
+        // keep the name they always had.
+        let bytes: [u8; 16] = space.into();
+        let name = format!("anchor-{:02x}", bytes[0]);
         let wtxn = metadata.write_txn().unwrap();
-        entity_put(
+        brain_metadata::entity::ops::entity_put_named(
             &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             __ts(),
-            brain_core::SessionId::DEFAULT,
             &Entity::new_active(
                 id,
                 EntityType::PERSON_ID,
-                "anchor".into(),
-                normalize_name("anchor"),
+                name.clone(),
+                normalize_name(&name),
                 NOW,
             ),
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
         )
         .unwrap();
         wtxn.commit().unwrap();
+        id
+    }
+
+    /// The evidence row and its space membership commit with the statement.
+    fn seed_evidence_memory(wtxn: &redb::WriteTransaction, text_len: u32) -> MemoryId {
+        let id = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+        let scope = __ts();
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0x55; 16],
+            0.5,
+            text_len,
+            NOW,
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&id.to_be_bytes(), row).unwrap();
+        }
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
         id
     }
 
@@ -581,9 +688,12 @@ mod tests {
         predicate_name: &str,
     ) -> (StatementId, PredicateId) {
         let wtxn = metadata.write_txn().unwrap();
-        let pid = predicate_intern_or_get(&wtxn, namespace, predicate_name, 0, NOW).unwrap();
+        let pid =
+            predicate_intern_or_get(&wtxn, DeclScope::base(namespace), predicate_name, 0, NOW)
+                .unwrap();
         let evidence_entry = EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            seed_evidence_memory(&wtxn, 16),
+            brain_core::SourceGroup::from_group_id(1),
             1.0,
             0,
             ExtractorId::default(),
@@ -594,6 +704,9 @@ mod tests {
             SubjectRef::Entity(subject),
             pid,
             StatementObject::Value(StatementValue::Text("v".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::inline_from_slice(&[evidence_entry]),
             ExtractorId::default(),
@@ -608,7 +721,13 @@ mod tests {
 
     fn upload_schema(metadata: &SharedMetadataDb, schema: &ValidatedSchema) -> u32 {
         let wtxn = metadata.write_txn().unwrap();
-        let v = schema_upload(&wtxn, schema, NOW).unwrap();
+        let v = schema_upload(
+            &wtxn,
+            schema,
+            brain_metadata::tables::scope::SPACE_BASE,
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         v
     }
@@ -930,33 +1049,101 @@ mod tests {
         assert!(!fx.worker.reextract_on_schema_change);
     }
 
+    /// The fail-open audit, schema-migration worker.
+    ///
+    /// `memory_text_for_reextraction` was a chain of `.ok()?` — a store that
+    /// would not open, a missing row and non-UTF-8 bytes were all the same
+    /// `None`, which the caller counted as `skipped`. With the text sealed,
+    /// that `None` would have reported a clean migration pass over every
+    /// memory of an erased subject.
+    #[test]
+    fn a_reextraction_text_that_does_not_open_refuses_rather_than_counting_as_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let subject = brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+        let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+        let id = MemoryId::from_raw(0x5EA1);
+
+        // One memory, named, with its text sealed under the live key. The
+        // fixture key source is FIXED, not random, so a second call to it
+        // holds the same material and a destruction on that copy is what a
+        // destroyed key looks like to this store.
+        let mut metadata = brain_metadata::MetadataDb::open(dir.path().join("m.redb"))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
+        {
+            use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
+            let wtxn = metadata.write_txn().unwrap();
+            {
+                let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                t.insert(
+                    &id.to_be_bytes(),
+                    MemoryMetadata::new_active(
+                        id,
+                        brain_core::NamespaceId::SYSTEM,
+                        SpaceId::default(),
+                        SessionId::DEFAULT,
+                        id.slot(),
+                        id.version(),
+                        Some(MemorySubject::new(subject).unwrap()),
+                        brain_core::TrustTier::Observed,
+                        brain_core::MemoryKind::Episodic,
+                        [0x55; 16],
+                        0.5,
+                        5,
+                        NOW,
+                    ),
+                )
+                .unwrap();
+            }
+            memory_scope_index_put(
+                &wtxn,
+                brain_core::NamespaceId::SYSTEM.raw(),
+                SpaceId::default().into(),
+                id.to_be_bytes(),
+            )
+            .unwrap();
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &wtxn,
+                Some(&keys),
+                id,
+                b"hello",
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        assert_eq!(
+            memory_text_for_reextraction(&metadata, id.to_be_bytes()).unwrap(),
+            Some("hello".to_string()),
+            "a live key re-extracts from the real text"
+        );
+
+        // Destroy the key and re-attach the source: the text is now
+        // unreadable and the resolve must say so.
+        let mut erased = brain_metadata::tables::entity_mention::fixture_entity_keys();
+        erased.destroy_subject(subject);
+        metadata.set_entity_keys(std::sync::Arc::new(erased));
+        let err = memory_text_for_reextraction(&metadata, id.to_be_bytes())
+            .expect_err("an unreadable text must refuse, not read as nothing to re-extract");
+        assert!(
+            err.contains("text unreadable"),
+            "the refusal names the payload, not a missing row: {err}"
+        );
+    }
+
     /// Put the memory row + text that `memory_text_for_reextraction`
     /// requires, for the id `write_statement` stamps into evidence.
-    fn put_memory_with_text(metadata: &SharedMetadataDb, id: MemoryId, text: &str) {
-        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-        use brain_metadata::tables::text::TEXTS_TABLE;
+    fn put_memory_with_text(metadata: &SharedMetadataDb, text: &str) {
         let wtxn = metadata.write_txn().unwrap();
-        {
-            let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
-            let row = MemoryMetadata::new_active(
-                id,
-                brain_core::NamespaceId::SYSTEM,
-                SpaceId::default(),
-                SessionId::DEFAULT,
-                0,
-                0,
-                brain_core::MemoryKind::Episodic,
-                [0x55; 16],
-                0.5,
-                text.len() as u32,
-                NOW,
-            );
-            t.insert(&id.to_be_bytes(), &row).unwrap();
-        }
-        {
-            let mut t = wtxn.open_table(TEXTS_TABLE).unwrap();
-            t.insert(&id.to_be_bytes(), text.as_bytes()).unwrap();
-        }
+        let id = seed_evidence_memory(&wtxn, u32::try_from(text.len()).unwrap());
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+            id,
+            text.as_bytes(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -966,26 +1153,29 @@ mod tests {
         reextract: bool,
     ) -> (Fixture, flume::Receiver<brain_ops::ExtractorEnqueue>) {
         let tempdir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let parts = crate::test_support::shard_parts(tempdir.path());
 
         let (ex_tx, ex_rx) = flume::unbounded::<brain_ops::ExtractorEnqueue>();
-        let mut writer = RealWriterHandle::new(metadata.clone(), hnsw_writer);
+        let mut writer = RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer);
         writer.set_extractor_sender(ex_tx);
+        let writer = Arc::new(writer);
 
         let (tx, rx) = flume::unbounded::<SchemaFlagSweepJob>();
         let worker = SchemaMigrationWorker::new(rx)
             .with_metrics(Arc::new(SchemaMigrationMetrics::new()))
             .with_reextract_on_schema_change(reextract);
 
-        let executor = ExecutorContext::new(
+        // The writer and the executor over the one resolver.
+        let executor = crate::test_support::executor_over(
+            &parts.stores,
+            parts.index,
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            Arc::new(writer) as Arc<dyn WriterHandle>,
+            writer as Arc<dyn WriterHandle>,
         );
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        // The store the sweep reaches, not the shard store.
+        let metadata = crate::test_support::tenant_store(&executor);
+
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -1005,11 +1195,7 @@ mod tests {
     fn stage_one_stale_memory(fx: &Fixture) -> u32 {
         let subject = put_subject(&fx.metadata, SpaceId::default());
         write_statement(&fx.metadata, subject, "acme", "ghost");
-        put_memory_with_text(
-            &fx.metadata,
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
-            "Priya prefers Playwright.",
-        );
+        put_memory_with_text(&fx.metadata, "Priya prefers Playwright.");
         upload_schema(&fx.metadata, &schema_with_predicates("acme", &["prefers"]))
     }
 
@@ -1052,5 +1238,39 @@ mod tests {
             ex_rx.drain().next().is_none(),
             "re-extraction must not run unless it was asked for",
         );
+    }
+
+    #[test]
+    fn flag_sweep_processes_rows_in_two_namespaces() {
+        let fx = build_fixture();
+        let (namespace_a, namespace_b) = brain_ops::test_support::two_namespaces(&fx.metadata);
+        assert_ne!(namespace_a, namespace_b);
+
+        let subject_a = put_subject(&fx.metadata, SpaceId::default());
+        let subject_b = put_subject(&fx.metadata, SpaceId::from([0xB2; 16]));
+        let (sid_a, _) = write_statement(&fx.metadata, subject_a, "tenant_a", "ghost");
+        let (sid_b, _) = write_statement(&fx.metadata, subject_b, "tenant_b", "ghost");
+        let version_a = upload_schema(
+            &fx.metadata,
+            &schema_with_predicates("tenant_a", &["prefers"]),
+        );
+        let version_b = upload_schema(
+            &fx.metadata,
+            &schema_with_predicates("tenant_b", &["prefers"]),
+        );
+
+        for (namespace, version) in [("tenant_a", version_a), ("tenant_b", version_b)] {
+            fx.tx
+                .send(SchemaFlagSweepJob {
+                    namespace: namespace.into(),
+                    new_version: version,
+                    enqueued_at_unix_nanos: NOW,
+                })
+                .unwrap();
+        }
+
+        assert_eq!(drive_once(&fx.worker, &fx.ctx), 2);
+        assert!(statement_has_outside_flag(&fx.metadata, sid_a));
+        assert!(statement_has_outside_flag(&fx.metadata, sid_b));
     }
 }

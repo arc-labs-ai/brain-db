@@ -26,6 +26,8 @@ fn put_memory(metadata: &MetadataDb, id: MemoryId, occurred_at: Option<u64>, cre
         SessionId::from(0),
         id.slot(),
         id.version(),
+        None,
+        brain_core::TrustTier::Observed,
         MemoryKind::Episodic,
         [0u8; 16],
         0.5,
@@ -169,7 +171,7 @@ fn zero_weight_is_a_noop() {
 fn boost_scales_with_the_fusion_k() {
     // The recency term is one top-rank vote: `weight · (1 / (k + 1)) · decay`.
     // RRF fuses at the adaptive k (15/30 for small pools), not the plan's
-    // default k=60, so the executor must pass the SAME k `fuse()` used. At a
+    // default k=60, so the executor must pass the SAME k `fuse_rrf` used. At a
     // fresh event (decay ≈ 1) the boost is `weight / (k + 1)`, so a smaller
     // adaptive k yields a proportionally LARGER boost — the bug this guards
     // against sized the term to k=60 and made it ~4x too weak.

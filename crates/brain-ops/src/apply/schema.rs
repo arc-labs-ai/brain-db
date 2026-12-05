@@ -4,8 +4,9 @@
 //! It reconstructs the schema document from `Phase::UpsertSchema.blob`
 //! (DSL source for UPLOAD / REPLACE, re-parsed here; serde_json for a
 //! targeted DROP, whose narrowed form has no DSL source), applies the
-//! destructive delta first (REPLACE's `replace_all` drops all declared
-//! vocabulary; DROP's `drops` removes specific targets), then delegates to
+//! destructive delta first (REPLACE's `replace_all` drops the declared
+//! vocabulary the new document does not re-state unchanged; DROP's `drops`
+//! removes specific targets), then delegates to
 //! [`brain_metadata::schema::store::schema_upload`] which atomically writes
 //! the schema-version row, updates the active-version pointer, fans out
 //! predicate/relation-type/entity-type/extractor interns, and re-flags
@@ -13,11 +14,14 @@
 //! wtxn. Recovery runs the identical sequence, so replay converges on the
 //! same state the live write produced.
 
-use brain_metadata::extractor::ops::extractor_drop_namespace;
+use brain_metadata::extractor::ops::extractor_drop_declared;
 use brain_metadata::relation::types::{relation_type_drop_one, relation_type_drop_schema_declared};
+use brain_metadata::schema::apply::resolve_redeclarations;
 use brain_metadata::schema::predicate::{predicate_drop_one, predicate_drop_schema_declared};
 use brain_metadata::schema::store::{declared_context_wtxn, schema_upload_with_mode, SourceMode};
-use brain_protocol::schema::{parse_schema, validate_with, DeclaredContext};
+use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
+use brain_metadata::DeclScope;
+use brain_protocol::schema::{parse_schema, validate_with, ValidatedSchema};
 use brain_protocol::schema_drop_target;
 use redb::WriteTransaction;
 
@@ -40,6 +44,7 @@ pub fn apply_upsert_schema(
     _write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
     let Phase::UpsertSchema {
+        space,
         blob,
         created_at_unix_nanos,
         replace_all,
@@ -69,24 +74,41 @@ pub fn apply_upsert_schema(
             ))
         })?
     };
-    // A destructive phase (REPLACE / DROP) carries the namespace's whole new
-    // schema and overwrites the stored source, so it validates standalone. A
-    // plain UPLOAD is additive: it may reference types the active schema
-    // already declares, so it re-validates against the same merge target the
+    // Both phases re-validate, against different contexts, and neither is the
+    // empty one.
+    //
+    // A plain UPLOAD is additive: it may reference types the active schema
+    // already declares, so it validates against the same merge target the
     // handler used — otherwise WAL replay would reject a document the server
     // accepted.
+    //
+    // A destructive phase (REPLACE / DROP) carries the namespace's whole new
+    // schema and overwrites the stored source, so it must NOT see the active
+    // schema: resolving against the document being replaced would hide a
+    // reference the new document leaves dangling, which is the one thing this
+    // check exists to catch.
+    //
+    // It must still see the system schema. That was the bug: `Person`,
+    // `Organization`, `Place` and the rest are declared once in the `brain`
+    // namespace and referenced by every tenant document without being
+    // re-declared, so validating "standalone" reported all of them as
+    // undeclared. Every SCHEMA_DROP and every SCHEMA_REPLACE whose document
+    // named a system entity type failed here as an `Invariant` — surfacing to
+    // the caller as a 502 with the detail withheld, after the handler had
+    // already accepted the request.
     let destructive = *replace_all || !drops.is_empty();
     let mode = if destructive {
         SourceMode::Replace
     } else {
         SourceMode::Merge
     };
-    let ctx = if destructive {
-        DeclaredContext::default()
+    let context_scope = if destructive {
+        DeclScope::base(SYSTEM_SCHEMA_NAMESPACE)
     } else {
-        declared_context_wtxn(wtxn, &parsed.namespace)
-            .map_err(|e| ApplyError::Metadata(format!("declared context: {e}")))?
+        DeclScope::space(parsed.namespace.as_str(), *space)
     };
+    let ctx = declared_context_wtxn(wtxn, context_scope)
+        .map_err(|e| ApplyError::Metadata(format!("declared context: {e}")))?;
     let validated = validate_with(&parsed, &ctx).map_err(|errs| {
         ApplyError::Invariant(format!("UpsertSchema re-validate failed: {errs:?}"))
     })?;
@@ -96,9 +118,27 @@ pub fn apply_upsert_schema(
     // Destructive delta first, then the (additive) upload — the same order the
     // REPLACE / DROP handlers use, so live apply and WAL replay converge on
     // identical state. UPLOAD carries an empty delta and skips both branches.
-    let dropped = apply_schema_delta(wtxn, &namespace, *replace_all, drops)?;
+    let dropped = apply_schema_delta(
+        wtxn,
+        DeclScope::space(&namespace, *space),
+        *replace_all,
+        drops,
+        &validated,
+        *created_at_unix_nanos,
+    )?;
 
-    let version = schema_upload_with_mode(wtxn, &validated, *created_at_unix_nanos, mode)
+    // The scope comes off the phase, not off the `Write` and not off any
+    // state read in here. The entity-type registry is keyed
+    // `(namespace, space, name)` and resolves `(ns, space) → (ns, base) →
+    // (system, base)`, so where a definition lands decides who can ever see
+    // it — and that decision belongs to the handler that accepted the
+    // request, which is the only place the caller's explicit opt-in exists.
+    //
+    // This function is also the WAL-replay path's twin: recovery re-applies
+    // from `SchemaUpdateBody.space`, which `wal_map` copies from this same
+    // field. Reading the scope from anything but the phase would let replay
+    // reach a different answer than the apply it has to reproduce.
+    let version = schema_upload_with_mode(wtxn, &validated, *space, *created_at_unix_nanos, mode)
         .map_err(|e| ApplyError::Metadata(format!("schema_upload: {e}")))?;
 
     Ok(PhaseAck::UpsertedSchema {
@@ -110,30 +150,40 @@ pub fn apply_upsert_schema(
 
 /// Apply the destructive schema delta carried on an `UpsertSchema` phase.
 ///
-/// `replace_all` (SCHEMA_REPLACE) drops every declared predicate / relation
-/// type / extractor in the namespace; `drops` (SCHEMA_DROP) removes specific
+/// `replace_all` (SCHEMA_REPLACE) drops the declared predicate / relation type
+/// vocabulary the new document does not re-state unchanged, plus every
+/// extractor; `drops` (SCHEMA_DROP) removes specific
 /// declared targets. Both run before the additive `schema_upload`, so a plain
 /// UPLOAD (empty delta) is a no-op here. Shared by the live apply path and WAL
-/// recovery so the two never diverge.
+/// recovery so the two never diverge. The decision to refuse a destructive
+/// delta is not made here: this function is shared by live apply and WAL
+/// recovery, and a replay that refused would wedge recovery on a write that
+/// was already acknowledged. The in-use gate therefore lives in the
+/// `SCHEMA_REPLACE` / `SCHEMA_DROP` handlers, where a caller can still be told
+/// no.
 fn apply_schema_delta(
     wtxn: &WriteTransaction,
-    namespace: &str,
+    scope: DeclScope<'_>,
     replace_all: bool,
     drops: &[(u8, String)],
+    validated: &ValidatedSchema,
+    now_unix_nanos: u64,
 ) -> Result<usize, ApplyError> {
     let mut dropped = 0usize;
     if replace_all {
-        dropped += predicate_drop_schema_declared(wtxn, namespace)
+        let redeclared = resolve_redeclarations(wtxn, validated, scope.space_id(), now_unix_nanos)
+            .map_err(|e| ApplyError::Metadata(format!("resolve redeclarations: {e}")))?;
+        dropped += predicate_drop_schema_declared(wtxn, scope, &redeclared.predicates)
             .map_err(|e| ApplyError::Metadata(format!("predicate drop-all: {e}")))?;
-        dropped += relation_type_drop_schema_declared(wtxn, namespace)
+        dropped += relation_type_drop_schema_declared(wtxn, scope, &redeclared.relation_types)
             .map_err(|e| ApplyError::Metadata(format!("relation_type drop-all: {e}")))?;
-        dropped += extractor_drop_namespace(wtxn, namespace)
+        dropped += extractor_drop_declared(wtxn, scope)
             .map_err(|e| ApplyError::Metadata(format!("extractor drop-all: {e}")))?;
     }
     for (kind, name) in drops {
         match *kind {
             schema_drop_target::PREDICATE => {
-                if predicate_drop_one(wtxn, namespace, name)
+                if predicate_drop_one(wtxn, scope, name)
                     .map_err(|e| ApplyError::Metadata(format!("predicate drop {name:?}: {e}")))?
                     .is_some()
                 {
@@ -141,7 +191,7 @@ fn apply_schema_delta(
                 }
             }
             schema_drop_target::RELATION_TYPE => {
-                if relation_type_drop_one(wtxn, namespace, name)
+                if relation_type_drop_one(wtxn, scope, name)
                     .map_err(|e| ApplyError::Metadata(format!("relation_type drop {name:?}: {e}")))?
                     .is_some()
                 {
@@ -161,33 +211,234 @@ fn apply_schema_delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_metadata::entity::types::entity_type_lookup_rtxn;
+    use brain_metadata::tables::scope::SPACE_BASE;
     use brain_metadata::MetadataDb;
     use tempfile::TempDir;
 
     use crate::write::{Phase, Write, WriteId};
+
+    /// The declared type is `Widget` and deliberately NOT one of the system
+    /// schema's built-ins (`Person`, `Organization`, `Project`, `Event`,
+    /// `Place`, `Concept`). Those resolve from every scope through the
+    /// chain's last rung, `(SYSTEM, SPACE_BASE)`, so naming one here would
+    /// make "does the base resolve this?" answer yes whatever the upload did
+    /// — a scope assertion that can never fail.
+    const SOURCE: &str = r#"
+namespace acme
+
+define entity_type Widget {
+}
+"#;
+
+    /// A space that is NOT the base, and a sibling of it, for the
+    /// overlay-visibility assertions.
+    fn space_a() -> [u8; 16] {
+        brain_core::SpaceId::derive_from_string("acme", "tenant:user-a").into()
+    }
+    fn space_b() -> [u8; 16] {
+        brain_core::SpaceId::derive_from_string("acme", "tenant:user-b").into()
+    }
+
+    fn upload_phase(space: [u8; 16], source: &str, replace_all: bool) -> Phase {
+        Phase::UpsertSchema {
+            namespace: "acme".into(),
+            version: 1,
+            space,
+            blob: source.as_bytes().to_vec(),
+            declared_predicates: Vec::new(),
+            declared_relation_types: Vec::new(),
+            declared_entity_types: Vec::new(),
+            created_at_unix_nanos: 1_700_000_000_000,
+            replace_all,
+            drops: Vec::new(),
+        }
+    }
+
+    /// Does `name` resolve for a reader at `space`? Walks the real
+    /// `(ns, space) → (ns, base) → (system, base)` chain, so this is the
+    /// question a reader actually asks — not a scope-exact probe.
+    fn resolves_at(db: &MetadataDb, space: [u8; 16], name: &str) -> bool {
+        let rtxn = db.read_txn().unwrap();
+        let ns = brain_metadata::namespace::namespace_lookup_by_name(&rtxn, "acme")
+            .unwrap()
+            .expect("the upload interns its namespace");
+        entity_type_lookup_rtxn(
+            &rtxn,
+            brain_metadata::TypeScope::space(ns.raw(), space),
+            name,
+        )
+        .unwrap()
+        .is_some()
+    }
+
+    fn apply_phase(db: &MetadataDb, phase: &Phase) {
+        let write = Write::single(
+            WriteId::new(),
+            brain_core::SpaceId::default(),
+            phase.clone(),
+        );
+        let wtxn = db.write_txn().unwrap();
+        apply_upsert_schema(&wtxn, phase, &write).unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    /// The id `acme:<name>` resolves to for a reader at the namespace base,
+    /// or `None` when nothing declares the name any more.
+    fn predicate_id(db: &MetadataDb, name: &str) -> Option<brain_core::PredicateId> {
+        let rtxn = db.read_txn().unwrap();
+        brain_metadata::schema::predicate::predicate_lookup_by_qname(
+            &rtxn,
+            brain_metadata::DeclScope::base("acme"),
+            name,
+        )
+        .unwrap()
+        .map(|p| p.id)
+    }
+
+    /// Does a registry row still exist for `id`? A statement carrying a
+    /// number no row answers to is a statement that asserts an empty qname,
+    /// which is the degradation a removed declaration must produce.
+    fn predicate_row_exists(db: &MetadataDb, id: brain_core::PredicateId) -> bool {
+        let rtxn = db.read_txn().unwrap();
+        brain_metadata::schema::predicate::predicate_get(&rtxn, id)
+            .unwrap()
+            .is_some()
+    }
+
+    fn relation_type_id(db: &MetadataDb, name: &str) -> Option<brain_core::RelationTypeId> {
+        let rtxn = db.read_txn().unwrap();
+        brain_metadata::relation::types::relation_type_lookup_by_qname(
+            &rtxn,
+            brain_metadata::DeclScope::base("acme"),
+            name,
+        )
+        .unwrap()
+        .map(|r| r.id)
+    }
+
+    /// One predicate, declared on its own, for the replace assertions.
+    const ALPHA: &str = "namespace acme\n\
+                         define predicate alpha { kind: Fact object: Value<text> }\n";
+
+    /// A replace that re-states a declaration unchanged must leave its id
+    /// alone: every statement already written carries that number, and a
+    /// re-minted id would leave all of them asserting an empty qname.
+    #[test]
+    fn a_replace_that_restates_its_vocabulary_keeps_the_predicate_identifier() {
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+
+        apply_phase(&db, &upload_phase(SPACE_BASE, ALPHA, false));
+        let old = predicate_id(&db, "alpha").expect("the upload declares alpha");
+
+        apply_phase(&db, &upload_phase(SPACE_BASE, ALPHA, true));
+
+        assert_eq!(
+            predicate_id(&db, "alpha"),
+            Some(old),
+            "an unchanged declaration keeps the id its statements name"
+        );
+        assert!(predicate_row_exists(&db, old));
+    }
+
+    /// The other half of the contract: a declaration the new document drops
+    /// really is gone, so its statements degrade to an empty qname rather
+    /// than silently reading as some other predicate. Apply is unconditional
+    /// by design; the handler tests assert the refusal that stops a caller
+    /// reaching this state.
+    #[test]
+    fn a_replace_that_omits_a_predicate_leaves_its_identifier_naming_nothing() {
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let both = "namespace acme\n\
+                    define predicate alpha { kind: Fact object: Value<text> }\n\
+                    define predicate beta { kind: Fact object: Value<text> }\n";
+
+        apply_phase(&db, &upload_phase(SPACE_BASE, both, false));
+        let alpha = predicate_id(&db, "alpha").expect("the upload declares alpha");
+        let beta = predicate_id(&db, "beta").expect("the upload declares beta");
+
+        apply_phase(&db, &upload_phase(SPACE_BASE, ALPHA, true));
+
+        assert_eq!(
+            predicate_id(&db, "alpha"),
+            Some(alpha),
+            "re-stating one declaration must not disturb its id"
+        );
+        assert_eq!(
+            predicate_id(&db, "beta"),
+            None,
+            "the omitted name resolves to nothing"
+        );
+        assert!(
+            !predicate_row_exists(&db, beta),
+            "and no registry row answers to the number its statements carry"
+        );
+    }
+
+    /// Re-declaring a name under a DIFFERENT object constraint is not a
+    /// re-statement: the rows already on disk were written under the old
+    /// constraint, so the name has to start over on a fresh id rather than
+    /// re-reading those rows as the new declaration.
+    #[test]
+    fn a_replace_that_changes_an_object_constraint_mints_a_new_identifier() {
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let changed = "namespace acme\ndefine predicate alpha { kind: Fact object: Memory }\n";
+
+        apply_phase(&db, &upload_phase(SPACE_BASE, ALPHA, false));
+        let old = predicate_id(&db, "alpha").expect("the upload declares alpha");
+
+        apply_phase(&db, &upload_phase(SPACE_BASE, changed, true));
+
+        let new_id = predicate_id(&db, "alpha").expect("the replace re-declares alpha");
+        assert_ne!(
+            new_id, old,
+            "a changed constraint must not adopt the old id"
+        );
+        assert!(
+            !predicate_row_exists(&db, old),
+            "and the old number must answer to nothing"
+        );
+    }
+
+    /// Relation types carry the same hazard through typed edges and relation
+    /// metadata, which both stamp the relation-type id.
+    ///
+    /// The entity types are deliberately NOT the system schema's built-ins,
+    /// for the reason given on [`SOURCE`].
+    #[test]
+    fn a_replace_that_restates_a_relation_type_keeps_its_identifier() {
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let source = "namespace acme\n\
+                      define entity_type Widget {\n}\n\
+                      define entity_type Gadget {\n}\n\
+                      define relation_type owns {\n\
+                          from: Widget\n\
+                          to: Gadget\n\
+                          cardinality: many-to-many\n\
+                      }\n";
+
+        apply_phase(&db, &upload_phase(SPACE_BASE, source, false));
+        let old = relation_type_id(&db, "owns").expect("the upload declares owns");
+
+        apply_phase(&db, &upload_phase(SPACE_BASE, source, true));
+
+        assert_eq!(
+            relation_type_id(&db, "owns"),
+            Some(old),
+            "an unchanged relation type keeps the id its edges name"
+        );
+    }
 
     #[test]
     fn upsert_schema_round_trips_and_increments_version() {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
 
-        let source = r#"
-namespace acme
-
-define entity_type Project {
-}
-"#;
-        let phase = Phase::UpsertSchema {
-            namespace: "acme".into(),
-            version: 1,
-            blob: source.as_bytes().to_vec(),
-            declared_predicates: Vec::new(),
-            declared_relation_types: Vec::new(),
-            declared_entity_types: Vec::new(),
-            created_at_unix_nanos: 1_700_000_000_000,
-            replace_all: false,
-            drops: Vec::new(),
-        };
+        let phase = upload_phase(SPACE_BASE, SOURCE, false);
         let write = Write::single(
             WriteId::new(),
             brain_core::SpaceId::default(),
@@ -209,7 +460,105 @@ define entity_type Project {
         }
 
         let rtxn = db.read_txn().unwrap();
-        let active = brain_metadata::schema::store::schema_active(&rtxn, "acme").unwrap();
+        let active =
+            brain_metadata::schema::store::schema_active(&rtxn, DeclScope::base("acme")).unwrap();
         assert_eq!(active, Some(1));
+    }
+
+    /// Apply a space-scoped phase and the WAL record built from that same
+    /// phase into two separate databases, and require the two to agree about
+    /// WHERE the declaration landed.
+    ///
+    /// This is the invariant that matters most about the scope living on the
+    /// phase: replay has to reproduce the original apply, never decide a
+    /// scope of its own. If `wal_map` dropped the space (as it did while the
+    /// phase had no field to carry it) the replayed database would resolve
+    /// `Widget` from the namespace base — visible to every sibling space —
+    /// and the two sides of this assertion would diverge on the first
+    /// restart, silently, long after the write was acked.
+    #[test]
+    fn wal_replay_of_a_space_scoped_upload_lands_in_the_same_space_as_the_live_apply() {
+        use brain_metadata::recovery::phase_bodies::decode_schema_update;
+        use brain_storage::recovery::MetadataSink;
+        use brain_storage::wal::payload::WalPayload;
+
+        let dir = TempDir::new().unwrap();
+        let space = space_a();
+        let phase = upload_phase(space, SOURCE, false);
+        let write = Write::single(
+            WriteId::new(),
+            brain_core::SpaceId::default(),
+            phase.clone(),
+        );
+
+        // Live apply.
+        let live = MetadataDb::open(dir.path().join("live.redb")).unwrap();
+        {
+            let wtxn = live.write_txn().unwrap();
+            apply_upsert_schema(&wtxn, &phase, &write).unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        // The WAL record the same phase journals, and the scope it carries.
+        let payload = crate::writer::wal_map::phase_to_wal_payload(&phase, &write, None)
+            .expect("schema payload mapping succeeds")
+            .expect("UpsertSchema is WAL-mapped");
+        let WalPayload::PhaseBody(record) = &payload else {
+            panic!("expected a PhaseBody payload");
+        };
+        let body = decode_schema_update(&record.body).unwrap();
+        assert_eq!(
+            body.space, space,
+            "the WAL body must record the scope the phase chose, verbatim"
+        );
+
+        // Replay into a fresh database, through the real recovery sink.
+        let replayed = MetadataDb::open(dir.path().join("replayed.redb")).unwrap();
+        replayed.apply(1, 1_700_000_000_000, &payload).unwrap();
+
+        for (label, db) in [("live apply", &live), ("wal replay", &replayed)] {
+            assert!(
+                resolves_at(db, space, "Widget"),
+                "{label}: the declaring space must resolve its own overlay"
+            );
+            assert!(
+                !resolves_at(db, SPACE_BASE, "Widget"),
+                "{label}: an overlay must not become the namespace base"
+            );
+            assert!(
+                !resolves_at(db, space_b(), "Widget"),
+                "{label}: a sibling space must not see another space's overlay"
+            );
+        }
+    }
+
+    /// The base-scoped counterpart, so the test above is pinning the scope
+    /// and not just the fact that two code paths run the same function: the
+    /// same document at `SPACE_BASE` is visible from every space, which is
+    /// the opposite outcome from the same assertions.
+    #[test]
+    fn wal_replay_of_a_base_scoped_upload_stays_visible_from_every_space() {
+        use brain_storage::recovery::MetadataSink;
+
+        let dir = TempDir::new().unwrap();
+        let phase = upload_phase(SPACE_BASE, SOURCE, false);
+        let write = Write::single(
+            WriteId::new(),
+            brain_core::SpaceId::default(),
+            phase.clone(),
+        );
+        let payload = crate::writer::wal_map::phase_to_wal_payload(&phase, &write, None)
+            .expect("schema payload mapping succeeds")
+            .expect("UpsertSchema is WAL-mapped");
+
+        let replayed = MetadataDb::open(dir.path().join("replayed.redb")).unwrap();
+        replayed.apply(1, 1_700_000_000_000, &payload).unwrap();
+
+        assert!(resolves_at(&replayed, SPACE_BASE, "Widget"));
+        assert!(
+            resolves_at(&replayed, space_a(), "Widget"),
+            "a namespace-base declaration resolves from any space in the namespace"
+        );
+        assert!(resolves_at(&replayed, space_b(), "Widget"));
     }
 }

@@ -23,33 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
@@ -221,7 +195,7 @@ async fn encode_extraction_emits_queryable_resolution_audit() {
     complete_handshake(&mut client, &server.token).await;
 
     // Proper nouns the model-free pattern tier lifts as entity mentions.
-    encode_and_wait(&mut client, 1, "Alice Johnson works at Acme Corporation").await;
+    encode_and_wait(&mut client, 1, "A. Johnson works at Acme Corporation").await;
 
     let admin_addr = server.admin_addr.to_string();
     let (code, body) = tokio::task::spawn_blocking(move || {
@@ -238,7 +212,7 @@ async fn encode_extraction_emits_queryable_resolution_audit() {
     // At least one proper-noun mention resolved into a durable, queryable
     // derivation row.
     assert!(
-        body.contains("\"resolved_entity\"") || body.contains("Acme") || body.contains("Alice"),
+        body.contains("\"resolved_entity\"") || body.contains("Acme") || body.contains("Johnson"),
         "a resolved mention should appear; body:\n{body}",
     );
 
@@ -256,7 +230,7 @@ async fn extractor_list_returns_seeded_builtins() {
     let (opcode, body) = round_trip(
         &mut client,
         1,
-        RequestBody::ExtractorList(ExtractorListRequest {}),
+        RequestBody::ExtractorList(ExtractorListRequest { act_as: None }),
     )
     .await;
     assert_eq!(opcode, Opcode::ExtractorListResp.as_u16());

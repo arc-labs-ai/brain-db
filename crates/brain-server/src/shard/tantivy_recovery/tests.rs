@@ -1,112 +1,223 @@
 //! Unit tests for tantivy recovery.
 
+use brain_metadata::DeclScope;
 use std::fs;
 
-use brain_core::{Entity, EntityId, EntityTypeId};
+use brain_core::{EntityId, EntityTypeId, MemoryId, Polarity, TrustTier, WriterChannel};
 use brain_core::{
     EvidenceRef, Statement, StatementKind, StatementObject, StatementValue, SubjectRef,
 };
 use brain_core::{ExtractorId, PredicateId, StatementId};
-use brain_index::{IndexStatus, TantivyShard};
-use brain_metadata::entity::ops::entity_put;
+use brain_index::IndexStatus;
+use brain_metadata::entity::ops::{entity_put, MentionWrite};
 use brain_metadata::entity::types::entity_type_intern;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::statement_create;
-use brain_metadata::MetadataDb;
+use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+use brain_metadata::{InMemorySpaceKeys, MetadataDb};
+use std::sync::Arc;
 use tempfile::TempDir;
 
-use super::recover_tantivy_on_open;
+use super::{reason_text, recover_tantivy_on_open};
 
-/// Open a fresh shard dir + metadata.
-fn fresh() -> (TempDir, MetadataDb) {
+/// Open a fresh shard dir plus one namespace's metadata store with fixture
+/// key sources, and the lexical path resolver over the same root.
+///
+/// An entity's name lives on a mention sealed under the writing subject's data
+/// key, so a store with no key source writes no entity at all — and this test
+/// rebuilds the statement index from a row that names one.
+fn fresh() -> (
+    TempDir,
+    MetadataDb,
+    brain_ops::index::text_indexer::ShardLexicalDirs,
+) {
     let dir = TempDir::new().expect("tempdir");
-    let metadata = MetadataDb::open(dir.path().join("metadata.redb")).expect("open metadata");
-    (dir, metadata)
+    let metadata = MetadataDb::open(dir.path().join("metadata.redb"))
+        .expect("open metadata")
+        .with_entity_keys(Arc::new(fixture_entity_keys()))
+        .with_space_keys(Arc::new(InMemorySpaceKeys::new()));
+    let catalog =
+        brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
+            .unwrap();
+    let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(catalog);
+    (dir, metadata, dirs)
 }
 
+/// The namespace these tests recover.
+const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+
 #[test]
-fn recover_with_ready_indexes_is_noop() {
-    let (dir, metadata) = fresh();
-    // First open creates the tantivy dirs.
-    let startup_1 = TantivyShard::open(dir.path()).expect("first open");
-    assert!(matches!(startup_1.memory_status, IndexStatus::Ready));
-    assert!(matches!(startup_1.statements_status, IndexStatus::Ready));
-    let shard_before = startup_1.shard.clone();
-    drop(startup_1);
-    drop(shard_before);
+/// An empty lexical directory means the namespace's rows have not been
+/// indexed, and recovery is what settles it — for a namespace holding no rows
+/// that costs an empty, stamped index.
+fn recover_makes_a_fresh_namespace_ready() {
+    let (_dir, metadata, dirs) = fresh();
+    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
+    assert!(matches!(
+        startup.memory_status,
+        IndexStatus::NeedsRebuild {
+            reason: brain_index::TantivyRebuildReason::FreshDirectory
+        }
+    ));
+    assert!(matches!(
+        startup.statements_status,
+        IndexStatus::NeedsRebuild {
+            reason: brain_index::TantivyRebuildReason::FreshDirectory
+        }
+    ));
+    drop(startup);
 
-    // Second open + recovery.
-    let startup_2 = TantivyShard::open(dir.path()).expect("re-open");
-    let shard = recover_tantivy_on_open(dir.path(), &metadata, startup_2).expect("recovery");
+    let indexes = brain_ops::index::text_indexer::lexical_indexes(dirs.clone());
+    let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    assert_eq!(summary.namespaces, 1);
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.initialised, 2);
+    assert!(summary.rebuilt.is_empty());
 
-    // The handle is healthy; no rebuild ran.
-    assert!(!dir.path().join("memory_text.tantivy.rebuild").exists());
-    assert!(!dir.path().join("memory_text.tantivy.old").exists());
-    let _ = shard;
+    let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after recovery");
+    assert!(matches!(after.memory_status, IndexStatus::Ready));
+    assert!(matches!(after.statements_status, IndexStatus::Ready));
+    drop(after);
+
+    let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("reopen");
+    assert_eq!(summary.namespaces, 1);
+    assert_eq!(summary.ready, 2);
+    assert_eq!(summary.initialised, 0);
+    assert!(summary.rebuilt.is_empty());
+
+    for scope in [
+        brain_index::LexicalScope::MemoryText,
+        brain_index::LexicalScope::StatementText,
+    ] {
+        let index_dir =
+            brain_index::LexicalDirs::dir(&dirs, NS, scope).expect("a lexical directory");
+        let name = index_dir.file_name().expect("index directory name");
+        assert!(!index_dir
+            .with_file_name(format!("{}.rebuild", name.to_string_lossy()))
+            .exists());
+        assert!(!index_dir
+            .with_file_name(format!("{}.old", name.to_string_lossy()))
+            .exists());
+    }
 }
 
 #[test]
 fn recover_with_corrupt_memory_index_rebuilds() {
-    let (dir, metadata) = fresh();
-    let _ = TantivyShard::open(dir.path()).expect("first open"); // create dirs
+    let (_dir, metadata, dirs) = fresh();
+    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
+    drop(startup);
 
     // Corrupt memory_text/meta.json.
-    let meta = dir.path().join("memory_text.tantivy").join("meta.json");
+    let meta = brain_index::LexicalDirs::dir(&dirs, NS, brain_index::LexicalScope::MemoryText)
+        .expect("a lexical directory")
+        .join("meta.json");
     fs::write(&meta, b"not-json").expect("corrupt meta");
 
-    let startup = TantivyShard::open(dir.path()).expect("re-open");
+    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(
         startup.memory_status,
         IndexStatus::NeedsRebuild { .. }
     ));
-    // Statements scope is still Ready.
-    assert!(matches!(startup.statements_status, IndexStatus::Ready));
+    assert!(
+        matches!(
+            startup.statements_status,
+            IndexStatus::NeedsRebuild {
+                reason: brain_index::TantivyRebuildReason::FreshDirectory
+            }
+        ),
+        "statement index was never committed to"
+    );
+    drop(startup);
 
-    let shard = recover_tantivy_on_open(dir.path(), &metadata, startup).expect("recovery");
+    let indexes = brain_ops::index::text_indexer::lexical_indexes(dirs.clone());
+    let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.initialised, 1);
+    let [rebuilt] = summary.rebuilt.as_slice() else {
+        panic!("expected one rebuilt index");
+    };
+    assert_eq!(rebuilt.report.scope, brain_index::LexicalScope::MemoryText);
+    let brain_index::TantivyRebuildReason::OpenFailed(error) = &rebuilt.reason else {
+        panic!("expected OpenFailed, got {:?}", rebuilt.reason);
+    };
+    assert_eq!(
+        reason_text(&rebuilt.reason).as_ref(),
+        format!("index could not be opened: {error}")
+    );
 
     // Re-open again — both scopes Ready.
-    drop(shard);
-    let after = TantivyShard::open(dir.path()).expect("after open");
+    let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after open");
     assert!(matches!(after.memory_status, IndexStatus::Ready));
     assert!(matches!(after.statements_status, IndexStatus::Ready));
 }
 
 #[test]
-fn recover_with_version_mismatch_rebuilds() {
-    let (dir, metadata) = fresh();
-    let _ = TantivyShard::open(dir.path()).expect("first open");
+fn recover_with_indexed_form_mismatch_rebuilds() {
+    let (_dir, metadata, dirs) = fresh();
+    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
+    drop(startup);
 
-    // Stamp a stale payload directly into meta.json (matches the
-    // version-mismatch test pattern).
-    let meta_path = dir.path().join("memory_text.tantivy").join("meta.json");
+    // A foreign indexed form requires recovery to rebuild the namespace's index.
+    let meta_path = brain_index::LexicalDirs::dir(&dirs, NS, brain_index::LexicalScope::MemoryText)
+        .expect("a lexical directory")
+        .join("meta.json");
     let raw = fs::read_to_string(&meta_path).expect("read meta");
     let mut json: serde_json::Value = serde_json::from_str(&raw).expect("parse");
     json["payload"] = serde_json::Value::String(
-        serde_json::to_string(&serde_json::json!({ "brain_schema_version": 99 })).expect("ser"),
+        serde_json::to_string(&brain_index::BrainSchemaPayload {
+            indexed_form: "different-indexed-form".to_string(),
+            lexical_language: brain_index::active_lexical_language().to_string(),
+        })
+        .expect("ser"),
     );
     fs::write(&meta_path, serde_json::to_vec_pretty(&json).expect("ser")).expect("write");
 
-    let startup = TantivyShard::open(dir.path()).expect("re-open");
+    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(
         startup.memory_status,
-        IndexStatus::NeedsRebuild { .. }
+        IndexStatus::NeedsRebuild {
+            reason: brain_index::TantivyRebuildReason::IndexedFormMismatch { .. }
+        }
     ));
 
-    let _ = recover_tantivy_on_open(dir.path(), &metadata, startup).expect("recovery");
-    let after = TantivyShard::open(dir.path()).expect("after open");
+    assert!(
+        matches!(
+            startup.statements_status,
+            IndexStatus::NeedsRebuild {
+                reason: brain_index::TantivyRebuildReason::FreshDirectory
+            }
+        ),
+        "statement index was never committed to"
+    );
+    drop(startup);
+    let indexes = brain_ops::index::text_indexer::lexical_indexes(dirs.clone());
+    let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.initialised, 1);
+    let [rebuilt] = summary.rebuilt.as_slice() else {
+        panic!("expected one rebuilt index");
+    };
+    assert_eq!(rebuilt.report.scope, brain_index::LexicalScope::MemoryText);
+    assert!(matches!(
+        rebuilt.reason,
+        brain_index::TantivyRebuildReason::IndexedFormMismatch { .. }
+    ));
+    assert_eq!(reason_text(&rebuilt.reason), "indexed form changed");
+
+    let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after open");
     assert!(matches!(after.memory_status, IndexStatus::Ready));
 }
 
 #[test]
 fn recover_rebuilds_statements_with_join() {
-    let (dir, metadata) = fresh();
+    let (_dir, metadata, dirs) = fresh();
 
     // Set up entity + predicate + statement.
     let type_id: EntityTypeId = {
         let wtxn = metadata.write_txn().expect("wtxn");
         let id = entity_type_intern(
             &wtxn,
-            brain_core::NamespaceId::SYSTEM.raw(),
+            brain_metadata::TypeScope::base(brain_core::NamespaceId::SYSTEM.raw()),
             "brain:Person",
             Vec::new(),
             0,
@@ -118,14 +229,28 @@ fn recover_rebuilds_statements_with_join() {
 
     let alice = EntityId::new();
     {
-        let entity = Entity::new_active(alice, type_id, "Alice".into(), "alice".into(), 0);
         let wtxn = metadata.write_txn().expect("wtxn");
-        entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &entity).expect("entity_put");
+        entity_put(
+            &wtxn,
+            metadata.entity_keys().expect("fixture key source"),
+            __ts(),
+            alice,
+            type_id,
+            &MentionWrite::named(
+                FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                MemoryId::from_raw(1),
+                0,
+                "Alice",
+            ),
+        )
+        .expect("entity_put");
         wtxn.commit().expect("commit");
     }
     let pred: PredicateId = {
         let wtxn = metadata.write_txn().expect("wtxn");
-        let id = predicate_intern_or_get(&wtxn, "brain", "knows", 0, 0).expect("predicate");
+        let id = predicate_intern_or_get(&wtxn, DeclScope::base("brain"), "knows", 0, 0)
+            .expect("predicate");
         wtxn.commit().expect("commit");
         id
     };
@@ -136,6 +261,9 @@ fn recover_rebuilds_statements_with_join() {
             SubjectRef::Entity(alice),
             pred,
             StatementObject::Value(StatementValue::Text("Bob".into())),
+            Polarity::Affirmed,
+            TrustTier::Asserted,
+            WriterChannel::first_party(1),
             0.7,
             EvidenceRef::default(),
             ExtractorId::from(0),
@@ -149,19 +277,25 @@ fn recover_rebuilds_statements_with_join() {
         id
     };
 
-    // Open the tantivy dirs so they exist; then corrupt the
-    // statements meta.json.
-    let _ = TantivyShard::open(dir.path()).expect("first open");
-    let stmt_meta = dir.path().join("statements.tantivy").join("meta.json");
-    fs::write(&stmt_meta, b"not-json").expect("corrupt");
-
-    let startup = TantivyShard::open(dir.path()).expect("re-open");
+    let indexes = brain_ops::index::text_indexer::lexical_indexes(dirs.clone());
+    let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    assert_eq!(summary.namespaces, 1);
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.initialised, 1);
+    let [rebuilt] = summary.rebuilt.as_slice() else {
+        panic!("expected one rebuilt index");
+    };
+    assert_eq!(rebuilt.namespace, NS);
+    assert_eq!(
+        rebuilt.report.scope,
+        brain_index::LexicalScope::StatementText
+    );
+    assert_eq!(rebuilt.report.rows_processed, 1);
     assert!(matches!(
-        startup.statements_status,
-        IndexStatus::NeedsRebuild { .. }
+        rebuilt.reason,
+        brain_index::TantivyRebuildReason::FreshDirectory
     ));
-
-    let shard = recover_tantivy_on_open(dir.path(), &metadata, startup).expect("recovery");
+    assert_eq!(reason_text(&rebuilt.reason), "index directory was missing");
 
     // Verify the rebuilt statements index has the row via the
     // public LexicalRetriever surface.
@@ -169,9 +303,10 @@ fn recover_rebuilds_statements_with_join() {
         LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
         TantivyLexicalRetriever,
     };
-    let retriever = TantivyLexicalRetriever::new(shard).expect("retriever");
+    let retriever = TantivyLexicalRetriever::new(indexes);
     let result = retriever
         .retrieve(
+            NS,
             &LexicalQuery {
                 terms: vec!["bob".into()],
                 ..Default::default()

@@ -1,5 +1,9 @@
 {
-  "answer_kind": "None",
+  "shape": 5,
+  "shape_disposition": 0,
+  "claims": [],
+  "claims_next_cursor": [],
+  "evidence_complete": true,
   "memories": [],
   "is_final": true,
   "cumulative_count": 0,
@@ -23,6 +27,7 @@
         "candidates": []
       }
     ],
+    "space_reads": [],
     "filter_chain": {
       "before": 12,
       "after_type": 12,
@@ -63,6 +68,72 @@
       "after_order": []
     },
     "total_latency_ms": 4.75,
-    "fusion": null
+    "fusion": null,
+    "assembly": {
+      "graph_only_demoted": [
+        33059591799037110662230
+      ],
+      "statement_sourced": [
+        {
+          "memory_id": 33059591799037110662230,
+          "statement_id": [
+            85,
+            85,
+            85,
+            85,
+            85,
+            85,
+            85,
+            85,
+            85,
+            85,
+            85,
+            85,
+            85,
+            85,
+            85,
+            85
+          ],
+          "fused_rank": 3,
+          "fused_score": 0.5
+        }
+      ],
+      "projector_dropped": [
+        {
+          "item": {
+            "kind": 2,
+            "id": 33059591799037110662230
+          },
+          "cause": 0
+        }
+      ],
+      "order_into_resolution": [
+        33059591799037110662230
+      ]
+    },
+    "resolution": {
+      "outcome": 0,
+      "gaps": [
+        {
+          "item": {
+            "kind": 0,
+            "id": 33059591799037110662230
+          },
+          "reason": 0
+        },
+        {
+          "item": {
+            "kind": 0,
+            "id": 33059591799037110662230
+          },
+          "reason": null
+        }
+      ]
+    },
+    "embed": {
+      "cue_latency_ms": 0.75,
+      "query_latency_ms": 0.5,
+      "query_reused_cue": false
+    }
   }
 }

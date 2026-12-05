@@ -1,7 +1,6 @@
 //! Integration tests for `brain-core`'s public API.
 //!
-//! As foundational types stabilise, these tests will grow. For now: a smoke
-//! test that the public surface is reachable and behaves sanely.
+//! A smoke test that the public surface is reachable and behaves sanely.
 
 use brain_core::{
     Edge, EdgeKind, EdgeOrigin, Error, Memory, MemoryId, MemoryKind, RequestId, Salience,
@@ -24,7 +23,7 @@ fn public_types_construct() {
 #[test]
 fn memory_id_is_routable_after_packing() {
     let id = MemoryId::pack(3, 1234, 7);
-    assert_eq!(id.shard(), 3);
+    assert_eq!(id.namespace(), brain_core::NamespaceId::from(3));
     assert_eq!(id.slot(), 1234);
     assert_eq!(id.version(), 7);
 }

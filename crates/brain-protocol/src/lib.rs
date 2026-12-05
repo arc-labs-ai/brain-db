@@ -40,7 +40,7 @@ pub mod shared;
 
 // -- Codec layer --
 pub use codec::frame::Frame;
-pub use codec::header::{Header, VERSION};
+pub use codec::header::{Header, SUPPORTED_VERSIONS, VERSION};
 pub use codec::opcode::Opcode;
 
 // -- Envelope layer --
@@ -72,6 +72,7 @@ pub use ops::admin::*;
 pub use ops::entity::*;
 pub use ops::extractor::*;
 pub use ops::graph::*;
+pub use ops::llm_credential::*;
 pub use ops::memory::*;
 pub use ops::procedural::*;
 pub use ops::query::*;

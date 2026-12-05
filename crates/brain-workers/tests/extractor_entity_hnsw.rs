@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Entity-HNSW population on the extractor apply path.
 //!
 //! The resolver's embedding tier (3b) is only reachable when the entity
@@ -15,28 +14,27 @@
 //! * a plan pass that gets rolled back contributes NO points (the index
 //!   has no removal, so a leaked point would be permanent).
 
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::ExtractorKind;
 use brain_core::{EntityId, ExtractorId, Memory as CoreMemory, MemoryId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_extractors::resolver::{EmbeddingDeps, EntityDisambiguator, EMBED_RESOLVE_THRESHOLD};
 use brain_extractors::{
     EntityMention, ExtractedItem, ExtractionContext, ExtractionFuture, ExtractionResult, Extractor,
     ExtractorRegistry, StatementMention,
 };
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{LlmClient, LlmRequest, LlmResponse};
 use brain_metadata::tables::audit::{
     resolution_outcome, ResolutionAudit, ENTITY_RESOLUTION_AUDIT_TABLE,
 };
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::SharedMetadataDb;
 use brain_workers::{ExtractorWorker, Worker, WorkerContext};
 use parking_lot::RwLock as PLRwLock;
 use redb::ReadableTable;
@@ -46,8 +44,8 @@ use std::sync::Mutex as StdMutex;
 // ---------------------------------------------------------------------------
 // Surfaces + their staged embeddings.
 //
-// Cosines mirror the ones measured on the real BGE embedder for the case
-// that motivated these tests: "billing team" vs "billing platform team"
+// Staged embeddings exercise entity resolution thresholds:
+// "billing team" vs "billing platform team"
 // sits at 0.937 (auto-alias, threshold 0.78) while "Diego's team" sits at
 // ~0.60 (below the 0.70 partial-match floor, correctly distinct).
 // "ops crew" is placed inside the ambiguous band on purpose — that is the
@@ -114,23 +112,34 @@ impl ScriptedEmbedder {
 }
 
 impl Dispatcher for ScriptedEmbedder {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        if let Some(v) = surface_vector(text) {
-            return Ok(v);
-        }
-        let mut fallbacks = self.fallbacks.lock().expect("fallback table");
-        let next = fallbacks.len();
-        Ok(*fallbacks.entry(text.to_string()).or_insert_with(|| {
-            let mut v = [0.0_f32; VECTOR_DIM];
-            v[64 + next % (VECTOR_DIM - 64)] = 1.0;
-            v
-        }))
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            if let Some(v) = surface_vector(text) {
+                return Ok(v);
+            }
+            let mut fallbacks = self.fallbacks.lock().expect("fallback table");
+            let next = fallbacks.len();
+            Ok(*fallbacks.entry(text.to_string()).or_insert_with(|| {
+                let mut v = [0.0_f32; VECTOR_DIM];
+                v[64 + next % (VECTOR_DIM - 64)] = 1.0;
+                v
+            }))
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0x5A; 16]
     }
@@ -303,7 +312,7 @@ struct Fixture {
     extractor_tx: flume::Sender<brain_ops::ExtractorEnqueue>,
     worker: ExtractorWorker,
     ctx: WorkerContext,
-    _ops: Arc<OpsContext>,
+    _ops: Rc<OpsContext>,
     _tempdir: tempfile::TempDir,
 }
 
@@ -313,7 +322,6 @@ impl Fixture {
     fn enqueue(&self, memory_id: MemoryId, text: &str) {
         use brain_core::{MemoryKind, NamespaceId, SessionId};
         use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-        use brain_metadata::tables::text::TEXTS_TABLE;
 
         let now = now_unix_nanos();
         let row = MemoryMetadata::new_active(
@@ -323,6 +331,13 @@ impl Fixture {
             SessionId(0),
             0,
             0,
+            Some(
+                brain_metadata::tables::memory::MemorySubject::new(
+                    brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                )
+                .expect("fixture subject is not the knowledge base"),
+            ),
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0u8; 16],
             1.0,
@@ -334,10 +349,17 @@ impl Fixture {
             let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
             t.insert(&memory_id.to_be_bytes(), &row).unwrap();
         }
-        {
-            let mut t = wtxn.open_table(TEXTS_TABLE).unwrap();
-            t.insert(&memory_id.to_be_bytes(), text.as_bytes()).unwrap();
-        }
+        // The row above names a subject, so its text is SEALED. Writing an
+        // unattributed payload onto a subject-named row is a refusal, not a
+        // fallback — which is exactly the property that stops the
+        // unattributed class from becoming a way to read a sealed row.
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            self.metadata.subject_keys(),
+            memory_id,
+            text.as_bytes(),
+        )
+        .unwrap();
         brain_metadata::extraction_queue_enqueue(&wtxn, memory_id, now).unwrap();
         wtxn.commit().unwrap();
         let _ = self.extractor_tx.send((memory_id, Arc::from(text)));
@@ -346,7 +368,8 @@ impl Fixture {
     /// Every live entity as `(id, canonical_name, has_stored_vector)`.
     fn live_entities(&self) -> Vec<(EntityId, String, bool)> {
         let rtxn = self.metadata.read_txn().unwrap();
-        brain_metadata::entity::ops::entity_iter_all_live_with_vectors(&rtxn)
+        let keys = self.metadata.entity_keys().expect("entity keys");
+        brain_metadata::entity::ops::entity_iter_all_live_with_vectors(&rtxn, keys)
             .unwrap()
             .into_iter()
             .map(|(id, name, vector)| (id, name, vector.is_some()))
@@ -357,11 +380,44 @@ impl Fixture {
         self.entity_hnsw.read().len()
     }
 
-    /// Every per-mention resolution audit row, in no particular order.
-    fn resolution_audit_rows(&self) -> Vec<ResolutionAudit> {
+    /// Every per-mention resolution audit row, in no particular order, with
+    /// its sealed surface opened through the store's keys — the only way a
+    /// surface can be read back.
+    fn resolution_audit_rows(&self) -> Vec<AuditRow> {
+        let keys = self.metadata.entity_keys().unwrap();
         let rtxn = self.metadata.read_txn().unwrap();
         let t = rtxn.open_table(ENTITY_RESOLUTION_AUDIT_TABLE).unwrap();
-        t.iter().unwrap().map(|r| r.unwrap().1.value()).collect()
+        t.iter()
+            .unwrap()
+            .map(|r| {
+                let (k, v) = r.unwrap();
+                let (namespace_id, space_id_bytes, _) = k.value();
+                let row = v.value();
+                let scope = brain_metadata::RowScope::from_bytes(namespace_id, space_id_bytes);
+                let candidate_name = row
+                    .open_candidate(keys, scope)
+                    .expect("the writing subject's key is live")
+                    .map(|name| name.to_string());
+                AuditRow {
+                    row,
+                    candidate_name,
+                }
+            })
+            .collect()
+    }
+}
+
+/// A resolution audit row with its surface opened.
+#[derive(Debug)]
+struct AuditRow {
+    row: ResolutionAudit,
+    candidate_name: Option<String>,
+}
+
+impl std::ops::Deref for AuditRow {
+    type Target = ResolutionAudit;
+    fn deref(&self) -> &ResolutionAudit {
+        &self.row
     }
 }
 
@@ -380,20 +436,15 @@ fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
 
 fn build_fixture_full(embedder: Arc<dyn Dispatcher>, extractor: Arc<dyn Extractor>) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let metadata: SharedMetadataDb =
-        Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
-        embedder.clone(),
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
-    );
+
+    let fx = brain_workers::test_support::shard_fixture(tempdir.path(), embedder.clone());
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let executor = fx.executor;
 
     let mut registry = ExtractorRegistry::new();
     registry.register(extractor);
-    let ops = Arc::new(
+    let ops = Rc::new(
         brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
             .with_extractor_registry(registry),
     );
@@ -408,10 +459,9 @@ fn build_fixture_full(embedder: Arc<dyn Dispatcher>, extractor: Arc<dyn Extracto
             embedder,
             embed_threshold: EMBED_RESOLVE_THRESHOLD,
         })
-        .with_entity_disambiguator(Arc::new(EntityDisambiguator::new(
-            Arc::new(AlwaysYesLlm) as Arc<dyn LlmClient>,
-            "fake-disambiguator",
-        )));
+        .with_entity_disambiguator(Arc::new(EntityDisambiguator::new(Arc::new(
+            brain_llm::FixedResolver::new(Arc::new(AlwaysYesLlm) as Arc<dyn LlmClient>),
+        ))));
 
     let ctx = WorkerContext {
         ops: ops.clone(),
@@ -459,27 +509,29 @@ async fn encode(fixture: &Fixture, slot: u64, text: &str) {
 /// partial-match can only come FROM the index.
 #[tokio::test(flavor = "current_thread")]
 async fn extraction_populates_the_entity_hnsw() {
-    let fixture = build_fixture();
-    assert_eq!(fixture.hnsw_len(), 0, "index starts empty");
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
+        assert_eq!(fixture.hnsw_len(), 0, "index starts empty");
 
-    encode(&fixture, 1, "the billing team owns invoicing").await;
+        encode(&fixture, 1, "the billing team owns invoicing").await;
 
-    let entities = fixture.live_entities();
-    assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
-    assert_eq!(
-        fixture.hnsw_len(),
-        1,
-        "the committed pass must publish its entity vector into the HNSW",
-    );
-    let (id, _, has_vector) = &entities[0];
-    assert!(
-        fixture.entity_hnsw.read().contains(*id),
-        "the minted entity is the point that landed",
-    );
-    assert!(
-        has_vector,
-        "the durable vector row must land too, so the boot rebuild can restore the index",
-    );
+        let entities = fixture.live_entities();
+        assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
+        assert_eq!(
+            fixture.hnsw_len(),
+            1,
+            "the committed pass must publish its entity vector into the HNSW",
+        );
+        let (id, _, has_vector) = &entities[0];
+        assert!(
+            fixture.entity_hnsw.read().contains(*id),
+            "the minted entity is the point that landed",
+        );
+        assert!(
+            has_vector,
+            "the durable vector row must land too, so the boot rebuild can restore the index",
+        );
+    });
 }
 
 /// Two surfaces whose cosine clears the threshold (0.937 vs 0.78), each
@@ -487,24 +539,26 @@ async fn extraction_populates_the_entity_hnsw() {
 /// the first memory's entity reached the index.
 #[tokio::test(flavor = "current_thread")]
 async fn paraphrase_above_threshold_folds_onto_the_existing_entity() {
-    let fixture = build_fixture();
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
 
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    encode(
-        &fixture,
-        2,
-        "the billing platform team shipped the migration",
-    )
-    .await;
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        encode(
+            &fixture,
+            2,
+            "the billing platform team shipped the migration",
+        )
+        .await;
 
-    let entities = fixture.live_entities();
-    assert_eq!(
-        entities.len(),
-        1,
-        "the paraphrase must alias onto the first entity, not mint a second: {entities:?}",
-    );
-    assert_eq!(entities[0].1, BILLING_TEAM, "first surface stays canonical");
-    assert_eq!(fixture.hnsw_len(), 1, "an alias adds no point");
+        let entities = fixture.live_entities();
+        assert_eq!(
+            entities.len(),
+            1,
+            "the paraphrase must alias onto the first entity, not mint a second: {entities:?}",
+        );
+        assert_eq!(entities[0].1, BILLING_TEAM, "first surface stays canonical");
+        assert_eq!(fixture.hnsw_len(), 1, "an alias adds no point");
+    });
 }
 
 /// The over-merge guard: a surface below the partial-match floor (~0.60
@@ -512,19 +566,21 @@ async fn paraphrase_above_threshold_folds_onto_the_existing_entity() {
 /// may pull genuinely distinct teams together.
 #[tokio::test(flavor = "current_thread")]
 async fn below_floor_surface_stays_a_separate_entity() {
-    let fixture = build_fixture();
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
 
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    encode(&fixture, 2, "Diego's team reviewed the rollout").await;
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        encode(&fixture, 2, "Diego's team reviewed the rollout").await;
 
-    let mut names: Vec<String> = fixture.live_entities().into_iter().map(|e| e.1).collect();
-    names.sort();
-    assert_eq!(
-        names,
-        vec![DIEGOS_TEAM.to_string(), BILLING_TEAM.to_string()],
-        "a below-floor surface must stay distinct",
-    );
-    assert_eq!(fixture.hnsw_len(), 2, "both entities are indexed");
+        let mut names: Vec<String> = fixture.live_entities().into_iter().map(|e| e.1).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![DIEGOS_TEAM.to_string(), BILLING_TEAM.to_string()],
+            "a below-floor surface must stay distinct",
+        );
+        assert_eq!(fixture.hnsw_len(), 2, "both entities are indexed");
+    });
 }
 
 /// A memory that lands a candidate in the ambiguous band makes the
@@ -533,86 +589,36 @@ async fn below_floor_surface_stays_a_separate_entity() {
 /// point, must have kept none of them. One point per live entity, exactly.
 #[tokio::test(flavor = "current_thread")]
 async fn rolled_back_plan_pass_leaves_no_ghost_points() {
-    let fixture = build_fixture();
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
 
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    assert_eq!(fixture.hnsw_len(), 1);
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        assert_eq!(fixture.hnsw_len(), 1);
 
-    // "ops crew" sits at cosine 0.73 against "billing team" — inside the
-    // ambiguous band, so the plan pass defers to the LLM and is rolled
-    // back. "Diego's team" rides along and IS minted, twice: once in the
-    // discarded plan pass, once in the replay that commits.
-    encode(
-        &fixture,
-        2,
-        "the ops crew paged Diego's team about the incident",
-    )
-    .await;
-
-    let entities = fixture.live_entities();
-    assert_eq!(
-        fixture.hnsw_len(),
-        entities.len(),
-        "one HNSW point per live entity — a rolled-back pass must contribute none: {entities:?}",
-    );
-    for (id, name, _) in &entities {
-        assert!(
-            fixture.entity_hnsw.read().contains(*id),
-            "live entity {name} missing from the index",
-        );
-    }
-}
-
-/// The same three surfaces driven through the REAL BGE-small embedder
-/// instead of the scripted table — the check that the fixture cosines
-/// above still describe the model actually shipped. Ignored by default
-/// because it needs the model on disk; run with
-/// `--ignored` once `~/.local/share/brain/models/bge-small-en-v1.5`
-/// (or `BRAIN_EMBED_MODEL_DIR`) is populated.
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires the BGE-small model directory on disk"]
-async fn real_embeddings_merge_the_paraphrase_and_keep_the_distinct_team() {
-    use brain_embed::{CpuDispatcher, EmbedderConfig, ModelHandle};
-
-    let model_dir = std::env::var("BRAIN_EMBED_MODEL_DIR").unwrap_or_else(|_| {
-        format!(
-            "{}/.local/share/brain/models/bge-small-en-v1.5",
-            std::env::var("HOME").unwrap_or_default()
+        // "ops crew" sits at cosine 0.73 against "billing team" — inside the
+        // ambiguous band, so the plan pass defers to the LLM and is rolled
+        // back. "Diego's team" rides along and IS minted, twice: once in the
+        // discarded plan pass, once in the replay that commits.
+        encode(
+            &fixture,
+            2,
+            "the ops crew paged Diego's team about the incident",
         )
+        .await;
+
+        let entities = fixture.live_entities();
+        assert_eq!(
+            fixture.hnsw_len(),
+            entities.len(),
+            "one HNSW point per live entity — a rolled-back pass must contribute none: {entities:?}",
+        );
+        for (id, name, _) in &entities {
+            assert!(
+                fixture.entity_hnsw.read().contains(*id),
+                "live entity {name} missing from the index",
+            );
+        }
     });
-    let model = ModelHandle::load(&EmbedderConfig::new(model_dir.into())).expect("load BGE-small");
-    let embedder: Arc<dyn Dispatcher> = Arc::new(CpuDispatcher::new(model));
-
-    // Report the real cosines the resolver will see, so a model swap that
-    // moves them shows up in the test output rather than as a silent
-    // behaviour change.
-    let cos = |a: &str, b: &str| {
-        let (va, vb) = (embedder.embed(a).unwrap(), embedder.embed(b).unwrap());
-        va.iter().zip(vb.iter()).map(|(x, y)| x * y).sum::<f32>()
-    };
-    println!(
-        "cosines: platform={:.3} diego={:.3} (threshold {EMBED_RESOLVE_THRESHOLD})",
-        cos(BILLING_TEAM, BILLING_PLATFORM_TEAM),
-        cos(BILLING_TEAM, DIEGOS_TEAM),
-    );
-
-    let fixture = build_fixture_with_embedder(embedder);
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    encode(
-        &fixture,
-        2,
-        "the billing platform team shipped the migration",
-    )
-    .await;
-    encode(&fixture, 3, "Diego's team reviewed the rollout").await;
-
-    let mut names: Vec<String> = fixture.live_entities().into_iter().map(|e| e.1).collect();
-    names.sort();
-    assert_eq!(
-        names,
-        vec![DIEGOS_TEAM.to_string(), BILLING_TEAM.to_string()],
-        "real embeddings: the paraphrase folds in, the distinct team does not",
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -625,24 +631,26 @@ async fn real_embeddings_merge_the_paraphrase_and_keep_the_distinct_team() {
 /// carrying the surface, the new entity's id, and full (1.0) confidence.
 #[tokio::test(flavor = "current_thread")]
 async fn created_mention_writes_a_resolution_audit_row() {
-    let fixture = build_fixture();
-    encode(&fixture, 1, "the billing team owns invoicing").await;
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
+        encode(&fixture, 1, "the billing team owns invoicing").await;
 
-    let entities = fixture.live_entities();
-    assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
-    let minted = entities[0].0;
+        let entities = fixture.live_entities();
+        assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
+        let minted = entities[0].0;
 
-    let rows = fixture.resolution_audit_rows();
-    assert_eq!(rows.len(), 1, "exactly one resolution row: {rows:?}");
-    let row = &rows[0];
-    assert_eq!(row.candidate_name, BILLING_TEAM);
-    assert_eq!(row.outcome, resolution_outcome::CREATED);
-    assert_eq!(row.resolved_entity(), Some(minted));
-    assert!(
-        (row.confidence - 1.0).abs() < f32::EPSILON,
-        "a created entity resolves at full confidence: {}",
-        row.confidence,
-    );
+        let rows = fixture.resolution_audit_rows();
+        assert_eq!(rows.len(), 1, "exactly one resolution row: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.candidate_name.as_deref(), Some(BILLING_TEAM));
+        assert_eq!(row.outcome, resolution_outcome::CREATED);
+        assert_eq!(row.resolved_entity(), Some(minted));
+        assert!(
+            (row.confidence - 1.0).abs() < f32::EPSILON,
+            "a created entity resolves at full confidence: {}",
+            row.confidence,
+        );
+    });
 }
 
 /// Re-resolving the same surface in a later memory hits the exact tier and
@@ -650,25 +658,27 @@ async fn created_mention_writes_a_resolution_audit_row() {
 /// first. Both rows point at the same entity.
 #[tokio::test(flavor = "current_thread")]
 async fn exact_reresolution_appends_a_row_preserving_history() {
-    let fixture = build_fixture();
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    encode(&fixture, 2, "the billing team fixed a bug").await;
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        encode(&fixture, 2, "the billing team fixed a bug").await;
 
-    let entities = fixture.live_entities();
-    assert_eq!(entities.len(), 1, "still one entity: {entities:?}");
-    let entity = entities[0].0;
+        let entities = fixture.live_entities();
+        assert_eq!(entities.len(), 1, "still one entity: {entities:?}");
+        let entity = entities[0].0;
 
-    let mut rows = fixture.resolution_audit_rows();
-    assert_eq!(rows.len(), 2, "two resolutions, two rows: {rows:?}");
-    for r in &rows {
-        assert_eq!(r.candidate_name, BILLING_TEAM);
-        assert_eq!(r.resolved_entity(), Some(entity));
-    }
-    // Order is audit-id (time) ordered on insert; sort by outcome to assert
-    // the pair {CREATED, TIER_1_EXACT} regardless of iteration order.
-    rows.sort_by_key(|r| r.outcome);
-    assert_eq!(rows[0].outcome, resolution_outcome::TIER_1_EXACT);
-    assert_eq!(rows[1].outcome, resolution_outcome::CREATED);
+        let mut rows = fixture.resolution_audit_rows();
+        assert_eq!(rows.len(), 2, "two resolutions, two rows: {rows:?}");
+        for r in &rows {
+            assert_eq!(r.candidate_name.as_deref(), Some(BILLING_TEAM));
+            assert_eq!(r.resolved_entity(), Some(entity));
+        }
+        // Order is audit-id (time) ordered on insert; sort by outcome to assert
+        // the pair {CREATED, TIER_1_EXACT} regardless of iteration order.
+        rows.sort_by_key(|r| r.outcome);
+        assert_eq!(rows[0].outcome, resolution_outcome::TIER_1_EXACT);
+        assert_eq!(rows[1].outcome, resolution_outcome::CREATED);
+    });
 }
 
 /// A paraphrase that clears the cosine threshold is confirmed by the wired
@@ -677,40 +687,45 @@ async fn exact_reresolution_appends_a_row_preserving_history() {
 /// real match score is threaded through to the audit rather than defaulted.
 #[tokio::test(flavor = "current_thread")]
 async fn paraphrase_logs_disambiguated_outcome_with_real_confidence() {
-    let fixture = build_fixture();
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    encode(
-        &fixture,
-        2,
-        "the billing platform team shipped the migration",
-    )
-    .await;
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture();
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        encode(
+            &fixture,
+            2,
+            "the billing platform team shipped the migration",
+        )
+        .await;
 
-    let entities = fixture.live_entities();
-    assert_eq!(entities.len(), 1, "paraphrase folds in: {entities:?}");
-    let entity = entities[0].0;
+        let entities = fixture.live_entities();
+        assert_eq!(entities.len(), 1, "paraphrase folds in: {entities:?}");
+        let entity = entities[0].0;
 
-    let rows = fixture.resolution_audit_rows();
-    assert_eq!(rows.len(), 2, "two resolutions, two rows: {rows:?}");
+        let rows = fixture.resolution_audit_rows();
+        assert_eq!(rows.len(), 2, "two resolutions, two rows: {rows:?}");
 
-    let created = rows
-        .iter()
-        .find(|r| r.outcome == resolution_outcome::CREATED)
-        .expect("the first surface mints an entity");
-    assert_eq!(created.candidate_name, BILLING_TEAM);
-    assert_eq!(created.resolved_entity(), Some(entity));
+        let created = rows
+            .iter()
+            .find(|r| r.outcome == resolution_outcome::CREATED)
+            .expect("the first surface mints an entity");
+        assert_eq!(created.candidate_name.as_deref(), Some(BILLING_TEAM));
+        assert_eq!(created.resolved_entity(), Some(entity));
 
-    let folded = rows
-        .iter()
-        .find(|r| r.outcome == resolution_outcome::TIER_4_LLM)
-        .expect("the paraphrase is confirmed by the disambiguator");
-    assert_eq!(folded.candidate_name, BILLING_PLATFORM_TEAM);
-    assert_eq!(folded.resolved_entity(), Some(entity));
-    assert!(
-        (folded.confidence - 0.95).abs() < 1e-4,
-        "the disambiguator's confidence is threaded through: {}",
-        folded.confidence,
-    );
+        let folded = rows
+            .iter()
+            .find(|r| r.outcome == resolution_outcome::TIER_4_LLM)
+            .expect("the paraphrase is confirmed by the disambiguator");
+        assert_eq!(
+            folded.candidate_name.as_deref(),
+            Some(BILLING_PLATFORM_TEAM)
+        );
+        assert_eq!(folded.resolved_entity(), Some(entity));
+        assert!(
+            (folded.confidence - 0.95).abs() < 1e-4,
+            "the disambiguator's confidence is threaded through: {}",
+            folded.confidence,
+        );
+    });
 }
 
 /// A statement subject that binds to an existing entity of a DIFFERENT type by
@@ -722,58 +737,61 @@ async fn paraphrase_logs_disambiguated_outcome_with_real_confidence() {
 /// and the cache-hit path stays silent.
 #[tokio::test(flavor = "current_thread")]
 async fn cross_type_exact_reuse_writes_one_tier1_row() {
-    let fixture = build_fixture_full(
-        Arc::new(ScriptedEmbedder::new()),
-        Arc::new(CrossTypeReuseStub {
-            id: ExtractorId::from(4343),
-        }),
-    );
+    glommio::LocalExecutor::default().run(async {
+        let fixture = build_fixture_full(
+            Arc::new(ScriptedEmbedder::new()),
+            Arc::new(CrossTypeReuseStub {
+                id: ExtractorId::from(4343),
+            }),
+        );
 
-    // Memory 1 mints "billing team" as an Organization entity (one CREATED row).
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    let entities = fixture.live_entities();
-    assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
-    let reused = entities[0].0;
+        // Memory 1 mints "billing team" as an Organization entity (one CREATED row).
+        encode(&fixture, 1, "the billing team owns invoicing").await;
+        let entities = fixture.live_entities();
+        assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
+        let reused = entities[0].0;
 
-    // Memory 2 asserts two statements whose subject is that same surface,
-    // without re-filing it as an entity mention — the cross-type reuse shape.
-    encode(&fixture, 2, "STMT about the roster").await;
+        // Memory 2 asserts two statements whose subject is that same surface,
+        // without re-filing it as an entity mention — the cross-type reuse shape.
+        encode(&fixture, 2, "STMT about the roster").await;
 
-    // The subject reused the existing entity rather than minting a second one.
-    assert_eq!(
-        fixture.live_entities().len(),
-        1,
-        "the statement subject reused the entity, minting none",
-    );
+        // The subject reused the existing entity rather than minting a second one.
+        assert_eq!(
+            fixture.live_entities().len(),
+            1,
+            "the statement subject reused the entity, minting none",
+        );
 
-    let rows = fixture.resolution_audit_rows();
-    // Exactly one TIER_1_EXACT row for the reused subject: the first statement
-    // logs the cross-type reuse; the second hits the entity_map cache and logs
-    // nothing (no double-log).
-    let reuse_rows: Vec<_> = rows
-        .iter()
-        .filter(|r| {
-            r.candidate_name == BILLING_TEAM && r.outcome == resolution_outcome::TIER_1_EXACT
-        })
-        .collect();
-    assert_eq!(
-        reuse_rows.len(),
-        1,
-        "cross-type reuse logs exactly one TIER_1_EXACT row: {rows:?}",
-    );
-    let row = reuse_rows[0];
-    assert_eq!(
-        row.resolved_entity(),
-        Some(reused),
-        "the reuse row points at the pre-existing entity",
-    );
-    assert!(
-        (row.confidence - 1.0).abs() < f32::EPSILON,
-        "a deterministic exact match resolves at full confidence: {}",
-        row.confidence,
-    );
+        let rows = fixture.resolution_audit_rows();
+        // Exactly one TIER_1_EXACT row for the reused subject: the first statement
+        // logs the cross-type reuse; the second hits the entity_map cache and logs
+        // nothing (no double-log).
+        let reuse_rows: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                r.candidate_name.as_deref() == Some(BILLING_TEAM)
+                    && r.outcome == resolution_outcome::TIER_1_EXACT
+            })
+            .collect();
+        assert_eq!(
+            reuse_rows.len(),
+            1,
+            "cross-type reuse logs exactly one TIER_1_EXACT row: {rows:?}",
+        );
+        let row = reuse_rows[0];
+        assert_eq!(
+            row.resolved_entity(),
+            Some(reused),
+            "the reuse row points at the pre-existing entity",
+        );
+        assert!(
+            (row.confidence - 1.0).abs() < f32::EPSILON,
+            "a deterministic exact match resolves at full confidence: {}",
+            row.confidence,
+        );
 
-    // Only the mint (CREATED) and the single reuse (TIER_1_EXACT) — no cache-hit
-    // or self-routing path contributed a row.
-    assert_eq!(rows.len(), 2, "one mint + one reuse only: {rows:?}");
+        // Only the mint (CREATED) and the single reuse (TIER_1_EXACT) — no cache-hit
+        // or self-routing path contributed a row.
+        assert_eq!(rows.len(), 2, "one mint + one reuse only: {rows:?}");
+    });
 }

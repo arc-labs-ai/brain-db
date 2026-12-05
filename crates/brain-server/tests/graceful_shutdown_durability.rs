@@ -31,38 +31,13 @@ use brain_protocol::envelope::request::{
     EncodeRequest, MemoryInspectRequest, RecallRequest, RequestBody,
 };
 use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::shared::enums::ErrorCategoryWire;
 use brain_protocol::Frame;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
@@ -202,6 +177,12 @@ async fn recall_ids(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u1
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::Recall(req)).await;
     assert_eq!(
@@ -224,13 +205,18 @@ async fn recall_ids(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u1
 /// do with whether the bytes are on disk.
 async fn inspect_found(client: &mut TcpStream, stream_id: u32, memory_id: u128) -> bool {
     let req = MemoryInspectRequest {
-        memory_id: memory_id.to_be_bytes(),
+        memory_id,
         act_as: None,
     };
     let (_opcode, body) = round_trip(client, stream_id, RequestBody::MemoryInspect(req)).await;
     match body {
-        ResponseBody::MemoryInspect(r) => r.found,
-        other => panic!("expected MEMORY_INSPECT_RESP, got {other:?}"),
+        // Present. A durable memory answers with its bundle.
+        ResponseBody::MemoryInspect(_) => true,
+        // Absent. `MEMORY_INSPECT` reports a missing memory with the
+        // `NotFound` category now, like every sibling read, rather than a
+        // success carrying `found: false`.
+        ResponseBody::Error(e) if e.category == ErrorCategoryWire::NotFound as u8 => false,
+        other => panic!("expected MEMORY_INSPECT_RESP or a NotFound error, got {other:?}"),
     }
 }
 
@@ -340,9 +326,10 @@ async fn acknowledged_writes_survive_graceful_shutdown_and_restart() {
 
         // Then searchability, which is a different property with a different
         // failure mode. The lexical index is repopulated asynchronously after
-        // restart, so this is a latency assertion — and it used to be the ONLY
-        // assertion, reporting "DATA LOSS" whenever a loaded machine took
-        // longer than its budget. The whole 6491-test suite reproduced that.
+        // restart, so this is a latency assertion, and it must not be the ONLY
+        // assertion: on its own it reports "DATA LOSS" whenever a loaded
+        // machine takes longer than its budget, and the whole 6491-test suite
+        // running alongside is load enough to do that.
         // Crying wolf on the flagship durability criterion is worse than not
         // checking it: people learn to ignore the failure, and a real
         // regression then hides in the noise.
@@ -417,11 +404,16 @@ async fn graceful_shutdown_with_no_writes_restarts_clean() {
 /// cell with `borrow_mut()`. If the drain task can be parked mid-append when
 /// `borrow_mut()` runs, the cell double-borrows and panics — aborting the
 /// shard thread mid-shutdown and skipping the WAL/arena flush. By pipelining
-/// many encodes and reading back only the first few acks before stopping, the
-/// drain task is maximally likely to be in-flight at `stop()`. A clean
-/// `stop()` (no panic, no hang) plus recovery of every acknowledged id proves
-/// the shutdown ordering cancels the drain task before reclaiming the WAL and
-/// still flushes.
+/// many encodes and reading back only the head of the response stream before
+/// stopping, the drain task is maximally likely to be in-flight at `stop()`. A
+/// clean `stop()` (no panic, no hang) plus recovery of every acknowledged id
+/// proves the shutdown ordering cancels the drain task before reclaiming the
+/// WAL and still flushes.
+///
+/// The durability claim is over the writes the server ACKNOWLEDGED. A burst of
+/// sixteen is admission-controlled, so a loaded box may refuse some of them;
+/// a refusal carries no durability claim and is not a failure, while any other
+/// error on the write path is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
     let dir = TempDir::new().expect("tmp");
@@ -432,7 +424,8 @@ async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
     const BURST: u32 = 16;
     const ACKED_BEFORE_STOP: u32 = 4;
 
-    let mut durable_ids = Vec::new();
+    // Each acknowledged write, paired with the burst index that produced it.
+    let mut durable_ids: Vec<(u32, u128)> = Vec::new();
     {
         let server = start_in(dir.path(), 1).await;
         let mut client = TcpStream::connect(server.data_plane_addr)
@@ -470,23 +463,62 @@ async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
             .await;
         }
 
-        // Read only the first few acks: those are fsynced-durable by contract.
-        for _ in 0..ACKED_BEFORE_STOP {
+        // Read the head of the response stream and keep the ACKNOWLEDGED
+        // writes: an ack is fsynced-durable by contract, and the durability
+        // claim is about what the server acknowledged, never about how many
+        // frames arrived. WHICH of the sixteen ack first is not fixed — a
+        // shard processes the streams on one connection concurrently, so
+        // responses arrive in completion order, not send order. `stream_id` is
+        // what pairs a response with its request (every SDK demuxes on it for
+        // the same reason), so recover the burst index from the header rather
+        // than from arrival position.
+        //
+        // A burst of sixteen concurrent writes is admission-controlled, so the
+        // engine may REFUSE one rather than ack it when the box is loaded (a
+        // 4-way test sweep saturates it). A refusal is not an acknowledgement
+        // and carries no durability claim, so it is counted and skipped rather
+        // than failing the test — but only for the two categories that mean
+        // "too busy". Any other error is a genuine fault on the write path and
+        // still fails here, with its code and message. Reading a BUDGET of
+        // frames rather than a fixed count of acks keeps the unread tail in
+        // flight through the drain task at `stop()`, which is the race this
+        // test exists to catch.
+        const ACK_READ_BUDGET: u32 = BURST / 2;
+        let mut refusals: Vec<(u8, u16, String)> = Vec::new();
+        let mut frames_read = 0u32;
+        while durable_ids.len() < ACKED_BEFORE_STOP as usize && frames_read < ACK_READ_BUDGET {
             let resp = read_one_frame(&mut client).await;
-            assert_eq!(
-                resp.header.opcode_u16(),
-                Opcode::EncodeResp.as_u16(),
-                "burst encode must ack with EncodeResp"
+            frames_read += 1;
+            let stream_id = resp.header.stream_id_u32();
+            assert!(
+                stream_id % 2 == 1 && stream_id < 1 + BURST * 2,
+                "response carried stream_id {stream_id}, which is not one of \
+                 the {BURST} client streams this burst opened"
             );
-            if let ResponseBody::Encode(r) = ResponseBody::decode(
-                Opcode::from_u16(resp.header.opcode_u16()).expect("known opcode"),
-                &resp.payload,
-            )
-            .expect("decode resp")
-            {
-                durable_ids.push(r.memory_id);
+            let opcode = Opcode::from_u16(resp.header.opcode_u16()).expect("known opcode");
+            let body = ResponseBody::decode(opcode, &resp.payload).expect("decode resp");
+            match body {
+                ResponseBody::Encode(r) => {
+                    durable_ids.push(((stream_id - 1) / 2, r.memory_id));
+                }
+                ResponseBody::Error(e)
+                    if e.category == ErrorCategoryWire::ResourceExhausted as u8
+                        || e.category == ErrorCategoryWire::Unavailable as u8 =>
+                {
+                    refusals.push((e.category, e.code, e.message.clone()));
+                }
+                other => panic!(
+                    "burst encode on stream {stream_id} must ack with EncodeResp or be \
+                     refused as busy (ResourceExhausted / Unavailable); got {other:?}"
+                ),
             }
         }
+        assert!(
+            !durable_ids.is_empty(),
+            "the engine acknowledged none of the first {ACK_READ_BUDGET} responses in a \
+             {BURST}-write burst, so this test proves nothing about durability; \
+             refusals seen: {refusals:?}"
+        );
         drop(client);
 
         // Stop immediately — the unread tail is still draining. This must
@@ -494,10 +526,10 @@ async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
         server.stop().await;
     }
 
-    assert_eq!(
-        durable_ids.len(),
-        ACKED_BEFORE_STOP as usize,
-        "expected {ACKED_BEFORE_STOP} acknowledged writes before shutdown"
+    assert!(
+        durable_ids.len() <= ACKED_BEFORE_STOP as usize,
+        "collected more acks than the loop's quota: {}",
+        durable_ids.len()
     );
 
     // Restart on the same dir; every acknowledged write must be recoverable —
@@ -514,13 +546,14 @@ async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
         )
         .await;
 
-        for (i, id) in durable_ids.iter().enumerate() {
-            let cue = format!("burst drain memory number {i} sentinel zebra{i}");
-            let got = recall_ids_until_contains(&mut client, 1 + (i as u32) * 2, &cue, *id).await;
+        for (slot, &(index, id)) in durable_ids.iter().enumerate() {
+            let cue = format!("burst drain memory number {index} sentinel zebra{index}");
+            let got = recall_ids_until_contains(&mut client, 1 + (slot as u32) * 2, &cue, id).await;
             assert!(
-                got.contains(id),
-                "DATA LOSS: acknowledged burst write {id} was not recoverable after \
-                 graceful shutdown; recall for \"{cue}\" returned {got:?}"
+                got.contains(&id),
+                "DATA LOSS: acknowledged burst write {id} (client stream {}) was not \
+                 recoverable after graceful shutdown; recall for \"{cue}\" returned {got:?}",
+                1 + index * 2
             );
         }
         drop(client);

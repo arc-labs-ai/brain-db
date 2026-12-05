@@ -1,20 +1,23 @@
 //! LINK / UNLINK handlers — submit Link / Unlink phases through the
 //! unified writer; in-TXN ops buffer for later commit.
 
+use crate::clock::now_unix_nanos;
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef, RequestId};
 use brain_planner::{LinkOp, UnlinkOp, WriterError};
 use brain_protocol::envelope::request::{EdgeKindWire, LinkRequest, UnlinkRequest};
 use brain_protocol::envelope::response::{LinkResponse, UnlinkResponse};
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::writer_handle::real_writer_handle;
 use crate::state::idempotency::{hash_link_request, hash_unlink_request};
 use crate::txn::{BufferedLink, BufferedReplay, BufferedUnlink};
 use crate::write::{Phase, PhaseAck, Write, WriteId};
-use crate::writer::RealWriterHandle;
 
 pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkResponse, OpError> {
     validate_weight(req.weight, EdgeKind::from(req.kind))?;
+    validate_distinct_endpoints("LINK", req.source, req.target)?;
 
     if let Some(txn_id) = req.txn_id {
         return handle_link_in_txn(req, txn_id, ctx).await;
@@ -24,7 +27,7 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
     let target = MemoryId::from(req.target);
     let kind = EdgeKind::from(req.kind);
 
-    let real_writer = downcast_writer(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_link_request(&LinkOp {
@@ -54,7 +57,7 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
             });
         }
         crate::writer::submit::CacheLookup::Conflict => {
-            return Err(map_writer_err_for_link(WriterError::Conflict(
+            return Err(map_writer_err(WriterError::Conflict(
                 "link request_id replay with different params".into(),
             )));
         }
@@ -89,12 +92,10 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
         created_at_unix_nanos: created_at,
     };
-    let write =
-        Write::single(write_id, ctx.executor.caller_space, phase).with_request_hash(request_hash);
-    let ack = real_writer
-        .submit(write)
-        .await
-        .map_err(map_writer_err_for_link)?;
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(request_hash);
+    let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
 
     // Project the single PhaseAck back into the wire shape.
     debug_assert!(matches!(ack.single_phase(), PhaseAck::Linked));
@@ -118,7 +119,7 @@ fn peek_link_state(
     target: MemoryId,
     kind: EdgeKind,
 ) -> Result<(bool, bool, bool), OpError> {
-    let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
     let mem_t = rtxn
@@ -131,18 +132,15 @@ fn peek_link_state(
     // NotFound-shaped leniency as a genuinely missing id (no create, no
     // existence oracle over foreign ids). Mirrors the read paths; the apply
     // layer re-checks inside the write txn as the authoritative guard.
-    let caller_ns = ctx.executor.caller_namespace.raw();
-    let caller_space: [u8; 16] = ctx.executor.caller_space.into();
+    let caller =
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
     let owned = |id: MemoryId| -> bool {
         mem_t
             .get(id.to_be_bytes())
             .ok()
             .flatten()
-            .map(|g| {
-                let m = g.value();
-                m.namespace_id == caller_ns && m.space_id_bytes == caller_space
-            })
-            .unwrap_or(false)
+            .map(|g| g.value())
+            .is_some_and(|m| caller.owns(m.namespace_id, m.space_id_bytes))
     };
     let src_exists = owned(source);
     let tgt_exists = owned(target);
@@ -165,31 +163,12 @@ fn peek_link_state(
     Ok((src_exists, tgt_exists, already_existed))
 }
 
-/// Downcast `ctx.executor.writer` to the concrete [`RealWriterHandle`]
-/// so we can call its `submit(Write)` method. Wire handlers that
-/// migrate to the unified path go through this helper.
-fn downcast_writer(ctx: &OpsContext) -> Result<&RealWriterHandle, OpError> {
-    downcast_writer_pub(ctx)
-}
-
-/// pub(crate) version of [`downcast_writer`] for other handler
-/// modules to use as they migrate to submit(Write).
-pub(crate) fn downcast_writer_pub(ctx: &OpsContext) -> Result<&RealWriterHandle, OpError> {
-    ctx.executor
-        .writer
-        .as_any()
-        .downcast_ref::<RealWriterHandle>()
-        .ok_or_else(|| OpError::Internal("unified path requires RealWriterHandle".into()))
-}
-
-fn now_unix_nanos() -> u64 {
-    crate::clock::now_unix_nanos()
-}
-
 pub async fn handle_unlink(
     req: UnlinkRequest,
     ctx: &OpsContext,
 ) -> Result<UnlinkResponse, OpError> {
+    validate_distinct_endpoints("UNLINK", req.source, req.target)?;
+
     if let Some(txn_id) = req.txn_id {
         return handle_unlink_in_txn(req, txn_id, ctx).await;
     }
@@ -197,7 +176,7 @@ pub async fn handle_unlink(
     let target = MemoryId::from(req.target);
     let kind = EdgeKind::from(req.kind);
 
-    let real_writer = downcast_writer(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_unlink_request(&UnlinkOp {
@@ -223,7 +202,7 @@ pub async fn handle_unlink(
             });
         }
         crate::writer::submit::CacheLookup::Conflict => {
-            return Err(map_writer_err_for_unlink(WriterError::Conflict(
+            return Err(map_writer_err(WriterError::Conflict(
                 "unlink request_id replay with different params".into(),
             )));
         }
@@ -232,8 +211,12 @@ pub async fn handle_unlink(
 
     // Peek the edge to compute `removed`: the wire response needs to
     // distinguish a real delete from a no-op, and apply_unlink doesn't
-    // surface it on its phase ack.
-    let removed = peek_edge_exists(ctx, source, target, kind)?;
+    // surface it on its phase ack. The peek is scoped the way the apply
+    // guard is, so an edge the caller does not own reports `removed: false`
+    // — the answer an absent edge gets — and the flag is never an existence
+    // oracle over another tenant's graph.
+    let removed =
+        caller_owns_endpoints(ctx, source, target)? && peek_edge_exists(ctx, source, target, kind)?;
 
     let phase = Phase::Unlink {
         from: NodeRef::Memory(source),
@@ -241,12 +224,10 @@ pub async fn handle_unlink(
         kind: EdgeKindRef::Builtin(kind),
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
     };
-    let write =
-        Write::single(write_id, ctx.executor.caller_space, phase).with_request_hash(request_hash);
-    let ack = real_writer
-        .submit(write)
-        .await
-        .map_err(map_writer_err_for_unlink)?;
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(request_hash);
+    let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
     debug_assert!(matches!(ack.single_phase(), PhaseAck::Unlinked));
     Ok(UnlinkResponse {
         source: source.into(),
@@ -254,6 +235,38 @@ pub async fn handle_unlink(
         kind: EdgeKindWire::from(kind),
         removed,
     })
+}
+
+/// `true` when the caller's `(namespace, space)` owns the memory rows behind
+/// both edge endpoints. An endpoint that is missing, or owned by another
+/// tenant, answers `false` — the same answer, so a caller learns nothing
+/// about ids outside its own scope. UNLINK uses this to decide whether the
+/// edge is its to report on at all; the apply layer re-asks inside the write
+/// txn as the authoritative guard.
+fn caller_owns_endpoints(
+    ctx: &OpsContext,
+    source: MemoryId,
+    target: MemoryId,
+) -> Result<bool, OpError> {
+    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
+        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
+    })?;
+    let mem_t = rtxn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .map_err(|e| {
+            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
+        })?;
+    let caller =
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+    let owned = |id: MemoryId| -> bool {
+        mem_t
+            .get(id.to_be_bytes())
+            .ok()
+            .flatten()
+            .map(|g| g.value())
+            .is_some_and(|m| caller.owns(m.namespace_id, m.space_id_bytes))
+    };
+    Ok(owned(source) && owned(target))
 }
 
 /// Read EDGES_TABLE for the (source, kind, target) tuple. Returns
@@ -265,7 +278,7 @@ fn peek_edge_exists(
     target: MemoryId,
     kind: EdgeKind,
 ) -> Result<bool, OpError> {
-    let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
     let edges_t = rtxn
@@ -280,7 +293,8 @@ fn peek_edge_exists(
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
     }
     .encode();
-    Ok(edges_t.get(key.as_slice()).ok().flatten().is_some())
+    let hit = edges_t.get(key.as_slice()).ok().flatten();
+    Ok(hit.is_some())
 }
 
 async fn handle_link_in_txn(
@@ -349,7 +363,7 @@ async fn handle_link_in_txn(
 
     // Validate both endpoints (committed or pending in-buffer).
     let (src_committed, tgt_committed) = {
-        let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
         let table = rtxn
@@ -396,7 +410,7 @@ async fn handle_link_in_txn(
 
     // Detect already_existed against committed edges + earlier-in-txn links.
     let already_existed = {
-        let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
         let table = rtxn
@@ -440,7 +454,7 @@ async fn handle_link_in_txn(
         (committed_has || pending_has) && !pending_unlinked
     };
 
-    let created_at = crate::txn::now_unix_nanos_pub();
+    let created_at = now_unix_nanos();
     let buffered = BufferedLink {
         source,
         target,
@@ -542,10 +556,12 @@ async fn handle_unlink_in_txn(
     // Decide `removed` at preview time. An edge "exists" if it's in
     // the committed `edges_out` table OR appears in any pending
     // LINK in the buffer (including inline encode-edges), and isn't
-    // already queued for unlink.
+    // already queued for unlink. A committed edge counts only when the
+    // caller owns both endpoints, so the preview answers for a foreign
+    // edge exactly as it answers for an absent one.
     let key_triple = (source, kind, target);
-    let committed_has = {
-        let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+    let committed_has = caller_owns_endpoints(ctx, source, target)? && {
+        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
         let table = rtxn
@@ -560,7 +576,8 @@ async fn handle_unlink_in_txn(
             disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
         }
         .encode();
-        table.get(key.as_slice()).ok().flatten().is_some()
+        let hit = table.get(key.as_slice()).ok().flatten();
+        hit.is_some()
     };
     let pending_has = ctx
         .txn_store
@@ -584,7 +601,7 @@ async fn handle_unlink_in_txn(
 
     let removed = (committed_has || pending_has) && !already_unlinked;
 
-    let created_at = crate::txn::now_unix_nanos_pub();
+    let created_at = now_unix_nanos();
     let buffered = BufferedUnlink {
         source,
         target,
@@ -621,6 +638,22 @@ async fn handle_unlink_in_txn(
     })
 }
 
+/// An edge joins two memories, so its endpoints must differ.
+///
+/// Every edge kind reads as a claim about one memory relative to another —
+/// "caused", "followed by", "contradicts" — and none of them says anything
+/// when both ends are the same row. Refusing the pair here keeps the degenerate
+/// edge out of the graph entirely rather than leaving every traversal and
+/// ranking path to recognise and skip it.
+fn validate_distinct_endpoints(op: &str, source: u128, target: u128) -> Result<(), OpError> {
+    if source == target {
+        return Err(OpError::InvalidRequest(format!(
+            "{op} source and target are the same memory ({source}); an edge joins two memories"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_weight(weight: f32, kind: EdgeKind) -> Result<(), OpError> {
     let (lo, hi) = if matches!(kind, EdgeKind::Contradicts) {
         (-1.0_f32, 1.0_f32)
@@ -635,16 +668,33 @@ fn validate_weight(weight: f32, kind: EdgeKind) -> Result<(), OpError> {
     Ok(())
 }
 
-fn map_writer_err_for_link(err: WriterError) -> OpError {
-    match err {
-        WriterError::Internal(msg) if msg.contains("not found") => OpError::NotFound {
-            what: "memory",
-            detail: msg,
-        },
-        other => OpError::ExecError(brain_planner::ExecError::WriterFailed(other)),
-    }
+/// Project a writer fault into the wire error taxonomy. The writer's own
+/// variants already carry the classification, so this forwards them intact.
+fn map_writer_err(err: WriterError) -> OpError {
+    OpError::ExecError(brain_planner::ExecError::WriterFailed(err))
 }
 
-fn map_writer_err_for_unlink(err: WriterError) -> OpError {
-    OpError::ExecError(brain_planner::ExecError::WriterFailed(err))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edge_to_the_same_memory_is_refused() {
+        // Every edge kind reads as a claim about one memory relative to
+        // another, so both ends being the same row is not a weak edge — it is
+        // not an edge.
+        for op in ["LINK", "UNLINK"] {
+            let err = validate_distinct_endpoints(op, 42, 42).expect_err("must refuse");
+            assert!(
+                matches!(err, OpError::InvalidRequest(ref m) if m.contains("same memory")),
+                "{op} gave {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_endpoints_are_accepted() {
+        validate_distinct_endpoints("LINK", 1, 2).expect("distinct ids are an edge");
+        validate_distinct_endpoints("UNLINK", 2, 1).expect("direction does not matter here");
+    }
 }

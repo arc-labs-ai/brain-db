@@ -1,8 +1,26 @@
-# 16.04 Clustered Deployment (Future)
+# 16.04 Clustered Deployment — NOT SHIPPED
 
-A sketch of clustered deployment for a future major version. Not implemented in v1.
+> ## ⛔ This chapter describes a subsystem that does not exist.
+>
+> **Brain does not cluster.** There is no cluster mode, no node, no membership
+> table, no gossip, no consensus and no cross-node dispatch — in the engine or
+> behind a flag. Grepping `crates/` for `rebalance`, `replicat`, `failover`,
+> `follower` or `consistent_hash` finds nothing outside two unrelated code
+> comments. The customer-facing scaling page states it plainly: *no clustering,
+> no followers, no failover.*
+>
+> Everything below is a **design sketch** — the shape of a problem, written
+> down so it is on record. **No sentence in it is a guarantee, an interface, or
+> behaviour a reader can build against.** Where it reads as present tense, read
+> it as "would", and do not quote it.
+>
+> What does exist is in [`00_purpose.md`](00_purpose.md),
+> [`01_shard_model.md`](01_shard_model.md), [`02_routing.md`](02_routing.md)
+> and [`03_single_node.md`](03_single_node.md): one process, N shards, a space
+> on exactly one of them, and a `shard_count` fixed for the life of the data
+> directory.
 
-## 1. The motivation
+## 1. The motivation (hypothetical)
 
 Clustering addresses:
 
@@ -10,9 +28,11 @@ Clustering addresses:
 - **High availability** — surviving machine failures.
 - **Geographic distribution** — placing shards near their users.
 
-For workloads up to single-machine capacity, single-node v1 is sufficient.
+None of these is addressed today. A workload beyond one machine is answered by
+a bigger machine, or by several independent deployments partitioned above
+Brain.
 
-## 2. The model
+## 2. The sketched model
 
 ```
 ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
@@ -26,11 +46,13 @@ For workloads up to single-machine capacity, single-node v1 is sufficient.
                   + Routing Table
 ```
 
-Multiple nodes; each hosts some shards. Brain's protocol coordinates them.
+A sketch only: there is no node concept in the engine, and nothing coordinates
+one process with another.
 
-## 3. The shard placement
+## 3. The shard placement — sketch
 
-A shard's home node is recorded in the cluster's membership state:
+A shard's home node **would be** recorded in some membership state. Nothing of
+the kind exists:
 
 ```
 shard_assignments:
@@ -40,11 +62,12 @@ shard_assignments:
   shard_logical_id_8 → node_c
 ```
 
-Updates happen during membership changes (node added/removed, shard migrated).
+Updates would happen during membership changes. Today a shard's only identity
+is its integer id — which is its directory name — and its `shard_uuid`.
 
-## 4. The routing in clustered mode
+## 4. The routing in clustered mode — sketch
 
-A request arrives at any node:
+A request arriving at any node **would**:
 
 ```
 1. Determine the shard (via routing rules).
@@ -53,21 +76,23 @@ A request arrives at any node:
 4. If remote: forward to the home node.
 ```
 
-Each node has a local copy of the cluster's membership table. Updates propagate via gossip.
+Each node would hold a local copy of a membership table, propagated somehow.
+Brain's `RoutingTable` holds a shard count and an empty override map, and
+resolves a shard index — never an address.
 
-## 5. The cluster membership
+## 5. The cluster membership — sketch
 
-Implemented via a consensus protocol (Raft or similar):
+**No consensus protocol is implemented.** There is no Raft, no Paxos, no
+control plane and no node registry anywhere in `crates/`. A sketch would want:
 
-- A small set of "control plane" nodes form a Raft cluster.
-- They store the cluster's configuration (membership, shard assignments, etc.).
-- Other nodes (data plane) read from the control plane.
+- A small set of "control plane" nodes forming a consensus group.
+- Storing membership and shard assignments.
+- Read by data-plane nodes.
 
-For small clusters (3-5 nodes), the control plane and data plane can be the same nodes. For larger clusters, separation makes sense.
+## 6. The cross-node call — sketch
 
-## 6. The cross-node call
-
-Cross-node calls use Brain's wire protocol over the network:
+Cross-node calls **would** reuse Brain's wire protocol over the network. No
+such call site exists:
 
 ```rust
 async fn forward_to(node: NodeId, frame: WireFrame) -> Result<WireFrame> {
@@ -77,17 +102,16 @@ async fn forward_to(node: NodeId, frame: WireFrame) -> Result<WireFrame> {
 }
 ```
 
-Connection pooling, retries, timeouts handled at this layer.
+Connection pooling, retries and timeouts would belong to this layer.
 
-## 7. Latency considerations
+## 7. Latency considerations — sketch
 
-Cross-node call latency: ~0.1-1 ms intra-datacenter, ~1-50 ms cross-region.
+Cross-node latency of ~0.1-1 ms intra-datacenter and ~1-50 ms cross-region is
+industry background, not a Brain measurement — nothing here has been run.
 
-For agent-scoped operations (most), a single shard handles them; the cross-node hop only happens once per request.
+A space-scoped operation touches one shard, so it would take at most one hop.
 
-For multi-shard operations, multiple cross-node hops; can become noticeable.
-
-## 8. The data plane vs control plane
+## 8. The data plane vs control plane — sketch
 
 ```
 Data plane:
@@ -102,21 +126,19 @@ Control plane:
   - Rebalancing triggers
 ```
 
-The data plane handles requests at line rate. The control plane is consulted occasionally (on membership changes).
+Brain has one plane. The `/v1/*` admin listener is an operator surface on the
+same process, not a control plane that other nodes read.
 
-## 9. Failure handling
+## 9. Failure handling — sketch
 
-Node failures:
+Node failure handling does not exist. Today a **thread** failure is what is
+real: a shard whose executor dies takes `/readyz` to `503` while the other
+shards keep serving, and the orchestrator drains the node.
 
-- Other nodes detect via failed gossip / heartbeats.
-- Control plane updates membership.
-- Affected shards are unavailable until remediated.
+## 10. Replication — sketch
 
-Without replication (next file), a failed node's shards are offline. Recovery requires either restarting that node or restoring shards on another node.
-
-## 10. Replication (sketch)
-
-For HA, each shard could be replicated to multiple nodes:
+For HA, each shard **could** be replicated to multiple nodes. Nothing
+replicates anything:
 
 ```
 shard_logical_id_0:
@@ -124,11 +146,13 @@ shard_logical_id_0:
   replicas: [node_b, node_c]
 ```
 
-Writes go to the primary; replicated to replicas. On primary failure, a replica is promoted.
+Writes would go to a primary and be replicated. There is no primary concept in
+Brain: a space has one shard and no notion of a primary at all.
 
-The replication protocol (synchronous? asynchronous? quorum?) is a major design decision deferred to a future major version.
+Which replication protocol — synchronous, asynchronous, quorum — is an open
+design question nobody has answered.
 
-## 11. The "thin cluster" path
+## 11. The "thin cluster" path — sketch
 
 A minimal first clustered release might:
 
@@ -136,9 +160,10 @@ A minimal first clustered release might:
 - Add basic membership (manually configured, no auto-discovery).
 - Otherwise keep v1's mechanics.
 
-This gives horizontal scale without HA. Some deployments may want HA via external means (filesystem replication, etc.) and this thin cluster is enough.
+That would give horizontal scale without HA. Today HA comes entirely from
+external means — whole-volume replication and a standby pointed at it.
 
-## 12. The "full cluster" path
+## 12. The "full cluster" path — sketch
 
 A more ambitious clustered release:
 
@@ -147,35 +172,31 @@ A more ambitious clustered release:
 - Auto-rebalancing.
 - Cluster expansion without downtime.
 
-This is significantly more engineering. Deferred until concrete demand.
+Significantly more engineering, and nothing is staged for it.
 
-## 13. The wire protocol's role
+## 13. The wire protocol's role — sketch
 
-Brain's wire protocol (defined in [04. Wire Protocol](../04_wire_protocol/00_purpose.md)) is used for both client-to-node and (in a future major version) node-to-node.
+Brain's wire protocol (defined in [04. Wire Protocol](../04_wire_protocol/00_purpose.md)) serves
+client-to-server traffic and nothing else. **There is no node-to-node
+traffic**, no replication opcode, and no frame a server sends to another
+server. A clustered design would reuse the framing; it has not.
 
-The protocol's framing, opcodes, and error handling apply uniformly. Cross-node calls are just network calls of the same protocol.
+## 14. Clients in clustered mode — sketch
 
-## 14. Clients in clustered mode
+A clustered client **would** hold bootstrap nodes and reroute on failure.
+Today clients do not route at all: one connection to one listener, and the
+server resolves the shard from the key's bound space. No SDK has a node list,
+a membership view or a `WrongShard` retry.
 
-Clients handle the cluster:
+## 15. The "degenerate cluster" framing is not how the code is built
 
-- The client has a list of bootstrap nodes.
-- Connects to one; learns the membership.
-- For each request, sends to the appropriate node (based on routing).
-- Handles node failures by reconnecting and rerouting.
+It would be convenient to say a single-node deployment is a cluster of one, and
+it is not true of this engine. There is no node abstraction to be a degenerate
+case of, no cross-node dispatch to be a local no-op, and no shared protocol
+layer waiting for a network under it. Shard-to-shard work is a `flume` channel
+send of an owned `ShardRequest`, which has no network form.
 
-This is similar to existing distributed-database clients (Cassandra, MongoDB).
-
-## 15. The "single-node deployment as a degenerate cluster" framing
-
-A single-node deployment is logically a cluster of one. The single-node code is a special case of clustered code where:
-
-- All shards are on the same node.
-- Cross-node dispatch is a no-op (it's local).
-
-This framing helps with future cluster design: the protocols and abstractions are shared; only the network adds complexity.
-
-## 16. The deferred decisions
+## 16. The open questions — sketch
 
 Aspects deferred to a future major version:
 
@@ -185,17 +206,18 @@ Aspects deferred to a future major version:
 - Backup/restore semantics across cluster.
 - Multi-DC operation.
 
-Each of these requires careful design. A future major version will tackle them as concrete needs emerge.
+Each would require careful design. None has had any.
 
-## 17. The v1 limitation
+## 17. The real limitation, today
 
-If a v1 user's workload exceeds a single machine, options are:
+If a workload exceeds a single machine, the options are:
 
-- Run multiple independent v1 deployments with manual sharding at the application layer.
-- Wait for a future major version.
+- Run multiple independent Brain deployments with the partitioning done at the application layer.
+- Use a bigger machine.
 - Use a different system.
 
-Brain doesn't pretend to be a distributed database in v1. The roadmap is honest about this.
+**Waiting for a clustered release is not an option to plan around.** Brain is
+not a distributed database and is not being built into one.
 
 ---
 

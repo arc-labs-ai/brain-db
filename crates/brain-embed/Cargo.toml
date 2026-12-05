@@ -6,26 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Built-in embedding service (BGE-small) for Brain."
+description = "Embedding surface for Brain: the dispatcher trait, the cue cache and the model fingerprint."
 
 [dependencies]
 brain-core = { path = "../brain-core" }
 thiserror.workspace = true
-candle-core.workspace = true
-candle-nn.workspace = true
-candle-transformers.workspace = true
-tokenizers.workspace = true
 blake3.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 tracing.workspace = true
 lru.workspace = true
 parking_lot.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
-criterion.workspace = true
-
-[[bench]]
-name = "throughput"
-harness = false
+# Dispatch is async; tests drive one future at a time and need no reactor of
+# their own.
+futures-lite.workspace = true

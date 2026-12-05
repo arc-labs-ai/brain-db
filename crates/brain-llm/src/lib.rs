@@ -8,13 +8,38 @@
 //! - [`types`] — provider-agnostic `LlmMessage` / `LlmRequest` /
 //!   `LlmResponse` / `LlmRole` / `SystemBlock`.
 //! - [`client`] — `LlmClient` trait + `LlmFuture`.
+//! - [`egress`] — where a tenant's provider endpoint may be reached: the
+//!   address classes every HTTP client in this crate refuses as the
+//!   connection is made, and the ranges an operator has widened.
 //! - [`error`] — `LlmError` taxonomy.
+//! - [`admission`] — the one byte budget derivation runs inside, drawn on by
+//!   both provider payloads and the preparation stage that feeds them.
+//! - [`inflight`] — what that budget is currently spent on, metered apart by
+//!   shape.
+//! - [`prep`] — `PrepWorkload` + `prep_bytes`: what a batch's preparation
+//!   stage will hold, described in counts and lengths so the estimate does not
+//!   drag the pipeline's types into this crate.
+//! - [`pricing`] — `ModelPricing`: the published per-model provider rates, and
+//!   the one place a billed call becomes a dollar figure.
 //! - [`router`] — `ModelRouter` + `Provider` (maps model id → provider).
-//! - [`broker`] — `BrokerResolver`: resolves a namespace's credential by
-//!   asking `brain-edge`, which holds the sealed provider key.
-//! - [`resolver`] — `LlmCredentialResolver` (maps namespace → credential,
-//!   the BYOK seam) + `CredentialScope` for cache-key isolation.
-//! - [`providers`] — concrete impls (`AnthropicClient`, `OpenAIClient`).
+//! - [`resolver`] — `LlmCredentialResolver` (maps namespace → credential),
+//!   plus `CredentialScope` for cache-key isolation. The production
+//!   implementation lives in `brain-server`, over Brain's own credential
+//!   store; the two resolvers here serve one client to every namespace and
+//!   exist for tests and for embedding a hand-built client.
+//! - [`embedding`] — `ApiDispatcher` + `OpenAiEmbeddings` + `EmbedEndpoint`: a
+//!   `brain_embed::Dispatcher` whose model is served by an OpenAI-compatible
+//!   endpoint at an operator-declared host, on the same runtime completions
+//!   use. Local CPU embedding stays the default; this is the option an
+//!   operator turns on.
+//! - [`providers`] — concrete impls (`AnthropicClient`, `OpenAIClient`),
+//!   plus the one runtime their HTTP runs on, built at the width
+//!   [`brain_core::bounds`] resolved for it and counted against the shard
+//!   executors and the other runtime tiers. The module also holds the bounded
+//!   pool of endpoint transports every tenant's client is built over, the
+//!   per-tenant ceiling each call is held to, and `negotiation` — what a model
+//!   will accept, learned from the features it refuses and remembered per
+//!   provider and model for the life of the process.
 
 #![allow(
     clippy::module_name_repetitions,
@@ -23,21 +48,33 @@
 )]
 #![forbid(unsafe_code)]
 
-pub mod broker;
+pub mod admission;
 pub mod client;
+pub mod egress;
+pub mod embedding;
 pub mod error;
+pub mod inflight;
+pub mod prep;
+pub mod pricing;
 pub mod providers;
 pub mod resolver;
 pub mod router;
 pub mod types;
 
-pub use broker::BrokerResolver;
 pub use client::LlmClient;
+pub use egress::{Cidr, CidrError, EgressDenied, EgressPolicy, EgressResolver};
+pub use embedding::{
+    probe_endpoint, ApiDispatcher, AuthScheme, CheckedBaseUrl, EmbedEndpoint, EmbedTransport,
+    EmbeddingProvider, EndpointError, IdentityError, KeyCheck, OpenAiEmbeddings,
+    ProbedCapabilities, ReqwestTransport, SpaceAgreement, VectorSpaceIdentity,
+    VectorSpaceReference, IDENTITY_COSINE_FLOOR, IDENTITY_PROBE_INPUTS,
+};
 pub use error::{FailureClass, LlmError};
-pub use providers::{AnthropicClient, OpenAIClient};
+pub use pricing::ModelPricing;
+pub use providers::{AnthropicClient, ClientPool, OpenAIClient, TenantGate, TenantSlot};
 pub use resolver::{
     CredentialFuture, CredentialOutcome, CredentialScope, FixedResolver, LlmCredentialResolver,
-    ResolvedCredential, StaticResolver,
+    ResolvedCredential, RouterResolver,
 };
 pub use router::{ModelRouter, Provider};
 pub use types::{LlmMessage, LlmRequest, LlmResponse, LlmRole};

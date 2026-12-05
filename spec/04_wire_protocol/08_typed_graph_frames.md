@@ -10,6 +10,14 @@ Cross-references:
 - [`../02_data_model/08_relation.md`](../02_data_model/08_relation.md) — relation record semantics, cardinality, symmetry, evidence.
 - [`./07_error_handling.md`](./07_error_handling.md) — error code mapping into the ERROR frame and per-field validation rules.
 
+## Conventions that hold across this file
+
+Two things apply to every frame below and are therefore stated once rather than repeated per struct.
+
+**Every request in this file carries `act_as: Option<ActAs>`.** The typed-graph noun opcodes are all tenant-scoped, so each one takes the shared effective-identity selector defined in [`./05_frame_layouts.md`](./05_frame_layouts.md) §"Shared request field: `act_as`". It is omitted from the per-struct listings below to keep them readable; its absence from a listing does not mean the frame lacks it.
+
+**Streaming responses are a sequence of one frame shape, not a head plus a typed tail.** A paginated or streamed response emits repeated frames of the same struct, each carrying its own items plus `is_final` (mirroring the EOS flag), with `next_cursor` and the running totals on the frame rather than in a separate terminator message. There are no `*ResponseTail` types.
+
 ## Entity frames
 
 Request/response body schemas for every opcode in the `0x0130–0x013F` entity range.
@@ -60,6 +68,7 @@ pub struct EntityCreateRequest {
     pub canonical_name: String,     // primary display name (pre-normalization)
     pub aliases: Vec<String>,       // initial aliases (may be empty)
     pub attributes_blob: Vec<u8>,   // opaque attributes; may be empty
+    pub session_id: u64,            // the session this row is attributed to; 0 = default session
     pub request_id: WireUuid,       // idempotency key for retry-safe writes
 }
 ```
@@ -125,6 +134,7 @@ pub struct EntityGetRequest {
 ```rust
 pub struct EntityGetResponse {
     pub entity: EntityView,
+    pub resolved_from: Vec<WireUuid>,  // ids that now redirect here, i.e. entities merged into this one
 }
 ```
 
@@ -133,7 +143,7 @@ pub struct EntityGetResponse {
 #### Error responses
 
 - `ENTITY_NOT_FOUND` (`0x30`) — no row with that id.
-- Note: tombstoned entities are returned with `flags & TOMBSTONED != 0`. Merged entities are returned with `merged_into != [0; 16]`; redirection to the survivor is the **client's** responsibility. (`ENTITY_GET` is faithful — wider response semantics with auto-redirect are tracked as an open question.)
+- Note: tombstoned entities are returned with `flags & TOMBSTONED != 0`. Merged entities are returned with `merged_into != [0; 16]`; redirection to the survivor is the **client's** responsibility. (`ENTITY_GET` is faithful: it reports the row as stored and never auto-redirects.)
 
 #### No idempotency
 
@@ -241,10 +251,10 @@ pub struct EntityMergeResponse {
 - `ENTITY_MERGE_CONFLICT` (`0x33`) — `survivor` and `merged` are the same entity, or `merged` is already merged into a third entity.
 - `INVALID_ARGUMENT` — `confidence` outside `[0.0, 1.0]`, `reason` too long.
 
-#### Open questions
+#### Type and scope constraints
 
-- Cross-type merges (Person ↔ Organization): forbidden by default, or allowed with attribute drop?
-- Should the grace period be returned absolute (unix nanos) or relative (seconds)? Currently relative.
+- Cross-type merges (Person ↔ Organization) are rejected: both entities must carry the same entity type, and both must share the owning scope.
+- The grace period is returned relative, in seconds (`grace_period_seconds`), not as an absolute timestamp.
 
 ### ENTITY_UNMERGE (0x0135)
 
@@ -283,7 +293,7 @@ Exposes the entity resolver over the wire so clients can run resolution without 
 ```rust
 pub struct EntityResolveRequest {
     pub candidate_name: String,
-    pub context: String,            // surrounding text (≤ 100 chars consumed)
+    pub resolution_context: String, // surrounding text (≤ 100 chars consumed)
     pub entity_type_hint: u32,      // 0 = no hint; otherwise an EntityTypeId
     pub allow_create: bool,         // if true, tier 5 creates a fresh entity
     pub request_id: WireUuid,
@@ -297,6 +307,7 @@ pub struct EntityResolveResponse {
     pub outcome: ResolutionOutcome,
     pub tier: u8,                   // which tier resolved (1..=5, 0 if unresolved)
     pub confidence: f32,
+    pub resolved_entity: WireUuid,  // the resolved/created entity; [0;16] when outcome is Ambiguous or NotFound
     pub candidate_ids: Vec<WireUuid>, // present when outcome=Ambiguous; ranked
     pub audit_id: WireUuid,         // [0;16] unless an ambiguity audit was written
 }
@@ -312,7 +323,7 @@ pub enum ResolutionOutcome {
 
 #### Error responses
 
-- `INVALID_ARGUMENT` — empty `candidate_name`, oversized `context`.
+- `INVALID_ARGUMENT` — empty `candidate_name`, oversized `session`.
 - `SCHEMA_NOT_DECLARED` (substrate `0x21` for now; §03-specific code possible) — if no schema declared (resolver currently requires the entity_type registry seeded).
 
 ### ENTITY_LIST (0x0137)
@@ -335,20 +346,22 @@ pub struct EntityListRequest {
 
 #### Response body — `EntityListResponse`
 
-Streaming response (one `STREAM_ITEM` per match, `STREAM_END` with cursor). Per-item shape:
+One frame per request, keyset-paginated: the frame carries one page of matches plus `next_cursor`, and the next page is a fresh request. There is no `STREAM_START` / `STREAM_ITEM` / `STREAM_END` envelope — that shape was considered for the typed-graph ops and rejected in favour of the substrate's per-frame model ([`01_design.md`](01_design.md) §14), and no such opcode exists. Per-item shape:
 
 ```rust
 pub struct EntityListItem {
     pub entity: EntityView,
 }
 
-pub struct EntityListResponseTail {
+pub struct EntityListResponseFrame {
+    pub items: Vec<EntityListItem>, // { entity: EntityView }
     pub next_cursor: Vec<u8>,       // empty if exhausted
-    pub total_returned: u32,
+    pub cumulative_count: u32,      // items emitted so far across this stream
+    pub is_final: bool,
 }
 ```
 
-The frame layout mirrors substrate `RECALL_RESP` — see [`./06_streaming.md`](./06_streaming.md).
+The frame layout mirrors substrate `RECALL_RESP`, which is likewise a single EOS-bearing frame — see [`./06_streaming.md`](./06_streaming.md) §3.2.
 
 #### Error responses
 
@@ -392,24 +405,24 @@ pub struct EntityTombstoneResponse {
 pub struct EntityView {
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
-    pub canonical_name: String,
-    pub normalized_name: String,            // server-computed
+    pub canonical_name: Option<String>,     // None = unnamed (no readable mention)
+    pub normalized_name: Option<String>,    // server-computed; None exactly when canonical_name is
     pub aliases: Vec<String>,
     pub attributes_blob: Vec<u8>,
     pub mention_count: u32,
-    pub created_at_unix_nanos: u64,
-    pub updated_at_unix_nanos: u64,
+    pub created_at_unix_nanos: Option<u64>, // earliest readable mention; None when unnamed
+    pub updated_at_unix_nanos: Option<u64>, // latest readable mention; None when unnamed
     pub merged_into: WireUuid,              // [0;16] when not merged
     pub embedding_version: u32,
     pub flags: u32,                         // bit 0 = TOMBSTONED, bit 1 = MERGED, …
 }
 ```
 
-Field semantics mirror `brain_core::Entity`. One projection used by `GET`, `UPDATE`, `RENAME`, and `LIST` to avoid divergent response shapes.
+Field semantics mirror `brain_core::Entity`. An unnamed entity — one whose every mention is archived or sealed under an erased subject's key — carries `None` names and timestamps, never `""` or `0`; a client choosing a display placeholder chooses it itself. One projection used by `GET`, `UPDATE`, `RENAME`, and `LIST` to avoid divergent response shapes.
 
 #### What `EntityView` deliberately omits
 
-- The raw embedding bytes. Operators that need the embedding reach the entity HNSW via `ENTITY_RESOLVE` or `ADMIN_GET_AUDIT`-style debug paths.
+- The raw embedding bytes. Operators that need the embedding reach the entity HNSW via `ENTITY_RESOLVE`, or the audit rows through `GET /v1/audit`.
 - Reference counts to specific statements / relations. Use `STATEMENT_LIST` / `RELATION_LIST_FROM`.
 
 ### Idempotency cache key (entity ops)
@@ -417,7 +430,7 @@ Field semantics mirror `brain_core::Entity`. One projection used by `GET`, `UPDA
 For every opcode in this section that carries a `request_id`, Brain's idempotency layer keys on:
 
 ```
-(agent_id, opcode_u16, request_id, blake3(payload_bytes))
+(space_id, opcode_u16, request_id, blake3(payload_bytes))
 ```
 
 (Same shape as substrate, with the typed-graph opcode taking the same `Opcode` slot.) TTL is 24h. Stored responses include the full frame bytes so a duplicate hit is byte-identical, EOS-flag and all.
@@ -514,6 +527,7 @@ pub struct StatementView {
     pub tombstoned_at_unix_nanos: u64,
     pub tombstone_reason: u8,          // 0=none, 1=SourceMemoryForgotten, 2=UserRequest, 3=SchemaInvalidation, 4=ExtractorRetraction
     pub flags: u32,                    // bit 0 = subject_pending
+    pub is_stateful: bool,             // whether this predicate holds a current value that a later statement supersedes
 }
 ```
 
@@ -536,13 +550,14 @@ pub struct StatementCreateRequest {
     pub valid_to_unix_nanos: u64,      // 0 = open-ended
     pub event_at_unix_nanos: u64,      // required for Event kind; 0 for others
     pub schema_version: u32,           // 0 = current
+    pub session_id: u64,               // the session this row is attributed to; 0 = default session
     pub request_id: WireUuid,
 }
 ```
 
 Semantics:
 
-1. Resolve `predicate` (a `"namespace:name"` qname). If the namespace has no active schema, intern the qname with `SchemaOrigin::ImplicitFromWrite` on first use; the resulting statement row carries the `IMPLICIT_PREDICATE` flag. If a schema is active for the namespace, the qname must be declared — unknown qnames produce `PredicateNotInSchema` (0x004B). When a declared predicate carries kind / object-type constraints they are enforced — mismatches produce `STATEMENT_OBJECT_TYPE_MISMATCH` (0x41). Implicit predicates carry no constraints.
+1. Resolve `predicate` (a `"namespace:name"` qname). If the namespace has no active schema, intern the qname with `SchemaOrigin::ImplicitFromWrite` on first use; the resulting statement row carries the `IMPLICIT_PREDICATE` flag. If a schema is active for the namespace, the qname must be declared — unknown qnames produce `PredicateNotInSchema` (0x004B). When a declared predicate carries kind / object-type constraints they are enforced — mismatches produce `StatementObjectTypeMismatch` (0x0141). Implicit predicates carry no constraints.
 2. Validate `subject` exists (or is a known Pending audit id).
 3. For `Preference` kind: if a current Preference with same `(subject, predicate)` exists, auto-supersede it (no separate `STATEMENT_SUPERSEDE` call required).
 4. Allocate `StatementId` (UUIDv7).
@@ -698,14 +713,12 @@ pub struct StatementHistoryRequest {
 #### Response — streaming, per-item
 
 ```rust
-pub struct StatementHistoryItem {
-    pub statement: StatementView,
-}
-
-pub struct StatementHistoryTail {
+pub struct StatementHistoryResponseFrame {
+    pub items: Vec<StatementView>,
     pub chain_root: WireUuid,
     pub total_versions: u32,           // full chain length, not the page size
     pub next_cursor: Vec<u8>,          // empty when the chain is exhausted
+    pub is_final: bool,
 }
 ```
 
@@ -755,7 +768,7 @@ Same shape as `STATEMENT_HISTORY` — one `StatementView` per match, tail frame 
 
 ### Pending subjects on the wire
 
-A statement with `subject_pending_audit_id != [0;16]` indicates the subject is unresolved (an ambiguity audit is pending). Clients should treat such statements as **queryable but excluded from graph joins on subject** until `ADMIN_RESOLVE_AMBIGUITY` (see [`./09_typed_graph_admin.md`](./09_typed_graph_admin.md)) decides the binding.
+A statement with `subject_pending_audit_id != [0;16]` indicates the subject is unresolved (an ambiguity audit is pending). Clients should treat such statements as **queryable but excluded from graph joins on subject** until the binding is decided. Deciding it is the merge-review trio: `ADMIN_LIST_MERGE_PROPOSALS` (`0x0170`), `ADMIN_APPROVE_MERGE` (`0x0171`) and `ADMIN_REJECT_MERGE` (`0x0172`), dispatched and `ADMIN`-gated — body schemas in [`./09_typed_graph_admin.md`](./09_typed_graph_admin.md) §"Admin frames". There is no `ADMIN_RESOLVE_AMBIGUITY` opcode; these three are what the earlier single verb became, and a reader who remembers the handlers as unreachable should stop treating that surface as unbuilt. A pending subject also resolves without an operator: the ambiguity-resolver worker re-scores the queue on its own cadence.
 
 `STATEMENT_LIST` does not filter pending subjects by default; clients that want only resolved subjects filter client-side on `flags & 1 == 0`.
 
@@ -796,6 +809,7 @@ Opaque rkyv-encoded `BTreeMap<String, StatementValueWire>`. Schema enforces the 
 ```rust
 pub struct RelationView {
     pub relation_id: WireUuid,
+    pub chain_root: WireUuid,          // the first version in this relation's supersession chain
     pub relation_type: String,         // canonical "namespace:name"
     pub from_entity: WireUuid,
     pub to_entity: WireUuid,
@@ -807,11 +821,14 @@ pub struct RelationView {
     pub valid_from_unix_nanos: u64,    // 0 = None
     pub valid_to_unix_nanos: u64,      // 0 = None
     pub version: u32,
-    pub superseded_by: WireUuid,
+    pub superseded_by: WireUuid,       // [0;16] if not superseded
+    pub supersedes: WireUuid,          // [0;16] if root of chain
     pub tombstoned: bool,
     pub tombstoned_at_unix_nanos: u64,
     pub flags: u32,
 }
+
+Relations carry the same `chain_root` / `supersedes` / `superseded_by` triple as statements, so a relation's version chain is walkable in both directions from any member — the same shape, for the same reason.
 ```
 
 ### RELATION_CREATE (0x0150)
@@ -829,6 +846,7 @@ pub struct RelationCreateRequest {
     pub confidence: f32,
     pub valid_from_unix_nanos: u64,    // 0 = use extracted_at
     pub valid_to_unix_nanos: u64,      // 0 = open-ended
+    pub session_id: u64,               // the session this row is attributed to; 0 = default session
     pub request_id: WireUuid,
 }
 ```
@@ -959,16 +977,23 @@ pub struct RelationTraverseRequest {
 #### Response — streaming per-frame `RelationTraverseFrame`
 
 ```rust
-pub struct RelationTraverseFrame {
-    pub entity: EntityView,            // node visited
-    pub depth: u32,                    // 0 = start, 1 = direct neighbour, ...
-    pub via_relation: RelationView,    // [0;16]-id when entity is the start node
+pub struct RelationTraverseResponseFrame {
+    pub paths: Vec<TraversalPath>,
+    pub total_paths: u32,
+    pub truncated: bool,               // true if max_depth or max_nodes capped output
+    pub is_final: bool,
 }
 
-pub struct RelationTraverseTail {
-    pub nodes_visited: u32,
-    pub edges_visited: u32,
-    pub truncated: bool,               // true if max_depth or max_nodes capped output
+pub struct TraversalPath {
+    pub steps: Vec<TraversalStep>,
+}
+
+pub struct TraversalStep {
+    pub relation_id: WireUuid,
+    pub from: WireUuid,
+    pub to: WireUuid,
+    pub relation_type: String,
+    pub depth: u32,                    // 1 = direct neighbour of the start entity
 }
 ```
 

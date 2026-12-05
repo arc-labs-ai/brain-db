@@ -1,6 +1,6 @@
 # 08. Storage: Arena & WAL
 
-> **TL;DR.** Per-shard durable storage. The arena is a memory-mapped flat file of fixed-size 1600-byte slots holding vectors, accessed zero-copy via `MAP_SHARED`. The WAL is an O_DIRECT append-only log fsynced via `pwritev2(RWF_DSYNC)` group commit; no operation acks until its record is durable. After a crash, the WAL is replayed to rebuild arena and metadata. The WAL is the source of truth; everything else is derived. Reflink-based snapshots provide point-in-time backups.
+> **TL;DR.** Per-shard durable storage combines a WAL, sealed redb payloads and a memory-mapped metadata arena. Arena format v1 uses 64-byte slots and a 4096-byte header; no embedding is stored in it. The WAL durability barrier is buffered `write_at` plus `fdatasync`, group-committed through io_uring. Recovery applies the tail above the contiguous durable watermark to metadata and arena state. Boot and runtime memory-index rebuilds read sealed vectors from redb. Snapshots retain the arena and metadata files alongside the bundled WAL.
 
 ## Status
 
@@ -16,23 +16,25 @@
 
 Layer L5 of the architecture — the storage layer. It defines:
 
-- The **vector arena**: a memory-mapped flat file that holds all of a shard's vectors. Slot-based, fixed-size, alignment-preserving.
+- The **metadata arena**: a memory-mapped file of 64-byte slots carrying replayed flags, versions, model fingerprints and timestamps.
 - The **write-ahead log (WAL)**: an append-only durable log of every state-mutating operation. Brain's source of truth for crash recovery.
-- The coordination between arena and WAL during writes.
+- The coordination between arena and WAL during writes — which, for the arena, is almost none.
 - The recovery procedure on startup.
 - The retention and checkpointing policies.
 
-The metadata store (redb-backed B-tree) is a separate spec ([10. Metadata + Graph Store](../10_metadata/00_purpose.md)). This spec covers the parts of the storage layer that hold vectors and the durability log.
+The metadata store (redb-backed B-tree) is a separate spec ([10. Metadata + Graph Store](../10_metadata/00_purpose.md)), and it is where a live vector actually lives. This spec covers the durability log and the replayed arena metadata.
 
-This document specifies the storage layer's vector arena and write-ahead log. Together they implement durable storage for memory vectors and the durability barrier for all state-mutating operations.
+**redb reads are not zero-copy.** `MemoryMetadata`'s `redb::Value::from_bytes` returns an owned value — a full rkyv deserialize — rather than an `&Archived…` view into redb's mapped page, and there is no `rkyv::access` on any redb read path. rkyv is the on-disk encoding here; a read is a deserialization. The zero-copy reads in this chapter are the arena's, and only the arena's.
+
+This document specifies the metadata arena, WAL and their recovery contract. Sealed vector rows are specified by the metadata layer.
 
 ## What this document covers
 
-- The vector arena: a memory-mapped flat file holding all of a shard's vectors at fixed-size slots.
+- The metadata arena: a memory-mapped flat file holding fixed-size slot metadata, materialized by replay.
 - The WAL: a per-shard append-only log of every state-mutating operation.
 - The interaction between arena and WAL during writes.
 - The recovery procedure on crash.
-- Snapshot creation via reflink-based file copies.
+- Snapshot creation via reflink-based file copies, with a full-copy fallback.
 
 ## What this document does not cover
 
@@ -45,9 +47,13 @@ This document specifies the storage layer's vector arena and write-ahead log. To
 
 Three responsibilities:
 
-1. **Persist vectors** for fast access during search. The arena holds them in mmap'd memory; reads are zero-copy.
-2. **Persist mutations** durably before acknowledging operations. The WAL provides this barrier; once an operation's WAL record is fsync'd, the operation is durable.
+1. **Persist mutations** durably before acknowledging operations. The WAL provides this barrier; once an operation's WAL record is `fdatasync`'d, the operation is durable.
+2. **Materialize slot metadata.** The arena provides borrowed `&Slot` views of replayed versions, flags and model provenance; the allocator rebuild reads this metadata.
 3. **Coordinate consistency** across the arena and metadata store. After a crash, the WAL is the source of truth; arena and metadata are reconstructed from it.
+
+**The durable home of a live vector is redb, not the arena.** The `memory_vectors` table holds the full-precision embedding for the complete live set, and it is the only such home — the live write path never writes a vector into an arena slot. A runtime rebuild of the vector index must therefore read redb; boot rebuilds use the same redb source; the arena cannot supply vectors. See [`03_write_path.md`](03_write_path.md) §5.
+
+One operation updates arena metadata live: a **hard `forget`** marks an occupied slot only when its version matches ([`01_arena.md`](01_arena.md) §8a).
 
 ## 2. Per-shard isolation
 
@@ -66,20 +72,69 @@ For a single shard:
 
 ```
 data/
+├── llm_credentials.redb       # Tenant LLM provider keys, sealed; shared by every shard
+├── llm_credential_kek         # Generated sealing key, unless [llm.credentials] kek is set
 └── <shard_uuid>/
-    ├── arena.bin              # Vector arena, mmap'd
-    ├── arena.header           # Arena metadata (4096 bytes)
+    ├── shard.uuid             # 16 bytes; the shard's stable UUIDv7
+    ├── arena.bin              # Metadata arena, mmap'd; its first page is the arena header
     ├── wal/
     │   ├── 0000000000.wal     # WAL segment 0
     │   ├── 0000000001.wal     # WAL segment 1
     │   └── ...
     ├── metadata.redb          # redb metadata store ([10. Metadata + Graph Store])
-    └── checkpoints/
-        ├── 0000000003.ckpt    # Most recent checkpoint
-        └── ...
+    ├── namespaces.catalog     # Interned-namespace cache; see §3a
+    ├── ns/
+    │   └── <namespace_id>/    # Per-namespace stores; reserved, see §3a
+    │       ├── memory_text.tantivy/
+    │       └── statements.tantivy/
+    └── snapshots/
+        └── 00000000000000000007/   # One directory per snapshot, named by id
+            ├── manifest.json       # Per-file BLAKE3 + the bundle's as-of LSN
+            ├── arena.bin
+            ├── metadata.redb
+            ├── shard.uuid
+            ├── hnsw.{graph,data,brain}
+            └── wal/                # Every segment at or below the as-of LSN
 ```
 
+The arena header is not a separate file: it is the first page of `arena.bin`, and the checkpoint sequence `msync`s that page so a grown capacity survives a crash. Checkpoints are likewise not files — a checkpoint is a row in the metadata store plus its `CHECKPOINT_BEGIN` / `CHECKPOINT_END` WAL records.
+
+Derived indexes live beside the substrate in the same directory and are rebuildable rather than durable: `entity.hnsw`, `statement.hnsw`, `statements.tantivy/`, `memory_text.tantivy/`, and `llm_cache.redb`. Each is created by its owning module on first use.
+
 The exact paths and naming conventions are part of the storage format. They MUST be stable within a format version.
+
+### 3a. The namespace catalog
+
+`namespaces.catalog` is a **cache**, not an authority. It is a version-1 JSON
+object holding each interned namespace's numeric `id` and human `name`:
+
+```json
+{"version":1,"namespaces":[{"id":0,"name":"brain"}]}
+```
+
+The authority is the shared shard `metadata.redb`'s namespace-by-name table.
+A boot that finds the catalog missing, unreadable or disagreeing with that
+table MUST log the condition and rewrite the catalog from the table; none of
+those conditions may fail a boot. The catalog takes no part in WAL replay and
+MUST NOT be able to make a committed metadata write disappear. This asymmetry
+exists because the catalog's purpose is to let a boot enumerate namespaces
+*before* opening a namespace store — a need that only becomes load-bearing
+when the metadata store itself is split per namespace, at which point the
+authority moves here.
+
+Replacement MUST be atomic: write a temporary file in the shard directory,
+`fsync` it, rename it over `namespaces.catalog`, then `fsync` the shard
+directory. An absent catalog after a crash is therefore harmless.
+
+A namespace's `ns/<id>/` directory is created after its metadata transaction
+commits, never inside it: a file write cannot join a redb transaction, and a
+catalog naming a namespace the store never committed is the one inconsistency
+that would matter. At boot, an entry without a directory gets one.
+
+A numeric `ns/<id>/` directory with neither a catalog entry nor a store row
+MUST be reported and left untouched. Reconciliation never deletes an
+unrecognised namespace directory: it may hold a tenant's data, and no recovery
+path has the standing to discard it.
 
 ## 4. The "log is truth" invariant
 
@@ -88,53 +143,53 @@ After any state-mutating operation:
 - If the WAL record is fsync'd, the operation is durable. Recovery will replay it.
 - If the WAL record is not fsync'd, the operation is treated as never having happened.
 
-The arena and metadata stores are eventually-consistent with the WAL. They lag the WAL slightly (writes to them happen after the WAL fsync). On a crash, recovery replays WAL records to bring the arena and metadata back into sync.
+The metadata store lags the WAL slightly: its commit happens after the WAL's `fdatasync`, within the same request. The arena lags it entirely — the live write path never writes a vector into a slot, and the arena is populated by replay ([`03_write_path.md`](03_write_path.md) §5). On a crash, recovery replays WAL records to bring both into sync.
 
-This is the standard write-ahead-log invariant. Brain uses it ruthlessly: at no point does Brain consider an operation durable just because it's reflected in the arena or metadata. The WAL fsync is the durability barrier; everything else is bookkeeping.
+This is the standard write-ahead-log invariant. Brain uses it ruthlessly: at no point does Brain consider an operation durable just because it's reflected in the arena or metadata. The WAL's `fdatasync` is the durability barrier; everything else is derived.
+
+One number carries that invariant across a restart: the shard's durable watermark, the highest **contiguous** prefix of WAL records whose metadata commits have landed. Recovery skips at or below it and replays above it, so it must never run ahead of a record that has not committed. See [`04_recovery.md`](04_recovery.md) §3 and [14.02 §13a](../14_concurrency/02_writer_model.md).
 
 ## 5. The latency budget
 
-Storage-layer latency targets per operation:
+Storage-layer **design targets** per operation. None of these is a measurement, and no percentile in this chapter has ever been measured:
 
 | Operation | Target |
 |---|---|
 | WAL append (group-committed) | 50–500 µs |
-| WAL fsync (with RWF_DSYNC) | bound by NVMe write latency |
+| WAL durability (`write_at` + `fdatasync`) | bound by device write latency |
 | Arena slot read (page cache hit) | < 100 ns |
 | Arena slot read (page cache miss, NVMe) | 50–200 µs |
-| Arena slot write | < 1 µs (memcpy into mmap region) |
+| Arena slot write (replay and hard-forget only) | < 1 µs (memcpy into the mapping) |
 | Recovery replay (per WAL record) | < 100 µs |
 
-Recovery throughput target: at least 100K records/second (sustained), so a 1 GiB WAL recovers in ~30 seconds.
+Recovery throughput **target**: at least 100K records/second sustained, which would put a 1 GiB WAL at roughly 30 seconds. Treat it as the number the design aims at, not one a deployment has produced.
 
 ## 6. Why mmap for the arena
 
 The arena could have used direct I/O reads. Brain uses mmap because:
 
-- **Zero-copy reads.** ANN search reads vectors as `&[f32]` slices directly from the mmap'd region. No copy from kernel buffers.
-- **OS-managed working set.** The kernel's page cache decides what's hot and what's cold. Better than any application-level cache.
-- **Simple growth.** Extend the file with `fallocate`; remap with `mremap` (or via re-mapping in Brain's address space).
+- **Borrowed metadata reads.** The allocator reads `&Slot` directly from the mapping. Embeddings are never read from this file.
+- **OS-managed working set.** The kernel's page cache decides what's hot and what's cold.
+- **Simple growth.** Extend the file with `fallocate`; resize the mapping with `mremap(MREMAP_MAYMOVE)`.
 - **Snapshot-friendly.** A point-in-time view of the arena is just the bytes of the file at that instant. Reflink-based snapshots are a single ioctl.
 
-The cost: TLB pressure on very large arenas. Discussed in [01.05 Hardware and Targets](../01_architecture/05_hardware_and_targets.md) §3.3.
+The mapping is `PROT_READ | PROT_WRITE`, `MAP_SHARED`, over the whole file, with `MADV_RANDOM` and `MADV_DONTDUMP` applied as non-fatal hints.
 
-## 7. Why O_DIRECT for the WAL
+The cost: TLB pressure on very large arenas, and no huge pages to relieve it — Transparent Huge Pages do not apply to a file-backed mapping. Discussed in [01.05 Hardware and Targets](../01_architecture/05_hardware_and_targets.md) §3.3.
 
-The WAL has the opposite access pattern from the arena:
+## 7. The WAL's I/O model: buffered io_uring, not O_DIRECT
 
-- Always written sequentially.
-- Never read after fsync (except during recovery).
-- Doesn't benefit from page cache (no future re-reads).
+The WAL has the opposite access pattern from the arena: always written sequentially, never read except during recovery, and nothing re-reads a byte it has written.
 
-`O_DIRECT` bypasses the page cache, performing direct DMA between user-space buffers and the storage device. For Brain's WAL, this:
+That pattern argues for `O_DIRECT`, and Brain does **not** use it. A segment is a `glommio::io::BufferedFile`, so every open, write and sync goes through io_uring on the shard's own executor, through the page cache.
 
-- Eliminates double-buffering (kernel buffer + Brain's buffer).
-- Reduces page-cache pollution from data Brain does not re-read.
-- Gives more predictable latency (Brain controls buffer ownership).
+Durability is **two io_uring operations**, not one: `write_at` for the batch's bytes, then `fdatasync`. `pwritev2(RWF_DSYNC)` would collapse them into one syscall with the same guarantee, and Glommio's typed `BufferedFile` API does not expose `RWF_DSYNC` — so the equivalent pair is what ships, at the cost of one extra syscall per batch rather than per record.
+
+What buffered I/O costs here is double-buffering and some page-cache pollution from bytes nothing re-reads. What it buys is that the WAL has **no alignment constraints at all**: records are packed back-to-back at byte offsets, no buffer has to be block-aligned, and no flush has to be padded up to a block boundary. The record framing is simpler for it.
 
 ## 8. The two parts of this spec
 
-The arena and the WAL are different beasts. The arena is read-heavy, mmap-friendly, no-fsync. The WAL is write-heavy, sequential-only, fsync-critical.
+The arena and the WAL are different beasts. The arena is read-once-per-boot, mmap-friendly, no-fsync-on-the-write-path. The WAL is write-heavy, sequential-only, durability-critical.
 
 They are documented separately in this spec but their interaction during a write is what makes Brain durable. The write-path file ([`03_write_path.md`](03_write_path.md)) shows them coordinated.
 

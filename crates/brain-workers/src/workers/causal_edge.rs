@@ -54,6 +54,8 @@
 //!   superseded the original edge persists. Tracked as a known v1
 //!   limitation; edge_scrub can be extended later.
 
+use brain_metadata::DeclScope;
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -62,7 +64,8 @@ use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::{
-    EdgeKind, EdgeKindRef, EntityId, MemoryId, NodeRef, PredicateId, SpaceId, StatementId,
+    EdgeKind, EdgeKindRef, EntityId, MemoryId, NamespaceId, NodeRef, PredicateId, SpaceId,
+    StatementId,
 };
 use brain_core::{EvidenceRef, Statement, StatementObject};
 use brain_metadata::schema::predicate::predicate_lookup_by_qname;
@@ -78,6 +81,7 @@ use futures_lite::FutureExt;
 use glommio::timer::sleep;
 use tracing::{trace, warn};
 
+use super::Scope;
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 use crate::error::WorkerError;
@@ -208,7 +212,7 @@ pub fn resolve_whitelist(
         .read_txn()
         .map_err(|e| WorkerError::Ops(format!("causal_edge read_txn: {e:?}")))?;
     for (ns, name) in qnames {
-        match predicate_lookup_by_qname(&rtxn, ns, name) {
+        match predicate_lookup_by_qname(&rtxn, DeclScope::base(ns), name) {
             Ok(Some(predicate)) => {
                 out.insert(predicate.id);
             }
@@ -273,8 +277,13 @@ async fn do_causal_edge_cycle(
     // the worker is built before the metadata DB is wired up with the
     // schema's predicates. First cycle resolves once and caches.
     if worker.resolved.get().is_none() {
-        let metadata = ctx.ops.executor.metadata.clone();
-        let resolved = resolve_whitelist(&metadata, &worker.knobs.whitelist_qnames)?;
+        let mut resolved = HashSet::new();
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            resolved.extend(resolve_whitelist(
+                &metadata,
+                &worker.knobs.whitelist_qnames,
+            )?);
+        }
         let count = resolved.len() as u64;
         let _ = worker.resolved.set(resolved);
         worker.metrics.set_whitelist_resolved(count);
@@ -282,9 +291,9 @@ async fn do_causal_edge_cycle(
     let whitelist = worker.resolved.get().expect("resolved set populated above");
 
     let mut pairs: Vec<(MemoryId, MemoryId, f32)> = Vec::new();
-    // Owning space of each effect memory, from its statement's row: the
-    // edge write must carry the tenant's space (see the submit below).
-    let mut spaces: HashMap<MemoryId, SpaceId> = HashMap::new();
+    // Owning tenant scope of each effect memory, from its row: the edge
+    // write must carry both halves (see the submit below).
+    let mut spaces: HashMap<MemoryId, Scope> = HashMap::new();
     let mut processed = 0usize;
     while processed < cfg.batch_size {
         if started.elapsed() >= cfg.max_runtime {
@@ -341,14 +350,14 @@ async fn do_causal_edge_cycle(
         0usize
     } else {
         let created_at = now_unix_nanos_causal();
-        // One Write per owning space. `apply_link`'s tenant wall drops any
-        // Memory endpoint whose row is not in `write.space_id`, so stamping
-        // `SpaceId::default()` here silently discarded every Caused edge for
-        // real (non-default-space) tenants.
-        let mut by_space: HashMap<SpaceId, Vec<(MemoryId, MemoryId, f32)>> = HashMap::new();
+        // One Write per owning tenant scope. `apply_link`'s tenant wall
+        // drops any Memory endpoint whose row is not in `write.space_id`,
+        // and a write that names no namespace lands under the system one,
+        // which no tenant read can reach.
+        let mut by_space: HashMap<Scope, Vec<(MemoryId, MemoryId, f32)>> = HashMap::new();
         for pair in &pairs {
-            let space = spaces.get(&pair.1).copied().unwrap_or_default();
-            by_space.entry(space).or_default().push(*pair);
+            let scope = spaces.get(&pair.1).copied().unwrap_or_default();
+            by_space.entry(scope).or_default().push(*pair);
         }
         let real_writer = ctx
             .ops
@@ -359,7 +368,10 @@ async fn do_causal_edge_cycle(
             .ok_or_else(|| {
                 WorkerError::Ops("causal_edge: unified path requires RealWriterHandle".into())
             })?;
-        for (space, links) in by_space {
+        for (scope, links) in by_space {
+            let (namespace_id, space_id_bytes) = scope;
+            let space = SpaceId::from(space_id_bytes);
+            let namespace = NamespaceId::from(namespace_id);
             let phases: Vec<Phase> = links
                 .iter()
                 .map(|(cause, effect, weight)| Phase::Link {
@@ -374,8 +386,9 @@ async fn do_causal_edge_cycle(
                 })
                 .collect();
             let request_hash = hash_causal_batch(&links);
-            let write =
-                Write::from_phases(WriteId::new(), space, phases).with_request_hash(request_hash);
+            let write = Write::from_phases(WriteId::new(), space, phases)
+                .with_namespace(namespace)
+                .with_request_hash(request_hash);
             real_writer
                 .submit(write)
                 .await
@@ -402,9 +415,24 @@ fn collect_pairs_for_statement(
     whitelist: &HashSet<PredicateId>,
     knobs: &CausalEdgeKnobs,
     pairs: &mut Vec<(MemoryId, MemoryId, f32)>,
-    spaces: &mut HashMap<MemoryId, SpaceId>,
+    spaces: &mut HashMap<MemoryId, Scope>,
 ) -> Result<Option<CausalSkipReason>, WorkerError> {
-    let metadata = ctx.ops.executor.metadata.clone();
+    let metadata = ctx
+        .ops
+        .executor
+        .stores
+        .sweep_targets()
+        .into_iter()
+        .find(|store| {
+            store
+                .read_txn()
+                .ok()
+                .and_then(|rtxn| statement_get(&rtxn, sid).ok().flatten())
+                .is_some()
+        });
+    let Some(metadata) = metadata else {
+        return Ok(Some(CausalSkipReason::StatementMissing));
+    };
     let rtxn = metadata
         .read_txn()
         .map_err(|e| WorkerError::Ops(format!("causal_edge read_txn: {e:?}")))?;
@@ -427,8 +455,23 @@ fn collect_pairs_for_statement(
         return Ok(Some(CausalSkipReason::LowConfidence));
     }
 
+    // Evidence and related statements are addressed in the statement's scope.
+    let stmt_scope = {
+        use brain_metadata::tables::statement::STATEMENTS_TABLE;
+        let table = rtxn
+            .open_table(STATEMENTS_TABLE)
+            .map_err(|e| WorkerError::Ops(format!("open STATEMENTS_TABLE: {e}")))?;
+        let row = table
+            .get(&sid.to_bytes())
+            .map_err(|e| WorkerError::Ops(format!("STATEMENTS_TABLE.get: {e}")))?;
+        let Some(row) = row else {
+            return Ok(Some(CausalSkipReason::StatementMissing));
+        };
+        row.value().scope()
+    };
     let effect_memories = top_evidence_memory_ids(
         &rtxn,
+        stmt_scope,
         &statement.evidence,
         knobs.max_effect_memories_per_statement,
     )?;
@@ -444,7 +487,7 @@ fn collect_pairs_for_statement(
             for em in &effect_memories {
                 if let Ok(Some(g)) = t.get(&em.to_be_bytes()) {
                     let m: MemoryMetadata = g.value();
-                    spaces.insert(*em, SpaceId(uuid::Uuid::from_bytes(m.space_id_bytes)));
+                    spaces.insert(*em, (m.namespace_id, m.space_id_bytes));
                 }
             }
         }
@@ -470,25 +513,6 @@ fn collect_pairs_for_statement(
         }
     };
 
-    // The processed statement's `(namespace, space)` scope, read from
-    // its row, so the related-statement walk stays within this tenant.
-    let stmt_scope = {
-        use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
-        rtxn.open_table(STATEMENTS_TABLE)
-            .ok()
-            .and_then(|t| {
-                t.get(&sid.to_bytes()).ok().flatten().map(|g| {
-                    let m: StatementMetadata = g.value();
-                    brain_metadata::RowScope::from_bytes(m.namespace_id, m.space_id_bytes)
-                })
-            })
-            .unwrap_or_else(|| {
-                brain_metadata::RowScope::from_bytes(
-                    brain_core::NamespaceId::SYSTEM.raw(),
-                    [0u8; 16],
-                )
-            })
-    };
     let related = related_statements_for_entity(
         &rtxn,
         stmt_scope,
@@ -501,8 +525,12 @@ fn collect_pairs_for_statement(
 
     let mut produced = 0usize;
     for r in &related {
-        let cause_memories =
-            top_evidence_memory_ids(&rtxn, &r.evidence, knobs.max_cause_memories_per_statement)?;
+        let cause_memories = top_evidence_memory_ids(
+            &rtxn,
+            stmt_scope,
+            &r.evidence,
+            knobs.max_cause_memories_per_statement,
+        )?;
         for cm in &cause_memories {
             for em in &effect_memories {
                 if cm == em {
@@ -530,6 +558,7 @@ fn collect_pairs_for_statement(
 /// presence here would write an edge that immediately dangles.
 fn top_evidence_memory_ids(
     rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
     evidence: &EvidenceRef,
     cap: usize,
 ) -> Result<Vec<MemoryId>, WorkerError> {
@@ -542,7 +571,7 @@ fn top_evidence_memory_ids(
             .map(|e| (e.memory_id, e.confidence_milli))
             .collect(),
         EvidenceRef::Overflow(oid) => {
-            let loaded = evidence_overflow_load(rtxn, *oid)
+            let loaded = evidence_overflow_load(rtxn, scope, *oid)
                 .map_err(|e| WorkerError::Ops(format!("evidence_overflow_load: {e}")))?;
             loaded
                 .unwrap_or_default()
@@ -665,8 +694,14 @@ mod tests {
         // Declare exactly one of the whitelist predicates.
         let declared_id = {
             let wtxn = db.write_txn().unwrap();
-            let id =
-                predicate_intern_or_get(&wtxn, "brain", "caused_by", 1, 1_700_000_000_000).unwrap();
+            let id = predicate_intern_or_get(
+                &wtxn,
+                DeclScope::base("brain"),
+                "caused_by",
+                1,
+                1_700_000_000_000,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
             id
         };
@@ -691,8 +726,14 @@ mod tests {
         // one and assert the valid one still resolves.
         let _good_id = {
             let wtxn = db.write_txn().unwrap();
-            let id =
-                predicate_intern_or_get(&wtxn, "brain", "led_to", 1, 1_700_000_000_000).unwrap();
+            let id = predicate_intern_or_get(
+                &wtxn,
+                DeclScope::base("brain"),
+                "led_to",
+                1,
+                1_700_000_000_000,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
             id
         };

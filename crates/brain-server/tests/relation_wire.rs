@@ -24,33 +24,7 @@ use brain_protocol::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
@@ -443,6 +417,7 @@ async fn supersede_explicit_returns_new_id_and_version() {
             old_relation_id: old_id,
             new_relation: create_request("brain:related_to", a, b),
             request_id: rid(),
+            act_as: None,
         }),
     )
     .await;
@@ -484,8 +459,10 @@ async fn tombstone_flips_current_state() {
         7,
         RequestBody::RelationTombstone(RelationTombstoneRequest {
             relation_id: rel_id,
-            reason: "test".into(),
+            reason: 2,
+            reason_message: "test".into(),
             request_id: rid(),
+            act_as: None,
         }),
     )
     .await;
@@ -706,8 +683,10 @@ async fn traverse_two_hop() {
         13,
         RequestBody::RelationTombstone(RelationTombstoneRequest {
             relation_id: ab,
-            reason: "test tombstone".into(),
+            reason: 2,
+            reason_message: "test tombstone".into(),
             request_id: rid(),
+            act_as: None,
         }),
     )
     .await;

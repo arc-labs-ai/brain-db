@@ -4,18 +4,21 @@
 //!   dispatcher → handle_encode → plan_encode_inner →
 //!   RealWriterHandle::submit(Write) → metadata + HNSW
 //!
-//! Embedder is a deterministic mock for offline runs. One test
-//! exercises the real BGE dispatcher when `BRAIN_EMBED_MODEL_DIR` is
-//! set.
+//! The embedder is a deterministic mock: the write path's contract is the
+//! width, the fingerprint and the order in which stages run, none of which
+//! depends on which endpoint served the vector.
 
+use redb::ReadableTable;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, DispatchOutcome, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, DispatchOutcome, OpsContext};
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{EncodeRequest, RequestBody};
 use brain_protocol::envelope::response::{EncodeResponse, ResponseBody};
 
@@ -23,23 +26,37 @@ use brain_protocol::envelope::response::{EncodeResponse, ResponseBody};
 // Mock dispatcher: deterministic per-text vector + stable fingerprint.
 // ---------------------------------------------------------------------------
 
-struct MockDispatcher;
+struct MockDispatcher {
+    embed_calls: Arc<AtomicUsize>,
+}
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        // Hash text bytes into a few slots so distinct texts yield
-        // distinct vectors. Norm doesn't matter for these tests.
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            self.embed_calls.fetch_add(1, Ordering::Relaxed);
+            let mut v = [0.0f32; VECTOR_DIM];
+            // Hash text bytes into a few slots so distinct texts yield
+            // distinct vectors. Norm doesn't matter for these tests.
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
@@ -51,11 +68,14 @@ impl Dispatcher for MockDispatcher {
 
 struct Fixture {
     ctx: OpsContext,
+    metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
 
 fn build_fixture() -> Fixture {
-    build_fixture_with_embedder(Arc::new(MockDispatcher) as Arc<dyn Dispatcher>)
+    build_fixture_with_embedder(Arc::new(MockDispatcher {
+        embed_calls: Arc::new(AtomicUsize::new(0)),
+    }) as Arc<dyn Dispatcher>)
 }
 
 fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
@@ -64,13 +84,17 @@ fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
-    let executor =
-        ExecutorContext::new(embedder, shared, metadata, writer as Arc<dyn WriterHandle>);
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
+        embedder,
+        shared,
+        hnsw_writer,
+        metadata.clone(),
+        tempdir.path(),
+    );
 
     Fixture {
         ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor),
+        metadata,
         _tempdir: tempdir,
     }
 }
@@ -118,6 +142,73 @@ fn encode_full_pipeline_returns_memory_id() {
         assert_eq!(enc.salience, 0.5, "salience is the router default");
         assert_eq!(enc.auto_edges_added, 0);
     })
+}
+
+/// The shard executor must be able to run a second operation while the model
+/// call is in flight. A dispatcher that sleeps makes the assertion independent
+/// of model speed: inline embedding makes the second operation observe a
+/// finished embed, while the blocking-pool path observes it still running.
+#[test]
+fn same_shard_operation_progresses_during_offloaded_embed() {
+    run_in_glommio(|| async {
+        struct SlowDispatcher {
+            started: Arc<AtomicBool>,
+            finished: Arc<AtomicBool>,
+        }
+
+        impl Dispatcher for SlowDispatcher {
+            fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move {
+                    self.started.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(100));
+                    self.finished.store(true, Ordering::SeqCst);
+                    Ok([0.0; VECTOR_DIM])
+                })
+            }
+
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    let mut out = Vec::with_capacity(texts.len());
+                    for t in texts {
+                        out.push(self.embed(t).await?);
+                    }
+                    Ok(out)
+                })
+            }
+
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0xAD; 16]
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let second_operation_completed = Arc::new(AtomicBool::new(false));
+        let embedder: Arc<dyn Dispatcher> = Arc::new(SlowDispatcher {
+            started: started.clone(),
+            finished: finished.clone(),
+        });
+
+        let embed = brain_ops::embedding::embed_reactor_safe(&embedder, "slow cue");
+        let second = async {
+            while !started.load(Ordering::SeqCst) {
+                glommio::timer::sleep(Duration::from_millis(1)).await;
+            }
+            second_operation_completed.store(true, Ordering::SeqCst);
+            !finished.load(Ordering::SeqCst)
+        };
+        let (embedded, progressed_while_in_flight) = futures_lite::future::zip(embed, second).await;
+
+        assert!(embedded.is_ok());
+        assert!(second_operation_completed.load(Ordering::SeqCst));
+        assert!(progressed_while_in_flight);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -332,12 +423,11 @@ fn encode_without_an_llm_credential_is_rejected_at_the_door() {
 
 #[test]
 fn encode_is_admitted_when_credential_state_is_unknown() {
-    // `can_serve` returning `None` means "unknown without I/O". The
-    // synchronous write path must not block on a credential broker, and a
-    // cold cache is not evidence of a missing key — so the write is ADMITTED
-    // and the derivation stages resolve properly (and retry) when they run.
-    // Rejecting here would fail every write for the first request after a
-    // restart.
+    // `can_serve` returning `None` means "unknown" — the resolver could not
+    // read its own store. That is not evidence of a missing key, so the write
+    // is ADMITTED and the derivation stages resolve (and retry) when they run.
+    // Rejecting here would turn a transient storage fault into a tenant-facing
+    // refusal for a namespace whose credential is perfectly good.
     run_in_glommio(|| async {
         let mut fix = build_fixture();
         fix.ctx = fix
@@ -405,10 +495,9 @@ fn encode_conflict_returns_conflict_error_code() {
 // 4. Memory kind is router-decided.
 // ---------------------------------------------------------------------------
 //
-// The client can no longer choose the memory kind (the `kind` field is
-// gone from ENCODE); the write router files every text encode as
-// Episodic. The old "Consolidated is rejected" test exercised a
-// capability that no longer exists on this path.
+// The client does not choose the memory kind — ENCODE carries no `kind`
+// field — so the write router files every text encode as Episodic. There
+// is nothing on this path for a per-kind rejection test to exercise.
 
 // ---------------------------------------------------------------------------
 // 5b. Fingerprint dedup (a).
@@ -488,6 +577,39 @@ fn same_text_dedupes_to_one_memory() {
 }
 
 #[test]
+fn duplicate_encode_skips_embedding() {
+    run_in_glommio(|| async {
+        let embed_calls = Arc::new(AtomicUsize::new(0));
+        let fix = build_fixture_with_embedder(Arc::new(MockDispatcher {
+            embed_calls: embed_calls.clone(),
+        }) as Arc<dyn Dispatcher>);
+
+        let first = unwrap_encode_resp(
+            dispatch(
+                RequestBody::Encode(encode_req_with_dedup([11; 16], "count me", 1)),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!first.was_deduplicated);
+
+        let second = unwrap_encode_resp(
+            dispatch(
+                RequestBody::Encode(encode_req_with_dedup([12; 16], "count me", 1)),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(second.was_deduplicated);
+        assert_eq!(embed_calls.load(Ordering::Relaxed), 1);
+    })
+}
+
+#[test]
 fn allow_duplicates_forces_distinct_memories() {
     // The `allow_duplicates` opt-out bypasses content dedup: byte-identical
     // text under the same context becomes two distinct memories, neither
@@ -525,11 +647,29 @@ fn allow_duplicates_forces_distinct_memories() {
     })
 }
 
+/// Two subjects saying the same thing are two facts, not one: identical text
+/// from two credentials dedups to neither.
+///
+/// The dedup partition is `(space, subject)`. It is NOT the session, and the
+/// test this replaced asserted that it was — it wrote identical text in two
+/// sessions as one caller and required two memories. That property is not
+/// offered: the same subject re-asserting identical text in a later session
+/// folds, which is the whole point of an exact-dedup keyed on the subject.
+///
+/// What IS forbidden is the fold this test pins against. Under the old bare
+/// hash, two subjects writing identical text in ONE session shared a key and
+/// one memory folded into the other's row — a cross-subject fold, and a
+/// membership oracle: a writer could learn that someone else had said a
+/// specific thing by saying it and watching for the hit.
 #[test]
-fn dedup_different_context_no_hit() {
+fn identical_text_from_two_subjects_dedups_to_neither() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        let ctx_a = unwrap_encode_resp(
+
+        let mut other = brain_ops::RequestCaller::for_tests();
+        other.user_id = [0xB2; 16];
+
+        let first = unwrap_encode_resp(
             dispatch(
                 RequestBody::Encode(encode_req_with_dedup([5; 16], "same text", 1)),
                 brain_ops::RequestCaller::for_tests(),
@@ -538,23 +678,25 @@ fn dedup_different_context_no_hit() {
             .await
             .unwrap(),
         );
-        let ctx_b = unwrap_encode_resp(
+        let second = unwrap_encode_resp(
             dispatch(
-                RequestBody::Encode(encode_req_with_dedup([6; 16], "same text", 2)),
-                brain_ops::RequestCaller::for_tests(),
+                RequestBody::Encode(encode_req_with_dedup([6; 16], "same text", 1)),
+                other,
                 &fix.ctx,
             )
             .await
             .unwrap(),
         );
-        assert_ne!(
-            ctx_a.memory_id, ctx_b.memory_id,
-            "different context partitions"
-        );
-        assert!(!ctx_a.was_deduplicated);
+
+        assert!(!first.was_deduplicated);
         assert!(
-            !ctx_b.was_deduplicated,
-            "ctx 2 must not hit ctx 1's fingerprint"
+            !second.was_deduplicated,
+            "a second subject's identical text must not hit the first subject's \
+             fingerprint -- that fold is both a wrong answer and an oracle"
+        );
+        assert_ne!(
+            first.memory_id, second.memory_id,
+            "two subjects, two memories",
         );
     })
 }
@@ -633,13 +775,39 @@ fn encode_persists_text_to_texts_table_atomically() {
         // and equals exactly what we encoded. Same redb file the live
         // writer just wrote.
         let memory_id_bytes = resp.memory_id.to_be_bytes();
-        let rtxn = fix.ctx.executor.metadata.read_txn().expect("read_txn");
+        // The caller that wrote is `RequestCaller::for_tests()`, whose
+        // namespace is not the fixture context's: a read through
+        // `ctx.executor.tenant_store()` resolves the context's own namespace
+        // and finds a store the write never touched.
+        let store = brain_ops::test_support::default_tenant_store(&fix.ctx);
+        let rtxn = store.read_txn().expect("read_txn");
         let table = rtxn.open_table(TEXTS_TABLE).expect("texts table exists");
         let row = table
             .get(memory_id_bytes)
             .expect("get ok")
             .expect("texts row present");
-        assert_eq!(row.value(), text.as_bytes());
+        assert!(
+            matches!(row.value(), brain_metadata::MemoryPayload::Subject(_)),
+            "a first-party ENCODE names a subject, so its text is stored SEALED and never in \
+             the clear"
+        );
+        drop(row);
+        // And the seal really opens to the text that was written.
+        assert_eq!(
+            brain_metadata::TextReader::open(
+                &rtxn,
+                store.subject_keys(),
+                brain_metadata::RowScope::new(
+                    fix.ctx.executor.caller_namespace,
+                    fix.ctx.executor.caller_space,
+                ),
+            )
+            .expect("open texts")
+            .get_string(brain_core::MemoryId::from_be_bytes(memory_id_bytes))
+            .expect("text opens")
+            .expect("text present"),
+            text
+        );
     })
 }
 
@@ -647,33 +815,55 @@ fn encode_persists_text_to_texts_table_atomically() {
 /// Returns `None` if the row is absent and panics on any other error
 /// (open / get / borrow) — tests use this on the happy path only.
 fn read_text(fix: &Fixture, memory_id: u128) -> Option<Vec<u8>> {
-    use brain_metadata::tables::text::TEXTS_TABLE;
-    let rtxn = fix.ctx.executor.metadata.read_txn().expect("read_txn");
-    let table = rtxn.open_table(TEXTS_TABLE).expect("texts table exists");
-    table
-        .get(memory_id.to_be_bytes())
-        .expect("texts get")
-        .map(|g| g.value().to_vec())
+    let store = brain_ops::test_support::default_tenant_store(&fix.ctx);
+    let rtxn = store.read_txn().expect("read_txn");
+    brain_metadata::TextReader::open(
+        &rtxn,
+        store.subject_keys(),
+        brain_metadata::RowScope::new(
+            fix.ctx.executor.caller_namespace,
+            fix.ctx.executor.caller_space,
+        ),
+    )
+    .expect("open texts")
+    .get(brain_core::MemoryId::from(memory_id))
+    .expect("text opens")
+    .map(|b| b.to_vec())
 }
 
+/// Text with no content is refused before the writer — and whitespace
+/// counts as no content.
+///
+/// A single space passed the old byte-level `is_empty()` check and was
+/// embedded, persisted, indexed and auto-linked, producing a memory that
+/// occupied an id, a vector slot and graph edges while saying nothing.
+/// Asserted here at dispatch, not only in the planner's own unit test,
+/// because the guarantee that matters is that no caller can get such a row
+/// through the front door.
 #[test]
-fn encode_empty_text_is_rejected_at_planner() {
+fn encode_blank_text_is_rejected_at_planner() {
     use brain_ops::ErrorCode;
     run_in_glommio(|| async {
         let fix = build_fixture();
-        let err = dispatch(
-            RequestBody::Encode(encode_req([0x61; 16], "")),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .expect_err("empty text must be rejected upstream of the writer");
-        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
-        let msg = format!("{err:?}");
-        assert!(
-            msg.contains("text") && (msg.contains("empty") || msg.contains("non-empty")),
-            "error should mention text/empty, got: {msg}",
-        );
+        for blank in ["", " ", "   ", "\t\n", "\u{00a0}"] {
+            let err = dispatch(
+                RequestBody::Encode(encode_req([0x61; 16], blank)),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .expect_err("blank text must be rejected upstream of the writer");
+            assert_eq!(err.error_code(), ErrorCode::InvalidRequest, "{blank:?}");
+            let msg = format!("{err:?}");
+            assert!(
+                msg.contains("text"),
+                "{blank:?}: should name the field, got {msg}"
+            );
+            assert!(
+                msg.contains("non-whitespace"),
+                "{blank:?}: should state the rule, got {msg}"
+            );
+        }
     })
 }
 
@@ -841,34 +1031,161 @@ fn encode_fresh_then_replay_returns_was_deduplicated_false() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Real-embedder gated test. Skips when env var is unset.
+// Vector round trip: ENCODE → MEMORY_INSPECT.
 // ---------------------------------------------------------------------------
 
+/// ENCODE persists a frame and pointer, and inspect hydrates the same vector.
+/// The artifact bundle carries no embedding copy.
 #[test]
-fn encode_with_real_embedder_end_to_end() {
+fn encoded_vector_round_trips_through_frames_and_inspect() {
+    use brain_protocol::envelope::request::MemoryInspectRequest;
+
     run_in_glommio(|| async {
-        let Ok(model_dir) = std::env::var("BRAIN_EMBED_MODEL_DIR") else {
-            eprintln!("BRAIN_EMBED_MODEL_DIR unset; skipping BGE end-to-end test");
-            return;
-        };
+        let fix = build_fixture();
+        let text = "a vector with a distinct value in every lane";
+        let expected = MockDispatcher {
+            embed_calls: Arc::new(AtomicUsize::new(0)),
+        }
+        .embed(text)
+        .await
+        .unwrap();
 
-        let model_dir = std::path::PathBuf::from(model_dir);
-        let handle = brain_embed::ModelHandle::load(&brain_embed::EmbedderConfig::new(model_dir))
-            .expect("BGE model loads");
-        let dispatcher = brain_embed::CpuDispatcher::new(handle);
-        let fix = build_fixture_with_embedder(Arc::new(dispatcher) as Arc<dyn Dispatcher>);
-
-        let req = encode_req([0x7E; 16], "the real embedder is plumbed end-to-end");
-        let resp = unwrap_encode_resp(
+        let enc = unwrap_encode_resp(
             dispatch(
-                RequestBody::Encode(req),
+                RequestBody::Encode(encode_req([0x5A; 16], text)),
                 brain_ops::RequestCaller::for_tests(),
                 &fix.ctx,
             )
             .await
             .unwrap(),
         );
-        assert_ne!(resp.memory_id, 0);
-        assert!(!resp.was_deduplicated);
+
+        // The resolver every per-candidate read goes through.
+        {
+            let store = fix.ctx.executor.tenant_store().unwrap();
+            let rtxn = store.read_txn().unwrap();
+            let got = brain_metadata::memory_frames::read_memory_frame(
+                &store,
+                &rtxn,
+                brain_core::MemoryId::from(enc.memory_id),
+            )
+            .expect("the vector opens")
+            .expect("vector resolves by id");
+            assert_eq!(got, expected, "every float survives the write path");
+        }
+
+        // The inspect view, hydrated from that same row.
+        let inspected = match single_body(
+            dispatch(
+                RequestBody::MemoryInspect(MemoryInspectRequest {
+                    memory_id: enc.memory_id,
+                    act_as: None,
+                }),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        ) {
+            ResponseBody::MemoryInspect(r) => r,
+            other => panic!("expected ResponseBody::MemoryInspect, got {other:?}"),
+        };
+        assert_eq!(inspected.text, text);
+        assert_eq!(
+            inspected.artifact.vector.as_slice(),
+            expected.as_slice(),
+            "MEMORY_INSPECT must report the embedding verbatim",
+        );
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Schema presence on the ack.
+// ---------------------------------------------------------------------------
+
+const ACME_SCHEMA: &str = r#"
+namespace acme
+
+define entity_type Widget { attributes {} }
+
+define predicate blocked_by {
+    kind: Fact
+    object: Value<text>
+}
+"#;
+
+/// The space every caller in this section acts in.
+const ACME_SPACE: [u8; 16] = [0xCD; 16];
+
+fn acme_caller() -> brain_ops::RequestCaller {
+    brain_ops::RequestCaller::from_scope(
+        brain_core::SpaceId(uuid::Uuid::from_bytes(ACME_SPACE)),
+        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
+        "acme".to_string(),
+        brain_metadata::api_keys::bits::FULL,
+    )
+}
+
+/// `has_active_schema` is what a client reads to tell a schemaless
+/// deployment from one whose declared predicates this text failed to match.
+/// A tenant that has declared nothing must therefore report `false`, and the
+/// same tenant must report `true` once it declares a vocabulary — the write
+/// path answers from the store, not from a constant.
+#[test]
+fn encode_reports_the_tenants_declared_vocabulary() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        {
+            let wtxn = fix.metadata.write_txn().expect("write txn");
+            brain_metadata::namespace::namespace_intern_or_get(&wtxn, "acme", 0)
+                .expect("intern acme");
+            wtxn.commit().expect("commit");
+        }
+
+        let undeclared = unwrap_encode_resp(
+            dispatch(
+                RequestBody::Encode(encode_req([7; 16], "priya manages billing")),
+                acme_caller(),
+                &fix.ctx,
+            )
+            .await
+            .expect("encode dispatch"),
+        );
+        assert!(
+            !undeclared.has_active_schema,
+            "a tenant that declared no vocabulary has no active schema",
+        );
+
+        {
+            let parsed = brain_protocol::schema::parse_schema(ACME_SCHEMA).expect("parse");
+            let validated = brain_protocol::schema::validate(&parsed).expect("validate");
+            // A declaration is a tenant's row, so it lands in acme's own
+            // store — not in the shard store that holds the registry.
+            let acme = brain_ops::test_support::tenant_store_named(&fix.ctx, "acme");
+            let wtxn = acme.write_txn().expect("write txn");
+            brain_metadata::schema::store::schema_upload(
+                &wtxn,
+                &validated,
+                brain_metadata::tables::scope::SPACE_BASE,
+                0,
+            )
+            .expect("schema upload");
+            wtxn.commit().expect("commit");
+        }
+
+        let declared = unwrap_encode_resp(
+            dispatch(
+                RequestBody::Encode(encode_req([8; 16], "priya manages payments")),
+                acme_caller(),
+                &fix.ctx,
+            )
+            .await
+            .expect("encode dispatch"),
+        );
+        assert!(
+            declared.has_active_schema,
+            "the tenant's declared vocabulary must reach the ack",
+        );
     })
 }

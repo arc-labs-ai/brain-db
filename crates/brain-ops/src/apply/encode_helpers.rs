@@ -4,22 +4,19 @@
 //! ## What lives here
 //!
 //! - [`fetch_extractor_context`] — assembles the bounded inferential
-//!   context (top-m semantic neighbors + optional rolling summary)
-//!   that the LLM extractor's prompt anchors on. The extractor worker
+//!   context the LLM extractor's prompt anchors on: the top-m semantic
+//!   neighbors of the memory being extracted. The extractor worker
 //!   calls this once per memory before invoking the LLM tier; without
 //!   it the LLM only sees the memory currently being extracted and
 //!   can't anchor predicates like "Alice mentioned earlier".
 //!
-//! ## Why a helper (not a module per concern)
-//!
 //! The fetch joins three subsystems — the per-shard
 //! `SemanticRetriever`, the `MEMORIES_TABLE` (creation timestamp +
-//! same-context filter), and `TEXTS_TABLE` (the neighbor text body).
-//! Splitting that across `ops::index`, `apply::memory`, and a future
-//! `apply::summary` would scatter what's logically one ENCODE-side
-//! preflight. One helper, one redb read transaction, one async hop
-//! into the embedder.
+//! same-context filter), and `TEXTS_TABLE` (the neighbor text body) —
+//! into one ENCODE-side preflight: one redb read transaction and one
+//! async hop into the embedder.
 
+use redb::ReadableTable;
 use std::time::Instant;
 
 use brain_core::MemoryId;
@@ -29,14 +26,14 @@ use brain_index::{
     SemanticRetrieverConfig, SemanticScope,
 };
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::{MetadataDb, RowScope, TextReader};
 
 use crate::context::OpsContext;
 
-/// Default top-m neighbors fed into the LLM prompt. Ten is the
-/// sweet spot per the W2.3 spec: enough rows to surface relevant
-/// prior context without exceeding the ~2k-token neighbor budget
-/// (10 entries × ~200 chars ≈ 2k tokens).
+/// Default top-m neighbors fed into the LLM prompt. Ten rows surface
+/// enough prior context to anchor the extractor while leaving the
+/// neighbor section well inside its ~2k-token budget: ten entries at
+/// the 200-char cap is ~2000 chars, roughly 500 tokens.
 pub const DEFAULT_EXTRACTOR_CONTEXT_TOP_M: usize = 10;
 
 /// Per-neighbor text cap. Above this we truncate at the byte boundary
@@ -84,7 +81,17 @@ pub enum ExtractorContextError {
     Semantic(String),
 }
 
+impl From<brain_metadata::MetadataDbError> for ExtractorContextError {
+    fn from(error: brain_metadata::MetadataDbError) -> Self {
+        Self::Metadata(error.to_string())
+    }
+}
+
 /// Build the bounded LLM extractor context for `memory_id`.
+///
+/// `store` must hold the memory's row, and `scope` must come from that row's
+/// namespace and space. Neighbor search and text reads use this scope because
+/// background extraction has no caller identity.
 ///
 /// Steps:
 ///   1. Look up the memory row to find its `session_id` (needed for
@@ -101,11 +108,13 @@ pub enum ExtractorContextError {
 ///      so the snapshot is consistent.
 ///   6. Truncate each neighbor's text at `NEIGHBOR_TEXT_CHAR_CAP`
 ///      so the prompt budget can't blow up on long memories.
-///   7. The rolling summary is left as `None` — the summarizer
-///      worker isn't part of W2.3. The slot is preserved so a future
-///      worker can populate it without changing this signature.
+///   7. The returned `summary` is always `None`: nothing populates the
+///      rolling-summary field, so every extractor prompt built from
+///      this context omits the summary section.
 pub async fn fetch_extractor_context(
     ctx: &OpsContext,
+    store: &MetadataDb,
+    scope: RowScope,
     memory_id: MemoryId,
     cue_text: &str,
     config: ExtractorContextFetchConfig,
@@ -113,12 +122,9 @@ pub async fn fetch_extractor_context(
     let started = Instant::now();
     let retriever = &ctx.semantic_retriever;
 
-    // Step 1 + 5 prep: open one read txn against metadata. The shared
-    // `Arc<MetadataDb>` lets every reader path open its own redb read
-    // txn without serialising on a wrapping mutex.
-    let metadata = ctx.executor.metadata.clone();
+    // Step 1 + 5 prep: read the session from the memory's owning store.
     let memory_session_id: u64 = {
-        let rtxn = metadata
+        let rtxn = store
             .read_txn()
             .map_err(|e| ExtractorContextError::Metadata(format!("read_txn: {e}")))?;
         let table = rtxn
@@ -143,18 +149,20 @@ pub async fn fetch_extractor_context(
         // recall at this scale.
         ..SemanticRetrieverConfig::default()
     };
-    // Scope the neighbor fetch to the caller's tenant: the enrichment
-    // context handed to the extractor must never surface another
-    // namespace's memories.
+    // The extracted row's namespace bounds its semantic neighbors.
     let filters = SemanticFilters {
-        namespace_id: ctx.executor.caller_namespace.raw(),
+        namespace_id: scope.namespace_id,
         ..SemanticFilters::default()
     };
     let cfg = SemanticRetrieverConfig {
         filters: SemanticFiltersConfigSlot(filters),
         ..cfg
     };
-    let query = SemanticQuery::Text(cue_text.to_string());
+    let query = SemanticQuery::Vector(Box::new(
+        crate::embedding::embed_query_reactor_safe(&ctx.executor.embedder, cue_text)
+            .await
+            .map_err(|e| ExtractorContextError::Semantic(format!("{e}")))?,
+    ));
     let hits = retriever
         .retrieve(&query, SemanticScope::Memory, &cfg, None)
         .map_err(|e| ExtractorContextError::Semantic(format!("{e}")))?;
@@ -162,15 +170,17 @@ pub async fn fetch_extractor_context(
     // Step 3-6: materialise neighbor entries inside a fresh read txn so
     // step-1's txn doesn't outlive the await above (Glommio shards
     // are single-threaded but we still keep txns short for redb's GC).
-    let rtxn = metadata
+    let rtxn = store
         .read_txn()
         .map_err(|e| ExtractorContextError::Metadata(format!("read_txn (neighbors): {e}")))?;
     let memories_t = rtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| ExtractorContextError::Metadata(format!("open MEMORIES_TABLE: {e}")))?;
-    let texts_t = rtxn
-        .open_table(TEXTS_TABLE)
-        .map_err(|e| ExtractorContextError::Metadata(format!("open TEXTS_TABLE: {e}")))?;
+    // Each neighbour's text is sealed under its own subject's data key, so
+    // the fetch needs the key source. A store with none supplies no neighbour
+    // context rather than quietly supplying none of it.
+    let texts = TextReader::open(&rtxn, store.subject_keys(), scope)
+        .map_err(|e| ExtractorContextError::Metadata(format!("open texts: {e}")))?;
 
     let mut neighbors: Vec<NeighborMemory> = Vec::with_capacity(config.top_m);
     for hit in hits {
@@ -198,14 +208,10 @@ pub async fn fetch_extractor_context(
         if config.same_session_only && row.session_id != memory_session_id {
             continue;
         }
-        let text_bytes = match texts_t
-            .get(&key)
-            .map_err(|e| ExtractorContextError::Metadata(format!("text get: {e}")))?
-        {
-            Some(t) => t.value().to_vec(),
-            None => continue,
-        };
-        let Ok(text) = String::from_utf8(text_bytes) else {
+        let Some(text) = texts
+            .get_string(neighbor_id)
+            .map_err(|e| ExtractorContextError::Metadata(format!("text unreadable: {e}")))?
+        else {
             continue;
         };
         neighbors.push(NeighborMemory {
@@ -253,8 +259,8 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use brain_core::{MemoryId, MemoryKind, Salience, SessionId, SpaceId};
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_core::{MemoryId, MemoryKind, Salience, SessionId};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, RankedItem, SemanticError, SemanticRetriever, SharedHnsw};
     use brain_metadata::tables::memory::MemoryMetadata;
     use brain_planner::{ExecutorContext, WriterError as PlannerWriterError, WriterHandle};
@@ -263,11 +269,14 @@ mod tests {
 
     struct NopDispatcher;
     impl Dispatcher for NopDispatcher {
-        fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0; VECTOR_DIM])
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0; 16]
@@ -278,6 +287,7 @@ mod tests {
     impl WriterHandle for NopWriter {
         fn reserve_memory_id<'a>(
             &'a self,
+            _namespace: brain_core::NamespaceId,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<MemoryId, PlannerWriterError>> + 'a>,
         > {
@@ -290,6 +300,7 @@ mod tests {
     /// the retriever to "see" via `with_hits`.
     struct StubRetriever {
         hits: Vec<RankedItem>,
+        namespace_id: u32,
     }
 
     impl SemanticRetriever for StubRetriever {
@@ -297,9 +308,10 @@ mod tests {
             &self,
             _query: &SemanticQuery,
             _scope: SemanticScope,
-            _config: &SemanticRetrieverConfig,
+            config: &SemanticRetrieverConfig,
             _arena: Option<&dyn brain_index::SpaceVectorSource>,
         ) -> Result<Vec<RankedItem>, SemanticError> {
+            assert_eq!(config.filters.0.namespace_id, self.namespace_id);
             Ok(self.hits.clone())
         }
     }
@@ -307,12 +319,27 @@ mod tests {
     fn fresh_ctx() -> (tempfile::TempDir, OpsContext) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("metadata.redb");
-        let metadata = Arc::new(brain_metadata::MetadataDb::open(&db_path).unwrap());
+        let metadata = Arc::new(
+            brain_metadata::MetadataDb::open(&db_path)
+                .unwrap()
+                .with_entity_keys(Arc::new(
+                    brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                )),
+        );
         let (shared, _writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        // Key sources on the chain from `new`, before anything resolves a
+        // store: a payload is sealed, so a keyless namespace store writes
+        // none and reads none.
         let executor = ExecutorContext::new(
             Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
             shared,
-            metadata,
+            brain_planner::executor::context::NamespaceStores::new(
+                metadata,
+                dir.path().to_path_buf(),
+            )
+            .with_key_sources(Arc::new(
+                brain_planner::executor::context::FixtureKeySources,
+            )),
             Arc::new(NopWriter) as Arc<dyn WriterHandle>,
         );
         let ops = crate::test_support::ops_context_for_tests_owning_tempdir(executor);
@@ -320,22 +347,25 @@ mod tests {
     }
 
     fn insert_memory(
-        ctx: &OpsContext,
+        store: &MetadataDb,
+        scope: RowScope,
         id: MemoryId,
         session_id: SessionId,
         text: &str,
         created_at_unix_nanos: u64,
     ) {
-        let wtxn = ctx.executor.metadata.write_txn().unwrap();
+        let wtxn = store.write_txn().unwrap();
         {
             let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
             let row = MemoryMetadata::new_active(
                 id,
-                brain_core::NamespaceId::SYSTEM,
-                SpaceId::new(),
+                scope.namespace(),
+                scope.space(),
                 session_id,
                 0,
                 id.version(),
+                None,
+                brain_core::TrustTier::Observed,
                 MemoryKind::Episodic,
                 [0u8; 16],
                 Salience::default().raw(),
@@ -344,12 +374,16 @@ mod tests {
             );
             memories.insert(&id.raw().to_be_bytes(), &row).unwrap();
         }
-        {
-            let mut texts = wtxn.open_table(TEXTS_TABLE).unwrap();
-            texts
-                .insert(&id.raw().to_be_bytes(), text.as_bytes())
-                .unwrap();
-        }
+        // Sealed against the row written just above, the way the write path
+        // does it: a payload has no plaintext form to plant, and the key
+        // comes from the store the read will use.
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            store.subject_keys(),
+            id,
+            text.as_bytes(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -362,18 +396,84 @@ mod tests {
         }
     }
 
+    /// Drive one fetch on a Glommio executor. The fetch embeds its cue on the
+    /// blocking pool, which needs a reactor on this thread, and the fixture's
+    /// `OpsContext` is `!Send`, so the executor comes up here rather than on a
+    /// spawned thread.
+    fn fetch_on_executor(
+        ops: &OpsContext,
+        store: &MetadataDb,
+        scope: RowScope,
+        memory_id: MemoryId,
+        cue_text: &str,
+        config: ExtractorContextFetchConfig,
+    ) -> Result<ExtractorContext, ExtractorContextError> {
+        glommio::LocalExecutor::default().run(fetch_extractor_context(
+            ops, store, scope, memory_id, cue_text, config,
+        ))
+    }
+
+    #[test]
+    fn fetch_extractor_context_reads_row_scope_with_system_worker() {
+        let (_dir, mut ops) = fresh_ctx();
+        let namespace = brain_core::NamespaceId::from(7);
+        let scope = brain_metadata::RowScope::new(
+            namespace,
+            brain_core::SpaceId::derive_from_string("tenant7", "conversation"),
+        );
+        let store = ops.executor.stores.get(namespace).unwrap();
+        let self_id = MemoryId::pack(0, 1, 0);
+        let neighbor_id = MemoryId::pack(0, 2, 0);
+        insert_memory(&store, scope, self_id, SessionId(7), "self", 100);
+        insert_memory(
+            &store,
+            scope,
+            neighbor_id,
+            SessionId(7),
+            "tenant neighbor",
+            200,
+        );
+        ops.semantic_retriever = Arc::new(StubRetriever {
+            hits: vec![hit(self_id, 0.99), hit(neighbor_id, 0.9)],
+            namespace_id: namespace.raw(),
+        });
+
+        assert_eq!(
+            ops.executor.caller_namespace,
+            brain_core::NamespaceId::SYSTEM,
+        );
+        assert_ne!(scope.space(), ops.executor.caller_space);
+        assert_eq!(ops.executor.stores.sweep_targets().len(), 1);
+        let ec = fetch_on_executor(
+            &ops,
+            &store,
+            scope,
+            self_id,
+            "cue",
+            ExtractorContextFetchConfig::default(),
+        )
+        .expect("context comes from the tenant's store and row scope");
+
+        assert_eq!(ec.neighbors.len(), 1);
+        assert_eq!(ec.neighbors[0].memory_id, neighbor_id);
+        assert_eq!(ec.neighbors[0].text, "tenant neighbor");
+        assert_eq!(ops.executor.stores.sweep_targets().len(), 1);
+    }
+
     #[test]
     fn fetch_extractor_context_returns_top_m_neighbors_excluding_self() {
         let (_dir, mut ops) = fresh_ctx();
+        let store = ops.executor.tenant_store().unwrap();
+        let scope = ops.executor.caller_scope();
         let self_id = MemoryId::pack(0, 1, 0);
         let n1 = MemoryId::pack(0, 2, 0);
         let n2 = MemoryId::pack(0, 3, 0);
         let n3 = MemoryId::pack(0, 4, 0);
         let cx = SessionId(7);
-        insert_memory(&ops, self_id, cx, "self", 100);
-        insert_memory(&ops, n1, cx, "neighbor one", 200);
-        insert_memory(&ops, n2, cx, "neighbor two", 300);
-        insert_memory(&ops, n3, cx, "neighbor three", 400);
+        insert_memory(&store, scope, self_id, cx, "self", 100);
+        insert_memory(&store, scope, n1, cx, "neighbor one", 200);
+        insert_memory(&store, scope, n2, cx, "neighbor two", 300);
+        insert_memory(&store, scope, n3, cx, "neighbor three", 400);
 
         let stub = Arc::new(StubRetriever {
             hits: vec![
@@ -382,6 +482,7 @@ mod tests {
                 hit(n2, 0.84),
                 hit(n3, 0.71),
             ],
+            namespace_id: scope.namespace_id,
         });
         ops.semantic_retriever = stub;
 
@@ -389,8 +490,8 @@ mod tests {
             top_m: 10,
             same_session_only: true,
         };
-        let ec = futures_lite::future::block_on(fetch_extractor_context(&ops, self_id, "cue", cfg))
-            .expect("fetch succeeds");
+        let ec =
+            fetch_on_executor(&ops, &store, scope, self_id, "cue", cfg).expect("fetch succeeds");
 
         assert_eq!(ec.neighbors.len(), 3, "self dropped, three real neighbors");
         let ids: Vec<MemoryId> = ec.neighbors.iter().map(|n| n.memory_id).collect();
@@ -409,15 +510,32 @@ mod tests {
     #[test]
     fn fetch_extractor_context_respects_same_session_only() {
         let (_dir, mut ops) = fresh_ctx();
+        let store = ops.executor.tenant_store().unwrap();
+        let scope = ops.executor.caller_scope();
         let self_id = MemoryId::pack(0, 1, 0);
         let near_ctx = MemoryId::pack(0, 2, 0);
         let far_ctx = MemoryId::pack(0, 3, 0);
-        insert_memory(&ops, self_id, SessionId(7), "self", 100);
-        insert_memory(&ops, near_ctx, SessionId(7), "same-context neighbor", 200);
-        insert_memory(&ops, far_ctx, SessionId(8), "other-context neighbor", 300);
+        insert_memory(&store, scope, self_id, SessionId(7), "self", 100);
+        insert_memory(
+            &store,
+            scope,
+            near_ctx,
+            SessionId(7),
+            "same-context neighbor",
+            200,
+        );
+        insert_memory(
+            &store,
+            scope,
+            far_ctx,
+            SessionId(8),
+            "other-context neighbor",
+            300,
+        );
 
         let stub = Arc::new(StubRetriever {
             hits: vec![hit(near_ctx, 0.9), hit(far_ctx, 0.8)],
+            namespace_id: scope.namespace_id,
         });
         ops.semantic_retriever = stub;
 
@@ -425,8 +543,8 @@ mod tests {
             top_m: 10,
             same_session_only: true,
         };
-        let ec = futures_lite::future::block_on(fetch_extractor_context(&ops, self_id, "cue", cfg))
-            .expect("fetch succeeds");
+        let ec =
+            fetch_on_executor(&ops, &store, scope, self_id, "cue", cfg).expect("fetch succeeds");
         assert_eq!(ec.neighbors.len(), 1, "cross-context neighbor dropped");
         assert_eq!(ec.neighbors[0].memory_id, near_ctx);
 
@@ -435,26 +553,29 @@ mod tests {
             top_m: 10,
             same_session_only: false,
         };
-        let ec = futures_lite::future::block_on(fetch_extractor_context(&ops, self_id, "cue", cfg))
-            .expect("fetch succeeds");
+        let ec =
+            fetch_on_executor(&ops, &store, scope, self_id, "cue", cfg).expect("fetch succeeds");
         assert_eq!(ec.neighbors.len(), 2);
     }
 
     #[test]
     fn fetch_extractor_context_returns_empty_for_first_memory() {
         let (_dir, mut ops) = fresh_ctx();
+        let store = ops.executor.tenant_store().unwrap();
+        let scope = ops.executor.caller_scope();
         let self_id = MemoryId::pack(0, 1, 0);
-        insert_memory(&ops, self_id, SessionId(7), "only memory", 100);
+        insert_memory(&store, scope, self_id, SessionId(7), "only memory", 100);
 
         // Retriever returns only the self-match — which we drop.
         let stub = Arc::new(StubRetriever {
             hits: vec![hit(self_id, 0.99)],
+            namespace_id: scope.namespace_id,
         });
         ops.semantic_retriever = stub;
 
         let cfg = ExtractorContextFetchConfig::default();
-        let ec = futures_lite::future::block_on(fetch_extractor_context(&ops, self_id, "cue", cfg))
-            .expect("fetch succeeds");
+        let ec =
+            fetch_on_executor(&ops, &store, scope, self_id, "cue", cfg).expect("fetch succeeds");
         assert!(
             ec.neighbors.is_empty(),
             "first memory has no priors to anchor on",
@@ -466,22 +587,34 @@ mod tests {
     #[test]
     fn fetch_extractor_context_caps_at_top_m() {
         let (_dir, mut ops) = fresh_ctx();
+        let store = ops.executor.tenant_store().unwrap();
+        let scope = ops.executor.caller_scope();
         let self_id = MemoryId::pack(0, 1, 0);
-        insert_memory(&ops, self_id, SessionId(7), "self", 100);
+        insert_memory(&store, scope, self_id, SessionId(7), "self", 100);
         let mut hits = vec![hit(self_id, 0.99)];
         for slot in 2..=15u64 {
             let id = MemoryId::pack(0, slot, 0);
-            insert_memory(&ops, id, SessionId(7), &format!("n{slot}"), 100 + slot);
+            insert_memory(
+                &store,
+                scope,
+                id,
+                SessionId(7),
+                &format!("n{slot}"),
+                100 + slot,
+            );
             hits.push(hit(id, 0.9 - (slot as f32) * 0.01));
         }
-        ops.semantic_retriever = Arc::new(StubRetriever { hits });
+        ops.semantic_retriever = Arc::new(StubRetriever {
+            hits,
+            namespace_id: scope.namespace_id,
+        });
 
         let cfg = ExtractorContextFetchConfig {
             top_m: 5,
             same_session_only: true,
         };
-        let ec = futures_lite::future::block_on(fetch_extractor_context(&ops, self_id, "cue", cfg))
-            .expect("fetch succeeds");
+        let ec =
+            fetch_on_executor(&ops, &store, scope, self_id, "cue", cfg).expect("fetch succeeds");
         assert_eq!(ec.neighbors.len(), 5, "top_m is the hard cap");
     }
 

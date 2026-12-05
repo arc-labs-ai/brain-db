@@ -13,8 +13,12 @@
 //! Three properties:
 //!
 //! 1. **A supersession chain is well-formed.** K sequential creates on
-//!    one `(subject, predicate, single-valued kind)` each supersede the
-//!    prior current value, producing one chain. Invariants: exactly one
+//!    one `(subject, predicate, single-valued kind)`, each from one writer
+//!    channel and each declaring a later `valid_from`, supersede the prior
+//!    current value through rung 3 of the resolution ladder, producing one
+//!    chain. Supersession is no longer driven by the kind alone: a second
+//!    value from another channel on a predicate nobody declared volatile is
+//!    a contest, not an update. Invariants: exactly one
 //!    current row (the newest), dense versions `1..=K`, a stable
 //!    `chain_root`, a valid doubly-linked `superseded_by`/`supersedes`
 //!    list, anchor-flexible `statement_history`, and `valid_to`
@@ -35,11 +39,13 @@
 //! parallelism, run with `--test-threads 4`.
 
 use brain_core::{
-    Entity, EntityId, EntityTypeId, EvidenceRef, ExtractorId, NamespaceId, PredicateId, SessionId,
-    Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
+    Entity, EntityId, EntityTypeId, EvidenceRef, ExtractorId, NamespaceId, Polarity, PredicateId,
+    SessionId, Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
+    TrustTier, WriterChannel,
 };
+use brain_metadata::DeclScope;
 use brain_metadata::{
-    entity_put, normalize_name, predicate_intern, statement_create, statement_get,
+    entity_put_named, normalize_name, predicate_intern, statement_create, statement_get,
     statement_history, statement_list, MetadataDb, RowScope, StatementListFilter,
 };
 use proptest::prelude::*;
@@ -66,11 +72,15 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
 fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
     let wtxn = db.write_txn().unwrap();
-    entity_put(
+    entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
-        SessionId::DEFAULT,
         &Entity::new_active(id, EntityTypeId(1), name.into(), normalize_name(name), T0),
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        T0,
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -84,7 +94,7 @@ fn intern_pred(db: &MetadataDb, name: &str, kind: StatementKind, stateful: bool)
     let wtxn = db.write_txn().unwrap();
     let id = predicate_intern(
         &wtxn,
-        "test",
+        DeclScope::base("test"),
         name,
         Some(kind),
         /* object: Value */ 2u8,
@@ -98,10 +108,16 @@ fn intern_pred(db: &MetadataDb, name: &str, kind: StatementKind, stateful: bool)
     id
 }
 
-/// Create one `Value(Text)` statement in its own committed txn and
-/// return the id it was stored under. For single-valued kinds this
-/// auto-supersedes the prior current row; for cumulative kinds it
-/// coexists (or dedups on identical content).
+/// Create one `Value(Text)` statement in its own committed txn and return the
+/// id it was stored under.
+///
+/// Every write goes through the SUBJECT'S OWN delegated channel with a
+/// `valid_from` at its record time, which is rung 3's second trigger: a
+/// subject correcting itself through one channel is an update, so a
+/// single-valued kind builds a supersession chain. Written from a first-party
+/// backend channel instead, the same sequence would contest — the predicate
+/// is not declared volatile and nothing else orders the pair — and that is
+/// the behaviour the chain properties below are NOT about.
 fn create_value_stmt(
     db: &MetadataDb,
     subject: EntityId,
@@ -117,6 +133,9 @@ fn create_value_stmt(
         SubjectRef::Entity(subject),
         pred,
         StatementObject::Value(StatementValue::Text(text.into())),
+        Polarity::Affirmed,
+        TrustTier::Observed,
+        WriterChannel::delegated(9, 9, SubjectRef::Entity(subject)),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),
@@ -125,6 +144,11 @@ fn create_value_stmt(
     );
     if kind == StatementKind::Event {
         s.event_at_unix_nanos = event_at;
+    } else {
+        // Rung 3 orders by WORLD time, so a chain needs each claim to say
+        // when it became true. Without it the pair carries no ordering and
+        // the cell is contested instead.
+        s.valid_from_unix_nanos = Some(extracted_at);
     }
     let wtxn = db.write_txn().unwrap();
     let stored = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, extracted_at).unwrap();
@@ -352,9 +376,11 @@ proptest! {
         let mut extracted_ats = Vec::with_capacity(values.len());
         for (i, v) in values.iter().enumerate() {
             let at = T0 + (i as u64) * STEP;
-            // Each create supersedes the prior current value regardless
-            // of the object, so the stored id is a fresh row every time.
-            let id = create_value_stmt(&db, subject, pred, kind, v, None, at);
+            // Objects are index-suffixed so no two rungs name the same value.
+            // A byte-identical repeat is a RE-ASSERTION: the ladder folds it
+            // into the claim it repeats and returns that claim's id, which
+            // strengthens a chain member rather than extending the chain.
+            let id = create_value_stmt(&db, subject, pred, kind, &format!("{v}#{i}"), None, at);
             order.push(id);
             extracted_ats.push(at);
         }
@@ -550,17 +576,22 @@ proptest! {
         // wall-clock so no two writes collide on extracted_at.
         let mut tick = 0u64;
         for i in 0..ka.max(kb) {
+            // Index-suffixed objects, so every rung of each chain names a
+            // distinct value: a byte-identical repeat folds into the claim it
+            // re-asserts instead of extending the chain.
             if i < ka {
                 let at = T0 + tick * STEP;
                 tick += 1;
-                let id = create_value_stmt(&db, subj_a, pred_a, kind, &values_a[i], None, at);
+                let v = format!("{}#{i}", values_a[i]);
+                let id = create_value_stmt(&db, subj_a, pred_a, kind, &v, None, at);
                 order_a.push(id);
                 at_a.push(at);
             }
             if i < kb {
                 let at = T0 + tick * STEP;
                 tick += 1;
-                let id = create_value_stmt(&db, subj_b, pred_b, kind, &values_b[i], None, at);
+                let v = format!("{}#{i}", values_b[i]);
+                let id = create_value_stmt(&db, subj_b, pred_b, kind, &v, None, at);
                 order_b.push(id);
                 at_b.push(at);
             }
@@ -642,3 +673,11 @@ fn known_three_member_attribute_chain() {
     assert_eq!(head.version, 3);
     assert_eq!(head.chain_root, order[0]);
 }
+
+// ---------------------------------------------------------------------------
+// Entity fixtures.
+//
+// An entity is created BY a mention: the identity row carries only the
+// name tag, and the spelling is sealed under the writing subject's data
+// key. A fixture therefore needs a key source and a contributing
+// subject, even when all it wants is for an entity to exist.

@@ -11,6 +11,12 @@
 //!      each other's memories. Tenant A's RECALL (act_as = A) returns only A's
 //!      rows; tenant B's (act_as = B) only B's.
 //!
+//!   1b. **Delegation attenuates, with no floor.** A delegated identity is
+//!      `grant & delegator & DELEGABLE` — never a superset of its delegator,
+//!      and never a fixed standard-space mask ORed in. A caller that wants
+//!      the standard set names it, which is why every `act_as` selector in
+//!      this file carries an explicit grant.
+//!
 //!   2. **Privilege gate before switch (R1/R2).** The switch is hard-gated:
 //!      a principal WITHOUT the `ACT_AS` grant that supplies an `act_as` is
 //!      rejected with `ActAsDenied` (never silently downgraded to its own
@@ -47,33 +53,7 @@ use brain_protocol::{ActAs, EventType, Frame, TxnBeginRequest, TxnCommitRequest}
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
@@ -236,6 +216,12 @@ async fn recall_ids_as(
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::Recall(req)).await;
     assert_eq!(
@@ -252,12 +238,24 @@ async fn recall_ids_as(
     }
 }
 
+/// A delegation that names the standard space set.
+///
+/// There is no floor: `grant` is the whole of what a delegated identity
+/// receives, intersected with the delegator and with `DELEGABLE`. These tests
+/// drive ordinary tenant work (encode / recall / forget / link), so they name
+/// the standard set the way a real gateway must.
 fn act_as(namespace: &str, space: &str) -> ActAs {
-    ActAs {
-        namespace: namespace.to_string(),
-        space_id: space.to_string(),
-        grant: 0,
-    }
+    act_as_granting(
+        namespace,
+        space,
+        brain_metadata::api_keys::bits::STANDARD_SPACE,
+    )
+}
+
+/// A delegation that names nothing — the shape that used to be widened to
+/// `STANDARD_SPACE` by the removed floor and now carries no permission at all.
+fn act_as_granting_nothing(namespace: &str, space: &str) -> ActAs {
+    act_as_granting(namespace, space, 0)
 }
 
 /// Open a transaction as `act_as` (when `Some`), returning the opcode/body so a
@@ -420,8 +418,7 @@ async fn act_as_without_grant_is_denied() {
     let server = start(1).await;
 
     let space = [0xC3u8; 16];
-    // FULL = ENCODE|RECALL|FORGET|LINK|SCHEMA_UPLOAD|ADMIN — deliberately no
-    // ACT_AS bit, and no may_act allowlist.
+    // FULL carries no ACT_AS bit, and this key has no may_act allowlist.
     let token = server.mint("plain", space, brain_metadata::api_keys::bits::FULL);
 
     let mut client = TcpStream::connect(server.data_plane_addr)
@@ -440,21 +437,12 @@ async fn act_as_without_grant_is_denied() {
         allow_duplicates: false,
     };
     let (opcode, body) = round_trip(&mut client, 1, RequestBody::Encode(req)).await;
-    assert_eq!(
+    expect_error(
         opcode,
-        Opcode::Error.as_u16(),
-        "expected an Error frame, got 0x{opcode:04x}: {body:?}"
+        &body,
+        ErrorCodeWire::ActAsDenied,
+        "encode without grant",
     );
-    match body {
-        ResponseBody::Error(e) => assert_eq!(
-            e.code,
-            ErrorCodeWire::ActAsDenied,
-            "expected ActAsDenied, got {:?}: {}",
-            e.code,
-            e.message
-        ),
-        other => panic!("expected Error body, got {other:?}"),
-    }
 
     server.stop().await;
 }
@@ -568,21 +556,12 @@ async fn act_as_outside_allowlist_is_denied() {
         allow_duplicates: false,
     };
     let (opcode, body) = round_trip(&mut svc, 1, RequestBody::Encode(req)).await;
-    assert_eq!(
+    expect_error(
         opcode,
-        Opcode::Error.as_u16(),
-        "expected an Error frame, got 0x{opcode:04x}: {body:?}"
+        &body,
+        ErrorCodeWire::ActAsDenied,
+        "encode outside allowlist",
     );
-    match body {
-        ResponseBody::Error(e) => assert_eq!(
-            e.code,
-            ErrorCodeWire::ActAsDenied,
-            "expected ActAsDenied, got {:?}: {}",
-            e.code,
-            e.message
-        ),
-        other => panic!("expected Error body, got {other:?}"),
-    }
 
     server.stop().await;
 }
@@ -727,21 +706,12 @@ async fn subscribe_act_as_without_grant_is_denied() {
         act_as: Some(act_as("tenant_a", "space-a")),
     };
     let (opcode, body) = round_trip(&mut client, 1, RequestBody::Subscribe(req)).await;
-    assert_eq!(
+    expect_error(
         opcode,
-        Opcode::Error.as_u16(),
-        "expected an Error frame, got 0x{opcode:04x}: {body:?}"
+        &body,
+        ErrorCodeWire::ActAsDenied,
+        "subscribe without grant",
     );
-    match body {
-        ResponseBody::Error(e) => assert_eq!(
-            e.code,
-            ErrorCodeWire::ActAsDenied,
-            "expected ActAsDenied, got {:?}: {}",
-            e.code,
-            e.message
-        ),
-        other => panic!("expected Error body, got {other:?}"),
-    }
 
     server.stop().await;
 }
@@ -781,21 +751,12 @@ async fn subscribe_act_as_outside_allowlist_is_denied() {
         act_as: Some(act_as("tenant_x", "space-x")),
     };
     let (opcode, body) = round_trip(&mut svc, 1, RequestBody::Subscribe(req)).await;
-    assert_eq!(
+    expect_error(
         opcode,
-        Opcode::Error.as_u16(),
-        "expected an Error frame, got 0x{opcode:04x}: {body:?}"
+        &body,
+        ErrorCodeWire::ActAsDenied,
+        "subscribe outside allowlist",
     );
-    match body {
-        ResponseBody::Error(e) => assert_eq!(
-            e.code,
-            ErrorCodeWire::ActAsDenied,
-            "expected ActAsDenied, got {:?}: {}",
-            e.code,
-            e.message
-        ),
-        other => panic!("expected Error body, got {other:?}"),
-    }
 
     server.stop().await;
 }
@@ -905,21 +866,12 @@ async fn txn_begin_act_as_without_grant_is_denied() {
     let txn_id = *uuid::Uuid::now_v7().as_bytes();
     let (opcode, body) =
         txn_begin_as(&mut client, 1, txn_id, Some(act_as("tenant_a", "space-a"))).await;
-    assert_eq!(
+    expect_error(
         opcode,
-        Opcode::Error.as_u16(),
-        "expected an Error frame, got 0x{opcode:04x}: {body:?}"
+        &body,
+        ErrorCodeWire::ActAsDenied,
+        "txn_begin without grant",
     );
-    match body {
-        ResponseBody::Error(e) => assert_eq!(
-            e.code,
-            ErrorCodeWire::ActAsDenied,
-            "expected ActAsDenied, got {:?}: {}",
-            e.code,
-            e.message
-        ),
-        other => panic!("expected Error body, got {other:?}"),
-    }
 
     server.stop().await;
 }
@@ -930,8 +882,10 @@ async fn txn_begin_act_as_without_grant_is_denied() {
 
 fn act_as_granting(namespace: &str, space: &str, grant: u32) -> ActAs {
     ActAs {
+        namespace: namespace.to_string(),
+        space: space.to_string(),
+        subject: String::new(),
         grant,
-        ..act_as(namespace, space)
     }
 }
 
@@ -943,7 +897,7 @@ fn expect_error(opcode: u16, body: &ResponseBody, code: ErrorCodeWire, what: &st
     );
     match body {
         ResponseBody::Error(e) => assert_eq!(
-            e.code, code,
+            e.code, code as u16,
             "{what}: expected {code:?}, got {:?}: {}",
             e.code, e.message
         ),
@@ -967,6 +921,7 @@ async fn schema_upload_as(
             allow_breaking: false,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as,
+            scope: brain_protocol::SchemaScope::Namespace,
         }),
     )
     .await
@@ -997,9 +952,9 @@ async fn capabilities_as(
 /// The shared-pool gateway runs schema ops and capability discovery AS the
 /// tenant: a delegated SCHEMA_UPLOAD (with an explicit `SCHEMA_UPLOAD`
 /// grant) lands in the tenant's namespace, SCHEMA_GET binds to the effective
-/// namespace (a foreign one is refused), a delegated upload WITHOUT a grant
-/// keeps the historical STANDARD_SPACE rights and is refused, and
-/// GET_CAPABILITIES lists only the effective caller's own namespace.
+/// namespace (a foreign one is refused), a delegated upload that does not
+/// name `SCHEMA_UPLOAD` is refused, and GET_CAPABILITIES lists only the
+/// effective caller's own namespace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
     use brain_metadata::api_keys::bits;
@@ -1024,15 +979,26 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
     let doc_b =
         "namespace tenant_b\ndefine predicate dislikes { kind: Preference object: Value<text> }\n";
 
-    // No grant → STANDARD_SPACE → no SCHEMA_UPLOAD: refused, as before.
-    let (op, body) =
-        schema_upload_as(&mut svc, 1, doc_a, Some(act_as("tenant_a", "space-a"))).await;
-    expect_error(
-        op,
-        &body,
-        ErrorCodeWire::PermissionDenied,
-        "upload w/o grant",
-    );
+    // A grant that does not name SCHEMA_UPLOAD does not carry it, whether it
+    // names the standard set or nothing at all. The second case is the one the
+    // removed floor masked: a zero grant now reaches dispatch with no
+    // permission bit whatsoever, so the op is refused on its own permission
+    // check rather than on a mask that was ORed in for it.
+    for (stream, selector, what) in [
+        (
+            1,
+            act_as("tenant_a", "space-a"),
+            "upload under a standard-space grant",
+        ),
+        (
+            19,
+            act_as_granting_nothing("tenant_a", "space-a"),
+            "upload under a grant that names nothing",
+        ),
+    ] {
+        let (op, body) = schema_upload_as(&mut svc, stream, doc_a, Some(selector)).await;
+        expect_error(op, &body, ErrorCodeWire::PermissionDenied, what);
+    }
 
     // Granted: each tenant's upload lands in its own namespace.
     for (i, (ns, space, doc)) in [
@@ -1112,6 +1078,176 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
     server.stop().await;
 }
 
+/// A delegated identity is never a superset of its delegator, and the removed
+/// floor is what made it one.
+///
+/// Two halves. A grant that names nothing receives nothing, so an op the
+/// floor used to cover — ENCODE — is refused; and a delegator holding only
+/// `RECALL` cannot produce a delegate that writes, whatever the grant names.
+/// Under the floor both wrote successfully.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegated_identity_never_outranks_its_delegator() {
+    use brain_metadata::api_keys::bits;
+
+    let server = start(1).await;
+
+    let encode_as = |selector: ActAs| {
+        RequestBody::Encode(EncodeRequest {
+            text: "delegated write".into(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: Some(selector),
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: false,
+        })
+    };
+
+    // A delegator that holds everything delegable, delegating nothing.
+    let full_space = *uuid::Uuid::now_v7().as_bytes();
+    let full_token = server.mint_with_may_act(
+        "svc",
+        full_space,
+        bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD | bits::RESOLVE,
+        vec!["*".to_string()],
+    );
+    let mut full = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect full");
+    handshake_as(&mut full, &full_token).await;
+    let (op, body) = round_trip(
+        &mut full,
+        1,
+        encode_as(act_as_granting_nothing("tenant_a", "space-a")),
+    )
+    .await;
+    expect_error(
+        op,
+        &body,
+        ErrorCodeWire::PermissionDenied,
+        "ENCODE under a grant that names nothing",
+    );
+
+    // Naming the standard set is how the same delegator gets the write.
+    let (op, body) = round_trip(&mut full, 3, encode_as(act_as("tenant_a", "space-a"))).await;
+    assert_eq!(
+        op,
+        Opcode::EncodeResp.as_u16(),
+        "a delegation naming STANDARD_SPACE must write: 0x{op:04x} {body:?}"
+    );
+
+    // A read-only delegator cannot manufacture write bits. The grant is
+    // rejected at `check_act_as` because it exceeds the delegator, and the
+    // constructor would mask it off even if that check were skipped.
+    let ro_space = *uuid::Uuid::now_v7().as_bytes();
+    let ro_token = server.mint_with_may_act(
+        "ro",
+        ro_space,
+        bits::ACT_AS | bits::RECALL,
+        vec!["*".to_string()],
+    );
+    let mut ro = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect ro");
+    handshake_as(&mut ro, &ro_token).await;
+    let (op, body) = round_trip(&mut ro, 1, encode_as(act_as("tenant_a", "space-a"))).await;
+    expect_error(
+        op,
+        &body,
+        ErrorCodeWire::ActAsDenied,
+        "a RECALL-only delegator granting STANDARD_SPACE",
+    );
+
+    server.stop().await;
+}
+
+/// `ADMIN` mints and revokes keys, so it must not survive a delegation hop
+/// into a tenant namespace the request picks. A principal that holds it
+/// cannot hand it over. Schema lifecycle control delegates independently
+/// through SCHEMA_ADMIN within the tenant's namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_never_survives_a_delegation_hop() {
+    use brain_metadata::api_keys::bits;
+    use brain_protocol::SchemaReplaceRequest;
+
+    let server = start(1).await;
+    let svc_space = *uuid::Uuid::now_v7().as_bytes();
+    // The service principal holds ADMIN itself — the exploitable shape.
+    let svc_token = server.mint_with_may_act(
+        "svc",
+        svc_space,
+        bits::ACT_AS | bits::FULL,
+        vec!["*".to_string()],
+    );
+    let mut svc = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect svc");
+    handshake_as(&mut svc, &svc_token).await;
+
+    // Naming ADMIN is refused outright: it is not delegable.
+    let replace = |selector: ActAs| {
+        RequestBody::SchemaReplace(SchemaReplaceRequest {
+            schema_document: "namespace tenant_a
+define predicate prefers { kind: Preference object: Value<text> }
+"
+            .into(),
+            force_drop_existing: true,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: Some(selector),
+            scope: brain_protocol::SchemaScope::Namespace,
+        })
+    };
+    let (op, body) = round_trip(
+        &mut svc,
+        1,
+        replace(act_as_granting("tenant_a", "space-a", bits::ADMIN)),
+    )
+    .await;
+    expect_error(
+        op,
+        &body,
+        ErrorCodeWire::ActAsDenied,
+        "ADMIN named in a grant",
+    );
+
+    // `bits::DELEGABLE` is the bit space's delegable set, not this
+    // delegator's: it names RESOLVE, which `ACT_AS | FULL` does not hold, so
+    // granting it wholesale is refused on the ceiling rather than on
+    // delegability. Asserted so the two refusals stay distinguishable — they
+    // send an operator to different places.
+    let (op, body) = round_trip(
+        &mut svc,
+        3,
+        replace(act_as_granting("tenant_a", "space-a", bits::DELEGABLE)),
+    )
+    .await;
+    expect_error(
+        op,
+        &body,
+        ErrorCodeWire::ActAsDenied,
+        "a grant naming RESOLVE, which this delegator lacks",
+    );
+
+    // The maximal grant carries SCHEMA_ADMIN without credential authority.
+    let maximal = (bits::ACT_AS | bits::FULL) & bits::DELEGABLE;
+    assert_eq!(maximal & bits::ADMIN, 0);
+    assert_eq!(maximal & bits::SCHEMA_ADMIN, bits::SCHEMA_ADMIN);
+    let (op, body) = round_trip(
+        &mut svc,
+        5,
+        replace(act_as_granting("tenant_a", "space-a", maximal)),
+    )
+    .await;
+    assert_eq!(
+        op,
+        Opcode::SchemaReplaceResp.as_u16(),
+        "SCHEMA_REPLACE under the maximal grant this delegator can make: {body:?}"
+    );
+
+    server.stop().await;
+}
+
 /// A delegator can never grant more than it holds: a grant naming a bit the
 /// principal lacks (ADMIN here), or a non-delegable bit (ACT_AS), is
 /// hard-rejected with `ActAsDenied` before any work runs — on the normal
@@ -1141,6 +1277,7 @@ async fn act_as_grant_beyond_delegator_is_denied() {
         force_drop_existing: true,
         request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: Some(act_as_granting("tenant_a", "space-a", bits::ADMIN)),
+        scope: brain_protocol::SchemaScope::Namespace,
     });
     let (op, body) = round_trip(&mut svc, 1, replace).await;
     expect_error(
@@ -1180,4 +1317,211 @@ async fn act_as_grant_beyond_delegator_is_denied() {
     );
 
     server.stop().await;
+}
+
+/// The typed-graph write verbs are **unreachable under a delegation that
+/// names no end user**, and this pins both halves of why.
+///
+/// A name lives on a per-subject **mention** sealed under that subject's
+/// data key, so a write names a subject or it does not happen. The selectors
+/// here carry no subject, so `RequestCaller::mention_subject` answers `None`
+/// and `brain-ops` refuses rather than filing the mention under the
+/// delegating credential, which would put every end user's names on one
+/// identity and out of reach of any one erasure. A selector that names an end
+/// user reaches these verbs; that path is asserted in `brain-ops`
+/// (`delegated_subject_erasure`, `encode_subject_and_tier`).
+///
+/// The two halves compose into a closed door:
+///
+/// - a delegated **create** is refused for want of a subject, so no row ever
+///   comes into being inside a delegated scope;
+/// - a delegated **mutation** can therefore only ever name a row created
+///   outside the delegation, and that is refused by scope.
+///
+/// A first-party write by the same connection still works, which is the
+/// control: the refusals above are about the delegation, not about the verbs
+/// being broken.
+///
+/// **What this does not cover**: that a delegated mutation of a row *inside*
+/// the delegated scope stays inside it. A selector naming no end user cannot
+/// create the row to mutate, so that case is unconstructible here; it belongs
+/// to a test whose selector names one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_typed_graph_writes_are_unreachable_and_say_which_check_refused() {
+    use brain_metadata::api_keys::bits;
+    use brain_protocol::{
+        EntityCreateRequest, EntityGetRequest, EntityRenameRequest, EntityTombstoneRequest,
+        EntityUpdateRequest,
+    };
+
+    /// `Person`, seeded by `MetadataDb::open`.
+    const PERSON_TYPE_ID: u32 = 1;
+
+    let server = start(1).await; // one shard → both identities collocated
+    let svc_space = *uuid::Uuid::now_v7().as_bytes();
+    let svc_token = server.mint_with_may_act(
+        "svc",
+        svc_space,
+        bits::ACT_AS | bits::STANDARD_SPACE,
+        vec!["*".to_string()],
+    );
+    let mut svc = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect svc");
+    handshake_as(&mut svc, &svc_token).await;
+
+    let as_a = || Some(act_as("tenant_a", "space-a"));
+    let as_b = || Some(act_as("tenant_b", "space-b"));
+
+    // Every entity write under a subjectless delegation is refused, and the
+    // refusal names the missing subject rather than a scope or a permission —
+    // an entity's name is stored per subject, and these selectors name none.
+    let created = round_trip(
+        &mut svc,
+        1,
+        RequestBody::EntityCreate(EntityCreateRequest {
+            entity_type_id: PERSON_TYPE_ID,
+            canonical_name: "Alice".into(),
+            aliases: vec![],
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: as_a(),
+        }),
+    )
+    .await;
+    assert_refused_for_want_of_a_subject(created.0, &created.1, "delegated create");
+
+    // The control: the same connection writing for ITSELF carries its own
+    // credential identity as the contributing subject, so the verb works and
+    // the row exists. Without this the refusals below would also pass if
+    // entity writes had simply stopped working.
+    let (op, body) = round_trip(
+        &mut svc,
+        3,
+        RequestBody::EntityCreate(EntityCreateRequest {
+            entity_type_id: PERSON_TYPE_ID,
+            canonical_name: "Alice".into(),
+            aliases: vec![],
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    let entity_id = match body {
+        ResponseBody::EntityCreate(r) if op == Opcode::EntityCreateResp.as_u16() => r.entity_id,
+        other => panic!("first-party create must succeed: 0x{op:04x} {other:?}"),
+    };
+
+    // Every delegated mutation of that row is refused. The row exists and is
+    // named, so the refusal is the scope wall and not a missing row in
+    // disguise — which the first-party read below proves.
+    for (stream_id, label, req) in [
+        (
+            5u32,
+            "update as tenant_a",
+            RequestBody::EntityUpdate(EntityUpdateRequest {
+                entity_id,
+                canonical_name: "Alice Cooper".into(),
+                // No aliases: each spelling of a name is its own write, and
+                // that validation would fire before any scope check.
+                aliases: vec![],
+                attributes_blob: Vec::new(),
+                request_id: *uuid::Uuid::now_v7().as_bytes(),
+                act_as: as_a(),
+            }),
+        ),
+        (
+            7,
+            "update as tenant_b",
+            RequestBody::EntityUpdate(EntityUpdateRequest {
+                entity_id,
+                canonical_name: "Owned By B".into(),
+                aliases: vec![],
+                attributes_blob: Vec::new(),
+                request_id: *uuid::Uuid::now_v7().as_bytes(),
+                act_as: as_b(),
+            }),
+        ),
+        (
+            9,
+            "rename as tenant_b",
+            RequestBody::EntityRename(EntityRenameRequest {
+                entity_id,
+                new_canonical_name: "Renamed By B".into(),
+                move_to_alias: false,
+                request_id: *uuid::Uuid::now_v7().as_bytes(),
+                act_as: as_b(),
+            }),
+        ),
+        (
+            11,
+            "tombstone as tenant_b",
+            RequestBody::EntityTombstone(EntityTombstoneRequest {
+                entity_id,
+                reason: "not yours".into(),
+                request_id: *uuid::Uuid::now_v7().as_bytes(),
+                act_as: as_b(),
+            }),
+        ),
+    ] {
+        let (op, body) = round_trip(&mut svc, stream_id, req).await;
+        assert_eq!(
+            op,
+            Opcode::Error.as_u16(),
+            "ISOLATION BREACH: delegated {label} reached the service principal's own \
+             entity instead of being refused; got {body:?}"
+        );
+    }
+
+    // And the row is intact, under the identity that wrote it: still there,
+    // still named "Alice", carrying none of the attempts above.
+    let (op, body) = round_trip(
+        &mut svc,
+        13,
+        RequestBody::EntityGet(EntityGetRequest {
+            entity_id,
+            act_as: None,
+        }),
+    )
+    .await;
+    match body {
+        ResponseBody::EntityGet(r) if op == Opcode::EntityGetResp.as_u16() => {
+            assert_eq!(r.entity.entity_id, entity_id);
+            assert_eq!(
+                r.entity.canonical_name.as_deref(),
+                Some("Alice"),
+                "the name comes back from the mention the first-party write sealed, \
+                 and no delegated attempt displaced it"
+            );
+        }
+        other => panic!("first-party get failed: 0x{op:04x} {other:?}"),
+    }
+
+    server.stop().await;
+}
+
+/// A refusal that names the missing subject, not a scope and not a permission.
+///
+/// The distinction is the point: a delegated write that came back
+/// `PermissionDenied` or `not_found` would send an operator looking at the
+/// grant or at the row, when the cause is that nothing on the wire carries the
+/// end user a mention would be filed under.
+fn assert_refused_for_want_of_a_subject(opcode: u16, body: &ResponseBody, what: &str) {
+    assert_eq!(
+        opcode,
+        Opcode::Error.as_u16(),
+        "{what}: a delegated entity write must be refused, got 0x{opcode:04x}: {body:?}"
+    );
+    match body {
+        ResponseBody::Error(e) => assert!(
+            e.message.contains("names no subject"),
+            "{what}: the refusal must name the missing subject, got {}: {}",
+            e.code,
+            e.message
+        ),
+        other => panic!("{what}: expected an Error body, got {other:?}"),
+    }
 }

@@ -30,43 +30,27 @@ use tokio::net::TcpStream;
 
 // Pull every brain-server source the connection layer reaches into the
 // test binary so `crate::` resolves the same as in main.rs.
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::metrics;
+use brain_server::network::auth;
+use brain_server::network::connection;
+use brain_server::network::routing;
+use brain_server::shard;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use connection::{ConnectionLimits, ConnectionListener, ShutdownSignal, ShutdownTrigger, Topology};
 use routing::RoutingTable;
 use shard::{spawn_shard, ShardHandle, ShardJoiner, ShardSpawnConfig};
 
 struct TestStubDispatcher;
 impl Dispatcher for TestStubDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -112,6 +96,7 @@ impl Server {
             )
             .expect("mint test key")
             .secret_bytes
+            .to_vec()
     }
 }
 
@@ -134,7 +119,8 @@ async fn start_with_shards(n_shards: usize, limits: ConnectionLimits) -> Server 
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for shard_id in 0..n_shards {
-        let cfg = ShardSpawnConfig::new(data_dir.path(), stub_dispatcher());
+        let cfg =
+            ShardSpawnConfig::new(data_dir.path(), stub_dispatcher()).with_fixture_key_sources();
         let (h, j) = spawn_shard(shard_id as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(Some(j));
@@ -538,10 +524,16 @@ async fn encode_round_trips_through_shard() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forget_routes_by_memory_id() {
-    // Two shards. Forge a memory_id whose top-16-bit shard == 1; the
-    // dispatcher should route to shard 1, not the space's bound shard
-    // (which could be either, depending on the space_id hash).
+async fn forget_of_a_memory_that_was_never_written_is_a_lenient_no_op() {
+    // FORGET is lenient: a memory that does not exist is a SUCCESSFUL no-op
+    // reporting `was_already_forgotten`, and no write is submitted for it.
+    //
+    // The id is forged, and the namespace packed into it (1) is not the
+    // connection's. Nothing consults it: a namespace lives on exactly one
+    // shard and the dispatcher routes by the caller's namespace, so with two
+    // shards running this still lands on the connection's bound shard and
+    // still answers. There is no memory-id routing to exercise — this pins
+    // the answer, not the route.
     let server = start_with_shards(2, ConnectionLimits::default()).await;
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
@@ -566,22 +558,28 @@ async fn forget_routes_by_memory_id() {
     )
     .await;
     let resp = read_one_frame(&mut client).await.expect("read forget resp");
-    // Either FORGET_RESP (most likely) or ERROR — both validate that the
-    // request reached *some* shard. The point of the test is to
-    // exercise memory-id routing without timing out. The test fails if
-    // the dispatcher panics or hangs.
     let opcode = resp.header.opcode_u16();
-    assert!(
-        opcode == Opcode::ForgetResp.as_u16() || opcode == Opcode::Error.as_u16(),
-        "expected ForgetResp or Error, got 0x{opcode:02x}"
+    assert_eq!(
+        opcode,
+        Opcode::ForgetResp.as_u16(),
+        "a FORGET of an unwritten memory is a success, not an error; got 0x{opcode:02x}"
     );
-    if opcode == Opcode::ForgetResp.as_u16() {
-        let _: ForgetResponse =
-            match ResponseBody::decode(Opcode::ForgetResp, &resp.payload).unwrap() {
-                ResponseBody::Forget(r) => r,
-                other => panic!("expected Forget, got {other:?}"),
-            };
-    }
+    let r: ForgetResponse = match ResponseBody::decode(Opcode::ForgetResp, &resp.payload).unwrap() {
+        ResponseBody::Forget(r) => r,
+        other => panic!("expected Forget, got {other:?}"),
+    };
+    assert_eq!(
+        r.memory_id, memory_id,
+        "the response echoes the id asked for"
+    );
+    assert!(
+        r.was_already_forgotten,
+        "a memory that was never written is reported as already forgotten"
+    );
+    assert_eq!(
+        r.edges_removed, 0,
+        "nothing was tombstoned, so nothing was cascaded"
+    );
 
     server.stop().await;
 }
@@ -611,6 +609,12 @@ async fn recall_returns_single_frame_eos_in_v1() {
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     send_frame(
         &mut client,

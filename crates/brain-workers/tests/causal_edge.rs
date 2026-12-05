@@ -1,11 +1,11 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
-
 //! CausalEdgeWorker integration test — drives the worker through the
 //! `StatementObject::Memory` short-circuit branch (one causal statement
 //! whose object directly references a cause memory). Verifies the
 //! worker emits a `Phase::Link` per derived edge via `submit(Write)`
 //! with WAL coverage + bus events.
 
+use brain_metadata::DeclScope;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,18 +13,15 @@ use brain_core::{
     EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId, Statement, StatementKind,
     StatementObject, SubjectRef,
 };
-use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId, StatementId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::entity::ops::entity_put;
+use brain_core::{MemoryId, MemoryKind, SessionId, StatementId};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::entity::types::entity_type_intern;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::statement_create;
 use brain_metadata::tables::edge::{origin as edge_origin, EDGES_TABLE};
-use brain_metadata::MetadataDb;
 use brain_ops::writer::wal_sink::RecordingWalSink;
 use brain_ops::{EventBus, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_planner::{SharedMetadataDb, WriterHandle};
 use brain_storage::wal::kinds::WalRecordKind;
 use brain_workers::{CausalEdgeKnobs, CausalEdgeWorker, Worker, WorkerContext};
 use redb::ReadableTable;
@@ -33,11 +30,14 @@ use uuid::Uuid;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -45,7 +45,7 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     writer: Arc<RealWriterHandle>,
     metadata: SharedMetadataDb,
     sink: Arc<RecordingWalSink>,
@@ -57,24 +57,28 @@ struct Fixture {
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let parts = brain_workers::test_support::shard_parts(tempdir.path());
+
     let bus = Arc::new(EventBus::default());
     let sink = Arc::new(RecordingWalSink::new());
     let (tx, rx) = flume::bounded(64);
+
     let writer = Arc::new(
-        RealWriterHandle::new(metadata.clone(), hnsw_writer)
+        RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer)
             .with_event_bus(bus.clone())
             .with_wal_sink(sink.clone()),
     );
-    let executor = ExecutorContext::new(
+    // The writer and the executor over the one resolver.
+    let executor = brain_workers::test_support::executor_over(
+        &parts.stores,
+        parts.index,
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
         writer.clone() as Arc<dyn WriterHandle>,
     );
-    let ctx = Arc::new(
+    // The store the sweep reaches, not the shard store.
+    let metadata = brain_workers::test_support::tenant_store(&executor);
+
+    let ctx = Rc::new(
         brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
             .with_event_bus(bus.clone()),
     );
@@ -121,8 +125,10 @@ async fn seed_memory(fixture: &Fixture, slot: u64) -> MemoryId {
         embedding_model_fp: [0; 16],
         content_hash: None,
         deduplicate: false,
+        subject: None,
+        tier: brain_core::TrustTier::Observed,
     };
-    let write = Write::single(WriteId::new(), SpaceId::default(), phase);
+    let write = Write::single(WriteId::new(), __ts().space(), phase);
     fixture.writer.submit(write).await.expect("seed submit");
     id
 }
@@ -155,7 +161,7 @@ fn seed_causal_statement(
     //    requires existence).
     let entity_type: EntityTypeId = entity_type_intern(
         &wtxn,
-        brain_core::NamespaceId::SYSTEM.raw(),
+        brain_metadata::TypeScope::base(brain_core::NamespaceId::SYSTEM.raw()),
         "Thing",
         Vec::new(),
         now,
@@ -170,10 +176,20 @@ fn seed_causal_statement(
         "outage".into(),
         now,
     );
-    entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &entity).expect("entity_put");
+    brain_metadata::entity::ops::entity_put_named(
+        &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        __ts(),
+        &entity,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
+    )
+    .expect("entity_put");
     // 3. Predicate `brain:caused_by` — matches the default whitelist.
-    let predicate =
-        predicate_intern_or_get(&wtxn, "brain", "caused_by", 1, now).expect("predicate_intern");
+    let predicate = predicate_intern_or_get(&wtxn, DeclScope::base("brain"), "caused_by", 1, now)
+        .expect("predicate_intern");
     // 4. Statement: subject=outage_entity, predicate=caused_by,
     //    object=Memory(cause_mem), evidence=[effect_mem]. The worker's
     //    short-circuit emits one Phase::Link(cause_mem → effect_mem).
@@ -181,6 +197,7 @@ fn seed_causal_statement(
     let mut entries: SmallVec<[EvidenceEntry; 8]> = SmallVec::new();
     entries.push(EvidenceEntry::from_parts(
         effect_mem,
+        brain_core::SourceGroup::from_group_id(1),
         confidence,
         now,
         ExtractorId(0),
@@ -191,6 +208,9 @@ fn seed_causal_statement(
         SubjectRef::Entity(subject_entity),
         predicate,
         StatementObject::Memory(cause_mem),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         confidence,
         EvidenceRef::inline(entries),
         ExtractorId(0),

@@ -21,11 +21,14 @@
 //!    and the worker drain doesn't lose embeddings.
 //! 2. Every `interval` (default 1 s) the worker reads up to
 //!    `max_per_tick` queue rows, loads each statement, builds a
-//!    `subject + predicate + object` text, embeds the batch through
-//!    the shared BGE dispatcher, inserts the vectors into
+//!    `subject + predicate + object` text, embeds batches per space using
+//!    the owning namespace and space's credential, inserts the vectors into
 //!    [`StatementHnswIndex`], then opens a write txn and removes the
-//!    drained queue rows.
-//! 3. Tombstoned / superseded rows surfaced by the peek are skipped
+//!    drained queue rows. The cycle is bounded by the worker's
+//!    `max_runtime`: a forward pass cannot be interrupted, so the
+//!    budget is checked between batches and a row the cycle did not
+//!    reach keeps its queue entry for the next tick.
+//! 3. Missing / tombstoned / superseded rows surfaced by the peek are skipped
 //!    and removed from the queue; the worker never embeds a row that
 //!    `SemanticRetriever` would post-filter away.
 //!
@@ -37,77 +40,55 @@
 //! HNSW is dropped from the queue with no re-embed. A crash between
 //! HNSW insert and queue delete just costs an idempotent re-embed on
 //! restart.
-
+use redb::ReadableTable;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
 use brain_core::StatementId;
-use brain_core::{Slot, Statement, StatementKind, StatementObject, StatementValue, SubjectRef};
-use brain_embed::Dispatcher;
+use brain_core::{Slot, Statement, StatementKind, StatementObject, SubjectRef};
 use brain_index::statement_hnsw::StatementHnswIndex;
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
+use brain_metadata::aids::question::{statement_question_has_vectors, statement_question_put};
 use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::{
-    statement_embed_queue_peek, statement_embed_queue_remove_many, statement_get,
+    render_embed_text, render_statement_value, statement_embed_queue_peek,
+    statement_embed_queue_remove_many, statement_get,
 };
-use brain_metadata::statement_question::ops::{
-    statement_question_has_vectors, statement_question_put,
-};
-use brain_metadata::MetadataDb;
+use brain_metadata::tables::statement::STATEMENTS_TABLE;
 use brain_ops::StatementEmbedMetrics;
+use brain_planner::executor::context::NamespaceStores;
+use brain_planner::SharedMetadataDb;
 use parking_lot::RwLock;
 
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 
-/// Run the embedder off the shard's reactor thread.
-///
-/// Workers are `glommio::spawn_local` tasks, so they share the shard's single
-/// reactor thread, and `embed_batch` is a synchronous candle forward pass —
-/// uninterruptible CPU work with no `.await` in it. Running it inline blocked
-/// every other task on the shard for the length of the batch: a trace of
-/// STATEMENT_CREATE showed writes stalling 16.4-16.6 s at a time, matching
-/// this worker's `cycle_duration_ms` to within ~100 ms, and overshooting the
-/// 5 s `max_runtime` ceiling because that bound can only be checked between
-/// batches.
-///
-/// Handing the forward pass to glommio's blocking pool keeps the reactor free
-/// while it runs. The texts are copied because the pool needs `'static`; that
-/// is a few KB against a multi-second matmul.
-async fn embed_batch_off_reactor(
-    embedder: &Arc<dyn Dispatcher>,
-    texts: Vec<String>,
-) -> Result<Vec<[f32; brain_embed::VECTOR_DIM]>, brain_embed::EmbedError> {
-    let embedder = Arc::clone(embedder);
-    glommio::executor()
-        .spawn_blocking(move || {
-            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            embedder.embed_batch(&refs)
-        })
-        .await
-}
-
 use crate::error::WorkerError;
 use crate::worker::Worker;
 
-/// Per-tick limits. Defaults match the master plan budget: 1 s tick
-/// × 32-statement batch × 384-d BGE-small forward pass ≈ ~20 ms on
-/// CPU, well under the worker's 5 s `max_runtime` ceiling.
+/// Per-tick limits. Neither bounds the cycle's wall clock: a full
+/// `max_per_tick` queue is eight 32-wide forward passes, and the
+/// question bridge adds one more pass per statement on top of them.
+/// Batching amortises a pass to about three quarters of what its rows
+/// cost separately, so no per-pass figure brings that count inside the
+/// worker's 5 s `max_runtime`. The budget is what ends a loaded tick;
+/// the rows it did not reach stay in the queue.
 #[derive(Clone, Copy, Debug)]
 pub struct StatementEmbedKnobs {
-    /// How many statements to forward through the embedder in one
-    /// `embed_batch` call. Larger batches amortise BGE-small's matmul
-    /// across more rows, smaller batches give the scheduler tighter
-    /// preemption windows. 32 is the sweet spot on CPU.
+    /// How many statements to send to the embedding endpoint in one
+    /// `embed_batch` call. A wider batch amortises request overhead
+    /// across more rows; it is also the granularity at which the cycle
+    /// checks its `max_runtime`, so it bounds how far past the budget a
+    /// tick can run to one embedding request.
     pub batch_size: usize,
     /// Hard cap on rows the worker pulls off the queue per cycle.
-    /// Defends against unbounded queue growth flooding one tick: at
-    /// 256 statements/cycle and a 1 s tick the worker drains
-    /// ~256 statements/sec, which exceeds any LLM-bound extractor
-    /// production rate.
+    /// Bounds the peek's read txn and the per-tick allocation; it is not
+    /// the drain rate, because a loaded tick ends on `max_runtime` well
+    /// before it reaches this cap.
     pub max_per_tick: usize,
 }
 
@@ -126,9 +107,14 @@ impl Default for StatementEmbedKnobs {
 pub struct StatementEmbedWorker {
     config: WorkerConfig,
     knobs: StatementEmbedKnobs,
-    metadata: Arc<MetadataDb>,
+    /// The namespace-store resolver. The embed queue is a tenant table: it
+    /// is written by `statement_create` into the namespace's own database
+    /// under `ns/<id>/`, which is never the shard-level store. A worker
+    /// handed a single `Arc<MetadataDb>` was handed the shard store by its
+    /// wiring and drained a queue that is always empty, so statement
+    /// semantic search stayed dead wherever rows were seeded.
+    stores: NamespaceStores,
     statement_hnsw: Arc<RwLock<StatementHnswIndex>>,
-    embedder: Arc<dyn Dispatcher>,
     metrics: Option<Arc<StatementEmbedMetrics>>,
     /// Optional per-statement question-bridge index. When wired (the shard
     /// constructs it only when the bridge capability is enabled), each
@@ -140,21 +126,16 @@ pub struct StatementEmbedWorker {
 }
 
 impl StatementEmbedWorker {
-    /// Construct a worker. `metadata` + `statement_hnsw` + `embedder`
-    /// are the per-shard handles already plumbed elsewhere for the
-    /// `SemanticRetriever` and the extractor worker.
+    /// Construct a worker over the namespace stores and shard statement index.
+    /// Embedding uses the owning namespace and space's credential, falling back
+    /// to the operator's dispatcher in the cycle context when none is registered.
     #[must_use]
-    pub fn new(
-        metadata: Arc<MetadataDb>,
-        statement_hnsw: Arc<RwLock<StatementHnswIndex>>,
-        embedder: Arc<dyn Dispatcher>,
-    ) -> Self {
+    pub fn new(stores: NamespaceStores, statement_hnsw: Arc<RwLock<StatementHnswIndex>>) -> Self {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::StatementEmbed),
             knobs: StatementEmbedKnobs::default(),
-            metadata,
+            stores,
             statement_hnsw,
-            embedder,
             metrics: None,
             question_bridge: None,
         }
@@ -194,11 +175,50 @@ impl StatementEmbedWorker {
         if let Some(m) = &self.metrics {
             m.inc_cycles();
         }
+        let mut total = 0usize;
+        for (namespace_id, metadata) in self.stores.sweep_namespaces() {
+            if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
+                break;
+            }
+            let namespace = {
+                let rtxn = self.stores.shared().read_txn().map_err(|e| {
+                    WorkerError::Internal(format!("namespace registry read_txn: {e}"))
+                })?;
+                brain_metadata::namespace::namespace_name(&rtxn, namespace_id)
+                    .map_err(|e| WorkerError::Internal(format!("namespace_name: {e}")))?
+            };
+            let Some(namespace) = namespace else {
+                // An unnamed tenant cannot be billed to its own credential.
+                // Leave its queue intact rather than charging the operator.
+                tracing::warn!(
+                    target: "brain_workers::statement_embed",
+                    namespace_id = namespace_id.raw(),
+                    "namespace name missing; leaving statement queue for next tick",
+                );
+                continue;
+            };
+            total = total.saturating_add(
+                self.drain_store(&metadata, &namespace, ctx, started)
+                    .await?,
+            );
+        }
+        if let Some(m) = &self.metrics {
+            m.observe_batch_duration(started.elapsed().as_secs_f64());
+        }
+        Ok(total)
+    }
 
+    /// Drain one namespace store's embed queue.
+    async fn drain_store(
+        &self,
+        metadata: &SharedMetadataDb,
+        namespace: &str,
+        ctx: &WorkerContext,
+        started: Instant,
+    ) -> Result<usize, WorkerError> {
         // 1. Snapshot the queue head.
         let pending: Vec<StatementId> = {
-            let rtxn = self
-                .metadata
+            let rtxn = metadata
                 .read_txn()
                 .map_err(|e| WorkerError::Internal(format!("read_txn: {e}")))?;
             statement_embed_queue_peek(&rtxn, self.knobs.max_per_tick)
@@ -208,9 +228,6 @@ impl StatementEmbedWorker {
                 .collect()
         };
         if pending.is_empty() {
-            if let Some(m) = &self.metrics {
-                m.observe_batch_duration(started.elapsed().as_secs_f64());
-            }
             return Ok(0);
         }
 
@@ -219,12 +236,13 @@ impl StatementEmbedWorker {
         //    subject / un-decodable are collected separately for queue
         //    cleanup (so a doomed row doesn't linger in the queue
         //    forever).
-        let mut to_embed: Vec<(StatementId, String)> = Vec::with_capacity(pending.len());
+        // Each space pays with its narrowest registered credential. A batch
+        // must never carry another space's text through that credential.
+        let mut to_embed: BTreeMap<[u8; 16], Vec<(StatementId, String)>> = BTreeMap::new();
         let mut already_in_hnsw: Vec<StatementId> = Vec::new();
         let mut to_drop: Vec<StatementId> = Vec::new();
         {
-            let rtxn = self
-                .metadata
+            let rtxn = metadata
                 .read_txn()
                 .map_err(|e| WorkerError::Internal(format!("read_txn: {e}")))?;
             let hnsw = self.statement_hnsw.read();
@@ -239,9 +257,13 @@ impl StatementEmbedWorker {
                 let statement = match statement_get(&rtxn, *id) {
                     Ok(Some(s)) => s,
                     Ok(None) => {
-                        // Row vanished — either the test fixture is
-                        // unusual, or a parallel write reaped it. Drop
-                        // the queue entry rather than ticking forever.
+                        // A missing statement leaves a stale queue entry with
+                        // no text or billing space. Retire it without embedding.
+                        tracing::warn!(
+                            target: "brain_workers::statement_embed",
+                            statement_id = ?id,
+                            "statement row missing; retiring stale embed queue entry",
+                        );
                         to_drop.push(*id);
                         continue;
                     }
@@ -259,8 +281,28 @@ impl StatementEmbedWorker {
                     to_drop.push(*id);
                     continue;
                 }
-                match render_embed_text(&rtxn, &statement) {
-                    Ok(text) => to_embed.push((*id, text)),
+                // The embed text names the statement's subject and object
+                // entities, and an entity's name lives on a per-subject
+                // mention. A space with no key source renders no name, so the
+                // row stays queued rather than embedding a nameless text.
+                let Ok(keys) = metadata.entity_keys() else {
+                    continue;
+                };
+                match render_embed_text(&rtxn, keys, &statement) {
+                    Ok(text) => {
+                        if let Some(space) = statement_space(&rtxn, *id)? {
+                            to_embed.entry(space).or_default().push((*id, text));
+                        } else {
+                            // An absent row cannot supply a billing space, so
+                            // retire its stale queue entry without embedding.
+                            tracing::warn!(
+                                target: "brain_workers::statement_embed",
+                                statement_id = ?id,
+                                "statement row missing; retiring stale embed queue entry",
+                            );
+                            to_drop.push(*id);
+                        }
+                    }
                     Err(reason) => {
                         tracing::debug!(
                             target: "brain_workers::statement_embed",
@@ -275,70 +317,103 @@ impl StatementEmbedWorker {
         }
 
         // 3. Embed in chunks of `batch_size` and insert into HNSW.
-        let mut embedded: Vec<StatementId> = Vec::with_capacity(to_embed.len());
+        let mut embedded: Vec<StatementId> = Vec::with_capacity(pending.len());
         let chunk = self.knobs.batch_size.max(1);
-        for slice in to_embed.chunks(chunk) {
-            if ctx.is_shutdown() {
-                break;
-            }
-            let texts: Vec<String> = slice.iter().map(|(_, t)| t.clone()).collect();
-            let vectors = match embed_batch_off_reactor(&self.embedder, texts).await {
-                Ok(v) => v,
-                Err(e) => {
+        'spaces: for (space, rows) in to_embed {
+            let embedder =
+                brain_ops::handlers::embed_credential::embedder_for(&ctx.ops, namespace, space);
+            for slice in rows.chunks(chunk) {
+                if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
+                    break 'spaces;
+                }
+                let texts: Vec<String> = slice.iter().map(|(_, t)| t.clone()).collect();
+                let vectors =
+                    match brain_ops::embedding::embed_batch_reactor_safe(&embedder, texts).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if let Some(m) = &self.metrics {
+                                m.inc_embed_errors();
+                            }
+                            tracing::warn!(
+                                target: "brain_workers::statement_embed",
+                                batch = slice.len(),
+                                error = %e,
+                                "embedder batch failed; leaving rows in queue for next tick",
+                            );
+                            continue;
+                        }
+                    };
+                if vectors.len() != slice.len() {
                     if let Some(m) = &self.metrics {
                         m.inc_embed_errors();
                     }
                     tracing::warn!(
                         target: "brain_workers::statement_embed",
-                        batch = slice.len(),
-                        error = %e,
-                        "embedder batch failed; leaving rows in queue for next tick",
+                        expected = slice.len(),
+                        actual = vectors.len(),
+                        "embedder returned wrong vector count; skipping batch",
                     );
                     continue;
                 }
-            };
-            if vectors.len() != slice.len() {
-                if let Some(m) = &self.metrics {
-                    m.inc_embed_errors();
-                }
-                tracing::warn!(
-                    target: "brain_workers::statement_embed",
-                    expected = slice.len(),
-                    actual = vectors.len(),
-                    "embedder returned wrong vector count; skipping batch",
-                );
-                continue;
-            }
-            let mut hnsw = self.statement_hnsw.write();
-            for ((id, _), vec) in slice.iter().zip(vectors) {
-                if hnsw.contains(*id) {
-                    embedded.push(*id);
-                    continue;
-                }
-                match hnsw.insert(*id, &vec) {
-                    Ok(()) => embedded.push(*id),
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "brain_workers::statement_embed",
-                            statement_id = ?id,
-                            error = %e,
-                            "StatementHnswIndex::insert failed; leaving queue row for next tick",
-                        );
+                let mut hnsw = self.statement_hnsw.write();
+                for ((id, _), vec) in slice.iter().zip(vectors) {
+                    if hnsw.contains(*id) {
+                        embedded.push(*id);
+                        continue;
+                    }
+                    match hnsw.insert(*id, &vec) {
+                        Ok(()) => embedded.push(*id),
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "brain_workers::statement_embed",
+                                statement_id = ?id,
+                                error = %e,
+                                "StatementHnswIndex::insert failed; leaving queue row \
+                                 for next tick",
+                            );
+                        }
                     }
                 }
             }
         }
 
-        // 4. Drop the queue entries: rows we just embedded + rows we
-        //    found already in the HNSW + ineligible rows.
-        let removable_total = embedded.len() + already_in_hnsw.len() + to_drop.len();
-        if removable_total > 0 {
-            let mut removable: Vec<StatementId> = Vec::with_capacity(removable_total);
-            removable.extend_from_slice(&embedded);
-            removable.extend_from_slice(&already_in_hnsw);
-            removable.extend_from_slice(&to_drop);
-            let wtxn = self
-                .metadata
+        // 4. Per-statement question bridge (best-effort, only when wired).
+        //    Generates a few templated questions per eligible statement and
+        //    embeds them into the question-bridge pool, idempotent on the
+        //    statement's own stored question vectors. A failure here never
+        //    fails the tick — the bridge is read-time enrichment, not the
+        //    durable statement embed, so a failed bridge still drains the
+        //    queue. Runs before the drain because the queue row is the only
+        //    trigger for bridge generation: a statement the budget stopped
+        //    short of keeps its row and is bridged on a later tick.
+        let mut bridge_deferred: Vec<StatementId> = Vec::new();
+        if self.question_bridge.is_some() {
+            match self
+                .embed_question_bridge(metadata, namespace, &pending, ctx, started)
+                .await
+            {
+                Ok(deferred) => bridge_deferred = deferred,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "brain_workers::statement_embed",
+                        error = %e,
+                        "question-bridge generation failed this tick; will retry on next ingest",
+                    );
+                }
+            }
+        }
+
+        // 5. Drop embedded / already indexed rows unless the question bridge
+        //    deferred them. Missing and ineligible statements are retired even
+        //    when the bridge runs out of time: they have no questions to embed.
+        let mut removable: Vec<StatementId> =
+            Vec::with_capacity(embedded.len() + already_in_hnsw.len() + to_drop.len());
+        removable.extend_from_slice(&embedded);
+        removable.extend_from_slice(&already_in_hnsw);
+        removable.retain(|id| !bridge_deferred.contains(id));
+        removable.extend_from_slice(&to_drop);
+        if !removable.is_empty() {
+            let wtxn = metadata
                 .write_txn()
                 .map_err(|e| WorkerError::Internal(format!("write_txn: {e}")))?;
             statement_embed_queue_remove_many(&wtxn, &removable)
@@ -347,26 +422,9 @@ impl StatementEmbedWorker {
                 .map_err(|e| WorkerError::Internal(format!("queue commit: {e}")))?;
         }
 
-        // 5. Per-statement question bridge (best-effort, only when wired).
-        //    Generates a few templated questions per eligible statement and
-        //    embeds them into the question-bridge pool, idempotent on the
-        //    statement's own stored question vectors. A failure here never
-        //    fails the tick — the bridge is read-time enrichment, not the
-        //    durable statement embed.
-        if self.question_bridge.is_some() {
-            if let Err(e) = self.embed_question_bridge(&pending, ctx).await {
-                tracing::warn!(
-                    target: "brain_workers::statement_embed",
-                    error = %e,
-                    "question-bridge generation failed this tick; will retry on next ingest",
-                );
-            }
-        }
-
         if let Some(m) = &self.metrics {
             m.add_rows_embedded(embedded.len() as u64);
             m.add_rows_skipped((already_in_hnsw.len() + to_drop.len()) as u64);
-            m.observe_batch_duration(started.elapsed().as_secs_f64());
         }
 
         Ok(embedded.len() + already_in_hnsw.len() + to_drop.len())
@@ -375,34 +433,63 @@ impl StatementEmbedWorker {
     /// Generate + embed + persist templated questions for the eligible
     /// statements in `pending`, skipping any that already own question
     /// vectors. Inserts the vectors into the bridge HNSW and persists them to
-    /// the `statement_question_vectors` table so a restart rebuilds without
-    /// re-embedding.
+    /// the `statement_question_vectors` table in the store's AID CACHE (§2's
+    /// `aids.cache`) so a restart rebuilds without re-embedding.
+    ///
+    /// With no cache attached nothing is persisted and nothing is skipped: the
+    /// bridge is filled in RAM for this run and rebuilt from the templates
+    /// after a restart. That is a cold cache, not a failure — the questions are
+    /// templated from the statement's own row, so re-deriving them needs the
+    /// embedder and neither an LLM nor a network.
+    ///
+    /// Returns the statements it did not reach, because the cycle hit
+    /// `max_runtime` or a shutdown. Those rows must keep their queue entries:
+    /// the queue is the only trigger for bridge generation.
     async fn embed_question_bridge(
         &self,
+        metadata: &SharedMetadataDb,
+        namespace: &str,
         pending: &[StatementId],
         ctx: &WorkerContext,
-    ) -> Result<(), WorkerError> {
+        started: Instant,
+    ) -> Result<Vec<StatementId>, WorkerError> {
         let Some(bridge) = self.question_bridge.as_ref() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
+        let aids = metadata.aids();
+        let mut deferred: Vec<StatementId> = Vec::new();
 
         // Render questions for statements that lack them. Each question is
         // tagged with the reified-fact slot it leaves unbound (Object / Subject
         // / Time) so a read-time hit projects the matched slot's value.
-        let mut to_generate: Vec<(StatementId, Vec<(Slot, String)>)> = Vec::new();
+        let mut to_generate: Vec<PendingQuestions> = Vec::new();
         {
-            let rtxn = self
-                .metadata
+            let rtxn = metadata
                 .read_txn()
                 .map_err(|e| WorkerError::Internal(format!("read_txn: {e}")))?;
-            for &id in pending {
-                if ctx.is_shutdown() {
+            // The generation gate reads the AID CACHE, because that is where
+            // the vectors are. It has to be the same file they are written to:
+            // a gate in the row store would outlive a dropped cache and say
+            // "already generated" about vectors that no longer exist.
+            let aid_rtxn = match aids {
+                Some(cache) => Some(
+                    cache
+                        .read_txn()
+                        .map_err(|e| WorkerError::Internal(format!("aid read_txn: {e}")))?,
+                ),
+                None => None,
+            };
+            for (i, &id) in pending.iter().enumerate() {
+                if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
+                    deferred.extend_from_slice(&pending[i..]);
                     break;
                 }
-                if statement_question_has_vectors(&rtxn, id)
-                    .map_err(|e| WorkerError::Internal(format!("has_question_vectors: {e}")))?
-                {
-                    continue;
+                if let Some(aid_rtxn) = aid_rtxn.as_ref() {
+                    if statement_question_has_vectors(aid_rtxn, id)
+                        .map_err(|e| WorkerError::Internal(format!("has_question_vectors: {e}")))?
+                    {
+                        continue;
+                    }
                 }
                 let Some(statement) = statement_get(&rtxn, id)
                     .map_err(|e| WorkerError::Internal(format!("statement_get: {e}")))?
@@ -412,62 +499,91 @@ impl StatementEmbedWorker {
                 if !is_eligible_for_embedding(&statement) {
                     continue;
                 }
-                let questions = render_bridge_questions(&rtxn, &statement);
+                let Ok(keys) = metadata.entity_keys() else {
+                    continue;
+                };
+                let questions = render_bridge_questions(&rtxn, keys, &statement);
                 if !questions.is_empty() {
-                    to_generate.push((id, questions));
+                    if let Some(space) = statement_space(&rtxn, id)? {
+                        to_generate.push((id, space, questions));
+                    }
                 }
             }
         }
         if to_generate.is_empty() {
-            return Ok(());
+            return Ok(deferred);
         }
 
-        // Embed every question (one flat batch), then insert + persist per
-        // statement. `u8` index caps a statement at 256 questions; we generate
-        // a handful, so the cast is safe.
-        for (id, questions) in to_generate {
-            if ctx.is_shutdown() {
+        // Each batch carries one statement's questions on its owning space's
+        // credential, then inserts + persists. `u8` index caps a statement at 256 questions;
+        // we generate a handful, so the cast is safe.
+        for (i, (id, space, questions)) in to_generate.iter().enumerate() {
+            if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
+                deferred.extend(to_generate[i..].iter().map(|(id, _, _)| *id));
                 break;
             }
+            let embedder =
+                brain_ops::handlers::embed_credential::embedder_for(&ctx.ops, namespace, *space);
             let owned: Vec<String> = questions.iter().map(|(_, q)| q.clone()).collect();
             let want = owned.len();
-            let vectors = match embed_batch_off_reactor(&self.embedder, owned).await {
-                Ok(v) if v.len() == want => v,
-                Ok(_) => continue,
-                Err(e) => {
-                    tracing::debug!(
-                        target: "brain_workers::statement_embed",
-                        statement_id = ?id,
-                        error = %e,
-                        "question-bridge embed failed for statement; skipping",
-                    );
-                    continue;
-                }
-            };
+            let vectors =
+                match brain_ops::embedding::embed_batch_reactor_safe(&embedder, owned).await {
+                    Ok(v) if v.len() == want => v,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::debug!(
+                            target: "brain_workers::statement_embed",
+                            statement_id = ?id,
+                            error = %e,
+                            "question-bridge embed failed for statement; skipping",
+                        );
+                        continue;
+                    }
+                };
             {
                 let mut idx = bridge.write();
                 // Insert each question under the slot it leaves unbound, so a
                 // read-time hit knows exactly which slot to project.
                 for ((slot, _q), v) in questions.iter().zip(&vectors) {
-                    idx.insert(id, *slot, v);
+                    idx.insert(*id, *slot, v);
                 }
             }
-            let wtxn = self
-                .metadata
-                .write_txn()
-                .map_err(|e| WorkerError::Internal(format!("write_txn: {e}")))?;
-            for (i, ((slot, _q), v)) in questions.iter().zip(&vectors).enumerate() {
-                let qi = u8::try_from(i).unwrap_or(u8::MAX);
-                // Persist the (question_index, slot, vector) triple so a restart
-                // rebuilds the slot-tagged index without re-embedding.
-                statement_question_put(&wtxn, id, qi, *slot, v)
-                    .map_err(|e| WorkerError::Internal(format!("question_put: {e}")))?;
+            if let Some(cache) = aids {
+                let wtxn = cache
+                    .write_txn()
+                    .map_err(|e| WorkerError::Internal(format!("aid write_txn: {e}")))?;
+                for (index, ((slot, _q), v)) in questions.iter().zip(&vectors).enumerate() {
+                    let qi = u8::try_from(index).unwrap_or(u8::MAX);
+                    // Persist the (question_index, slot, vector) triple so a
+                    // restart rebuilds the slot-tagged index without
+                    // re-embedding.
+                    statement_question_put(&wtxn, *id, qi, *slot, v)
+                        .map_err(|e| WorkerError::Internal(format!("question_put: {e}")))?;
+                }
+                wtxn.commit()
+                    .map_err(|e| WorkerError::Internal(format!("question commit: {e}")))?;
             }
-            wtxn.commit()
-                .map_err(|e| WorkerError::Internal(format!("question commit: {e}")))?;
         }
-        Ok(())
+        Ok(deferred)
     }
+}
+
+/// Each statement is billed to the credential registered for its stored space.
+/// One statement's pending question points: the statement, the space whose
+/// credential pays for the embedding, and each question's slot and text.
+type PendingQuestions = (StatementId, [u8; 16], Vec<(Slot, String)>);
+
+fn statement_space(
+    rtxn: &redb::ReadTransaction,
+    id: StatementId,
+) -> Result<Option<[u8; 16]>, WorkerError> {
+    let table = rtxn
+        .open_table(STATEMENTS_TABLE)
+        .map_err(|e| WorkerError::Internal(format!("statement scope table: {e}")))?;
+    let row = table
+        .get(&id.to_bytes())
+        .map_err(|e| WorkerError::Internal(format!("statement scope: {e}")))?;
+    Ok(row.map(|row| row.value().space_id_bytes))
 }
 
 impl Worker for StatementEmbedWorker {
@@ -519,40 +635,6 @@ fn is_eligible_for_embedding(s: &Statement) -> bool {
 /// `Err(reason)` indicates the statement is structurally fine but
 /// cannot produce a useful embedding (subject entity missing,
 /// predicate gone, etc.). Caller drops the queue row in that case.
-fn render_embed_text(rtxn: &redb::ReadTransaction, s: &Statement) -> Result<String, &'static str> {
-    let SubjectRef::Entity(subject_id) = s.subject else {
-        return Err("subject is pending");
-    };
-    let subject_entity = entity_get(rtxn, subject_id)
-        .map_err(|_| "subject lookup failed")?
-        .ok_or("subject entity missing")?;
-
-    let predicate = predicate_get(rtxn, s.predicate)
-        .map_err(|_| "predicate lookup failed")?
-        .ok_or("predicate missing")?;
-    // The qname's namespace prefix carries no semantic signal for an
-    // embedding model — "brain:" or "user_ns:" are bookkeeping. Use
-    // only the predicate name.
-    let predicate_text = predicate.name.as_str();
-
-    let object_text = match &s.object {
-        StatementObject::Entity(eid) => {
-            let entity = entity_get(rtxn, *eid)
-                .map_err(|_| "object entity lookup failed")?
-                .ok_or("object entity missing")?;
-            entity.canonical_name
-        }
-        StatementObject::Value(v) => render_value(v),
-        StatementObject::Memory(m) => format!("memory:{}", m.raw()),
-        StatementObject::Statement(s) => format!("statement:{}", uuid_hex(&s.to_bytes())),
-    };
-
-    Ok(format!(
-        "{} {} {}",
-        subject_entity.canonical_name, predicate_text, object_text
-    ))
-}
-
 /// Render a few templated questions whose answer is this statement — the
 /// zero-LLM per-statement question bridge — one question PER FILLED SLOT of the
 /// reified fact, each tagged with the [`Slot`] it leaves unbound.
@@ -575,17 +657,24 @@ fn render_embed_text(rtxn: &redb::ReadTransaction, s: &Statement) -> Result<Stri
 /// discriminative and avoids the short-name cosine trap. Returns empty when the
 /// subject entity or predicate can't be resolved (the statement then simply
 /// contributes no bridge questions).
-fn render_bridge_questions(rtxn: &redb::ReadTransaction, s: &Statement) -> Vec<(Slot, String)> {
+fn render_bridge_questions(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
+    s: &Statement,
+) -> Vec<(Slot, String)> {
     let SubjectRef::Entity(subject_id) = s.subject else {
         return Vec::new();
     };
-    let Some(subject) = entity_get(rtxn, subject_id).ok().flatten() else {
+    let Some(subject) = entity_get(rtxn, keys, subject_id).ok().flatten() else {
         return Vec::new();
     };
     let Some(predicate) = predicate_get(rtxn, s.predicate).ok().flatten() else {
         return Vec::new();
     };
-    let subj = subject.canonical_name;
+    // An unnamed subject has no surface to ask a question about.
+    let Some(subj) = subject.canonical_name else {
+        return Vec::new();
+    };
     // Predicate names are snake/compound; render as spaced words so the
     // question reads naturally ("works_at" → "works at").
     let pred = predicate.name.replace(['_', '-'], " ");
@@ -603,7 +692,7 @@ fn render_bridge_questions(rtxn: &redb::ReadTransaction, s: &Statement) -> Vec<(
     // Subject slot — only when the object renders to a natural surface (an
     // entity name or a literal value). A memory/statement-ref object has no
     // readable surface, so the "who … {object}?" question would be nonsense.
-    if let Some(obj) = render_object_text(rtxn, &s.object) {
+    if let Some(obj) = render_object_text(rtxn, keys, &s.object) {
         let obj = obj.trim();
         if !obj.is_empty() {
             out.push((Slot::Subject, format!("who {pred} {obj}?")));
@@ -626,43 +715,24 @@ fn render_bridge_questions(rtxn: &redb::ReadTransaction, s: &Statement) -> Vec<(
 }
 
 /// Render a statement object to natural text for a bridge question, or `None`
-/// when it has no readable surface (a memory/statement reference). Reuses the
+/// when it has no readable surface (a memory/statement reference, or an
+/// entity that is gone or unnamed). Reuses the
 /// same entity-name / value rendering as the durable statement-embed text so
 /// the subject-slot question reads the object the same way the object-slot
 /// question reads the subject.
-fn render_object_text(rtxn: &redb::ReadTransaction, object: &StatementObject) -> Option<String> {
+fn render_object_text(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
+    object: &StatementObject,
+) -> Option<String> {
     match object {
-        StatementObject::Entity(eid) => entity_get(rtxn, *eid)
+        StatementObject::Entity(eid) => entity_get(rtxn, keys, *eid)
             .ok()
             .flatten()
-            .map(|e| e.canonical_name),
-        StatementObject::Value(v) => Some(render_value(v)),
+            .and_then(|e| e.canonical_name),
+        StatementObject::Value(v) => Some(render_statement_value(v)),
         StatementObject::Memory(_) | StatementObject::Statement(_) => None,
     }
-}
-
-fn render_value(v: &StatementValue) -> String {
-    match v {
-        StatementValue::Text(s) => s.clone(),
-        StatementValue::Integer(n) => n.to_string(),
-        StatementValue::Float(f) => f.to_string(),
-        StatementValue::Bool(b) => b.to_string(),
-        StatementValue::UnixNanos(ns) => ns.to_string(),
-        // Opaque bytes have no human-readable form; embed as a short
-        // hash-shaped tag so the corpus carries *something*. A
-        // Blob-valued statement is unusual; recall over them goes
-        // through structured filters, not text similarity.
-        StatementValue::Blob(b) => format!("blob:{}", b.len()),
-    }
-}
-
-fn uuid_hex(bytes: &[u8; 16]) -> String {
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -670,8 +740,8 @@ fn uuid_hex(bytes: &[u8; 16]) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, not(miri)))]
-#[allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 mod tests {
+    use std::rc::Rc;
     /// Drive a cycle the way the shard does — inside a glommio executor.
     ///
     /// The worker is a `spawn_local` task in production, and its embed
@@ -692,53 +762,138 @@ mod tests {
 
     use super::*;
     use brain_core::{Entity, EntityType, EvidenceEntry, EvidenceRef};
-    use brain_core::{EntityId, ExtractorId, MemoryId, PredicateId, SessionId, StatementKind};
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_core::{
+        EntityId, ExtractorId, MemoryId, PredicateId, SessionId, StatementKind, StatementValue,
+    };
+    use brain_embed::{Dispatcher, EmbedBatchFuture, EmbedError, EmbedFuture, VECTOR_DIM};
     use brain_index::statement_hnsw::StatementHnswParams;
-    use brain_index::{IndexParams, SharedHnsw};
-    use brain_metadata::entity::ops::entity_put;
+
     use brain_metadata::schema::predicate::predicate_intern_or_get;
     use brain_metadata::statement::{statement_create, statement_tombstone};
+    use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use brain_metadata::tables::statement::STATEMENT_EMBED_QUEUE_TABLE;
     use brain_metadata::MetadataDb;
-    use brain_ops::RealWriterHandle;
-    use brain_planner::{ExecutorContext, WriterHandle};
+
     use redb::ReadableTableMetadata;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// Deterministic dispatcher that embeds based on a hash of the
     /// input text. Sparse one-hot-ish vectors so HNSW maps distinct
     /// texts to distinct neighbourhoods.
+    #[derive(Debug)]
     struct HashDispatcher {
         embed_count: AtomicUsize,
+        batches: std::sync::Mutex<Vec<Vec<String>>>,
     }
 
     impl HashDispatcher {
         fn new() -> Self {
             Self {
                 embed_count: AtomicUsize::new(0),
+                batches: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
 
+    /// Unit vector keyed on a hash of the text, so distinct texts land in
+    /// distinct HNSW neighbourhoods and every vector is normalisable.
+    fn one_hot(text: &str) -> [f32; VECTOR_DIM] {
+        let mut v = [0.0_f32; VECTOR_DIM];
+        let h = blake3::hash(text.as_bytes());
+        let bytes = h.as_bytes();
+        let idx =
+            (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize) % VECTOR_DIM;
+        v[idx] = 1.0;
+        v
+    }
+
     impl Dispatcher for HashDispatcher {
-        fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            self.embed_count.fetch_add(1, Ordering::Relaxed);
-            let mut v = [0.0_f32; VECTOR_DIM];
-            let h = blake3::hash(text.as_bytes());
-            let bytes = h.as_bytes();
-            let idx = (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
-                % VECTOR_DIM;
-            v[idx] = 1.0;
-            Ok(v)
+        fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.embed_count.fetch_add(1, Ordering::Relaxed);
+                Ok(one_hot(text))
+            })
         }
 
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            texts.iter().map(|t| self.embed(t)).collect()
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.batches
+                    .lock()
+                    .unwrap()
+                    .push(texts.iter().map(|text| (*text).to_string()).collect());
+                let mut out = Vec::with_capacity(texts.len());
+                for text in texts {
+                    out.push(self.embed(text).await?);
+                }
+                Ok(out)
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
         }
 
         fn fingerprint(&self) -> [u8; 16] {
             [0xAB; 16]
+        }
+    }
+
+    /// Registered namespace and space credentials, with namespace inheritance.
+    #[derive(Debug, Default)]
+    struct CredentialResolver {
+        credentials: BTreeMap<(String, [u8; 16]), Arc<HashDispatcher>>,
+    }
+
+    impl brain_ops::embed_credential::TenantEmbedderResolver for CredentialResolver {
+        fn embedder_for(&self, namespace: &str, space: [u8; 16]) -> Option<Arc<dyn Dispatcher>> {
+            self.credentials
+                .get(&(namespace.to_string(), space))
+                .or_else(|| self.credentials.get(&(namespace.to_string(), [0; 16])))
+                .map(|dispatcher| dispatcher.clone() as Arc<dyn Dispatcher>)
+        }
+    }
+
+    /// Dispatcher whose embedding request costs a fixed wall clock per batch,
+    /// whatever the batch's width. Lets a test drive the cycle's
+    /// `max_runtime` ceiling without an embedding endpoint: the cycle
+    /// enforces its budget between embedding requests.
+    struct SlowDispatcher {
+        per_batch: std::time::Duration,
+        batches: AtomicUsize,
+    }
+
+    impl SlowDispatcher {
+        fn new(per_batch: std::time::Duration) -> Self {
+            Self {
+                per_batch,
+                batches: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Dispatcher for SlowDispatcher {
+        fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.batches.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(self.per_batch);
+                Ok(one_hot(text))
+            })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.batches.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(self.per_batch);
+                Ok(texts.iter().map(|t| one_hot(t)).collect())
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0xEF; 16]
         }
     }
 
@@ -747,12 +902,26 @@ mod tests {
     struct FailingDispatcher;
 
     impl Dispatcher for FailingDispatcher {
-        fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Err(EmbedError::WarmupFailed("synthetic failure".into()))
+        fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async {
+                Err(EmbedError::ProviderTransport {
+                    provider: "failing",
+                    detail: "synthetic failure".into(),
+                })
+            })
         }
 
-        fn embed_batch(&self, _texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Err(EmbedError::WarmupFailed("synthetic failure".into()))
+        fn embed_batch<'a>(&'a self, _texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async {
+                Err(EmbedError::ProviderTransport {
+                    provider: "failing",
+                    detail: "synthetic failure".into(),
+                })
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
         }
 
         fn fingerprint(&self) -> [u8; 16] {
@@ -760,49 +929,128 @@ mod tests {
         }
     }
 
+    /// Dispatcher that records the thread each pass was polled on, and
+    /// declares its own thread occupancy. A pass that only waits belongs on
+    /// the shard's reactor; one that occupies the thread polling it belongs
+    /// on a blocking lane.
+    struct ThreadLoggingDispatcher {
+        occupies: bool,
+        threads: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+        names: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ThreadLoggingDispatcher {
+        fn new(occupies: bool) -> Arc<Self> {
+            Arc::new(Self {
+                occupies,
+                threads: std::sync::Mutex::new(Vec::new()),
+                names: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn threads(&self) -> Vec<std::thread::ThreadId> {
+            self.threads.lock().expect("pass thread log").clone()
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.names.lock().expect("pass thread name log").clone()
+        }
+
+        fn record(&self) {
+            self.threads
+                .lock()
+                .expect("pass thread log")
+                .push(std::thread::current().id());
+            self.names.lock().expect("pass thread name log").push(
+                std::thread::current()
+                    .name()
+                    .unwrap_or("unnamed")
+                    .to_string(),
+            );
+        }
+    }
+
+    impl Dispatcher for ThreadLoggingDispatcher {
+        fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.record();
+                Ok(one_hot(text))
+            })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.record();
+                Ok(texts.iter().map(|t| one_hot(t)).collect())
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn occupies_calling_thread(&self) -> bool {
+            self.occupies
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0xA7; 16]
+        }
+    }
+
     struct Fixture {
         _dir: tempfile::TempDir,
+        /// The store the worker's sweep reaches. Every seed lands here.
         metadata: Arc<MetadataDb>,
+        /// The resolver the worker is constructed over — the same one the
+        /// context carries, so the sweep reaches `metadata`.
+        stores: NamespaceStores,
+        /// The shard-level store. `sweep_targets()` visits one store per
+        /// `ns/<id>` directory and **never** this one, so a row seeded here
+        /// is a row no worker in this crate ever reaches.
+        shard: Arc<MetadataDb>,
         hnsw: Arc<RwLock<StatementHnswIndex>>,
-        dispatcher: Arc<HashDispatcher>,
         worker_ctx: WorkerContext,
     }
 
     fn build_worker_ctx(
-        metadata: Arc<MetadataDb>,
+        shard_root: &std::path::Path,
         dispatcher: Arc<dyn Dispatcher>,
-    ) -> WorkerContext {
-        // The StatementEmbedWorker only reads `ctx.is_shutdown()`; the
-        // rest of its dependencies (metadata, HNSW, embedder) come
-        // through the worker constructor. The OpsContext is built only
-        // to satisfy WorkerContext's shape — mirrors the decay /
-        // consolidation integration-test fixtures.
-        let (shared, hnsw_writer) =
-            SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new");
-        let writer: Arc<dyn WriterHandle> =
-            Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(dispatcher, shared, metadata, writer);
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
-        WorkerContext {
-            ops,
-            shutdown: Arc::new(AtomicBool::new(false)),
-        }
+    ) -> (WorkerContext, Arc<MetadataDb>, Arc<MetadataDb>) {
+        // Credential resolution and the operator fallback use this same
+        // context in tests and in the shard scheduler.
+        let fx = crate::test_support::shard_fixture(shard_root, dispatcher);
+        let metadata = fx.tenant.clone();
+        let shard = fx.shard.clone();
+        let ops =
+            Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+        (
+            WorkerContext {
+                ops,
+                shutdown: Arc::new(AtomicBool::new(false)),
+            },
+            metadata,
+            shard,
+        )
     }
 
     fn fixture() -> Fixture {
+        fixture_with_dispatcher(Arc::new(HashDispatcher::new()))
+    }
+
+    fn fixture_with_dispatcher(dispatcher: Arc<dyn Dispatcher>) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let metadata = MetadataDb::open(dir.path().join("test.redb")).expect("open metadata");
-        let metadata = Arc::new(metadata);
         let hnsw = Arc::new(RwLock::new(
             StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap(),
         ));
-        let dispatcher = Arc::new(HashDispatcher::new());
-        let worker_ctx = build_worker_ctx(metadata.clone(), dispatcher.clone());
+        let (worker_ctx, metadata, shard) = build_worker_ctx(dir.path(), dispatcher);
+        let stores = worker_ctx.ops.executor.stores.clone();
         Fixture {
             _dir: dir,
             metadata,
+            stores,
+            shard,
             hnsw,
-            dispatcher,
             worker_ctx,
         }
     }
@@ -811,17 +1059,68 @@ mod tests {
         1_700_000_000_000_000_000
     }
 
+    /// Evidence belongs to the same namespace and space as the statement.
+    fn seed_evidence_memory(wtxn: &redb::WriteTransaction) -> MemoryId {
+        seed_evidence_memory_in_scope(
+            wtxn,
+            __ts(),
+            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        )
+    }
+
+    fn seed_evidence_memory_in_scope(
+        wtxn: &redb::WriteTransaction,
+        scope: brain_metadata::RowScope,
+        id: MemoryId,
+    ) -> MemoryId {
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            16,
+            now(),
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&id.to_be_bytes(), row).unwrap();
+        }
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
+        id
+    }
+
     /// Seed a single Fact statement with a Person subject + object and
     /// an `is_stateful = false` predicate. Returns the StatementId.
     fn seed_statement(metadata: &Arc<MetadataDb>, n: u8) -> StatementId {
+        seed_statement_in_scope(metadata, n, __ts())
+    }
+
+    fn seed_statement_in_scope(
+        metadata: &Arc<MetadataDb>,
+        n: u8,
+        scope: brain_metadata::RowScope,
+    ) -> StatementId {
         let wtxn = metadata.write_txn().unwrap();
 
         let subj_id = EntityId::new();
         let obj_id = EntityId::new();
-        entity_put(
+        brain_metadata::entity::ops::entity_put_named(
             &wtxn,
-            __ts(),
-            brain_core::SessionId::DEFAULT,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
             &Entity::new_active(
                 subj_id,
                 EntityType::PERSON_ID,
@@ -829,12 +1128,16 @@ mod tests {
                 format!("subject{n}"),
                 now(),
             ),
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
         )
         .unwrap();
-        entity_put(
+        brain_metadata::entity::ops::entity_put_named(
             &wtxn,
-            __ts(),
-            brain_core::SessionId::DEFAULT,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
             &Entity::new_active(
                 obj_id,
                 EntityType::PERSON_ID,
@@ -842,6 +1145,10 @@ mod tests {
                 format!("object{n}"),
                 now(),
             ),
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
         )
         .unwrap();
 
@@ -849,11 +1156,23 @@ mod tests {
         // takes when a brain:fact wildcard predicate lands; the
         // resulting row is `is_stateful=false` so each seeded
         // statement is its own current row (no auto-supersede).
-        let pred_id = predicate_intern_or_get(&wtxn, "test", &format!("p_{n}"), 0, now()).unwrap();
+        let pred_id = predicate_intern_or_get(
+            &wtxn,
+            brain_metadata::DeclScope::base("test"),
+            &format!("p_{n}"),
+            0,
+            now(),
+        )
+        .unwrap();
 
         let stmt_id = StatementId::new();
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            seed_evidence_memory_in_scope(
+                &wtxn,
+                scope,
+                MemoryId::pack(scope.namespace_id, u64::from(n) + 1, 0),
+            ),
+            brain_core::SourceGroup::from_group_id(1),
             0.9,
             now(),
             ExtractorId::from(0),
@@ -864,6 +1183,9 @@ mod tests {
             SubjectRef::Entity(subj_id),
             pred_id,
             StatementObject::Entity(obj_id),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             evidence,
             ExtractorId::from(0),
@@ -871,8 +1193,7 @@ mod tests {
             1,
         );
 
-        let id =
-            statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &s, now()).unwrap();
+        let id = statement_create(&wtxn, scope, brain_core::SessionId::DEFAULT, &s, now()).unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -881,6 +1202,49 @@ mod tests {
         let rtxn = metadata.read_txn().unwrap();
         let t = rtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE).unwrap();
         t.len().unwrap()
+    }
+
+    fn namespace_store(fx: &Fixture, name: &str) -> (SharedMetadataDb, brain_metadata::RowScope) {
+        let wtxn = fx.shard.write_txn().unwrap();
+        let namespace =
+            brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, now()).unwrap();
+        wtxn.commit().unwrap();
+        let metadata = fx.stores.get(namespace).unwrap();
+        let scope = brain_metadata::RowScope::from_bytes(namespace.raw(), [0xA1; 16]);
+        (metadata, scope)
+    }
+
+    fn install_credentials(fx: &mut Fixture, resolver: CredentialResolver) {
+        Rc::get_mut(&mut fx.worker_ctx.ops)
+            .unwrap()
+            .tenant_embedder_resolver = Some(Arc::new(resolver));
+    }
+
+    fn question_bridge() -> Arc<RwLock<StatementQuestionHnswIndex>> {
+        Arc::new(RwLock::new(
+            StatementQuestionHnswIndex::new(
+                brain_index::statement_question_hnsw::statement_question_default_params(),
+            )
+            .unwrap(),
+        ))
+    }
+
+    fn assert_routed_texts(dispatcher: &HashDispatcher, subjects: &[u8]) {
+        let batches = dispatcher.batches.lock().unwrap();
+        // One statement batch and one question batch per statement.
+        assert_eq!(batches.len(), subjects.len() + 1);
+        assert_eq!(batches[0].len(), subjects.len());
+        for batch in batches.iter() {
+            for text in batch {
+                assert!(
+                    subjects.iter().any(|n| {
+                        text.contains(&format!("Subject{n}"))
+                            || text.contains(&format!("Object{n}"))
+                    }),
+                    "credential received another scope's text: {text}",
+                );
+            }
+        }
     }
 
     // ---------- Pure-function tests (no MetadataDb wiring) ----------
@@ -898,6 +1262,9 @@ mod tests {
             SubjectRef::Entity(subj),
             PredicateId::from(1),
             StatementObject::Entity(EntityId::new()),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),
@@ -926,10 +1293,10 @@ mod tests {
         let wtxn = metadata.write_txn().unwrap();
         let subj_id = EntityId::new();
         let obj_id = EntityId::new();
-        entity_put(
+        brain_metadata::entity::ops::entity_put_named(
             &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             __ts(),
-            brain_core::SessionId::DEFAULT,
             &Entity::new_active(
                 subj_id,
                 EntityType::PERSON_ID,
@@ -937,12 +1304,16 @@ mod tests {
                 format!("melanie{n}"),
                 now(),
             ),
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
         )
         .unwrap();
-        entity_put(
+        brain_metadata::entity::ops::entity_put_named(
             &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             __ts(),
-            brain_core::SessionId::DEFAULT,
             &Entity::new_active(
                 obj_id,
                 EntityType::PERSON_ID,
@@ -950,12 +1321,24 @@ mod tests {
                 format!("charityrace{n}"),
                 now(),
             ),
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
         )
         .unwrap();
-        let pred_id = predicate_intern_or_get(&wtxn, "test", "ran", 0, now()).unwrap();
+        let pred_id = predicate_intern_or_get(
+            &wtxn,
+            brain_metadata::DeclScope::base("test"),
+            "ran",
+            0,
+            now(),
+        )
+        .unwrap();
         let stmt_id = StatementId::new();
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            seed_evidence_memory(&wtxn),
+            brain_core::SourceGroup::from_group_id(1),
             0.9,
             now(),
             ExtractorId::from(0),
@@ -971,6 +1354,9 @@ mod tests {
             SubjectRef::Entity(subj_id),
             pred_id,
             StatementObject::Entity(obj_id),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             evidence,
             ExtractorId::from(0),
@@ -993,7 +1379,11 @@ mod tests {
         let id = seed_event_statement(&fx.metadata, 0, Some(now()));
         let rtxn = fx.metadata.read_txn().unwrap();
         let s = statement_get(&rtxn, id).unwrap().unwrap();
-        let qs = render_bridge_questions(&rtxn, &s);
+        let qs = render_bridge_questions(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            &s,
+        );
 
         let has = |slot: Slot| qs.iter().any(|(sl, _)| *sl == slot);
         assert!(has(Slot::Object), "object slot always generated");
@@ -1019,7 +1409,11 @@ mod tests {
         let id = seed_event_statement(&fx.metadata, 1, None);
         let rtxn = fx.metadata.read_txn().unwrap();
         let s = statement_get(&rtxn, id).unwrap().unwrap();
-        let qs = render_bridge_questions(&rtxn, &s);
+        let qs = render_bridge_questions(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            &s,
+        );
         assert!(qs.iter().any(|(sl, _)| *sl == Slot::Object));
         assert!(qs.iter().any(|(sl, _)| *sl == Slot::Subject));
         assert!(
@@ -1039,12 +1433,14 @@ mod tests {
         let subj_id = EntityId::new();
         let obj_id = EntityId::new();
         let pred_id;
+        let evidence_memory;
         {
             let wtxn = fx.metadata.write_txn().unwrap();
-            entity_put(
+            evidence_memory = seed_evidence_memory(&wtxn);
+            brain_metadata::entity::ops::entity_put_named(
                 &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 __ts(),
-                brain_core::SessionId::DEFAULT,
                 &Entity::new_active(
                     subj_id,
                     EntityType::PERSON_ID,
@@ -1052,12 +1448,16 @@ mod tests {
                     "melanie".to_string(),
                     now(),
                 ),
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
             )
             .unwrap();
-            entity_put(
+            brain_metadata::entity::ops::entity_put_named(
                 &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 __ts(),
-                brain_core::SessionId::DEFAULT,
                 &Entity::new_active(
                     obj_id,
                     EntityType::PERSON_ID,
@@ -1065,13 +1465,25 @@ mod tests {
                     "charityrace".to_string(),
                     now(),
                 ),
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
             )
             .unwrap();
-            pred_id = predicate_intern_or_get(&wtxn, "test", "participated_in", 0, now()).unwrap();
+            pred_id = predicate_intern_or_get(
+                &wtxn,
+                brain_metadata::DeclScope::base("test"),
+                "participated_in",
+                0,
+                now(),
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            evidence_memory,
+            brain_core::SourceGroup::from_group_id(1),
             0.9,
             now(),
             ExtractorId::from(0),
@@ -1082,6 +1494,9 @@ mod tests {
             SubjectRef::Entity(subj_id),
             pred_id,
             StatementObject::Entity(obj_id),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             evidence,
             ExtractorId::from(0),
@@ -1092,7 +1507,11 @@ mod tests {
         s.event_at_unix_nanos = None;
 
         let rtxn = fx.metadata.read_txn().unwrap();
-        let qs = render_bridge_questions(&rtxn, &s);
+        let qs = render_bridge_questions(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            &s,
+        );
         assert!(
             qs.iter()
                 .any(|(sl, q)| *sl == Slot::Time && q.contains("Melanie")),
@@ -1104,18 +1523,182 @@ mod tests {
 
     #[test]
     fn render_value_covers_every_variant() {
-        assert_eq!(render_value(&StatementValue::Text("hi".into())), "hi");
-        assert_eq!(render_value(&StatementValue::Integer(-42)), "-42");
-        assert_eq!(render_value(&StatementValue::Float(3.5)), "3.5");
-        assert_eq!(render_value(&StatementValue::Bool(true)), "true");
         assert_eq!(
-            render_value(&StatementValue::UnixNanos(1_700_000_000_000_000_000)),
+            render_statement_value(&StatementValue::Text("hi".into())),
+            "hi"
+        );
+        assert_eq!(render_statement_value(&StatementValue::Integer(-42)), "-42");
+        assert_eq!(render_statement_value(&StatementValue::Float(3.5)), "3.5");
+        assert_eq!(render_statement_value(&StatementValue::Bool(true)), "true");
+        assert_eq!(
+            render_statement_value(&StatementValue::UnixNanos(1_700_000_000_000_000_000)),
             "1700000000000000000"
         );
-        assert_eq!(render_value(&StatementValue::Blob(vec![0u8; 5])), "blob:5");
+        assert_eq!(
+            render_statement_value(&StatementValue::Blob(vec![0u8; 5])),
+            "blob:5"
+        );
     }
 
     // ---------- Integration tests against MetadataDb + HNSW ----------
+
+    #[test]
+    fn registered_namespace_pays_for_statements_and_question_bridge() {
+        let operator = Arc::new(HashDispatcher::new());
+        let tenant = Arc::new(HashDispatcher::new());
+        let mut fx = fixture_with_dispatcher(operator.clone());
+        let (metadata, scope) = namespace_store(&fx, "acme");
+        let id = seed_statement_in_scope(&metadata, 1, scope);
+        let mut resolver = CredentialResolver::default();
+        resolver
+            .credentials
+            .insert(("acme".to_string(), [0; 16]), tenant.clone());
+        install_credentials(&mut fx, resolver);
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_question_bridge(question_bridge());
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 1);
+        assert!(fx.hnsw.read().contains(id));
+        assert_eq!(queue_len(&metadata), 0);
+        assert_routed_texts(&tenant, &[1]);
+        assert_eq!(operator.embed_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn namespace_without_credential_uses_operator_for_both_embedding_sites() {
+        let operator = Arc::new(HashDispatcher::new());
+        let mut fx = fixture_with_dispatcher(operator.clone());
+        let (metadata, scope) = namespace_store(&fx, "unregistered");
+        seed_statement_in_scope(&metadata, 2, scope);
+        install_credentials(&mut fx, CredentialResolver::default());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_question_bridge(question_bridge());
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 1);
+        assert_eq!(queue_len(&metadata), 0);
+        assert_routed_texts(&operator, &[2]);
+    }
+
+    #[test]
+    fn two_namespaces_in_one_cycle_each_use_their_own_credential() {
+        let operator = Arc::new(HashDispatcher::new());
+        let acme = Arc::new(HashDispatcher::new());
+        let other = Arc::new(HashDispatcher::new());
+        let mut fx = fixture_with_dispatcher(operator.clone());
+        let (acme_store, acme_scope) = namespace_store(&fx, "acme");
+        let (other_store, other_scope) = namespace_store(&fx, "other");
+        let acme_id = seed_statement_in_scope(&acme_store, 3, acme_scope);
+        let other_id = seed_statement_in_scope(&other_store, 4, other_scope);
+        let resolver = CredentialResolver {
+            credentials: BTreeMap::from([
+                (("acme".to_string(), [0; 16]), acme.clone()),
+                (("other".to_string(), [0; 16]), other.clone()),
+            ]),
+        };
+        install_credentials(&mut fx, resolver);
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_question_bridge(question_bridge());
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 2);
+        assert!(fx.hnsw.read().contains(acme_id));
+        assert!(fx.hnsw.read().contains(other_id));
+        assert_eq!(queue_len(&acme_store), 0);
+        assert_eq!(queue_len(&other_store), 0);
+        assert_routed_texts(&acme, &[3]);
+        assert_routed_texts(&other, &[4]);
+        assert_eq!(operator.embed_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn spaces_with_different_credentials_never_share_a_batch() {
+        let operator = Arc::new(HashDispatcher::new());
+        let inherited = Arc::new(HashDispatcher::new());
+        let space_owned = Arc::new(HashDispatcher::new());
+        let mut fx = fixture_with_dispatcher(operator.clone());
+        let (metadata, first_scope) = namespace_store(&fx, "acme");
+        let second_scope =
+            brain_metadata::RowScope::from_bytes(first_scope.namespace_id, [0xB2; 16]);
+        for (n, scope) in [
+            (5, first_scope),
+            (6, second_scope),
+            (7, first_scope),
+            (8, second_scope),
+        ] {
+            seed_statement_in_scope(&metadata, n, scope);
+        }
+        let resolver = CredentialResolver {
+            credentials: BTreeMap::from([
+                (("acme".to_string(), [0; 16]), inherited.clone()),
+                (
+                    ("acme".to_string(), second_scope.space_id_bytes),
+                    space_owned.clone(),
+                ),
+            ]),
+        };
+        install_credentials(&mut fx, resolver);
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_question_bridge(question_bridge());
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 4);
+        assert_eq!(fx.hnsw.read().len(), 4);
+        assert_eq!(queue_len(&metadata), 0);
+        assert_routed_texts(&inherited, &[5, 7]);
+        assert_routed_texts(&space_owned, &[6, 8]);
+        assert_eq!(operator.embed_count.load(Ordering::Relaxed), 0);
+    }
+
+    /// The worker reads through the **resolver**, so it finds a row a tenant
+    /// store holds and nothing the shard-level store holds.
+    ///
+    /// The ninth instance of one defect class: a worker taking a single
+    /// `Arc<MetadataDb>` is handed the shard store by its wiring, and
+    /// `sweep_targets()` visits one store per `ns/<id>` directory and never
+    /// that one. The embed queue is written by `statement_create` into the
+    /// namespace's own database, so the worker drained a queue that is always
+    /// empty and statement semantic search stayed dead wherever rows were
+    /// seeded.
+    ///
+    /// Two decoys in the shard store, because one alone is ambiguous: an
+    /// embeddable statement there must not reach the HNSW, and a queue row
+    /// naming no statement must still be in that queue afterwards — a visited
+    /// store would have dropped it as unembeddable, which is the one signal
+    /// that does not depend on whether the shard store happens to be keyed.
+    #[test]
+    fn the_sweep_reaches_a_tenant_store_and_never_the_shared_one() {
+        let fx = fixture();
+        let tenant = seed_statement(&fx.metadata, 1);
+        let decoy = seed_statement(&fx.shard, 2);
+        let dangling = StatementId::new();
+        {
+            let wtxn = fx.shard.write_txn().unwrap();
+            {
+                let mut t = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE).unwrap();
+                t.insert(&dangling.to_bytes(), &now()).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        assert_eq!(queue_len(&fx.metadata), 1);
+        assert_eq!(queue_len(&fx.shard), 2);
+
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone());
+        let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
+
+        assert_eq!(processed, 1, "one row, and it is the tenant store's");
+        assert!(
+            fx.hnsw.read().contains(tenant),
+            "the row the tenant store holds must be embedded",
+        );
+        assert!(
+            !fx.hnsw.read().contains(decoy),
+            "a row only the shard store holds must never be embedded",
+        );
+        assert_eq!(queue_len(&fx.metadata), 0, "the tenant queue drained");
+        assert_eq!(
+            queue_len(&fx.shard),
+            2,
+            "the shard store's queue is untouched, including the row a visit would have dropped",
+        );
+    }
 
     #[test]
     fn tick_embeds_pending_statements_and_marks_them() {
@@ -1123,8 +1706,7 @@ mod tests {
         let ids: Vec<StatementId> = (0..5).map(|i| seed_statement(&fx.metadata, i)).collect();
         assert_eq!(queue_len(&fx.metadata), 5);
 
-        let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone());
 
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 5);
@@ -1135,6 +1717,160 @@ mod tests {
             );
         }
         assert_eq!(queue_len(&fx.metadata), 0, "queue drained");
+    }
+
+    #[test]
+    fn tick_retires_missing_statement_without_reporting_an_embed() {
+        let dispatcher = Arc::new(HashDispatcher::new());
+        let fx = fixture_with_dispatcher(dispatcher.clone());
+        let missing = seed_statement(&fx.metadata, 0);
+        {
+            let wtxn = fx.metadata.write_txn().unwrap();
+            {
+                let mut statements = wtxn.open_table(STATEMENTS_TABLE).unwrap();
+                statements.remove(&missing.to_bytes()).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        assert_eq!(queue_len(&fx.metadata), 1);
+        {
+            let rtxn = fx.metadata.read_txn().unwrap();
+            assert!(statement_get(&rtxn, missing).unwrap().is_none());
+            assert_eq!(statement_space(&rtxn, missing).unwrap(), None);
+        }
+
+        let metrics = Arc::new(StatementEmbedMetrics::new());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_metrics(metrics.clone());
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 1);
+        assert_eq!(queue_len(&fx.metadata), 0, "stale entry retired");
+        assert!(!fx.hnsw.read().contains(missing));
+        assert_eq!(dispatcher.embed_count.load(Ordering::Relaxed), 0);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.rows_embedded_total, 0);
+        assert_eq!(snapshot.rows_skipped_total, 1);
+        assert_eq!(snapshot.embed_errors_total, 0);
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 0);
+        assert_eq!(queue_len(&fx.metadata), 0, "stale entry stays retired");
+        assert_eq!(dispatcher.embed_count.load(Ordering::Relaxed), 0);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.cycles_total, 2);
+        assert_eq!(snapshot.rows_embedded_total, 0);
+        assert_eq!(snapshot.rows_skipped_total, 1, "retirement counted once");
+    }
+
+    #[test]
+    fn tick_embeds_present_statement_alongside_stale_queue_entry() {
+        let dispatcher = Arc::new(HashDispatcher::new());
+        let fx = fixture_with_dispatcher(dispatcher.clone());
+        let present = seed_statement(&fx.metadata, 0);
+        let missing = StatementId::new();
+        {
+            let wtxn = fx.metadata.write_txn().unwrap();
+            {
+                let mut queue = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE).unwrap();
+                queue.insert(&missing.to_bytes(), &now()).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        assert_eq!(queue_len(&fx.metadata), 2);
+
+        let metrics = Arc::new(StatementEmbedMetrics::new());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_metrics(metrics.clone());
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 2);
+        assert_eq!(queue_len(&fx.metadata), 0);
+        assert!(fx.hnsw.read().contains(present));
+        assert!(!fx.hnsw.read().contains(missing));
+        assert_eq!(dispatcher.embed_count.load(Ordering::Relaxed), 1);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.rows_embedded_total, 1);
+        assert_eq!(snapshot.rows_skipped_total, 1);
+        assert_eq!(snapshot.embed_errors_total, 0);
+    }
+
+    #[test]
+    fn stale_queue_entry_is_retired_even_when_question_bridge_defers() {
+        let fx = fixture();
+        let missing = StatementId::new();
+        {
+            let wtxn = fx.metadata.write_txn().unwrap();
+            {
+                let mut queue = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE).unwrap();
+                queue.insert(&missing.to_bytes(), &now()).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        let metrics = Arc::new(StatementEmbedMetrics::new());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_metrics(metrics.clone())
+            .with_question_bridge(question_bridge());
+        let started = Instant::now() - worker.config.max_runtime;
+
+        // A missing statement has no bridge work, even after the cycle budget expires.
+        let processed =
+            on_shard(worker.drain_store(&fx.metadata, "test", &fx.worker_ctx, started)).unwrap();
+        assert_eq!(processed, 1);
+        assert_eq!(queue_len(&fx.metadata), 0);
+        assert!(!fx.hnsw.read().contains(missing));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.rows_embedded_total, 0);
+        assert_eq!(snapshot.rows_skipped_total, 1);
+    }
+
+    #[test]
+    fn a_waiting_provider_embeds_on_the_reactor_and_takes_no_blocking_lane() {
+        let embedder = ThreadLoggingDispatcher::new(false);
+        let fx = fixture_with_dispatcher(embedder.clone());
+        for i in 0..3 {
+            seed_statement(&fx.metadata, i);
+        }
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone());
+        let reactor = on_shard(async {
+            worker.tick(&fx.worker_ctx).await.expect("tick");
+            std::thread::current().id()
+        });
+        let passes = embedder.threads();
+        assert!(!passes.is_empty(), "the tick embedded nothing to measure");
+        for thread in passes {
+            assert_eq!(
+                thread, reactor,
+                "a provider whose pass is a wait must be awaited on the shard's own reactor, \
+                 holding no blocking lane for the round trip"
+            );
+        }
+    }
+
+    #[test]
+    fn a_provider_that_occupies_its_thread_still_runs_off_the_reactor() {
+        let embedder = ThreadLoggingDispatcher::new(true);
+        let fx = fixture_with_dispatcher(embedder.clone());
+        for i in 0..3 {
+            seed_statement(&fx.metadata, i);
+        }
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone());
+        let reactor = on_shard(async {
+            worker.tick(&fx.worker_ctx).await.expect("tick");
+            std::thread::current().id()
+        });
+        let passes = embedder.threads();
+        assert!(!passes.is_empty(), "the tick embedded nothing to measure");
+        for thread in passes {
+            assert_ne!(
+                thread, reactor,
+                "an uninterruptible pass must keep off the thread the shard's other tasks run on"
+            );
+        }
+        for name in embedder.names() {
+            assert!(
+                name.starts_with("brain-embed-intra-"),
+                "an uninterruptible pass must run inside the intra-op pool that confines its \
+                 matmul, not on whichever Rayon pool happens to be current; ran on {name}"
+            );
+        }
     }
 
     #[test]
@@ -1152,8 +1888,7 @@ mod tests {
         // active statement remains pending.
         assert_eq!(queue_len(&fx.metadata), 1);
 
-        let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone());
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 1);
         assert!(fx.hnsw.read().contains(active));
@@ -1168,12 +1903,12 @@ mod tests {
         }
         assert_eq!(queue_len(&fx.metadata), 20);
 
-        let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), fx.dispatcher.clone())
-                .with_knobs(StatementEmbedKnobs {
-                    batch_size: 5,
-                    max_per_tick: 7,
-                });
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone()).with_knobs(
+            StatementEmbedKnobs {
+                batch_size: 5,
+                max_per_tick: 7,
+            },
+        );
 
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 7, "max_per_tick honoured");
@@ -1185,8 +1920,7 @@ mod tests {
     fn tick_idempotent_on_re_run() {
         let fx = fixture();
         seed_statement(&fx.metadata, 0);
-        let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone());
 
         let first = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(first, 1);
@@ -1200,18 +1934,14 @@ mod tests {
 
     #[test]
     fn embedder_failure_leaves_queue_for_next_tick() {
-        let fx = fixture();
+        let fx = fixture_with_dispatcher(Arc::new(FailingDispatcher));
         seed_statement(&fx.metadata, 0);
         seed_statement(&fx.metadata, 1);
         assert_eq!(queue_len(&fx.metadata), 2);
 
         let metrics = Arc::new(StatementEmbedMetrics::new());
-        let worker = StatementEmbedWorker::new(
-            fx.metadata.clone(),
-            fx.hnsw.clone(),
-            Arc::new(FailingDispatcher),
-        )
-        .with_metrics(metrics.clone());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_metrics(metrics.clone());
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 0, "no rows embedded");
         assert_eq!(queue_len(&fx.metadata), 2, "queue preserved");
@@ -1220,6 +1950,104 @@ mod tests {
             s.embed_errors_total >= 1,
             "embed_errors_total = {}",
             s.embed_errors_total
+        );
+    }
+
+    #[test]
+    fn tick_stops_at_max_runtime_and_leaves_queue() {
+        // A forward pass is uninterruptible, so the cycle's only chance to
+        // honour `max_runtime` is between batches. Twenty batches at 50 ms
+        // each is 1 s of passes against a 120 ms budget: the cycle must stop
+        // at the budget, embed only the batches that fit, and leave every
+        // row it did not reach in the queue.
+        let dispatcher = Arc::new(SlowDispatcher::new(std::time::Duration::from_millis(50)));
+        let fx = fixture_with_dispatcher(dispatcher.clone());
+        for i in 0..40 {
+            seed_statement(&fx.metadata, i);
+        }
+        assert_eq!(queue_len(&fx.metadata), 40);
+
+        let budget = std::time::Duration::from_millis(120);
+        let mut cfg = WorkerConfig::defaults_for(WorkerKind::StatementEmbed);
+        cfg.max_runtime = budget;
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_config(cfg)
+            .with_knobs(StatementEmbedKnobs {
+                batch_size: 2,
+                max_per_tick: 40,
+            });
+
+        let started = Instant::now();
+        let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            processed < 40,
+            "cycle drained the whole queue past its budget: processed {processed}",
+        );
+        assert_eq!(
+            queue_len(&fx.metadata),
+            40 - processed as u64,
+            "rows the cycle did not reach must keep their queue entries",
+        );
+        assert_eq!(
+            fx.hnsw.read().len(),
+            processed,
+            "every processed row landed"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "cycle ran {elapsed:?} against a {budget:?} budget",
+        );
+        assert!(
+            dispatcher.batches.load(Ordering::Relaxed) < 20,
+            "every batch ran, so the budget bounded nothing",
+        );
+    }
+
+    #[test]
+    fn question_bridge_stops_at_max_runtime_and_keeps_queue_rows() {
+        // The bridge embeds one batch per statement, so it is the longer half
+        // of a loaded cycle. It is bounded by the same budget, and because the
+        // queue row is the only trigger for bridge generation, a statement the
+        // budget stopped short of keeps its row.
+        let dispatcher = Arc::new(SlowDispatcher::new(std::time::Duration::from_millis(50)));
+        let fx = fixture_with_dispatcher(dispatcher.clone());
+        for i in 0..20 {
+            seed_statement(&fx.metadata, i);
+        }
+        assert_eq!(queue_len(&fx.metadata), 20);
+
+        let bridge = Arc::new(RwLock::new(
+            StatementQuestionHnswIndex::new(
+                brain_index::statement_question_hnsw::statement_question_default_params(),
+            )
+            .unwrap(),
+        ));
+        let budget = std::time::Duration::from_millis(200);
+        let mut cfg = WorkerConfig::defaults_for(WorkerKind::StatementEmbed);
+        cfg.max_runtime = budget;
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_config(cfg)
+            .with_question_bridge(bridge.clone());
+
+        let started = Instant::now();
+        on_shard(worker.tick(&fx.worker_ctx)).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(fx.hnsw.read().len(), 20, "the durable embed completed");
+        let remaining = queue_len(&fx.metadata);
+        assert!(
+            remaining > 0,
+            "statements the bridge did not reach must keep their queue rows",
+        );
+        assert!(
+            remaining < 20,
+            "the bridge must make progress before the budget stops it",
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(700),
+            "cycle ran {elapsed:?} against a {budget:?} budget",
         );
     }
 }

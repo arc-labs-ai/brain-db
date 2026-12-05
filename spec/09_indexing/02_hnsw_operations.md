@@ -10,19 +10,20 @@ The procedure for inserting a memory's vector into the HNSW index.
 
 ```rust
 fn insert(
-    index: &mut HnswIndex,
+    writer: &mut Writer,
     memory_id: MemoryId,
     vector: &[f32; 384],
-) -> Result<(), AnnError> {
-    let internal_id = index.next_internal_id.fetch_add(1, Ordering::Relaxed);
-    index.id_map_forward.insert(memory_id, internal_id);
-    index.id_map_reverse.insert(internal_id, memory_id);
-    index.hnsw.insert((vector, internal_id));
-    Ok(())
+) -> Result<(), HnswError> {
+    // Appends to the pending buffer, keeping the full-precision
+    // vector. Re-inserting an id overwrites its buffered vector and
+    // clears any tombstone on it.
+    writer.insert(memory_id, vector)
 }
 ```
 
-The insert is in-memory and doesn't directly touch disk. The associated WAL record (ENCODE) was already fsync'd before this call ([08.03 Write Path](../08_storage/03_write_path.md)).
+The write path's insert is a buffer append, not a graph insert. The vector lands in the pending buffer at full precision and is searchable from that moment; the graph edges for it are built later, when a flush folds pending into a freshly-built main graph (§09.04 §4).
+
+The insert is in-memory and doesn't directly touch disk. The associated WAL record (ENCODE) was already appended before this call ([08.03 Write Path](../08_storage/03_write_path.md)).
 
 ### 2. The internal ID
 
@@ -30,28 +31,30 @@ hnsw_rs uses sequential u32 IDs for nodes internally. These are mapped to the pu
 
 ```rust
 struct HnswIndex {
-    hnsw: hnsw_rs::Hnsw<f32, DistCosine>,
-    id_map_forward: HashMap<MemoryId, u32>,
-    id_map_reverse: HashMap<u32, MemoryId>,
-    next_internal_id: AtomicU32,
+    inner: Hnsw<'static, f32, DistCosine>,
+    params: IndexParams,
+    id_map: IdMap,          // forward + reverse HashMaps, next_id
+    tombstones: TombstoneBitmap,
 }
 ```
 
-The maps are kept in sync. Insert appends to both; remove deletes from both.
+The maps are kept in sync with the graph they belong to: each one is built with its graph and is immutable for that graph's lifetime, so an id resolved against a published graph can never be resolved against a different one.
 
-The maps live in memory only; they're rebuilt from the metadata store on startup (along with the HNSW graph itself).
+The maps live in memory only. On startup they come from the snapshot wrapper when one loads — it carries the id-map entries and the tombstone bitmap alongside the graph hashes — and are otherwise rebuilt with the graph ([`03_hnsw_lifecycle.md`](03_hnsw_lifecycle.md) §5.1).
 
 ### 3. Insertion order
 
-Memories are inserted into HNSW after the WAL fsync and metadata commit. So the order of HNSW inserts within a shard is the order of confirmed encodes.
+The HNSW insert runs inside the write submission, after the WAL append and before the redb write transaction opens — so a graph insert that fails abandons the encode before any metadata commits, and the wtxn's lifetime stays as short as possible. The insert body holds no await, so within a shard the inserts of overlapping requests do not interleave.
 
 Different shards' HNSWs are independent; their insertion orders don't coordinate.
 
 ### 4. Insertion latency
 
-Per-insert latency depends on the index size:
+What the encode pays is the buffer append: a vector copy plus a scan of the pending buffer for a matching id. It does not grow with corpus size — it grows with how many entries are waiting for the next flush.
 
-| N (nodes) | Latency |
+The graph-build cost is paid by the flush, once per vector, off the request path. Per-vector it depends on the size of the graph being built:
+
+| N (nodes) | Per-vector graph build |
 |---|---|
 | 1K | ~50 µs |
 | 10K | ~100 µs |
@@ -61,15 +64,17 @@ Per-insert latency depends on the index size:
 
 The growth is roughly O(M log N) — logarithmic in N.
 
-For sub-25 ms p99 on encode, HNSW insertion at 1M scale (~1 ms) leaves room for embedding (5-10 ms) and other steps. At 10M, the picture is tighter.
+Against the 25 ms p99 encode **target** — no encode p99 has been measured — none of that is in the budget: the encode's index cost is the append, and the embedding dominates. What the table bounds is the flush, which must finish between flushes at the shard's write rate.
 
 ### 5. Concurrent inserts
 
-A **single-writer-per-shard** discipline applies. Within a shard, inserts are serialized through the writer task. There's no concurrent-insert path within a shard.
+A **single-writer-per-shard** discipline applies. A shard holds exactly one HNSW `Writer` — a non-`Clone` handle, so the type system permits no second one — and the insert it performs runs to completion without an await. Requests on a shard overlap, but on the shard's single-threaded executor nothing can interleave with an insert, so there is no concurrent-insert path within a shard.
 
 Across shards, inserts run in parallel (each shard has its own writer).
 
 The hnsw_rs crate itself supports multi-threaded inserts via internal locking, but that mode is not used — the single-writer discipline avoids the lock contention while still giving cross-shard parallelism.
+
+The writer model this rests on is specified in [14. Concurrency](../14_concurrency/02_writer_model.md).
 
 ### 6. Layer assignment
 
@@ -111,15 +116,11 @@ The entry point update is atomic — readers see either the old or the new entry
 
 ### 9. Batched inserts
 
-For high-throughput insert workloads, single-insert calls have overhead (mostly from the entry-point lookup and the per-insert allocations). Batched inserts can amortize.
+Batching is where the graph build already lives. Every write appends to the pending buffer individually; the flush then builds one graph from the whole accumulated set, so the entry-point lookups and allocations that make single-insert calls expensive are amortized across everything buffered since the last flush — without any insert-time batching rule to state.
 
-HNSW inserts are batched when:
-- Multiple WAL records are committed in a single group commit, AND
-- They're all ENCODE records on the same shard.
+The build itself is single-threaded: it runs on the shard's executor, and hnsw_rs's parallel insert mode is not used.
 
-The batch is inserted into HNSW after the metadata commits. Internally, hnsw_rs's parallel insert mode is used for the batch, which can interleave inserts across multiple cores.
-
-For typical agent workloads (low to moderate write rate), batching has minimal effect. For high-throughput (bulk import, migration), it can 2-3× the throughput.
+For typical agent workloads (low to moderate write rate) a flush folds a handful of vectors. For high-throughput runs (bulk import) it folds a large set at once, which is the regime the amortization is worth something in.
 
 ### 10. Insert failures
 
@@ -129,19 +130,17 @@ HNSW inserts can fail for:
 - **Internal HNSW error.** Very rare; would indicate a bug.
 - **Duplicate MemoryId.** If the same MemoryId is inserted twice, the second insert overwrites the first internally. This is treated as a bug — the writer should never re-insert an existing memory.
 
-On insert failure:
+On insert failure the encode **fails**. There is no degraded success and no repair worker.
 
-1. The error is logged with the offending MemoryId.
-2. The encode is marked as partially-completed (WAL durable, HNSW failed).
-3. A degraded-state response is returned to the client (the encode completed durably; ANN search may not include this memory until repair).
+The insert runs after the WAL append and before the redb write transaction opens, so a failed insert abandons the encode before any metadata commits: the client gets an error, no `memories` row exists, and nothing has to be reconciled later. The WAL record for that attempt is already durable, and WAL replay is what the arena is populated from — so the abandoned attempt is a WAL record whose redb row was never written, which recovery resolves by replaying the record.
 
-A maintenance worker repairs partially-completed encodes by retrying the HNSW insert.
+What does **not** exist: a partially-completed-encode state, a degraded-state response, and a maintenance worker that retries failed HNSW inserts. The maintenance worker's only action is a full rebuild on tombstone ratio ([`03_hnsw_lifecycle.md`](03_hnsw_lifecycle.md) §14).
 
-### 11. Inserting with a stale arena pointer
+### 11. Arena growth does not touch the index
 
-The HNSW node references the vector through the slot ID, not through a direct pointer. So if the arena's mmap pointer changes (during arena growth, see [08.01 Arena](../08_storage/01_arena.md)), HNSW search continues to work — it computes the vector pointer fresh on each access via `arena_base + slot_offset(slot_id)`.
+The index does not reference the arena at all at query time — `hnsw_rs` holds its own copy of every vector (§12). So an arena growth event that remaps the mmap (see [08.01 Arena](../08_storage/01_arena.md)) is invisible to search: there is no slot pointer to recompute and no node to update.
 
-This means the HNSW doesn't need to be updated when the arena grows. The decoupling is via the slot ID.
+The arena matters to the index in exactly one place: the boot rebuild reads it to reconstruct the graph. Every runtime rebuild reads redb instead ([`06_persistence.md`](06_persistence.md) §2a).
 
 ### 12. The vector copy question
 
@@ -153,7 +152,7 @@ Modifying hnsw_rs to reference the arena directly was considered and rejected:
 
 - Significant fork of hnsw_rs.
 - The arena's mmap pages may be evicted under memory pressure; HNSW search would then take page faults during distance computations, hurting tail latency.
-- The duplicate is only ~10% of total RAM at typical sizes (HNSW graph + duplicate vectors + arena mmap).
+- The duplicate is only ~10% of total RAM at typical sizes (HNSW graph + index-owned vectors + metadata arena mapping).
 
 The duplication is accepted. It's the simpler choice that gives more predictable performance.
 
@@ -178,31 +177,27 @@ The procedure for finding nearest neighbors of a query vector.
 ### 15. The search call
 
 ```rust
-fn search(
-    index: &HnswIndex,
-    query: &[f32; 384],
-    k: usize,
-    ef: usize,
-    filter: Option<AnnFilter>,
-) -> Vec<(MemoryId, f32)> {
-    let raw_results = index.hnsw.search(query, k_extended, ef);
-    let results = raw_results.into_iter()
-        .filter_map(|r| {
-            let memory_id = index.id_map_reverse.get(&r.d_id)?;
-            if let Some(filter) = &filter {
-                if !filter.matches(memory_id) {
-                    return None;
-                }
-            }
-            Some((*memory_id, 1.0 - r.distance))  // distance → similarity
-        })
-        .take(k)
-        .collect();
-    results
+impl HnswIndex {
+    pub fn search<F>(
+        &self,
+        query: &[f32; VECTOR_DIM],
+        k: usize,
+        ef: Option<usize>,
+        filter: F,
+    ) -> Vec<(MemoryId, f32)>
+    where
+        F: Fn(MemoryId) -> bool,
+    { /* ... */ }
 }
 ```
 
-Note `k_extended` — when filters are active, more raw results may be requested than k from HNSW because filtering may discard some. Discussed in [`05_filtering.md`](05_filtering.md).
+The filter is a closure over `MemoryId`, not a filter struct, and `ef` is optional: `None` takes `params.ef_search`, `Some` is clamped to `[k, params.ef_search_max]`.
+
+The body is an escalating loop, not a single pass. It asks the graph for `OVER_FACTOR · k` neighbours (`OVER_FACTOR = 2`), drops the tombstoned ones and the ones the closure refuses, and keeps the first `k` survivors. If fewer than `k` survive it doubles the over-fetch multiplier and doubles `ef` — each clamped, the fetch at the node count and `ef` at `ef_search_max` — and tries again. When both saturate it logs a bailout and returns a short list.
+
+The beam is sized to the fetch, not to `k`: `ef_eff = max(ef, fetch_k)` capped at `ef_search_max`, because asking the graph for more neighbours than the beam is wide is a request it cannot honestly answer.
+
+`search_all` is the convenience form, passing `|_| true`. Scores are exact cosine (`1.0 - distance`); no re-rank pass follows.
 
 ### 16. The HNSW search algorithm
 
@@ -259,23 +254,21 @@ The implementation enforces `ef >= K`, raising ef to K when needed. For typical 
 
 Multiple searches run concurrently against the same HNSW index. The HNSW data structure is read-only during search — reads don't modify the graph.
 
-Searches are lock-free with respect to inserts, via the epoch-based publication protocol detailed in [`04_concurrency.md`](04_concurrency.md). A search sees the graph as-of the start of the search; concurrent inserts may add nodes that this search doesn't see.
+Searches are lock-free with respect to the published graph, via the atomic publication detailed in [`04_concurrency.md`](04_concurrency.md). A search body is synchronous, so on the shard's executor no insert can land while it runs: it sees the graph it loaded plus the pending buffer as it stood, and every insert is either entirely before it or entirely after.
 
 ### 21. Search and tombstones
 
-Tombstoned memories (marked deleted but not yet removed from HNSW) may appear in search results. Tombstones are filtered out post-search via the filter mechanism.
+A tombstoned memory's node stays in the graph until the next rebuild, so the graph still returns it as a neighbour. The search loop drops it before it can occupy a result slot: `TombstoneBitmap::is_set` on the node's internal id is the first check after the graph hands a neighbour back, ahead of the id-map resolution and ahead of the caller's filter.
 
-If too many results are tombstoned, search may return fewer than K results. This is detected and search re-queries with a higher ef to gather more candidates. See the Deletion section below.
+Tombstone attrition is therefore paid out of the over-fetch, and when it eats the whole over-fetch the loop escalates (§15). It never returns a tombstoned memory, and it may return fewer than K.
 
-### 22. Filtering during search
+### 22. Filtering inside the search loop
 
-HNSW doesn't support filtering during traversal — filtering happens post-search.
+HNSW cannot evaluate a predicate during graph traversal, so Brain does not try to. The caller's closure is evaluated on each neighbour the graph returns, inside the same loop that applies the tombstone check and takes the top K — not in a second pass over a finished result list.
 
-The trade-off: post-search filtering is correct but inefficient when filters are very selective. If a filter excludes 99% of memories, search may need to gather 100× more candidates to return K filtered ones.
+The trade-off is unchanged by where it runs: a selective filter means more candidates must be gathered per returned result. If a filter excludes 99% of memories, the loop escalates the fetch multiplier and the beam until one of them saturates.
 
-The implementation compensates by:
-- Running search with a higher ef for selective filters.
-- Caching filter results across queries.
+What the implementation does **not** do is cache filter results across queries. `05_filtering.md` §12 states why: metadata changes under the cache and invalidation is not worth its complexity.
 
 Detailed in [`05_filtering.md`](05_filtering.md).
 
@@ -289,17 +282,20 @@ Each result carries a similarity score in [-1, 1]:
 
 For agent queries, scores below ~0.3 are typically too dissimilar to be useful. There is no default filter by score; the agent can filter on its end or use the `confidence_min` parameter.
 
-### 24. The "exact" search fallback
+### 24. The single-space exact-scan lane
 
-For very small indexes (< 1000 nodes), brute-force exact search is faster than HNSW. Brute force is used as a fallback:
+Brain has a brute-force lane, and its gate is **the queried space's size, not the index's**. The shared HNSW is per shard and holds every tenant on it; a sparse tenant on a crowded shard is exactly the case a filtered graph walk serves badly, because the beam fills with other spaces' neighbours before it reaches the caller's.
 
-- Iterate over all nodes.
-- Compute distance to query.
-- Sort and return top K.
+So when a query names exactly one space and the shard's read path is active, the retriever reads that space's live `memory_count` from the `spaces` registry and, if it is at most `SPACE_BRUTEFORCE_MAX = 20_000`, scans only that space:
 
-Cost: O(N × dim). For N=1000, ~50 µs — comparable to HNSW search and exact (no recall loss).
+- Range-scan the space's keyspace in `memories_by_space_timeline`.
+- Resolve each candidate's vector from redb's by-id vector store.
+- Drop tombstoned rows unless `include_tombstoned`.
+- Score exact cosine, keep what clears the threshold, and apply the same HyPE union the graph path applies.
 
-The threshold is configurable; default 1000.
+Recall on this lane is 1.0 by construction. It falls through to the shared HNSW when the registry row is absent, the count is above the cap, or candidates existed but none resolved to a vector — the last case guarding against a degraded empty answer when the vector store is momentarily behind the timeline index.
+
+The threshold is a compiled constant. There is no config key for it, and per-space HNSW for large spaces is not implemented.
 
 ### 25. Search caching
 
@@ -311,24 +307,23 @@ Repeated identical queries could be cached. The implementation does not currentl
 
 The cue cache (in the embedding layer, [07.03 Caching](../07_embedding/03_caching.md)) is the only cache; it caches text→vector mappings, not search results.
 
-### 26. The "search before commit" race
+### 26. There is no "search before commit" race in the index
 
-A subtle race: a memory has been encoded, the WAL is fsync'd, but the HNSW insert hasn't completed yet. A query that arrives in this narrow window won't find the new memory.
+The HNSW insert happens **before** the client sees the ack, and before the metadata commit. By the time an ENCODE returns, the vector is in the pending buffer and the next search merges it (§09.04 §6). There is no window in which a successful encode is absent from the index, and no client-side retry to perform.
 
-This is acceptable: encode is durable (WAL fsync'd), but ANN visibility is eventually-consistent (HNSW catch-up is async after the durability barrier).
-
-For workloads that need strict read-your-writes, a `RECALL` after `ENCODE` may need to retry briefly if the encoded memory isn't yet in HNSW. Brain doesn't enforce this; clients handle the brief retry.
+What is not instantaneous is the **lexical** lane. A memory's tantivy entry lands on a group commit, so the fused RECALL answer can shift for about a second after the ack. That is a property of chapter 10's tantivy layout, not of this index — see [`../10_metadata/06_tantivy_layout.md`](../10_metadata/06_tantivy_layout.md) §3.
 
 ### 27. Result quality monitoring
 
-Per-search metrics:
+The per-shard HNSW gauges on `GET /metrics` are exactly three:
 
-- Latency (p50, p99).
-- Number of nodes visited.
-- Recall@K (computed periodically against ground truth).
-- Filter discard rate.
+- `brain_hnsw_node_count`
+- `brain_hnsw_tombstone_count`
+- `brain_hnsw_tombstone_ratio`
 
-Operators monitor these to detect index quality regression (e.g., recall dropping after many deletions, see [`03_hnsw_lifecycle.md`](03_hnsw_lifecycle.md)).
+Nodes-visited, recall-estimate and rebuild-timing metric families are **deferred and not emitted**. Nothing in the engine computes recall against ground truth, sampled or otherwise.
+
+Per-query diagnostics come from `TRACE` instead, which renders per-retriever latency, status and result count plus filter-chain survivor counts for the query it executed.
 
 ### 28. The empty-index case
 
@@ -391,61 +386,50 @@ For a small fraction of tombstones (< 5%), the overhead is negligible. For large
 From the data model ([02.02 Memory](../02_data_model/02_memory.md)):
 
 - **Soft FORGET** marks tombstone, retains data for grace period. Default grace: 7 days.
-- **Hard FORGET** zeros the slot's vector and text immediately, then tombstones.
+- **Hard FORGET** tombstones and removes sealed text/vector payloads in one redb transaction, then marks matching arena metadata.
 
 Both result in the same HNSW state: the node remains in the graph, marked tombstoned in metadata.
 
 The difference is that hard-forgotten nodes have zeroed vectors. If a search somehow reads such a vector (via a bug), it gets noise — a zero vector. But the filter discards tombstoned nodes before this happens, so the zeroed vector is never returned to clients.
 
-### 33. Slot reclamation
+### 33. Slot reclamation retires the slot
 
-After the grace period, a tombstoned slot is **reclaimed**:
+After the grace period, slot reclamation removes the memory's `memories` row, its adjacent edges, its plaintext and its write-artifact bundle. The slot it vacates is **retired, not freed**:
 
-1. The slot's flags are cleared (back to free).
-2. The slot's metadata is wiped.
-3. The slot is added to the free list.
-4. A new encode can use this slot.
+1. There is no free list and no slot reuse. Every ENCODE mints a fresh slot from a monotonic counter.
+2. Removing the `memories` row takes the slot out of the boot-time high-water scan that seeds that counter, so reclamation records the slot's next version in `slot_versions`.
+3. That row holds the high-water mark above the freed slot. If the slot is ever minted again, the version is forced above the one just reclaimed.
 
-The reclaimed slot's HNSW node is still in the graph at this point. It's a "ghost node" — references a slot that no longer holds the original vector.
+Without step 3 a restart would hand the next ENCODE the exact `MemoryId` of the reclaimed memory, and the references reclamation deliberately leaves behind — dangling forward edges, the tombstoned HNSW node, any id a client still holds — would resolve to a different memory.
 
-The maintenance worker handles this: ghost nodes are detected by checking the slot's metadata vs the HNSW's expected memory ID (via the version field in the MemoryId). If there's a mismatch, the HNSW node is removed during the next maintenance cycle.
+**Reclamation does not touch the HNSW.** The node was already marked tombstoned when the FORGET committed, so the semantic lane excludes it; the node itself leaves the graph at the next rebuild and not before.
 
-### 34. Removing a node from HNSW
+### 34. There is no per-node removal
 
-When the maintenance worker removes a node:
+`HnswIndex` has no `remove`. Its only deletion operation is `mark_tombstoned(memory_id)`, which resolves the id through the forward map and sets one bit in the `TombstoneBitmap`. The node keeps its vector and its edges; search skips it on the way out of the candidate list.
 
-```rust
-fn remove_node(index: &mut HnswIndex, internal_id: u32) {
-    // 1. Remove from id maps
-    let memory_id = index.id_map_reverse.remove(&internal_id).unwrap();
-    index.id_map_forward.remove(&memory_id);
+`IdMap` is insert-only at this layer. Nothing removes an entry from it, because nothing removes a node.
 
-    // 2. Mark in HNSW (hnsw_rs supports this via internal flag)
-    index.hnsw.mark_removed(internal_id);
-
-    // 3. Defer actual graph repair to rebuild
-}
-```
-
-`mark_removed` sets a flag on the node; subsequent searches skip it. The actual graph structure isn't repaired — that's deferred to a rebuild.
+Memory comes back only when the generation is replaced: a rebuild constructs a fresh graph from the live set, with a fresh id map and an empty bitmap, and the old graph is freed once the last in-flight search drops its `Arc` ([`04_concurrency.md`](04_concurrency.md) §5a).
 
 ### 35. Rebuild triggers
 
-The maintenance worker rebuilds the HNSW when:
+The memory HNSW is rebuilt when:
 
-- Tombstone ratio > 30% (configurable threshold).
-- Recall has degraded measurably (sampling-based detection).
-- Operator runs `ADMIN_REBUILD_ANN`.
+- Tombstone ratio > 0.30, observed by the maintenance worker on its 300 s tick.
+- An operator calls `POST /v1/rebuild-ann?shard=N`, or `POST /v1/rebuild?index=memory_hnsw&shard=N`.
 
-Rebuild is described in [`03_hnsw_lifecycle.md`](03_hnsw_lifecycle.md). Briefly: a new HNSW is built from the current set of active memories, and atomically swapped in.
+That is the whole list. A ratio above 0.15 records the intent and rebuilds nothing. The worker also has recall-based thresholds in its decision function, but they can never fire: `recall_estimate` is stamped `1.0` because query-sample logging is not wired, so **no recall signal triggers a rebuild**. The thresholds themselves are compiled defaults, not config keys.
+
+Rebuild is described in [`03_hnsw_lifecycle.md`](03_hnsw_lifecycle.md). Briefly: a new HNSW is built from the live set in redb, and atomically swapped in.
 
 ### 36. Rebuild cost
 
 For N active memories:
 
-- ~1 ms per insert × N memories = N ms.
-- For N=1M: ~17 minutes single-threaded; ~3 minutes with parallel inserts.
-- Memory: 2× HNSW size during rebuild (old + new).
+- An upper bound: the 1M-scale per-insert figure (~1 ms, §4) × N. For N=1M that gives ~17 minutes.
+- It is only an upper bound because it charges every insert the cost of the last one. A build grows the graph from empty, so most inserts happen at a smaller N and a cheaper rate; the measured end-to-end figure for 1M is ~30 seconds ([03_hnsw_lifecycle.md](03_hnsw_lifecycle.md) §17).
+- Memory: 2× HNSW size during rebuild (old + new), with nothing capping it.
 
 Rebuild runs as a background task. Doesn't block reads or writes. The new index is swapped in atomically once complete.
 
@@ -459,30 +443,19 @@ Users sometimes want to update a memory's vector (e.g., re-embedding with a new 
 
 The MIGRATE_EMBEDDING workflow ([07.06 Migration](../07_embedding/06_migration.md)) does this transparently for model upgrades. Users don't see the temporary mid-state.
 
-### 38. Tombstone in id map
+### 38. Tombstones in the id map
 
-The id_map_forward / id_map_reverse retain entries for tombstoned memories. They're cleaned up when the maintenance worker removes the HNSW node.
+The forward and reverse id maps retain entries for tombstoned memories for as long as the generation lives, because nothing removes an entry from an `IdMap` (§34). A rebuild builds a fresh map from the live set, and the old map is freed with the old graph.
 
-For very long-lived shards with many tombstones, the id maps can grow. This is bounded by `tombstone_ratio_threshold × N`; once the threshold is hit, rebuild empties the maps of tombstones.
+So the maps' size is bounded by what bounds the generation's lifetime — in practice the 0.30 tombstone ratio, since nothing below it triggers a rebuild. A shard whose ratio sits between 0.15 and 0.30 holds its tombstoned entries indefinitely.
 
-### 39. Cleanup and the version field
+### 39. The version field and stale ids
 
-The MemoryId includes a `slot_version`. When a slot is reclaimed:
+A `MemoryId` packs `shard_id` (u16), `slot_id` (u48) and `version` (u32). When a slot is retired, `slot_versions` records a version above the one just reclaimed, so a future mint of that slot produces an id the old one can never equal.
 
-- The slot's stored `slot_version` is incremented.
-- The old MemoryId (with the old version) can never match the slot anymore.
-- Any HNSW reference to the old MemoryId is now stale.
+What the version field protects is the **vector read**, not the index. `SpaceVectorSource::vector_at(slot, expected_version)` returns `None` when the slot is out of range, unoccupied, tombstoned, hard-forgotten, or its stored version does not match — and the brute-force lane drops that candidate fail-soft.
 
-The maintenance worker detects stale HNSW nodes by comparing the HNSW's recorded MemoryId against the slot's current state:
-
-```rust
-fn is_stale(memory_id: MemoryId, slot: &Slot) -> bool {
-    let current_version = slot.metadata.slot_version;
-    memory_id.slot_version() != current_version
-}
-```
-
-Stale HNSW nodes are removed during maintenance.
+The index needs no such check and performs none: `hnsw_rs` holds its own vector copy, so a node resolves to no slot. There is no periodic scrub comparing HNSW nodes against slot versions, and no mechanism that removes a node for failing one.
 
 ### 40. The deletion path latency
 
@@ -498,23 +471,25 @@ Hard FORGET adds: vector zeroing (~0.001 ms). Negligible.
 
 ### 41. Deletion observability
 
-Per-shard metrics:
+Per-shard gauges on `GET /metrics`:
 
-- `tombstone_count` — current tombstoned memories.
-- `tombstone_ratio` — `tombstone_count / total_memory_count`.
-- `last_rebuild_at` — when the last full rebuild completed.
+- `brain_hnsw_node_count{shard}` — active HNSW node count.
+- `brain_hnsw_tombstone_count{shard}` — tombstoned HNSW node count.
+- `brain_hnsw_tombstone_ratio{shard}` — tombstoned / (active + tombstoned), 0..1.
 
-These metrics drive the maintenance worker's scheduling decisions and are exposed via `ADMIN_STATS`.
+All three are sampled from the shard's live index. The tombstone ratio is what the maintenance worker decides on. There is **no** `last_rebuild_at` series — the rebuild-timing metric family is deferred.
 
 ### 42. Bulk deletion
 
-For workloads with bulk deletes (e.g., "forget everything in this context", "evict all memories with salience < threshold"):
+Bulk deletes come from an explicit FORGET per memory; each gets its own WAL record and its own tombstone. **There is no eviction anywhere in the engine** — no salience threshold, no capacity pressure and no background process removes a memory the caller did not ask to forget. Decay lowers salience to a floor of 0.05 and erases nothing.
 
-1. The deletes are processed one by one (each gets its own WAL record).
-2. Tombstone counts rise sharply.
-3. The rebuild trigger fires once the threshold is reached.
+So a bulk delete looks like this:
 
-For very large bulk deletes, the operator can run `ADMIN_REBUILD_ANN` to force an immediate rebuild and bypass the threshold-based scheduling.
+1. Each FORGET is processed on its own, tombstoning the memory and its HNSW node.
+2. The tombstone ratio rises.
+3. The maintenance worker rebuilds once the ratio passes 0.30 — and not before, since the 0.15 branch rebuilds nothing.
+
+Until that rebuild, the forgotten memories hold their full index footprint. An operator who wants the space back sooner calls `POST /v1/rebuild-ann?shard=N`, which rebuilds that shard's memory HNSW immediately. `shard` is required, and the route is **synchronous**: it answers `201` with the entry count and elapsed time once the rebuild has finished.
 
 ---
 

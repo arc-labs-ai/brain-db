@@ -15,18 +15,26 @@
 //!    edge-weight and salience).
 //! 4. **Truncate** to `scoring.top_n` and return.
 
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use brain_core::{EdgeKind, MemoryId};
 use brain_embed::VECTOR_DIM;
+use brain_index::{
+    RankedItemId, SemanticFilters, SemanticFiltersConfigSlot, SemanticQuery,
+    SemanticRetrieverConfig, SemanticScope,
+};
 use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::TextReader;
 use brain_protocol::envelope::request::PlanState;
 
+use crate::plan::common::SessionScope;
 use crate::plan::path::PathPlan;
 use crate::vsa::{cosine_to_centroid, semantic_centroid};
+
+use futures_lite::future::block_on;
 
 use super::context::ExecutorContext;
 use super::error::ExecError;
@@ -96,8 +104,8 @@ pub async fn execute_path(
     //    anchors never collapse onto each other just because the ANN
     //    neighbourhoods of two different cues overlap.
     let (starts, goals) = disjoint_endpoints(
-        resolve_endpoint(&plan.start, ctx)?,
-        resolve_endpoint(&plan.goal, ctx)?,
+        resolve_endpoint(&plan.start, &plan.session_scope, ctx)?,
+        resolve_endpoint(&plan.goal, &plan.session_scope, ctx)?,
     );
 
     if starts.is_empty() || goals.is_empty() {
@@ -127,6 +135,7 @@ pub async fn execute_path(
         plan.budget.max_wall_time_ms as u64,
         plan.traversal.max_paths,
         goal_centroid.as_ref(),
+        &plan.session_scope,
         ctx,
         trace,
     )?;
@@ -158,6 +167,83 @@ pub async fn execute_path(
         status: bfs.status,
         trace: bfs.trace,
     })
+}
+
+/// A committed or pending memory is evidence owned by the caller and by an
+/// admitted session. Missing rows and in-flight deletions are not evidence.
+/// Relation rows have no session and remain traversable between admitted memories.
+pub fn memory_allowed(
+    rtxn: &redb::ReadTransaction,
+    ctx: &ExecutorContext,
+    id: MemoryId,
+    sessions: &SessionScope,
+) -> Result<bool, ExecError> {
+    if let Some(snap) = &ctx.txn {
+        if snap.tombstoned.contains(&id) {
+            return Ok(false);
+        }
+    }
+    let table = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    let row = table
+        .get(id.to_be_bytes())
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    if let Some(row) = row {
+        let row = row.value();
+        return Ok(row.namespace_id == ctx.caller_namespace.raw()
+            && row.space_id_bytes == <[u8; 16]>::from(ctx.caller_space)
+            && sessions.contains(row.session_id.into()));
+    }
+    Ok(ctx
+        .txn
+        .as_ref()
+        .and_then(|snap| snap.pending_memories.get(&id))
+        .is_some_and(|pending| sessions.contains(pending.session_id)))
+}
+
+/// Return up to `k` active memories admitted by the caller's evidence scope.
+pub fn search_scoped_memories(
+    ctx: &ExecutorContext,
+    text: &str,
+    sessions: &SessionScope,
+    k: usize,
+    ef: usize,
+) -> Result<Vec<(MemoryId, f32)>, ExecError> {
+    let semantic = ctx.semantic_retriever()?;
+    let vector = block_on(ctx.embedder.embed_query(text))?;
+    let tombstoned = ctx.txn.as_ref().map(|snap| &snap.tombstoned);
+    let config = SemanticRetrieverConfig {
+        top_k: k.saturating_add(tombstoned.map_or(0, |ids| ids.len())),
+        ef_search: ef,
+        similarity_threshold: -1.0,
+        filters: SemanticFiltersConfigSlot(SemanticFilters {
+            namespace_id: ctx.caller_namespace.raw(),
+            space_ids: vec![ctx.caller_space],
+            session_ids: sessions.0.iter().map(|session| session.0).collect(),
+            include_tombstoned: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let hits = semantic
+        .retrieve(
+            &SemanticQuery::Vector(Box::new(vector)),
+            SemanticScope::Memory,
+            &config,
+            ctx.space_vectors.as_deref(),
+        )
+        .map_err(|cause| ExecError::IndexSearchFailed(cause.to_string()))?;
+    Ok(hits
+        .into_iter()
+        .filter_map(|hit| match hit.id {
+            RankedItemId::Memory(id) if !tombstoned.is_some_and(|ids| ids.contains(&id)) => {
+                Some((id, hit.score))
+            }
+            _ => None,
+        })
+        .take(k)
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -235,16 +321,17 @@ fn disjoint_endpoints(
 /// descending order.
 fn resolve_endpoint(
     state: &PlanState,
+    sessions: &SessionScope,
     ctx: &ExecutorContext,
 ) -> Result<Vec<(MemoryId, f32)>, ExecError> {
     match state {
         PlanState::ByMemoryId(raw) => {
+            let store = ctx.tenant_store()?;
+            let rtxn = store
+                .read_txn()
+                .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
             let id = MemoryId::from(*raw);
-            // Tombstoned memories aren't visible unless explicitly
-            // requested. A tombstoned start / goal returns an empty
-            // endpoint set; `execute_path` short-circuits to
-            // `NoPathFound`. Matches `search_active`'s silent-filter
-            // behavior for ByText endpoints.
+            // Tombstoned starts and goals yield an empty endpoint set.
             if ctx.index.is_tombstoned(id) {
                 return Ok(Vec::new());
             }
@@ -254,25 +341,13 @@ fn resolve_endpoint(
             // tenant's subgraph text. An out-of-scope (or missing) id yields an
             // empty endpoint — indistinguishable from tombstoned, so it leaks
             // nothing (not even existence).
-            if !ctx.memory_in_caller_scope(id) {
+            if !memory_allowed(&rtxn, ctx, id, sessions)? {
                 return Ok(Vec::new());
             }
             Ok(vec![(id, 1.0)])
         }
         PlanState::ByText(text) => {
-            // Caller-supplied query text (PLAN endpoint resolution) —
-            // BGE asymmetric retrieval prefix applies.
-            let vector = ctx.embedder.embed_query(text)?;
-            let hits =
-                ctx.index
-                    .search_active(&vector, ENDPOINT_RECALL_K, Some(ENDPOINT_RECALL_EF));
-            // The shard HNSW is tenant-blind; keep only the caller's own
-            // memories as endpoints so a text seed can't anchor on a
-            // foreign-tenant memory.
-            Ok(hits
-                .into_iter()
-                .filter(|(id, _)| ctx.memory_in_caller_scope(*id))
-                .collect())
+            search_scoped_memories(ctx, text, sessions, ENDPOINT_RECALL_K, ENDPOINT_RECALL_EF)
         }
         PlanState::ByVector { .. } => Err(ExecError::Unsupported(
             "PLAN endpoint ByVector — wire vector window not yet exposed to the executor",
@@ -315,6 +390,7 @@ fn run_bidirectional_bfs(
     max_wall_time_ms: u64,
     max_paths: usize,
     goal_centroid: Option<&[f32; VECTOR_DIM]>,
+    sessions: &SessionScope,
     ctx: &ExecutorContext,
     trace: bool,
 ) -> Result<BfsRaw, ExecError> {
@@ -386,7 +462,7 @@ fn run_bidirectional_bfs(
     // Open one read txn for the whole BFS — repeated `read_txn()` calls
     // are cheap but not free, and the BFS may do hundreds of lookups.
     let rtxn = ctx
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     // No edge tables to open: the convenience helpers take the read
@@ -425,15 +501,17 @@ fn run_bidirectional_bfs(
 
             // Fetch neighbours along this direction.
             let mut neighbours: Vec<(EdgeKind, MemoryId, f32)> = if is_forward {
-                list_memory_edges_from(&rtxn, node, None)
+                list_memory_edges_from(&rtxn, node, None, 0)
                     .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
+                    .rows
                     .into_iter()
                     .filter(|(k, _, _)| edge_kinds.contains(k))
                     .map(|(k, t, data)| (k, t, data.weight))
                     .collect()
             } else {
-                list_memory_edges_to(&rtxn, node, None)
+                list_memory_edges_to(&rtxn, node, None, 0)
                     .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
+                    .rows
                     .into_iter()
                     .filter(|(k, _, _)| edge_kinds.contains(k))
                     .map(|(k, s, data)| (k, s, data.weight))
@@ -441,9 +519,7 @@ fn run_bidirectional_bfs(
             };
 
             // Drop committed tombstoned memories from PLAN traversals.
-            // Outside an active txn this is the only filter; inside
-            // one, the `snap.tombstoned` retain below layers in-flight
-            // tombstones on top.
+            // In-flight tombstones are applied after pending links are added.
             neighbours.retain(|(_, other, _)| !ctx.index.is_tombstoned(*other));
 
             // Layer the txn snapshot on top: add pending links matching
@@ -468,6 +544,14 @@ fn run_bidirectional_bfs(
                 // dropped above).
                 neighbours.retain(|(_, other, _)| !snap.tombstoned.contains(other));
             }
+
+            let mut scoped = Vec::with_capacity(neighbours.len());
+            for neighbour in neighbours {
+                if memory_allowed(&rtxn, ctx, neighbour.1, sessions)? {
+                    scoped.push(neighbour);
+                }
+            }
+            let mut neighbours = scoped;
 
             // Forward-frontier only: spend the budget on neighbours
             // whose memory text aligns with the goal direction first.
@@ -685,15 +769,17 @@ fn hydrate_paths(
     raw: Vec<(Vec<MemoryId>, Vec<EdgeKind>, Vec<f32>)>,
     ctx: &ExecutorContext,
 ) -> Result<Vec<Path>, ExecError> {
-    let rtxn = ctx
-        .metadata
+    let store = ctx.tenant_store()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     let table = rtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-    let texts_table = rtxn
-        .open_table(TEXTS_TABLE)
+    // A memory's text is sealed under its own subject's data key, so a path
+    // hydration needs the key source. A store with none renders no text and
+    // refuses, rather than rendering a path with its bodies silently blank.
+    let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope())
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
 
     let mut out = Vec::with_capacity(raw.len());
@@ -725,15 +811,10 @@ fn hydrate_paths(
             let node_text = if is_pending {
                 String::new()
             } else {
-                match texts_table.get(id.to_be_bytes()) {
-                    Ok(Some(g)) => std::str::from_utf8(g.value())
-                        .map_err(|e| {
-                            ExecError::Internal(format!("texts row for {id:?} is not UTF-8: {e}"))
-                        })?
-                        .to_owned(),
-                    Ok(None) => String::new(),
-                    Err(e) => return Err(ExecError::MetadataReadFailed(e.to_string())),
-                }
+                texts
+                    .get_string(id)
+                    .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
+                    .unwrap_or_default()
             };
             text.push(node_text);
         }
@@ -799,7 +880,7 @@ fn score_path(p: &Path, scoring: &crate::plan::path::ScoringStep) -> f32 {
 // Goal-direction heuristic: pull a semantic centroid out of the goal-
 // side endpoint memories and bias the forward-expansion order toward
 // neighbours that already point that way. Algebra mirrors HRR bundling
-// (sum + L2 normalize) operating directly in the 384-dim embedding
+// (sum + L2 normalize) operating directly in the 1024-dim embedding
 // space so we don't need a separate projection.
 // ---------------------------------------------------------------------------
 
@@ -827,7 +908,7 @@ fn build_endpoint_centroid(
     // this sub-µs on repeats. Query side of BGE asymmetric retrieval
     // — the prefix is applied automatically.
     if let PlanState::ByText(text) = state {
-        return match ctx.embedder.embed_query(text) {
+        return match block_on(ctx.embedder.embed_query(text)) {
             Ok(v) => Some(v),
             Err(e) => {
                 tracing::debug!(error = %e, "PLAN goal-centroid: embed of cue failed; skipping");
@@ -868,25 +949,23 @@ fn collect_endpoint_text_vectors(
     endpoints: &HashSet<MemoryId>,
     ctx: &ExecutorContext,
 ) -> Result<Vec<[f32; VECTOR_DIM]>, ExecError> {
-    let rtxn = ctx
-        .metadata
+    let store = ctx.tenant_store()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-    let table = rtxn
-        .open_table(TEXTS_TABLE)
+    let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope())
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
 
     let mut out = Vec::with_capacity(endpoints.len());
     for &id in endpoints {
-        let row = table
-            .get(id.to_be_bytes())
+        let opened = texts
+            .get_string(id)
             .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-        let Some(guard) = row else { continue };
-        let text = match std::str::from_utf8(guard.value()) {
-            Ok(s) if !s.is_empty() => s,
+        let text = match opened {
+            Some(ref s) if !s.is_empty() => s.as_str(),
             _ => continue,
         };
-        match ctx.embedder.embed(text) {
+        match block_on(ctx.embedder.embed(text)) {
             Ok(v) => out.push(v),
             Err(e) => {
                 tracing::debug!(?id, error = %e, "PLAN goal-centroid: embed of endpoint text failed; skipping endpoint");
@@ -966,24 +1045,21 @@ fn neighbour_alignment_scores(
     rtxn: &redb::ReadTransaction,
     ctx: &ExecutorContext,
 ) -> Result<Vec<f32>, ExecError> {
-    let table = rtxn
-        .open_table(TEXTS_TABLE)
+    let store = ctx.tenant_store()?;
+    let texts = TextReader::open(rtxn, store.subject_keys(), ctx.caller_scope())
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
 
     let mut scores = Vec::with_capacity(neighbours.len());
     for (_, id, _) in neighbours {
-        let row = table
-            .get(id.to_be_bytes())
+        let opened = texts
+            .get_string(*id)
             .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-        let score = match row {
-            Some(guard) => match std::str::from_utf8(guard.value()) {
-                Ok(s) if !s.is_empty() => match ctx.embedder.embed(s) {
-                    Ok(v) => cosine_to_centroid(&v, centroid),
-                    Err(_) => 0.0,
-                },
-                _ => 0.0,
+        let score = match opened {
+            Some(s) if !s.is_empty() => match block_on(ctx.embedder.embed(&s)) {
+                Ok(v) => cosine_to_centroid(&v, centroid),
+                Err(_) => 0.0,
             },
-            None => 0.0,
+            _ => 0.0,
         };
         scores.push(score);
     }
@@ -1059,5 +1135,416 @@ mod tests {
         let (s, g) = disjoint_endpoints(Vec::new(), vec![(id(2), 0.8)]);
         assert!(s.is_empty());
         assert_eq!(g, set(&[2]));
+    }
+}
+
+#[cfg(test)]
+pub use scope_tests::{fixture, Fixture};
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::executor::context::{
+        FixtureKeySources, NamespaceStores, PendingMemorySnapshot, TxnSnapshot,
+    };
+    use crate::executor::writer::{WriterError, WriterHandle};
+    use brain_core::{MemoryKind, SessionId, SpaceId};
+    use brain_embed::Dispatcher;
+    use brain_index::{IndexParams, SharedHnsw, Writer};
+    use brain_metadata::tables::edge::{link, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
+    use brain_metadata::{tables::memory::MemoryMetadata, MetadataDb};
+    use brain_protocol::envelope::request::{PlanBudget, PlanRequest};
+    use std::sync::Arc;
+
+    struct Embedder;
+    impl Dispatcher for Embedder {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async {
+                let mut v = [0.0; VECTOR_DIM];
+                v[0] = 1.0;
+                Ok(v)
+            })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                let mut out = Vec::new();
+                for text in texts {
+                    out.push(self.embed(text).await?);
+                }
+                Ok(out)
+            })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+    struct NoWriter;
+    impl WriterHandle for NoWriter {
+        fn reserve_memory_id<'a>(
+            &'a self,
+            _: brain_core::NamespaceId,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<MemoryId, WriterError>> + 'a>>
+        {
+            Box::pin(async { panic!("read-only fixture") })
+        }
+    }
+    struct FixtureSemantic {
+        index: SharedHnsw,
+        store: Arc<MetadataDb>,
+    }
+
+    impl brain_index::SemanticRetriever for FixtureSemantic {
+        fn retrieve(
+            &self,
+            query: &SemanticQuery,
+            scope: SemanticScope,
+            config: &SemanticRetrieverConfig,
+            _: Option<&dyn brain_index::SpaceVectorSource>,
+        ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
+            assert_eq!(scope, SemanticScope::Memory);
+            let SemanticQuery::Vector(vector) = query else {
+                panic!("expected a vector query");
+            };
+            let rtxn = self.store.read_txn().unwrap();
+            let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
+            let filters = &config.filters.0;
+            assert!(!filters.include_tombstoned);
+            let hits = self
+                .index
+                .search(vector, config.top_k, Some(config.ef_search), |id| {
+                    table.get(id.to_be_bytes()).unwrap().is_some_and(|row| {
+                        let row = row.value();
+                        row.is_active()
+                            && row.namespace_id == filters.namespace_id
+                            && filters
+                                .space_ids
+                                .contains(&SpaceId::from(row.space_id_bytes))
+                            && (filters.session_ids.is_empty()
+                                || filters.session_ids.contains(&row.session_id))
+                    })
+                });
+            Ok(brain_index::project_memory_hits(
+                hits,
+                config.similarity_threshold,
+            ))
+        }
+    }
+
+    pub struct Fixture {
+        pub ctx: ExecutorContext,
+        pub ids: Vec<MemoryId>,
+        index_writer: Writer,
+        _dir: tempfile::TempDir,
+    }
+    impl Fixture {
+        pub fn insert_vector(&mut self, id: MemoryId, vector: &[f32; VECTOR_DIM]) {
+            self.index_writer.insert(id, vector).unwrap();
+        }
+    }
+    pub fn fixture(sessions: &[u64], edges: &[(usize, EdgeKind, usize)]) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let (index, index_writer) =
+            SharedHnsw::from_index(brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap());
+        let stores = NamespaceStores::new(db, dir.path().to_path_buf())
+            .with_key_sources(Arc::new(FixtureKeySources));
+        let ctx = ExecutorContext::new(Arc::new(Embedder), index, stores, Arc::new(NoWriter));
+        let store = ctx.tenant_store().unwrap();
+        let semantic = Arc::new(FixtureSemantic {
+            index: ctx.index.clone(),
+            store: store.clone(),
+        });
+        let ctx = ctx.with_semantic_retriever(semantic);
+        let ids: Vec<_> = (1..=sessions.len())
+            .map(|i| MemoryId::from(i as u128))
+            .collect();
+        let wtxn = store.write_txn().unwrap();
+        for (i, &session) in sessions.iter().enumerate() {
+            let row = MemoryMetadata::new_active(
+                ids[i],
+                ctx.caller_namespace,
+                SpaceId::default(),
+                SessionId(session),
+                (i + 1) as u64,
+                1,
+                None,
+                brain_core::TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                32,
+                1_000_000 + i as u64,
+            );
+            wtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(ids[i].to_be_bytes(), row)
+                .unwrap();
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &wtxn,
+                store.subject_keys(),
+                ids[i],
+                b"OAuth login flow is blocked",
+            )
+            .unwrap();
+        }
+        {
+            let mut forward = wtxn.open_table(EDGES_TABLE).unwrap();
+            let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE).unwrap();
+            for &(a, kind, b) in edges {
+                link(
+                    &mut forward,
+                    &mut reverse,
+                    brain_core::NodeRef::Memory(ids[a]),
+                    brain_core::EdgeKindRef::Builtin(kind),
+                    brain_core::NodeRef::Memory(ids[b]),
+                    brain_metadata::tables::edge::zero_disambiguator(),
+                    &EdgeData::new(
+                        1.0,
+                        brain_metadata::tables::edge::origin::EXPLICIT,
+                        brain_metadata::tables::edge::derived_by::CLIENT,
+                        1,
+                    ),
+                )
+                .unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+        let mut vector = [0.0; VECTOR_DIM];
+        vector[0] = 1.0;
+        let mut main = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        for &id in &ids {
+            main.insert(id, &vector).unwrap();
+        }
+        ctx.index.swap(main);
+        Fixture {
+            ctx,
+            ids,
+            index_writer,
+            _dir: dir,
+        }
+    }
+    fn plan(f: &Fixture, filter: Option<Vec<u64>>, goal: usize) -> PathPlan {
+        crate::planner::path::plan_path_inner(
+            &PlanRequest {
+                start: PlanState::ByMemoryId(f.ids[0].raw()),
+                goal: PlanState::ByMemoryId(f.ids[goal].raw()),
+                session_filter: filter,
+                budget: PlanBudget {
+                    max_steps: 4,
+                    max_wall_time_ms: 10_000,
+                    max_branches_explored: 32,
+                },
+                strategy_hint: None,
+                request_id: None,
+                txn_id: None,
+                act_as: None,
+                trace: false,
+            },
+            &crate::context::PlannerContext::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn missing_semantic_retriever_is_unsupported() {
+        let f = fixture(&[], &[]);
+        let ctx = ExecutorContext::new(
+            f.ctx.embedder.clone(),
+            f.ctx.index.clone(),
+            f.ctx.stores.clone(),
+            f.ctx.writer.clone(),
+        );
+        assert!(matches!(
+            resolve_endpoint(
+                &PlanState::ByText("OAuth".into()),
+                &SessionScope::default(),
+                &ctx
+            ),
+            Err(ExecError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn in_flight_forget_is_excluded_from_scoped_text_endpoint() {
+        let f = fixture(&[7, 7], &[]);
+        let sessions = SessionScope(vec![SessionId(7)]);
+        let first =
+            search_scoped_memories(&f.ctx, "OAuth", &sessions, 1, ENDPOINT_RECALL_EF).unwrap()[0].0;
+        let ctx = f.ctx.with_txn(Arc::new(TxnSnapshot {
+            tombstoned: HashSet::from([first]),
+            ..Default::default()
+        }));
+        let hits = search_scoped_memories(&ctx, "OAuth", &sessions, 1, ENDPOINT_RECALL_EF).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_ne!(hits[0].0, first);
+    }
+
+    #[test]
+    fn text_endpoint_searches_past_out_of_scope_top_k() {
+        block_on(async {
+            let excluded_count = 2 * ENDPOINT_RECALL_K;
+            let start = excluded_count;
+            let goal = start + 1;
+            let mut sessions = vec![8; excluded_count];
+            sessions.extend([7, 7]);
+            let f = fixture(&sessions, &[(start, EdgeKind::Caused, goal)]);
+
+            let mut query = [0.0; VECTOR_DIM];
+            query[0] = 1.0;
+            let mut allowed = [0.0; VECTOR_DIM];
+            allowed[0] = 0.6;
+            allowed[1] = 0.8;
+            let mut main = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+            for &id in &f.ids[..excluded_count] {
+                main.insert(id, &query).unwrap();
+            }
+            main.insert(f.ids[start], &allowed).unwrap();
+            f.ctx.index.swap(main);
+
+            let unscoped =
+                f.ctx
+                    .index
+                    .search_active(&query, ENDPOINT_RECALL_K, Some(ENDPOINT_RECALL_EF));
+            assert_eq!(unscoped.len(), ENDPOINT_RECALL_K);
+            assert!(unscoped
+                .iter()
+                .all(|(id, _)| f.ids[..excluded_count].contains(id)));
+
+            let mut scoped = plan(&f, Some(vec![7]), goal);
+            scoped.start = PlanState::ByText("OAuth login flow".into());
+            let result = execute_path(scoped, &f.ctx, false).await.unwrap();
+            assert_eq!(result.status, PlanStatus::GoalReached);
+            assert_eq!(result.paths[0].nodes, vec![f.ids[start], f.ids[goal]]);
+        });
+    }
+
+    #[test]
+    fn scoped_path_traverses_sessionless_edges_and_excludes_foreign_memory() {
+        block_on(async {
+            let f = fixture(
+                &[7, 7, 8],
+                &[(0, EdgeKind::Caused, 1), (0, EdgeKind::Caused, 2)],
+            );
+            let scoped = execute_path(plan(&f, Some(vec![7]), 1), &f.ctx, true)
+                .await
+                .unwrap();
+            assert_eq!(scoped.status, PlanStatus::GoalReached);
+            assert_eq!(scoped.paths[0].nodes, f.ids[..2]);
+            assert!(scoped
+                .trace
+                .unwrap()
+                .explored
+                .iter()
+                .all(|n| n.memory_id != f.ids[2]));
+            let unscoped = execute_path(plan(&f, None, 2), &f.ctx, false)
+                .await
+                .unwrap();
+            assert_eq!(unscoped.paths[0].nodes, vec![f.ids[0], f.ids[2]]);
+            let empty = execute_path(plan(&f, Some(vec![]), 2), &f.ctx, false)
+                .await
+                .unwrap();
+            assert_eq!(empty.paths[0].nodes, unscoped.paths[0].nodes);
+            assert_eq!(empty.paths[0].score, unscoped.paths[0].score);
+        });
+    }
+
+    #[test]
+    fn scoped_path_cannot_cross_foreign_session_intermediate() {
+        block_on(async {
+            let f = fixture(
+                &[7, 8, 7],
+                &[(0, EdgeKind::Caused, 1), (1, EdgeKind::Caused, 2)],
+            );
+            assert!(!execute_path(plan(&f, None, 2), &f.ctx, false)
+                .await
+                .unwrap()
+                .paths
+                .is_empty());
+            let scoped = execute_path(plan(&f, Some(vec![7]), 2), &f.ctx, false)
+                .await
+                .unwrap();
+            assert_eq!(scoped.status, PlanStatus::NoPathFound);
+            assert!(scoped.paths.is_empty());
+        });
+    }
+
+    #[test]
+    fn scoped_memory_id_seed_and_unknown_session_return_no_path() {
+        block_on(async {
+            let f = fixture(&[7, 8], &[(0, EdgeKind::Caused, 1)]);
+            for sessions in [vec![8], vec![99]] {
+                let p = plan(&f, Some(sessions), 1);
+                assert!(p.starting_recall.is_none());
+                let result = execute_path(p, &f.ctx, false).await.unwrap();
+                assert!(result.paths.is_empty());
+                assert_eq!(result.status, PlanStatus::NoPathFound);
+            }
+        });
+    }
+
+    #[test]
+    fn pending_memory_evidence_uses_its_snapshot_session() {
+        block_on(async {
+            let mut f = fixture(&[7], &[]);
+            let pending = MemoryId::from(100u128);
+            let mut snap = TxnSnapshot::default();
+            snap.pending_memories.insert(
+                pending,
+                PendingMemorySnapshot {
+                    vector: [0.0; VECTOR_DIM],
+                    salience: 0.5,
+                    kind: MemoryKind::Episodic,
+                    session_id: SessionId(8),
+                    created_at_unix_nanos: 1,
+                },
+            );
+            snap.pending_links
+                .push((f.ids[0], EdgeKind::Caused, pending, 1.0));
+            f.ctx = f.ctx.with_txn(Arc::new(snap));
+            let mut p = plan(&f, None, 0);
+            p.goal = PlanState::ByMemoryId(pending.raw());
+            assert_eq!(
+                execute_path(p.clone(), &f.ctx, false).await.unwrap().paths[0].nodes,
+                vec![f.ids[0], pending]
+            );
+            p.session_scope = SessionScope(vec![SessionId(7)]);
+            assert!(execute_path(p, &f.ctx, false)
+                .await
+                .unwrap()
+                .paths
+                .is_empty());
+        });
+    }
+}
+
+#[cfg(test)]
+mod scoped_text_tests {
+    use super::*;
+    #[test]
+    fn text_endpoints_admit_only_session_evidence() {
+        let f = scope_tests::fixture(&[7, 8], &[]);
+        let text = PlanState::ByText("OAuth login flow".into());
+        assert_eq!(
+            resolve_endpoint(&text, &SessionScope(vec![7.into()]), &f.ctx)
+                .unwrap()
+                .iter()
+                .map(|h| h.0)
+                .collect::<Vec<_>>(),
+            vec![f.ids[0]]
+        );
+        assert_eq!(
+            resolve_endpoint(&text, &SessionScope::default(), &f.ctx)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            resolve_endpoint(&text, &SessionScope(vec![99.into()]), &f.ctx)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

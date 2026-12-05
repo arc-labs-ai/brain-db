@@ -1,19 +1,23 @@
 //! Entity wire-op handlers — `ENTITY_CREATE` / `_GET` / `_UPDATE` /
-//! `_RENAME`.
+//! `_RENAME` / `_MERGE` / `_UNMERGE` / `_TOMBSTONE` / `_LIST` /
+//! `_RESOLVE` / `ENTITY_TYPE_LIST`.
 //!
-//! Each handler:
+//! A write handler validates the request, pre-allocates the ids its
+//! phase carries, builds a `Write` and submits it through the unified
+//! writer, then emits the matching typed-graph subscription event once
+//! the commit lands. `ENTITY_CREATE` and the resolver's create
+//! fallback additionally embed the canonical name into the per-shard
+//! entity vector index, best-effort, so tier-3 resolution reaches the
+//! new entity without waiting for a rebuild.
 //!
-//! 1. Validates the request.
-//! 2. Acquires the per-shard `MetadataDb` lock.
-//! 3. Opens a redb write (or read) transaction.
-//! 4. Calls into `brain_metadata::entity::ops::*`.
-//! 5. Commits the transaction.
-//! 6. Maps `EntityOpError` to `OpError`'s error codes
-//!    (see the `OpError` `From<EntityOpError>` impl).
+//! A read handler (GET / LIST / RESOLVE / ENTITY_TYPE_LIST) opens an
+//! rtxn and reads; it emits nothing.
 //!
-//! These handlers do **not** touch the entity HNSW or emit
-//! subscription events. Both wire in later.
+//! `EntityOpError` maps onto `OpError`'s error codes through the
+//! `From<EntityOpError>` impl.
 
+use crate::clock::now_unix_nanos;
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId, RequestId};
@@ -21,11 +25,12 @@ use brain_index::EntityVectorIndex;
 use brain_metadata::entity::merge::MergeActor;
 use brain_metadata::entity::ops::{
     entity_get, entity_get_resolved_with_chain, entity_list_by_type_page, entity_lookup_by_alias,
-    entity_lookup_by_canonical_name, EntityListFilter,
+    entity_lookup_by_name_tag, EntityListFilter,
 };
 use brain_metadata::entity::trigram::{
-    candidates_for_query, extract_trigrams, jaccard, trigrams_of_components,
+    candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
 };
+use brain_metadata::tables::entity_mention::SubjectId;
 use brain_planner::WriterError;
 use brain_protocol::envelope::response::EventType;
 use brain_protocol::{
@@ -33,14 +38,18 @@ use brain_protocol::{
     EntityGetResponse, EntityListItem, EntityListRequest, EntityListResponseFrame,
     EntityMergeRequest, EntityMergeResponse, EntityMergedEvent, EntityRenameRequest,
     EntityRenameResponse, EntityRenamedEvent, EntityResolveRequest, EntityResolveResponse,
-    EntityTombstoneRequest, EntityTombstoneResponse, EntityTombstonedEvent, EntityUnmergeRequest,
+    EntityTombstoneRequest, EntityTombstoneResponse, EntityTombstonedEvent, EntityTypeListItem,
+    EntityTypeListRequest, EntityTypeListResponseFrame, EntityUnmergeRequest,
     EntityUnmergeResponse, EntityUnmergedEvent, EntityUpdateRequest, EntityUpdateResponse,
     EntityUpdatedEvent, EntityView, GraphEventPayload, ResolutionOutcomeWire,
 };
 
 use crate::context::OpsContext;
+use crate::dispatch::RequestCaller;
 use crate::error::OpError;
-use crate::handlers::link::downcast_writer_pub;
+use crate::handlers::events::emit_graph_event;
+use crate::handlers::limits::{check_byte_len, ENTITY_NAME_MAX_BYTES, REASON_MESSAGE_MAX_BYTES};
+use crate::handlers::writer_handle::real_writer_handle;
 use crate::write::{Phase, PhaseAck, TombstoneTarget, Write, WriteId};
 
 // Default grace window for ENTITY_MERGE — 7 days.
@@ -53,7 +62,7 @@ const EMBEDDING_THRESHOLD: f32 = 0.78;
 
 /// Lexical corroboration floor for a tier-3 embedding hit. Raw name embeddings
 /// are noisy — two unrelated short names ("Zelda", "Alice") sit close enough in
-/// BGE space to clear the cosine floor, which would silently alias distinct
+/// the embedding space to clear the cosine floor, which would silently alias distinct
 /// entities. Neither signal alone is trusted: an embedding hit only resolves if
 /// the candidate also shares this much trigram-Jaccard with the matched entity's
 /// name/aliases. That admits misspellings and variants (moderate overlap on both
@@ -71,7 +80,11 @@ const EMBEDDING_LEXICAL_CORROBORATION: f32 = 0.3;
 /// a missing row or any read error — fail-closed.
 fn entity_id_in_caller_scope(ctx: &OpsContext, id: EntityId) -> bool {
     use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
-    let Ok(rtxn) = ctx.executor.metadata.read_txn() else {
+    let Ok(rtxn) = ctx
+        .executor
+        .tenant_store()
+        .and_then(|store| store.read_txn().map_err(Into::into))
+    else {
         return false;
     };
     let Ok(t) = rtxn.open_table(ENTITIES_TABLE) else {
@@ -109,6 +122,100 @@ fn entity_scope_and_type(
 /// alias set.
 pub const MAX_ENTITY_ALIASES: usize = 256;
 
+/// The subject this request's entity mentions belong to (§3c).
+///
+/// Every spelling of an entity's name is sealed under one subject's data
+/// key, so an entity write names a subject or it does not happen. A request
+/// whose `act_as` selector named no end user is refused here rather than
+/// having its mention filed under the delegating credential, which would put
+/// every end user's names on one identity and out of reach of any one
+/// erasure.
+/// The subject an entity this request creates is named under.
+///
+/// **A write into the reserved knowledge space names NO subject, whoever
+/// sent it.** The name is true for the whole tenant and has no
+/// contributing end user, so the mention seals under the space-level
+/// payload key and no subject erasure reaches it. Naming the writing
+/// credential's own subject there would let one end user's erasure strip
+/// the name off an entity every space in the namespace reads, and mark it
+/// orphaned.
+///
+/// Everywhere else a subject is required: an entity name is stored per
+/// subject, and a request that names no end user has nothing to store it
+/// under.
+fn mention_subject(ctx: &OpsContext) -> Result<Option<SubjectId>, OpError> {
+    if ctx.writes_to_knowledge_space() {
+        return Ok(None);
+    }
+    ctx.caller_subject.map(Some).ok_or_else(|| {
+        OpError::InvalidRequest(
+            "this write names no subject: an entity name is stored per subject, \
+             and this request named no end user to store it under"
+                .into(),
+        )
+    })
+}
+
+fn validate_entity_create_request(req: &EntityCreateRequest) -> Result<(), OpError> {
+    check_entity_name("canonical_name", &req.canonical_name)?;
+    refuse_alias_list(&req.aliases)?;
+    check_byte_len(
+        "attributes_blob",
+        req.attributes_blob.len(),
+        EntityAttributes::MAX_BYTES,
+    )
+}
+
+fn validate_entity_update_request(req: &EntityUpdateRequest) -> Result<(), OpError> {
+    check_entity_name("canonical_name", &req.canonical_name)?;
+    refuse_alias_list(&req.aliases)?;
+    check_byte_len(
+        "attributes_blob",
+        req.attributes_blob.len(),
+        EntityAttributes::MAX_BYTES,
+    )
+}
+
+fn check_entity_name(field: &str, value: &str) -> Result<(), OpError> {
+    if value.trim().is_empty() {
+        return Err(OpError::InvalidRequest(format!(
+            "{field} must be non-empty"
+        )));
+    }
+    check_byte_len(field, value.len(), ENTITY_NAME_MAX_BYTES)
+}
+
+/// Every spelling of an entity's name is a mention of its own, sealed under
+/// one subject's data key. A create or an update records exactly one, which
+/// is also all the WAL body a replay re-decides from carries — so a list of
+/// alternate names submitted alongside the canonical one has nowhere to go
+/// and is refused rather than dropped. A caller that knows a thing by two
+/// names says so twice.
+fn refuse_alias_list(aliases: &[String]) -> Result<(), OpError> {
+    if aliases.is_empty() {
+        Ok(())
+    } else {
+        Err(OpError::InvalidRequest(
+            "aliases must be empty: each spelling of a name is its own write, \
+             so send one ENTITY_UPDATE per alternate name"
+                .into(),
+        ))
+    }
+}
+
+#[allow(dead_code)]
+fn check_entity_aliases(aliases: &[String]) -> Result<(), OpError> {
+    if aliases.len() > MAX_ENTITY_ALIASES {
+        return Err(OpError::InvalidRequest(format!(
+            "aliases must have <= {MAX_ENTITY_ALIASES} entries"
+        )));
+    }
+    for alias in aliases {
+        check_byte_len("alias", alias.len(), ENTITY_NAME_MAX_BYTES)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // ENTITY_CREATE
 // ---------------------------------------------------------------------------
@@ -117,28 +224,38 @@ pub async fn handle_entity_create(
     req: EntityCreateRequest,
     ctx: &OpsContext,
 ) -> Result<EntityCreateResponse, OpError> {
-    if req.canonical_name.trim().is_empty() {
-        return Err(OpError::InvalidRequest(
-            "canonical_name must be non-empty".into(),
-        ));
-    }
-    if req.aliases.len() > MAX_ENTITY_ALIASES {
-        return Err(OpError::InvalidRequest(format!(
-            "aliases must have <= {MAX_ENTITY_ALIASES} entries"
-        )));
-    }
+    validate_entity_create_request(&req)?;
 
     let entity_type = EntityTypeId(req.entity_type_id);
-    let now = crate::txn::now_unix_nanos_pub();
+    // An id no registry row answers to is a bad argument, not an engine
+    // fault. Left to the writer it surfaces as `writer internal error` and
+    // reaches the caller as a 502, which reads as "the database broke"
+    // rather than "that type does not exist".
+    {
+        let rtxn = ctx
+            .executor
+            .tenant_store()?
+            .read_txn()
+            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+        if !brain_metadata::entity_type_exists_rtxn(&rtxn, entity_type)
+            .map_err(|e| OpError::Internal(format!("entity_type_exists: {e}")))?
+        {
+            return Err(OpError::InvalidRequest(format!(
+                "unknown entity_type_id {}",
+                req.entity_type_id
+            )));
+        }
+    }
+    let now = now_unix_nanos();
     // Pre-allocate the id here so the request hash + cached replay both
     // see the same value across retries. (Replays still hit the writer's
     // idempotency cache and recover the *original* id via the ack — see
     // `match ack.single_phase()` below.)
     let id = EntityId::new();
-    let normalized = normalize_name(&req.canonical_name);
     let attributes = EntityAttributes::from(req.attributes_blob.clone());
+    let subject = mention_subject(ctx)?;
 
-    let real_writer = downcast_writer_pub(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_entity_create_request(&req);
@@ -146,10 +263,9 @@ pub async fn handle_entity_create(
     let phase = Phase::UpsertEntity {
         id,
         ty: entity_type,
+        subject,
         session: brain_core::SessionId::from(req.session_id),
         canonical: req.canonical_name.clone(),
-        normalized,
-        aliases: req.aliases.clone(),
         attributes,
         created_at_unix_nanos: now,
     };
@@ -160,7 +276,7 @@ pub async fn handle_entity_create(
     let created_id = match ack.single_phase() {
         PhaseAck::UpsertedEntity(eid) => *eid,
         other => {
-            return Err(OpError::Internal(format!(
+            return Err(OpError::PermanentFault(format!(
                 "unexpected phase ack for ENTITY_CREATE: {other:?}"
             )));
         }
@@ -168,7 +284,7 @@ pub async fn handle_entity_create(
 
     // Embed + index the new entity so tier-3 resolution can find it without
     // waiting for a rebuild (best-effort; the entity is already durable).
-    index_entity_embedding(ctx, created_id, &req.canonical_name);
+    index_entity_embedding(ctx, created_id, &req.canonical_name).await;
 
     // Emit ENTITY_CREATED event post-commit.
     emit_graph_event(
@@ -198,15 +314,17 @@ pub async fn handle_entity_get(
 ) -> Result<EntityGetResponse, OpError> {
     let id = EntityId::from(req.entity_id);
     let resolved = {
-        let rtxn = ctx
-            .executor
-            .metadata
+        let store = ctx.executor.tenant_store()?;
+        let keys = store.entity_keys()?;
+        let rtxn = store
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         // Follow the `merged_into` redirect: a GET on a merged entity's id
         // returns the surviving entity (multi-hop chains collapsed), plus the
-        // audit trail of redirect hops walked to reach it.
-        entity_get_resolved_with_chain(&rtxn, id).map_err(OpError::from)?
+        // audit trail of redirect hops walked to reach it. The name comes
+        // from the surviving entity's earliest readable mention; an entity
+        // with none is returned unnamed.
+        entity_get_resolved_with_chain(&rtxn, keys, id).map_err(OpError::from)?
     };
     let (entity, chain) = resolved.ok_or_else(|| OpError::NotFound {
         what: "entity",
@@ -237,18 +355,9 @@ pub async fn handle_entity_update(
     req: EntityUpdateRequest,
     ctx: &OpsContext,
 ) -> Result<EntityUpdateResponse, OpError> {
-    if req.canonical_name.trim().is_empty() {
-        return Err(OpError::InvalidRequest(
-            "canonical_name must be non-empty".into(),
-        ));
-    }
-    if req.aliases.len() > MAX_ENTITY_ALIASES {
-        return Err(OpError::InvalidRequest(format!(
-            "aliases must have <= {MAX_ENTITY_ALIASES} entries"
-        )));
-    }
+    validate_entity_update_request(&req)?;
     let id = EntityId::from(req.entity_id);
-    let now = crate::txn::now_unix_nanos_pub();
+    let now = now_unix_nanos();
 
     // Tenant wall (early): a foreign / absent id reads as NotFound before
     // the write is built. The apply-layer wall re-checks atomically.
@@ -259,15 +368,19 @@ pub async fn handle_entity_update(
         });
     }
 
-    let real_writer = downcast_writer_pub(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_entity_update_request(&req, id);
 
     let phase = Phase::UpdateEntity {
         id,
-        canonical_name: req.canonical_name.clone(),
-        aliases: req.aliases.clone(),
+        subject: mention_subject(ctx)?,
+        // `ENTITY_UPDATE` carries no session: an entity's identity is
+        // session-agnostic, and the mention's session column is provenance
+        // only. A directly-asserted name belongs to no conversation.
+        session: brain_core::SessionId::DEFAULT,
+        spelling: req.canonical_name.clone(),
         attributes_blob: req.attributes_blob.clone(),
         at_unix_nanos: now,
     };
@@ -278,7 +391,7 @@ pub async fn handle_entity_update(
     let after = match ack.single_phase() {
         PhaseAck::EntityUpdated { snapshot, .. } => (**snapshot).clone(),
         other => {
-            return Err(OpError::Internal(format!(
+            return Err(OpError::PermanentFault(format!(
                 "unexpected phase ack for ENTITY_UPDATE: {other:?}"
             )));
         }
@@ -310,11 +423,7 @@ pub async fn handle_entity_rename(
     req: EntityRenameRequest,
     ctx: &OpsContext,
 ) -> Result<EntityRenameResponse, OpError> {
-    if req.new_canonical_name.trim().is_empty() {
-        return Err(OpError::InvalidRequest(
-            "new_canonical_name must be non-empty".into(),
-        ));
-    }
+    check_entity_name("new_canonical_name", &req.new_canonical_name)?;
     // `move_to_alias = false` would mean "discard old name, no alias
     // trail". The metadata rename helper always appends to aliases;
     // reject the no-trail mode until the policy is explicit.
@@ -324,7 +433,7 @@ pub async fn handle_entity_rename(
         ));
     }
     let id = EntityId::from(req.entity_id);
-    let now = crate::txn::now_unix_nanos_pub();
+    let now = now_unix_nanos();
 
     // Tenant wall (early): a foreign / absent id reads as NotFound before
     // the write is built. The apply-layer wall re-checks atomically.
@@ -335,28 +444,30 @@ pub async fn handle_entity_rename(
         });
     }
 
-    let real_writer = downcast_writer_pub(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_entity_rename_request(&req, id);
 
     let phase = Phase::RenameEntity {
         id,
-        new_canonical_name: req.new_canonical_name.clone(),
+        subject: mention_subject(ctx)?,
+        session: brain_core::SessionId::DEFAULT,
+        new_spelling: req.new_canonical_name.clone(),
         at_unix_nanos: now,
     };
     let write = Write::single(write_id, ctx.executor.caller_space, phase)
         .with_namespace(ctx.executor.caller_namespace)
         .with_request_hash(request_hash);
     let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
-    let (old_canonical_name, after) = match ack.single_phase() {
+    let (rendered_before, after) = match ack.single_phase() {
         PhaseAck::EntityRenamed {
             old_canonical_name,
             snapshot,
             ..
         } => (old_canonical_name.clone(), (**snapshot).clone()),
         other => {
-            return Err(OpError::Internal(format!(
+            return Err(OpError::PermanentFault(format!(
                 "unexpected phase ack for ENTITY_RENAME: {other:?}"
             )));
         }
@@ -365,19 +476,103 @@ pub async fn handle_entity_rename(
     emit_graph_event(
         ctx,
         EventType::EntityRenamed,
-        GraphEventPayload::EntityRenamed(EntityRenamedEvent {
-            entity_id: id.to_bytes(),
-            old_canonical_name,
-            new_canonical_name: req.new_canonical_name,
-            old_moved_to_alias: req.move_to_alias,
-        }),
+        GraphEventPayload::EntityRenamed(entity_renamed_event(
+            id,
+            rendered_before,
+            after.canonical_name.clone(),
+            req.move_to_alias,
+        )),
         now,
     )
     .await;
 
+    // The response reports the name a read renders: the entity's earliest
+    // surviving mention (§6b). A rename promotes `new_canonical_name` to the
+    // entity's identity tag — what resolution and the per-type uniqueness
+    // constraint key on — and records it as one more mention, so the promoted
+    // spelling reaches the caller among `aliases` and never as
+    // `canonical_name`. No field on this response names which spelling holds
+    // the identity tag.
     Ok(EntityRenameResponse {
         entity: entity_to_view(&after),
     })
+}
+
+/// The event an `ENTITY_RENAME` publishes.
+///
+/// Both names are names a read renders: the entity's earliest surviving
+/// mention before the write, and after it. A rename promotes a spelling to the
+/// entity's identity tag and demotes the displaced tag to an alias tag; it
+/// does not change which mention is earliest, so the two names differ only
+/// when the rename's own mention becomes the earliest surviving one — an
+/// entity that rendered unnamed, or one whose earlier mentions are gone.
+///
+/// The promoted spelling is not reported here. No read renders it as a
+/// canonical name, so a subscriber that treated it as one would display a name
+/// the engine never returns.
+///
+/// `None` on either side is an unnamed render, passed through as such.
+fn entity_renamed_event(
+    entity_id: EntityId,
+    rendered_before: Option<String>,
+    rendered_after: Option<String>,
+    old_moved_to_alias: bool,
+) -> EntityRenamedEvent {
+    EntityRenamedEvent {
+        entity_id: entity_id.to_bytes(),
+        old_canonical_name: rendered_before,
+        new_canonical_name: rendered_after,
+        old_moved_to_alias,
+    }
+}
+
+#[cfg(test)]
+mod rename_event_tests {
+    use super::entity_renamed_event;
+    use brain_core::EntityId;
+
+    /// The event's new name comes from the post-write snapshot, not from the
+    /// request: the promoted spelling never appears as a canonical name.
+    #[test]
+    fn the_rename_event_reports_the_rendered_name_not_the_promoted_spelling() {
+        let id = EntityId::from([3u8; 16]);
+        let promoted = "Alice Cooper";
+        // The earliest surviving mention still says "Alice", so that is what
+        // a read renders before and after the rename.
+        let rendered = "Alice";
+        let event = entity_renamed_event(id, Some(rendered.into()), Some(rendered.into()), true);
+        assert_eq!(event.entity_id, id.to_bytes());
+        assert_eq!(event.old_canonical_name.as_deref(), Some(rendered));
+        assert_eq!(
+            event.new_canonical_name.as_deref(),
+            Some(rendered),
+            "the event reports what a read renders, which the rename left alone",
+        );
+        assert_ne!(
+            event.new_canonical_name.as_deref(),
+            Some(promoted),
+            "the promoted spelling is not a canonical name: no read renders it",
+        );
+    }
+
+    /// When the rename's own mention becomes the earliest surviving one the
+    /// rendered name does move, and the event reports the move.
+    #[test]
+    fn a_rename_that_moves_the_rendered_name_reports_both_names() {
+        let id = EntityId::from([4u8; 16]);
+        // No earlier mention is readable, so the entity rendered unnamed.
+        let event = entity_renamed_event(id, None, Some("Alice Cooper".into()), true);
+        assert_eq!(
+            event.old_canonical_name, None,
+            "an unnamed render is reported absent, not as an empty name",
+        );
+        assert_eq!(
+            event.new_canonical_name.as_deref(),
+            Some("Alice Cooper"),
+            "the rename's mention is now the earliest surviving one, so a read \
+             renders it",
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -388,12 +583,10 @@ pub async fn handle_entity_merge(
     req: EntityMergeRequest,
     ctx: &OpsContext,
 ) -> Result<EntityMergeResponse, OpError> {
-    if req.reason.len() > 4096 {
-        return Err(OpError::InvalidRequest("reason exceeds 4 KiB".into()));
-    }
+    check_byte_len("reason", req.reason.len(), REASON_MESSAGE_MAX_BYTES)?;
     let survivor = EntityId::from(req.survivor);
     let merged = EntityId::from(req.merged);
-    let now = crate::txn::now_unix_nanos_pub();
+    let now = now_unix_nanos();
 
     // Tenant wall (early): the caller must own both endpoints. A foreign /
     // absent endpoint reads as NotFound before the write is built. The
@@ -405,7 +598,7 @@ pub async fn handle_entity_merge(
         });
     }
 
-    let real_writer = downcast_writer_pub(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_entity_merge_request(&req);
@@ -437,7 +630,7 @@ pub async fn handle_entity_merge(
             ..
         } => (*audit_id, *statements_rerouted, *relations_rerouted),
         other => {
-            return Err(OpError::Internal(format!(
+            return Err(OpError::PermanentFault(format!(
                 "unexpected phase ack for ENTITY_MERGE: {other:?}"
             )));
         }
@@ -474,7 +667,7 @@ pub async fn handle_entity_unmerge(
     ctx: &OpsContext,
 ) -> Result<EntityUnmergeResponse, OpError> {
     let merged = EntityId::from(req.merged_entity);
-    let now = crate::txn::now_unix_nanos_pub();
+    let now = now_unix_nanos();
 
     // Tenant wall (early): a foreign / absent id reads as NotFound before
     // the write is built. The apply-layer wall re-checks atomically.
@@ -485,7 +678,7 @@ pub async fn handle_entity_unmerge(
         });
     }
 
-    let real_writer = downcast_writer_pub(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_entity_unmerge_request(&req, merged);
@@ -505,7 +698,7 @@ pub async fn handle_entity_unmerge(
     let survivor = match ack.single_phase() {
         PhaseAck::EntitiesUnmerged { survivor, .. } => *survivor,
         other => {
-            return Err(OpError::Internal(format!(
+            return Err(OpError::PermanentFault(format!(
                 "unexpected phase ack for ENTITY_UNMERGE: {other:?}"
             )));
         }
@@ -538,13 +731,11 @@ pub async fn handle_entity_tombstone(
     req: EntityTombstoneRequest,
     ctx: &OpsContext,
 ) -> Result<EntityTombstoneResponse, OpError> {
-    if req.reason.len() > 4096 {
-        return Err(OpError::InvalidRequest("reason exceeds 4 KiB".into()));
-    }
+    check_byte_len("reason", req.reason.len(), REASON_MESSAGE_MAX_BYTES)?;
     let id = EntityId::from(req.entity_id);
-    let now = crate::txn::now_unix_nanos_pub();
+    let now = now_unix_nanos();
 
-    let real_writer = downcast_writer_pub(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_entity_tombstone_request(&req, id);
@@ -581,7 +772,7 @@ pub async fn handle_entity_tombstone(
             ..
         } => *tombstoned_at_unix_nanos,
         other => {
-            return Err(OpError::Internal(format!(
+            return Err(OpError::PermanentFault(format!(
                 "unexpected phase ack for ENTITY_TOMBSTONE: {other:?}"
             )));
         }
@@ -698,18 +889,10 @@ fn hash_entity_unmerge_request(_req: &EntityUnmergeRequest, merged: EntityId) ->
     *h.finalize().as_bytes()
 }
 
-/// Map [`WriterError`] onto [`OpError`] for the entity handlers. Mirrors
-/// the substrate link / forget mappers — Conflict surfaces as ExecError,
-/// internal failures pass through, and "not found" tagged internals
-/// project back to NotFound for the wire.
+/// Project a writer fault into the wire error taxonomy. The writer's own
+/// variants already carry the classification, so this forwards them intact.
 fn map_writer_err(err: WriterError) -> OpError {
-    match err {
-        WriterError::Internal(msg) if msg.contains("not found") => OpError::NotFound {
-            what: "entity",
-            detail: msg,
-        },
-        other => OpError::ExecError(brain_planner::ExecError::WriterFailed(other)),
-    }
+    OpError::ExecError(brain_planner::ExecError::WriterFailed(err))
 }
 
 // ---------------------------------------------------------------------------
@@ -750,13 +933,14 @@ pub async fn handle_entity_list(
     // costs one page — not the whole (scope, type) bucket re-scanned per
     // request. Ascending EntityId order matches the cursor's resume order.
     let page = {
-        let rtxn = ctx
-            .executor
-            .metadata
+        let store = ctx.executor.tenant_store()?;
+        let keys = store.entity_keys()?;
+        let rtxn = store
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         entity_list_by_type_page(
             &rtxn,
+            keys,
             scope,
             type_id,
             &filter,
@@ -812,28 +996,48 @@ pub async fn handle_entity_resolve(
             "candidate_name must be non-empty".into(),
         ));
     }
-    if req.candidate_name.len() > 256 {
-        return Err(OpError::InvalidRequest(
-            "candidate_name exceeds 256 bytes".into(),
-        ));
-    }
-    // No type hint → cross-type exact resolve across every declared
-    // entity type. This is the grounded-read default: a caller asking
-    // about "Alice" shouldn't have to know her entity type. One exact
-    // canonical-name hit → resolved; several distinct hits → ambiguous;
-    // none → not found. Typed fuzzy tiers (trigram/alias) need a specific
-    // type, so the no-hint path stays exact-only — precise and fast.
+    check_byte_len(
+        "candidate_name",
+        req.candidate_name.len(),
+        ENTITY_NAME_MAX_BYTES,
+    )?;
+    // No type hint → cross-type EXACT resolve across every declared entity
+    // type. This is the grounded-read default: a caller asking about "Alice"
+    // shouldn't have to know her entity type. One exact hit → resolved;
+    // several distinct hits → ambiguous; none → not found. The fuzzy tier
+    // (trigram) needs a specific type, so the no-hint path stays exact-only
+    // — precise and fast.
+    //
+    // Aliases count as exact. An alias is a declared alternate name, so
+    // matching one is the same kind of statement as matching a canonical
+    // name, and the reason a caller is spared the type applies to both: the
+    // name they know a thing by may well be the alias. Canonical is tried
+    // first and wins outright, so an entity whose CANONICAL name is the cue
+    // is never shadowed by another entity that merely lists it as an alias.
     let scope =
         brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
     if req.entity_type_hint == 0 {
-        let rtxn = ctx
-            .executor
-            .metadata
+        let store = ctx.executor.tenant_store()?;
+        let keys = store.entity_keys()?;
+        let rtxn = store
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let ids =
-            brain_metadata::entity_resolve_canonical_all_types(&rtxn, scope, &req.candidate_name)
-                .map_err(OpError::from)?;
+        let mut ids = brain_metadata::entity_resolve_canonical_all_types(
+            &rtxn,
+            keys,
+            scope,
+            &req.candidate_name,
+        )
+        .map_err(OpError::from)?;
+        if ids.is_empty() {
+            ids = brain_metadata::entity_resolve_alias_all_types(
+                &rtxn,
+                keys,
+                scope,
+                &req.candidate_name,
+            )
+            .map_err(OpError::from)?;
+        }
         drop(rtxn);
         return Ok(match ids.as_slice() {
             [id] => EntityResolveResponse {
@@ -865,14 +1069,16 @@ pub async fn handle_entity_resolve(
     let type_id = EntityTypeId(req.entity_type_hint);
     let candidate_norm = brain_metadata::entity::ops::normalize_name(&req.candidate_name);
 
-    let rtxn = ctx
-        .executor
-        .metadata
+    let store = ctx.executor.tenant_store()?;
+    let keys = store.entity_keys()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
-    // Tier 1: exact canonical_name match.
-    if let Some(eid) = entity_lookup_by_canonical_name(&rtxn, scope, type_id, &req.candidate_name)
+    // Tier 1: exact identity-tag match — the keyed digest of
+    // `(type, normalised name)`, which is where the uniqueness constraint
+    // lives now that the row carries no name.
+    if let Some(eid) = entity_lookup_by_name_tag(&rtxn, keys, scope, type_id, &req.candidate_name)
         .map_err(OpError::from)?
     {
         return Ok(EntityResolveResponse {
@@ -886,7 +1092,7 @@ pub async fn handle_entity_resolve(
     }
 
     // Tier 1b: alias match.
-    let alias_hits = entity_lookup_by_alias(&rtxn, scope, type_id, &req.candidate_name)
+    let alias_hits = entity_lookup_by_alias(&rtxn, keys, scope, type_id, &req.candidate_name)
         .map_err(OpError::from)?;
     if alias_hits.len() == 1 {
         return Ok(EntityResolveResponse {
@@ -906,9 +1112,8 @@ pub async fn handle_entity_resolve(
 
     let mut scored: Vec<(EntityId, f32)> = Vec::new();
     for cand_id in trigram_candidates {
-        if let Some(cand_entity) = entity_get(&rtxn, cand_id).map_err(OpError::from)? {
-            let cand_trigrams =
-                trigrams_of_components(&cand_entity.canonical_name, &cand_entity.aliases);
+        if let Some(cand_entity) = entity_get(&rtxn, keys, cand_id).map_err(OpError::from)? {
+            let cand_trigrams = trigrams_of_entity(&cand_entity);
             let score = jaccard(&candidate_trigrams, &cand_trigrams);
             if score >= 0.85 {
                 scored.push((cand_id, score));
@@ -982,21 +1187,19 @@ async fn create_fallback_entity(
     ctx: &OpsContext,
     req: &EntityResolveRequest,
 ) -> Result<EntityId, OpError> {
-    let now = crate::txn::now_unix_nanos_pub();
+    let now = now_unix_nanos();
     let id = EntityId::new();
     let entity_type = EntityTypeId(req.entity_type_hint);
-    let normalized = normalize_name(&req.candidate_name);
 
-    let real_writer = downcast_writer_pub(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let phase = Phase::UpsertEntity {
         id,
         ty: entity_type,
-        session: brain_core::SessionId::from(0u64),
+        subject: mention_subject(ctx)?,
+        session: brain_core::SessionId::DEFAULT,
         canonical: req.candidate_name.clone(),
-        normalized,
-        aliases: Vec::new(),
         attributes: EntityAttributes::from(Vec::new()),
         created_at_unix_nanos: now,
     };
@@ -1007,10 +1210,10 @@ async fn create_fallback_entity(
         PhaseAck::UpsertedEntity(eid) => {
             let eid = *eid;
             // Index the fresh entity so an immediate tier-3 re-resolve finds it.
-            index_entity_embedding(ctx, eid, &req.candidate_name);
+            index_entity_embedding(ctx, eid, &req.candidate_name).await;
             Ok(eid)
         }
-        other => Err(OpError::Internal(format!(
+        other => Err(OpError::PermanentFault(format!(
             "unexpected phase ack for resolver create-fallback: {other:?}"
         ))),
     }
@@ -1023,11 +1226,16 @@ async fn create_fallback_entity(
 /// vector is the name embedding, matching the rebuild path. A missing index
 /// (tests) or an embed error is a no-op — the entity is already durable, just
 /// tier-3-unreachable until a rebuild.
-fn index_entity_embedding(ctx: &OpsContext, entity_id: EntityId, canonical_name: &str) {
+async fn index_entity_embedding(ctx: &OpsContext, entity_id: EntityId, canonical_name: &str) {
     let Some(index) = ctx.entity_vector_index.as_ref() else {
         return;
     };
-    match ctx.executor.embedder.embed(canonical_name) {
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    match crate::embedding::embed_reactor_safe(&embedder, canonical_name).await {
         Ok(vector) => index.insert(entity_id, &vector),
         Err(e) => tracing::warn!(
             target: "brain_ops::write_trace",
@@ -1054,10 +1262,13 @@ async fn resolve_via_embedding(
     } else {
         format!("{} {}", req.candidate_name, ctx_snippet)
     };
-    let vector = ctx
-        .executor
-        .embedder
-        .embed(&to_embed)
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    let vector = crate::embedding::embed_reactor_safe(&embedder, &to_embed)
+        .await
         .map_err(|e| OpError::Internal(format!("resolver embed: {e}")))?;
 
     // The per-shard entity HNSW mixes every tenant's entities and types, so a
@@ -1073,9 +1284,9 @@ async fn resolve_via_embedding(
     let type_hint = req.entity_type_hint; // 0 == no hint (accept any type)
     let candidate_norm = normalize_name(&req.candidate_name);
     let candidate_trigrams = extract_trigrams(&candidate_norm);
-    let rtxn = ctx
-        .executor
-        .metadata
+    let store = ctx.executor.tenant_store()?;
+    let keys = store.entity_keys()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("resolver read_txn: {e}")))?;
     let mut in_band: Vec<(EntityId, f32)> = Vec::with_capacity(EMBEDDING_TOP_K);
@@ -1094,11 +1305,10 @@ async fn resolve_via_embedding(
         // Lexical corroboration: a raw-embedding hit alone aliases unrelated
         // short names, so require the candidate to also share trigrams with the
         // matched entity's surface forms. Missing row → fail-closed (drop).
-        let Some(cand_entity) = entity_get(&rtxn, id).map_err(OpError::from)? else {
+        let Some(cand_entity) = entity_get(&rtxn, keys, id).map_err(OpError::from)? else {
             continue;
         };
-        let cand_trigrams =
-            trigrams_of_components(&cand_entity.canonical_name, &cand_entity.aliases);
+        let cand_trigrams = trigrams_of_entity(&cand_entity);
         if jaccard(&candidate_trigrams, &cand_trigrams) < EMBEDDING_LEXICAL_CORROBORATION {
             continue;
         }
@@ -1161,9 +1371,106 @@ fn entity_to_view(e: &Entity) -> EntityView {
 // Entity error classification lives in `OpError`'s `From<EntityOpError>`
 // impl (crate::error) — handlers use `OpError::from`.
 
-// `emit_graph_event` + `wal_kind_for_event` moved to
-// `crate::handlers::events`. Re-exported so other typed-graph handler
-// modules that still import via `crate::handlers::entity::emit_graph_event`
-// keep compiling; once those imports flip to the new path the
-// re-export can drop too.
-pub(crate) use crate::handlers::events::emit_graph_event;
+// ---------------------------------------------------------------------------
+// Entity type introspection
+// ---------------------------------------------------------------------------
+
+/// `ENTITY_TYPE_LIST` — the types the caller can use, with their ids.
+///
+/// Every other entity op takes `entity_type_id`, and until this op nothing
+/// reported it: a schema document names its types without ids, and a type
+/// the extractor coined appears in no document. A caller who read
+/// `acme:Device` off a recalled memory could not turn that name into the
+/// number `ENTITY_CREATE` and `ENTITY_LIST` require.
+pub async fn handle_entity_type_list(
+    _req: EntityTypeListRequest,
+    caller: &RequestCaller,
+    ctx: &OpsContext,
+) -> Result<EntityTypeListResponseFrame, OpError> {
+    let rtxn = ctx
+        .executor
+        .tenant_store()?
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+
+    let namespace_id =
+        brain_metadata::namespace::namespace_lookup_by_name(&rtxn, &caller.namespace)
+            .map_err(|e| OpError::Internal(format!("namespace lookup: {e}")))?
+            .map_or(brain_core::NamespaceId::SYSTEM.raw(), |n| n.raw());
+
+    let scope =
+        brain_metadata::TypeScope::space(namespace_id, ctx.executor.caller_space.0.into_bytes());
+    let rows = brain_metadata::entity_type_list_scoped(&rtxn, scope)
+        .map_err(|e| OpError::Internal(format!("entity_type_list: {e}")))?;
+
+    // Declared means "named by the active schema document", which is the
+    // only thing that distinguishes a type an operator can promote or drop
+    // from one a single sentence produced. An empty attribute blob does not
+    // say it: a declared type with no attributes has one too.
+    let declared =
+        brain_metadata::declared_entity_type_names(&rtxn, &caller.namespace).unwrap_or_default();
+
+    let mut qnames = brain_metadata::EntityTypeQnames::new();
+    let items: Vec<EntityTypeListItem> = rows
+        .into_iter()
+        .map(|r| EntityTypeListItem {
+            type_qname: qnames.resolve(&rtxn, r.entity_type_id),
+            declared: declared.contains(&r.name),
+            entity_type_id: r.entity_type_id,
+            created_at_unix_nanos: r.created_at_unix_nanos,
+        })
+        .collect();
+    let total = items.len() as u32;
+    Ok(EntityTypeListResponseFrame { items, total })
+}
+
+#[cfg(test)]
+mod validate_entity_tests {
+    use super::{check_entity_aliases, check_entity_name, ENTITY_NAME_MAX_BYTES};
+    use crate::error::OpError;
+
+    /// A name at the cap is accepted; one byte past it is refused as a
+    /// client-actionable error. The bound matches the one `ENTITY_RESOLVE`
+    /// already enforces on `candidate_name`, so every stored name stays
+    /// resolvable by name.
+    #[test]
+    fn canonical_name_cap_is_enforced_at_the_boundary() {
+        let at_cap = "x".repeat(ENTITY_NAME_MAX_BYTES);
+        assert!(check_entity_name("canonical_name", &at_cap).is_ok());
+
+        let over = "x".repeat(ENTITY_NAME_MAX_BYTES + 1);
+        let err = check_entity_name("canonical_name", &over).expect_err("over-cap name must fail");
+        let OpError::InvalidField { field, .. } = err else {
+            panic!("an over-cap name must name the offending field");
+        };
+        assert_eq!(field, "canonical_name");
+    }
+
+    /// An empty or whitespace-only name is refused before the length check.
+    #[test]
+    fn blank_canonical_name_is_refused() {
+        assert!(matches!(
+            check_entity_name("canonical_name", "   "),
+            Err(OpError::InvalidRequest(_))
+        ));
+    }
+
+    /// The count cap and the per-string cap are independent: a short alias
+    /// list whose entries are oversized is still refused, which is what
+    /// bounds the alias set rather than only its length.
+    #[test]
+    fn oversize_alias_string_is_refused_within_the_count_cap() {
+        let aliases = vec!["x".repeat(ENTITY_NAME_MAX_BYTES + 1)];
+        let err = check_entity_aliases(&aliases).expect_err("over-cap alias must be refused");
+        let OpError::InvalidField { field, .. } = err else {
+            panic!("an over-cap alias must name the offending field");
+        };
+        assert_eq!(field, "alias");
+    }
+
+    #[test]
+    fn aliases_at_both_caps_are_accepted() {
+        let aliases = vec!["x".repeat(ENTITY_NAME_MAX_BYTES); super::MAX_ENTITY_ALIASES];
+        assert!(check_entity_aliases(&aliases).is_ok());
+    }
+}

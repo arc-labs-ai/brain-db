@@ -64,24 +64,7 @@
       },
       "confidence": 0.55,
       "evidence": {
-        "Overflow": [
-          148,
-          148,
-          148,
-          148,
-          148,
-          148,
-          148,
-          148,
-          148,
-          148,
-          148,
-          148,
-          148,
-          148,
-          148,
-          148
-        ]
+        "Inline": []
       },
       "extractor_id": 5,
       "extracted_at_unix_nanos": 1767139200000000000,
@@ -148,7 +131,8 @@
       "tombstoned_at_unix_nanos": 1767229200000000000,
       "tombstone_reason": 3,
       "flags": 1,
-      "is_stateful": true
+      "is_stateful": true,
+      "state": 1
     },
     {
       "statement_id": [
@@ -333,7 +317,8 @@
       "tombstoned_at_unix_nanos": 0,
       "tombstone_reason": 0,
       "flags": 2,
-      "is_stateful": false
+      "is_stateful": false,
+      "state": 2
     },
     {
       "statement_id": [
@@ -502,7 +487,8 @@
       "tombstoned_at_unix_nanos": 0,
       "tombstone_reason": 0,
       "flags": 0,
-      "is_stateful": true
+      "is_stateful": true,
+      "state": 0
     }
   ],
   "chain_root": [

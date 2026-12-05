@@ -1,11 +1,9 @@
 //! Admin memory-restore handler — the acked production trigger for the
 //! FORGET soft-cascade revert.
 //!
-//! This is *not* a wire op. The `AdminRestore` opcode stays permanently
-//! rejected on the wire (admin lives on the HTTP plane); the admin HTTP
-//! listener drives `POST /v1/memories/{id}/restore` through each shard's
-//! message loop, which calls [`handle_admin_restore`] on the shard
-//! executor.
+//! The admin HTTP listener drives `POST /v1/memories/{id}/restore`
+//! through each shard's message loop, which calls [`handle_admin_restore`]
+//! on the shard executor.
 //!
 //! The revert has two halves. This handler un-tombstones the *memory row*
 //! itself through the unified writer (a WAL-durable [`Phase::RestoreMemory`]),
@@ -22,10 +20,11 @@
 //!   no longer reversible.
 
 use brain_core::MemoryId;
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::handlers::link::downcast_writer_pub;
+use crate::handlers::writer_handle::real_writer_handle;
 use crate::write::{Phase, PhaseAck, Write, WriteId};
 
 /// What [`handle_admin_restore`] resolved the request to. The HTTP layer
@@ -64,19 +63,30 @@ pub async fn handle_admin_restore(
 
     // Peek the memory row + resolve the owning namespace in one read txn.
     let (space_id, namespace_id, is_hard, is_active, tombstoned_at) = {
-        let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-
-        // Resolve the caller-named namespace. A namespace that was never
+        // Resolve the caller-named namespace against the shard-level registry,
+        // which is the only store that holds one: a namespace that was never
         // interned owns no memories — read as NotFound (no tenant leak).
-        let resolved_ns = brain_metadata::namespace::namespace_lookup_by_name(&rtxn, namespace)
-            .map_err(|e| {
+        let resolved_ns = {
+            let registry = ctx.executor.stores.shared().read_txn().map_err(|e| {
                 OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
             })?;
+            brain_metadata::namespace::namespace_lookup_by_name(&registry, namespace).map_err(
+                |e| OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string())),
+            )?
+        };
         let Some(resolved_ns) = resolved_ns else {
             return Ok(AdminRestoreOutcome::NotFound);
         };
+
+        // The row belongs to the namespace the caller NAMED, which on this
+        // admin path is not the caller's own: an operator restores on behalf
+        // of a tenant, so `caller_namespace` is the operator's. Reading the
+        // caller's store would find no row and answer `not_found` for every
+        // memory there is.
+        let owner_store = ctx.executor.stores.get(resolved_ns)?;
+        let rtxn = owner_store.read_txn().map_err(|e| {
+            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
+        })?;
 
         let t = rtxn.open_table(MEMORIES_TABLE).map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
@@ -122,16 +132,20 @@ pub async fn handle_admin_restore(
 
     // Submit the WAL-durable un-tombstone. The writer's post-commit
     // fan-out enqueues the revert cascade for the dependent graph rows.
-    let real_writer = downcast_writer_pub(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let phase = Phase::RestoreMemory {
         id: memory_id,
         at_unix_nanos: now_unix_nanos,
     };
     let write = Write::single(WriteId::new(), space_id, phase).with_namespace(namespace_id);
+    // Hold the fence from submit through the ack to exclude cleanup during the RESTORE commit.
+    let fence = ctx.hype_cleanup().restore_fence().await;
     let ack = real_writer
         .submit(write)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
+
+    drop(fence);
 
     match ack.single_phase() {
         PhaseAck::MemoryRestored {
@@ -139,7 +153,7 @@ pub async fn handle_admin_restore(
             ..
         } => Ok(AdminRestoreOutcome::AlreadyActive),
         PhaseAck::MemoryRestored { .. } => Ok(AdminRestoreOutcome::Restored),
-        other => Err(OpError::Internal(format!(
+        other => Err(OpError::PermanentFault(format!(
             "restore returned unexpected phase ack: {other:?}"
         ))),
     }

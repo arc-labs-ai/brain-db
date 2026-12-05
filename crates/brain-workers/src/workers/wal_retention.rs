@@ -3,21 +3,10 @@
 //! Deletes WAL segments whose entire LSN range is covered by the
 //! latest checkpoint, minus a configurable retention buffer.
 //!
-//! ## v1 deviations (documented)
-//!
-//! brain-storage already ships the WAL substrate (segments, group
-//! commit, checkpoint writer), but:
-//! - There's no public `Wal::list_segments` / `delete_segment` API.
-//! - brain-ops's `RealWriterHandle` doesn't hold a `Wal` instance yet.
-//!
-//! Both are wired later. v1 therefore exposes:
-//! - A pure [`decide_deletions`] function that matches.
-//! - A pluggable [`WalRetentionSource`] trait where the real WAL is
-//!   wired in.
-//! - A [`DisabledWalRetentionSource`] default that makes the worker
-//!   a no-op until the source is replaced.
-//!
-//! Same shape as the HNSW maintenance worker.
+//! The keep-point is the metadata sink's durable point, which the shard's
+//! checkpoint advances. A segment is retired only once every record in it is
+//! recoverable without the log. [`DisabledWalRetentionSource`] remains the
+//! default until a shard plugs its source in.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -206,9 +195,10 @@ async fn do_retention_cycle(
     ctx: &WorkerContext,
 ) -> Result<usize, WorkerError> {
     let cfg = worker.config.clone();
-    if cfg.batch_size == 0 {
+    if cfg.batch_size == 0 || ctx.is_shutdown() {
         return Ok(0);
     }
+    let cycle_started = Instant::now();
 
     // 1. Latest checkpoint.
     let checkpoint = match worker.source.current_checkpoint().await {
@@ -222,7 +212,10 @@ async fn do_retention_cycle(
     };
 
     // 2. Segment list.
-    let segments = match worker.source.list_segments().await {
+    let Some(listed) = ctx.until_shutdown(worker.source.list_segments()).await else {
+        return Ok(0);
+    };
+    let segments = match listed {
         Ok(s) => s,
         Err(WalRetentionSourceError::Disabled) | Err(WalRetentionSourceError::Rejected(_)) => {
             return Ok(0);
@@ -231,6 +224,9 @@ async fn do_retention_cycle(
             return Err(WorkerError::Ops(format!("wal list: {e}")));
         }
     };
+    if ctx.is_shutdown() {
+        return Ok(0);
+    }
 
     // 3. Decide.
     let candidates = decide_deletions(&segments, checkpoint, worker.retention_extra_lsns);
@@ -238,11 +234,16 @@ async fn do_retention_cycle(
         return Ok(0);
     }
 
-    // 4. Delete, bounded by batch_size + max_runtime + shutdown.
-    let started = Instant::now();
+    // 4. Retire the oldest segments first, bounded by batch_size +
+    //    max_runtime + shutdown. `candidates` is in ascending segment order,
+    //    so stopping early always leaves a contiguous run of segments: the
+    //    log refuses to open across a gap in the segment sequence, so a
+    //    segment that cannot be retired ends the cycle and every later
+    //    candidate stays until the next one.
+    let delete_started = Instant::now();
     let mut deleted = 0usize;
     for id in candidates.into_iter().take(cfg.batch_size) {
-        if started.elapsed() >= cfg.max_runtime {
+        if delete_started.elapsed() >= cfg.max_runtime {
             break;
         }
         if ctx.is_shutdown() {
@@ -250,10 +251,7 @@ async fn do_retention_cycle(
         }
         match worker.source.delete_segment(id).await {
             Ok(()) => deleted += 1,
-            Err(WalRetentionSourceError::Rejected(_)) => {
-                // — safety check denied; try again next cycle.
-                continue;
-            }
+            Err(WalRetentionSourceError::Rejected(_)) => break,
             Err(WalRetentionSourceError::Disabled) => break,
             Err(WalRetentionSourceError::Failed(e)) => {
                 return Err(WorkerError::Ops(format!("wal delete: {e}")));
@@ -265,7 +263,7 @@ async fn do_retention_cycle(
     trace!(
         deleted,
         durable_lsn = checkpoint.durable_lsn,
-        cycle_ms = started.elapsed().as_millis() as u64,
+        cycle_ms = cycle_started.elapsed().as_millis() as u64,
         "wal retention cycle"
     );
     Ok(deleted)

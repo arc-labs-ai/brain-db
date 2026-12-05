@@ -1,42 +1,53 @@
-//! redb table definitions and value types, one module per table.
+//! redb table definitions and value types, one module per domain.
 //!
-//! The catalog is 13 domain tables plus one internal `__schema_meta`
-//! from [`crate::storage_version`].
+//! Most of the catalog shares the main metadata database, alongside the
+//! internal `__schema_meta` row from [`crate::storage_version`].
+//! `api_keys` / `api_keys_by_space`, `llm_credentials`, the LLM response
+//! cache and the RETRIEVAL AIDS ([`crate::aids`]) each live in their own
+//! redb file. The aids are the one of those four that left this file rather
+//! than starting outside it: they are a cache (§4a), and §2 puts them in
+//! `aids.cache` so a snapshot of the row store carries no plaintext
+//! vector.
 
 pub mod api_keys;
 pub mod audit;
 pub mod checkpoint;
 pub mod contradiction;
+pub mod counter_reconcile_cursor;
 pub mod edge;
 pub mod entity;
+pub mod entity_mention;
 pub mod entity_type;
 pub mod extraction_queue;
 pub mod extractor;
 pub mod extractor_audit;
 pub mod fingerprint;
 pub mod forget_undo;
-pub mod hype;
+pub mod id_cursor;
 pub mod idempotency;
 pub mod kind;
+pub mod llm_credential;
+pub mod llm_spend;
 pub mod memory;
 pub mod memory_artifacts;
-pub mod memory_vector;
+pub mod memory_payload;
 pub mod merge;
 pub mod merge_review_queue;
-pub mod model_fingerprint;
 pub mod namespace;
 pub mod next_lsn;
 pub mod predicate;
 pub mod relation;
 pub mod relation_type;
+pub mod residency;
 pub mod schema_version;
 pub mod scope;
 pub mod session;
+pub mod shard_model;
 pub mod slot_version;
 pub mod space;
 pub mod statement;
-pub mod statement_question;
 pub mod text;
+pub mod vector_pointer;
 pub mod worker_checkpoints;
 
 /// Boilerplate `redb::Value` impl for an rkyv-archived struct.
@@ -89,14 +100,33 @@ macro_rules! impl_redb_rkyv_value {
     };
 }
 
-/// Open every main-metadata-DB table inside `wtxn` so redb materializes
-/// them. After this returns, every read path can call `open_table(T)`
-/// without a `TableDoesNotExist` fallback — the contract enforced by
+/// Open the main-metadata-DB tables listed below inside `wtxn` so redb
+/// materializes them. After this returns, a read path may call
+/// `open_table(T)` on any of them without a `TableDoesNotExist`
+/// fallback — the contract enforced by
 /// [`crate::storage_version::open_or_init_schema`].
 ///
-/// Tables that live in their own redb files (api_keys, llm_cache)
-/// self-init inside their own `open()` constructors and are NOT listed
-/// here.
+/// Not every table in the main database is listed. `entity_types_by_scope`,
+/// `memory_artifacts`, `predicate_review_queue`, `space_residency` and
+/// `resident_budget` are created by their first write, so every
+/// read-transaction reader of one keeps a `TableDoesNotExist` arm and reads an
+/// absent table as an empty one. `arena_slot_cursor_witness` is created by its
+/// first write too and needs no arm: the only thing that opens it is the write
+/// transaction reserving a run of arena slots, which creates it.
+///
+/// The `hype_*` tables and `statement_question_vectors` are not in this
+/// database. They are retrieval aids and live in `aids.cache`
+/// ([`crate::aids`]), whose `tables::materialize` creates all three on every
+/// open — both through `AidsCache::open` and through
+/// `open_at_current_format` — so a cold cache reads them empty rather than
+/// absent.
+///
+/// Memory embeddings have no row table to materialize. Their frame pointers are
+/// materialized here, and vector bytes live in the owning space's segments.
+///
+/// Tables that live in their own redb files — api_keys, llm_credentials,
+/// llm_cache, erasure_receipts and the aid cache above — self-init inside
+/// their own `open()` constructors and are NOT listed here.
 pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::redb::TableError> {
     use audit::{
         ENTITY_RESOLUTION_AUDIT_TABLE, EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE,
@@ -104,45 +134,62 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     };
     use checkpoint::CHECKPOINTS_TABLE;
     use contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
+    use counter_reconcile_cursor::COUNTER_RECONCILE_CURSOR_TABLE;
     use edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
     use entity::{
-        ENTITIES_TABLE, ENTITY_ALIASES_TABLE, ENTITY_BY_CANONICAL_NAME_TABLE, ENTITY_BY_TYPE_TABLE,
-        ENTITY_MENTIONS_TABLE, ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
+        ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
+        ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
+    };
+    use entity_mention::{
+        ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
+        RELATIONS_BY_SUBJECT_TABLE,
     };
     use entity_type::ENTITY_TYPES_TABLE;
     use extraction_queue::EXTRACTION_QUEUE_TABLE;
-    use extractor::{EXTRACTORS_BY_QNAME_TABLE, EXTRACTORS_TABLE};
+    use extractor::{EXTRACTORS_BY_SCOPE_TABLE, EXTRACTORS_TABLE, EXTRACTOR_ID_HIGH_WATER_TABLE};
     use extractor_audit::EXTRACTOR_PIPELINE_AUDIT_TABLE;
-    use fingerprint::FINGERPRINTS_TABLE;
+    use fingerprint::{DEDUP_MAC_KEYS_TABLE, FINGERPRINTS_TABLE};
     use forget_undo::FORGET_UNDO_LOG_TABLE;
+    use id_cursor::{
+        ARENA_SLOT_CURSOR_TABLE, ENTITY_TYPE_ID_CURSOR_TABLE, KIND_BYTE_CURSOR_TABLE,
+        NAMESPACE_ID_CURSOR_TABLE,
+    };
     use idempotency::IDEMPOTENCY_TABLE;
     use kind::{KINDS_BY_BYTE_TABLE, KINDS_TABLE};
-    use memory::{MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE};
+    use llm_spend::LLM_SPEND_TABLE;
+    use memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE};
     use merge::{ENTITY_MERGE_AUDIT_OVERFLOW, MERGE_LOG_TABLE};
     use merge_review_queue::{MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE};
-    use model_fingerprint::MODEL_FINGERPRINTS_TABLE;
     use namespace::{NAMESPACES_TABLE, NAMESPACE_BY_NAME_TABLE};
     use next_lsn::NEXT_LSN_TABLE;
-    use predicate::{PREDICATES_BY_QNAME_TABLE, PREDICATES_TABLE, PREDICATE_EMBEDDINGS_TABLE};
+    use predicate::{
+        PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_EMBEDDINGS_TABLE,
+        PREDICATE_ID_HIGH_WATER_TABLE,
+    };
     use relation::{
         RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE, RELATION_TYPE_EMBEDDINGS_TABLE,
     };
-    use relation_type::{RELATION_TYPES_BY_QNAME_TABLE, RELATION_TYPES_TABLE};
+    use relation_type::{
+        RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE, RELATION_TYPE_ID_HIGH_WATER_TABLE,
+    };
     use schema_version::{SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE};
     use session::{SESSIONS_TABLE, SESSION_BY_SCOPE_TABLE};
     use slot_version::SLOT_VERSIONS_TABLE;
     use space::SPACES_TABLE;
     use statement::{
-        EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
-        STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
-        STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
-        STATEMENTS_TABLE, STATEMENT_CHAIN_TABLE, STATEMENT_EMBED_QUEUE_TABLE,
+        EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVENT_TIME_TABLE,
+        STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+        STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
+        STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE,
+        STATEMENT_CHAIN_TABLE, STATEMENT_EMBED_QUEUE_TABLE,
     };
-    use statement_question::STATEMENT_QUESTION_VECTORS_TABLE;
     use text::TEXTS_TABLE;
+    use vector_pointer::MEMORY_VECTOR_POINTERS_TABLE;
     use worker_checkpoints::WORKER_CHECKPOINTS_TABLE;
 
     let _ = wtxn.open_table(SPACES_TABLE)?;
+    let _ = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
+    vector_pointer::materialize_vector_placement_tables(wtxn)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_BY_MEMORY_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE)?;
@@ -155,64 +202,80 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(EDGES_TABLE)?;
     let _ = wtxn.open_table(EDGES_REVERSE_TABLE)?;
     let _ = wtxn.open_table(ENTITY_TYPES_TABLE)?;
+    let _ = wtxn.open_table(ENTITY_TYPE_ID_CURSOR_TABLE)?;
     let _ = wtxn.open_table(ENTITIES_TABLE)?;
-    let _ = wtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE)?;
-    let _ = wtxn.open_table(ENTITY_ALIASES_TABLE)?;
-    let _ = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
+    let _ = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
+    let _ = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+    let _ = wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?;
+    let _ = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+    let _ = wtxn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
+    let _ = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
     let _ = wtxn.open_table(ENTITY_VECTORS_TABLE)?;
     let _ = wtxn.open_table(EXTRACTION_QUEUE_TABLE)?;
     let _ = wtxn.open_table(EXTRACTORS_TABLE)?;
-    let _ = wtxn.open_table(EXTRACTORS_BY_QNAME_TABLE)?;
+    let _ = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
+    let _ = wtxn.open_table(EXTRACTOR_ID_HIGH_WATER_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)?;
     let _ = wtxn.open_table(FINGERPRINTS_TABLE)?;
+    let _ = wtxn.open_table(DEDUP_MAC_KEYS_TABLE)?;
     let _ = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
     let _ = wtxn.open_table(IDEMPOTENCY_TABLE)?;
-    let _ = wtxn.open_table(KINDS_TABLE)?;
+    let _ = wtxn.open_table(crate::legal_hold::LEGAL_HOLDS_TABLE)?;
+    let _ = wtxn.open_table(ARENA_SLOT_CURSOR_TABLE)?;
+    let _ = wtxn.open_table(KIND_BYTE_CURSOR_TABLE)?;
     let _ = wtxn.open_table(KINDS_BY_BYTE_TABLE)?;
+    let _ = wtxn.open_table(KINDS_TABLE)?;
+    let _ = wtxn.open_table(LLM_SPEND_TABLE)?;
     let _ = wtxn.open_table(MEMORIES_TABLE)?;
     let _ = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
+    let _ = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
     let _ = wtxn.open_table(MERGE_LOG_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MERGE_AUDIT_OVERFLOW)?;
     let _ = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
     let _ = wtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE)?;
-    let _ = wtxn.open_table(MODEL_FINGERPRINTS_TABLE)?;
-    let _ = wtxn.open_table(NAMESPACES_TABLE)?;
     let _ = wtxn.open_table(NAMESPACE_BY_NAME_TABLE)?;
+    let _ = wtxn.open_table(NAMESPACE_ID_CURSOR_TABLE)?;
+    let _ = wtxn.open_table(NAMESPACES_TABLE)?;
     let _ = wtxn.open_table(NEXT_LSN_TABLE)?;
     let _ = wtxn.open_table(PREDICATES_TABLE)?;
-    let _ = wtxn.open_table(PREDICATES_BY_QNAME_TABLE)?;
+    let _ = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
     let _ = wtxn.open_table(PREDICATE_EMBEDDINGS_TABLE)?;
+    let _ = wtxn.open_table(PREDICATE_ID_HIGH_WATER_TABLE)?;
     let _ = wtxn.open_table(RELATION_METADATA_TABLE)?;
     let _ = wtxn.open_table(RELATION_BY_EVIDENCE_TABLE)?;
     let _ = wtxn.open_table(RELATION_TYPES_TABLE)?;
-    let _ = wtxn.open_table(RELATION_TYPES_BY_QNAME_TABLE)?;
+    let _ = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
     let _ = wtxn.open_table(RELATION_TYPE_EMBEDDINGS_TABLE)?;
+    let _ = wtxn.open_table(RELATION_TYPE_ID_HIGH_WATER_TABLE)?;
     let _ = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
     let _ = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
     let _ = wtxn.open_table(SLOT_VERSIONS_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
+    let _ = wtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_PREDICATE_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_EVENT_TIME_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
+    let _ = wtxn.open_table(statement::STATEMENTS_BY_SESSION_TABLE)?;
+    let _ = wtxn.open_table(relation::RELATIONS_BY_SESSION_TABLE)?;
     let _ = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
     let _ = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
     let _ = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)?;
-    let _ = wtxn.open_table(STATEMENT_QUESTION_VECTORS_TABLE)?;
     let _ = wtxn.open_table(TEXTS_TABLE)?;
     let _ = wtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
+    let _ = wtxn.open_table(COUNTER_RECONCILE_CURSOR_TABLE)?;
     Ok(())
 }
 
 #[cfg(all(test, not(miri)))]
 pub(crate) fn fresh_db(dir: &tempfile::TempDir) -> redb::Database {
     let db = redb::Database::create(dir.path().join("test.redb")).expect("create redb");
-    // Materialize every table once on creation so read-only tests
+    // Materialize the listed tables once on creation so read-only tests
     // (counting rows on empty tables, missing-key lookups, etc.)
     // don't trip TableDoesNotExist. Re-opening an existing table is a
     // no-op, so this stays idempotent across repeated calls.

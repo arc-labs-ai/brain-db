@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)]
 //! End-to-end test for the FORGET cascade trigger.
 //!
 //! Verifies that `Phase::Tombstone(Memory)` submitted through the
@@ -6,18 +5,18 @@
 //! worker's drive_one_batch consumes it and rewrites every statement
 //! whose `evidence_inline` cited the forgotten memory.
 
+use brain_metadata::DeclScope;
+use redb::ReadableTable;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use brain_core::{
     Entity, EntityType, EvidenceEntry, EvidenceRef, PredicateId, Statement, StatementId,
     StatementKind, StatementObject, StatementValue, SubjectRef,
 };
-use brain_core::{
-    EntityId, ExtractorId, MemoryId, MemoryKind, NodeRef, Salience, SessionId, SpaceId,
-};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_core::{EntityId, ExtractorId, MemoryId, MemoryKind, NodeRef, Salience, SessionId};
+use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::{statement_create, statements_citing_memory};
 use brain_metadata::tables::statement::STATEMENTS_TABLE;
@@ -27,7 +26,7 @@ use brain_ops::{
     ForgetCascadeJob, ForgetCascadeMetrics, Phase, RealWriterHandle, TombstoneTarget, Write,
     WriteId,
 };
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_planner::{SharedMetadataDb, WriterHandle};
 use brain_workers::workers::forget_cascade::ForgetCascadeWorker;
 use brain_workers::WorkerContext;
 use smallvec::SmallVec;
@@ -38,11 +37,20 @@ const NOW: u64 = 1_700_000_000_000_000_000;
 
 struct MockDispatcher;
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0f32; VECTOR_DIM])
+    fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0f32; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xCD; 16]
@@ -59,10 +67,8 @@ struct Fixture {
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let mut writer_raw = RealWriterHandle::new(metadata.clone(), hnsw_writer);
+    let parts = brain_workers::test_support::shard_parts(tempdir.path());
+    let mut writer_raw = RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer);
 
     let (tx, rx) = flume::unbounded::<ForgetCascadeJob>();
     writer_raw.set_forget_cascade_sender(tx);
@@ -72,13 +78,17 @@ fn build_fixture() -> Fixture {
 
     let worker = ForgetCascadeWorker::new(rx).with_metrics(metrics);
 
-    let executor = ExecutorContext::new(
+    // The writer and the executor over the one resolver.
+    let executor = brain_workers::test_support::executor_over(
+        &parts.stores,
+        parts.index,
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
         writer.clone() as Arc<dyn WriterHandle>,
     );
-    let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+    // The store the sweep reaches, not the shard store.
+    let metadata = brain_workers::test_support::tenant_store(&executor);
+
+    let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
     let ctx = WorkerContext {
         ops,
         shutdown: Arc::new(AtomicBool::new(false)),
@@ -102,7 +112,17 @@ fn make_entity(metadata: &SharedMetadataDb, name: &str) -> EntityId {
         NOW,
     );
     let wtxn = metadata.write_txn().unwrap();
-    entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &e).unwrap();
+    brain_metadata::entity::ops::entity_put_named(
+        &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        __ts(),
+        &e,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -111,7 +131,7 @@ fn intern_predicate(metadata: &SharedMetadataDb, name: &str) -> PredicateId {
     let wtxn = metadata.write_txn().unwrap();
     let id = predicate_intern(
         &wtxn,
-        "test",
+        DeclScope::base("test"),
         name,
         Some(StatementKind::Fact),
         /* object: Value */ 2,
@@ -133,7 +153,15 @@ fn seed_statement(
 ) -> StatementId {
     let entries: Vec<EvidenceEntry> = evidence
         .iter()
-        .map(|(m, c)| EvidenceEntry::from_parts(*m, *c, NOW, ExtractorId::from(0)))
+        .map(|(m, c)| {
+            EvidenceEntry::from_parts(
+                *m,
+                brain_core::SourceGroup::from_group_id(1),
+                *c,
+                NOW,
+                ExtractorId::from(0),
+            )
+        })
         .collect();
     let stmt_conf = if entries.is_empty() {
         0.0
@@ -147,6 +175,9 @@ fn seed_statement(
         SubjectRef::Entity(subject),
         predicate,
         StatementObject::Value(StatementValue::Text("v".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         stmt_conf,
         EvidenceRef::Inline(Box::new(SmallVec::from_vec(entries))),
         ExtractorId::from(0),
@@ -174,8 +205,10 @@ fn upsert_memory(writer: &RealWriterHandle, id: MemoryId) {
         embedding_model_fp: [0u8; 16],
         content_hash: None,
         deduplicate: false,
+        subject: None,
+        tier: brain_core::TrustTier::Observed,
     };
-    let write = Write::single(WriteId::new(), SpaceId::default(), phase);
+    let write = Write::single(WriteId::new(), __ts().space(), phase);
     // We block on the future via a dummy tokio runtime — the writer
     // returns immediately for the in-process test path.
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -192,7 +225,7 @@ fn tombstone_memory(writer: &RealWriterHandle, id: MemoryId, mode: TombstoneMode
         reason: 0,
         at_unix_nanos: NOW + 1,
     };
-    let write = Write::single(WriteId::new(), SpaceId::default(), phase);
+    let write = Write::single(WriteId::new(), __ts().space(), phase);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -272,9 +305,8 @@ fn hard_forget_cascade_tombstones_single_evidence_statement() {
 
 #[test]
 fn soft_forget_also_enqueues_cascade() {
-    // Rule 3.1: soft FORGET also triggers re-derivation;
-    // readers must not see stale-confidence statements during the
-    // grace window.
+    // A soft FORGET also triggers re-derivation; readers must not see
+    // stale-confidence statements during the grace window.
     let fx = build_fixture();
     let m = MemoryId::pack(0, 2, 1);
     upsert_memory(&fx.writer, m);

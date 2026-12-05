@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Consolidation worker integration tests.
 //!
 //! Guards episodic-memory consolidation: similar episodics in the same
@@ -10,17 +9,17 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::tables::edge::list_memory_edges_from;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::executor::context::NamespaceStores;
+use brain_planner::SharedMetadataDb;
 use brain_workers::{
     cluster_by_similarity, cosine, deterministic_request_id, ClusterCandidate, ConsolidationWorker,
     DisabledSummarizer, Summarizer, SummarizerError, Worker, WorkerContext,
@@ -34,15 +33,26 @@ use uuid::Uuid;
 
 struct MockDispatcher;
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, b) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, b) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xCD; 16]
@@ -50,26 +60,41 @@ impl Dispatcher for MockDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
+    /// The caller namespace's own store — the one the sweep reaches for a
+    /// memory written under `NamespaceId::SYSTEM`.
     metadata: SharedMetadataDb,
+    stores: NamespaceStores,
     _tempdir: tempfile::TempDir,
+}
+
+impl Fixture {
+    /// The store `namespace`'s memories live in.
+    ///
+    /// A row carrying a namespace column is only reachable from that
+    /// namespace's own database, and the worker writes each summary back
+    /// through the source row's namespace — so a multi-namespace test has to
+    /// seed and read here rather than through [`Self::metadata`].
+    fn store(&self, namespace: brain_core::NamespaceId) -> SharedMetadataDb {
+        self.stores.get(namespace).unwrap()
+    }
 }
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let stores = fx.executor.stores.clone();
+    let executor = fx.executor;
+
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
+        stores,
         _tempdir: tempdir,
     }
 }
@@ -109,6 +134,8 @@ fn seed_memory(
             SessionId(session_id),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             kind,
             [0; 16],
             salience,
@@ -119,13 +146,17 @@ fn seed_memory(
         meta.tombstoned_at_unix_nanos = tombstoned_at_unix_nanos;
         table.insert(id.to_be_bytes(), meta).unwrap();
     }
-    // Consolidation resolves candidate vectors from the redb artifact
-    // store. Give every seeded memory the same unit vector so memories in
-    // one context are cosine-1.0 and cluster together (session bucketing,
-    // not the vector, keeps different sessions apart).
-    brain_ops::memory_artifact::merge_memory_artifact(&wtxn, id.to_be_bytes(), |b| {
-        b.vector = unit_vec(0).to_vec();
-    })
+    // Consolidation resolves candidate pointers and opens their frames.
+    // Give every seeded memory the same
+    // unit vector so memories in one context are cosine-1.0 and cluster
+    // together (session bucketing, not the vector, keeps different sessions
+    // apart).
+    brain_metadata::memory_frames::append_memory_frame(
+        metadata,
+        &wtxn,
+        id,
+        unit_vec(0).as_slice().try_into().unwrap(),
+    )
     .unwrap();
     wtxn.commit().unwrap();
     id
@@ -139,7 +170,7 @@ fn read_meta(metadata: &SharedMetadataDb, id: MemoryId) -> Option<MemoryMetadata
 
 async fn run_cycle(
     worker: &ConsolidationWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -152,8 +183,13 @@ async fn run_cycle(
 /// Deterministic stub summarizer: returns "[{join("|")}]".
 struct EchoSummarizer;
 impl Summarizer for EchoSummarizer {
+    fn enabled(&self) -> bool {
+        true
+    }
+
     fn summarize<'a>(
         &'a self,
+        _namespace: &'a str,
         memories: &'a [&'a str],
     ) -> Pin<Box<dyn Future<Output = Result<String, SummarizerError>> + 'a>> {
         Box::pin(async move { Ok(format!("[{}]", memories.join("|"))) })
@@ -168,7 +204,8 @@ impl Summarizer for EchoSummarizer {
 fn disabled_summarizer_returns_disabled_error() {
     glommio_run(|| async {
         let s = DisabledSummarizer;
-        let r = s.summarize(&["a", "b"]).await;
+        assert!(!s.enabled(), "the default backend is not enabled");
+        let r = s.summarize("acme", &["a", "b"]).await;
         assert!(matches!(r, Err(SummarizerError::Disabled)));
     });
 }
@@ -177,7 +214,7 @@ fn disabled_summarizer_returns_disabled_error() {
 fn echo_summarizer_returns_joined_input() {
     glommio_run(|| async {
         let s = EchoSummarizer;
-        let r = s.summarize(&["one", "two"]).await.unwrap();
+        let r = s.summarize("acme", &["one", "two"]).await.unwrap();
         assert_eq!(r, "[one|two]");
     });
 }
@@ -196,6 +233,7 @@ fn make_candidate(slot: u64, vector_seed: f32) -> ClusterCandidate {
         memory_id: make_id(slot),
         vector: v,
         created_at_unix_nanos: 0,
+        subject: None,
     }
 }
 
@@ -212,9 +250,27 @@ fn cosine_basic_identities() {
 fn two_aligned_memories_form_one_cluster() {
     let c1 = make_candidate(10, 1.0);
     let c2 = make_candidate(10, 0.9); // same dim → cosine = 1.0
-    let clusters = cluster_by_similarity(&[c1.clone(), c2.clone()], 0.6, 2);
+    let clusters = cluster(&[c1.clone(), c2.clone()], 0.6, 2);
     assert_eq!(clusters.len(), 1);
     assert_eq!(clusters[0].len(), 2);
+}
+
+/// Exact duplicates tie on every similarity. Breaking those ties by index
+/// would cap the group at mutual-k + 1 and orphan the rest; the whole group
+/// must cluster however large it is.
+#[test]
+fn a_group_of_exact_duplicates_clusters_whole() {
+    let dupes: Vec<ClusterCandidate> = (1..=8)
+        .map(|slot| ClusterCandidate {
+            memory_id: make_id(slot),
+            vector: unit_vec(0),
+            created_at_unix_nanos: 0,
+            subject: None,
+        })
+        .collect();
+    let clusters = cluster(&dupes, 0.86, 2);
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0].len(), 8);
 }
 
 #[test]
@@ -227,13 +283,15 @@ fn orthogonal_memories_do_not_cluster() {
         memory_id: make_id(1),
         vector: v_a,
         created_at_unix_nanos: 0,
+        subject: None,
     };
     let b = ClusterCandidate {
         memory_id: make_id(2),
         vector: v_b,
         created_at_unix_nanos: 0,
+        subject: None,
     };
-    let clusters = cluster_by_similarity(&[a, b], 0.6, 2);
+    let clusters = cluster(&[a, b], 0.6, 2);
     assert!(clusters.is_empty(), "orthogonal vectors must not cluster");
 }
 
@@ -243,7 +301,7 @@ fn transitive_chain_merges_into_one_cluster() {
     let a = make_candidate(10, 1.0);
     let b = make_candidate(10, 0.8);
     let c = make_candidate(10, 0.6);
-    let clusters = cluster_by_similarity(&[a, b, c], 0.6, 3);
+    let clusters = cluster(&[a, b, c], 0.6, 3);
     assert_eq!(clusters.len(), 1);
     assert_eq!(clusters[0].len(), 3);
 }
@@ -252,7 +310,7 @@ fn transitive_chain_merges_into_one_cluster() {
 fn cluster_below_min_size_is_dropped() {
     let c1 = make_candidate(10, 1.0);
     let c2 = make_candidate(10, 0.9);
-    let clusters = cluster_by_similarity(&[c1, c2], 0.6, 5);
+    let clusters = cluster(&[c1, c2], 0.6, 5);
     assert!(clusters.is_empty());
 }
 
@@ -269,20 +327,61 @@ fn isolated_memory_is_dropped() {
             memory_id: make_id(1),
             vector: v_a,
             created_at_unix_nanos: 0,
+            subject: None,
         },
         ClusterCandidate {
             memory_id: make_id(2),
             vector: v_b,
             created_at_unix_nanos: 0,
+            subject: None,
         },
         ClusterCandidate {
             memory_id: make_id(3),
             vector: v_c,
             created_at_unix_nanos: 0,
+            subject: None,
         },
     ];
-    let clusters = cluster_by_similarity(&cs, 0.6, 2);
+    let clusters = cluster(&cs, 0.6, 2);
     assert!(clusters.is_empty(), "no pair clears the threshold");
+}
+
+#[test]
+fn two_subjects_never_merge_however_similar() {
+    let mut a = make_candidate(10, 1.0);
+    let mut b = make_candidate(10, 1.0);
+    a.subject = Some([1u8; 16]);
+    b.subject = Some([2u8; 16]);
+    assert!(
+        cluster(&[a, b], 0.6, 2).is_empty(),
+        "a cluster spanning two subjects attributes one subject's claim to another"
+    );
+}
+
+#[test]
+fn a_named_memory_never_merges_with_a_subjectless_one() {
+    let mut named = make_candidate(10, 1.0);
+    let subjectless = make_candidate(10, 1.0);
+    named.subject = Some([1u8; 16]);
+    assert!(
+        cluster(&[named, subjectless], 0.6, 2).is_empty(),
+        "merging an unattributed claim into a named one attributes it to that subject"
+    );
+}
+
+#[test]
+fn memories_of_one_subject_still_cluster() {
+    let mut a = make_candidate(10, 1.0);
+    let mut b = make_candidate(10, 0.9);
+    a.subject = Some([7u8; 16]);
+    b.subject = Some([7u8; 16]);
+    let clusters = cluster(&[a, b], 0.6, 2);
+    assert_eq!(
+        clusters.len(),
+        1,
+        "the subject boundary must not refuse every pair"
+    );
+    assert_eq!(clusters[0].len(), 2);
 }
 
 // ===========================================================================
@@ -412,9 +511,9 @@ fn consolidated_has_derived_from_edges_to_each_source() {
         // Walk outgoing DerivedFrom edges anchored at the consolidated id.
         let rtxn = fix.metadata.read_txn().unwrap();
         let rows =
-            list_memory_edges_from(&rtxn, consolidated_id, Some(EdgeKind::DerivedFrom)).unwrap();
+            list_memory_edges_from(&rtxn, consolidated_id, Some(EdgeKind::DerivedFrom), 0).unwrap();
         let found_targets: std::collections::HashSet<MemoryId> =
-            rows.into_iter().map(|(_, tgt, _)| tgt).collect();
+            rows.rows.into_iter().map(|(_, tgt, _)| tgt).collect();
         assert_eq!(found_targets.len(), 5);
         for id in &source_ids {
             assert!(found_targets.contains(id));
@@ -634,21 +733,30 @@ fn unit_vec(dim: usize) -> [f32; VECTOR_DIM] {
     v
 }
 
-/// Seed an Episodic memory as id `MemoryId::pack(0, slot, version)`.
+/// Seed an Episodic memory under an id the writer's allocator reserved — the
+/// same source a real encode takes its id from. A fixture that packed its own
+/// ids would occupy slots the allocator still considers free, and the worker's
+/// own `reserve_memory_id` for the summary would then be refused as re-issuing
+/// a live identifier.
+///
 /// When `vector` is `Some`, its write-time embedding is written into the
-/// redb artifact bundle — the LIVE by-id vector store consolidation
-/// resolves from (the arena is recovery-only and empty in-run). `None`
-/// leaves the artifact absent, so `get_artifact_vector` returns `None`
-/// and the worker drops the candidate fail-soft.
-fn seed_packed(
-    metadata: &SharedMetadataDb,
-    slot: u64,
-    version: u32,
+/// vector frames consolidation resolves from. `None` leaves it absent, so
+/// The frame reader returns `None` and the worker drops the candidate
+/// fail-soft.
+async fn seed_packed(
+    fix: &Fixture,
     session_id: u64,
     created_at_unix_nanos: u64,
     vector: Option<[f32; VECTOR_DIM]>,
 ) -> MemoryId {
-    let id = MemoryId::pack(0, slot, version);
+    let metadata = &fix.metadata;
+    let id = fix
+        .ctx
+        .executor
+        .writer
+        .reserve_memory_id(brain_core::NamespaceId::SYSTEM)
+        .await
+        .unwrap();
     let wtxn = metadata.write_txn().unwrap();
     {
         let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -657,8 +765,10 @@ fn seed_packed(
             brain_core::NamespaceId::SYSTEM,
             SpaceId(Uuid::nil()),
             SessionId(session_id),
-            slot,
-            version,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             0.5,
@@ -668,29 +778,39 @@ fn seed_packed(
         table.insert(id.to_be_bytes(), meta).unwrap();
     }
     if let Some(v) = vector {
-        brain_ops::memory_artifact::merge_memory_artifact(&wtxn, id.to_be_bytes(), |b| {
-            b.vector = v.to_vec();
-        })
+        brain_metadata::memory_frames::append_memory_frame(
+            metadata,
+            &wtxn,
+            id,
+            v.as_slice().try_into().unwrap(),
+        )
         .unwrap();
     }
     wtxn.commit().unwrap();
     id
 }
 
-/// Seed an Episodic memory in an explicit `(namespace, space)`. Used by
-/// the tenant-isolation test: two spaces that share a `SessionId` and an
-/// identical vector must still land in separate clusters.
-#[allow(clippy::too_many_arguments)]
-fn seed_scoped(
-    metadata: &SharedMetadataDb,
-    slot: u64,
+/// Seed an Episodic memory in an explicit `(namespace, space)`, under an id
+/// the allocator reserved in that namespace — so the id's namespace field and
+/// the row's agree, as they do for every real write. Used by the
+/// tenant-isolation test: two spaces that share a `SessionId` and an identical
+/// vector must still land in separate clusters.
+async fn seed_scoped(
+    fix: &Fixture,
     namespace: brain_core::NamespaceId,
     space: SpaceId,
     session_id: u64,
     created_at_unix_nanos: u64,
     vector: [f32; VECTOR_DIM],
 ) -> MemoryId {
-    let id = MemoryId::pack(0, slot, 1);
+    let metadata = &fix.store(namespace);
+    let id = fix
+        .ctx
+        .executor
+        .writer
+        .reserve_memory_id(namespace)
+        .await
+        .unwrap();
     let wtxn = metadata.write_txn().unwrap();
     {
         let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -699,8 +819,10 @@ fn seed_scoped(
             namespace,
             space,
             SessionId(session_id),
-            slot,
-            1,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             0.5,
@@ -709,9 +831,12 @@ fn seed_scoped(
         );
         table.insert(id.to_be_bytes(), meta).unwrap();
     }
-    brain_ops::memory_artifact::merge_memory_artifact(&wtxn, id.to_be_bytes(), |b| {
-        b.vector = vector.to_vec();
-    })
+    brain_metadata::memory_frames::append_memory_frame(
+        metadata,
+        &wtxn,
+        id,
+        vector.as_slice().try_into().unwrap(),
+    )
     .unwrap();
     wtxn.commit().unwrap();
     id
@@ -736,13 +861,13 @@ fn two_dissimilar_subgroups_produce_two_consolidated() {
         let fix = build_fixture();
         let now = now_unix_nanos();
         // Sub-group A: slots 1..=5 all point at dim 0.
-        for slot in 1..=5 {
-            seed_packed(&fix.metadata, slot, 1, 1, now, Some(unit_vec(0)));
+        for _ in 1..=5 {
+            seed_packed(&fix, 1, now, Some(unit_vec(0))).await;
         }
         // Sub-group B: slots 6..=10 all point at dim 100 (orthogonal
         // to A → cross-group cosine 0.0 < 0.6).
-        for slot in 6..=10 {
-            seed_packed(&fix.metadata, slot, 1, 1, now, Some(unit_vec(100)));
+        for _ in 6..=10 {
+            seed_packed(&fix, 1, now, Some(unit_vec(100))).await;
         }
         let worker = ConsolidationWorker::new(Arc::new(EchoSummarizer))
             .with_min_cluster_size(5)
@@ -760,18 +885,11 @@ fn singleton_below_threshold_is_not_consolidated() {
         let now = now_unix_nanos();
         // A cluster of 5 aligned memories (dim 0)…
         let mut cluster_ids = Vec::new();
-        for slot in 1..=5 {
-            cluster_ids.push(seed_packed(
-                &fix.metadata,
-                slot,
-                1,
-                1,
-                now,
-                Some(unit_vec(0)),
-            ));
+        for _ in 1..=5 {
+            cluster_ids.push(seed_packed(&fix, 1, now, Some(unit_vec(0))).await);
         }
         // …plus one orthogonal singleton (dim 200) that clears no pair.
-        let singleton = seed_packed(&fix.metadata, 6, 1, 1, now, Some(unit_vec(200)));
+        let singleton = seed_packed(&fix, 1, now, Some(unit_vec(200))).await;
 
         let worker = ConsolidationWorker::new(Arc::new(EchoSummarizer))
             .with_min_cluster_size(5)
@@ -801,12 +919,12 @@ fn missing_artifact_vector_candidates_are_dropped() {
         let fix = build_fixture();
         let now = now_unix_nanos();
         // Six aligned memories (dim 0) — but slot 6 has no artifact
-        // vector, so `get_artifact_vector` returns None and that
+        // vector, so the frame reader returns None and that
         // candidate is dropped. The remaining 5 still form one cluster.
         let mut ids = Vec::new();
         for slot in 1..=6 {
             let v = if slot != 6 { Some(unit_vec(0)) } else { None };
-            ids.push(seed_packed(&fix.metadata, slot, 1, 1, now, v));
+            ids.push(seed_packed(&fix, 1, now, v).await);
         }
         let missing = ids[5];
 
@@ -839,15 +957,28 @@ fn two_spaces_sharing_session_are_not_clustered_and_summary_lands_in_source_spac
         // cross-tenant cluster written to the NIL space. With full
         // (namespace, space, session) bucketing they must form two
         // separate clusters, each summarised into its own source space.
-        let ns = brain_core::NamespaceId::from(7);
+        // The tenant, interned by name in the shard registry: key material is
+        // addressed by that name, and a namespace with no registry row opens
+        // keyless and refuses every write seeded below.
+        let ns = {
+            let wtxn = fix.stores.shared().write_txn().expect("registry txn");
+            let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant7", 1)
+                .expect("intern tenant7");
+            wtxn.commit().expect("registry commit");
+            id
+        };
         let space_a = SpaceId::derive_from_string("tenant7", "space-a");
         let space_b = SpaceId::derive_from_string("tenant7", "space-b");
         assert_ne!(space_a, space_b);
-        for slot in 1..=5 {
-            seed_scoped(&fix.metadata, slot, ns, space_a, 1, now, unit_vec(0));
+        // Namespace 7's own store: a row claiming namespace 7 is only
+        // reachable from there, and the summary the worker writes back lands
+        // there too.
+        let store = fix.store(ns);
+        for _ in 1..=5 {
+            seed_scoped(&fix, ns, space_a, 1, now, unit_vec(0)).await;
         }
-        for slot in 6..=10 {
-            seed_scoped(&fix.metadata, slot, ns, space_b, 1, now, unit_vec(0));
+        for _ in 6..=10 {
+            seed_scoped(&fix, ns, space_b, 1, now, unit_vec(0)).await;
         }
 
         let worker = ConsolidationWorker::new(Arc::new(EchoSummarizer))
@@ -860,7 +991,7 @@ fn two_spaces_sharing_session_are_not_clustered_and_summary_lands_in_source_spac
         );
 
         // Collect the consolidated rows and check where they landed.
-        let rtxn = fix.metadata.read_txn().unwrap();
+        let rtxn = store.read_txn().unwrap();
         let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
         let mut consolidated_spaces = std::collections::HashSet::new();
         for entry in table.iter().unwrap() {
@@ -886,6 +1017,18 @@ fn two_spaces_sharing_session_are_not_clustered_and_summary_lands_in_source_spac
             "each summary must land in its own source space, never mixed or NIL"
         );
     });
+}
+
+/// Cluster on a glommio executor, which `cluster_by_similarity` yields to.
+fn cluster(
+    candidates: &[ClusterCandidate],
+    threshold: f32,
+    min_cluster_size: usize,
+) -> Vec<Vec<MemoryId>> {
+    let candidates = candidates.to_vec();
+    glommio_run(move || async move {
+        cluster_by_similarity(&candidates, threshold, min_cluster_size).await
+    })
 }
 
 fn glommio_run<F, Fut, T>(f: F) -> T

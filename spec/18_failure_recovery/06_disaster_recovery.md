@@ -2,12 +2,14 @@
 
 Procedures for recovering from disasters that cause significant data loss.
 
+> **There is no failover in Brain.** No clustering, no replica, no follower promotion, no cross-node or cross-region failover — and none is planned. Every procedure here is: restore a snapshot onto a machine, re-spawn, and switch traffic yourself. Where this chapter names a second node, it means a machine an operator restores bundles onto and brings into service by hand, never a standby Brain promotes.
+
 ## 1. The DR scenarios
 
 - **Data center loss**: fire, flood, power, etc. The deployment is destroyed.
 - **Region failure** (cloud): cloud provider's region is unavailable for hours/days.
 - **Catastrophic data corruption**: silent corruption goes undetected; eventually surfaces; backups may be corrupted too.
-- **Major operator error**: e.g., `agent delete` on every agent.
+- **Major operator error**: e.g. `SPACE_DELETE` against the wrong effective space, which is always hard and leaves nothing to undo ([`04_data_loss_scenarios.md`](04_data_loss_scenarios.md) §5).
 - **Security breach**: attacker tampers with data and audit.
 
 ## 2. The DR objectives
@@ -17,49 +19,87 @@ Procedures for recovering from disasters that cause significant data loss.
 
 These vary by deployment. Brain provides mechanisms; operators choose the cadence.
 
-| Tier | RPO | RTO |
-|---|---|---|
-| Test/Dev | days | hours |
-| Standard production | hours | hours |
-| Mission-critical | minutes | minutes |
-| Real-time | seconds | seconds |
+| Tier | RPO | RTO | Reachable with Brain? |
+|---|---|---|---|
+| Test/Dev | days | hours | yes |
+| Standard production | hours | hours | yes — hourly snapshots, shipped off-site |
+| Mission-critical | minutes | minutes | no |
+| Real-time | seconds | seconds | no |
 
-For real-time tier, Brain v1 isn't sufficient (no replication). Replication in a future major version targets this.
+The floor on RPO is the snapshot interval plus the time to move the bundle off the machine, and the floor on RTO is a restore plus a re-spawn plus a traffic switch. Minutes-scale and seconds-scale tiers need replication, and **replication is not shipped and not planned** — so those two rows are not "later", they are out of scope for this engine. A deployment needing them has to provide redundancy above Brain.
 
 ## 3. The backup strategy
 
-For DR, snapshots are the foundation:
+Snapshots are the foundation, and the only one — nothing replicates, so a snapshot is the only copy of a shard that exists anywhere but on its own disk.
 
 ```
-Local snapshots (in the same data center):
-  - For fast recovery from single-shard issues.
-  - Rapid restore.
+Local bundles (same machine, under <data_dir>/<shard>/snapshots/):
+  - Fast restore from corruption on that shard.
+  - No protection against losing the machine.
 
-Off-site snapshots (different region/DC):
-  - For DR.
-  - Slower restore (network transfer).
-  - Protect against site loss.
+Off-site bundles (another region or DC):
+  - The only protection against site loss.
+  - Slower to restore: transfer, then place, then re-spawn.
 ```
 
-Both should be in place for production.
+Both should be in place for production, and a bundle is per shard — a consistent set means one per shard (§4).
+
+### 3a. Tenant LLM credentials are backed up, their sealing key is not
+
+A snapshot is a per-shard thing — arena, metadata store, WAL segments. Tenant
+LLM provider credentials are neither: `llm_credentials.redb` sits at the
+data-directory root, because there is one answer per scope and every shard has
+to resolve the same one. A DR backup must therefore pick it up explicitly; a
+restore without it comes up refusing every ENCODE for every namespace.
+
+Its sealing key, `llm_credential_kek`, is deliberately **excluded**. Shipping
+it alongside the rows it seals makes the backup plaintext-equivalent and
+defeats the sealing entirely — a stolen backup archive would then yield every
+tenant's provider key, which is the single outcome the encryption exists to
+prevent.
+
+The consequence is worth stating plainly rather than discovering during a
+restore: **a generated sealing key is not a backup-safe configuration.** Left
+unset, Brain generates one into the data directory on first boot, which is
+right for a fresh install and wrong for anything with a DR plan — the backup
+cannot carry it, so the restore cannot read what it restored. An operator who
+needs DR sets `[llm.credentials] kek` from their own secret manager, and
+recovers it from there rather than from the backup.
+
+Restoring the store under a *different* sealing key is handled rather than
+left to be discovered: every row is ciphertext the new key cannot open, so
+Brain refuses to start and names the cause. That is deliberate. Resolution
+reports an unopenable credential as "could not find out right now", which
+**admits** writes — correct in general, since a storage fault is not evidence
+of a missing key — so a server that started anyway would accept every write
+and fail derivation on all of them, permanently, with nothing a tenant or
+operator would notice.
 
 ## 4. Snapshot shipping
 
 After a snapshot is created:
 
-```bash
-curl -s -X POST http://127.0.0.1:9092/v1/snapshots -d '{"name":"daily-2026-05-07"}'
-# Snapshot is at /var/lib/brain/snapshots/daily-2026-05-07
-```
-
-Operator ships off-site:
+Snapshots are **per shard** and carry **no name**: `shard` is a required query parameter, the body is ignored, and the response returns the numeric checkpoint id that names the bundle's directory.
 
 ```bash
-aws s3 sync /var/lib/brain/snapshots/daily-2026-05-07 \
-  s3://my-brain-backups/2026-05-07/
+curl -s -X POST 'http://127.0.0.1:9092/v1/snapshots?shard=0'
+# -> 201 {"id":1234,"shard":0}
+# Bundle is at <data_dir>/0/snapshots/00000000000000001234/
+
+curl -s http://127.0.0.1:9092/v1/snapshots
+# -> [{"shard":0,"id":1234,"taken_at_unix_nanos":...,"size_bytes":...}]
 ```
 
-For automation, configure Brain's snapshot worker with an off-site uploader. Brain doesn't have direct cloud-storage integration in v1; standard tools handle it.
+A node with N shards needs N calls, and a consistent set means one per shard. Each bundle holds that shard's `arena.bin`, `metadata.redb`, its WAL segments and a manifest with a BLAKE3 per file plus the shard UUID.
+
+The operator ships them:
+
+```bash
+aws s3 sync <data_dir>/0/snapshots/00000000000000001234/ \
+  s3://my-brain-backups/shard-0/1234/
+```
+
+**There is no off-site uploader to configure.** The snapshot worker has exactly one knob — `[workers] snapshot_interval_sec` — and Brain has no cloud-storage integration of any kind. Taking bundles off the machine is entirely the operator's, with standard tools.
 
 ## 5. Snapshot retention policy
 
@@ -114,40 +154,51 @@ When disaster hits:
 
 ## 9. The "secondary node" approach
 
-Run a secondary Brain node in a different region:
+Run a second Brain on another machine, in another region:
 
-- Receives snapshots periodically (e.g., every 6 hours).
-- Restores them to keep state current.
-- Ready to take over with limited data loss.
+- It receives shipped snapshot bundles on a cadence.
+- With its shards stopped, it restores them — restore refuses a live shard with `409 Conflict`, by design, so this is a stop/restore/start cycle rather than a continuous apply.
+- It then sits ready, carrying state as of the last bundle it restored.
 
-This is more expensive (running 2× the infrastructure) but offers better RTO.
+This costs roughly double the infrastructure and buys RTO, not RPO: the data is still as old as the last bundle.
 
-For full real-time replication, a future major version's replication will be needed.
+**It is not a standby, and Brain does not promote it.** There is no replication stream, no heartbeat between the two, and no mechanism that notices the primary is gone. Cutting over is a traffic switch the operator performs, and the two nodes never agree about anything — they are separate deployments, one of which happens to hold a restored copy. Restore is also same-shard only: the bundle's `shard_uuid` must equal the target shard's, so the secondary's shard directories have to be seeded from the primary's rather than freshly initialised.
 
 ## 10. The data-only DR
 
 Sometimes only data needs DR; Brain code can be redeployed quickly:
 
 - Data files (arena, WAL, metadata) are backed up.
+- The tenant-credential store (`llm_credentials.redb`, at the data-directory
+  root) is backed up with them. No shard snapshot contains it.
+- Its sealing key (`llm_credential_kek`, same directory) is backed up
+  **separately**, somewhere the data backup is not. Together in one archive
+  they are plaintext-equivalent for every tenant's provider key; apart,
+  neither half is useful alone.
 - Brain binary is in version control / artifact storage.
 
 In a disaster:
 - Spin up new infrastructure.
-- Deploy Brain version.
-- Restore data.
-- Resume.
+- Deploy the Brain version.
+- Seed each shard directory, then restore its bundle **with the shard stopped** — `POST /v1/snapshots/<id>/restore?shard=N` with `{"confirm":true}`, which refuses a live shard. Restore is same-shard only, so the bundle's `shard_uuid` must match the target's.
+- Place `llm_credentials.redb` at the data-directory root. No shard bundle contains it.
+- Restore `llm_credential_kek` from its separate location, or set
+  `[llm.credentials] kek` to the same value.
+- Start the process. Recovery replays each bundled WAL to its snapshot LSN and rebuilds the derived indexes.
+
+Restoring the store without its key does not degrade quietly — Brain audits the
+store at boot and **refuses to start** when it holds credentials that the loaded
+sealing key cannot open. That is deliberate: the alternative is a server that
+comes up healthy, admits every write, and fails every derivation stage forever
+with nothing a tenant or operator would notice.
 
 Total time: a few hours typically.
 
-## 11. The "DR tests in CI"
+## 11. What CI covers of this, and what it does not
 
-Brain's CI runs DR scenarios:
+CI runs the workspace test sweep, which includes the snapshot-and-restore paths and the crash-recovery tests of [`02_crash_recovery.md`](02_crash_recovery.md) §19. That covers the mechanism: bundle integrity verification, the shard-UUID check, the liveness refusal, file placement, and replay-to-snapshot-LSN on the next spawn.
 
-- Snapshot, restore, verify.
-- Fail-then-recover sequences.
-- Cross-region restore (in a multi-region test environment).
-
-These tests catch DR-procedure regressions.
+It does not cover the **procedure**. There is no multi-region test environment and no cross-region restore test — shipping bundles off-site, restoring onto different hardware, and switching traffic are all outside the repo, so a regression in those steps is caught only by a drill (§6).
 
 ## 12. The "failed DR" path
 
@@ -182,13 +233,11 @@ Documentation must be:
 
 ## 14. The audit trail in DR
 
-The audit log is critical for forensic investigation post-disaster:
+The audit tables help with forensics, within limits worth knowing before relying on them.
 
-- Was this an attack? Hardware? Human?
-- What was the state when the disaster hit?
-- Were any operations in flight?
+They record **extractions and entity resolutions** — not the data-plane write verbs, whose record is the WAL. And they are **not hash-chained**: ordering comes from the UUIDv7 `AuditId` key, and nothing detects tampering with the rows themselves (see [`03_corruption_recovery.md`](03_corruption_recovery.md) §14). So they answer "what did derivation do, and when" and not "was this log altered".
 
-Audit logs should be backed up off-site too.
+They live in each shard's `metadata.redb`, so a shard bundle carries that shard's. For retention outside the node, export through `GET /v1/audit/export` into storage that provides tamper-evidence itself.
 
 ## 15. Communication during DR
 
@@ -224,23 +273,21 @@ Disasters are typically SEV-1. Procedures, on-call, and communication should mat
 
 ## 18. The DR cost analysis
 
-Costs:
+The cost shape, in order of magnitude rather than in prices that go stale:
 
-- Backup storage: low (~$0.01/GB-month for cloud).
-- Off-site transfer: moderate (~$0.05-0.10/GB).
-- Standby infrastructure: high (running 2× costs).
-- DR drills: low (engineering time, ~1 day per quarter).
+- Snapshot storage: low. A shard's bundle is roughly its data directory, so the per-shard storage figures in [`../19_benchmarks/02_performance_targets.md`](../19_benchmarks/02_performance_targets.md), Resource Targets §5, are the per-bundle estimate.
+- Off-site transfer: moderate, and it sets part of the RPO (§2).
+- A second machine (§9): roughly double the infrastructure. It buys RTO only.
+- Drills (§6): engineering time, and the cheapest item on the list by a wide margin.
 
-Total: ~10-30% added to operational cost for moderate DR. ~50-100% for hot-standby.
-
-The cost is the price of resilience. Skipping it risks a much larger cost later.
+Skipping the first two is what turns a recoverable incident into total loss, because with no replication there is no other copy.
 
 ## 19. The "recovery from old snapshot" semantics
 
 If the only snapshot is days old:
 
 - Lots of data loss.
-- The agent's recent context is gone.
+- The space's recent history is gone.
 - Application-level recovery: re-encode missing data if available.
 
 For chatbot scenarios, this is recoverable (re-summarize recent conversations). For knowledge bases, it may be a permanent gap.
@@ -252,6 +299,11 @@ Even with good DR:
 - Data created between last backup and disaster: lost.
 - In-flight operations at the moment of disaster: lost.
 - Data that was specifically deleted before the disaster: stays gone (which is correct).
+- Tenant LLM provider credentials, when the deployment used a generated
+  sealing key: lost, and unrecoverably so. The backup carries the sealed rows
+  but never the key (§3a), so the restore holds ciphertext nothing can open.
+  Each namespace registers again. Setting `[llm.credentials] kek` ahead of
+  time is what moves this out of this list.
 
 Brain's design pushes the "lost" category to be small, but it's not zero. Operators should set expectations accordingly.
 

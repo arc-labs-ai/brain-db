@@ -42,33 +42,7 @@ use brain_protocol::Frame;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
@@ -212,6 +186,12 @@ async fn recall_round_trip(client: &mut TcpStream, stream_id: u32, cue: &str) ->
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     send_frame(
         client,
@@ -331,7 +311,7 @@ async fn encode_recall_forget_recall_round_trip() {
     );
 
     // FORGET (only if we got a memory_id). Routes to the memory's shard via
-    // `shard_for_memory(memory_id)` — exercises the memory-id routing path.
+    // Exercises a memory operation against the shard selected for its space.
     if let Some(memory_id) = encode_id {
         let forget_op = forget_round_trip(&mut client, 5, memory_id).await;
         assert!(
@@ -444,6 +424,28 @@ async fn metrics_endpoint_reflects_traffic() {
             .any(|l| l.starts_with("brain_connections_rejected_total ")),
         "missing brain_connections_rejected_total; body:\n{body}"
     );
+
+    // The derivation backlog is exposed per shard.
+    //
+    // This is the number that says a workspace is degraded: a memory is
+    // durable the moment it acks, but has no entities, statements or
+    // questions until the extractor reaches it, and the engine derives far
+    // slower than the write path accepts. Without these two series the only
+    // symptom is recall quietly returning less than it should, which is how
+    // the gap went unnoticed in the first place.
+    //
+    // Asserted on the real scrape rather than on the formatter, because a
+    // family that exists in code and never reaches `/metrics` is not
+    // observable.
+    for family in [
+        "brain_extraction_queue_depth{shard=\"0\"}",
+        "brain_extraction_queue_oldest_age_seconds{shard=\"0\"}",
+    ] {
+        assert!(
+            body.lines().any(|l| l.starts_with(family)),
+            "missing {family}; body:\n{body}"
+        );
+    }
 
     drop(c1);
     drop(c2);

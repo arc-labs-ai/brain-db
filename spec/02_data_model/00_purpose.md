@@ -1,6 +1,6 @@
 # 02. Data Model
 
-> **TL;DR.** The four record types Brain stores and how they relate. Memory (raw text + 384-d embedding, identified by packed `MemoryId`), Entity (canonical noun, UUIDv7), Statement (typed claim — Fact, Preference, or Event — with confidence, evidence, and bi-temporal validity), Relation (typed binary edge between entities with cardinality and provenance). Statements and Relations cite Memories as evidence. Identifiers, contexts, salience, edges, memory kinds, lifecycle, and the property-graph choice live here.
+> **TL;DR.** The four record types Brain stores and how they relate. Memory (raw text + 384-d embedding, identified by packed `MemoryId`), Entity (canonical noun, UUIDv7), Statement (typed claim — six built-in kinds and an open set beyond them — with confidence, evidence, and bi-temporal validity), Relation (typed binary edge between entities with cardinality and provenance). Statements and Relations cite Memories as evidence. Identifiers, sessions, salience, edges, memory kinds, lifecycle, and the property-graph choice live here.
 
 ## Status
 
@@ -14,7 +14,7 @@
 
 ## What this spec defines
 
-The entities Brain stores and the relationships between them. This is the spec that defines what a "memory" is, what an "edge" is, what a "context" is, what identifiers look like, and how all of these evolve over time.
+The entities Brain stores and the relationships between them. This is the spec that defines what a "memory" is, what an "edge" is, what a "session" is, what identifiers look like, and how all of these evolve over time.
 
 Every other spec depends on this one. The wire protocol carries the entities defined here; the storage layer persists them; the operations manipulate them.
 
@@ -28,7 +28,7 @@ Brain stores four record types in one unified database:
 |---|---|---|
 | **Memory** | Raw episodic / semantic / consolidated experience text + 384-d embedding | `MemoryId` — packed `(shard, slot, version)` |
 | **Entity** | Canonical nouns — Person, Organization, Project, Place… | `EntityId` — UUIDv7 |
-| **Statement** | Typed claims about entities (Fact / Preference / Event) with provenance and confidence | `StatementId` — UUIDv7 |
+| **Statement** | Typed claims about entities — Fact, Preference, Event, Attribute, Relation, Directive, or a workspace-declared kind — with provenance and confidence | `StatementId` — UUIDv7 |
 | **Relation** | Typed binary edges between entities (`reports_to`, `works_at`, …) | `RelationId` — UUIDv7 |
 
 All four are stored in the same per-shard redb + HNSW + tantivy stack. They share one wire protocol, one schema model, one extractor pipeline, one query path. There is no separate "typed graph" sitting on top of a "memory layer" — the four record types are co-equal nouns in one DB. Statements and Relations cite Memories as evidence; that's a `Vec<MemoryId>` field, not a layer boundary.
@@ -36,18 +36,18 @@ All four are stored in the same per-shard redb + HNSW + tantivy stack. They shar
 A typical flow:
 
 - `ENCODE("Priya prefers async meetings for engineering syncs")` writes a Memory.
-- The extractor pipeline produces an Entity (`Priya`) and a Statement (`Preference(Priya, prefers, "async meetings")`) with the Memory as evidence.
+- The extractor pipeline produces an Entity (`Priya`) and a Statement (`Preference(Priya, prefers, "async meetings")`) with the Memory as evidence. This happens **after** the write is acknowledged, as one of the four post-ack derivation stages.
 - `RECALL("what does Priya prefer?")` returns the Statement, joined back to the source Memory through the evidence list.
 
 ## What this document covers
 
 - The vocabulary Brain chose (memory, recall, salience, decay, consolidation, edge) and the alternatives that were rejected. ([`01_cognitive_vocabulary.md`](01_cognitive_vocabulary.md))
-- The `Memory` record — fields, identifiers, kinds (Episodic / Semantic / Consolidated), and lifecycle (Active → Tombstoned → Reclaimed). ([`02_memory.md`](02_memory.md))
-- The `Context` — agent-scoped logical groupings. ([`03_context.md`](03_context.md))
-- The salience model — the formula that drives ranking and decay. ([`04_salience.md`](04_salience.md))
+- The `Memory` record — fields, identifiers, the three kinds (Episodic / Semantic / Consolidated), and lifecycle (Active → Tombstoned → Reclaimed). That lifecycle is driven **only** by an explicit `FORGET`: no background process removes a memory, and a slot id is retired rather than recycled. ([`02_memory.md`](02_memory.md))
+- The `Session` — soft groupings of memories within a space. ([`03_sessions.md`](03_sessions.md))
+- The salience model — the formula that drives ranking and decay. Decay clamps at a floor and erases nothing. ([`04_salience.md`](04_salience.md))
 - The eight typed edges between memories. ([`05_edges.md`](05_edges.md))
 - Entity lifecycle, resolution, and merge. ([`06_entity_lifecycle.md`](06_entity_lifecycle.md))
-- The Statement record (Fact / Preference / Event) with supersession, contradiction, and confidence aggregation. ([`07_statement.md`](07_statement.md))
+- The Statement record — its six built-in kinds, the open `Custom` space beyond them, and the supersession, contradiction and confidence-aggregation mechanics each kind's behaviour triple selects. ([`07_statement.md`](07_statement.md))
 - The Relation record (typed binary edges between entities). ([`08_relation.md`](08_relation.md))
 - Composition: how the four record types interact, and why Brain uses a property graph (not RDF). ([`09_composition.md`](09_composition.md))
 - Data-model failure modes. ([`10_failure_modes.md`](10_failure_modes.md))
@@ -79,8 +79,8 @@ This also serves implementers building from scratch: read this spec, implement t
 This is spec 02, immediately after [01. System Architecture](../01_architecture/00_purpose.md) and before everything else. The dependency chain is:
 
 ```
-01 (System Architecture) → 02 (Data Model) → 03..24 (everything else)
+01 (System Architecture) → 02 (Data Model) → 03..20 (everything else)
 ```
 
-If you came here without reading 01 first, you might be missing the context for *why* the data model is shaped this way. Consider [`../01_architecture/03_primitives.md`](../01_architecture/03_primitives.md) for the cognitive primitives this data model exists to serve.
+If you came here without reading 01 first, you might be missing the session for *why* the data model is shaped this way. Consider [`../01_architecture/03_primitives.md`](../01_architecture/03_primitives.md) for the cognitive primitives this data model exists to serve.
 

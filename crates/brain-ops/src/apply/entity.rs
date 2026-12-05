@@ -3,23 +3,61 @@
 //! Implemented:
 //! - apply_upsert_entity         — entity_ops::entity_put
 //! - apply_tombstone_entity      — entity_ops::entity_tombstone
-//! - apply_update_entity         — entity_ops::entity_update
+//! - apply_update_entity         — entity_ops::entity_mention_record
 //! - apply_rename_entity         — entity_ops::entity_rename
 //! - apply_unmerge_entities      — entity_merge::unmerge_entity
 //! - apply_merge_entities        — entity_merge_ops::merge_entity
+//!
+//! Every one of them that touches a name takes the space's key source: an
+//! entity row holds no name, so writing one seals a mention under the
+//! writing subject's data key and reading one opens the mentions that
+//! survive. A space with no key source refuses an entity write, which is
+//! the same state a purged space is in.
 
-use brain_core::{Entity, EntityAttributes, EntityId};
+use brain_core::{EntityId, MemoryId};
+use brain_metadata::entity::merge::EntityMergeOpError;
 use brain_metadata::entity::ops::{
-    entity_get_inside_wtxn, entity_put, entity_rename, entity_tombstone, entity_update,
-    normalize_name,
+    entity_get_inside_wtxn, entity_mention_record, entity_put, entity_rename, entity_tombstone,
+    EntityOpError, MentionWrite,
 };
 use brain_metadata::entity::review::{proposal_get_inside_wtxn, update_proposal_status};
 use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
+use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::tables::merge_review_queue::proposal_status;
 use redb::{ReadableTable, WriteTransaction};
 
 use super::ApplyError;
 use crate::write::{Phase, PhaseAck, TombstoneTarget, Write};
+
+/// Classify an [`EntityOpError`] for the wire. A missing row and a
+/// name-tag collision are both the caller's request against committed
+/// state; the rest are the engine's own faults.
+fn entity_op_err(ctx: &'static str, e: EntityOpError) -> ApplyError {
+    use brain_metadata::entity::ops::EntityOpError as E;
+    let detail = format!("{ctx}: {e}");
+    match e {
+        E::NotFound(_) => ApplyError::NotFound {
+            what: "entity",
+            detail,
+        },
+        E::DuplicateNameTag { .. } => ApplyError::Conflict(detail),
+        _ => ApplyError::Metadata(detail),
+    }
+}
+
+/// Classify an [`EntityMergeOpError`] for the wire, delegating the
+/// forwarded entity-op case so both paths agree on one classification.
+fn entity_merge_op_err(ctx: &'static str, e: EntityMergeOpError) -> ApplyError {
+    let detail = format!("{ctx}: {e}");
+    match e {
+        EntityMergeOpError::EntityNotFound(_) => ApplyError::NotFound {
+            what: "entity",
+            detail,
+        },
+        EntityMergeOpError::EntityOp(inner) => entity_op_err(ctx, inner),
+        _ => ApplyError::Metadata(detail),
+    }
+}
 
 /// Tenant wall for an entity mutation. Loads the primary row inside the
 /// wtxn and confirms it belongs to the caller's `(namespace, space)`
@@ -36,10 +74,10 @@ fn entity_scope_guard(
     let row: Option<EntityMetadata> = {
         let t = wtxn
             .open_table(ENTITIES_TABLE)
-            .map_err(|e| ApplyError::Storage(format!("open entities: {e}")))?;
+            .map_err(|e| ApplyError::storage("open entities", &e))?;
         let got = t
             .get(&id.to_bytes())
-            .map_err(|e| ApplyError::Storage(format!("entity lookup: {e}")))?;
+            .map_err(|e| ApplyError::storage("entity lookup", &e))?;
         got.map(|g| g.value())
     };
     let caller = brain_metadata::RowScope::new(write.namespace, write.space_id);
@@ -52,74 +90,70 @@ fn entity_scope_guard(
     }
 }
 
-/// Build the [`Entity`] a [`Phase::UpsertEntity`] describes. Shared by
-/// the apply path (which persists it via `entity_put`) and the
-/// WAL-mapping path (which serializes its row form into the WAL body),
-/// so both agree byte-for-byte on what an upsert writes. Returns `None`
-/// for any other phase shape.
-pub(crate) fn entity_from_upsert_phase(phase: &Phase) -> Option<Entity> {
+/// The memory a directly-asserted mention cites: none.
+///
+/// A wire `ENTITY_CREATE` / `ENTITY_UPDATE` / `ENTITY_RENAME` is a subject
+/// asserting a name, not a memory mentioning one. A `FORGET` enumerates
+/// mentions by memory id, so it never archives these — a name asserted
+/// directly survives forgetting any memory. An **erasure** still reaches
+/// them, because a mention is reached through its subject's data key and
+/// never through the memory it cites.
+pub(crate) const NO_CITING_MEMORY: MemoryId = MemoryId::from_raw(0);
+
+/// Build the mention a [`Phase::UpsertEntity`] records. Shared by the
+/// apply path (which seals it via `entity_put`) and the WAL-mapping path
+/// (which serializes it into the WAL body), so a replay re-seals exactly
+/// the spelling the live write sealed. Returns `None` for any other phase
+/// shape.
+pub(crate) fn mention_from_upsert_phase(phase: &Phase) -> Option<(EntityId, MentionWrite)> {
     let Phase::UpsertEntity {
         id,
-        ty,
-        // Session is stamped by the apply path (see `apply_upsert_entity`),
-        // not carried on the brain-core `Entity` this builds.
-        session: _,
+        ty: _,
+        subject,
+        session,
         canonical,
-        normalized,
-        aliases,
         attributes,
         created_at_unix_nanos,
     } = phase
     else {
         return None;
     };
-    let mut e = Entity::new_active(
+    Some((
         *id,
-        *ty,
-        canonical.clone(),
-        normalized.clone(),
-        *created_at_unix_nanos,
-    );
-    e.aliases = aliases.clone();
-    e.attributes = attributes.clone();
-    Some(e)
+        MentionWrite {
+            subject: *subject,
+            session: *session,
+            memory_id: NO_CITING_MEMORY,
+            recorded_at_unix_nanos: *created_at_unix_nanos,
+            payload: brain_metadata::tables::entity_mention::MentionPayload {
+                spelling: canonical.clone(),
+                attributes: attributes.as_bytes().to_vec(),
+            },
+        },
+    ))
 }
 
 pub fn apply_upsert_entity(
     wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
     let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
-    let Phase::UpsertEntity { session, .. } = phase else {
+    let Phase::UpsertEntity { ty, .. } = phase else {
         return Err(ApplyError::PhaseMisShape("expected UpsertEntity"));
     };
-    let e = entity_from_upsert_phase(phase)
+    let (id, mention) = mention_from_upsert_phase(phase)
         .ok_or(ApplyError::PhaseMisShape("expected UpsertEntity"))?;
-    let id = e.id;
-    entity_put(wtxn, scope, *session, &e).map_err(|err| {
-        // A canonical name already held by a different id is the caller's
-        // request conflicting with committed state, not an engine fault.
-        // Flattened into `Metadata` it reached the client as a 500/502, and
-        // a client that trusts the status retries a write that is refused
-        // every time.
-        if matches!(
-            err,
-            brain_metadata::entity::ops::EntityOpError::DuplicateCanonicalName { .. }
-        ) {
-            ApplyError::Conflict(format!("entity_put: {err}"))
-        } else {
-            ApplyError::Metadata(format!("entity_put: {err}"))
-        }
-    })?;
-    // Write-path trace: which entity (canonical name) was minted/updated.
-    // Subject resolution at read time keys on this canonical name, so a read
-    // miss often traces back to a name that was never written this way.
+    entity_put(wtxn, keys, scope, id, *ty, &mention).map_err(|e| entity_op_err("entity_put", e))?;
+    // Write-path trace: which entity was minted, and under which subject.
+    // The spelling is NOT logged: it is payload under that subject's key,
+    // and a log line is not a place a destroyed key can reach.
     tracing::debug!(
         target: "brain_ops::write_trace",
         ?id,
-        canonical = %e.canonical_name,
-        type_id = ?e.entity_type,
+        subject = ?mention.subject,
+        type_id = ?ty,
         "write: entity upserted"
     );
     Ok(PhaseAck::UpsertedEntity(id))
@@ -127,6 +161,7 @@ pub fn apply_upsert_entity(
 
 pub fn apply_tombstone_entity(
     wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -142,8 +177,10 @@ pub fn apply_tombstone_entity(
         return Err(ApplyError::PhaseMisShape("expected Tombstone(Entity)"));
     };
     entity_scope_guard(wtxn, *id, write)?;
-    entity_tombstone(wtxn, *id, *at_unix_nanos)
-        .map_err(|e| ApplyError::Metadata(format!("entity_tombstone: {e}")))?;
+    // Retiring the row tears down every resolver structure the entity's
+    // mentions imply, which needs the keys that read those spellings: a tag
+    // is a digest of a name, so it cannot be removed without recomputing it.
+    entity_tombstone(wtxn, keys, *id).map_err(|e| entity_op_err("entity_tombstone", e))?;
     Ok(PhaseAck::Tombstoned {
         target: *target,
         tombstoned_at_unix_nanos: *at_unix_nanos,
@@ -183,7 +220,7 @@ pub fn apply_merge_entities(
         *grace_seconds,
         *at_unix_nanos,
     )
-    .map_err(|e| ApplyError::Metadata(format!("merge_entity: {e}")))?;
+    .map_err(|e| entity_merge_op_err("merge_entity", e))?;
     Ok(PhaseAck::EntityMerged {
         source: *source,
         target: *target,
@@ -193,15 +230,24 @@ pub fn apply_merge_entities(
     })
 }
 
+/// Record one more mention of an existing entity.
+///
+/// There is no row state to overwrite: the row holds no name, so an update
+/// is the mention and nothing else. The ack's snapshot is the entity as a
+/// read now renders it — by its EARLIEST surviving mention — so an update
+/// that adds a later spelling returns the earlier name, which is the
+/// rendering rule and not a stale read.
 pub fn apply_update_entity(
     wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
     let Phase::UpdateEntity {
         id,
-        canonical_name,
-        aliases,
+        subject,
+        session,
+        spelling,
         attributes_blob,
         at_unix_nanos,
     } = phase
@@ -209,22 +255,20 @@ pub fn apply_update_entity(
         return Err(ApplyError::PhaseMisShape("expected UpdateEntity"));
     };
     entity_scope_guard(wtxn, *id, write)?;
-    let current = entity_get_inside_wtxn(wtxn, *id)
-        .map_err(|e| ApplyError::Metadata(format!("entity_get: {e}")))?
-        .ok_or_else(|| ApplyError::NotFound {
-            what: "entity",
-            detail: format!("{id:?}"),
-        })?;
-    let mut next = current;
-    next.canonical_name = canonical_name.clone();
-    next.normalized_name = normalize_name(canonical_name);
-    next.aliases = aliases.clone();
-    next.attributes = EntityAttributes::from(attributes_blob.clone());
+    let mention = MentionWrite {
+        subject: *subject,
+        session: *session,
+        memory_id: NO_CITING_MEMORY,
+        recorded_at_unix_nanos: *at_unix_nanos,
+        payload: brain_metadata::tables::entity_mention::MentionPayload {
+            spelling: spelling.clone(),
+            attributes: attributes_blob.clone(),
+        },
+    };
+    entity_mention_record(wtxn, keys, *id, &mention)
+        .map_err(|e| entity_op_err("entity_mention_record", e))?;
 
-    entity_update(wtxn, &next, *at_unix_nanos)
-        .map_err(|e| ApplyError::Metadata(format!("entity_update: {e}")))?;
-
-    let persisted = entity_get_inside_wtxn(wtxn, *id)
+    let persisted = entity_get_inside_wtxn(wtxn, keys, *id)
         .map_err(|e| ApplyError::Metadata(format!("entity_get post-update: {e}")))?
         .ok_or_else(|| ApplyError::Invariant(format!("entity {id:?} missing post-update")))?;
 
@@ -236,30 +280,44 @@ pub fn apply_update_entity(
 
 pub fn apply_rename_entity(
     wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
     let Phase::RenameEntity {
         id,
-        new_canonical_name,
+        subject,
+        session,
+        new_spelling,
         at_unix_nanos,
     } = phase
     else {
         return Err(ApplyError::PhaseMisShape("expected RenameEntity"));
     };
     entity_scope_guard(wtxn, *id, write)?;
-    let current = entity_get_inside_wtxn(wtxn, *id)
+    // The name the ack reports as the old one is what a read rendered
+    // before this write: the earliest surviving mention. An entity nobody's
+    // surviving mention names reports `None`: it had no name to report.
+    let old_canonical_name = entity_get_inside_wtxn(wtxn, keys, *id)
         .map_err(|e| ApplyError::Metadata(format!("entity_get: {e}")))?
         .ok_or_else(|| ApplyError::NotFound {
             what: "entity",
             detail: format!("{id:?}"),
-        })?;
-    let old_canonical_name = current.canonical_name.clone();
+        })?
+        .canonical_name;
 
-    entity_rename(wtxn, *id, new_canonical_name.clone(), *at_unix_nanos)
-        .map_err(|e| ApplyError::Metadata(format!("entity_rename: {e}")))?;
+    let mention = MentionWrite {
+        subject: *subject,
+        session: *session,
+        memory_id: NO_CITING_MEMORY,
+        recorded_at_unix_nanos: *at_unix_nanos,
+        payload: brain_metadata::tables::entity_mention::MentionPayload::named(
+            new_spelling.clone(),
+        ),
+    };
+    entity_rename(wtxn, keys, *id, &mention).map_err(|e| entity_op_err("entity_rename", e))?;
 
-    let persisted = entity_get_inside_wtxn(wtxn, *id)
+    let persisted = entity_get_inside_wtxn(wtxn, keys, *id)
         .map_err(|e| ApplyError::Metadata(format!("entity_get post-rename: {e}")))?
         .ok_or_else(|| ApplyError::Invariant(format!("entity {id:?} missing post-rename")))?;
 
@@ -276,11 +334,8 @@ pub fn apply_rename_entity(
 /// the proposal is missing, already-terminal, or the underlying
 /// merge's pre-conditions don't hold.
 ///
-/// Used by both the admin "approve by id" path (operator clicks
-/// approve) and the ambiguity-resolver worker's "auto-apply"
-/// path — the worker uses [`apply_approve_merge_with_status`] to
-/// stamp `AutoApplied` instead of `Approved` so audit can tell them
-/// apart.
+/// The ambiguity-resolver worker, which does promote proposals, stamps
+/// `AutoApplied` through its own write path.
 pub fn apply_approve_merge(
     wtxn: &WriteTransaction,
     phase: &Phase,
@@ -306,9 +361,9 @@ pub fn apply_approve_merge(
     )
 }
 
-/// Lower-level approve that lets the worker stamp `AutoApplied` instead
-/// of `Approved`. Re-used by [`apply_approve_merge`] and by direct
-/// worker-side callers.
+/// Lower-level approve that takes the terminal status to stamp, so a
+/// caller can record `AutoApplied` rather than `Approved`. Its only
+/// caller is [`apply_approve_merge`]; no worker reaches it.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_approve_merge_with_status(
     wtxn: &WriteTransaction,
@@ -317,9 +372,10 @@ pub fn apply_approve_merge_with_status(
     grace_seconds: u64,
     at_unix_nanos: u64,
     new_status: u8,
-    _write: &Write,
+    write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
-    let proposal = proposal_get_inside_wtxn(wtxn, proposal_id)
+    let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
+    let proposal = proposal_get_inside_wtxn(wtxn, scope, proposal_id)
         .map_err(|e| ApplyError::Metadata(format!("proposal_get: {e}")))?
         .ok_or_else(|| ApplyError::NotFound {
             what: "merge_proposal",
@@ -353,10 +409,11 @@ pub fn apply_approve_merge_with_status(
         grace_seconds,
         at_unix_nanos,
     )
-    .map_err(|e| ApplyError::Metadata(format!("merge_entity: {e}")))?
+    .map_err(|e| entity_merge_op_err("merge_entity", e))?
     .merge_id;
     update_proposal_status(
         wtxn,
+        scope,
         proposal_id,
         new_status,
         proposal.last_recheck_confidence,
@@ -374,7 +431,7 @@ pub fn apply_approve_merge_with_status(
 pub fn apply_reject_merge(
     wtxn: &WriteTransaction,
     phase: &Phase,
-    _write: &Write,
+    write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
     let Phase::RejectMerge {
         proposal_id,
@@ -383,7 +440,8 @@ pub fn apply_reject_merge(
     else {
         return Err(ApplyError::PhaseMisShape("expected RejectMerge"));
     };
-    let proposal = proposal_get_inside_wtxn(wtxn, *proposal_id)
+    let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
+    let proposal = proposal_get_inside_wtxn(wtxn, scope, *proposal_id)
         .map_err(|e| ApplyError::Metadata(format!("proposal_get: {e}")))?
         .ok_or_else(|| ApplyError::NotFound {
             what: "merge_proposal",
@@ -397,6 +455,7 @@ pub fn apply_reject_merge(
     }
     update_proposal_status(
         wtxn,
+        scope,
         *proposal_id,
         proposal_status::REJECTED,
         proposal.last_recheck_confidence,
@@ -427,7 +486,7 @@ pub fn apply_unmerge_entities(
     entity_scope_guard(wtxn, *merged, write)?;
     let survivor =
         brain_metadata::entity::merge::unmerge_entity(wtxn, *merged, *actor, *at_unix_nanos)
-            .map_err(|e| ApplyError::Metadata(format!("unmerge_entity: {e}")))?;
+            .map_err(|e| entity_merge_op_err("unmerge_entity", e))?;
 
     Ok(PhaseAck::EntitiesUnmerged {
         restored: *merged,
@@ -435,113 +494,29 @@ pub fn apply_unmerge_entities(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 mod tests {
-    fn __ts() -> brain_metadata::RowScope {
-        brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
-    }
-
+    //! The entity apply path, asserted against the mention model: a create
+    //! names a subject and a read renders the name from that subject's
+    //! mention, never from a column on the row.
     use super::*;
     use brain_core::{EntityAttributes, EntityId, EntityType};
-    use brain_metadata::MetadataDb;
-    use tempfile::TempDir;
-
-    use crate::write::{Phase, Write, WriteId};
-
-    fn open_db() -> (TempDir, MetadataDb) {
-        let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
-        (dir, db)
-    }
-
-    fn empty_write() -> Write {
-        Write::single(
-            WriteId::new(),
-            brain_core::SpaceId::default(),
-            Phase::ReclaimSlots { slots: Vec::new() },
-        )
-    }
-
-    #[test]
-    fn upsert_entity_writes_row() {
-        let (_dir, db) = open_db();
-        let id = EntityId::new();
-        let phase = Phase::UpsertEntity {
-            id,
-            ty: EntityType::PERSON_ID,
-            session: brain_core::SessionId::DEFAULT,
-            canonical: "Alice".into(),
-            normalized: brain_metadata::entity::ops::normalize_name("Alice"),
-            aliases: Vec::new(),
-            attributes: EntityAttributes::empty(),
-            created_at_unix_nanos: 1_700_000_000_000,
-        };
-        let wtxn = db.write_txn().unwrap();
-        let ack = apply_upsert_entity(&wtxn, &phase, &empty_write()).unwrap();
-        assert!(matches!(ack, PhaseAck::UpsertedEntity(eid) if eid == id));
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let got = brain_metadata::entity::ops::entity_get(&rtxn, id).unwrap();
-        let e = got.expect("entity must exist after upsert");
-        assert_eq!(e.canonical_name, "Alice");
-    }
-
-    #[test]
-    fn tombstone_entity_marks_merged_or_inactive() {
-        let (_dir, db) = open_db();
-        let id = EntityId::new();
-        // Seed.
-        {
-            let wtxn = db.write_txn().unwrap();
-            let e = Entity::new_active(
-                id,
-                EntityType::PERSON_ID,
-                "Alice".into(),
-                brain_metadata::entity::ops::normalize_name("Alice"),
-                1_700_000_000_000,
-            );
-            entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &e).unwrap();
-            wtxn.commit().unwrap();
-        }
-        // Tombstone via apply.
-        let phase = Phase::Tombstone {
-            target: TombstoneTarget::Entity(id),
-            reason: 0,
-            at_unix_nanos: 1_700_000_001_000,
-        };
-        // The write must carry the SAME scope the entity was seeded under
-        // (`__ts()`); the apply-layer tenant wall now rejects a mismatch.
-        let ts = __ts();
-        let scoped_write = Write::single(
-            WriteId::new(),
-            ts.space(),
-            Phase::ReclaimSlots { slots: Vec::new() },
-        )
-        .with_namespace(ts.namespace());
-        let wtxn = db.write_txn().unwrap();
-        let ack = apply_tombstone_entity(&wtxn, &phase, &scoped_write).unwrap();
-        assert!(matches!(ack, PhaseAck::Tombstoned { .. }));
-        wtxn.commit().unwrap();
-    }
-}
-
-#[cfg(all(test, not(miri)))]
-mod tenant_wall_tests {
-    //! Cross-tenant write isolation for the entity apply path. A caller
-    //! in tenant B must not tombstone / update / rename / merge an entity
-    //! owned by tenant A; the mutation reads as NotFound and A's row is
-    //! left untouched.
-    use super::*;
-    use brain_core::EntityType;
     use brain_metadata::entity::merge::MergeActor;
-    use brain_metadata::entity::ops::{entity_get, entity_put, normalize_name};
+    use brain_metadata::entity::ops::{entity_get, entity_rendered_name};
+    use brain_metadata::tables::entity_mention::{
+        fixture_entity_keys, InMemoryEntityKeys, FIXTURE_SUBJECT,
+    };
     use brain_metadata::{MetadataDb, RowScope};
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     use crate::write::{Phase, TombstoneTarget, Write, WriteId};
 
     const NOW: u64 = 1_700_000_000_000_000_000;
+
+    fn keys() -> InMemoryEntityKeys {
+        fixture_entity_keys()
+    }
 
     fn scope_a() -> RowScope {
         RowScope::from_bytes(1, [0xA1; 16])
@@ -550,9 +525,13 @@ mod tenant_wall_tests {
         RowScope::from_bytes(2, [0xB2; 16])
     }
 
+    /// A store whose entity key source is the fixture's, so the apply path
+    /// and the assertions compute the same tags and open the same mentions.
     fn open_db() -> (TempDir, MetadataDb) {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb"))
+            .unwrap()
+            .with_entity_keys(Arc::new(keys()));
         (dir, db)
     }
 
@@ -560,20 +539,149 @@ mod tenant_wall_tests {
         Write::single(WriteId::new(), scope.space(), phase).with_namespace(scope.namespace())
     }
 
+    fn create_phase(id: EntityId, name: &str) -> Phase {
+        Phase::UpsertEntity {
+            id,
+            ty: EntityType::PERSON_ID,
+            subject: Some(FIXTURE_SUBJECT),
+            session: brain_core::SessionId::DEFAULT,
+            canonical: name.into(),
+            attributes: EntityAttributes::empty(),
+            created_at_unix_nanos: NOW,
+        }
+    }
+
     fn seed_entity(db: &MetadataDb, scope: RowScope, name: &str) -> EntityId {
         let id = EntityId::new();
-        let e = Entity::new_active(
-            id,
-            EntityType::PERSON_ID,
-            name.into(),
-            normalize_name(name),
-            NOW,
-        );
+        let phase = create_phase(id, name);
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, scope, brain_core::SessionId::DEFAULT, &e).unwrap();
+        apply_upsert_entity(&wtxn, &keys(), &phase, &write_for(scope, phase.clone())).unwrap();
         wtxn.commit().unwrap();
         id
     }
+
+    /// A create stores no spelling on the row: the name comes back only
+    /// because the create also recorded a mention, and it comes back through
+    /// the key that mention was sealed under.
+    #[test]
+    fn an_upsert_names_the_entity_through_its_mention_and_not_the_row() {
+        let (_dir, db) = open_db();
+        let id = EntityId::new();
+        let phase = create_phase(id, "Alice");
+        let wtxn = db.write_txn().unwrap();
+        let ack = apply_upsert_entity(&wtxn, &keys(), &phase, &write_for(scope_a(), phase.clone()))
+            .unwrap();
+        assert!(matches!(ack, PhaseAck::UpsertedEntity(eid) if eid == id));
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        // Rendered with the keys: the spelling is there.
+        let rendered = entity_rendered_name(&rtxn, &keys(), id)
+            .unwrap()
+            .expect("the create's mention names the entity");
+        assert_eq!(rendered.canonical_name, "Alice");
+
+        // Rendered with a key source holding the tag key but NOT the
+        // subject's data key: the entity exists and is unnamed. That is the
+        // mechanism — the name is payload under a subject's key, so losing
+        // the key loses the name while the identity row survives.
+        let tag_only = InMemoryEntityKeys::new([0x5A; 32]);
+        assert!(
+            entity_rendered_name(&rtxn, &tag_only, id)
+                .unwrap()
+                .is_none(),
+            "without the writing subject's data key the entity must be unnamed"
+        );
+        let unnamed = entity_get(&rtxn, &tag_only, id).unwrap().unwrap();
+        assert_eq!(unnamed.id, id);
+        assert_eq!(unnamed.canonical_name, None);
+        assert_eq!(unnamed.created_at_unix_nanos, None);
+    }
+
+    /// An update is one more mention, and a read still renders the EARLIEST
+    /// surviving one — which is what makes the second spelling an alias
+    /// rather than an overwrite.
+    #[test]
+    fn an_update_adds_a_mention_and_the_earliest_one_still_names_the_entity() {
+        let (_dir, db) = open_db();
+        let id = seed_entity(&db, scope_a(), "Alice");
+        let phase = Phase::UpdateEntity {
+            id,
+            subject: Some(FIXTURE_SUBJECT),
+            session: brain_core::SessionId::DEFAULT,
+            spelling: "Alice Liddell".into(),
+            attributes_blob: Vec::new(),
+            at_unix_nanos: NOW + 1_000,
+        };
+        let wtxn = db.write_txn().unwrap();
+        let ack = apply_update_entity(&wtxn, &keys(), &phase, &write_for(scope_a(), phase.clone()))
+            .unwrap();
+        wtxn.commit().unwrap();
+        let PhaseAck::EntityUpdated { snapshot, .. } = ack else {
+            panic!("expected EntityUpdated");
+        };
+        assert_eq!(snapshot.canonical_name.as_deref(), Some("Alice"));
+        assert!(
+            snapshot.aliases.iter().any(|a| a == "Alice Liddell"),
+            "the later spelling is an alias, not an overwrite: {:?}",
+            snapshot.aliases
+        );
+    }
+
+    /// A rename promotes the new spelling to the identity tag, and the ack
+    /// reports the name the read rendered before it.
+    #[test]
+    fn a_rename_reports_the_name_the_read_rendered_before_it() {
+        let (_dir, db) = open_db();
+        let id = seed_entity(&db, scope_a(), "Alice");
+        let phase = Phase::RenameEntity {
+            id,
+            subject: Some(FIXTURE_SUBJECT),
+            session: brain_core::SessionId::DEFAULT,
+            new_spelling: "Alicia".into(),
+            at_unix_nanos: NOW + 1_000,
+        };
+        let wtxn = db.write_txn().unwrap();
+        let ack = apply_rename_entity(&wtxn, &keys(), &phase, &write_for(scope_a(), phase.clone()))
+            .unwrap();
+        wtxn.commit().unwrap();
+        let PhaseAck::EntityRenamed {
+            old_canonical_name, ..
+        } = ack
+        else {
+            panic!("expected EntityRenamed");
+        };
+        assert_eq!(old_canonical_name.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn tombstone_entity_retires_the_row() {
+        let (_dir, db) = open_db();
+        let id = seed_entity(&db, scope_a(), "Alice");
+        let phase = Phase::Tombstone {
+            target: TombstoneTarget::Entity(id),
+            reason: 0,
+            at_unix_nanos: NOW + 1_000,
+        };
+        let wtxn = db.write_txn().unwrap();
+        let ack =
+            apply_tombstone_entity(&wtxn, &keys(), &phase, &write_for(scope_a(), phase.clone()))
+                .unwrap();
+        assert!(matches!(ack, PhaseAck::Tombstoned { .. }));
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        let got = brain_metadata::entity::ops::entity_identity_get(&rtxn, id)
+            .unwrap()
+            .unwrap();
+        assert!(got.is_tombstoned());
+    }
+
+    // ---------------------------------------------------------------
+    // Cross-tenant write isolation. A caller in tenant B must not
+    // tombstone / update / rename / merge an entity owned by tenant A;
+    // the mutation reads as NotFound and A's row is left untouched.
+    // ---------------------------------------------------------------
 
     #[test]
     fn cross_tenant_tombstone_denied_and_row_untouched() {
@@ -585,59 +693,70 @@ mod tenant_wall_tests {
             at_unix_nanos: NOW + 1_000,
         };
         let wtxn = db.write_txn().unwrap();
-        let err = apply_tombstone_entity(&wtxn, &phase, &write_for(scope_b(), phase.clone()))
-            .expect_err("tenant B must not tombstone tenant A's entity");
+        let err =
+            apply_tombstone_entity(&wtxn, &keys(), &phase, &write_for(scope_b(), phase.clone()))
+                .expect_err("tenant B must not tombstone tenant A's entity");
         assert!(matches!(err, ApplyError::NotFound { what: "entity", .. }));
         drop(wtxn);
 
         let rtxn = db.read_txn().unwrap();
-        let got = entity_get(&rtxn, id).unwrap().expect("A's entity present");
-        assert_eq!(
-            got.flags & brain_metadata::tables::entity::flags::TOMBSTONED,
-            0
-        );
+        let got = brain_metadata::entity::ops::entity_identity_get(&rtxn, id)
+            .unwrap()
+            .expect("A's entity present");
+        assert!(!got.is_tombstoned());
     }
 
     #[test]
-    fn cross_tenant_update_denied_and_row_untouched() {
+    fn cross_tenant_update_denied_and_name_untouched() {
         let (_dir, db) = open_db();
         let id = seed_entity(&db, scope_a(), "Alice");
         let phase = Phase::UpdateEntity {
             id,
-            canonical_name: "Mallory".into(),
-            aliases: Vec::new(),
+            subject: Some(FIXTURE_SUBJECT),
+            session: brain_core::SessionId::DEFAULT,
+            spelling: "Mallory".into(),
             attributes_blob: Vec::new(),
             at_unix_nanos: NOW + 1_000,
         };
         let wtxn = db.write_txn().unwrap();
-        let err = apply_update_entity(&wtxn, &phase, &write_for(scope_b(), phase.clone()))
+        let err = apply_update_entity(&wtxn, &keys(), &phase, &write_for(scope_b(), phase.clone()))
             .expect_err("tenant B must not update tenant A's entity");
         assert!(matches!(err, ApplyError::NotFound { what: "entity", .. }));
         drop(wtxn);
 
         let rtxn = db.read_txn().unwrap();
-        let got = entity_get(&rtxn, id).unwrap().unwrap();
-        assert_eq!(got.canonical_name, "Alice", "A's name must be unchanged");
+        let got = entity_get(&rtxn, &keys(), id).unwrap().unwrap();
+        assert_eq!(
+            got.canonical_name.as_deref(),
+            Some("Alice"),
+            "A's name must be unchanged"
+        );
+        assert!(
+            !got.aliases.iter().any(|a| a == "Mallory"),
+            "B's spelling must not have become an alias of A's entity"
+        );
     }
 
     #[test]
-    fn cross_tenant_rename_denied_and_row_untouched() {
+    fn cross_tenant_rename_denied_and_name_untouched() {
         let (_dir, db) = open_db();
         let id = seed_entity(&db, scope_a(), "Alice");
         let phase = Phase::RenameEntity {
             id,
-            new_canonical_name: "Mallory".into(),
+            subject: Some(FIXTURE_SUBJECT),
+            session: brain_core::SessionId::DEFAULT,
+            new_spelling: "Mallory".into(),
             at_unix_nanos: NOW + 1_000,
         };
         let wtxn = db.write_txn().unwrap();
-        let err = apply_rename_entity(&wtxn, &phase, &write_for(scope_b(), phase.clone()))
+        let err = apply_rename_entity(&wtxn, &keys(), &phase, &write_for(scope_b(), phase.clone()))
             .expect_err("tenant B must not rename tenant A's entity");
         assert!(matches!(err, ApplyError::NotFound { what: "entity", .. }));
         drop(wtxn);
 
         let rtxn = db.read_txn().unwrap();
-        let got = entity_get(&rtxn, id).unwrap().unwrap();
-        assert_eq!(got.canonical_name, "Alice");
+        let got = entity_get(&rtxn, &keys(), id).unwrap().unwrap();
+        assert_eq!(got.canonical_name.as_deref(), Some("Alice"));
     }
 
     #[test]
@@ -663,8 +782,10 @@ mod tenant_wall_tests {
         drop(wtxn);
 
         let rtxn = db.read_txn().unwrap();
-        let got = entity_get(&rtxn, merged).unwrap().unwrap();
-        assert!(got.merged_into.is_none(), "A's entity must not be merged");
+        let got = brain_metadata::entity::ops::entity_identity_get(&rtxn, merged)
+            .unwrap()
+            .unwrap();
+        assert!(got.merged_into().is_none(), "A's entity must not be merged");
     }
 
     #[test]
@@ -677,15 +798,49 @@ mod tenant_wall_tests {
             at_unix_nanos: NOW + 1_000,
         };
         let wtxn = db.write_txn().unwrap();
-        apply_tombstone_entity(&wtxn, &phase, &write_for(scope_a(), phase.clone()))
+        apply_tombstone_entity(&wtxn, &keys(), &phase, &write_for(scope_a(), phase.clone()))
             .expect("same-tenant tombstone must succeed");
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
-        let got = entity_get(&rtxn, id).unwrap().unwrap();
-        assert_ne!(
-            got.flags & brain_metadata::tables::entity::flags::TOMBSTONED,
-            0
+        let got = brain_metadata::entity::ops::entity_identity_get(&rtxn, id)
+            .unwrap()
+            .unwrap();
+        assert!(got.is_tombstoned());
+    }
+
+    /// The §6b uniqueness refusal reaches the wire as a conflict, and it
+    /// carries no spelling: a tag is engine-internal, and a refusal is not a
+    /// surface for the name either.
+    #[test]
+    fn entity_faults_are_classified_for_the_wire() {
+        assert!(matches!(
+            entity_op_err(
+                "entity_mention_record",
+                brain_metadata::entity::ops::EntityOpError::NotFound(EntityId::new())
+            ),
+            ApplyError::NotFound { what: "entity", .. }
+        ));
+        let dup = entity_op_err(
+            "entity_put",
+            brain_metadata::entity::ops::EntityOpError::DuplicateNameTag {
+                type_id: brain_core::EntityTypeId::from(1),
+                existing: EntityId::new(),
+            },
         );
+        assert!(matches!(dup, ApplyError::Conflict(_)));
+        assert!(
+            !format!("{dup:?}").contains("Alice"),
+            "a duplicate-tag refusal must not carry a spelling"
+        );
+        assert!(matches!(
+            entity_op_err(
+                "entity_put",
+                brain_metadata::entity::ops::EntityOpError::Storage(
+                    redb::StorageError::DatabaseClosed
+                )
+            ),
+            ApplyError::Metadata(_)
+        ));
     }
 }

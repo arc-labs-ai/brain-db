@@ -10,9 +10,8 @@
 //! **Scope.** With `?shard=N` omitted the query is **deployment-wide**: it
 //! fans out to every shard and merges their pages into the single global
 //! order the selected index implies. Passing `?shard=N` slices a single
-//! shard (back-compat). `by=memory` is always single-shard — a `MemoryId`
-//! encodes its owning shard in its high bits, so the handler routes
-//! straight to that shard and never fans out.
+//! shard. `by=memory` is deployment-wide unless `?shard=N` narrows it, like
+//! the other selectors; its rows merge by `audit_id`.
 //!
 //! Query shape:
 //! `GET /v1/audit?by=<memory|extractor|time|resolution>&<selector>&limit=<n>&cursor=<opaque>[&shard=N]`
@@ -27,7 +26,7 @@
 //! up to 100 000 rows in one array (a `next_cursor` is returned only if
 //! that ceiling is hit).
 //!
-//! **Cursors.** A single-shard query (`?shard=N` or `by=memory`) uses the
+//! **Cursors.** A single-shard query (`?shard=N`) uses the
 //! simple `base64url(ts_be[8] ++ audit_id[16])` token encoding that shard's
 //! last index key. A deployment-wide query uses a **compound cursor**: a
 //! versioned, per-shard vector of positions (each shard is `Start`,
@@ -47,10 +46,10 @@
 mod export;
 mod query;
 
+use crate::shard::ResolutionAuditView;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use brain_core::MemoryId;
-use brain_metadata::tables::audit::{ExtractionAudit, ResolutionAudit};
+use brain_metadata::tables::audit::ExtractionAudit;
 
 use crate::shard::{AuditCursor, AuditPage, AuditSelector, ShardHandle};
 
@@ -204,13 +203,6 @@ fn decode_cursor(raw: &str) -> Result<AuditCursor, String> {
     })
 }
 
-/// The owning shard of a `by=memory` audit query. A `MemoryId` encodes its
-/// shard in its high 16 bits, so an audit-by-memory read is inherently
-/// single-shard: route straight to the owner, never fan out.
-fn owning_shard(memory_bytes: [u8; 16]) -> usize {
-    MemoryId::from_be_bytes(memory_bytes).shard() as usize
-}
-
 /// One shard's pagination position within a deployment-wide query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShardPos {
@@ -351,10 +343,10 @@ async fn deployment_wide_page(
             bufs,
             positions,
             limit,
-            |r: &ResolutionAudit| (0u64, r.audit_id_bytes),
-            |r: &ResolutionAudit| AuditCursor {
-                ts: r.created_at_unix_nanos,
-                audit_id: r.audit_id_bytes,
+            |r: &ResolutionAuditView| (0u64, r.audit.audit_id_bytes),
+            |r: &ResolutionAuditView| AuditCursor {
+                ts: r.audit.created_at_unix_nanos,
+                audit_id: r.audit.audit_id_bytes,
             },
         );
         Ok((AuditPage::Resolution { rows, next: None }, next_positions))
@@ -549,6 +541,8 @@ fn page_to_json(page: &AuditPage, next_cursor: Option<&str>) -> String {
                 if i > 0 {
                     out.push(',');
                 }
+                let candidate_name = r.candidate_name.as_deref();
+                let r = &r.audit;
                 let resolved = match &r.resolved_entity_bytes {
                     Some(b) => format!("\"{}\"", hex_encode(b)),
                     None => "null".to_string(),
@@ -559,7 +553,7 @@ fn page_to_json(page: &AuditPage, next_cursor: Option<&str>) -> String {
                      \"resolved_entity\":{re},\"outcome\":{oc},\"confidence\":{cf},\
                      \"created_at_unix_nanos\":{ct},\"candidates_blob\":\"{cb}\"}}",
                     aid = hex_encode(&r.audit_id_bytes),
-                    cn = json_string(&r.candidate_name),
+                    cn = candidate_name.map_or_else(|| "null".to_string(), json_string),
                     et = r.entity_type_id,
                     re = resolved,
                     oc = r.outcome,
@@ -728,12 +722,6 @@ mod tests {
     fn compound_cursor_rejects_garbage() {
         assert!(decode_compound_cursor("!!!", 1).is_err());
         assert!(decode_compound_cursor(&URL_SAFE_NO_PAD.encode([0u8; 1]), 1).is_err());
-    }
-
-    #[test]
-    fn owning_shard_reads_high_bits() {
-        let id = MemoryId::pack(5, 0, 0);
-        assert_eq!(owning_shard(id.to_be_bytes()), 5);
     }
 
     #[test]

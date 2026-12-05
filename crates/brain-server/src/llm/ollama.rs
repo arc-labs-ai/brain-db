@@ -41,8 +41,16 @@ impl OllamaSummarizer {
 }
 
 impl Summarizer for OllamaSummarizer {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    /// `namespace` is accepted and ignored: a locally-hosted model has no
+    /// credential to resolve and bills no one, so there is nothing to
+    /// attribute the call to.
     fn summarize<'a>(
         &'a self,
+        _namespace: &'a str,
         memories: &'a [&'a str],
     ) -> Pin<Box<dyn Future<Output = Result<String, SummarizerError>> + 'a>> {
         let bridge = self.bridge.clone();
@@ -88,12 +96,15 @@ pub(crate) struct OllamaOptions {
     pub temperature: f32,
 }
 
+/// Abandons the whole round trip past `timeout`; the client bounds only how
+/// long a connection may take to establish.
 pub(crate) async fn execute(
     client: &reqwest::Client,
     req: OllamaRequest,
+    timeout: std::time::Duration,
 ) -> Result<String, SummarizerError> {
     let OllamaRequest { url, body } = req;
-    let resp = match client.post(&url).json(&body).send().await {
+    let resp = match client.post(&url).timeout(timeout).json(&body).send().await {
         Ok(r) => r,
         Err(e) => {
             return Err(SummarizerError::Failed(format!("ollama POST {url}: {e}")));

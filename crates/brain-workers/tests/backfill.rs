@@ -1,8 +1,7 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Backfill worker integration tests.
 //!
-//! Guards the resumable/cancelable backfill machinery now wired to the
-//! `ADMIN_BACKFILL` / `ADMIN_BACKFILL_CANCEL` wire ops: a submitted run
+//! Guards the resumable/cancelable backfill machinery behind the HTTP
+//! backfill routes: a submitted run
 //! walks the `(memory × extractor)` grid, checkpointing each pair in the
 //! shared `worker_checkpoints` redb table; a restart (drop + re-create the
 //! worker over the same redb) resumes from the checkpoints without
@@ -11,6 +10,7 @@
 //! pair processed (bug #6); and a pair past the per-item attempt cap is
 //! reported `failed`, not `skipped` (bug #8).
 
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,13 +18,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use brain_core::{
     BackfillRange, BackfillRequest, ExtractorId, MemoryId, MemoryKind, SessionId, SpaceId,
 };
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::worker_checkpoints;
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_metadata::tables::worker_checkpoints::{self, CheckpointSubject};
+use brain_ops::OpsContext;
+use brain_planner::SharedMetadataDb;
 use brain_workers::workers::backfill::{BackfillWorker, MAX_ATTEMPTS_PER_ITEM, WORKER_ID};
 use brain_workers::{Worker, WorkerConfig, WorkerContext, WorkerKind};
 use uuid::Uuid;
@@ -35,32 +33,41 @@ use uuid::Uuid;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
     }
 }
 
-/// Build an `OpsContext` over a metadata DB at `db_path`. The DB is
-/// re-openable, so a resume test can drop the worker + ctx and reopen the
-/// same path to prove the checkpoints survived.
-fn build_ctx(db_path: &std::path::Path) -> (Arc<OpsContext>, SharedMetadataDb) {
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+/// Build an `OpsContext` over a shard rooted at `shard_root`, and hand back the
+/// two stores this worker reads.
+///
+/// The split is load-bearing. The memory rows the run sweeps are per-namespace
+/// (`tenant`), while the per-pair checkpoints are shard-level state and stay in
+/// the shared store (`shard`) — the worker says so at the one place it reaches
+/// for them. Seeding memories into the shard store leaves the sweep nothing to
+/// find; reading checkpoints out of a namespace store finds nothing the worker
+/// wrote.
+///
+/// The stores are re-openable, so a resume test can drop the worker + ctx and
+/// reopen the same root to prove the checkpoints survived.
+fn build_ctx(shard_root: &std::path::Path) -> (Rc<OpsContext>, SharedMetadataDb, SharedMetadataDb) {
+    let fx = brain_workers::test_support::shard_fixture(
+        shard_root,
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
-    let ctx = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
-    (ctx, metadata)
+    let tenant = fx.tenant.clone();
+    let shard = fx.shard.clone();
+    let ctx = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+    (ctx, tenant, shard)
 }
 
 fn now_unix_nanos() -> u64 {
@@ -88,6 +95,8 @@ fn seed_memory(metadata: &SharedMetadataDb, slot: u64) -> MemoryId {
             SessionId(1),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             1.0,
@@ -103,11 +112,11 @@ fn seed_memory(metadata: &SharedMetadataDb, slot: u64) -> MemoryId {
 /// Reconstruct the worker's per-pair checkpoint key. Matches the
 /// `item_key_for` layout in the worker: `memory_id` big-endian (16 bytes)
 /// followed by `extractor_id` little-endian (4 bytes).
-fn item_key(memory_id: MemoryId, extractor_id_raw: u32) -> Vec<u8> {
-    let mut k = Vec::with_capacity(20);
-    k.extend_from_slice(&memory_id.raw().to_be_bytes());
-    k.extend_from_slice(&extractor_id_raw.to_le_bytes());
-    k
+fn item_key(memory_id: MemoryId, extractor_id_raw: u32) -> CheckpointSubject {
+    CheckpointSubject::MemoryExtractor {
+        memory: memory_id.to_be_bytes(),
+        extractor_id: extractor_id_raw,
+    }
 }
 
 fn checkpoint_completed(metadata: &SharedMetadataDb, memory_id: MemoryId, ext: u32) -> bool {
@@ -127,7 +136,7 @@ fn small_batch_config(batch_size: usize) -> WorkerConfig {
     }
 }
 
-async fn run_cycle(worker: &BackfillWorker, ctx: Arc<OpsContext>) -> usize {
+async fn run_cycle(worker: &BackfillWorker, ctx: Rc<OpsContext>) -> usize {
     let wctx = WorkerContext {
         ops: ctx,
         shutdown: Arc::new(AtomicBool::new(false)),
@@ -137,7 +146,7 @@ async fn run_cycle(worker: &BackfillWorker, ctx: Arc<OpsContext>) -> usize {
 
 /// Drive `run_cycle` until the worker reports it is no longer running,
 /// bounded by `max_cycles` so a bug can't hang the suite.
-async fn drive_to_completion(worker: &BackfillWorker, ctx: &Arc<OpsContext>, max_cycles: usize) {
+async fn drive_to_completion(worker: &BackfillWorker, ctx: &Rc<OpsContext>, max_cycles: usize) {
     for _ in 0..max_cycles {
         run_cycle(worker, ctx.clone()).await;
         if !worker.progress().running {
@@ -227,7 +236,7 @@ impl Rng {
 fn processes_all_seeded_memories() {
     glommio_run(|| async {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, metadata) = build_ctx(&dir.path().join("meta.redb"));
+        let (ctx, metadata, checkpoints) = build_ctx(dir.path());
         let ids: Vec<MemoryId> = (0..3).map(|s| seed_memory(&metadata, s)).collect();
 
         let worker = BackfillWorker::new();
@@ -242,7 +251,7 @@ fn processes_all_seeded_memories() {
         assert_eq!(p.failed, 0);
         for id in &ids {
             assert!(
-                checkpoint_completed(&metadata, *id, 1),
+                checkpoint_completed(&checkpoints, *id, 1),
                 "{id:?} not completed"
             );
         }
@@ -253,13 +262,13 @@ fn processes_all_seeded_memories() {
 fn resumes_after_restart_without_dup_or_skip() {
     glommio_run(|| async {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("meta.redb");
+        let db_path = dir.path().to_path_buf();
         let ids: Vec<MemoryId>;
 
         // First worker: batch_size = 2 so a single cycle stops after two
         // memories, leaving the run mid-flight.
         {
-            let (ctx, metadata) = build_ctx(&db_path);
+            let (ctx, metadata, checkpoints) = build_ctx(&db_path);
             ids = (0..4).map(|s| seed_memory(&metadata, s)).collect();
             let worker = BackfillWorker::new().with_config(small_batch_config(2));
             let req = BackfillRequest::new(BackfillRange::All, vec![ExtractorId(1)]).dry_run();
@@ -272,7 +281,7 @@ fn resumes_after_restart_without_dup_or_skip() {
             // Two memories checkpointed, two not yet.
             let done = ids
                 .iter()
-                .filter(|id| checkpoint_completed(&metadata, **id, 1))
+                .filter(|id| checkpoint_completed(&checkpoints, **id, 1))
                 .count();
             assert_eq!(done, 2, "two of four checkpointed pre-restart");
         }
@@ -281,7 +290,7 @@ fn resumes_after_restart_without_dup_or_skip() {
         // it re-walks, skips the two already-`Completed`, and finishes the
         // remaining two — no pair re-run, none dropped.
         {
-            let (ctx, metadata) = build_ctx(&db_path);
+            let (ctx, _metadata, checkpoints) = build_ctx(&db_path);
             let worker = BackfillWorker::new().with_config(small_batch_config(2));
             let req = BackfillRequest::new(BackfillRange::All, vec![ExtractorId(1)]).dry_run();
             worker.submit(req);
@@ -297,7 +306,7 @@ fn resumes_after_restart_without_dup_or_skip() {
             );
             for id in &ids {
                 assert!(
-                    checkpoint_completed(&metadata, *id, 1),
+                    checkpoint_completed(&checkpoints, *id, 1),
                     "{id:?} not completed after resume"
                 );
             }
@@ -309,7 +318,7 @@ fn resumes_after_restart_without_dup_or_skip() {
 fn cancel_stops_run_within_a_cycle() {
     glommio_run(|| async {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, metadata) = build_ctx(&dir.path().join("meta.redb"));
+        let (ctx, metadata, checkpoints) = build_ctx(dir.path());
         let ids: Vec<MemoryId> = (0..3).map(|s| seed_memory(&metadata, s)).collect();
 
         let worker = BackfillWorker::new().with_config(small_batch_config(1));
@@ -331,7 +340,7 @@ fn cancel_stops_run_within_a_cycle() {
         assert_eq!(p.completed, 1, "no memory processed after cancel");
         let done = ids
             .iter()
-            .filter(|m| checkpoint_completed(&metadata, **m, 1))
+            .filter(|m| checkpoint_completed(&checkpoints, **m, 1))
             .count();
         assert_eq!(done, 1, "only the pre-cancel memory is checkpointed");
     });
@@ -343,7 +352,7 @@ fn batch_boundary_processes_all_extractors_of_a_memory() {
     // every extractor processed, none dropped at the batch boundary.
     glommio_run(|| async {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, metadata) = build_ctx(&dir.path().join("meta.redb"));
+        let (ctx, metadata, checkpoints) = build_ctx(dir.path());
         let id = seed_memory(&metadata, 0);
 
         // batch_size = 2, but the memory has 3 extractors.
@@ -362,7 +371,7 @@ fn batch_boundary_processes_all_extractors_of_a_memory() {
         assert_eq!(p.completed, 3, "all three (memory, extractor) pairs done");
         for ext in [1u32, 2, 3] {
             assert!(
-                checkpoint_completed(&metadata, id, ext),
+                checkpoint_completed(&checkpoints, id, ext),
                 "extractor {ext} pair was dropped at the batch boundary"
             );
         }
@@ -375,14 +384,15 @@ fn permanently_failed_item_is_counted_failed_not_skipped() {
     // masked as `skipped_already_completed`.
     glommio_run(|| async {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, metadata) = build_ctx(&dir.path().join("meta.redb"));
+        let (ctx, metadata, checkpoints) = build_ctx(dir.path());
         let id = seed_memory(&metadata, 0);
 
         // Pre-seed the (memory, extractor 1) checkpoint as Failed with
         // attempts == MAX_ATTEMPTS_PER_ITEM (drive it there via mark_failed).
         let key = item_key(id, 1);
         {
-            let wtxn = metadata.write_txn().unwrap();
+            // Checkpoints are shard-level.
+            let wtxn = checkpoints.write_txn().unwrap();
             worker_checkpoints::mark_started(&wtxn, WORKER_ID, &key, now_unix_nanos()).unwrap();
             for _ in 0..MAX_ATTEMPTS_PER_ITEM {
                 worker_checkpoints::mark_failed(
@@ -397,7 +407,7 @@ fn permanently_failed_item_is_counted_failed_not_skipped() {
             wtxn.commit().unwrap();
         }
         {
-            let rtxn = metadata.read_txn().unwrap();
+            let rtxn = checkpoints.read_txn().unwrap();
             let row = worker_checkpoints::get(&rtxn, WORKER_ID, &key)
                 .unwrap()
                 .unwrap();
@@ -429,7 +439,7 @@ fn idle_worker_run_cycle_is_a_noop() {
     // A provisioned worker with no submitted run ticks to a no-op.
     glommio_run(|| async {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, _metadata) = build_ctx(&dir.path().join("meta.redb"));
+        let (ctx, _metadata, _checkpoints) = build_ctx(dir.path());
         let worker = BackfillWorker::new();
         assert_eq!(worker.kind(), WorkerKind::Backfill);
         let processed = run_cycle(&worker, ctx.clone()).await;
@@ -471,13 +481,13 @@ fn idle_worker_run_cycle_is_a_noop() {
 async fn run_chaos_scenario(n_mem: u64, n_ext: u32, batch: usize, seed: u64) {
     let label = format!("(n_mem={n_mem}, n_ext={n_ext}, batch={batch}, seed={seed:#x})");
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("meta.redb");
+    let db_path = dir.path().to_path_buf();
     let ext_ids: Vec<ExtractorId> = (1..=n_ext).map(ExtractorId).collect();
     let total = n_mem * u64::from(n_ext);
 
     // Seed the memories once into the persistent redb, then drop the handle.
     let ids: Vec<MemoryId> = {
-        let (_ctx, metadata) = build_ctx(&db_path);
+        let (_ctx, metadata, _checkpoints) = build_ctx(&db_path);
         (0..n_mem).map(|s| seed_memory(&metadata, s)).collect()
     };
 
@@ -507,7 +517,7 @@ async fn run_chaos_scenario(n_mem: u64, n_ext: u32, batch: usize, seed: u64) {
             full_cycles
         };
 
-        let (ctx, metadata) = build_ctx(&db_path);
+        let (ctx, metadata, checkpoints) = build_ctx(&db_path);
         let worker = BackfillWorker::new().with_config(small_batch_config(batch));
         worker.submit(req.clone());
 
@@ -528,7 +538,7 @@ async fn run_chaos_scenario(n_mem: u64, n_ext: u32, batch: usize, seed: u64) {
 
         // Independent, between-crash check on the durable table: the count of
         // Completed pairs never regresses and never exceeds `total`.
-        let table_completed = count_completed(&metadata, &ids, &ext_ids);
+        let table_completed = count_completed(&checkpoints, &ids, &ext_ids);
         assert!(
             table_completed >= prev_table_completed,
             "Completed checkpoints regressed {prev_table_completed} -> {table_completed} {label}"
@@ -559,8 +569,10 @@ async fn run_chaos_scenario(n_mem: u64, n_ext: u32, batch: usize, seed: u64) {
     // Exactly-once: the worker freshly completed each pair once (sum), and
     // the durable table holds exactly one Completed row per pair. The two
     // independent observers must agree, and both must equal `total`.
+    // Reopen the SHARD store, where the checkpoints are: `db_path` is the
+    // shard root now, not a database file.
     let final_metadata: SharedMetadataDb =
-        Arc::new(brain_metadata::MetadataDb::open(&db_path).unwrap());
+        Arc::new(brain_metadata::MetadataDb::open(db_path.join("metadata.redb")).unwrap());
     let final_table_completed = count_completed(&final_metadata, &ids, &ext_ids);
     assert_eq!(
         worker_completed_sum, total,
@@ -627,16 +639,17 @@ fn chaos_crash_mid_memory_completes_all_extractors_on_resume() {
         for (n_mem, n_ext, batch, pre) in cases {
             let label = format!("(n_mem={n_mem}, n_ext={n_ext}, batch={batch}, pre={pre})");
             let dir = tempfile::tempdir().unwrap();
-            let db_path = dir.path().join("meta.redb");
+            let db_path = dir.path().to_path_buf();
             let ext_ids: Vec<ExtractorId> = (1..=n_ext).map(ExtractorId).collect();
             let total = n_mem * u64::from(n_ext);
 
             let ids: Vec<MemoryId> = {
-                let (_ctx, metadata) = build_ctx(&db_path);
+                let (_ctx, metadata, checkpoints) = build_ctx(&db_path);
                 let ids: Vec<MemoryId> = (0..n_mem).map(|s| seed_memory(&metadata, s)).collect();
                 // Durable state a mid-memory crash leaves: memory 0's first
                 // `pre` extractors committed Completed; cursor never advanced.
-                let wtxn = metadata.write_txn().unwrap();
+                // Checkpoints are shard-level.
+                let wtxn = checkpoints.write_txn().unwrap();
                 for e in 1..=pre {
                     worker_checkpoints::mark_completed(
                         &wtxn,
@@ -651,7 +664,7 @@ fn chaos_crash_mid_memory_completes_all_extractors_on_resume() {
             };
 
             // Resume with a fresh worker over the same redb.
-            let (ctx, metadata) = build_ctx(&db_path);
+            let (ctx, _metadata, checkpoints) = build_ctx(&db_path);
             let worker = BackfillWorker::new().with_config(small_batch_config(batch));
             let req = BackfillRequest::new(BackfillRange::All, ext_ids.clone()).dry_run();
             worker.submit(req);
@@ -660,7 +673,7 @@ fn chaos_crash_mid_memory_completes_all_extractors_on_resume() {
 
             let p = worker.progress();
             assert!(!p.running, "run should finish after resume {label}");
-            assert_all_pairs_completed(&metadata, &ids, &ext_ids, &label);
+            assert_all_pairs_completed(&checkpoints, &ids, &ext_ids, &label);
             assert_eq!(
                 p.skipped_already_completed,
                 u64::from(pre),
@@ -685,7 +698,7 @@ fn chaos_cancel_then_resubmit_resumes_remaining_pairs() {
     // restart-from-zero, and not a permanent block).
     glommio_run(|| async {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, metadata) = build_ctx(&dir.path().join("meta.redb"));
+        let (ctx, metadata, checkpoints) = build_ctx(dir.path());
         let ids: Vec<MemoryId> = (0..5).map(|s| seed_memory(&metadata, s)).collect();
         let ext_ids = vec![ExtractorId(1), ExtractorId(2)];
         let total = (ids.len() * ext_ids.len()) as u64;
@@ -711,7 +724,7 @@ fn chaos_cancel_then_resubmit_resumes_remaining_pairs() {
         assert!(!pc.running, "cancelled run is finalised");
         assert_eq!(pc.completed, done_before, "no pair processed after cancel");
         assert_eq!(
-            count_completed(&metadata, &ids, &ext_ids),
+            count_completed(&checkpoints, &ids, &ext_ids),
             done_before,
             "only the pre-cancel pairs are checkpointed Completed"
         );
@@ -730,6 +743,6 @@ fn chaos_cancel_then_resubmit_resumes_remaining_pairs() {
             pr.skipped_already_completed, done_before,
             "the pre-cancel pairs are skipped on resume, not re-run"
         );
-        assert_all_pairs_completed(&metadata, &ids, &ext_ids, "cancel-then-resubmit");
+        assert_all_pairs_completed(&checkpoints, &ids, &ext_ids, "cancel-then-resubmit");
     });
 }

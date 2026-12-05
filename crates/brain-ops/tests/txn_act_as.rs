@@ -26,16 +26,18 @@
 
 #![cfg(target_os = "linux")]
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
+use brain_metadata::aids::hype::{hype_has_vectors, hype_vector_put};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
-use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, DispatchOutcome, OpsContext, RealWriterHandle, RequestCaller};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
-use brain_protocol::envelope::request::{EncodeRequest, RequestBody};
+use brain_ops::test_support::{run_in_glommio, single_body, tenant_store_for};
+use brain_ops::{dispatch, DispatchOutcome, OpsContext, RequestCaller};
+use brain_planner::SharedMetadataDb;
+use brain_protocol::envelope::request::{EncodeRequest, ForgetMode, ForgetRequest, RequestBody};
 use brain_protocol::envelope::response::{
     EncodeResponse, ResponseBody, TxnBeginResponse, TxnCommitResponse,
 };
@@ -52,15 +54,26 @@ use brain_protocol::{
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
@@ -78,14 +91,13 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         embedder,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
     std::mem::forget(tempdir);
@@ -109,7 +121,7 @@ fn caller(namespace: &str, space_bytes: [u8; 16]) -> RequestCaller {
     RequestCaller::from_scope(
         space,
         [0u8; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         namespace.to_string(),
         brain_metadata::api_keys::bits::STANDARD_SPACE,
     )
@@ -128,6 +140,126 @@ fn unwrap_commit(r: DispatchOutcome) -> TxnCommitResponse {
         ResponseBody::TxnCommit(c) => c,
         other => panic!("expected TxnCommit, got {other:?}"),
     }
+}
+
+#[test]
+fn delegated_commit_forget_removes_only_delegated_hype_aids() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let txn_id = [0x08; 16];
+        let (acme_ns, gateway_ns) = {
+            let wtxn = fix.metadata.write_txn().unwrap();
+            let acme =
+                brain_metadata::namespace::namespace_intern_or_get(&wtxn, "acme", 0).unwrap();
+            let gateway =
+                brain_metadata::namespace::namespace_intern_or_get(&wtxn, "gateway", 0).unwrap();
+            wtxn.commit().unwrap();
+            (acme, gateway)
+        };
+        assert_ne!(acme_ns, gateway_ns);
+
+        let encoded = dispatch(
+            RequestBody::Encode(EncodeRequest {
+                text: "Acme memory with HyPE question vectors".into(),
+                session_id: 1,
+                request_id: [0x21; 16],
+                txn_id: None,
+                occurred_at_unix_nanos: None,
+                act_as: None,
+                wait: brain_protocol::WaitMode::Ack,
+                allow_duplicates: false,
+            }),
+            caller("acme", ACME_SPACE),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        let ResponseBody::Encode(EncodeResponse { memory_id, .. }) = single_body(encoded) else {
+            panic!("expected Encode response");
+        };
+        let memory_id = brain_core::MemoryId::from(memory_id);
+        let acme_store = tenant_store_for(&fix.ctx, acme_ns);
+        let gateway_store = tenant_store_for(&fix.ctx, gateway_ns);
+        let acme_aids = acme_store.aids().unwrap();
+        let gateway_aids = gateway_store.aids().unwrap();
+        for aids in [acme_aids, gateway_aids] {
+            let wtxn = aids.write_txn().unwrap();
+            hype_vector_put(&wtxn, memory_id, 0, &[1.0; VECTOR_DIM]).unwrap();
+            wtxn.commit().unwrap();
+            assert!(hype_has_vectors(&aids.read_txn().unwrap(), memory_id).unwrap());
+        }
+
+        unwrap_begin(
+            dispatch(
+                RequestBody::TxnBegin(TxnBeginRequest {
+                    txn_id,
+                    timeout_seconds: 60,
+                    act_as: Some(ActAs {
+                        namespace: "acme".into(),
+                        space: "acme:main".into(),
+                        subject: String::new(),
+                        grant: brain_metadata::api_keys::bits::STANDARD_SPACE,
+                    }),
+                }),
+                caller("acme", ACME_SPACE),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        let forgotten = dispatch(
+            RequestBody::Forget(ForgetRequest {
+                memory_id: memory_id.raw(),
+                mode: ForgetMode::Soft,
+                request_id: [0x22; 16],
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            caller("acme", ACME_SPACE),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        let ResponseBody::Forget(forgotten) = single_body(forgotten) else {
+            panic!("expected Forget response");
+        };
+        assert_eq!(forgotten.memory_id, memory_id.raw());
+        assert!(!forgotten.was_already_forgotten);
+        assert!(hype_has_vectors(&acme_aids.read_txn().unwrap(), memory_id).unwrap());
+
+        let commit = || async {
+            unwrap_commit(
+                dispatch(
+                    RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+                    caller("gateway", GATEWAY_SPACE),
+                    &fix.ctx,
+                )
+                .await
+                .unwrap(),
+            )
+        };
+        let committed = commit().await;
+        assert_eq!(committed.txn_id, txn_id);
+        assert_eq!(committed.operations_applied, 1);
+        {
+            let rtxn = acme_store.read_txn().unwrap();
+            let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
+            let row = table.get(memory_id.to_be_bytes()).unwrap().unwrap().value();
+            assert!(!row.is_active());
+        }
+        assert!(!hype_has_vectors(&acme_aids.read_txn().unwrap(), memory_id).unwrap());
+        assert!(hype_has_vectors(&gateway_aids.read_txn().unwrap(), memory_id).unwrap());
+
+        let replayed = commit().await;
+        assert_eq!(replayed.txn_id, committed.txn_id);
+        assert_eq!(replayed.operations_applied, committed.operations_applied);
+        assert_eq!(
+            replayed.committed_at_unix_nanos,
+            committed.committed_at_unix_nanos
+        );
+        assert!(!hype_has_vectors(&acme_aids.read_txn().unwrap(), memory_id).unwrap());
+        assert!(hype_has_vectors(&gateway_aids.read_txn().unwrap(), memory_id).unwrap());
+    });
 }
 
 #[test]
@@ -161,8 +293,11 @@ fn txn_begun_with_act_as_commits_under_delegated_identity() {
                     timeout_seconds: 60,
                     act_as: Some(ActAs {
                         namespace: "acme".into(),
-                        space_id: "acme:main".into(),
-                        grant: 0,
+                        space: "acme:main".into(),
+                        subject: String::new(),
+                        // Delegation has no floor, so a delegation that
+                        // drives ordinary tenant work names the standard set.
+                        grant: brain_metadata::api_keys::bits::STANDARD_SPACE,
                     }),
                 }),
                 caller("acme", ACME_SPACE),
@@ -212,7 +347,10 @@ fn txn_begun_with_act_as_commits_under_delegated_identity() {
         // (1) The stored row is stamped with the DELEGATED namespace + space.
         let id_bytes = memory_id.to_be_bytes();
         {
-            let rtxn = fix.metadata.read_txn().unwrap();
+            // The delegated namespace owns the row, so its own store is where
+            // the row is; the shard store holds only the registry.
+            let acme_store = brain_ops::test_support::tenant_store_for(&fix.ctx, acme_ns);
+            let rtxn = acme_store.read_txn().unwrap();
             let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
             let row: MemoryMetadata = t
                 .get(&id_bytes)
@@ -272,13 +410,13 @@ fn txn_begun_with_act_as_commits_under_delegated_identity() {
 
         let acme_ids = list_as(caller("acme", ACME_SPACE)).await;
         assert!(
-            acme_ids.contains(&id_bytes),
+            acme_ids.contains(&memory_id),
             "delegated identity's MEMORY_LIST must find the txn-committed memory"
         );
 
         let gateway_ids = list_as(caller("gateway", GATEWAY_SPACE)).await;
         assert!(
-            !gateway_ids.contains(&id_bytes),
+            !gateway_ids.contains(&memory_id),
             "the committing connection's own identity must NOT see the delegated write"
         );
     });

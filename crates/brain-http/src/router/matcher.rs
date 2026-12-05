@@ -79,6 +79,26 @@ pub(crate) fn match_route(
     }
 }
 
+/// The methods registered for `path`, sorted and comma-joined for an
+/// `Allow` header. Only called once a path is known to match with the
+/// wrong method.
+pub(crate) fn allowed_methods(exact: &[ExactSpec], prefix: &[PrefixSpec], path: &str) -> String {
+    let mut methods: Vec<&str> = exact
+        .iter()
+        .filter(|s| s.path == path)
+        .map(|s| s.method.as_str())
+        .chain(
+            prefix
+                .iter()
+                .filter(|s| path.starts_with(s.prefix))
+                .map(|s| s.method.as_str()),
+        )
+        .collect();
+    methods.sort_unstable();
+    methods.dedup();
+    methods.join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

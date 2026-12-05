@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use brain_core::{StatementId, StatementKind};
-use brain_index::{IndexStatus, TantivyShard};
+use brain_index::{IndexStatus, NamespaceLexical};
 use glommio::timer::sleep;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
@@ -22,16 +22,37 @@ use crate::index::text_indexer::{
 };
 use crate::test_support::run_in_glommio;
 
-fn fresh_shard() -> (TempDir, brain_index::IndexHandle) {
+/// The namespace these fixtures write into. A memory id packs its namespace,
+/// so the fixture ids and this constant must agree or the indexer routes the
+/// op to a different namespace's index than the test reads.
+const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+
+fn fresh_shard() -> (
+    TempDir,
+    std::sync::Arc<brain_index::LexicalIndexes>,
+    brain_index::IndexHandle,
+) {
     let dir = TempDir::new().expect("tempdir");
-    let startup = TantivyShard::open(dir.path()).expect("open");
-    assert!(matches!(startup.statements_status, IndexStatus::Ready));
-    let handle = startup.shard.statements.clone();
-    (dir, handle)
+    let catalog =
+        brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
+            .expect("reconcile fresh shard catalog");
+    let dirs = crate::index::text_indexer::ShardLexicalDirs::from_catalog(catalog);
+    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    assert!(
+        matches!(startup.statements_status, IndexStatus::NeedsRebuild { .. }),
+        "an empty lexical directory means the namespace's rows have not been indexed, which a rebuild is what settles",
+    );
+    let indexes = crate::index::text_indexer::lexical_indexes(dirs);
+    let handle = indexes
+        .get(NS)
+        .expect("get lexical namespace")
+        .statements
+        .clone();
+    (dir, indexes, handle)
 }
 
 fn spawn_drain(
-    handle: brain_index::IndexHandle,
+    indexes: std::sync::Arc<brain_index::LexicalIndexes>,
     policy: CommitPolicy,
 ) -> (StatementTextDispatcher, glommio::Task<()>) {
     let (dispatcher, rx) = StatementTextDispatcher::default_channel();
@@ -41,7 +62,7 @@ fn spawn_drain(
         let _stop_tx = stop_tx;
         // Held so the control channel never closes; see the memory test.
         let _control_tx = _control_tx;
-        run_statement_text_indexer(handle, rx, policy, stop_rx, control_rx).await;
+        run_statement_text_indexer(indexes, rx, policy, stop_rx, control_rx).await;
     });
     (dispatcher, task)
 }
@@ -77,13 +98,14 @@ fn confidence_bucket_round_trip() {
 #[test]
 fn dispatch_upsert_then_query_returns_hit() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         let id = StatementId::from([7u8; 16]);
         dispatcher
             .dispatch(StatementTextOp::Upsert {
+                namespace: NS,
                 id,
                 subject_canonical_name: "Alice Wong".into(),
                 predicate_id: 42,
@@ -93,6 +115,7 @@ fn dispatch_upsert_then_query_returns_hit() {
                 confidence: 0.85,
                 extracted_at_unix_ms: 1_700_000_000_000,
                 space_id: [0u8; 16],
+                session_id: 0,
             })
             .await;
 
@@ -121,13 +144,14 @@ fn dispatch_upsert_then_query_returns_hit() {
 #[test]
 fn delete_removes_doc() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         let id = StatementId::from([13u8; 16]);
         dispatcher
             .dispatch(StatementTextOp::Upsert {
+                namespace: NS,
                 id,
                 subject_canonical_name: "Bob".into(),
                 predicate_id: 1,
@@ -137,9 +161,12 @@ fn delete_removes_doc() {
                 confidence: 0.6,
                 extracted_at_unix_ms: 0,
                 space_id: [0u8; 16],
+                session_id: 0,
             })
             .await;
-        dispatcher.dispatch(StatementTextOp::Delete { id }).await;
+        dispatcher
+            .dispatch(StatementTextOp::Delete { namespace: NS, id })
+            .await;
         drop(dispatcher);
         task.await;
 
@@ -150,15 +177,16 @@ fn delete_removes_doc() {
 #[test]
 fn supersede_pattern_delete_then_upsert() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         let old_id = StatementId::from([1u8; 16]);
         let new_id = StatementId::from([2u8; 16]);
 
         dispatcher
             .dispatch(StatementTextOp::Upsert {
+                namespace: NS,
                 id: old_id,
                 subject_canonical_name: "Carol".into(),
                 predicate_id: 1,
@@ -168,13 +196,18 @@ fn supersede_pattern_delete_then_upsert() {
                 confidence: 0.7,
                 extracted_at_unix_ms: 0,
                 space_id: [0u8; 16],
+                session_id: 0,
             })
             .await;
         dispatcher
-            .dispatch(StatementTextOp::Delete { id: old_id })
+            .dispatch(StatementTextOp::Delete {
+                namespace: NS,
+                id: old_id,
+            })
             .await;
         dispatcher
             .dispatch(StatementTextOp::Upsert {
+                namespace: NS,
                 id: new_id,
                 subject_canonical_name: "Carol".into(),
                 predicate_id: 1,
@@ -184,6 +217,7 @@ fn supersede_pattern_delete_then_upsert() {
                 confidence: 0.9,
                 extracted_at_unix_ms: 1_000,
                 space_id: [0u8; 16],
+                session_id: 0,
             })
             .await;
         drop(dispatcher);
@@ -203,12 +237,13 @@ fn supersede_pattern_delete_then_upsert() {
 #[test]
 fn commit_by_time_flushes_below_n() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let policy = CommitPolicy::new(1_000, Duration::from_millis(80));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         dispatcher
             .dispatch(StatementTextOp::Upsert {
+                namespace: NS,
                 id: StatementId::from([99u8; 16]),
                 subject_canonical_name: "Dora".into(),
                 predicate_id: 1,
@@ -218,14 +253,19 @@ fn commit_by_time_flushes_below_n() {
                 confidence: 0.5,
                 extracted_at_unix_ms: 0,
                 space_id: [0u8; 16],
+                session_id: 0,
             })
             .await;
 
-        sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            count_hits_on_field(&handle.index, "object_text", "cabin"),
-            1
-        );
+        // The worker commits on its interval, not on a count. Poll rather
+        // than sleep a fixed window: see `wait_for_count`.
+        let got = wait_for_count(
+            || count_hits_on_field(&handle.index, "object_text", "cabin"),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(got, 1, "the interval commit never landed within 5s");
 
         drop(dispatcher);
         task.await;
@@ -235,13 +275,14 @@ fn commit_by_time_flushes_below_n() {
 #[test]
 fn upsert_round_trips_metadata_fields() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         let id = StatementId::from([3u8; 16]);
         dispatcher
             .dispatch(StatementTextOp::Upsert {
+                namespace: NS,
                 id,
                 subject_canonical_name: "Eve".into(),
                 predicate_id: 7,
@@ -251,6 +292,7 @@ fn upsert_round_trips_metadata_fields() {
                 confidence: 0.65,
                 extracted_at_unix_ms: 1_700_000_000_000,
                 space_id: [0u8; 16],
+                session_id: 0,
             })
             .await;
         drop(dispatcher);
@@ -300,4 +342,27 @@ fn upsert_round_trips_metadata_fields() {
             .expect("search predicate_id");
         assert_eq!(pid_hits.len(), 1);
     })
+}
+
+/// Wait for `probe` to reach `want`, up to `budget`.
+///
+/// These tests assert that a *time*-triggered commit fires without the count
+/// threshold being reached. A fixed `sleep` past the interval expresses that
+/// badly: it asserts the drain task was also *scheduled* within that window,
+/// which is a property of the machine, not of the commit policy. Under CPU
+/// contention it is not, and the test failed while the behaviour it checks
+/// was correct.
+///
+/// Polling keeps the real assertion — nothing committed by count — and drops
+/// the accidental one. A run that would have passed still passes in about the
+/// same time; one that would have flaked now waits instead.
+async fn wait_for_count(mut probe: impl FnMut() -> usize, want: usize, budget: Duration) -> usize {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let got = probe();
+        if got >= want || std::time::Instant::now() >= deadline {
+            return got;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
 }

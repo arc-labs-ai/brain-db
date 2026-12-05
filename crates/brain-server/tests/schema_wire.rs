@@ -25,38 +25,12 @@ use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
 use brain_protocol::{
-    SchemaGetRequest, SchemaListRequest, SchemaUploadRequest, SchemaValidateRequest,
+    SchemaGetRequest, SchemaListRequest, SchemaScope, SchemaUploadRequest, SchemaValidateRequest,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
@@ -162,6 +136,7 @@ fn upload_request(source: &str) -> RequestBody {
         allow_breaking: false,
         request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
+        scope: brain_protocol::SchemaScope::Namespace,
     })
 }
 
@@ -373,6 +348,7 @@ async fn validate_dry_run_returns_would_be_version() {
         RequestBody::SchemaValidate(SchemaValidateRequest {
             schema_document: ACME_V1.into(),
             act_as: None,
+            scope: SchemaScope::Namespace,
         }),
     )
     .await;
@@ -393,6 +369,7 @@ async fn validate_dry_run_returns_would_be_version() {
         RequestBody::SchemaValidate(SchemaValidateRequest {
             schema_document: ACME_V1.into(),
             act_as: None,
+            scope: SchemaScope::Namespace,
         }),
     )
     .await;

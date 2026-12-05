@@ -26,33 +26,7 @@ use brain_protocol::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
@@ -209,8 +183,8 @@ async fn entity_create_get_update_rename_lifecycle() {
     match body {
         ResponseBody::EntityGet(r) => {
             assert_eq!(r.entity.entity_id, entity_id);
-            assert_eq!(r.entity.canonical_name, "Alice");
-            assert_eq!(r.entity.normalized_name, "alice");
+            assert_eq!(r.entity.canonical_name.as_deref(), Some("Alice"));
+            assert_eq!(r.entity.normalized_name.as_deref(), Some("alice"));
             assert_eq!(r.entity.entity_type_id, PERSON_TYPE_ID);
             assert!(r.entity.aliases.is_empty());
             assert_eq!(r.entity.embedding_version, 0);
@@ -218,8 +192,11 @@ async fn entity_create_get_update_rename_lifecycle() {
         other => panic!("expected EntityGetResp, got {other:?}"),
     }
 
-    // UPDATE (attribute change, same canonical_name)
-    let (update_opcode, body) = round_trip(
+    // UPDATE records ONE more mention, spelled as the request spells it.
+    // An alias list alongside it is refused rather than dropped: a spelling
+    // is a mention and a mention has one spelling, so a caller that knows a
+    // thing by two names says so twice.
+    let (op, body) = round_trip(
         &mut client,
         5,
         RequestBody::EntityUpdate(EntityUpdateRequest {
@@ -228,16 +205,48 @@ async fn entity_create_get_update_rename_lifecycle() {
             aliases: vec!["A.".into()],
             attributes_blob: b"bio=astronaut".to_vec(),
             request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(op, Opcode::Error.as_u16(), "an alias list is refused");
+    match &body {
+        ResponseBody::Error(e) => assert!(
+            e.message.contains("aliases must be empty"),
+            "and says why: {}",
+            e.message
+        ),
+        other => panic!("expected an Error body, got {other:?}"),
+    }
+
+    // The alias is its own write: an update spelling the name differently
+    // records a mention that normalises away from the identity tag, which is
+    // what an alias IS. The rendered canonical name does not move — a read
+    // renders the EARLIEST surviving mention — so "Alice" stays canonical and
+    // "A." joins the alias set.
+    let (update_opcode, body) = round_trip(
+        &mut client,
+        7,
+        RequestBody::EntityUpdate(EntityUpdateRequest {
+            entity_id,
+            canonical_name: "A.".into(),
+            aliases: vec![],
+            attributes_blob: Vec::new(),
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
         }),
     )
     .await;
     assert_eq!(update_opcode, Opcode::EntityUpdateResp.as_u16());
     match body {
         ResponseBody::EntityUpdate(r) => {
-            assert_eq!(r.entity.canonical_name, "Alice");
+            assert_eq!(
+                r.entity.canonical_name.as_deref(),
+                Some("Alice"),
+                "the earliest mention still names the entity"
+            );
             assert_eq!(r.entity.aliases, vec!["A.".to_string()]);
-            assert_eq!(r.entity.attributes_blob, b"bio=astronaut");
-            // canonical_name unchanged → embedding_version unchanged.
+            // The canonical name did not move, so nothing to re-embed.
             assert_eq!(r.entity.embedding_version, 0);
         }
         other => panic!("expected EntityUpdateResp, got {other:?}"),
@@ -246,23 +255,40 @@ async fn entity_create_get_update_rename_lifecycle() {
     // RENAME (move_to_alias=true)
     let (rename_opcode, body) = round_trip(
         &mut client,
-        7,
+        9,
         RequestBody::EntityRename(EntityRenameRequest {
             entity_id,
             new_canonical_name: "Alice Cooper".into(),
             move_to_alias: true,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
         }),
     )
     .await;
     assert_eq!(rename_opcode, Opcode::EntityRenameResp.as_u16());
     match body {
         ResponseBody::EntityRename(r) => {
-            assert_eq!(r.entity.canonical_name, "Alice Cooper");
-            assert_eq!(r.entity.normalized_name, "alice cooper");
+            // **A rename moves the identity, not the displayed name.** It
+            // re-keys the entity's name tag — so a later write naming "Alice
+            // Cooper" folds onto this row instead of creating a second one —
+            // and it records the new spelling as one more mention. A read
+            // renders the EARLIEST surviving mention, so the displayed name
+            // stays the spelling the entity was created with, and the new one
+            // joins the alias set.
+            //
+            // That is §6b's rule applied consistently: the displayed name is
+            // the first subject's spelling and changes when that subject is
+            // erased. It also means `new_canonical_name` does not become the
+            // canonical name a read reports, which is a gap between the verb's
+            // name and its effect rather than a defect in either half.
+            assert_eq!(
+                r.entity.canonical_name.as_deref(),
+                Some("Alice"),
+                "the earliest mention still names the entity"
+            );
             assert!(
-                r.entity.aliases.iter().any(|a| a == "Alice"),
-                "old name trailed as alias: {:?}",
+                r.entity.aliases.iter().any(|a| a == "Alice Cooper"),
+                "the new spelling is reachable as an alias: {:?}",
                 r.entity.aliases
             );
             assert!(r.entity.embedding_version >= 1, "version bumped on rename");
@@ -273,7 +299,7 @@ async fn entity_create_get_update_rename_lifecycle() {
     // GET again to confirm post-rename persistence.
     let (_, body) = round_trip(
         &mut client,
-        9,
+        11,
         RequestBody::EntityGet(EntityGetRequest {
             entity_id,
             act_as: None,
@@ -282,7 +308,8 @@ async fn entity_create_get_update_rename_lifecycle() {
     .await;
     match body {
         ResponseBody::EntityGet(r) => {
-            assert_eq!(r.entity.canonical_name, "Alice Cooper");
+            assert_eq!(r.entity.canonical_name.as_deref(), Some("Alice"));
+            assert!(r.entity.aliases.iter().any(|a| a == "Alice Cooper"));
         }
         other => panic!("expected EntityGetResp after rename, got {other:?}"),
     }

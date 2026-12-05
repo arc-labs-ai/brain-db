@@ -66,9 +66,9 @@ A bug causes the Brain process to panic (crash).
 
 A bug causes a deadlock or infinite loop.
 
-- Detection: Health endpoint times out.
-- Response: External monitor restarts; in some cases, internal watchdog.
-- Recovery: WAL replay.
+- Detection: `GET /readyz` flips to `503` the moment a shard thread stops draining requests; `GET /healthz` answers only for the admin accept loop. The probe is binary and aggregate: ready iff there is at least one shard and **every** shard's executor is alive (`crates/brain-server/src/admin/handlers/readyz.rs:1-17`).
+- Response: an external supervisor or orchestrator restarts the process. **There is no internal watchdog** — no `watchdog` symbol exists, and Brain never restarts itself or a shard.
+- Recovery: WAL replay at startup.
 
 ### Storage layer corruption (logical)
 
@@ -82,17 +82,17 @@ A bug writes inconsistent state (passing internal checks but logically wrong).
 
 The HNSW index is inconsistent (e.g., dangling references).
 
-- Detection: Search returns implausible results; integrity checker.
-- Response: Trigger rebuild.
-- Recovery: Rebuild from arena (the source of truth).
+- Detection: search returns implausible results. There is no periodic integrity checker — the maintenance worker decides on tombstone ratio, not on graph validity (see [`../19_benchmarks/03_recall_quality.md`](../19_benchmarks/03_recall_quality.md) §8).
+- Response: rebuild, via `POST /v1/rebuild?index=<target>` or the `rebuild-ann` alias for the memory HNSW.
+- Recovery: **rebuild from redb**, which is the authoritative state. A runtime rebuild joins `MEMORIES_TABLE` for membership and tombstone state with the per-memory artifact bundle for the durable write-time vector (`crates/brain-server/src/shard/adapters.rs:179-193`). The arena has no vectors to rebuild from. Boot rebuilds also read redb; arena slots hold metadata only.
 
 ### Metadata corruption
 
 The redb file is corrupt (very rare given redb's design).
 
 - Detection: redb's checksums fail.
-- Response: Refuse to open; alert.
-- Recovery: Restore from backup; rebuild from WAL if possible.
+- Response: refuse to open; alert.
+- Recovery: restore from a snapshot, or reconstruct from the WAL offline. This is the one corruption with no cheap fallback, because redb holds the authoritative state — the memory rows, the texts, the graph, and the durable embedding in `memory_vectors`. The arena cannot stand in for it: it carries only replayed slot metadata, without any memory payload.
 
 ## 3. Operational failures
 
@@ -103,6 +103,16 @@ A misconfigured value causes errors.
 - Detection: Errors at startup or at runtime.
 - Response: Log; for fatal misconfigs, refuse to start.
 - Recovery: Fix config; restart.
+
+### Sealing key lost or replaced
+
+The `llm_credential_kek` file (or the `[llm.credentials] kek` value) no longer
+matches the key that sealed the stored credentials — typically a data directory
+restored without it, or a regenerated one.
+
+- Detection: at startup. Brain audits the credential store and counts how many rows open under the loaded key ring.
+- Response: when the store holds credentials and **none** open, Brain refuses to start and names the cause. When only some fail, it warns and those namespaces report their credential unavailable.
+- Recovery: restore the original sealing key, or set `[llm.credentials] kek` to it. There is no re-derivation path; without it, each namespace registers again with `LLM_CREDENTIAL_PUT`.
 
 ### Disk full
 
@@ -116,77 +126,63 @@ The disk fills.
 
 The CPU is at 100% sustained.
 
-- Detection: Load metrics.
-- Response: Backpressure (Overloaded errors); degrade gracefully.
+- Detection: Load metrics; write-stage timers; a shard's durable watermark advancing slowly.
+- Response: Backpressure by queueing — the shard's admission permits run out, it parks on its receive channel, and requests wait in arrival order. Latency rises; nothing is rejected.
 - Recovery: Reduce load or scale up.
 
 ### Memory pressure
 
 RAM usage exceeds capacity.
 
-- Detection: Process metrics; OOM killer in extremis.
-- Response: Shed load; fail allocations gracefully.
-- Recovery: Scale up RAM; investigate leak.
+- Detection: process metrics; the OOM killer in extremis.
+- Response: in-flight memory is bounded up front by the per-shard admission permits, the derivation and LLM byte budgets, and the bounded WAL-drain channel, so load does not become unbounded buffering. **Nothing watches total memory and sheds load as a limit approaches**, and no data-plane operation is refused on memory pressure. Under a cgroup limit, exceeding it means the OOM killer, not a graceful refusal, so the limit must be sized above the sum of those budgets.
+- Recovery: scale up RAM; investigate the leak.
 
 ### Operator mistake (data deletion)
 
-An operator runs `agent delete` on the wrong agent.
+The deletion verbs are `SPACE_DELETE` and `SESSION_DELETE` on the data plane, and `DELETE /v1/spaces/<id>` on the admin plane. `SPACE_DELETE` is always **hard** — a GDPR-erasure deviation from the 7-day grace window — so there is nothing to undo.
 
-- Detection: Audit logs (after the fact).
-- Response: Operation succeeds (it's authorized).
-- Recovery: Restore from snapshot.
+The sharp edge is that `SpaceDeleteRequest` carries **no space name**: only `request_id` and `act_as` (`crates/brain-protocol/src/ops/space.rs:85-90`). The target is always the connection's *effective* space, resolved from the API key or from `act_as.space_id`. A caller who believes they are naming some other space is deleting their own, and the response reports `existed: true` because their own space does have a registry row. See [`../20_tenancy/00_purpose.md`](../20_tenancy/00_purpose.md) §4.
+
+- Detection: after the fact. The extraction and resolution audit tables do not record data-plane deletes; the WAL does.
+- Response: the operation succeeds. It was authorized.
+- Recovery: restore from a snapshot, offline, on the shard that owned the space.
 
 ## 4. Capacity failures
 
 ### Shard at capacity
 
-A shard exceeds its memory count limit.
+A shard's arena approaches `[shard] arena_capacity_bytes`, or its memory count grows past what its index serves well.
 
-- Detection: Capacity metrics.
-- Response: New writes succeed but performance degrades.
-- Recovery: Split the shard; rebalance.
+- Detection: the `brain_arena_*` gauges — capacity, used, slots used, slots free.
+- Response: new writes succeed; latency rises.
+- Recovery: **not shipped.** There is no shard split and no rebalance. `shard_id = BLAKE3(space_id) % shard_count`, and `[storage] shard_count` is fixed at boot, so changing it re-routes every existing space. Online shard creation is explicitly unimplemented — `POST /v1/shards` answers `501` naming "cluster expansion via online shard creation" (`crates/brain-server/src/admin/handlers/shard/create.rs:1`). Capacity planning is therefore up front: size the shard count and the arena capacity for the deployment's ceiling.
 
 ### HNSW degraded
 
 Tombstone ratio too high; recall dropping.
 
-- Detection: Recall estimate metric.
-- Response: Maintenance worker triggers rebuild.
-- Recovery: Rebuild restores recall.
+- Detection: **tombstone ratio only.** The maintenance worker's recall-estimate thresholds never fire: query-sample logging does not exist, the worker stamps `recall_estimate = 1.0` unconditionally, and `brain_hnsw_recall_estimate` is a deferred family `/metrics` does not carry. Tombstone accumulation is a reasonable proxy, because it is the mechanism by which recall decays — but an index degraded for any other reason is not detected. See [`../19_benchmarks/03_recall_quality.md`](../19_benchmarks/03_recall_quality.md) §8.
+- Response: the maintenance worker triggers a rebuild above a 0.30 tombstone ratio, and schedules one above 0.15.
+- Recovery: the rebuild restores recall. It reads redb, and publishes the new graph as an epoch in one atomic swap, so the serve path is never without an index.
 
 ### Embedder overload
 
-Too many embed requests; queue grows.
+More embed work arriving than one shard's lane can retire.
 
-- Detection: Embedder queue metric.
-- Response: Backpressure on requests; rejections.
-- Recovery: Add embedder workers; scale up.
+- Detection: latency, not an error rate. `brain_embedder_duration_ms` and `_queue_depth` are deferred families and are never emitted, so there is no embedder queue gauge to watch; the signal is request latency and the shard's in-flight bound saturating.
+- Response: **queueing, never rejection.** The shard admits a bounded number of concurrent dispatches and then parks on its receive channel; nothing is shed. What relieves the pressure on the write path is the shard's own embed batch window: every text waiting when the model frees up goes through in one forward pass, so load converts into wider batches rather than more passes (`crates/brain-ops/src/embedding.rs:205-243`).
+- Recovery: more shards. A shard's embed lane is one core's worth of model inference, and the fan-out width is settled once per process from cores ÷ shards, so there are no "embedder workers" to add within a shard.
 
-## 5. Distributed-mode failures (future versions)
+## 5. Distributed-mode failures — **not shipped, and not planned**
 
-### Node failure
+Brain is a single-node server. There is no cluster membership, no heartbeat, no replica, no follower promotion, no partition handling and no replication lag, because there is no second node in the system to have any of them. The modes below have **no** detection, response or recovery in Brain, and are listed so a reader looking for them stops looking rather than assuming they exist somewhere else in this chapter:
 
-A cluster node fails.
+- **Node failure.** No failover. A failed machine is an outage until the operator restores a snapshot elsewhere and switches traffic. See [`06_disaster_recovery.md`](06_disaster_recovery.md) §9.
+- **Network partition.** Not applicable: there is no membership to disagree about.
+- **Replication lag.** Not applicable: nothing replicates. Off-site snapshot shipping is the only cross-site data movement, and its staleness is the snapshot interval, not a lag metric.
 
-- Detection: Heartbeat / membership.
-- Response: Failover to replica (with replication enabled).
-- Recovery: Replace node; rejoin cluster.
-
-### Network partition
-
-Cluster is split.
-
-- Detection: Membership disagreement.
-- Response: Majority side continues; minority side gives up writes.
-- Recovery: Network heals; reconciliation.
-
-### Replication lag
-
-A replica falls too far behind.
-
-- Detection: Lag metric.
-- Response: Mark out-of-sync; resync via snapshot.
-- Recovery: Snapshot transfer; catch up.
+This is settled, not pending: neither clustering nor an embedded mode ships, so nothing here is waiting on a future version.
 
 ## 6. Data-integrity failures
 
@@ -198,21 +194,28 @@ A duplicate request with different parameters.
 - Response: Return Conflict error.
 - Recovery: Application uses new RequestId.
 
-### Read-after-write violation
+### A fresh write missing from the first recall
 
-A read doesn't see a recent committed write (when ReadAfterWrite was requested).
+A recall issued immediately after a successful ENCODE does not return the memory it just wrote.
 
-- Detection: Application-side check (rare; would be a Brain bug).
-- Response: Brain's design prevents this.
-- Recovery: N/A (would be a bug).
+- Detection: application-side. This is **expected behaviour, not a bug**: measured, a fresh memory is returned by recall on the first call 47 times out of 57.
+- Cause: the memory is in the semantic index before the ack — the HNSW insert is synchronous and precedes it (`crates/brain-ops/src/writer/submit.rs:339-349`) — but its lexical entry lands on a **~1 s tantivy group commit**, and the arrival of that entry shifts RRF fusion. A recall racing the commit can rank the fresh memory out of the returned set.
+- What *is* guaranteed: the row is committed and the memory is retrievable by id as soon as the caller hears back. Losing an acked write to a read would be a bug; not ranking it into the first recall is not.
+- Recovery: none needed. A caller that must see its own write immediately reads it by id.
 
 ### Slot version mismatch
 
-A stale MemoryId references a reused slot.
+A stale MemoryId names a slot that has been retired.
 
-- Detection: Slot version check.
-- Response: Operation returns NotFound.
-- Recovery: Application uses fresh references.
+Slot IDs are retired rather than recycled. The writer reserves runs from a
+persisted shard-wide cursor before use; deleting the highest memory cannot
+lower it. Reclaim logs an irreversible WAL decision, then atomically removes
+the row and records a monotonic retirement version in the namespace store.
+Full MemoryId lookups miss the deleted row without consulting the arena.
+
+- Detection: lookup by the full MemoryId primary key returns no row.
+- Response: the operation returns NotFound.
+- Recovery: the application uses a fresh reference.
 
 ## 7. Adversarial failures
 
@@ -228,9 +231,9 @@ A request without valid credentials.
 
 A client floods Brain.
 
-- Detection: Rate metrics.
-- Response: Per-tenant quotas; rate limiting.
-- Recovery: Block bad client; investigate.
+- Detection: latency and queue depth. There is no error-rate signal, because there is nothing that refuses data-plane work to protect the server.
+- Response: **there is no rate limiter and no per-tenant quota.** `QuotaExceeded` exists as an internal code and maps to the wire's `RateLimited`, but nothing in the server raises it — its only construction site is a test. What does exist is one layer out and on connections, not requests: a listener accepts at most `max_connections` (**4096**) and `max_connections_per_ip` (**64**), refusing the rest at accept time and counting them in `brain_connections_rejected_total` (`crates/brain-server/src/network/connection.rs:140-172`). Per connection, `max_concurrent_streams` (**1024**) bounds in-flight requests and subscriptions, over which the server returns `StreamLimitExceeded`.
+- Recovery: block the client upstream of Brain, and investigate. Brain itself absorbs the load as latency.
 
 ### Malformed input
 

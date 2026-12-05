@@ -2,47 +2,88 @@
 //!
 //! Behaviour:
 //!
-//! - Key = `BLAKE3(text)[..16]`.
-//! - Value = `(vector, fingerprint, inserted_at)`.
+//! - Key = [`cache_key`]`(role, text)` — the retrieval role is part of the
+//!   key, so a passage and a query for one surface text are two rows.
+//! - Value = `(vector, fingerprint)`.
 //! - Fingerprint mismatch on lookup → miss; stale entries are *not*
 //!   auto-removed, they age out via LRU.
 //! - LRU eviction via the `lru` crate.
-//! - `cache_size = 0` → cache disabled, pure passthrough.
+//! - Capacity is a byte budget. A budget below one entry disables the
+//!   cache entirely, pure passthrough.
 //! - Hit / miss / eviction counters as `AtomicU64` so observers don't
 //!   contend the cache mutex.
 //!
 //! Wraps any [`Dispatcher`]. Implements `Dispatcher` itself, so
-//! it composes cleanly: `CachingDispatcher<CpuDispatcher>` is what a
-//! shard holds; ops see only the trait.
+//! it composes cleanly: a `CachingDispatcher` over the configured
+//! endpoint's dispatcher is what a shard holds; ops see only the trait.
 //!
-//! `embed_batch` is a pure passthrough; the cache keys on single
-//! "cue" texts (via `ENCODE` / `RECALL` / etc.). A cache-aware batch
-//! implementation is a contained follow-up if it's ever wanted.
+//! The query side is cached under the caller's own text, not under
+//! whatever the provider sends to its model. A provider that marks a query
+//! by a request field rather than by a prefix returns a different vector
+//! for the same bytes, and the role in the key is what keeps that vector
+//! out of passage lookups.
+//!
+//! `embed_batch` is a pure passthrough: the cache keys on single "cue"
+//! texts (via `ENCODE` / `RECALL` / etc.), so a batched call neither
+//! reads nor fills it.
+//!
+//! Size-bound LRU eviction is the only eviction there is. Nothing prunes
+//! an entry by age: the `EmbedderCacheEvict` worker runs against a
+//! pluggable source that is always the disabled one in production, and
+//! no `prune_older_than` exists on this type for it to call.
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use lru::LruCache;
 use parking_lot::Mutex;
+use tracing::Instrument as _;
 
+use crate::dispatcher::surface::{EmbedBatchFuture, EmbedFuture};
 use crate::dispatcher::Dispatcher;
-use crate::error::EmbedError;
-use crate::fingerprint::blake3_hash_text;
-use crate::model::VECTOR_DIM;
+use crate::fingerprint::{cache_key, EmbedRole};
+use crate::vector::VECTOR_DIM;
 
-/// Default cache size.
-pub const DEFAULT_CACHE_SIZE: usize = 10_000;
-
-/// One LRU entry. The `inserted_at` field is reserved for future
-/// migration / admin tooling; v1 reads only `vector` and `fingerprint`.
+/// One LRU entry.
 #[derive(Clone, Copy, Debug)]
 struct CachedEmbedding {
     vector: [f32; VECTOR_DIM],
     fingerprint: [u8; 16],
-    #[allow(dead_code)] // reserved for future migration / admin tooling
-    inserted_at: Instant,
+}
+
+/// Bytes the LRU spends on one entry beyond the key and the value.
+///
+/// Each entry is a heap node carrying `prev` and `next` links, and the lookup
+/// table holds a reference to the node's key beside a pointer to the node,
+/// with one control byte per slot.
+const ENTRY_OVERHEAD_BYTES: usize = 4 * std::mem::size_of::<*const ()>() + 1;
+
+/// Bytes one cached embedding costs this process.
+///
+/// A caller sizing the cache in bytes gets this many bytes per entry it will
+/// hold: the 16-byte key, the vector and the fingerprint of the model that
+/// produced it, and the LRU's own per-entry bookkeeping. Published so a caller
+/// that needs an exact number of entries can ask for exactly that many bytes.
+pub const ENTRY_BYTES: usize =
+    std::mem::size_of::<[u8; 16]>() + std::mem::size_of::<CachedEmbedding>() + ENTRY_OVERHEAD_BYTES;
+
+/// Entries a byte budget buys.
+///
+/// Whole entries only: a budget that does not cover one entry buys none, and
+/// a cache of zero entries is a disabled cache rather than one that evicts
+/// what it just stored.
+#[must_use]
+pub const fn entries_for_bytes(capacity_bytes: u64) -> usize {
+    let entries = capacity_bytes / ENTRY_BYTES as u64;
+    // A budget larger than this machine can address is clamped rather than
+    // wrapped: the clamp is a cache that holds everything offered, the wrap is
+    // a cache that evicts after a handful of rows.
+    if entries > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        entries as usize
+    }
 }
 
 /// Snapshot of cache counters. Cheap to construct; read without
@@ -74,7 +115,8 @@ impl CacheStats {
 /// dispatcher's methods inline into the miss path.
 pub struct CachingDispatcher<D: Dispatcher> {
     inner: D,
-    /// `None` when `cache_size = 0` — cache disabled, pure passthrough.
+    /// `None` when the budget does not cover one entry — cache disabled,
+    /// pure passthrough.
     #[allow(clippy::type_complexity)]
     state: Option<Arc<Mutex<LruCache<[u8; 16], CachedEmbedding>>>>,
     hits: AtomicU64,
@@ -83,12 +125,15 @@ pub struct CachingDispatcher<D: Dispatcher> {
 }
 
 impl<D: Dispatcher> CachingDispatcher<D> {
-    /// Wrap `inner` with an LRU of capacity `cache_size`. A capacity
-    /// of `0` disables the cache entirely.
+    /// Wrap `inner` with an LRU bounded to `capacity_bytes`.
+    ///
+    /// The budget is resident bytes, not rows: it is divided by
+    /// [`ENTRY_BYTES`] and the cache holds that many entries. A budget under
+    /// one entry disables the cache entirely.
     #[must_use]
-    pub fn new(inner: D, cache_size: usize) -> Self {
-        let state =
-            NonZeroUsize::new(cache_size).map(|cap| Arc::new(Mutex::new(LruCache::new(cap))));
+    pub fn new(inner: D, capacity_bytes: u64) -> Self {
+        let state = NonZeroUsize::new(entries_for_bytes(capacity_bytes))
+            .map(|cap| Arc::new(Mutex::new(LruCache::new(cap))));
         Self {
             inner,
             state,
@@ -96,12 +141,6 @@ impl<D: Dispatcher> CachingDispatcher<D> {
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
         }
-    }
-
-    /// Wrap `inner` with the default capacity (10 000).
-    #[must_use]
-    pub fn with_default_size(inner: D) -> Self {
-        Self::new(inner, DEFAULT_CACHE_SIZE)
     }
 
     /// Read the current counters. Atomic load; does not contend the
@@ -132,69 +171,133 @@ impl<D: Dispatcher> CachingDispatcher<D> {
     pub fn inner(&self) -> &D {
         &self.inner
     }
+
+    /// Send `text` to the inner dispatcher on the side `role` names.
+    fn dispatch<'a>(&'a self, role: EmbedRole, text: &'a str) -> EmbedFuture<'a> {
+        match role {
+            EmbedRole::Passage => self.inner.embed(text),
+            EmbedRole::Query => self.inner.embed_query(text),
+        }
+    }
+
+    /// Answer `text` on the side `role` names, from the cache when the
+    /// stored vector came from the model now in force.
+    fn cached<'a>(&'a self, role: EmbedRole, text: &'a str) -> EmbedFuture<'a> {
+        let span = tracing::info_span!("brain.embed");
+        Box::pin(
+            async move {
+                // Disabled cache: pure passthrough.
+                let Some(state) = &self.state else {
+                    return self.dispatch(role, text).await;
+                };
+
+                let key = cache_key(role, text);
+                let current_fp = self.inner.fingerprint();
+
+                // Hit path. `peek` doesn't bump LRU — we promote only on
+                // confirmed hits below.
+                {
+                    let _cache_span = tracing::info_span!("brain.embedder.cache_lookup").entered();
+                    let mut guard = state.lock();
+                    if let Some(entry) = guard.peek(&key) {
+                        if entry.fingerprint == current_fp {
+                            let vector = entry.vector;
+                            // Bump to MRU on a real hit.
+                            guard.get(&key);
+                            drop(guard);
+                            self.hits.fetch_add(1, Ordering::Relaxed);
+                            return Ok(vector);
+                        }
+                        // Fingerprint mismatch: fall through as miss. Don't
+                        // delete — stale entries age out via LRU.
+                    }
+                }
+
+                // Miss path. The cache mutex is never held across the call
+                // into the inner dispatcher, which may reach a model over
+                // the network.
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                let vector = self.dispatch(role, text).await?;
+                let entry = CachedEmbedding {
+                    vector,
+                    fingerprint: current_fp,
+                };
+                {
+                    let mut guard = state.lock();
+                    // `push` returns `Some((evicted_key, evicted_value))`
+                    // when a capacity-driven eviction happens. (`put` would
+                    // only return the old value on same-key overwrite — not
+                    // what we want to count here.)
+                    if let Some((evicted_key, _)) = guard.push(key, entry) {
+                        // Skip the "same-key overwrite" case: `push` returns
+                        // the old entry then too, but we don't want to count
+                        // it as an eviction.
+                        if evicted_key != key {
+                            self.evictions.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Ok(vector)
+            }
+            .instrument(span),
+        )
+    }
 }
 
 impl<D: Dispatcher> Dispatcher for CachingDispatcher<D> {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        // Synchronous embed — no `.await` inside — so `.entered()` guards
-        // are safe; nothing interleaves to steal the span.
-        let _embed_span = tracing::info_span!("brain.embed").entered();
-        // Disabled cache: pure passthrough.
-        let Some(state) = &self.state else {
-            return self.inner.embed(text);
-        };
-
-        let key = blake3_hash_text(text);
-        let current_fp = self.inner.fingerprint();
-
-        // Hit path. `peek` doesn't bump LRU — we promote only on
-        // confirmed hits below.
-        {
-            let _cache_span = tracing::info_span!("brain.embedder.cache_lookup").entered();
-            let mut guard = state.lock();
-            if let Some(entry) = guard.peek(&key) {
-                if entry.fingerprint == current_fp {
-                    let vector = entry.vector;
-                    // Bump to MRU on a real hit.
-                    guard.get(&key);
-                    drop(guard);
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(vector);
-                }
-                // Fingerprint mismatch: fall through as miss. Don't
-                // delete — stale entries age out via LRU.
-            }
-        }
-
-        // Miss path.
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        let vector = self.inner.embed(text)?;
-        let entry = CachedEmbedding {
-            vector,
-            fingerprint: current_fp,
-            inserted_at: Instant::now(),
-        };
-        {
-            let mut guard = state.lock();
-            // `push` returns `Some((evicted_key, evicted_value))`
-            // when a capacity-driven eviction happens. (`put` would
-            // only return the old value on same-key overwrite — not
-            // what we want to count here.)
-            if let Some((evicted_key, _)) = guard.push(key, entry) {
-                // Skip the "same-key overwrite" case: `push` returns
-                // the old entry then too, but we don't want to count
-                // it as an eviction.
-                if evicted_key != key {
-                    self.evictions.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        Ok(vector)
+    fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+        self.cached(EmbedRole::Passage, text)
     }
 
     /// Pure passthrough; cache covers cues (single texts).
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
         self.inner.embed_batch(texts)
+    }
+
+    /// Pure passthrough on the same terms as [`Self::embed_batch`], and
+    /// answered by the inner dispatcher's own query path — so whatever marks
+    /// a query for that provider is applied exactly once.
+    fn embed_query_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+        self.inner.embed_query_batch(texts)
+    }
+
+    fn query_prefix(&self) -> &str {
+        self.inner.query_prefix()
+    }
+
+    fn query_is_symmetric(&self) -> bool {
+        self.inner.query_is_symmetric()
+    }
+
+    /// Cached under the caller's text on the query side, and answered by
+    /// the inner dispatcher's own query path on a miss — so whatever marks
+    /// a query for that provider is applied exactly once.
+    fn embed_query<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+        // A provider whose two sides are one vector shares ONE row for both,
+        // so a text already embedded as a passage answers a later query for
+        // it without reaching the provider again. A provider that marks its
+        // query side keeps the sides in separate rows.
+        let role = if self.inner.query_is_symmetric() {
+            EmbedRole::Passage
+        } else {
+            EmbedRole::Query
+        };
+        self.cached(role, text)
+    }
+
+    /// The wrapped provider's bound, not this decorator's. The cache runs no
+    /// model of its own, and a shard holds the cache rather than the provider
+    /// behind it; answering with anything but the inner number would admit
+    /// passes against a bound the thing actually running them never stated.
+    fn max_concurrent_passes(&self) -> usize {
+        self.inner.max_concurrent_passes()
+    }
+
+    /// The wrapped provider's answer. A hit is served from memory and
+    /// occupies nobody; a miss runs the provider's pass, so what a caller
+    /// must protect its reactor from is whatever that provider does.
+    fn occupies_calling_thread(&self) -> bool {
+        self.inner.occupies_calling_thread()
     }
 
     fn fingerprint(&self) -> [u8; 16] {
@@ -205,6 +308,8 @@ impl<D: Dispatcher> Dispatcher for CachingDispatcher<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::EmbedError;
+    use futures_lite::future::block_on;
     use std::sync::atomic::AtomicU64;
 
     /// Mock dispatcher that counts calls and returns a deterministic
@@ -240,13 +345,20 @@ mod tests {
     }
 
     impl Dispatcher for CountingMock {
-        fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Ok(self.vector_for(text))
+        fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(self.vector_for(text))
+            })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            self.calls.fetch_add(texts.len() as u64, Ordering::Relaxed);
-            Ok(texts.iter().map(|t| self.vector_for(t)).collect())
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(texts.len() as u64, Ordering::Relaxed);
+                Ok(texts.iter().map(|t| self.vector_for(t)).collect())
+            })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             self.fp
@@ -257,13 +369,84 @@ mod tests {
         [b; 16]
     }
 
+    /// A shard holds the cache, not the provider behind it, and asks the
+    /// thing it holds how many passes it may run. A decorator answering for
+    /// itself would admit a network provider's requests against the local
+    /// blocking pool's width, or hold a local model to a network bound.
+    #[test]
+    fn the_cache_reports_the_wrapped_providers_pass_bound() {
+        struct Wide;
+        impl Dispatcher for Wide {
+            fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+                Box::pin(async { Ok([0.0; VECTOR_DIM]) })
+            }
+            fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn max_concurrent_passes(&self) -> usize {
+                64
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0; 16]
+            }
+        }
+        let cached = CachingDispatcher::new(Wide, 1 << 20);
+        assert_eq!(cached.max_concurrent_passes(), 64);
+        assert_eq!(
+            cached.max_concurrent_passes(),
+            cached.inner().max_concurrent_passes(),
+        );
+    }
+
+    /// Whether a pass occupies the calling thread is the wrapped provider's
+    /// answer too. A cache in front of a network provider that answered for
+    /// itself would send every miss to a blocking lane it never needed; one
+    /// in front of a local model would stall the shard's reactor for the
+    /// length of every miss.
+    #[test]
+    fn the_cache_reports_the_wrapped_providers_thread_occupancy() {
+        struct Hosted;
+        impl Dispatcher for Hosted {
+            fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+                Box::pin(async { Ok([0.0; VECTOR_DIM]) })
+            }
+            fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn occupies_calling_thread(&self) -> bool {
+                false
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0; 16]
+            }
+        }
+        let hosted = CachingDispatcher::new(Hosted, 1 << 20);
+        assert!(!hosted.occupies_calling_thread());
+        let local = CachingDispatcher::new(CountingMock::new(fp(1)), 1 << 20);
+        assert!(
+            local.occupies_calling_thread(),
+            "a provider that occupies the thread must not be hidden by the cache",
+        );
+    }
+
+    /// A byte budget that holds exactly `entries` entries.
+    fn room_for(entries: u64) -> u64 {
+        entries * ENTRY_BYTES as u64
+    }
+
     #[test]
     fn miss_then_hit_counts_one_inner_call() {
         let mock = CountingMock::new(fp(0x11));
-        let cache = CachingDispatcher::new(mock, 10);
+        let cache = CachingDispatcher::new(mock, room_for(10));
 
-        let v1 = cache.embed("hello").unwrap();
-        let v2 = cache.embed("hello").unwrap();
+        let v1 = block_on(cache.embed("hello")).unwrap();
+        let v2 = block_on(cache.embed("hello")).unwrap();
         assert_eq!(v1, v2);
         assert_eq!(cache.inner().calls(), 1, "second call must hit cache");
 
@@ -275,12 +458,74 @@ mod tests {
         assert!((stats.hit_rate().unwrap() - 0.5).abs() < 1e-9);
     }
 
+    /// An empty query prefix is not a claim of symmetry: a provider that has
+    /// not declared its two sides identical keeps them in separate rows and
+    /// is reached once for each.
+    #[test]
+    fn an_empty_prefix_alone_does_not_share_the_row() {
+        let cache = CachingDispatcher::new(CountingMock::new(fp(0x41)), room_for(10));
+        block_on(cache.embed("cue")).unwrap();
+        block_on(cache.embed_query("cue")).unwrap();
+        assert_eq!(
+            cache.inner().calls(),
+            2,
+            "an undeclared provider's two sides must be fetched apart",
+        );
+        assert_eq!(cache.stats().size, 2, "and must occupy two rows");
+    }
+
+    /// A provider whose two sides are one vector shares a single row, so a
+    /// text embedded as a passage answers a later query for it without
+    /// reaching the provider again.
+    #[test]
+    fn a_symmetric_provider_answers_a_query_from_the_passage_row() {
+        struct Symmetric {
+            calls: AtomicU64,
+        }
+        impl Dispatcher for Symmetric {
+            fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                    Ok([0.5f32; VECTOR_DIM])
+                })
+            }
+            fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(texts.iter().map(|_| [0.5f32; VECTOR_DIM]).collect()) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn query_is_symmetric(&self) -> bool {
+                true
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [7; 16]
+            }
+        }
+
+        let cache = CachingDispatcher::new(
+            Symmetric {
+                calls: AtomicU64::new(0),
+            },
+            room_for(10),
+        );
+        let passage = block_on(cache.embed("cue")).unwrap();
+        let query = block_on(cache.embed_query("cue")).unwrap();
+        assert_eq!(passage, query);
+        assert_eq!(
+            cache.inner().calls.load(Ordering::Relaxed),
+            1,
+            "a symmetric provider must be reached once for both sides",
+        );
+        assert_eq!(cache.stats().size, 1, "and both sides share one row");
+    }
+
     #[test]
     fn distinct_texts_all_miss() {
         let mock = CountingMock::new(fp(0x22));
-        let cache = CachingDispatcher::new(mock, 10);
+        let cache = CachingDispatcher::new(mock, room_for(10));
         for t in ["a", "b", "c", "d"] {
-            cache.embed(t).unwrap();
+            block_on(cache.embed(t)).unwrap();
         }
         assert_eq!(cache.inner().calls(), 4);
         assert_eq!(cache.stats().misses, 4);
@@ -291,12 +536,12 @@ mod tests {
     #[test]
     fn capacity_enforced_via_lru_eviction() {
         let mock = CountingMock::new(fp(0x33));
-        let cache = CachingDispatcher::new(mock, 2);
+        let cache = CachingDispatcher::new(mock, room_for(2));
 
-        cache.embed("a").unwrap(); // [a]
-        cache.embed("b").unwrap(); // [b, a]
-        cache.embed("c").unwrap(); // [c, b]  — `a` evicted
-        cache.embed("a").unwrap(); // miss again, [a, c] — `b` evicted
+        block_on(cache.embed("a")).unwrap(); // [a]
+        block_on(cache.embed("b")).unwrap(); // [b, a]
+        block_on(cache.embed("c")).unwrap(); // [c, b]  — `a` evicted
+        block_on(cache.embed("a")).unwrap(); // miss again, [a, c] — `b` evicted
 
         let stats = cache.stats();
         assert_eq!(stats.size, 2, "cache must respect capacity");
@@ -308,13 +553,13 @@ mod tests {
     }
 
     #[test]
-    fn cache_size_zero_disables_entirely() {
+    fn a_budget_under_one_entry_disables_entirely() {
         let mock = CountingMock::new(fp(0x44));
-        let cache = CachingDispatcher::new(mock, 0);
+        let cache = CachingDispatcher::new(mock, ENTRY_BYTES as u64 - 1);
 
-        cache.embed("x").unwrap();
-        cache.embed("x").unwrap();
-        cache.embed("x").unwrap();
+        block_on(cache.embed("x")).unwrap();
+        block_on(cache.embed("x")).unwrap();
+        block_on(cache.embed("x")).unwrap();
 
         // Every call must go to the inner dispatcher.
         assert_eq!(cache.inner().calls(), 3);
@@ -328,43 +573,27 @@ mod tests {
 
     #[test]
     fn fingerprint_change_makes_lookup_miss() {
-        // Simulate a model change by swapping fingerprints between
-        // the cache's `inner.fingerprint()` and the entry already in
-        // the cache. We do this by populating the cache via mock A,
-        // then wrapping mock B (same vectors-from-text but different
-        // fp) around the *same* cache state — but easier: cache the
-        // entry, then directly mutate the inner mock's fp.
-        //
-        // CountingMock holds its fp by value; we can't mutate it
-        // mid-flight. Instead, construct two caches that share a
-        // disambiguated text and check that a cache built around fp
-        // 0x55 doesn't see fp 0x56's stored vector.
-        //
-        // The structural test we *can* run: after stale entry exists,
-        // a re-embed under a different fp produces a miss + overwrite,
-        // not a corrupted hit.
-        let cache = CachingDispatcher::new(CountingMock::new(fp(0x55)), 4);
-        let v_a = cache.embed("ping").unwrap();
+        // A stored vector carries the fingerprint of the model that
+        // produced it. A cache sitting in front of a different model must
+        // treat that row as absent rather than answer with another model's
+        // vector, which the index would then accept as its own.
+        let cache = CachingDispatcher::new(CountingMock::new(fp(0x55)), room_for(4));
+        let v_a = block_on(cache.embed("ping")).unwrap();
         assert_eq!(cache.stats().hits, 0);
         assert_eq!(cache.stats().misses, 1);
 
-        // Now hand the cache a different inner with a different fp.
-        // We can't swap `inner`, so we test the inverse: pre-populate
-        // cache A's slot with a stale fingerprint by hand.
-        let cache_b = CachingDispatcher::new(CountingMock::new(fp(0x56)), 4);
-        // Inject a stale entry directly via the state. (Test-only.)
+        let cache_b = CachingDispatcher::new(CountingMock::new(fp(0x56)), room_for(4));
         if let Some(state) = &cache_b.state {
             state.lock().put(
-                blake3_hash_text("ping"),
+                cache_key(EmbedRole::Passage, "ping"),
                 CachedEmbedding {
                     vector: v_a,
                     fingerprint: fp(0x55), // STALE
-                    inserted_at: Instant::now(),
                 },
             );
         }
 
-        let v_b = cache_b.embed("ping").unwrap();
+        let v_b = block_on(cache_b.embed("ping")).unwrap();
         // The stale entry must NOT be returned — it has a different fp.
         assert_ne!(v_a, v_b, "stale fp entry must not satisfy lookup");
         let stats = cache_b.stats();
@@ -376,9 +605,9 @@ mod tests {
 
     #[test]
     fn clear_drops_entries() {
-        let cache = CachingDispatcher::new(CountingMock::new(fp(0x77)), 10);
-        cache.embed("a").unwrap();
-        cache.embed("b").unwrap();
+        let cache = CachingDispatcher::new(CountingMock::new(fp(0x77)), room_for(10));
+        block_on(cache.embed("a")).unwrap();
+        block_on(cache.embed("b")).unwrap();
         assert_eq!(cache.stats().size, 2);
         cache.clear();
         assert_eq!(cache.stats().size, 0);
@@ -389,8 +618,8 @@ mod tests {
 
     #[test]
     fn batch_is_passthrough_and_uncached() {
-        let cache = CachingDispatcher::new(CountingMock::new(fp(0x88)), 10);
-        let out = cache.embed_batch(&["a", "b", "c"]).unwrap();
+        let cache = CachingDispatcher::new(CountingMock::new(fp(0x88)), room_for(10));
+        let out = block_on(cache.embed_batch(&["a", "b", "c"])).unwrap();
         assert_eq!(out.len(), 3);
         // Batch is a passthrough; the cache should be untouched.
         assert_eq!(cache.stats().misses, 0);
@@ -401,8 +630,335 @@ mod tests {
 
         // A subsequent single embed for "a" must still miss — the
         // batch did NOT populate the cache.
-        cache.embed("a").unwrap();
+        block_on(cache.embed("a")).unwrap();
         assert_eq!(cache.stats().misses, 1);
         assert_eq!(cache.stats().hits, 0);
+    }
+
+    /// A provider with four distinct paths — passage single, passage batch,
+    /// query single, query batch — each answering with its own lane and
+    /// counting its own calls. Which lane a vector carries is which path the
+    /// cache reached.
+    struct FourWayMock {
+        passage_calls: AtomicU64,
+        passage_batch_calls: AtomicU64,
+        query_calls: AtomicU64,
+        query_batch_calls: AtomicU64,
+    }
+
+    const FOUR_WAY_PASSAGE: f32 = 1.0;
+    const FOUR_WAY_PASSAGE_BATCH: f32 = 2.0;
+    const FOUR_WAY_QUERY: f32 = 3.0;
+    const FOUR_WAY_QUERY_BATCH: f32 = 4.0;
+
+    impl FourWayMock {
+        fn new() -> Self {
+            Self {
+                passage_calls: AtomicU64::new(0),
+                passage_batch_calls: AtomicU64::new(0),
+                query_calls: AtomicU64::new(0),
+                query_batch_calls: AtomicU64::new(0),
+            }
+        }
+        /// `(passage, passage_batch, query, query_batch)`.
+        fn counts(&self) -> (u64, u64, u64, u64) {
+            (
+                self.passage_calls.load(Ordering::Relaxed),
+                self.passage_batch_calls.load(Ordering::Relaxed),
+                self.query_calls.load(Ordering::Relaxed),
+                self.query_batch_calls.load(Ordering::Relaxed),
+            )
+        }
+        fn lane(value: f32) -> [f32; VECTOR_DIM] {
+            let mut v = [0.0_f32; VECTOR_DIM];
+            v[0] = value;
+            v
+        }
+    }
+
+    impl Dispatcher for FourWayMock {
+        fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.passage_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Self::lane(FOUR_WAY_PASSAGE))
+            })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.passage_batch_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![Self::lane(FOUR_WAY_PASSAGE_BATCH); texts.len()])
+            })
+        }
+        fn embed_query<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.query_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Self::lane(FOUR_WAY_QUERY))
+            })
+        }
+        fn embed_query_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.query_batch_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![Self::lane(FOUR_WAY_QUERY_BATCH); texts.len()])
+            })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0x4F; 16]
+        }
+    }
+
+    /// A query batch is answered by the wrapped provider's QUERY batch path.
+    /// Routing it to the passage batch instead returns passage vectors for
+    /// cues — vectors in the wrong space, which score plausibly and nothing
+    /// downstream can detect.
+    #[test]
+    fn a_query_batch_reaches_the_inner_query_path() {
+        let cache = CachingDispatcher::new(FourWayMock::new(), room_for(10));
+        let out = block_on(cache.embed_query_batch(&["who owns billing", "ship date"])).unwrap();
+
+        assert_eq!(out.len(), 2, "one vector per cue");
+        for v in &out {
+            assert_eq!(
+                v[0], FOUR_WAY_QUERY_BATCH,
+                "a query batch must not be answered from the passage batch path",
+            );
+        }
+        assert_eq!(
+            cache.inner().counts(),
+            (0, 0, 0, 1),
+            "exactly one call, on the query batch path",
+        );
+    }
+
+    /// The passage batch stays on the passage path, so the two batch sides
+    /// are not one path with two names.
+    #[test]
+    fn a_passage_batch_reaches_the_inner_passage_path() {
+        let cache = CachingDispatcher::new(FourWayMock::new(), room_for(10));
+        let out = block_on(cache.embed_batch(&["priya works at stripe"])).unwrap();
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0][0], FOUR_WAY_PASSAGE_BATCH);
+        assert_eq!(cache.inner().counts(), (0, 1, 0, 0));
+    }
+
+    /// A query batch is a passthrough: it neither reads the cue cache nor
+    /// fills it, so a later single query for a text the batch covered still
+    /// reaches the provider.
+    #[test]
+    fn a_query_batch_leaves_the_cue_cache_empty() {
+        let cache = CachingDispatcher::new(FourWayMock::new(), room_for(10));
+        block_on(cache.embed_query_batch(&["who owns billing", "ship date"])).unwrap();
+
+        let stats = cache.stats();
+        assert_eq!(stats.size, 0, "a batch fills no rows");
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 0, "a batch is not a lookup");
+
+        // The same cue, now as a single query: the provider is reached again.
+        let single = block_on(cache.embed_query("who owns billing")).unwrap();
+        assert_eq!(single[0], FOUR_WAY_QUERY, "answered on the query side");
+        assert_eq!(
+            cache.inner().counts(),
+            (0, 0, 1, 1),
+            "the batch left nothing for the single query to read",
+        );
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.stats().size, 1);
+
+        // That single query DID fill a row; a repeat is served from it.
+        let repeat = block_on(cache.embed_query("who owns billing")).unwrap();
+        assert_eq!(repeat[0], FOUR_WAY_QUERY);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(
+            cache.inner().counts(),
+            (0, 0, 1, 1),
+            "the cached cue must not reach the provider twice",
+        );
+
+        // And a cached single query does not satisfy a later batch either.
+        let again = block_on(cache.embed_query_batch(&["who owns billing"])).unwrap();
+        assert_eq!(again[0][0], FOUR_WAY_QUERY_BATCH);
+        assert_eq!(
+            cache.inner().counts(),
+            (0, 0, 1, 2),
+            "a batch never reads the cue cache",
+        );
+    }
+
+    /// A provider that marks the query side by a request field rather than
+    /// by text: `embed_query` and `embed` are handed identical bytes and
+    /// answer with different vectors, and it reports no query prefix.
+    struct SidedMock {
+        passage_calls: AtomicU64,
+        query_calls: AtomicU64,
+    }
+
+    impl SidedMock {
+        fn new() -> Self {
+            Self {
+                passage_calls: AtomicU64::new(0),
+                query_calls: AtomicU64::new(0),
+            }
+        }
+        fn counts(&self) -> (u64, u64) {
+            (
+                self.passage_calls.load(Ordering::Relaxed),
+                self.query_calls.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    const PASSAGE_LANE: f32 = 1.0;
+    const QUERY_LANE: f32 = 2.0;
+
+    impl Dispatcher for SidedMock {
+        fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.passage_calls.fetch_add(1, Ordering::Relaxed);
+                let mut v = [0.0_f32; VECTOR_DIM];
+                v[0] = PASSAGE_LANE;
+                Ok(v)
+            })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn embed_query<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.query_calls.fetch_add(1, Ordering::Relaxed);
+                let mut v = [0.0_f32; VECTOR_DIM];
+                v[0] = QUERY_LANE;
+                Ok(v)
+            })
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0x99; 16]
+        }
+    }
+
+    /// One surface text is two cache rows, and each row is filled from its
+    /// own side of the provider. A provider whose query prefix is empty
+    /// still gets the separation: a cache that keyed on the text alone
+    /// would answer a passage lookup with a query vector, which the index
+    /// would store as if it were a passage and nothing downstream could
+    /// detect.
+    #[test]
+    fn query_and_passage_are_separate_rows_without_a_prefix() {
+        let cache = CachingDispatcher::new(SidedMock::new(), room_for(10));
+        assert_eq!(
+            cache.query_prefix(),
+            "",
+            "this provider marks queries without touching the text",
+        );
+
+        let passage = block_on(cache.embed("priya works at stripe")).unwrap();
+        let query = block_on(cache.embed_query("priya works at stripe")).unwrap();
+        assert_eq!(passage[0], PASSAGE_LANE);
+        assert_eq!(query[0], QUERY_LANE, "the query row holds a query vector");
+
+        let stats = cache.stats();
+        assert_eq!(stats.misses, 2, "neither side satisfied the other");
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.size, 2, "one text, two rows");
+        assert_eq!(cache.inner().counts(), (1, 1));
+
+        // Both rows are live and each answers only its own side.
+        let passage_again = block_on(cache.embed("priya works at stripe")).unwrap();
+        let query_again = block_on(cache.embed_query("priya works at stripe")).unwrap();
+        assert_eq!(passage_again[0], PASSAGE_LANE);
+        assert_eq!(query_again[0], QUERY_LANE);
+        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(
+            cache.inner().counts(),
+            (1, 1),
+            "both sides were answered from cache",
+        );
+    }
+
+    /// An error from the inner dispatcher is not cached: the next call
+    /// tries the model again rather than being refused from a row.
+    #[test]
+    fn a_failed_embed_leaves_no_row() {
+        struct Failing;
+        impl Dispatcher for Failing {
+            fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+                Box::pin(async {
+                    Err(EmbedError::ProviderTransport {
+                        provider: "failing",
+                        detail: "nope".to_owned(),
+                    })
+                })
+            }
+            fn embed_batch<'a>(&'a self, _texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+                Box::pin(async {
+                    Err(EmbedError::ProviderTransport {
+                        provider: "failing",
+                        detail: "nope".to_owned(),
+                    })
+                })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0; 16]
+            }
+        }
+        let cache = CachingDispatcher::new(Failing, room_for(10));
+        assert!(block_on(cache.embed("x")).is_err());
+        assert_eq!(cache.stats().size, 0);
+        assert!(block_on(cache.embed("x")).is_err());
+        assert_eq!(cache.stats().misses, 2);
+        assert_eq!(cache.stats().hits, 0);
+    }
+
+    #[test]
+    fn a_byte_budget_buys_whole_entries() {
+        // The budget is resident bytes, and what the cache holds is that
+        // budget divided by what one entry costs.
+        assert_eq!(entries_for_bytes(room_for(1)), 1);
+        assert_eq!(entries_for_bytes(room_for(1_000)), 1_000);
+        // A budget that does not cover one entry buys none.
+        assert_eq!(entries_for_bytes(ENTRY_BYTES as u64 - 1), 0);
+        assert_eq!(entries_for_bytes(0), 0);
+        // A partial entry is not held.
+        assert_eq!(entries_for_bytes(room_for(3) + ENTRY_BYTES as u64 / 2), 3);
+    }
+
+    #[test]
+    fn an_entry_costs_the_vector_the_fingerprint_the_key_and_the_links() {
+        // 1024 f32s and a 16-byte fingerprint is what a row stores; the key and
+        // the LRU's own bookkeeping are what holding it costs on top.
+        assert_eq!(
+            ENTRY_BYTES,
+            VECTOR_DIM * 4 + 16 + 16 + ENTRY_OVERHEAD_BYTES,
+            "an entry is the vector, the fingerprint, the key and the links"
+        );
+    }
+
+    #[test]
+    fn an_implausible_budget_does_not_wrap_the_entry_count() {
+        assert_eq!(
+            entries_for_bytes(u64::MAX),
+            (u64::MAX / ENTRY_BYTES as u64) as usize
+        );
+    }
+
+    #[test]
+    fn a_budget_bounds_what_the_cache_holds() {
+        // Five entries' worth of budget, six distinct texts: the cache never
+        // holds more than the budget covers.
+        let cache = CachingDispatcher::new(CountingMock::new(fp(0x88)), room_for(5));
+        for t in ["a", "b", "c", "d", "e", "f"] {
+            block_on(cache.embed(t)).unwrap();
+        }
+        assert_eq!(cache.stats().size, 5);
+        assert_eq!(cache.stats().evictions, 1);
     }
 }

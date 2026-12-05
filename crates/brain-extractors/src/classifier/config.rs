@@ -5,41 +5,36 @@ use std::path::{Path, PathBuf};
 use candle_core::{DType, Device};
 
 use super::{
-    DEFAULT_GLINER_THRESHOLD, DEFAULT_MAX_SEQ_LEN, DEFAULT_WARMUP_ITERS, NER_MODEL_DIR_NAME,
-    NER_MODEL_REQUIRED_FILES,
+    DEFAULT_GLINER_THRESHOLD, DEFAULT_MAX_SEQ_LEN, NER_MODEL_DIR_NAME, NER_MODEL_REQUIRED_FILES,
 };
 
-/// Operator-supplied classifier model configuration.
-///
-/// Mirrors [`brain_embed`'s `EmbedderConfig`] in shape (same security
-/// posture, same path discipline) but targets the GLiNER zero-shot
-/// NER model.
+// Runtime fingerprint of the verified packed Multi bundle installed by bootstrap-model.sh.
+const BUNDLED_MODEL_FINGERPRINT: &str = "f7e810605dad8a27f316cfaa1c52d7fa";
+
+#[derive(Debug, Clone)]
+enum ModelSelection {
+    Explicit,
+    AutoDiscovered,
+}
+
+/// GLiNER2.5 classifier configuration.
 #[derive(Debug, Clone)]
 pub struct ClassifierConfig {
-    /// Directory containing `pytorch_model.bin` / `tokenizer.json` /
-    /// `config.json` / `gliner_config.json`. `None` means no
-    /// classifier model is configured — the extractor will run in
-    /// degraded mode.
+    /// Directory containing the model weights, tokenizer and encoder configuration.
     pub model_path: Option<PathBuf>,
-    /// Inference device. v1: `Device::Cpu`.
+    /// Inference device. Defaults to `Device::Cpu`.
     pub device: Device,
-    /// Tensor dtype. v1 default: `DType::F32` — exercises every candle
-    /// kernel without F16/F32 broadcasting edge cases that surface in
-    /// the GLiNER head's add/matmul mix. F16 halves memory but trips
-    /// over a `dtype mismatch in add` panic inside the BiLSTM today;
-    /// keep F32 until the head is audited end-to-end for F16 cleanliness.
+    /// Tensor dtype. Defaults to `DType::F32`.
     pub dtype: DType,
-    /// Tokens past this length are truncated. Default 384 (matches
-    /// `gliner_config.json`).
+    /// Encoded tokens per inference window, including the label prompt. Default 384.
     pub max_seq_len: usize,
-    /// Warm-up inferences after load. Default 1.
-    pub warmup_iters: usize,
-    /// Post-sigmoid acceptance threshold. Default 0.5.
+    /// Post-sigmoid acceptance threshold. Default 0.75.
     pub threshold: f32,
+    selection: ModelSelection,
 }
 
 impl ClassifierConfig {
-    /// Default config — model unloaded, CPU, F16.
+    /// Default config — model unloaded, CPU, F32.
     #[must_use]
     pub fn unloaded() -> Self {
         Self {
@@ -47,8 +42,8 @@ impl ClassifierConfig {
             device: Device::Cpu,
             dtype: DType::F32,
             max_seq_len: DEFAULT_MAX_SEQ_LEN,
-            warmup_iters: DEFAULT_WARMUP_ITERS,
             threshold: DEFAULT_GLINER_THRESHOLD,
+            selection: ModelSelection::Explicit,
         }
     }
 
@@ -61,7 +56,7 @@ impl ClassifierConfig {
         }
     }
 
-    /// True iff the operator configured a model directory.
+    /// True when configuration selected a model directory.
     #[must_use]
     pub fn has_path(&self) -> bool {
         self.model_path.is_some()
@@ -77,23 +72,26 @@ impl ClassifierConfig {
             .unwrap_or_else(|| std::path::Path::new(""))
     }
 
-    /// Resolve the classifier model directory from the XDG cascade the
-    /// bootstrap script writes to:
-    ///
-    ///   1. `$XDG_DATA_HOME/brain/models/gliner-small-v2.1/` — used
-    ///      iff the directory contains all four GLiNER files
-    ///      (`pytorch_model.bin`, `tokenizer.json`, `config.json`,
-    ///      `gliner_config.json`).
-    ///   2. `$HOME/.local/share/brain/models/gliner-small-v2.1/` —
-    ///      same content check as (1).
-    ///
-    /// Returns an [`unloaded`](Self::unloaded) config when neither
-    /// candidate resolves to a populated directory. An operator who
-    /// wants a path outside this cascade sets `[extractors.classifier]
-    /// model_path` in the server config, which the shard applies via
-    /// [`Self::with_model_path`] instead of calling this. Callers can
-    /// read [`default_xdg_model_dir`] for the path Brain *would* have
-    /// looked at — useful for diagnostic logs.
+    /// The artifact fingerprint required by automatic discovery or the package path.
+    #[must_use]
+    pub fn expected_model_fingerprint(&self) -> Option<&'static str> {
+        self.expected_model_fingerprint_at(&Path::new("/opt/brain/models").join(NER_MODEL_DIR_NAME))
+    }
+
+    fn expected_model_fingerprint_at(&self, packaged_path: &Path) -> Option<&'static str> {
+        let selected_path = self.model_path.as_deref()?;
+        let pinned = matches!(self.selection, ModelSelection::AutoDiscovered)
+            || selected_path == packaged_path
+            || matches!(
+                (selected_path.canonicalize(), packaged_path.canonicalize()),
+                (Ok(selected), Ok(packaged)) if selected == packaged
+            );
+        pinned.then_some(BUNDLED_MODEL_FINGERPRINT)
+    }
+
+    /// Discover a complete GLiNER2.5 bundle in [`default_xdg_model_dir`].
+    /// Returns an [`unloaded`](Self::unloaded) config when an asset is missing.
+    /// The server's `[extractors.classifier] model_path` takes precedence.
     #[must_use]
     pub fn auto_discover() -> Self {
         Self::auto_discover_with(&|k| std::env::var(k).ok(), &|p| p.is_file())
@@ -115,18 +113,19 @@ impl ClassifierConfig {
             .iter()
             .all(|f| is_file(&default_dir.join(f)))
         {
-            Self::with_model_path(default_dir)
+            Self {
+                model_path: Some(default_dir),
+                selection: ModelSelection::AutoDiscovered,
+                ..Self::unloaded()
+            }
         } else {
             Self::unloaded()
         }
     }
 }
 
-/// Compute the XDG-default classifier model directory:
-/// `$XDG_DATA_HOME/brain/models/gliner-small-v2.1/` (or
-/// `$HOME/.local/share/brain/models/gliner-small-v2.1/` if
-/// `XDG_DATA_HOME` is unset). Returns `None` only when neither env
-/// var is available — exotic environments without a home dir at all.
+/// Compute the model directory under `$XDG_DATA_HOME/brain/models` or
+/// `$HOME/.local/share/brain/models`. Returns `None` without either base path.
 #[must_use]
 pub fn default_xdg_model_dir() -> Option<PathBuf> {
     default_xdg_model_dir_with(&|k| std::env::var(k).ok())
@@ -160,5 +159,60 @@ where
 impl Default for ClassifierConfig {
     fn default() -> Self {
         Self::unloaded()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_and_autodiscovered_paths_require_identity() {
+        let package = Path::new("/opt/brain/models").join(NER_MODEL_DIR_NAME);
+        let bundled = ClassifierConfig::with_model_path(package);
+        assert_eq!(
+            bundled.expected_model_fingerprint(),
+            Some(BUNDLED_MODEL_FINGERPRINT)
+        );
+
+        let local = tempfile::tempdir().unwrap();
+        let discovered = ClassifierConfig::auto_discover_with(
+            &|key| (key == "XDG_DATA_HOME").then(|| local.path().display().to_string()),
+            &|_| true,
+        );
+        assert_eq!(
+            discovered.expected_model_fingerprint(),
+            Some(BUNDLED_MODEL_FINGERPRINT)
+        );
+
+        let explicit = ClassifierConfig::with_model_path(discovered.model_path().to_owned());
+        assert_eq!(explicit.expected_model_fingerprint(), None);
+        assert_eq!(
+            ClassifierConfig::unloaded().expected_model_fingerprint(),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolves_package_aliases_and_keeps_external_paths_unpinned() {
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("packaged");
+        let operator = root.path().join("operator");
+        let alias = root.path().join("alias");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::create_dir(&operator).unwrap();
+        std::os::unix::fs::symlink(&package, &alias).unwrap();
+
+        for path in [alias, operator.join("..").join("packaged")] {
+            assert_eq!(
+                ClassifierConfig::with_model_path(path).expected_model_fingerprint_at(&package),
+                Some(BUNDLED_MODEL_FINGERPRINT)
+            );
+        }
+        assert_eq!(
+            ClassifierConfig::with_model_path(operator).expected_model_fingerprint_at(&package),
+            None
+        );
     }
 }

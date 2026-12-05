@@ -5,16 +5,28 @@
 //! of the `brain-metadata` → `brain-storage` → `glommio` Linux-only
 //! transitive dep.
 //!
-//! ## One walk to rule them all
+//! ## Which store a walk reads
 //!
-//! Before Wave 3a the retriever had two BFS modes: a memory-anchored
-//! walk over the substrate edge tables and an entity-anchored walk
-//! over the typed-relation tables. With the unified edge table
-//! (`EDGES_TABLE` / `EDGES_REVERSE_TABLE` keyed by
-//! `(NodeRef, EdgeKindRef, NodeRef, disambiguator)`), every edge —
-//! substrate `Builtin`, future `Mentions`, and typed `Typed(rel_id)`
-//! — lives in the same physical pair. The retriever no longer
-//! dispatches on anchor kind: it BFS's over `NodeRef` and emits
+//! A namespace's entities, relations, statements and memories live in that
+//! namespace's own database. A walk therefore opens the store its config's
+//! `caller_namespace` names, and a config naming none is refused — an
+//! `EntityId` is a bare UUIDv7 and a `GraphQuery::Path`'s endpoints carry no
+//! namespace, so there is nothing in a query to recover a namespace from, and
+//! scanning the shard's stores for an id that matches would be a cross-tenant
+//! read with a by-id disguise.
+//!
+//! Resolving the store is not the tenant wall, only its outer half. Every row
+//! the walk touches is re-checked against the caller's `(namespace, space)`
+//! below, because the edge table is not scope-keyed and a row of another
+//! namespace can sit in the same file.
+//!
+//! ## One walk for every anchor
+//!
+//! Every edge — substrate `Builtin`, `Mentions`, and typed
+//! `Typed(rel_id)` — lives in the same physical pair of tables
+//! (`EDGES_TABLE` / `EDGES_REVERSE_TABLE`, keyed by
+//! `(NodeRef, EdgeKindRef, NodeRef, disambiguator)`). The retriever
+//! does not dispatch on anchor kind: it BFSes over `NodeRef` and emits
 //! whatever neighbours and relations the edges produce.
 //!
 //! ## Per-edge emission
@@ -22,16 +34,34 @@
 //! - `EdgeKindRef::Builtin(_)` — neighbour emitted (Memory or Entity
 //!   per the neighbour's `NodeRef` variant). No relation id exists,
 //!   so no `RankedItemId::Relation` is produced.
-//! - `EdgeKindRef::Mentions` — same shape as Builtin; reserved tag
-//!   that future mention edges will populate.
+//! - `EdgeKindRef::Mentions` — same shape as Builtin. The extractor
+//!   writes these memory→entity edges, so the walk reaches an entity
+//!   from the memory that mentioned it.
 //! - `EdgeKindRef::Typed(rt)` — neighbour emitted **and** the
 //!   `RelationId` (recovered from the edge-key disambiguator) emitted
 //!   as a separate `RankedItemId::Relation` hit. Superseded
 //!   (non-current) relations are dropped via the sidecar lookup so
 //!   the walk reflects the live graph.
+//! - A `SimilarTo` edge the similarity worker derived from the vector
+//!   index — no neighbour emitted and no traversal past it. The edge
+//!   restates the semantic retriever's own index, so counting it would
+//!   give one signal two votes in fusion. The same kind written by a
+//!   client is independent evidence and is walked normally.
 //!
+//! ## Session narrowing
+//!
+//! `GraphRetrieverConfig.session_ids` narrows the walk to named sessions
+//! inside the caller's `(namespace, space)` scope. A memory, a typed
+//! relation and a statement each name the session they were written in, so
+//! each is tested against the narrowing and an out-of-session one is neither
+//! emitted nor crossed. An entity names no session — the same person appears
+//! in many conversations — so an entity is admitted by whichever admitted
+//! memory mentions it or admitted relation links it. An empty narrowing
+//! admits every session; the anchor is admitted whatever its session and is
+//! never emitted.
+//!
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::SubjectRef;
@@ -40,27 +70,51 @@ use brain_core::{
 };
 use brain_index::{
     proximity_score, validate_graph_depth, Direction, GraphError, GraphQuery, GraphRetriever,
-    GraphRetrieverConfig, RankedItem, RankedItemId,
+    GraphRetrieverConfig, GraphScope, RankedItem, RankedItemId,
 };
 use brain_metadata::statement::{statement_list, StatementListFilter, StatementOpError};
-use brain_metadata::tables::edge::{walk_incoming, walk_outgoing, EdgeOpError, EdgeRow};
+use brain_metadata::tables::edge::{
+    derived_by, walk_incoming, walk_outgoing, EdgeData, EdgeOpError, EdgeRow,
+};
 use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
-use brain_metadata::MetadataDb;
+use brain_metadata::tables::statement::STATEMENTS_TABLE;
+use brain_planner::executor::context::{NamespaceStores, SharedMetadataDb};
 use redb::ReadTransaction;
 
-/// Production `GraphRetriever` impl. Cheap to clone — single
-/// `Arc<MetadataDb>` field; redb MVCC handles read concurrency.
+/// Production `GraphRetriever` impl. Cheap to clone — one resolver handle;
+/// redb MVCC handles read concurrency.
+///
+/// It holds the namespace store *resolver*, not a store. A tenant's
+/// entities, relations, statements and memories live in that tenant's own
+/// database, so the walk opens the store the query's scope names and nothing
+/// else. The resolver has no `read_txn`, which is what makes "open a
+/// transaction before knowing whose rows it will read" unwritable here.
 #[derive(Clone)]
 pub struct BrainGraphRetriever {
-    metadata: Arc<MetadataDb>,
+    stores: NamespaceStores,
 }
 
 impl BrainGraphRetriever {
     #[must_use]
-    pub fn new(metadata: Arc<MetadataDb>) -> Self {
-        Self { metadata }
+    pub fn new(stores: NamespaceStores) -> Self {
+        Self { stores }
+    }
+
+    /// The database holding `scope`'s rows.
+    ///
+    /// Resolution is fallible and never falls back: a namespace whose store
+    /// will not open is reported, never replaced by another namespace's
+    /// store.
+    fn store(&self, scope: GraphScope) -> Result<SharedMetadataDb, GraphError> {
+        let namespace = brain_core::NamespaceId::from(scope.namespace());
+        self.stores.get(namespace).map_err(|e| {
+            GraphError::IndexUnavailable(format!(
+                "namespace store {} unopenable: {e}",
+                scope.namespace()
+            ))
+        })
     }
 }
 
@@ -70,10 +124,17 @@ impl GraphRetriever for BrainGraphRetriever {
         query: &GraphQuery,
         config: &GraphRetrieverConfig,
     ) -> Result<Vec<RankedItem>, GraphError> {
+        // The caller's scope, before anything is opened. It decides both
+        // which store the walk reads and which rows inside it the walk may
+        // emit; a query that names no caller is refused here rather than
+        // served out of a store nobody asked for.
+        let scope = config.scope()?;
         validate_graph_depth(query, config)?;
 
-        let rtxn = self
-            .metadata
+        let store = self.store(scope)?;
+        let row_scope =
+            brain_metadata::RowScope::from_bytes(scope.namespace(), scope.space_bytes());
+        let rtxn = store
             .read_txn()
             .map_err(|e| GraphError::IndexUnavailable(format!("read_txn: {e}")))?;
 
@@ -93,6 +154,7 @@ impl GraphRetriever for BrainGraphRetriever {
                 include_statements,
             } => walk(
                 &rtxn,
+                row_scope,
                 NodeRef::from(*anchor),
                 *depth,
                 *direction,
@@ -104,9 +166,10 @@ impl GraphRetriever for BrainGraphRetriever {
                 from,
                 to,
                 max_depth,
-            } => run_path(&rtxn, *from, *to, *max_depth, config),
+            } => run_path(&rtxn, row_scope, *from, *to, *max_depth, config),
             GraphQuery::Subgraph { anchor, depth } => walk(
                 &rtxn,
+                row_scope,
                 NodeRef::from(*anchor),
                 *depth,
                 Direction::Both,
@@ -153,6 +216,7 @@ struct EmittedNode {
 #[allow(clippy::too_many_arguments)]
 fn walk(
     rtxn: &ReadTransaction,
+    scope: brain_metadata::RowScope,
     anchor: NodeRef,
     depth: u8,
     direction: Direction,
@@ -160,12 +224,11 @@ fn walk(
     include_statements: bool,
     config: &GraphRetrieverConfig,
 ) -> Result<Vec<RankedItem>, GraphError> {
-    // Caller's tenant scope, rebuilt from the config's raw fields. Every
-    // scoped read below (anchor guard, node emission, statement pivot,
-    // sidecar currency check) is constrained to it so the walk cannot
-    // surface — or even confirm the existence of — another tenant's rows.
-    let scope =
-        brain_metadata::RowScope::from_bytes(config.caller_namespace, config.caller_space_bytes);
+    // `scope` is the caller's own, resolved once at the read boundary. It
+    // picked the store this transaction is over, and every scoped read below
+    // (anchor guard, node emission, statement pivot, sidecar currency check)
+    // re-checks each row against it — so a foreign row that reached this
+    // store by any route is still neither surfaced nor confirmed to exist.
     let mode = scope_mode(config);
 
     // Anchor existence guard. Picks the matching `*AnchorNotFound`
@@ -207,14 +270,15 @@ fn walk(
             continue;
         }
 
-        // Tenant wall: a neighbour pushed from the unified edge table
-        // (which is not scope-keyed) may belong to another tenant. Skip a
-        // foreign node entirely — no emit, no statement pivot, no
-        // expansion — so a `Builtin` / `Mentions` neighbour cannot leak a
-        // foreign memory/entity, nor can the walk descend into another
-        // tenant's subgraph. The anchor (d == 0) is already scope-checked
-        // by `check_anchor_exists`.
-        if d > 0 && !node_in_scope(rtxn, scope, mode, node)? {
+        // Tenant wall and session narrowing: a neighbour pushed from the
+        // unified edge table (which is not scope-keyed) may belong to another
+        // tenant, and a memory neighbour may belong to another session. Skip
+        // such a node entirely — no emit, no statement pivot, no expansion —
+        // so neither a foreign tenant's rows nor another conversation's
+        // memories enter the result, and the walk descends into neither. The
+        // anchor (d == 0) is the caller's own declared starting point: scope
+        // is checked by `check_anchor_exists`, and it is never emitted.
+        if d > 0 && !node_admitted(rtxn, scope, mode, config, node)? {
             continue;
         }
 
@@ -237,6 +301,7 @@ fn walk(
                 push_statements(
                     rtxn,
                     scope,
+                    config,
                     e,
                     d,
                     max_branching,
@@ -273,6 +338,15 @@ fn walk(
             if matches!(kind, EdgeKindRef::Builtin(EdgeKind::FollowedBy)) {
                 continue;
             }
+            // An edge the similarity worker derived from the vector index is
+            // the semantic lane restating itself, never independent
+            // corroboration — the walk neither emits the neighbour it reaches
+            // nor traverses past it. Skipped without consuming the per-hop
+            // branching budget, so a near-duplicate hub cannot shed the
+            // memory's extraction-derived and client-supplied edges.
+            if is_semantic_projection(kind, &data) {
+                continue;
+            }
             if count >= max_branching {
                 tracing::warn!(
                     target: "brain_ops::graph_retriever",
@@ -287,11 +361,12 @@ fn walk(
                 continue;
             }
 
-            // Typed edges go through the sidecar to drop superseded
-            // relations and to emit the relation id as a separate hit.
+            // Typed edges go through the sidecar, which drops a superseded,
+            // foreign-tenant or out-of-session relation and supplies the
+            // relation id as a separate hit.
             if let EdgeKindRef::Typed(_) = kind {
                 let rel_id = RelationId::from(disamb);
-                if !typed_edge_is_current(rtxn, scope, mode, rel_id)? {
+                if !typed_edge_admitted(rtxn, scope, mode, config, rel_id)? {
                     continue;
                 }
                 if emitted_relations.insert(rel_id) {
@@ -348,6 +423,19 @@ fn collect_neighbours(
     Ok(out)
 }
 
+/// Whether this edge is a projection of the semantic index rather than
+/// independent evidence. The similarity worker writes `SimilarTo` from
+/// nearest-neighbour search over the same memory vectors the semantic
+/// retriever searches, so a neighbour reached over one carries nothing the
+/// semantic lane does not already carry; fusion would score a single signal
+/// as two corroborating lanes. A `SimilarTo` edge from any other writer — a
+/// client `LINK`, an `ENCODE` edge — is an independent assertion, and a
+/// `Mentions` edge is extraction evidence whatever byte it carries.
+fn is_semantic_projection(kind: EdgeKindRef, data: &EdgeData) -> bool {
+    matches!(kind, EdgeKindRef::Builtin(EdgeKind::SimilarTo))
+        && data.derived_by == derived_by::SIMILARITY_WORKER
+}
+
 fn kind_matches_filter(kind: EdgeKindRef, filter: Option<&[RelationTypeId]>) -> bool {
     match (kind, filter) {
         // `None` means "include every kind", so substrate and typed
@@ -362,10 +450,23 @@ fn kind_matches_filter(kind: EdgeKindRef, filter: Option<&[RelationTypeId]>) -> 
     }
 }
 
-fn typed_edge_is_current(
+/// Whether a typed edge may be followed and its relation emitted: the relation
+/// is the current version of its chain, its sidecar is inside the caller's read
+/// scope, and the walk's session narrowing admits the session it was asserted
+/// in.
+///
+/// The sidecar is the authority for all three. A relation whose sidecar is out
+/// of the caller's read scope is treated as absent, so the unified edge table —
+/// which is not scope-keyed — can never leak a foreign tenant's typed relation
+/// into the walk; the namespace half is always enforced and the space half
+/// relaxes only under namespace-wide reads. A relation asserted in a session
+/// outside the narrowing is likewise treated as absent, so a session-scoped
+/// walk neither emits it nor crosses it into the entity beyond.
+fn typed_edge_admitted(
     rtxn: &ReadTransaction,
     scope: brain_metadata::RowScope,
     mode: brain_metadata::ScopeMode,
+    config: &GraphRetrieverConfig,
     rel_id: RelationId,
 ) -> Result<bool, GraphError> {
     let sidecar = rtxn
@@ -374,15 +475,12 @@ fn typed_edge_is_current(
     let row = sidecar
         .get(&rel_id.to_bytes())
         .map_err(|e| GraphError::IndexUnavailable(format!("sidecar get: {e}")))?;
-    // Tenant wall (defense in depth): a relation whose sidecar is out of
-    // the caller's read scope is treated as absent, so the unified edge
-    // table — which is not scope-keyed — can never leak a foreign tenant's
-    // typed relation into the walk. The namespace half is always enforced;
-    // the space half relaxes only under namespace-wide reads.
     Ok(row
         .map(|g| {
             let m = g.value();
-            scope.admits(m.namespace_id, &m.space_id_bytes, mode) && m.is_current()
+            scope.admits(m.namespace_id, &m.space_id_bytes, mode)
+                && config.admits_session(m.session_id)
+                && m.is_current()
         })
         .unwrap_or(false))
 }
@@ -451,15 +549,25 @@ fn check_entity_anchor(
     Ok(())
 }
 
-/// Whether `node`'s primary row belongs to the caller's tenant. The
-/// unified edge table is not scope-keyed, so a neighbour reached over it
-/// may be another tenant's memory/entity; the primary row carries the
-/// owning `(namespace, space)` and is the authority. A missing row is
-/// treated as out-of-scope (nothing to emit).
-fn node_in_scope(
+/// Whether `node` may be emitted and expanded: its primary row belongs to the
+/// caller's tenant, and the walk's session narrowing admits it.
+///
+/// The unified edge table is not scope-keyed, so a neighbour reached over it
+/// may be another tenant's memory or entity; the primary row carries the
+/// owning `(namespace, space)` and is the authority. A missing row is out of
+/// scope — nothing to emit.
+///
+/// A memory row names the session it was encoded into, so the narrowing is
+/// decided here and an out-of-session memory is neither emitted nor expanded.
+/// An entity has no per-session identity — the same person appears across many
+/// sessions — so an entity carries no session for the narrowing to test: it is
+/// admitted by the memory that mentions it or the relation that links it, each
+/// of which the narrowing gates on the way in.
+fn node_admitted(
     rtxn: &ReadTransaction,
     scope: brain_metadata::RowScope,
     mode: brain_metadata::ScopeMode,
+    config: &GraphRetrieverConfig,
     node: NodeRef,
 ) -> Result<bool, GraphError> {
     match node {
@@ -467,27 +575,30 @@ fn node_in_scope(
             let entities = rtxn.open_table(ENTITIES_TABLE).map_err(|err| {
                 GraphError::IndexUnavailable(format!("open entities table: {err}"))
             })?;
-            Ok(entities
+            let admitted = entities
                 .get(&e.to_bytes())
                 .map_err(|err| GraphError::IndexUnavailable(format!("entities.get: {err}")))?
                 .map(|g| {
                     let m = g.value();
                     scope.admits(m.namespace_id, &m.space_id_bytes, mode)
                 })
-                .unwrap_or(false))
+                .unwrap_or(false);
+            Ok(admitted)
         }
         NodeRef::Memory(m) => {
             let memories = rtxn.open_table(MEMORIES_TABLE).map_err(|err| {
                 GraphError::IndexUnavailable(format!("open memories table: {err}"))
             })?;
-            Ok(memories
+            let admitted = memories
                 .get(&m.to_be_bytes())
                 .map_err(|err| GraphError::IndexUnavailable(format!("memories.get: {err}")))?
                 .map(|g| {
                     let r = g.value();
                     scope.admits(r.namespace_id, &r.space_id_bytes, mode)
+                        && config.admits_session(r.session_id)
                 })
-                .unwrap_or(false))
+                .unwrap_or(false);
+            Ok(admitted)
         }
     }
 }
@@ -505,13 +616,12 @@ fn node_to_id(n: NodeRef) -> RankedItemId {
 
 fn run_path(
     rtxn: &ReadTransaction,
+    scope: brain_metadata::RowScope,
     from: EntityId,
     to: EntityId,
     max_depth: u8,
     config: &GraphRetrieverConfig,
 ) -> Result<Vec<RankedItem>, GraphError> {
-    let scope =
-        brain_metadata::RowScope::from_bytes(config.caller_namespace, config.caller_space_bytes);
     let mode = scope_mode(config);
 
     // Both endpoints are scope-checked: a foreign-tenant endpoint is
@@ -551,7 +661,7 @@ fn run_path(
                 continue;
             };
             let rel_id = RelationId::from(disamb);
-            if !typed_edge_is_current(rtxn, scope, mode, rel_id)? {
+            if !typed_edge_admitted(rtxn, scope, mode, config, rel_id)? {
                 continue;
             }
             let NodeRef::Entity(neighbour) = neighbour else {
@@ -617,6 +727,15 @@ fn run_path(
 /// is the wire/config bit; here it becomes the [`brain_metadata::ScopeMode`]
 /// the centralized `admits` predicate takes. Space-scoped (the default) is
 /// the strict `(namespace, space)` wall.
+///
+/// **The walk does not fuse the namespace's reserved knowledge space.** A
+/// space-scoped walk stays in the caller's own space, so an entity, relation
+/// or statement that only the knowledge space holds is not reached by this
+/// lane; it reaches a recall through the memory lanes or not at all. The
+/// config names one space and cannot name a set (`caller_space_bytes`), and
+/// the entity graph's key tree is bound to the namespace rather than to a
+/// space — so widening here is a change to the key tree, not to this
+/// predicate.
 fn scope_mode(config: &GraphRetrieverConfig) -> brain_metadata::ScopeMode {
     if config.namespace_wide {
         brain_metadata::ScopeMode::Namespace
@@ -625,9 +744,11 @@ fn scope_mode(config: &GraphRetrieverConfig) -> brain_metadata::ScopeMode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_statements(
     rtxn: &ReadTransaction,
     scope: brain_metadata::RowScope,
+    config: &GraphRetrieverConfig,
     subject: EntityId,
     hop: u8,
     cap: usize,
@@ -652,9 +773,32 @@ fn push_statements(
     // the mixed edge table is emitted (it passes the namespace wall), but
     // its statements are pivoted only within the caller's own space.
     let rows = statement_list(rtxn, scope, &filter).map_err(map_statement_err)?;
+    // The session a statement was extracted in lives on its primary row. The
+    // by-subject listing is the selective anchor for an entity hop, so the
+    // narrowing is a per-row test against that row rather than a re-anchor on
+    // the by-session index, and the table is opened only when a narrowing is
+    // active.
+    let primary = if config.session_ids.is_empty() {
+        None
+    } else {
+        Some(
+            rtxn.open_table(STATEMENTS_TABLE)
+                .map_err(|e| GraphError::IndexUnavailable(format!("open statements table: {e}")))?,
+        )
+    };
     for s in rows {
         if !matches!(s.subject, SubjectRef::Entity(_)) {
             continue;
+        }
+        if let Some(table) = primary.as_ref() {
+            let admitted = table
+                .get(&s.id.to_bytes())
+                .map_err(|e| GraphError::IndexUnavailable(format!("statements.get: {e}")))?
+                .map(|g| config.admits_session(g.value().session_id))
+                .unwrap_or(false);
+            if !admitted {
+                continue;
+            }
         }
         if !seen.insert(s.id) {
             continue;

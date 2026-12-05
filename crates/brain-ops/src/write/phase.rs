@@ -1,10 +1,11 @@
 //! `Phase` — the irreducible mutation Brain's database supports.
 //!
 //! A [`Phase`] is the verb. Combine several into a [`super::Write`] and
-//! the writer applies them all against one `WriteTransaction`. The
-//! same enum is the WAL record body (encoded via rkyv) so live
-//! writes and crash recovery share one apply path. (The typed-graph
-//! `PhaseBody` opaque body is the exception: it is CBOR-encoded.)
+//! the writer applies them all against one `WriteTransaction`. Each
+//! phase maps to a WAL payload (`writer::wal_map::phase_to_wal_payload`)
+//! so live writes and crash recovery share one apply path. The entity,
+//! statement, schema and registry phases ride `WalPayload::PhaseBody`,
+//! whose body is rkyv-encoded.
 //!
 //! Design rules:
 //! - **Pre-allocated ids**: every id field travels inside the phase.
@@ -16,13 +17,15 @@
 //!   no LLM, no network. Strategies (the things that compute derived
 //!   phases) do that ahead of submit; apply functions only mutate redb.
 
-use brain_core::{EdgeKindRef, MemoryId, MemoryKind, NodeRef, Salience, SessionId};
+use brain_core::{EdgeKindRef, MemoryId, MemoryKind, NodeRef, Salience, SessionId, TrustTier};
 use brain_core::{
     Entity, EntityAttributes, EntityId, EntityTypeId, EvidenceEntry, EvidenceOverflowId,
     ExtractorId, MergeId, PredicateId, Relation, RelationId, RelationTypeId, Statement,
     StatementId, StatementKind, StatementObject, SubjectRef,
 };
 use brain_embed::VECTOR_DIM;
+use brain_metadata::tables::entity_mention::SubjectId;
+use brain_metadata::tables::memory::MemorySubject;
 
 // ---------------------------------------------------------------------------
 // Phase
@@ -42,7 +45,7 @@ use brain_embed::VECTOR_DIM;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
     /// Insert or fully-replace a memory row. Carries the pre-allocated
-    /// `MemoryId` (with shard prefix and slot version already packed),
+    /// `MemoryId` (with namespace, slot, and version already packed),
     /// the encoded text, the embedding vector, and all per-memory
     /// metadata. Wire-level `Encode` produces one of these per request.
     UpsertMemory {
@@ -52,6 +55,22 @@ pub enum Phase {
         kind: MemoryKind,
         salience: Salience,
         session_id: SessionId,
+        /// The subject whose content this memory is (§3c) — the identity
+        /// whose data key every mention derived from it is sealed under,
+        /// and whose erasure reaches them.
+        ///
+        /// `None` names no contributing end user, which is what a write whose
+        /// `act_as` selector named none leaves — a delegation that names an
+        /// end user files the memory under it. Such a memory is stored,
+        /// because a channel that
+        /// recorded what was said has observed something; its typed-graph
+        /// half is refused, because there is no identity to seal a mention
+        /// under and a stand-in would put every end user's names on one.
+        subject: Option<MemorySubject>,
+        /// Provenance tier of this memory's content (§12a), from the
+        /// credential and the path and never from a request field. Every
+        /// claim extracted from the memory takes the `MIN` over it.
+        tier: TrustTier,
         created_at_unix_nanos: u64,
         /// Client-supplied event time (when the content actually
         /// happened), distinct from `created_at_unix_nanos` (server write
@@ -74,20 +93,33 @@ pub enum Phase {
     },
 
     /// Insert or update an entity row.
+    /// Create an entity and record the mention that names it.
+    ///
+    /// The identity row carries the name tag; the spelling itself is sealed
+    /// onto a mention under the key `subject` names. There is no
+    /// `normalized` field: the row holds no name to normalise, and the
+    /// tag's preimage is normalised inside `entity_put`. There is no
+    /// `aliases` field either — every spelling is a mention of its own,
+    /// and the WAL body a replay re-decides from carries exactly one.
     UpsertEntity {
         id: EntityId,
         ty: EntityTypeId,
+        /// The subject whose assertion names this entity, and the one key
+        /// that opens the spelling.
+        ///
+        /// `None` for an entity in the namespace's reserved knowledge
+        /// space: the name is the tenant's, so it seals under the
+        /// space-level payload key and no subject erasure reaches it.
+        /// Filing it under the writing credential's own subject would let
+        /// that one end user's erasure take the name every space in the
+        /// namespace reads.
+        subject: Option<SubjectId>,
         /// First-mention session provenance for a fresh entity (session
         /// is a grouping column, never part of the isolation prefix;
         /// entity identity is session-agnostic and a later mention never
         /// overwrites it).
         session: SessionId,
         canonical: String,
-        normalized: String,
-        /// Alternate surface forms for entity resolution. Empty
-        /// vector = no aliases (the common case for fresh creates;
-        /// rename/merge may add).
-        aliases: Vec<String>,
         attributes: EntityAttributes,
         created_at_unix_nanos: u64,
     },
@@ -111,9 +143,33 @@ pub enum Phase {
         subject: SubjectRef,
         predicate: PredicateId,
         object: StatementObject,
+        /// Whether the claim affirms its object or denies it. Stored,
+        /// never inferred from the text, and carried on the phase because
+        /// replay must re-decide rung 0 from the record.
+        polarity: brain_core::Polarity,
+        /// The tier the claim is written at — the computed tier, after a
+        /// writer's declaration has been capped by what its credential
+        /// allows (§12a). Rung 1 of the ladder reads it.
+        tier: brain_core::TrustTier,
+        /// The channel the claim was written through. Rung 3 asks only
+        /// whether two claims in one cell share it.
+        writer: brain_core::WriterChannel,
+        /// The end user whose memory asserted the claim. `None` when the
+        /// write names no contributing end user.
+        asserted_by: Option<brain_core::SubjectId>,
         confidence: f32,
         evidence: EvidenceRefPhase,
+        /// Validity window start (inclusive). `None` = no lower bound, which
+        /// a read takes as `extracted_at`.
         valid_from_unix_nanos: Option<u64>,
+        /// Validity window end (exclusive). `None` = open-ended.
+        ///
+        /// On the phase because **I3** requires it: §6c rung 3 and the
+        /// overlap test both read it, so replay re-decides from the record and
+        /// never from live state. Without it every claim stores open-ended, a
+        /// lapsed lease is unrepresentable, and no read can decline a claim
+        /// for time.
+        valid_to_unix_nanos: Option<u64>,
         extractor: ExtractorId,
         extracted_at_unix_nanos: u64,
         schema_version: u32,
@@ -134,6 +190,12 @@ pub enum Phase {
     UpsertRelation {
         id: RelationId,
         ty: RelationTypeId,
+        /// The subject whose memory asserted this edge, when the write
+        /// names one. A relation row belongs to that subject and its
+        /// properties are sealed under that subject's data key, so `None`
+        /// stores the edge and **refuses** the properties: a property blob
+        /// with no subject has no key an erasure could destroy.
+        subject: Option<SubjectId>,
         /// The per-utterance session this relation belongs to (grouping
         /// column, never part of the isolation prefix).
         session: SessionId,
@@ -165,6 +227,25 @@ pub enum Phase {
     UpsertSchema {
         namespace: String,
         version: u32,
+        /// The scope the declarations land at:
+        /// `brain_metadata::tables::scope::SPACE_BASE` (all-zero) for
+        /// the tenant's namespace-wide schema, a real space for an overlay
+        /// only that space resolves.
+        ///
+        /// Carried on the phase rather than taken from `Write.space_id`
+        /// because the two answer different questions. `Write.space_id` is
+        /// *who is writing* — set on nearly every request, since that is
+        /// how a tenant addresses its own data. This is *where the
+        /// declaration belongs*, which the caller has to ask for: deriving
+        /// it from the writer's space would turn every ordinary namespace
+        /// upload into a per-space overlay invisible to the tenant's other
+        /// spaces.
+        ///
+        /// It also has to be on the phase for replay to be correct. The WAL
+        /// body is built from this field, and recovery re-applies at the
+        /// space it finds there — so the scope must be recorded by the
+        /// write that chose it, never re-derived at replay time.
+        space: [u8; 16],
         /// Opaque rkyv-encoded schema blob (parsed validation already
         /// happened in the handler).
         blob: Vec<u8>,
@@ -232,49 +313,62 @@ pub enum Phase {
     Supersede {
         target: SupersedeTarget,
         replacement: SupersedeReplacement,
+        /// The subject whose memory asserted this edge, when the write
+        /// names one. A relation row belongs to that subject and its
+        /// properties are sealed under that subject's data key, so `None`
+        /// stores the edge and **refuses** the properties: a property blob
+        /// with no subject has no key an erasure could destroy.
+        subject: Option<SubjectId>,
         at_unix_nanos: u64,
     },
 
-    /// Mutate a memory's salience. Used by AccessBoost and Decay
-    /// strategies; also by the wire `UpdateSalience` op.
-    UpdateSalience {
-        id: MemoryId,
-        new_salience: Salience,
-    },
-
-    /// Mutate a memory's kind classification.
+    /// Mutate a memory's kind classification. No production submitter:
+    /// reclassification is an admin concern and no operation
+    /// reclassifies a memory.
     UpdateKind { id: MemoryId, new_kind: MemoryKind },
 
-    /// Mutate a memory's context.
+    /// Move a memory to another session, re-keying its timeline index
+    /// entry. No production submitter: no operation moves a memory
+    /// between sessions.
     UpdateSession {
         id: MemoryId,
         new_session_id: SessionId,
-    },
-
-    /// Replace a memory's embedding (used by `MigrateEmbeddings`).
-    UpdateEmbedding {
-        id: MemoryId,
-        new_vector: Box<[f32; VECTOR_DIM]>,
     },
 
     /// Full-row replace of an existing entity. Carries the post-edit
     /// state; apply re-reads the current row to preserve immutable
     /// fields (id, entity_type, created_at) and applies the replacement
     /// under the wtxn.
+    /// Record one more mention of an existing entity.
+    ///
+    /// An update to an entity's name or attributes is a subject saying
+    /// something about it, so it is a mention and nothing else — there is
+    /// no row state to overwrite, because the row holds no name. A spelling
+    /// that normalises away from the entity's identity tag becomes an alias
+    /// tag, so the entity answers to both from then on.
     UpdateEntity {
         id: EntityId,
-        canonical_name: String,
-        aliases: Vec<String>,
+        /// The subject whose assertion this is, or `None` for an entity in
+        /// the namespace's reserved knowledge space, whose spellings are
+        /// the tenant's and seal under the space-level payload key.
+        subject: Option<SubjectId>,
+        session: SessionId,
+        /// The name exactly as this subject spells it.
+        spelling: String,
         attributes_blob: Vec<u8>,
         at_unix_nanos: u64,
     },
 
-    /// Rename — atomic canonical_name swap with the old name moved into
-    /// aliases. Apply delegates to brain_metadata's entity_rename, which
-    /// always applies the alias-trail policy.
+    /// Promote one subject's spelling to the entity's identity tag. The old
+    /// tag becomes an alias tag, so the old spelling still resolves.
     RenameEntity {
         id: EntityId,
-        new_canonical_name: String,
+        /// The subject whose spelling becomes the identity, or `None` for
+        /// an entity in the namespace's reserved knowledge space, whose
+        /// spellings are the tenant's.
+        subject: Option<SubjectId>,
+        session: SessionId,
+        new_spelling: String,
         at_unix_nanos: u64,
     },
 
@@ -330,10 +424,6 @@ pub enum Phase {
         at_unix_nanos: u64,
     },
 
-    /// Free physical storage for the given memory slots. Triggered by
-    /// the reclamation worker after grace period.
-    ReclaimSlots { slots: Vec<u64> },
-
     /// Explicitly provision a space registry row under the write's
     /// `(namespace, space)` scope. Idempotent — a create for an existing
     /// space returns the existing row.
@@ -366,6 +456,40 @@ pub enum Phase {
         hard: bool,
         at_unix_nanos: u64,
     },
+
+    /// Close the contest over one `(subject, predicate)` cell in favour of
+    /// `survivor`. Every other contesting claim is superseded by the
+    /// survivor, the survivor returns to `Current`, and the conflict row
+    /// records when it closed.
+    ///
+    /// The handler resolves the cell from the survivor's own row, so a
+    /// resolution cannot name a claim from one cell and close another.
+    ResolveConflict {
+        subject: EntityId,
+        predicate: PredicateId,
+        survivor: StatementId,
+        at_unix_nanos: u64,
+    },
+
+    /// Retroactive invalidation: the claim's interval was never valid.
+    ///
+    /// Two mutations, both required. The claim's world-time interval is
+    /// collapsed so no world-time read reports it, and the row is marked as
+    /// never-valid rather than merely ended. Then every `valid_to` this claim
+    /// caused is reverted and the rows it displaced return to `Current` —
+    /// §7 wrote those ends from this claim's `valid_from`, so without the
+    /// revert the cell is left truncated by an interval that never existed
+    /// and reads as having no current member at all.
+    VoidStatement { id: StatementId, at_unix_nanos: u64 },
+
+    /// Change a claim's provenance tier. A tier is immutable after write, so
+    /// this is the one audited path that moves it; a later write never
+    /// becomes an upgrade path.
+    RetierStatement {
+        id: StatementId,
+        new_tier: brain_core::TrustTier,
+        at_unix_nanos: u64,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -382,10 +506,15 @@ pub enum TombstoneTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TombstoneMode {
-    /// Soft tombstone — row remains for the grace period, slot
-    /// reclamation later zeroes the bytes.
+    /// Soft tombstone — the row stays for the grace period and the
+    /// slot-reclamation worker deletes it once grace expires. Revertible
+    /// until then.
     Soft,
-    /// Hard tombstone — zero bytes immediately, no grace.
+    /// Hard tombstone — the privacy escape hatch, irreversible and
+    /// without grace. Apply purges the plaintext, the artifact bundle
+    /// and vector pointer in the tombstone's own transaction. Sealed frame
+    /// bytes remain until compaction; removing the pointer does not overwrite them.
+    /// The arena slot is zeroed at the shard/storage boundary.
     Hard,
 }
 
@@ -432,14 +561,28 @@ pub enum SupersedeReplacementId {
 /// Evidence carried inside a [`Phase::UpsertStatement`].
 ///
 /// Inline form is used for the common case (≤8 backing memories). The
-/// overflow form points at an existing row; the writer doesn't allocate
+/// overflow form names an existing row; the writer doesn't allocate
 /// overflow rows on its own — the extractor (which knows when its
 /// statement has many evidence entries) preallocates and references
 /// the resulting id here.
+///
+/// **The overflow form carries its entries, not only its id.** The row is
+/// allocated before `statement_create`, in a step that journals nothing of
+/// its own, so a WAL record holding the id alone obliges replay to read a row
+/// no record ever wrote — and `insert_new_statement` reads it to build
+/// `statements_by_evidence` while the confidence recompute aggregates over
+/// it. `wal_map` has no transaction to read the row from, so the entries ride
+/// the phase or they are not in the record at all (**I3**: a post-append rule
+/// reading a field the record omits is a rule replay cannot reproduce).
 #[derive(Clone, Debug, PartialEq)]
 pub enum EvidenceRefPhase {
     Inline(Vec<EvidenceEntry>),
-    Overflow(EvidenceOverflowId),
+    Overflow {
+        id: EvidenceOverflowId,
+        /// Every entry the row holds. Never empty: an overflow id with no
+        /// entries replays as a claim citing nothing.
+        entries: Vec<EvidenceEntry>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -483,10 +626,8 @@ pub enum PhaseAck {
         already_active: bool,
     },
     Superseded(SupersedeTarget, SupersedeReplacementId),
-    SalienceUpdated,
     KindUpdated,
     ContextUpdated,
-    EmbeddingUpdated,
     EntityUpdated {
         id: EntityId,
         /// Snapshotted post-commit entity row so the handler can return
@@ -495,7 +636,9 @@ pub enum PhaseAck {
     },
     EntityRenamed {
         id: EntityId,
-        old_canonical_name: String,
+        /// What a read rendered before the rename; `None` when the entity
+        /// was unnamed.
+        old_canonical_name: Option<String>,
         snapshot: Box<Entity>,
     },
     EntitiesUnmerged {
@@ -528,8 +671,26 @@ pub enum PhaseAck {
     MergeProposalRejected {
         proposal_id: MergeId,
     },
-    SlotsReclaimed {
-        count: usize,
+    /// A contest was closed in favour of one claim.
+    ConflictResolved {
+        survivor: StatementId,
+        /// Contesting claims the survivor displaced.
+        superseded_count: u32,
+        resolved_at_unix_nanos: u64,
+    },
+    /// A claim's interval was retroactively voided.
+    StatementVoided {
+        id: StatementId,
+        voided_at_unix_nanos: u64,
+        /// Rows that got back a `valid_to` this claim had set, and returned
+        /// to `Current` with it.
+        reverted_valid_to_count: u32,
+    },
+    /// A claim's provenance tier was changed.
+    StatementRetiered {
+        id: StatementId,
+        previous_tier: brain_core::TrustTier,
+        retiered_at_unix_nanos: u64,
     },
     /// A space registry row was provisioned. `created` is false on an
     /// idempotent replay of an existing space.
@@ -540,6 +701,8 @@ pub enum PhaseAck {
     /// false when the space was already gone.
     SpaceDeleted {
         existed: bool,
+        /// Memories the erase removed.
+        memories_purged: u64,
     },
     /// A session registry row was provisioned.
     SessionCreated {
@@ -553,6 +716,46 @@ pub enum PhaseAck {
 
 impl Phase {
     /// Lightweight tag, used for metric labels and tracing.
+    /// Whether applying this phase needs the space's entity key source.
+    ///
+    /// An entity's name is a keyed digest on the row plus a spelling sealed
+    /// under a subject's data key, so any phase that writes or re-reads a
+    /// name needs both halves. A merge and an unmerge re-point rows by id
+    /// and touch no spelling, so they need neither. The writer resolves the
+    /// key source only when one of a write's phases answers `true`, which is
+    /// what keeps a memory-only write working in a space that has never
+    /// minted an entity key.
+    ///
+    /// `knowledge_space` says the write runs in the namespace's knowledge
+    /// space. A relation there seals its properties under the space-level key
+    /// whoever wrote it, so it needs the key source whether or not it names a
+    /// subject.
+    #[must_use]
+    pub fn needs_entity_keys(&self, knowledge_space: bool) -> bool {
+        match self {
+            Self::UpsertEntity { .. } | Self::UpdateEntity { .. } | Self::RenameEntity { .. } => {
+                true
+            }
+            // An ENCODE seals its text and its vector BEFORE the WAL record is
+            // built, so the WAL mapper needs a key source. Without this arm the
+            // resolver returns None, the mapper produces no record, and the
+            // apply still commits -- a durability hole rather than a refusal.
+            Self::UpsertMemory { .. } => true,
+            // Only an attributed relation needs them outside the knowledge
+            // space: the properties seal under the named subject's data key.
+            Self::UpsertRelation { subject, .. }
+            | Self::Supersede {
+                replacement: SupersedeReplacement::Relation(_),
+                subject,
+                ..
+            } => subject.is_some() || knowledge_space,
+            Self::Tombstone { target, .. } => {
+                matches!(target, crate::write::TombstoneTarget::Entity(_))
+            }
+            _ => false,
+        }
+    }
+
     #[must_use]
     pub fn tag(&self) -> &'static str {
         match self {
@@ -566,17 +769,17 @@ impl Phase {
             Self::Tombstone { .. } => "tombstone",
             Self::RestoreMemory { .. } => "restore_memory",
             Self::Supersede { .. } => "supersede",
-            Self::UpdateSalience { .. } => "update_salience",
+            Self::ResolveConflict { .. } => "resolve_conflict",
+            Self::VoidStatement { .. } => "void_statement",
+            Self::RetierStatement { .. } => "retier_statement",
             Self::UpdateKind { .. } => "update_kind",
             Self::UpdateSession { .. } => "update_session",
-            Self::UpdateEmbedding { .. } => "update_embedding",
             Self::UpdateEntity { .. } => "update_entity",
             Self::RenameEntity { .. } => "rename_entity",
             Self::UnmergeEntities { .. } => "unmerge_entities",
             Self::MergeEntities { .. } => "merge_entities",
             Self::ApproveMerge { .. } => "approve_merge",
             Self::RejectMerge { .. } => "reject_merge",
-            Self::ReclaimSlots { .. } => "reclaim_slots",
             Self::SpaceCreate { .. } => "space_create",
             Self::SpaceDelete { .. } => "space_delete",
             Self::SessionCreate { .. } => "session_create",
@@ -598,13 +801,17 @@ impl Phase {
             Self::UpsertMemory { text, vector, .. } => text.len() + vector.len() * size_of::<f32>(),
             Self::UpsertEntity {
                 canonical,
-                normalized,
                 attributes,
                 ..
-            } => canonical.len() + normalized.len() + attributes.as_bytes().len(),
+            } => canonical.len() + attributes.as_bytes().len(),
             Self::UpsertStatement { evidence, .. } => match evidence {
                 EvidenceRefPhase::Inline(v) => v.len() * size_of::<EvidenceEntry>(),
-                EvidenceRefPhase::Overflow(_) => 0,
+                // The entries ride the phase, so they are backpressure's to
+                // account for: counting them as zero let a large-evidence
+                // write past the queue bound entirely.
+                EvidenceRefPhase::Overflow { entries, .. } => {
+                    entries.len() * size_of::<EvidenceEntry>()
+                }
             },
             Self::UpsertRelation {
                 evidence_memories, ..
@@ -626,21 +833,12 @@ impl Phase {
                         .sum::<usize>()
                     + declared_entity_types.iter().map(String::len).sum::<usize>()
             }
-            Self::UpdateEmbedding { new_vector, .. } => new_vector.len() * size_of::<f32>(),
             Self::UpdateEntity {
-                canonical_name,
-                aliases,
+                spelling,
                 attributes_blob,
                 ..
-            } => {
-                canonical_name.len()
-                    + aliases.iter().map(String::len).sum::<usize>()
-                    + attributes_blob.len()
-            }
-            Self::RenameEntity {
-                new_canonical_name, ..
-            } => new_canonical_name.len(),
-            Self::ReclaimSlots { slots } => slots.len() * size_of::<u64>(),
+            } => spelling.len() + attributes_blob.len(),
+            Self::RenameEntity { new_spelling, .. } => new_spelling.len(),
             _ => 0,
         };
         base + heap
@@ -665,6 +863,8 @@ mod tests {
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         }
     }
 
@@ -686,7 +886,6 @@ mod tests {
                     at_unix_nanos: 0,
                 },
             ),
-            ("reclaim_slots", Phase::ReclaimSlots { slots: vec![1, 2] }),
         ];
         for (expected_tag, phase) in cases {
             assert_eq!(phase.tag(), expected_tag);
@@ -708,6 +907,8 @@ mod tests {
             embedding_model_fp: [0; 16],
             content_hash: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         };
         let small = make("x");
         let big = make(&"x".repeat(1024));

@@ -1,9 +1,14 @@
 //! Cross-crate recovery integration test.
 //!
 //! Drives `brain_storage::Wal::append` → "crash" (drop everything) →
-//! `brain_storage::recovery::recover(&mut ArenaFile, &Path, [u8;16], &mut MetadataDb)`,
+//! `brain_storage::recovery::recover(&mut ArenaFile, &Path, [u8;16], &dyn RecoverySinks)`,
 //! then asserts the final state in [`brain_metadata::MetadataDb`] matches
 //! what we wrote.
+//!
+//! Replay routes each record to the store that owns its namespace. These
+//! scenarios are about WAL mechanics, so they route every namespace to the one
+//! store under test — see `OneStore` at the end of this file for why that is
+//! sound here and which file asserts the separation instead.
 //!
 //! 7 scenarios:
 //!
@@ -22,22 +27,29 @@ use brain_core::{
 };
 use brain_metadata::tables::checkpoint::{latest as latest_checkpoint, CHECKPOINTS_TABLE};
 use brain_metadata::tables::edge::EDGES_TABLE;
+use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use brain_metadata::tables::idempotency::IDEMPOTENCY_TABLE;
-use brain_metadata::tables::memory::{flags, MEMORIES_TABLE};
-use brain_metadata::tables::model_fingerprint::MODEL_FINGERPRINTS_TABLE;
+use brain_metadata::tables::memory::{
+    flags, space_timeline_key, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+};
+use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
 use brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE;
 use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::MemoryPayload;
 use brain_metadata::MetadataDb;
+use brain_protocol::envelope::response::EncodeStageArtifact;
 use brain_storage::arena::file::ArenaFile;
-use brain_storage::recovery::{recover, MetadataSink};
+use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
 use brain_storage::wal::payload::{
     CheckpointBeginPayload, CheckpointEndPayload, EncodePayload, ForgetMode, ForgetPayload,
     ForgetReason, LinkPayload, RelationLinkPayload, RelationSupersedePayload,
     RelationTombstonePayload, TxnAbortPayload, TxnBeginPayload, TxnCommitPayload, WalPayload,
 };
+use brain_storage::wal::reader::WalReader;
 use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::wal::Wal;
+use brain_storage::wal::WalConfig;
 use redb::ReadableTable;
 
 // ---------------------------------------------------------------------------
@@ -47,6 +59,10 @@ use redb::ReadableTable;
 const SHARD_UUID: [u8; 16] = [0xAB; 16];
 const ARENA_CAPACITY_SLOTS: u64 = 64;
 const T0: u64 = 1_700_000_000_000_000_000;
+/// The creation time an ENCODE record carries. A second before the record
+/// reaches the log, because the write stamps the memory and the log stamps
+/// the append.
+const T_CREATED: u64 = T0 - 1_000_000_000;
 
 struct Env {
     _temp: tempfile::TempDir,
@@ -87,8 +103,52 @@ impl Env {
             .expect("join");
     }
 
-    fn open_meta(&self) -> MetadataDb {
-        MetadataDb::open(&self.meta_path).expect("open metadata")
+    /// Write `records` through a WAL whose segments roll every
+    /// `max_segment_bytes`, so the directory ends up holding several.
+    fn write_wal_records_with_segment_size(
+        &self,
+        records: Vec<WalRecord>,
+        max_segment_bytes: usize,
+    ) {
+        let wal_dir = self.wal_dir.clone();
+        glommio::LocalExecutorBuilder::default()
+            .name("metadata-test-segmented-wal")
+            .spawn(move || async move {
+                let wal = Wal::create_with_config(
+                    &wal_dir,
+                    SHARD_UUID,
+                    WalConfig {
+                        max_segment_bytes,
+                        max_total_bytes: usize::MAX,
+                        ..WalConfig::default()
+                    },
+                )
+                .await
+                .expect("create wal");
+                for r in records {
+                    wal.append(r).await.expect("append");
+                }
+                wal.shutdown().await.expect("shutdown");
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    /// Open the metadata store with the fixture key source attached.
+    ///
+    /// Every entity replay needs one: the identity row carries only a
+    /// name tag, and the replay re-seals the spelling the WAL body
+    /// carried under the writing subject's data key.
+    fn open_meta(&self) -> std::sync::Arc<MetadataDb> {
+        std::sync::Arc::new(
+            MetadataDb::open(&self.meta_path)
+                .expect("open metadata")
+                .with_space_keys(std::sync::Arc::new(brain_metadata::InMemorySpaceKeys::new()))
+                .with_entity_keys(std::sync::Arc::new(
+                    brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                )),
+        )
     }
 
     fn open_arena(&self) -> ArenaFile {
@@ -126,7 +186,49 @@ fn tid(byte: u8) -> TxnId {
     TxnId::from(b)
 }
 
-fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
+/// The text the fixture seals for byte `byte`. Named because a test that
+/// opens a replayed payload has to compare against the plaintext, and the
+/// record no longer carries one.
+fn fixture_text(byte: u8) -> String {
+    format!("text for memory {byte}")
+}
+
+/// The embedding the ordinary fixture seals. `VECTOR_DIM`-wide, which is not
+/// decoration: replay refuses a record whose declared dimension is not this
+/// build's.
+fn fixture_vector() -> Vec<f32> {
+    vec![0.0f32; brain_core::VECTOR_DIM]
+}
+
+/// The scope a record naming tenant `byte` is sealed against.
+///
+/// The associated data binds the namespace, the space and the row id, so the
+/// seal has to be rendered against the scope the record itself names — which
+/// is why `encode_payload_owned_by` below re-seals rather than patching the
+/// two columns after the fact.
+fn record_scope(byte: u8) -> brain_metadata::RowScope {
+    brain_metadata::RowScope::new(brain_core::NamespaceId::from(u32::from(byte)), aid(byte))
+}
+
+/// One ENCODE record for tenant `byte`, carrying `text` and `vector`
+/// **sealed by the fixture**.
+///
+/// The fixture seals because the encode path seals, before the append: the log
+/// sits above the subject key, so a plaintext payload there would outlive the
+/// destruction of the key every other copy is protected by. These records
+/// name no subject, so both payloads are under the space-level payload key —
+/// cover rather than erasure, and the form a delegated, hosted write leaves.
+fn encode_payload_with(slot: u64, byte: u8, text: &str, vector: &[f32]) -> EncodePayload {
+    let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+    let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
+        Some(&keys as &dyn brain_metadata::SubjectDataKeys),
+        record_scope(byte),
+        mid(slot, 1),
+        None,
+        text,
+        vector,
+    )
+    .expect("the fixture key source holds the space-level payload key");
     EncodePayload {
         memory_id: mid(slot, 1),
         request_id: rid(byte),
@@ -138,14 +240,62 @@ fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
         kind: MemoryKind::Episodic,
         salience_initial: 0.5,
         embedding_model_fp: [byte; 16],
-        text: format!("text for memory {byte}"),
-        vector: vec![0.0; 384],
+        sealed_text: sealed.sealed_text,
+        text_len: sealed.text_len,
+        sealed_vector: sealed.sealed_vector,
+        vector_dims: sealed.vector_dims,
         edges: Vec::new(),
         request_hash: [byte; 32],
         response_payload: vec![],
         deduplicate: false,
+        // No dedup opt-in, so no preimage: the BLAKE3 of the text rides the
+        // record only for a write that asked to deduplicate, because replay
+        // can no longer compute one from a sealed text.
+        content_hash: None,
         occurred_at_unix_nanos: None,
+        created_at_unix_nanos: T_CREATED,
+        subject: None,
+        tier: brain_core::TrustTier::Observed as u8,
     }
+}
+
+fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
+    encode_payload_with(slot, byte, &fixture_text(byte), &fixture_vector())
+}
+
+/// A memory owned by tenant `owner`, with `byte` still distinguishing the
+/// record's request id and fingerprints. Two memories inside one tenant take
+/// distinct bytes and the same owner.
+///
+/// Sealed against the OWNER's scope from the start rather than patched into
+/// it: the namespace and the space are in the associated data, so moving those
+/// columns under a seal rendered for `byte` would leave a payload that opens
+/// under nothing. The request id, the request hash and the model fingerprint
+/// are in no binding, so those are the three this overrides.
+fn encode_payload_owned_by(slot: u64, byte: u8, owner: u8) -> EncodePayload {
+    let mut p = encode_payload_with(slot, owner, &fixture_text(byte), &fixture_vector());
+    p.request_id = rid(byte);
+    p.request_hash = [byte; 32];
+    p.embedding_model_fp = [byte; 16];
+    p
+}
+
+/// The `(namespace, space)` a mutation names to reach tenant `owner`'s rows.
+/// A record carrying any other pair is refused on replay, the same way the
+/// write path refused it.
+fn owner_scope(owner: u8) -> (brain_core::NamespaceId, SpaceId) {
+    (brain_core::NamespaceId::from(u32::from(owner)), aid(owner))
+}
+
+fn segmented_encode_records() -> Vec<WalRecord> {
+    (1..=32u64)
+        .map(|slot| {
+            record(
+                WalPayload::Encode(encode_payload(slot, slot as u8)),
+                T0 + slot,
+            )
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -158,30 +308,39 @@ fn scenario_a_basic_write_then_recover() {
 
     let id1 = mid(1, 1);
     let id2 = mid(2, 1);
+    // A third memory inside tenant 1, so the edge joins a pair one tenant
+    // owns — an edge across id1 and id2 would span two tenants, which no
+    // write could have produced.
+    let id3 = mid(3, 1);
     let p1 = encode_payload(1, 1);
     let p2 = encode_payload(2, 2);
+    let p3 = encode_payload_owned_by(3, 3, 1);
+    let (link_namespace, link_space) = owner_scope(1);
 
     env.write_wal_records(vec![
         record(WalPayload::Encode(p1.clone()), T0),
         record(WalPayload::Encode(p2.clone()), T0 + 1),
+        record(WalPayload::Encode(p3.clone()), T0 + 2),
         record(
             WalPayload::Link(LinkPayload {
                 source: brain_core::NodeRef::Memory(id1),
-                target: brain_core::NodeRef::Memory(id2),
+                target: brain_core::NodeRef::Memory(id3),
                 edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
                 weight: 0.9,
                 origin: EdgeOrigin::Explicit,
+                space_id: link_space,
+                namespace_id: link_namespace,
             }),
-            T0 + 2,
+            T0 + 3,
         ),
     ]);
 
     // Crash + recover.
     let mut arena = env.open_arena();
-    let mut meta = env.open_meta();
+    let meta = env.open_meta();
     let (report, _allocator) =
-        recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).expect("recover");
-    assert_eq!(report.records_replayed, 3);
+        recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).expect("recover");
+    assert_eq!(report.records_replayed, 4);
     assert_eq!(report.records_skipped, 0);
     assert_eq!(report.records_discarded, 0);
 
@@ -204,10 +363,22 @@ fn scenario_a_basic_write_then_recover() {
     drop(m1);
     drop(m2);
     // texts
-    let texts = rtxn.open_table(TEXTS_TABLE).unwrap();
+    //
+    // The replayed rows name no subject (the fixture payloads carry none), so
+    // their text is sealed under the SPACE-level payload key §3c decides for
+    // that form — ciphertext, not plaintext, so the assertion is that it
+    // opens to the replayed text and not that the stored bytes equal it.
+    {
+        let texts = rtxn.open_table(TEXTS_TABLE).unwrap();
+        assert!(matches!(
+            texts.get(&id1.to_be_bytes()).unwrap().unwrap().value(),
+            MemoryPayload::Space(_)
+        ));
+    }
     assert_eq!(
-        texts.get(&id1.to_be_bytes()).unwrap().unwrap().value(),
-        p1.text.as_bytes()
+        open_text(&rtxn, &meta, id1).as_deref(),
+        Some(fixture_text(1).as_bytes()),
+        "a replayed ENCODE's text opens under the key its own row names"
     );
     // edges
     let out = rtxn.open_table(EDGES_TABLE).unwrap();
@@ -218,17 +389,270 @@ fn scenario_a_basic_write_then_recover() {
         .get(&<[u8; 16]>::from(p1.request_id))
         .unwrap()
         .is_some());
-    // model_fingerprints
-    let fps = rtxn.open_table(MODEL_FINGERPRINTS_TABLE).unwrap();
-    assert!(fps.get(&[1u8; 16]).unwrap().is_some());
-    assert!(fps.get(&[2u8; 16]).unwrap().is_some());
     // slot_versions
     let sv = rtxn.open_table(SLOT_VERSIONS_TABLE).unwrap();
     assert_eq!(sv.get(&1u64).unwrap().unwrap().value(), 1);
     assert_eq!(sv.get(&2u64).unwrap().unwrap().value(), 1);
+    assert_eq!(sv.get(&3u64).unwrap().unwrap().value(), 1);
     // next_lsn
     let nl = rtxn.open_table(NEXT_LSN_TABLE).unwrap();
-    assert_eq!(nl.get(&()).unwrap().unwrap().value(), 4);
+    assert_eq!(nl.get(&()).unwrap().unwrap().value(), 5);
+}
+
+#[test]
+fn scenario_encode_replay_restores_derived_state() {
+    const REPLAY_TEXT: &str = "recovered derived state";
+
+    let env = Env::new();
+    // The text and the embedding go in at construction, not by assignment:
+    // both are sealed now, so there is no field left to overwrite — the
+    // fixture has to seal the bytes it means. The three fields assigned below
+    // are in no binding, so those can still be set after the fact.
+    let expected_vector: Vec<f32> = (0..brain_core::VECTOR_DIM)
+        .map(|i| i as f32 * 0.001)
+        .collect();
+    let mut payload = encode_payload_with(7, 7, REPLAY_TEXT, &expected_vector);
+    payload.salience_initial = 0.875;
+    payload.kind = MemoryKind::Semantic;
+    payload.occurred_at_unix_nanos = Some(T0 - 7);
+    let id = payload.memory_id;
+
+    env.write_wal_records(vec![record(WalPayload::Encode(payload.clone()), T0 + 7)]);
+    let mut arena = env.open_arena();
+    let meta = env.open_meta();
+    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
+    assert_eq!(report.records_replayed, 1);
+
+    let first_state = {
+        let rtxn = meta.read_txn().unwrap();
+        let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        let mem = memories.get(&id.to_be_bytes()).unwrap().unwrap();
+        let mem = mem.value();
+        assert_eq!(mem.created_at_unix_nanos, T_CREATED);
+        let timeline_key = space_timeline_key(
+            mem.namespace_id,
+            mem.space_id_bytes,
+            mem.created_at_unix_nanos,
+            mem.session_id,
+            mem.memory_id_bytes,
+        );
+
+        let vector_bytes = open_vector(&rtxn, &meta, id).expect("recovered vector");
+        let decoded_vector: Vec<f32> = vector_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(decoded_vector, expected_vector);
+
+        let timeline = rtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+        assert!(timeline.get(timeline_key.as_slice()).unwrap().is_some());
+
+        let queue = rtxn.open_table(EXTRACTION_QUEUE_TABLE).unwrap();
+        assert_eq!(
+            queue.get(&id.to_be_bytes()).unwrap().unwrap().value(),
+            T0 + 7
+        );
+
+        {
+            let artifacts = rtxn.open_table(MEMORY_ARTIFACTS_TABLE).unwrap();
+            assert!(matches!(
+                artifacts
+                    .get(&id.to_be_bytes())
+                    .unwrap()
+                    .expect("recovered artifact")
+                    .value(),
+                MemoryPayload::Space(_)
+            ));
+        }
+        let artifact_json = open_bundle(&rtxn, &meta, id).expect("recovered artifact");
+        let artifact: EncodeStageArtifact = serde_json::from_slice(&artifact_json).unwrap();
+        let record = artifact.record.expect("recovered artifact record");
+        // The bundle states the PLAINTEXT length and the PLAINTEXT dimension,
+        // and the record carries both as scalars beside the ciphertext for
+        // exactly this reason: replay cannot measure a payload it cannot open.
+        // So these compare against the plaintext the fixture sealed, which is
+        // the only thing that can catch a record that stated the ciphertext's
+        // size instead.
+        assert_eq!(record.text_len, REPLAY_TEXT.len() as u32);
+        assert_eq!(record.vector_dim, expected_vector.len() as u32);
+        assert_eq!(record.kind, 1);
+        assert_eq!(record.salience, payload.salience_initial);
+        assert_eq!(record.created_at_unix_nanos, T_CREATED);
+
+        // The stored ciphertext of the two COPIED classes, straight off their
+        // tables with no key in the picture. Captured so the second replay can
+        // be held to the stronger claim below.
+        let stored_text = rtxn
+            .open_table(TEXTS_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .expect("a text row")
+            .value();
+        let stored_vector = brain_metadata::memory_vector_pointer_get(&rtxn, id).unwrap();
+
+        (
+            stored_text,
+            stored_vector,
+            vector_bytes,
+            timeline_key,
+            artifact_json,
+        )
+    };
+
+    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
+    assert_eq!(report.records_replayed, 1);
+    let second_state = {
+        let rtxn = meta.read_txn().unwrap();
+        let vector_bytes = open_vector(&rtxn, &meta, id).expect("vector after replay");
+        let timeline = rtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+        let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        let mem = memories.get(&id.to_be_bytes()).unwrap().unwrap();
+        let mem = mem.value();
+        let timeline_key = space_timeline_key(
+            mem.namespace_id,
+            mem.space_id_bytes,
+            mem.created_at_unix_nanos,
+            mem.session_id,
+            mem.memory_id_bytes,
+        );
+        assert!(timeline.get(timeline_key.as_slice()).unwrap().is_some());
+        // Two replays of one record produce the same state, and the
+        // comparison is STRONGER than it was. The text and the embedding are
+        // copied out of the record, so their stored CIPHERTEXT is
+        // byte-identical across replays — which a re-sealing replay could not
+        // satisfy, because every seal draws a fresh nonce. That inequality is
+        // what this assertion now rules out.
+        //
+        // The write-artifact bundle is the one class replay produces rather
+        // than copies, so it IS re-sealed and its ciphertext is free to
+        // differ; only its plaintext is compared, through `open_bundle`.
+        let stored_text = rtxn
+            .open_table(TEXTS_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .expect("a text row after replay")
+            .value();
+        let stored_vector = brain_metadata::memory_vector_pointer_get(&rtxn, id).unwrap();
+        let artifact_json = open_bundle(&rtxn, &meta, id).expect("artifact after replay");
+        (
+            stored_text,
+            stored_vector,
+            vector_bytes,
+            timeline_key,
+            artifact_json,
+        )
+    };
+    assert_eq!(second_state, first_state);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario A2 — a boot over cross-tenant mutation records.
+//
+// A FORGET, a RESTORE, a LINK and an UNLINK are each durable before the apply
+// rules on them, so a record naming another tenant's row reaches replay on
+// every boot until a checkpoint moves the watermark past it. Replay refuses
+// each one the way the write path refused it: the owner's rows are exactly as
+// the owner left them, the records are accounted for, and the boot completes.
+// A refusal is a skip — treating one as corruption would retire the whole
+// dataset over a single request the API already handled.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scenario_a2_cross_tenant_mutations_leave_the_owners_rows_and_the_boot_completes() {
+    let env = Env::new();
+
+    // Tenant 1 owns two memories; tenant 1 links them and forgets one.
+    let owned = mid(1, 1);
+    let sibling = mid(2, 1);
+    let (owner_namespace, owner_space) = owner_scope(1);
+    let (intruder_namespace, _) = owner_scope(7);
+
+    env.write_wal_records(vec![
+        record(WalPayload::Encode(encode_payload_owned_by(1, 1, 1)), T0),
+        record(WalPayload::Encode(encode_payload_owned_by(2, 2, 1)), T0 + 1),
+        // Tenant 1 joins its own pair.
+        record(
+            WalPayload::Link(LinkPayload {
+                source: brain_core::NodeRef::Memory(owned),
+                target: brain_core::NodeRef::Memory(sibling),
+                edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
+                weight: 0.9,
+                origin: EdgeOrigin::Explicit,
+                space_id: owner_space,
+                namespace_id: owner_namespace,
+            }),
+            T0 + 2,
+        ),
+        // Namespace 7 reaches for namespace 1's rows at the same space id.
+        record(
+            WalPayload::Forget(ForgetPayload {
+                memory_id: owned,
+                request_id: rid(0x90),
+                space_id: owner_space,
+                namespace_id: intruder_namespace,
+                mode: ForgetMode::Hard,
+                reason: ForgetReason::ClientRequest,
+            }),
+            T0 + 3,
+        ),
+        record(
+            WalPayload::Unlink(brain_storage::wal::payload::UnlinkPayload {
+                source: brain_core::NodeRef::Memory(owned),
+                target: brain_core::NodeRef::Memory(sibling),
+                edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
+                edge_seq: 0,
+                space_id: owner_space,
+                namespace_id: intruder_namespace,
+            }),
+            T0 + 4,
+        ),
+    ]);
+
+    let mut arena = env.open_arena();
+    let meta = env.open_meta();
+    let (report, _allocator) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
+        .expect("a cross-tenant record must not fail the boot");
+    assert_eq!(report.records_replayed, 5);
+    assert_eq!(
+        report.records_discarded, 0,
+        "a refused record is a skip, not corruption",
+    );
+
+    let rtxn = meta.read_txn().unwrap();
+    let mems = rtxn.open_table(MEMORIES_TABLE).unwrap();
+    let row = mems
+        .get(&owned.to_be_bytes())
+        .unwrap()
+        .expect("the owner's row survives")
+        .value();
+    assert_ne!(
+        row.flags & flags::ACTIVE,
+        0,
+        "another namespace's forget must not retire the owner's memory",
+    );
+    assert_eq!(row.flags & flags::HARD_FORGOTTEN, 0);
+    assert_eq!(row.tombstoned_at_unix_nanos, None);
+    assert!(
+        rtxn.open_table(TEXTS_TABLE)
+            .unwrap()
+            .get(&owned.to_be_bytes())
+            .unwrap()
+            .is_some(),
+        "a refused hard forget removes no payload row",
+    );
+    assert_eq!(
+        rtxn.open_table(EDGES_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .count(),
+        1,
+        "another namespace's unlink must not separate the owner's pair",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -264,8 +688,9 @@ fn scenario_b_checkpoint_shortens_replay() {
     // First recover: durable_lsn=0, all 6 records applied.
     {
         let mut arena = env.open_arena();
-        let mut meta = env.open_meta();
-        let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).unwrap();
+        let meta = env.open_meta();
+        let (report, _) =
+            recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
         assert_eq!(report.records_replayed, 6);
         assert_eq!(report.records_skipped, 0);
         assert_eq!(meta.durable_lsn(), 4);
@@ -286,8 +711,9 @@ fn scenario_b_checkpoint_shortens_replay() {
     // skipped, only 5 and 6 are replayed.
     {
         let mut arena = env.open_arena();
-        let mut meta = env.open_meta();
-        let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).unwrap();
+        let meta = env.open_meta();
+        let (report, _) =
+            recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
         assert_eq!(report.records_skipped, 4);
         assert_eq!(report.records_replayed, 2);
     }
@@ -352,8 +778,8 @@ fn scenario_c_txn_commit_vs_abort() {
     ]);
 
     let mut arena = env.open_arena();
-    let mut meta = env.open_meta();
-    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).unwrap();
+    let meta = env.open_meta();
+    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
     // 1 outside + 4 committed (begin+2 encodes+commit) = 5 replayed.
     // 2 inside aborted bracket (begin + encode) discarded.
     assert_eq!(report.records_replayed, 5);
@@ -394,8 +820,8 @@ fn scenario_d_orphan_txn_at_tail() {
     ]);
 
     let mut arena = env.open_arena();
-    let mut meta = env.open_meta();
-    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).unwrap();
+    let meta = env.open_meta();
+    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
     // The 2 orphan records (begin + encode) are discarded.
     assert_eq!(report.records_discarded, 2);
     assert_eq!(report.records_replayed, 0);
@@ -426,9 +852,9 @@ fn scenario_e_recover_is_idempotent() {
     );
 
     let mut arena = env.open_arena();
-    let mut meta = env.open_meta();
+    let meta = env.open_meta();
 
-    let (report1, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).unwrap();
+    let (report1, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
     assert_eq!(report1.records_replayed, 3);
 
     let row_count_after_first = {
@@ -443,7 +869,7 @@ fn scenario_e_recover_is_idempotent() {
     // Second recover on the same in-memory state. Records aren't
     // skipped on a fresh sink, but redb's `insert` overwrites — so the
     // table state is unchanged.
-    let (report2, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).unwrap();
+    let (report2, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
     // The sink's durable_lsn doesn't advance on Encode (only on
     // CheckpointEnd), so records aren't skipped; they re-apply.
     assert_eq!(report2.records_replayed, 3);
@@ -489,8 +915,8 @@ fn scenario_f_durable_lsn_survives_reopen() {
 
     {
         let mut arena = env.open_arena();
-        let mut meta = env.open_meta();
-        recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).unwrap();
+        let meta = env.open_meta();
+        recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
         assert_eq!(meta.durable_lsn(), 17);
     }
 
@@ -593,6 +1019,10 @@ fn run_iteration(seed: u64) {
 
     let wal_dir = env.wal_dir.clone();
     let seed_byte = seed as u8;
+    // One tenant owns every memory in an iteration, so a link joins a pair
+    // that tenant owns and its forget names its own row.
+    let owner = 0x5Au8;
+    let (owner_namespace, owner_space) = owner_scope(owner);
     glommio::LocalExecutorBuilder::default()
         .name("scenario-g-wal")
         .spawn(move || async move {
@@ -601,7 +1031,11 @@ fn run_iteration(seed: u64) {
                 match op {
                     Op::Encode(slot) => {
                         wal.append(record(
-                            WalPayload::Encode(encode_payload(slot, slot as u8 ^ seed_byte)),
+                            WalPayload::Encode(encode_payload_owned_by(
+                                slot,
+                                slot as u8 ^ seed_byte,
+                                owner,
+                            )),
                             ts,
                         ))
                         .await
@@ -615,6 +1049,8 @@ fn run_iteration(seed: u64) {
                                 edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
                                 weight: 0.5,
                                 origin: EdgeOrigin::Explicit,
+                                space_id: owner_space,
+                                namespace_id: owner_namespace,
                             }),
                             ts,
                         ))
@@ -626,7 +1062,8 @@ fn run_iteration(seed: u64) {
                             WalPayload::Forget(ForgetPayload {
                                 memory_id: mid(slot, 1),
                                 request_id: rid(seed_byte ^ 0xFF),
-                                space_id: brain_core::SpaceId::default(),
+                                space_id: owner_space,
+                                namespace_id: owner_namespace,
                                 mode: ForgetMode::Soft,
                                 reason: ForgetReason::ClientRequest,
                             }),
@@ -668,8 +1105,8 @@ fn run_iteration(seed: u64) {
     // Recover.
     {
         let mut arena = env.open_arena();
-        let mut meta = env.open_meta();
-        recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta)
+        let meta = env.open_meta();
+        recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
             .unwrap_or_else(|e| panic!("recover seed={seed}: {e}"));
 
         // Invariant 1: every encoded memory's row exists (forget
@@ -703,8 +1140,8 @@ fn run_iteration(seed: u64) {
     };
     {
         let mut arena = env.open_arena();
-        let mut meta = env.open_meta();
-        recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).unwrap();
+        let meta = env.open_meta();
+        recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
         let rtxn = meta.read_txn().unwrap();
         let row_count_second = rtxn
             .open_table(MEMORIES_TABLE)
@@ -745,6 +1182,55 @@ fn ent(byte: u8) -> brain_core::EntityId {
     brain_core::EntityId::from(b)
 }
 
+/// Register the endpoint entity rows and the relation type a `RelationLink`
+/// replay reads out of the store, then return the interned type id. A
+/// relation create replays only against a store that already holds both.
+fn seed_relation_prereqs(meta: &MetadataDb, endpoints: &[u8]) -> brain_core::RelationTypeId {
+    use brain_core::{Cardinality, Entity, EntityType};
+    use brain_metadata::entity::ops::{entity_put_named, normalize_name};
+    use brain_metadata::relation::types::relation_type_intern;
+    use brain_metadata::{DeclScope, RowScope};
+
+    let scope = RowScope::from_bytes(9, <[u8; 16]>::from(aid(1)));
+    let wtxn = meta.write_txn().unwrap();
+    for byte in endpoints {
+        let name = format!("endpoint-{byte}");
+        let entity = Entity::new_active(
+            ent(*byte),
+            EntityType::PERSON_ID,
+            name.clone(),
+            normalize_name(&name),
+            T0,
+        );
+        entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &entity,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            T0,
+        )
+        .unwrap();
+    }
+    let ty = relation_type_intern(
+        &wtxn,
+        DeclScope::base("recovery"),
+        "knows",
+        None,
+        None,
+        Cardinality::ManyToMany,
+        false,
+        1,
+        "",
+        T0,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    ty
+}
+
 fn relation_link_payload(
     rid_byte: u8,
     from: u8,
@@ -752,12 +1238,13 @@ fn relation_link_payload(
     supersedes: Option<brain_core::RelationId>,
     chain_root: brain_core::RelationId,
     evidence: Vec<MemoryId>,
+    relation_type: brain_core::RelationTypeId,
 ) -> RelationLinkPayload {
     RelationLinkPayload {
         relation_id: relid(rid_byte),
         from: brain_core::NodeRef::Entity(ent(from)),
         to: brain_core::NodeRef::Entity(ent(to)),
-        relation_type_id: brain_core::RelationTypeId::from(7),
+        relation_type_id: relation_type,
         chain_root,
         confidence: 0.88,
         valid_from_unix_nanos: Some(T0),
@@ -766,7 +1253,9 @@ fn relation_link_payload(
         evidence,
         extractor_id: 3,
         is_symmetric: false,
-        properties_blob: vec![],
+        sealed_properties: vec![],
+        subject: None,
+        extracted_at_unix_nanos: T0,
         space_id: aid(1),
         namespace_id: brain_core::NamespaceId::from(9),
         session_id: brain_core::SessionId::DEFAULT,
@@ -783,17 +1272,19 @@ fn scenario_h_relation_link_supersede_tombstone_replays() {
     let r1 = relid(1);
     let r2 = relid(2);
     let r3 = relid(3);
+    let ty = seed_relation_prereqs(&env.open_meta(), &[2, 3, 4, 5, 6]);
 
     // r1: fresh create with one evidence memory.
     let mem_a = MemoryId::pack(1, 50, 1);
     let mem_b = MemoryId::pack(1, 51, 1);
-    let create_a = relation_link_payload(1, 2, 3, None, r1, vec![mem_a]);
+    let create_a = relation_link_payload(1, 2, 3, None, r1, vec![mem_a], ty);
 
     // r2: supersedes r1, two evidence memories.
-    let create_b = relation_link_payload(2, 2, 4, Some(r1), r1, vec![mem_b, mem_a]);
+    let mut create_b = relation_link_payload(2, 2, 4, Some(r1), r1, vec![mem_b, mem_a], ty);
+    create_b.extracted_at_unix_nanos = T0 + 100;
 
     // r3: fresh create that will be tombstoned at the end.
-    let create_c = relation_link_payload(3, 5, 6, None, r3, vec![]);
+    let create_c = relation_link_payload(3, 5, 6, None, r3, vec![], ty);
 
     env.write_wal_records(vec![
         record(WalPayload::RelationLink(create_a), T0),
@@ -810,16 +1301,17 @@ fn scenario_h_relation_link_supersede_tombstone_replays() {
                 relation_id: r3,
                 reason: "stale".into(),
                 at_unix_nanos: T0 + 300,
-                space_id: aid(2),
+                space_id: aid(1),
+                namespace_id: brain_core::NamespaceId::from(9),
             }),
             T0 + 300,
         ),
     ]);
 
     let mut arena = env.open_arena();
-    let mut meta = env.open_meta();
+    let meta = env.open_meta();
     let (report, _alloc) =
-        recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).expect("recover");
+        recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).expect("recover");
     assert_eq!(report.records_replayed, 4);
     assert_eq!(report.records_discarded, 0);
 
@@ -881,21 +1373,30 @@ fn scenario_i_entity_create_phase_body_replays() {
 
     // Person type (id=1) is seeded by the system schema at MetadataDb::open.
     let entity_id = ent(7);
-    let mut meta_row = EntityMetadata::new_active(
-        entity_id,
-        brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]),
+    let scope =
+        brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+    let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+    let tag = brain_metadata::tables::entity_mention::NameTagKey::name_tag(
+        &keys,
         brain_core::EntityTypeId::from(1),
-        "Priya Patel".into(),
-        "priya patel".into(),
-        T0,
-    );
-    meta_row.add_alias("priya".into());
-    meta_row.add_alias("p. patel".into());
-    // Non-empty attributes_blob: the live failure (LSN 3) was the entity
-    // that carried one; the empty-blob entity at LSN 2 recovered fine.
-    meta_row.attributes_blob = vec![1, 2, 3, 4];
-
-    let body = encode_entity_create(&meta_row);
+        "priya patel",
+    )
+    .expect("fixture keys hold a tag key");
+    // The identity row plus the mention that created it. The row carries
+    // no name — a replay that lost the mention would rebuild the id and
+    // the tag and never recover the spelling — and a non-empty attribute
+    // blob rides the mention for the same reason.
+    let body = encode_entity_create(&brain_metadata::recovery::phase_bodies::EntityCreateBody {
+        row: EntityMetadata::new_identity(entity_id, scope, brain_core::EntityTypeId::from(1), tag),
+        mention: brain_metadata::recovery::phase_bodies::MentionBody {
+            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
+            session_id: brain_core::SessionId::DEFAULT.raw(),
+            memory_id: brain_core::MemoryId::from_raw(1).to_be_bytes(),
+            recorded_at_unix_nanos: T0,
+            spelling: "Priya Patel".into(),
+            attributes_blob: vec![1, 2, 3, 4],
+        },
+    });
 
     // Isolation check: the framing layer must hand recovery byte-identical
     // body bytes. A mismatch here localizes the bug to encode/decode framing
@@ -941,9 +1442,9 @@ fn scenario_i_entity_create_phase_body_replays() {
     env.write_wal_records(vec![record(payload, T0), event_record]);
 
     let mut arena = env.open_arena();
-    let mut meta = env.open_meta();
+    let meta = env.open_meta();
     let (report, _alloc) =
-        recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).expect("recover");
+        recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).expect("recover");
     assert_eq!(report.records_replayed, 1, "only the durable row replays");
     assert_eq!(
         report.records_skipped, 1,
@@ -952,9 +1453,339 @@ fn scenario_i_entity_create_phase_body_replays() {
     assert_eq!(report.records_discarded, 0);
 
     let rtxn = meta.read_txn().unwrap();
-    let got = entity_get(&rtxn, entity_id)
+    let got = entity_get(&rtxn, &keys, entity_id)
         .unwrap()
         .expect("entity present after recovery");
-    assert_eq!(got.canonical_name, "Priya Patel");
-    assert_eq!(got.aliases.len(), 2);
+    assert_eq!(
+        got.canonical_name.as_deref(),
+        Some("Priya Patel"),
+        "the replay re-sealed the mention, so the entity is named again"
+    );
+    assert_eq!(got.attributes.as_bytes(), &[1, 2, 3, 4]);
+}
+
+/// `(segment_seq, first_lsn, last_lsn)` for each on-disk segment, oldest
+/// first. Completed segments end immediately before the next segment starts;
+/// the active segment remains open-ended because it can still receive WAL
+/// records.
+fn segment_ranges(wal_dir: &std::path::Path) -> Vec<(u64, u64, u64)> {
+    let reader = WalReader::open(wal_dir, SHARD_UUID).unwrap();
+    let infos: Vec<_> = reader
+        .segments()
+        .iter()
+        .map(|s| (s.segment_seq, s.starting_lsn))
+        .collect();
+    infos
+        .iter()
+        .enumerate()
+        .map(|(i, &(segment_seq, starting_lsn))| {
+            let last = match infos.get(i + 1) {
+                Some((_, next_starting_lsn)) => next_starting_lsn - 1,
+                None => u64::MAX,
+            };
+            (segment_seq, starting_lsn, last)
+        })
+        .collect()
+}
+
+fn memory_keys(meta: &MetadataDb) -> std::collections::BTreeSet<[u8; 16]> {
+    let rtxn = meta.read_txn().unwrap();
+    let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+    memories
+        .iter()
+        .unwrap()
+        .map(|entry| entry.unwrap().0.value())
+        .collect()
+}
+
+#[test]
+fn scenario_j_runtime_checkpoint_lets_retention_retire_the_oldest_segment() {
+    let env = Env::new();
+    env.write_wal_records_with_segment_size(segmented_encode_records(), 16 * 1024);
+    let segments = segment_ranges(&env.wal_dir);
+    assert!(
+        segments.len() >= 3,
+        "expected at least 3 WAL segments, got {}",
+        segments.len()
+    );
+
+    let db = env.open_meta();
+    assert_eq!(db.durable_lsn(), 0);
+    let point = segments[0].2;
+    db.record_checkpoint_end(
+        point + 1,
+        T0,
+        &CheckpointEndPayload {
+            checkpoint_id: 1,
+            durable_lsn: point,
+            arena_capacity: ARENA_CAPACITY_SLOTS,
+        },
+    )
+    .unwrap();
+    assert_eq!(MetadataSink::durable_lsn(&*db), point);
+    assert!(segments[0].2 < point + 1);
+    assert!(segments[1..].iter().all(|s| s.2 >= point));
+
+    std::fs::remove_file(env.wal_dir.join(format!("{:010}.wal", segments[0].0))).unwrap();
+    drop(db);
+    let mut arena = env.open_arena();
+    let reopened = env.open_meta();
+    recover(
+        &mut arena,
+        &env.wal_dir,
+        SHARD_UUID,
+        &OneStore::of(&reopened),
+    )
+    .expect("recover");
+    for (seq, _, _) in &segments[1..] {
+        assert!(env.wal_dir.join(format!("{:010}.wal", seq)).exists());
+    }
+}
+
+#[test]
+fn scenario_k_crash_between_advancing_the_sink_and_deleting_still_replays() {
+    let env = Env::new();
+    env.write_wal_records_with_segment_size(segmented_encode_records(), 16 * 1024);
+    let segments = segment_ranges(&env.wal_dir);
+    assert!(
+        segments.len() >= 3,
+        "expected at least 3 WAL segments, got {}",
+        segments.len()
+    );
+    let point = segments[0].2;
+    {
+        let db = env.open_meta();
+        db.record_checkpoint_end(
+            point + 1,
+            T0,
+            &CheckpointEndPayload {
+                checkpoint_id: 1,
+                durable_lsn: point,
+                arena_capacity: ARENA_CAPACITY_SLOTS,
+            },
+        )
+        .unwrap();
+    }
+
+    let mut arena = env.open_arena();
+    let reopened = env.open_meta();
+    assert_eq!(reopened.durable_lsn(), point);
+    recover(
+        &mut arena,
+        &env.wal_dir,
+        SHARD_UUID,
+        &OneStore::of(&reopened),
+    )
+    .expect("first recover");
+    let first_keys = memory_keys(&reopened);
+    drop(reopened);
+
+    std::fs::remove_file(env.wal_dir.join(format!("{:010}.wal", segments[0].0))).unwrap();
+    let mut arena = env.open_arena();
+    let reopened = env.open_meta();
+    recover(
+        &mut arena,
+        &env.wal_dir,
+        SHARD_UUID,
+        &OneStore::of(&reopened),
+    )
+    .expect("second recover");
+    let second_keys = memory_keys(&reopened);
+    assert_eq!(first_keys, second_keys);
+}
+
+#[test]
+fn scenario_l_sink_never_points_below_a_deleted_record() {
+    let env = Env::new();
+    env.write_wal_records_with_segment_size(segmented_encode_records(), 16 * 1024);
+    let segments = segment_ranges(&env.wal_dir);
+    assert!(
+        segments.len() >= 3,
+        "expected at least 3 WAL segments, got {}",
+        segments.len()
+    );
+    let point = segments[0].2;
+    {
+        let db = env.open_meta();
+        db.record_checkpoint_end(
+            point + 1,
+            T0,
+            &CheckpointEndPayload {
+                checkpoint_id: 1,
+                durable_lsn: point,
+                arena_capacity: ARENA_CAPACITY_SLOTS,
+            },
+        )
+        .unwrap();
+        for (seq, _, last_lsn) in &segments {
+            if *last_lsn <= point {
+                std::fs::remove_file(env.wal_dir.join(format!("{:010}.wal", seq))).unwrap();
+            }
+        }
+    }
+
+    let db = env.open_meta();
+    for (_, _, deleted_last_lsn) in segments.iter().filter(|s| s.2 <= point) {
+        assert!(*deleted_last_lsn <= MetadataSink::durable_lsn(&*db));
+    }
+    let mut arena = env.open_arena();
+    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&db)).unwrap();
+    assert_eq!(report.records_skipped, 0);
+    for (seq, _, _) in segments.iter().filter(|s| s.2 > point) {
+        assert!(env.wal_dir.join(format!("{:010}.wal", seq)).exists());
+    }
+    let keys = memory_keys(&db);
+    for (_, first_lsn, last_lsn) in segments.iter().filter(|s| s.2 > point) {
+        let end_lsn = (*last_lsn).min(32);
+        for lsn in *first_lsn..=end_lsn {
+            assert!(
+                keys.contains(&mid(lsn, 1).to_be_bytes()),
+                "memory for surviving WAL record LSN {lsn} is missing"
+            );
+        }
+    }
+}
+
+#[test]
+fn scenario_m_without_a_recorded_checkpoint_every_segment_is_still_needed() {
+    let env = Env::new();
+    env.write_wal_records_with_segment_size(segmented_encode_records(), 16 * 1024);
+    let segments = segment_ranges(&env.wal_dir);
+    assert!(
+        segments.len() >= 3,
+        "expected at least 3 WAL segments, got {}",
+        segments.len()
+    );
+    let db = env.open_meta();
+    assert_eq!(
+        db.durable_lsn(),
+        0,
+        "a log with no recorded checkpoint retires nothing"
+    );
+    let mut arena = env.open_arena();
+    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&db)).unwrap();
+    assert_eq!(
+        report.records_skipped, 0,
+        "every record is still needed, so recovery replays the whole log"
+    );
+    assert_eq!(report.records_replayed, 32);
+    assert_eq!(memory_keys(&db).len(), 32);
+}
+
+// ---------------------------------------------------------------------------
+// Opening a replayed payload.
+//
+// Both `MemoryPayload` variants are ciphertext, so no assertion here compares
+// stored bytes to a plaintext. Each of these takes the keying from the
+// memory row's OWN scope, which is what the associated data binds — and which
+// is the scope the PRODUCER sealed under, since replay copies a record's text
+// in. Replay opens the WAL embedding to seal its frame, and produces its
+// write-artifact bundle under the same owning key.
+// ---------------------------------------------------------------------------
+
+/// One memory's sealed text, opened against its own row's scope.
+fn open_text(
+    rtxn: &redb::ReadTransaction,
+    meta: &MetadataDb,
+    id: brain_core::MemoryId,
+) -> Option<Vec<u8>> {
+    let row = memory_row(rtxn, id)?;
+    brain_metadata::TextReader::open(rtxn, meta.subject_keys(), row_scope(&row))
+        .unwrap()
+        .get_of_row(&row)
+        .unwrap()
+        .map(|b| b.to_vec())
+}
+
+/// One memory's sealed embedding, opened the same way.
+fn open_vector(
+    rtxn: &redb::ReadTransaction,
+    meta: &MetadataDb,
+    id: brain_core::MemoryId,
+) -> Option<Vec<u8>> {
+    let row = memory_row(rtxn, id)?;
+    brain_metadata::memory_frames::MemoryFrameReader::new(meta, rtxn, row_scope(&row))
+        .get_of_row(&row)
+        .unwrap()
+        .map(|v| v.into_iter().flat_map(f32::to_le_bytes).collect())
+}
+
+/// One memory's sealed write-artifact bundle, opened the same way.
+fn open_bundle(
+    rtxn: &redb::ReadTransaction,
+    meta: &MetadataDb,
+    id: brain_core::MemoryId,
+) -> Option<Vec<u8>> {
+    let row = memory_row(rtxn, id)?;
+    brain_metadata::ArtifactReader::open(rtxn, meta.subject_keys(), row_scope(&row))
+        .unwrap()
+        .get_of_row(&row)
+        .unwrap()
+        .map(|b| b.to_vec())
+}
+
+fn memory_row(
+    rtxn: &redb::ReadTransaction,
+    id: brain_core::MemoryId,
+) -> Option<brain_metadata::tables::memory::MemoryMetadata> {
+    Some(
+        rtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()?
+            .value(),
+    )
+}
+
+fn row_scope(row: &brain_metadata::tables::memory::MemoryMetadata) -> brain_metadata::RowScope {
+    brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes)
+}
+/// The stores a replay in this file routes through: ONE store, standing in for
+/// both the shard store and every tenant these fixtures name.
+///
+/// Routing is by the namespace a record's own field names, and these fixtures
+/// name a different tenant per fixture byte. All of them resolve to the single
+/// store under test, because what these scenarios assert is WAL mechanics —
+/// segment rollover, transaction brackets, checkpoints, idempotent replay — and
+/// what a replay reconstructs, never which file a row lands in. A one-store
+/// fixture is the one place the shard store and a namespace store are
+/// legitimately the same file. The file that asserts the separation is
+/// `restart_reconstruction.rs`, and it routes to real per-namespace stores.
+///
+/// Holds a shared handle rather than opening its own: redb takes an exclusive
+/// lock per file, so the router cannot open a store the test already has open.
+struct OneStore(std::sync::Arc<MetadataDb>);
+
+impl OneStore {
+    fn of(store: &std::sync::Arc<MetadataDb>) -> Self {
+        Self(std::sync::Arc::clone(store))
+    }
+}
+
+impl RecoverySinks for OneStore {
+    fn durable_lsn(&self) -> u64 {
+        MetadataSink::durable_lsn(self.0.as_ref())
+    }
+
+    fn namespace_sink(
+        &self,
+        _namespace: brain_core::NamespaceId,
+    ) -> Result<std::sync::Arc<dyn MetadataSink>, SinkRouteError> {
+        Ok(std::sync::Arc::clone(&self.0) as std::sync::Arc<dyn MetadataSink>)
+    }
+
+    fn shard_sink(&self) -> std::sync::Arc<dyn MetadataSink> {
+        std::sync::Arc::clone(&self.0) as std::sync::Arc<dyn MetadataSink>
+    }
+
+    fn phase_body_namespace(
+        &self,
+        _record: &brain_storage::wal::payload::PhaseBodyRecord,
+    ) -> Result<brain_core::NamespaceId, SinkRouteError> {
+        // Every namespace resolves to the one store here, so this answer never
+        // chooses a file. Returning the system namespace rather than decoding
+        // the body keeps the fixture independent of a body format it makes no
+        // assertion about.
+        Ok(brain_core::NamespaceId::SYSTEM)
+    }
 }

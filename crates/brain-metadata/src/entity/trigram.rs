@@ -18,7 +18,7 @@
 use std::collections::HashSet;
 
 use brain_core::{Entity, EntityId, EntityTypeId};
-use redb::{ReadTransaction, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use super::ops::normalize_name;
 use crate::tables::entity::ENTITY_TRIGRAMS_TABLE;
@@ -48,25 +48,15 @@ pub enum TrigramOpError {
 pub use brain_core::resolution::trigrams::{extract_trigrams, jaccard};
 
 /// Union of trigrams across an entity's `canonical_name` and every
-/// alias. Normalizes each component internally.
+/// alias. Normalizes each component internally. An unnamed entity
+/// contributes only its aliases.
 #[must_use]
 pub fn trigrams_of_entity(entity: &Entity) -> HashSet<[u8; 3]> {
     let mut out = HashSet::new();
-    out.extend(extract_trigrams(&normalize_name(&entity.canonical_name)));
-    for alias in &entity.aliases {
-        out.extend(extract_trigrams(&normalize_name(alias)));
+    if let Some(name) = entity.canonical_name.as_deref() {
+        out.extend(extract_trigrams(&normalize_name(name)));
     }
-    out
-}
-
-/// Convenience: extract trigrams for an entity assembled from raw
-/// strings (canonical_name + aliases). Used by `entity_ops`'s
-/// integration helpers where we don't have a full `Entity` value.
-#[must_use]
-pub fn trigrams_of_components(canonical_name: &str, aliases: &[String]) -> HashSet<[u8; 3]> {
-    let mut out = HashSet::new();
-    out.extend(extract_trigrams(&normalize_name(canonical_name)));
-    for alias in aliases {
+    for alias in &entity.aliases {
         out.extend(extract_trigrams(&normalize_name(alias)));
     }
     out
@@ -128,6 +118,42 @@ pub fn remove_entity_trigrams(
             *tg,
             id_bytes,
         ))?;
+    }
+    Ok(())
+}
+
+/// Remove **every** `entity_trigrams` row for one entity under
+/// `(scope, type_id)`, without needing to know which trigrams it had.
+///
+/// The trigram set is derived from the entity's mentions, so once no
+/// mention is readable there is nothing left to derive it from and the
+/// set cannot be reconstructed to subtract. Name-derived structure at
+/// space scope is removed by rebuilding it away, never by a key — an
+/// index cannot be both encrypted and searchable.
+pub fn remove_all_entity_trigrams(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    type_id: EntityTypeId,
+    entity_id: EntityId,
+) -> Result<(), TrigramOpError> {
+    let mut t = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
+    let id_bytes = entity_id.to_bytes();
+    let lo = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        type_id.raw(),
+        [0u8; 3],
+        [0u8; 16],
+    );
+    let hi = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        type_id.raw(),
+        [0xFFu8; 3],
+        [0xFFu8; 16],
+    );
+    for entry in t.extract_if(lo..=hi, |key, _| key.4 == id_bytes)? {
+        entry?;
     }
     Ok(())
 }

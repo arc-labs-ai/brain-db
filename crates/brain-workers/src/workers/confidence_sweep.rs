@@ -1,22 +1,31 @@
 //! ConfidenceSweepWorker — periodic Statement confidence refresh.
 //!
-//! ## Why this exists
+//! ## What it guarantees
 //!
 //! A Statement's stored confidence is a snapshot, computed at write or
 //! touch time (statement_create / statement_supersede / evidence
-//! changes). It is *not* lazily recomputed at read. Without periodic
-//! refresh the stored value drifts: Facts whose evidence has aged out
-//! still report yesterday's confidence, Preferences whose 60-day
-//! half-life has elapsed still rank as if they were fresh, and the
-//! query ranker (which uses confidence as a weight) keeps surfacing
-//! stale rows.
+//! changes). It is *not* recomputed at read. This worker is the only
+//! thing that ages it: without a sweep, a Statement whose evidence has
+//! aged keeps reporting the confidence it was written with, forever.
 //!
-//! This worker walks active Statement rows on a slow cadence,
-//! recomputes their confidence via the noisy-OR aggregation from
-//! `brain_core::aggregate_confidence`, and writes the new
-//! value back when it moved beyond a small floor. Rows under a
-//! minimum age (default 1 day) are left alone — they were just
-//! touched, no point sweeping them.
+//! Confidence is a retrieval **floor**, not a ranking weight — the
+//! filter chain drops a row whose confidence is below the query's
+//! `confidence_min` and otherwise ignores it. So a stale-high
+//! confidence does not inflate a row's rank; it lets a row through a
+//! floor it should no longer clear.
+//!
+//! The worker walks active Statement rows on a slow cadence, recomputes
+//! confidence via the noisy-OR aggregation in
+//! `brain_core::aggregate_confidence`, and writes the new value back
+//! when it moved beyond a small floor. Rows under a minimum age
+//! (default 1 day) are left alone.
+//!
+//! A row is swept only when at least one of its evidence entries
+//! carries per-entry confidence (`confidence_milli > 0`), the same
+//! condition the write path aggregates under. A statement whose
+//! evidence cites memory ids without per-entry confidence has no
+//! aggregate to derive, so it keeps the confidence its writer set and
+//! this worker never overwrites it with a zero.
 //!
 //! ## Idempotency
 //!
@@ -34,18 +43,18 @@
 //! pathological row from yanking its bucket on `STATEMENTS_BY_PREDICATE`
 //! mid-cycle. Set to `0.0` to disable clamping (each row jumps directly
 //! to the target).
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::{aggregate_confidence, ConfidenceConfig, EvidenceEntry, StatementKind};
-use brain_core::{EvidenceOverflowId, ExtractorId, MemoryId, StatementId};
+use brain_core::{EvidenceOverflowId, StatementId};
 use brain_metadata::statement::{evidence_overflow_load, rekey_predicate_index};
 use brain_metadata::tables::statement::{EvidenceEntryRow, StatementMetadata, STATEMENTS_TABLE};
-use brain_metadata::MetadataDb;
 use brain_ops::ConfidenceSweepMetrics;
+use brain_planner::executor::context::NamespaceStores;
+use brain_planner::SharedMetadataDb;
 use parking_lot::Mutex;
 use redb::ReadableTable;
 use tracing::{debug, trace, warn};
@@ -111,7 +120,14 @@ pub struct ConfidenceSweepWorker {
     config: WorkerConfig,
     knobs: ConfidenceSweepKnobs,
     confidence_config: ConfidenceConfig,
-    metadata: Arc<MetadataDb>,
+    /// The namespace-store resolver. A statement row lives in its own
+    /// namespace's database under `ns/<id>/`, never in the shard-level
+    /// store, so the sweep resolves one store per namespace directory
+    /// through [`NamespaceStores::sweep_targets`] and the shared store is
+    /// not among them. A worker handed a single `Arc<MetadataDb>` was
+    /// handed the shard store by its wiring and swept a table no tenant
+    /// row is ever written to.
+    stores: NamespaceStores,
     metrics: Option<Arc<ConfidenceSweepMetrics>>,
     /// Wrapping scan cursor across ticks. `None` means "start from the
     /// beginning of `STATEMENTS_TABLE`". Each tick resumes strictly
@@ -122,6 +138,14 @@ pub struct ConfidenceSweepWorker {
     /// In-process only (lost on restart) — that is safe because the
     /// confidence recompute is idempotent, so a restart merely re-scans
     /// from the top.
+    ///
+    /// One cursor for every store the tick visits, as the other sweeps in
+    /// this crate keep one: the window each store scans starts where the
+    /// previous store's left off, so a tick covers the same total number of
+    /// rows and a given store is revisited every few ticks rather than every
+    /// one. Coverage still wraps, which is all an idempotent recompute needs.
+    /// A per-store cursor needs the namespace id beside each store, and
+    /// `sweep_targets()` returns handles without ids.
     cursor: Mutex<Option<StatementId>>,
 }
 
@@ -130,7 +154,7 @@ impl ConfidenceSweepWorker {
     /// with [`Self::with_interval_secs`], which the shard wires from
     /// `[workers.confidence_sweep] interval_secs`.
     #[must_use]
-    pub fn new(metadata: Arc<MetadataDb>) -> Self {
+    pub fn new(stores: NamespaceStores) -> Self {
         let mut config = WorkerConfig::defaults_for(WorkerKind::ConfidenceSweep);
         config.interval = Duration::from_secs(DEFAULT_INTERVAL_SECS);
         // NOTE: the per-tick scan window is bounded by `knobs.max_per_tick`,
@@ -142,7 +166,7 @@ impl ConfidenceSweepWorker {
             config,
             knobs: ConfidenceSweepKnobs::default(),
             confidence_config: ConfidenceConfig::default_v1(),
-            metadata,
+            stores,
             metrics: None,
             cursor: Mutex::new(None),
         }
@@ -189,18 +213,36 @@ impl ConfidenceSweepWorker {
         if let Some(m) = &self.metrics {
             m.inc_cycles();
         }
+        let mut total = 0usize;
+        for metadata in self.stores.sweep_targets() {
+            if ctx.is_shutdown() {
+                break;
+            }
+            total = total.saturating_add(self.sweep_store(&metadata, ctx, now_ns, started).await?);
+        }
+        Ok(total)
+    }
 
+    /// One tick's work against one namespace's store.
+    async fn sweep_store(
+        &self,
+        metadata: &SharedMetadataDb,
+        ctx: &WorkerContext,
+        now_ns: u64,
+        started: Instant,
+    ) -> Result<usize, WorkerError> {
         // ── Read phase: scan a moving window of up to `max_per_tick`
         // rows, resuming from the persisted cursor. ─────────────────
-        let scan = match self.collect_candidates(ctx, now_ns, self.knobs.max_per_tick.max(1)) {
-            Ok(c) => c,
-            Err(e) => {
-                if let Some(m) = &self.metrics {
-                    m.observe_duration(started.elapsed().as_secs_f64());
+        let scan =
+            match self.collect_candidates(metadata, ctx, now_ns, self.knobs.max_per_tick.max(1)) {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(m) = &self.metrics {
+                        m.observe_duration(started.elapsed().as_secs_f64());
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
+            };
         // Advance the cursor before any early return so a window of only
         // ineligible rows still makes forward progress instead of pinning
         // the scan at the head of the table forever.
@@ -269,7 +311,7 @@ impl ConfidenceSweepWorker {
         // ── Write phase: apply in a single wtxn. ───────────────────
         let n_updates = updates.len();
         if !updates.is_empty() {
-            if let Err(e) = self.apply_updates(&updates) {
+            if let Err(e) = self.apply_updates(metadata, &updates) {
                 if let Some(m) = &self.metrics {
                     m.observe_duration(started.elapsed().as_secs_f64());
                 }
@@ -318,6 +360,7 @@ impl ConfidenceSweepWorker {
     /// eventually visited, then the cursor wraps.
     fn collect_candidates(
         &self,
+        metadata: &SharedMetadataDb,
         ctx: &WorkerContext,
         now_ns: u64,
         cap: usize,
@@ -333,8 +376,7 @@ impl ConfidenceSweepWorker {
             None => [0u8; 16],
         };
 
-        let rtxn = self
-            .metadata
+        let rtxn = metadata
             .read_txn()
             .map_err(|e| WorkerError::Internal(format!("confidence sweep rtxn: {e}")))?;
         let table = rtxn
@@ -369,15 +411,20 @@ impl ConfidenceSweepWorker {
                         && self.confidence_config.event_decay_disabled;
                     if !skip_event {
                         match materialise_evidence(&rtxn, &meta) {
-                            Ok(evidence) if !evidence.is_empty() => out.push(Candidate {
-                                id: StatementId::from(id_bytes),
-                                kind,
-                                kind_byte: meta.kind,
-                                stored_confidence: meta.confidence,
-                                predicate_id: meta.predicate_id,
-                                evidence,
-                            }),
-                            Ok(_) => {} // no evidence — nothing to recompute
+                            Ok(evidence) if evidence.iter().any(|e| e.confidence_milli > 0) => out
+                                .push(Candidate {
+                                    id: StatementId::from(id_bytes),
+                                    kind,
+                                    kind_byte: meta.kind,
+                                    stored_confidence: meta.confidence,
+                                    predicate_id: meta.predicate_id,
+                                    evidence,
+                                }),
+                            // No evidence, or evidence that cites memory
+                            // ids without per-entry confidence: there is
+                            // no aggregate to derive, so the statement
+                            // keeps the confidence its writer set.
+                            Ok(_) => {}
                             Err(e) => {
                                 warn!(
                                     target: "brain_workers::confidence_sweep",
@@ -407,9 +454,12 @@ impl ConfidenceSweepWorker {
 
     /// Write-phase: open one wtxn, write each row, fix up the
     /// `STATEMENTS_BY_PREDICATE` bucket when it moved.
-    fn apply_updates(&self, updates: &[PendingUpdate]) -> Result<(), WorkerError> {
-        let wtxn = self
-            .metadata
+    fn apply_updates(
+        &self,
+        metadata: &SharedMetadataDb,
+        updates: &[PendingUpdate],
+    ) -> Result<(), WorkerError> {
+        let wtxn = metadata
             .write_txn()
             .map_err(|e| WorkerError::Internal(format!("confidence sweep wtxn: {e}")))?;
         // Bucket re-keys deferred until the STATEMENTS handle drops — the
@@ -539,7 +589,7 @@ fn materialise_evidence(
 ) -> Result<Vec<EvidenceEntry>, WorkerError> {
     if let Some(overflow_bytes) = meta.evidence_overflow_id_bytes {
         let overflow_id = EvidenceOverflowId::from(overflow_bytes);
-        let resolved = evidence_overflow_load(rtxn, overflow_id)
+        let resolved = evidence_overflow_load(rtxn, meta.scope(), overflow_id)
             .map_err(|e| WorkerError::Internal(format!("overflow load: {e}")))?
             .unwrap_or_default();
         return Ok(resolved);
@@ -551,10 +601,32 @@ fn materialise_evidence(
         .collect())
 }
 
-#[allow(dead_code)] // tests use these helpers
+// Only the sweep's own tests build evidence entries by hand; the production
+// path reads them from the store. Gated rather than suppressed, so the lib
+// build does not carry a constructor nothing calls — nor the two ids that
+// only this helper names.
+#[cfg(test)]
+use brain_core::{ExtractorId, MemoryId};
+
+#[cfg(test)]
 fn evidence_entry(memory_byte: u8, confidence: f32, timestamp_unix_nanos: u64) -> EvidenceEntry {
+    evidence_entry_by(1, memory_byte, confidence, timestamp_unix_nanos)
+}
+
+#[cfg(test)]
+fn evidence_entry_by(
+    source_group_id: u64,
+    memory_byte: u8,
+    confidence: f32,
+    timestamp_unix_nanos: u64,
+) -> EvidenceEntry {
     EvidenceEntry::from_parts(
-        MemoryId::pack(memory_byte as u16, brain_core::SessionId::DEFAULT.into(), 0),
+        MemoryId::pack(
+            (memory_byte as u16).into(),
+            brain_core::SessionId::DEFAULT.into(),
+            0,
+        ),
+        brain_core::SourceGroup::from_group_id(source_group_id),
         confidence,
         timestamp_unix_nanos,
         ExtractorId::from(0),
@@ -613,8 +685,8 @@ struct PendingUpdate {
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, not(miri)))]
-#[allow(clippy::arc_with_non_send_sync)]
 mod tests {
+    use std::rc::Rc;
     fn __ts() -> brain_metadata::RowScope {
         brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
     }
@@ -624,15 +696,17 @@ mod tests {
     use brain_core::{
         EntityId, EvidenceOverflowId, ExtractorId, MemoryId, PredicateId, SessionId, StatementId,
     };
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_core::{Polarity, TrustTier, WriterChannel};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
-    use brain_index::{IndexParams, SharedHnsw};
-    use brain_metadata::entity::ops::entity_put;
+
+    use brain_metadata::entity::ops::entity_put_named;
     use brain_metadata::schema::predicate::predicate_intern_or_get;
     use brain_metadata::statement::{allocate_evidence_overflow, statement_create, statement_get};
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use brain_metadata::MetadataDb;
-    use brain_ops::RealWriterHandle;
-    use brain_planner::{ExecutorContext, WriterHandle};
+
     use parking_lot::RwLock;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -726,6 +800,20 @@ mod tests {
             tombstone_reason: 0,
             record_invalidated_at_unix_nanos: None,
             is_current: 1,
+            // A claim this fixture writes is believed, affirmed, and recorded
+            // by a first-party channel at the instant it was extracted.
+            currency: brain_metadata::statement::resolve::currency_to_byte(
+                brain_core::Currency::Current,
+            ),
+            state_since_unix_nanos: cutoff - 1,
+            polarity: brain_metadata::statement::resolve::polarity_to_byte(
+                brain_core::Polarity::Affirmed,
+            ),
+            tier: brain_metadata::statement::resolve::tier_to_byte(brain_core::TrustTier::Observed),
+            writer_key_id: 0,
+            writer_acts_as: None,
+            writer_acts_as_kind: 0,
+            asserted_by_bytes: None,
             flags: 0,
             is_stateful: 0,
         };
@@ -744,11 +832,14 @@ mod tests {
 
     struct NoopDispatcher;
     impl Dispatcher for NoopDispatcher {
-        fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0_f32; VECTOR_DIM])
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0_f32; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(vec![[0.0_f32; VECTOR_DIM]; texts.len()])
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0_f32; VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0u8; 16]
@@ -758,32 +849,67 @@ mod tests {
     struct Fixture {
         _dir: tempfile::TempDir,
         metadata: Arc<MetadataDb>,
+        /// The resolver the worker is constructed over — the same one the
+        /// context carries, so the sweep reaches `metadata`.
+        stores: NamespaceStores,
         ctx: WorkerContext,
     }
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let metadata = MetadataDb::open(dir.path().join("test.redb")).expect("open metadata");
-        let metadata = Arc::new(metadata);
         let dispatcher: Arc<dyn Dispatcher> = Arc::new(NoopDispatcher);
-        let (shared, hnsw_writer) =
-            SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new");
-        let writer: Arc<dyn WriterHandle> =
-            Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
         let _statement_hnsw = Arc::new(RwLock::new(
             StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap(),
         ));
-        let executor = ExecutorContext::new(dispatcher, shared, metadata.clone(), writer);
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let fx = crate::test_support::shard_fixture(dir.path(), dispatcher);
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
         };
+        let stores = ctx.ops.executor.stores.clone();
         Fixture {
             _dir: dir,
             metadata,
+            stores,
             ctx,
         }
+    }
+
+    /// Evidence memories are resident in the statement's namespace and space.
+    fn seed_evidence_memory(wtxn: &redb::WriteTransaction, slot: u32, created_at: u64) -> MemoryId {
+        let id = MemoryId::pack(slot, SessionId::DEFAULT.into(), 0);
+        let scope = __ts();
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            16,
+            created_at,
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&id.to_be_bytes(), row).unwrap();
+        }
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
+        id
     }
 
     /// Seed one Fact statement with the given extraction time and a
@@ -801,10 +927,10 @@ mod tests {
 
         let subj = EntityId::new();
         let obj = EntityId::new();
-        entity_put(
+        entity_put_named(
             &wtxn,
+            &fixture_entity_keys(),
             __ts(),
-            brain_core::SessionId::DEFAULT,
             &Entity::new_active(
                 subj,
                 EntityType::PERSON_ID,
@@ -812,12 +938,16 @@ mod tests {
                 format!("subject{n}"),
                 extracted_at,
             ),
+            Some(FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            MemoryId::pack(u32::from(n) + 1, SessionId::DEFAULT.into(), 0),
+            extracted_at,
         )
         .unwrap();
-        entity_put(
+        entity_put_named(
             &wtxn,
+            &fixture_entity_keys(),
             __ts(),
-            brain_core::SessionId::DEFAULT,
             &Entity::new_active(
                 obj,
                 EntityType::PERSON_ID,
@@ -825,17 +955,28 @@ mod tests {
                 format!("object{n}"),
                 extracted_at,
             ),
+            Some(FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            MemoryId::pack(u32::from(n) + 1, SessionId::DEFAULT.into(), 0),
+            extracted_at,
         )
         .unwrap();
-        let pred =
-            predicate_intern_or_get(&wtxn, "test", &format!("p_{n}"), 0, extracted_at).unwrap();
+        let pred = predicate_intern_or_get(
+            &wtxn,
+            brain_metadata::DeclScope::base("test"),
+            &format!("p_{n}"),
+            0,
+            extracted_at,
+        )
+        .unwrap();
 
         let stmt_id = StatementId::new();
         // Evidence timestamp = extracted_at - offset (so the evidence
         // is older than the row by `offset` nanos).
         let evidence_ts = extracted_at.saturating_sub(evidence_age_offset_ns);
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-            MemoryId::pack(n as u16, SessionId::DEFAULT.into(), 0),
+            seed_evidence_memory(&wtxn, u32::from(n), evidence_ts),
+            brain_core::SourceGroup::from_group_id(1),
             evidence_confidence,
             evidence_ts,
             ExtractorId::from(0),
@@ -846,6 +987,10 @@ mod tests {
             SubjectRef::Entity(subj),
             pred,
             StatementObject::Entity(obj),
+            Polarity::Affirmed,
+            // Extraction observes; it does not vouch. §12a's ENCODE row.
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
             // Stored confidence equals the per-evidence c — what the
             // wire write path would have computed at age 0.
             evidence_confidence,
@@ -892,7 +1037,7 @@ mod tests {
             seed_statement_with_age(&fx.metadata, 0, extracted_at, 0.9, 0, StatementKind::Fact);
 
         let worker =
-            ConfidenceSweepWorker::new(fx.metadata.clone()).with_knobs(ConfidenceSweepKnobs {
+            ConfidenceSweepWorker::new(fx.stores.clone()).with_knobs(ConfidenceSweepKnobs {
                 max_per_tick: 64,
                 min_age_seconds: 0, // we want this row eligible
                 min_drift_for_write: 0.001,
@@ -923,7 +1068,7 @@ mod tests {
             min_drift_for_write: 0.001,
             max_change_per_tick: 0.0,
         };
-        let worker = ConfidenceSweepWorker::new(fx.metadata.clone()).with_knobs(knobs);
+        let worker = ConfidenceSweepWorker::new(fx.stores.clone()).with_knobs(knobs);
 
         let first = futures_lite::future::block_on(worker.tick(&fx.ctx)).unwrap();
         assert_eq!(first, 1);
@@ -974,7 +1119,7 @@ mod tests {
 
         // Window of 3 rows/tick, jump straight to target (no clamp).
         let worker =
-            ConfidenceSweepWorker::new(fx.metadata.clone()).with_knobs(ConfidenceSweepKnobs {
+            ConfidenceSweepWorker::new(fx.stores.clone()).with_knobs(ConfidenceSweepKnobs {
                 max_per_tick: 3,
                 min_age_seconds: 0,
                 min_drift_for_write: 0.001,
@@ -1023,11 +1168,128 @@ mod tests {
             seed_statement_with_age(&fx.metadata, 0, extracted_at, 0.9, 0, StatementKind::Fact);
         let before = read_confidence(&fx.metadata, id);
 
-        let worker = ConfidenceSweepWorker::new(fx.metadata.clone());
+        let worker = ConfidenceSweepWorker::new(fx.stores.clone());
         let updated = futures_lite::future::block_on(worker.tick(&fx.ctx)).unwrap();
         assert_eq!(updated, 0, "young row must not be swept");
         let after = read_confidence(&fx.metadata, id);
         assert!((before - after).abs() < 1e-6);
+    }
+
+    /// The decay arithmetic's deciding input is the age of the EVIDENCE,
+    /// not the age of the row. Every other test here seeds both ages
+    /// equal, so an implementation that aged a row by its own
+    /// `extracted_at` would reach the right number by the wrong path and
+    /// pass: here the two differ by a year.
+    ///
+    /// Two rows, one tau of evidence age each, row ages two days apart
+    /// from a year apart. Both must land on the same target. A regression
+    /// reading `extracted_at` leaves the two-day-old row at 0.9 — its
+    /// drift over two days is below `min_drift_for_write` — so it reports
+    /// one update instead of two.
+    #[test]
+    fn the_decay_reads_the_evidence_timestamp_and_not_the_row_age() {
+        let fx = fixture();
+        let now = now_unix_nanos();
+        let tau_ns: u64 = 365 * NS_PER_DAY;
+
+        // Written two days ago, citing evidence of the same instant the
+        // year-old row cites: `extracted_at - offset` is `now - tau` for
+        // both, so the only difference between them is the row's own age.
+        let young_row = seed_statement_with_age(
+            &fx.metadata,
+            0,
+            now.saturating_sub(2 * NS_PER_DAY),
+            0.9,
+            tau_ns - 2 * NS_PER_DAY,
+            StatementKind::Fact,
+        );
+        // Written a tau ago, citing evidence of its own instant.
+        let old_row = seed_statement_with_age(
+            &fx.metadata,
+            1,
+            now.saturating_sub(tau_ns),
+            0.9,
+            0,
+            StatementKind::Fact,
+        );
+
+        let worker =
+            ConfidenceSweepWorker::new(fx.stores.clone()).with_knobs(ConfidenceSweepKnobs {
+                max_per_tick: 64,
+                min_age_seconds: 0,
+                min_drift_for_write: 0.001,
+                max_change_per_tick: 0.0,
+            });
+        let updated = futures_lite::future::block_on(worker.tick(&fx.ctx)).unwrap();
+        assert_eq!(
+            updated, 2,
+            "a row whose evidence has aged must be swept however recently the row was written",
+        );
+
+        // One evidence entry, so the noisy-OR is the weighted entry itself.
+        let expected = 0.9 * (-1.0_f32).exp();
+        let young = read_confidence(&fx.metadata, young_row);
+        let old = read_confidence(&fx.metadata, old_row);
+        assert!(
+            (young - expected).abs() < 5e-3,
+            "a two-day-old row with tau-old evidence decayed to {young}, expected ~{expected}",
+        );
+        assert!(
+            (old - expected).abs() < 5e-3,
+            "a tau-old row with tau-old evidence decayed to {old}, expected ~{expected}",
+        );
+        assert!(
+            (young - old).abs() < 1e-4,
+            "two rows citing evidence of the same age landed apart ({young} vs {old}), \
+             so something other than the evidence timestamp decided",
+        );
+    }
+
+    /// The tau is chosen by the statement's KIND, and the Preference tau
+    /// is the shorter one. One evidence age, two kinds, two targets — so
+    /// a regression that applied one tau to every kind cannot reach both
+    /// numbers.
+    #[test]
+    fn the_decay_tau_is_chosen_by_the_statement_kind() {
+        let fx = fixture();
+        let now = now_unix_nanos();
+        let sixty_days = 60 * NS_PER_DAY;
+        let at = now.saturating_sub(sixty_days);
+
+        let preference =
+            seed_statement_with_age(&fx.metadata, 0, at, 0.9, 0, StatementKind::Preference);
+        let fact = seed_statement_with_age(&fx.metadata, 1, at, 0.9, 0, StatementKind::Fact);
+
+        let worker =
+            ConfidenceSweepWorker::new(fx.stores.clone()).with_knobs(ConfidenceSweepKnobs {
+                max_per_tick: 64,
+                min_age_seconds: 0,
+                min_drift_for_write: 0.001,
+                max_change_per_tick: 0.0,
+            });
+        assert_eq!(
+            futures_lite::future::block_on(worker.tick(&fx.ctx)).unwrap(),
+            2,
+        );
+
+        // 60 days IS the Preference tau, so its evidence is down to 1/e;
+        // the same age against the 365-day fact tau is exp(-60/365).
+        let expected_preference = 0.9 * (-1.0_f32).exp();
+        let expected_fact = 0.9 * (-60.0_f32 / 365.0).exp();
+        let got_preference = read_confidence(&fx.metadata, preference);
+        let got_fact = read_confidence(&fx.metadata, fact);
+        assert!(
+            (got_preference - expected_preference).abs() < 5e-3,
+            "Preference at its own tau decayed to {got_preference}, expected ~{expected_preference}",
+        );
+        assert!(
+            (got_fact - expected_fact).abs() < 5e-3,
+            "Fact at 60 days decayed to {got_fact}, expected ~{expected_fact}",
+        );
+        assert!(
+            got_fact > got_preference,
+            "a Preference must lose weight faster than a Fact of the same age",
+        );
     }
 
     #[test]
@@ -1044,7 +1306,7 @@ mod tests {
         let before = read_confidence(&fx.metadata, id);
 
         let worker =
-            ConfidenceSweepWorker::new(fx.metadata.clone()).with_knobs(ConfidenceSweepKnobs {
+            ConfidenceSweepWorker::new(fx.stores.clone()).with_knobs(ConfidenceSweepKnobs {
                 max_per_tick: 64,
                 min_age_seconds: 0,
                 min_drift_for_write: 0.001,
@@ -1070,7 +1332,7 @@ mod tests {
         let before = read_confidence(&fx.metadata, id);
 
         let worker =
-            ConfidenceSweepWorker::new(fx.metadata.clone()).with_knobs(ConfidenceSweepKnobs {
+            ConfidenceSweepWorker::new(fx.stores.clone()).with_knobs(ConfidenceSweepKnobs {
                 max_per_tick: 64,
                 min_age_seconds: 0,
                 min_drift_for_write: 0.001,
@@ -1087,7 +1349,7 @@ mod tests {
         let fx = fixture();
         // No rows at all — empty sweep.
         let metrics = Arc::new(ConfidenceSweepMetrics::new());
-        let worker = ConfidenceSweepWorker::new(fx.metadata.clone()).with_metrics(metrics.clone());
+        let worker = ConfidenceSweepWorker::new(fx.stores.clone()).with_metrics(metrics.clone());
         let updated = futures_lite::future::block_on(worker.tick(&fx.ctx)).unwrap();
         assert_eq!(updated, 0);
         let snap = metrics.snapshot();
@@ -1123,10 +1385,10 @@ mod tests {
             let wtxn = fx.metadata.write_txn().unwrap();
             let subj = EntityId::new();
             let obj = EntityId::new();
-            entity_put(
+            entity_put_named(
                 &wtxn,
+                &fixture_entity_keys(),
                 __ts(),
-                brain_core::SessionId::DEFAULT,
                 &Entity::new_active(
                     subj,
                     EntityType::PERSON_ID,
@@ -1134,12 +1396,16 @@ mod tests {
                     "subject".into(),
                     extracted_at,
                 ),
+                Some(FIXTURE_SUBJECT),
+                SessionId::DEFAULT,
+                MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+                extracted_at,
             )
             .unwrap();
-            entity_put(
+            entity_put_named(
                 &wtxn,
+                &fixture_entity_keys(),
                 __ts(),
-                brain_core::SessionId::DEFAULT,
                 &Entity::new_active(
                     obj,
                     EntityType::PERSON_ID,
@@ -1147,23 +1413,39 @@ mod tests {
                     "object".into(),
                     extracted_at,
                 ),
+                Some(FIXTURE_SUBJECT),
+                SessionId::DEFAULT,
+                MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+                extracted_at,
             )
             .unwrap();
-            let pred =
-                predicate_intern_or_get(&wtxn, "test", "p_overflow", 0, extracted_at).unwrap();
+            let pred = predicate_intern_or_get(
+                &wtxn,
+                brain_metadata::DeclScope::base("test"),
+                "p_overflow",
+                0,
+                extracted_at,
+            )
+            .unwrap();
 
             // 12 evidence rows — overflow.
             let entries: Vec<EvidenceEntry> = (0..12)
                 .map(|i| {
                     EvidenceEntry::from_parts(
-                        MemoryId::pack(i as u16 + 1, SessionId::DEFAULT.into(), 0),
+                        seed_evidence_memory(
+                            &wtxn,
+                            u32::from(i as u16).saturating_add(1),
+                            extracted_at,
+                        ),
+                        brain_core::SourceGroup::from_group_id(1),
                         0.5,
                         extracted_at,
                         ExtractorId::from(0),
                     )
                 })
                 .collect();
-            let overflow_id = allocate_evidence_overflow(&wtxn, &entries, extracted_at).unwrap();
+            let overflow_id =
+                allocate_evidence_overflow(&wtxn, __ts(), &entries, extracted_at).unwrap();
             let evidence = EvidenceRef::Overflow(overflow_id);
 
             let stmt_id = StatementId::new();
@@ -1173,6 +1455,9 @@ mod tests {
                 SubjectRef::Entity(subj),
                 pred,
                 StatementObject::Entity(obj),
+                Polarity::Affirmed,
+                TrustTier::Observed,
+                WriterChannel::first_party(1),
                 0.9, // intentionally stale: sweep should recompute lower
                 evidence,
                 ExtractorId::from(0),
@@ -1192,7 +1477,7 @@ mod tests {
         };
 
         let worker =
-            ConfidenceSweepWorker::new(fx.metadata.clone()).with_knobs(ConfidenceSweepKnobs {
+            ConfidenceSweepWorker::new(fx.stores.clone()).with_knobs(ConfidenceSweepKnobs {
                 max_per_tick: 64,
                 min_age_seconds: 0,
                 min_drift_for_write: 0.001,

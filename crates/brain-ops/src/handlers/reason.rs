@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use brain_core::MemoryId;
-use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::TextReader;
 use brain_planner::{
     execute_reason_stream, plan_reason_inner, InferenceKind as InternalInferenceKind,
     InferenceStep, ReasonStatus, ReasonTrace as InternalReasonTrace,
@@ -199,6 +199,8 @@ fn build_reason_trace(
     let texts = fetch_trace_texts(&ids, ctx)?;
     let text_of = |id: MemoryId| texts.get(&id).cloned().unwrap_or_default();
 
+    // The stance populations are reported as bare ids: each one is also a
+    // `candidates` entry, which carries its text and score.
     let base_wire = ReasonTraceBase {
         candidates: base
             .candidates
@@ -209,6 +211,8 @@ fn build_reason_trace(
                 score: c.score,
             })
             .collect(),
+        undetermined: base.undetermined.iter().map(|id| id.raw()).collect(),
+        unrelated: base.unrelated.iter().map(|id| id.raw()).collect(),
     };
 
     let mut considered =
@@ -396,32 +400,23 @@ fn fetch_trace_texts(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rtxn = ctx
-        .executor
-        .metadata
+    let store = ctx.executor.tenant_store()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("reason trace read_txn: {e}")))?;
-    let texts_table = rtxn
-        .open_table(TEXTS_TABLE)
-        .map_err(|e| OpError::Internal(format!("reason trace open TEXTS_TABLE: {e}")))?;
+    let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.executor.caller_scope())
+        .map_err(|e| OpError::Internal(format!("reason trace open texts: {e}")))?;
 
     let mut out = HashMap::with_capacity(ids.len());
     for &id in ids {
-        let text = match texts_table.get(&id.to_be_bytes()) {
-            Ok(Some(guard)) => std::str::from_utf8(guard.value())
-                .map(str::to_owned)
-                .map_err(|e| {
-                    OpError::Internal(format!(
-                        "reason trace TEXTS_TABLE non-UTF-8 for {id:?}: {e}"
-                    ))
-                })?,
-            Ok(None) => String::new(),
-            Err(e) => {
-                return Err(OpError::Internal(format!(
-                    "reason trace TEXTS_TABLE get: {e}"
-                )));
-            }
-        };
+        // A memory with no text row renders with an empty body, as before. A
+        // text that exists and does not open fails the trace: an
+        // observability payload that silently blanks exactly the memories a
+        // destroyed key covers is the shape this seal exists to prevent.
+        let text = texts
+            .get_string(id)
+            .map_err(|e| OpError::Internal(format!("reason trace text unreadable: {e}")))?
+            .unwrap_or_default();
         out.insert(id, text);
     }
     Ok(out)

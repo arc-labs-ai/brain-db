@@ -5,9 +5,10 @@
 //! Per-shard wiring is the server's responsibility (see
 //! `brain-server::shard::spawn`).
 
+use std::collections::HashMap;
 use std::ops::{Bound, RangeInclusive};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use brain_core::StatementKind;
 use brain_core::{EntityId, MemoryId, MemoryKind, RelationId, SpaceId, StatementId};
@@ -17,17 +18,21 @@ use tantivy::schema::{IndexRecordOption, Value};
 use tantivy::{DocAddress, IndexReader, Searcher, TantivyDocument, Term};
 use thiserror::Error;
 
-use super::{IndexHandle, LexicalScope, TantivyShard};
+use super::{IndexHandle, LexicalIndexes, LexicalScope, NamespaceLexical};
 
 // ---------------------------------------------------------------------------
 // Trait + value types.
 // ---------------------------------------------------------------------------
 
 /// The lexical-retrieval trait. Object-safe; consumers hold an
-/// `Arc<dyn LexicalRetriever>`.
+/// `Arc<dyn LexicalRetriever>`. The namespace selects the index and is the
+/// caller's authenticated namespace, never anything read out of the query.
+/// `LexicalFilters::space_ids` narrows inside that namespace and can never
+/// widen past it: no index contains another namespace's documents.
 pub trait LexicalRetriever: Send + Sync {
     fn retrieve(
         &self,
+        namespace: brain_core::NamespaceId,
         query: &LexicalQuery,
         scope: LexicalScope,
         config: &LexicalRetrieverConfig,
@@ -54,9 +59,9 @@ pub struct LexicalFilters {
     pub confidence_bucket: Option<RangeInclusive<u8>>,
     pub created_at_ms: Option<RangeInclusive<u64>>,
     pub extracted_at_ms: Option<RangeInclusive<u64>>,
-    /// Front-gate scope tag for memory text. When non-empty, the
-    /// boolean query adds a MUST clause matching any `context` in the
-    /// list — BM25 ranks within that universe only.
+    /// Front-gate scope tag for memory and statement text. When non-empty,
+    /// the boolean query adds a MUST clause matching any session in the list
+    /// — BM25 ranks within that universe only.
     pub session_ids: Vec<u64>,
 }
 
@@ -66,6 +71,14 @@ pub struct LexicalRetrieverConfig {
     pub bm25_k1: f32,
     pub bm25_b: f32,
     pub min_score: Option<f32>,
+    /// The planner's soft budget, carried for completeness and NOT read by
+    /// this retriever. Enforcement is deliberately caller-side: the executor
+    /// compares elapsed time against it, warns, and labels the lane
+    /// `RetrieverStatus::Timeout` while still passing the results to fusion
+    /// (`brain-planner/src/retrieval/executor/logic.rs`). A retriever that
+    /// cancelled on this value would contradict
+    /// `spec/13_retrievers/02_lexical_retriever.md` §7, which requires the
+    /// budget to be soft and a late result to still reach fusion.
     pub timeout_ms: u32,
 }
 
@@ -101,10 +114,18 @@ pub enum RankedItemId {
 
 #[derive(Debug, Error)]
 pub enum LexicalError {
-    #[error("index unavailable (rebuild in progress or corrupt)")]
-    IndexUnavailable,
     #[error("query parse failed: {0}")]
     QueryParseFailed(String),
+    /// Declared by `spec/13_retrievers/02_lexical_retriever.md` §6 and
+    /// **never constructed**, which is correct rather than an oversight: the
+    /// timeout is soft, so this retriever runs the tantivy query to
+    /// completion and the executor labels the lane instead.
+    ///
+    /// Returning it would make things worse twice over. The executor maps
+    /// every `LexicalError` to `RetrieverInvocationError::Failure`, so a
+    /// timeout would be reported on the wire as a failure rather than a
+    /// timeout; and the statement probe's `?` would discard the memory
+    /// probe's already-collected hits, turning a slow lane into an empty one.
     #[error("query timed out after {0} ms")]
     Timeout(u32),
     #[error("internal: {0}")]
@@ -115,14 +136,9 @@ pub enum LexicalError {
 // TantivyLexicalRetriever — production impl.
 // ---------------------------------------------------------------------------
 
-/// The swappable inner state of [`TantivyLexicalRetriever`]: the open
-/// `TantivyShard` plus a cached `IndexReader` per scope. Bundled behind
-/// one `ArcSwap` so a hot rebuild can replace the shard *and* both
-/// readers in a single atomic publish — a reader is bound to the `Index`
-/// it was opened from, so a new post-rebuild index needs fresh readers,
-/// never a `reload()` of the old ones.
-struct RetrieverInner {
-    shard: Arc<TantivyShard>,
+/// One namespace's open indexes and the readers held over them.
+struct NamespaceReaders {
+    lexical: Arc<NamespaceLexical>,
     memory_reader: IndexReader,
     statements_reader: IndexReader,
     /// The `IndexHandle::commit_generation` each cached reader was last
@@ -131,98 +147,124 @@ struct RetrieverInner {
     /// reloads. Bumped only forward, matching the writer's monotonic counter.
     memory_reloaded_gen: AtomicU64,
     statements_reloaded_gen: AtomicU64,
+    last_used: AtomicU64,
 }
 
-impl RetrieverInner {
-    fn build(shard: Arc<TantivyShard>) -> Result<Self, LexicalError> {
-        let memory_reader = shard
+impl NamespaceReaders {
+    fn build(lexical: Arc<NamespaceLexical>, last_used: u64) -> Result<Self, LexicalError> {
+        let memory_reader = lexical
             .memory_text
             .index
             .reader()
             .map_err(|e| LexicalError::Internal(format!("memory reader: {e}")))?;
-        let statements_reader = shard
+        let statements_reader = lexical
             .statements
             .index
             .reader()
             .map_err(|e| LexicalError::Internal(format!("statements reader: {e}")))?;
         Ok(Self {
-            shard,
+            lexical,
             memory_reader,
             statements_reader,
             memory_reloaded_gen: AtomicU64::new(u64::MAX),
             statements_reloaded_gen: AtomicU64::new(u64::MAX),
+            last_used: AtomicU64::new(last_used),
         })
     }
 }
 
-/// Production `LexicalRetriever` impl. Holds its `TantivyShard` + cached
-/// `IndexReader`s behind an [`arc_swap::ArcSwap`] so the whole open-index
-/// bundle can be replaced atomically by a hot rebuild
-/// ([`swap_shard`](Self::swap_shard)) without disturbing the stable
-/// `Arc<dyn LexicalRetriever>` handle every consumer already holds. Each
-/// `retrieve` loads the current bundle once; a concurrent swap publishes
-/// the next bundle without ever exposing a torn or empty state, so reads
-/// see either the complete pre-rebuild index or the complete post-rebuild
-/// index — never stale-mixed data (invariant #7).
+/// Production `LexicalRetriever` implementation. Each namespace's readers
+/// are its own; rebuilding one namespace replaces only that namespace's
+/// bundle. A cached reader reloads only when that namespace's own commit
+/// generation has advanced, preserving read-your-commits (invariant #7).
 pub struct TantivyLexicalRetriever {
-    inner: arc_swap::ArcSwap<RetrieverInner>,
+    indexes: Arc<LexicalIndexes>,
+    readers: RwLock<HashMap<brain_core::NamespaceId, Arc<NamespaceReaders>>>,
+    clock: AtomicU64,
 }
 
 impl TantivyLexicalRetriever {
-    pub fn new(shard: Arc<TantivyShard>) -> Result<Self, LexicalError> {
-        Ok(Self {
-            inner: arc_swap::ArcSwap::from_pointee(RetrieverInner::build(shard)?),
-        })
+    #[must_use]
+    pub fn new(indexes: Arc<LexicalIndexes>) -> Self {
+        Self {
+            indexes,
+            readers: RwLock::new(HashMap::new()),
+            clock: AtomicU64::new(0),
+        }
     }
 
-    /// Atomically replace the open index bundle with readers opened from
-    /// `shard`. Called by the shard's hot-rebuild dance after the on-disk
-    /// index directory has been rebuilt from authoritative redb and
-    /// swapped into place, and the shard reopened. The new readers are
-    /// fully built *before* the publish, so a build failure leaves the
-    /// prior bundle serving untouched and the swap is all-or-nothing:
-    /// `retrieve` calls straddling this point see either the old complete
-    /// index or the new complete index, never a partial view.
-    pub fn swap_shard(&self, shard: Arc<TantivyShard>) -> Result<(), LexicalError> {
-        let next = RetrieverInner::build(shard)?;
-        self.inner.store(Arc::new(next));
-        Ok(())
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn readers_for(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<Arc<NamespaceReaders>, LexicalError> {
+        let lexical = self
+            .indexes
+            .get(namespace)
+            .map_err(|e| LexicalError::Internal(e.to_string()))?;
+        {
+            let readers = self
+                .readers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = readers.get(&namespace) {
+                if Arc::ptr_eq(&entry.lexical, &lexical) {
+                    entry.last_used.store(self.tick(), Ordering::Relaxed);
+                    return Ok(Arc::clone(entry));
+                }
+            }
+        }
+        let fresh = Arc::new(NamespaceReaders::build(lexical, self.tick())?);
+        let mut readers = self
+            .readers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        readers.insert(namespace, Arc::clone(&fresh));
+        while readers.len() > self.indexes.resident_cap() {
+            let evict = readers
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+                .map(|(namespace, _)| *namespace)
+                .expect("readers is non-empty while over its cap");
+            readers.remove(&evict);
+        }
+        Ok(fresh)
     }
 }
 
 impl LexicalRetriever for TantivyLexicalRetriever {
     fn retrieve(
         &self,
+        namespace: brain_core::NamespaceId,
         query: &LexicalQuery,
         scope: LexicalScope,
         config: &LexicalRetrieverConfig,
     ) -> Result<Vec<RankedItem>, LexicalError> {
         validate_filters_for_scope(&query.filters, scope)?;
 
-        // Load the current bundle once for the whole call. A concurrent
-        // `swap_shard` publishes a new bundle without invalidating this
-        // guard, so the query runs entirely against one consistent index.
-        let inner = self.inner.load();
+        let readers = self.readers_for(namespace)?;
         let (handle, reader, reloaded_gen) = match scope {
             LexicalScope::MemoryText => (
-                &inner.shard.memory_text,
-                &inner.memory_reader,
-                &inner.memory_reloaded_gen,
+                &readers.lexical.memory_text,
+                &readers.memory_reader,
+                &readers.memory_reloaded_gen,
             ),
             LexicalScope::StatementText => (
-                &inner.shard.statements,
-                &inner.statements_reader,
-                &inner.statements_reloaded_gen,
+                &readers.lexical.statements,
+                &readers.statements_reader,
+                &readers.statements_reloaded_gen,
             ),
         };
         // Tantivy's default `ReloadPolicy::OnCommitWithDelay` may lag behind
-        // the writer's commits by up to ~50 ms, so this path used to
-        // `reload()` on every query to guarantee read-your-commits. That is
-        // pure overhead when nothing has committed since the last reload. The
-        // indexer bumps `commit_generation` after each commit; reload only
-        // when it has advanced past the generation this reader last saw, then
-        // record the new value. The cached searcher still reflects every
-        // committed write (invariant #7), without a reload per query.
+        // the writer's commits by up to ~50 ms. The indexer bumps this
+        // namespace's `commit_generation` after each commit; reload only
+        // when the generation this reader watches has advanced, then record
+        // the new value. Only this namespace's writer can cause this reader
+        // to reload, and the cached searcher reflects every committed write
+        // (invariant #7).
         let current_gen = handle.commit_generation();
         if reloaded_gen.load(Ordering::Acquire) != current_gen {
             reader
@@ -384,6 +426,26 @@ fn build_query(
             }
         }
         LexicalScope::StatementText => {
+            if !f.session_ids.is_empty() {
+                let field = schema
+                    .get_field("session")
+                    .map_err(|e| LexicalError::Internal(format!("session field: {e}")))?;
+                // `session IN [..]` = OR-group of TermQuery, wrapped as
+                // a single MUST so the BM25 scoring stays inside the
+                // requested session universe.
+                let inner: Vec<(Occur, Box<dyn tantivy::query::Query>)> = f
+                    .session_ids
+                    .iter()
+                    .map(|session| -> (Occur, Box<dyn tantivy::query::Query>) {
+                        let term = Term::from_field_u64(field, *session);
+                        (
+                            Occur::Should,
+                            Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                        )
+                    })
+                    .collect();
+                clauses.push((Occur::Must, Box::new(BooleanQuery::new(inner))));
+            }
             if let Some(kind) = f.statement_kind {
                 let field = schema
                     .get_field("kind")
@@ -556,5 +618,7 @@ fn project(
     Ok(out)
 }
 
+#[cfg(test)]
+mod selectivity;
 #[cfg(test)]
 mod tests;

@@ -1,41 +1,32 @@
 //! HNSW maintenance worker.
 //!
-//! Every 5 min, the worker:
-//!   1. Collects `IndexStats` from `SharedHnsw`.
-//!   2. Evaluates `decide_action(stats, thresholds)`.
-//!   3. On `FullRebuild`, asks the pluggable [`RebuildSource`] for a
-//!      `(MemoryId, [f32; D])` stream and rebuilds the index, folding
-//!      in the `SharedHnsw` pending buffer so no writes are lost.
-//!   4. Publishes the new epoch via `SharedHnsw::flush_with_rebuild`,
-//!      which atomically swaps main and drains pending in one step.
+//! Each cycle collects [`IndexStats`] and calls [`decide_action`]. On
+//! [`Action::FullRebuild`], [`rebuild_memory_index`] acquires a publication
+//! lease, scans the source, folds the captured pending overlay, and builds
+//! the whole shard-wide index on the blocking pool. The shard installs the
+//! result if the lease is still valid. The build does not catch up from the WAL.
+//! Per-space graph construction lives in `crate::workers::space_graph_warm`.
 //!
-//! ## v1 deviations (documented)
-//!
-//! - **No `recall_estimate`**: query-sample logging is not yet wired.
-//!   The worker stamps `recall_estimate = 1.0` so the recall-based
-//!   thresholds never fire; `decide_action` is still tested for them
-//!   via pure-function tests.
-//! - **No catch-up phase**: wants WAL replay between build-start LSN
-//!   and swap; no WAL is wired yet.
-//! - **No partial rebuild**: is an open question.
-//! - **No `ann.rebuild_max_memory_gb` cap**: server config.
-//! - **Default [`DisabledRebuildSource`]**: production deployments
-//!   inject an arena-backed source. Until then, the worker collects +
-//!   logs but doesn't rebuild.
+//! Optional cycles set `recall_estimate` to 1.0 and rebuild on the tombstone
+//! threshold. Pending-count notifications request publication independently
+//! of optional maintenance. The runtime source reads the write-time vector
+//! for every durable memory from redb.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use brain_core::MemoryId;
 use brain_embed::VECTOR_DIM;
+use brain_index::{FlushReport, HnswError, PendingPublication, SharedHnsw};
 use thiserror::Error;
-use tracing::trace;
+use tracing::{trace, Instrument};
 
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 use crate::error::WorkerError;
-use crate::worker::Worker;
+use crate::worker::{NotifiedWork, Worker};
 
 // ---------------------------------------------------------------------------
 // Stats + decision logic.
@@ -49,13 +40,12 @@ pub struct IndexStats {
     /// `tombstone_count / total_entries`, with `total_entries == 0`
     /// mapped to 0.0.
     pub tombstone_ratio: f32,
-    /// — sampled recall@K estimate. v1 always
-    /// `1.0` (no query-sample logging yet).
+    /// Sampled recall@K estimate. Nothing measures it, so the worker
+    /// always stamps `1.0` and the recall thresholds never fire.
     pub recall_estimate: f32,
 }
 
-/// — configurable thresholds for the decision
-/// function.
+/// Configurable thresholds for the rebuild decision.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RebuildThresholds {
     pub tombstone_full_rebuild: f32,
@@ -104,38 +94,292 @@ pub fn decide_action(stats: IndexStats, t: RebuildThresholds) -> Action {
 
 #[derive(Debug, Error)]
 pub enum RebuildSourceError {
-    /// v1 default. No arena → no per-id vector lookup → no rebuild.
+    /// The source cannot supply vectors by id, so no rebuild is
+    /// possible. What [`DisabledRebuildSource`] always returns.
     #[error("rebuild source disabled")]
     Disabled,
     #[error("rebuild source failed: {0}")]
     Failed(String),
 }
 
-/// Future returned by [`RebuildSource::snapshot_vectors`].
-///
-/// `!Send` because real adapters (`ArenaRebuildSource`) hold
-/// `Rc<RefCell<ArenaFile>>` and run on the per-shard Glommio executor.
-pub type SnapshotFuture<'a, const D: usize> =
-    Pin<Box<dyn Future<Output = Result<Vec<(MemoryId, [f32; D])>, RebuildSourceError>> + 'a>>;
-
-/// Produces a snapshot of active `(MemoryId, vector)` pairs to feed
-/// into `HnswIndex::rebuild`. Production deployments inject an
-/// arena-backed impl. Same `Pin<Box<Future>>` pattern as
-/// the `Summarizer` trait — no `async-trait` dep.
-///
-/// The trait is `!Send + !Sync`: the per-shard
-/// `WorkerScheduler` runs on Glommio (`!Send` futures), so the trait
-/// only needs `'static` for `Arc<dyn …>` storage in the worker.
-pub trait RebuildSource<const D: usize>: 'static {
-    fn snapshot_vectors(&self) -> SnapshotFuture<'_, D>;
+/// One scan of the durable active memory set.
+pub struct RebuildScan<const D: usize> {
+    vectors: Vec<(MemoryId, [f32; D])>,
+    carry_forward: std::collections::HashSet<MemoryId>,
+    unreadable_rows: usize,
 }
 
-/// Default no-op source. Always returns `Disabled`.
+impl<const D: usize> RebuildScan<D> {
+    /// Create a scan with readable vectors and no read failures.
+    pub fn new(vectors: Vec<(MemoryId, [f32; D])>) -> Self {
+        Self {
+            vectors,
+            carry_forward: std::collections::HashSet::new(),
+            unreadable_rows: 0,
+        }
+    }
+
+    /// Record a readable vector from a live row.
+    pub fn push_vector(&mut self, id: MemoryId, vector: [f32; D]) {
+        self.vectors.push((id, vector));
+    }
+
+    /// Count one authoritative live row whose vector read failed.
+    /// Supply its ID when the existing graph vector may be reused.
+    pub fn record_unreadable(&mut self, carry_forward: Option<MemoryId>) {
+        self.unreadable_rows += 1;
+        self.carry_forward.extend(carry_forward);
+    }
+
+    pub fn unreadable_rows(&self) -> usize {
+        self.unreadable_rows
+    }
+
+    /// Split the readable vectors from the disjoint set eligible for carry-forward.
+    pub fn into_vectors_and_carry_forward(
+        self,
+    ) -> (
+        Vec<(MemoryId, [f32; D])>,
+        std::collections::HashSet<MemoryId>,
+    ) {
+        (self.vectors, self.carry_forward)
+    }
+}
+
+/// Supplies one result per authoritative live row to a blocking rebuild job.
+pub trait RebuildSource<const D: usize>: Send + Sync + 'static {
+    fn snapshot_vectors(&self) -> Result<RebuildScan<D>, RebuildSourceError>;
+}
+
+/// A source that disables rebuilding.
 pub struct DisabledRebuildSource;
 
 impl<const D: usize> RebuildSource<D> for DisabledRebuildSource {
-    fn snapshot_vectors(&self) -> SnapshotFuture<'_, D> {
-        Box::pin(async { Err(RebuildSourceError::Disabled) })
+    fn snapshot_vectors(&self) -> Result<RebuildScan<D>, RebuildSourceError> {
+        Err(RebuildSourceError::Disabled)
+    }
+}
+
+/// The result of a rebuild attempt that encountered no error.
+pub enum RebuildOutcome {
+    /// The graph was installed after scanning the durable active set.
+    Published {
+        report: FlushReport,
+        unreadable_rows: usize,
+    },
+    /// A publication is active or the retired epoch is still pinned.
+    Busy,
+    /// The index changed during the build and the graph was discarded.
+    Stale,
+}
+
+/// A failure to read the source, build the graph, or receive the job result.
+#[derive(Debug, Error)]
+pub enum RebuildError {
+    #[error("rebuild source: {0}")]
+    Source(#[from] RebuildSourceError),
+    #[error("rebuild graph: {0}")]
+    Build(#[from] HnswError),
+    #[error("rebuild job ended without a result")]
+    JobEnded,
+}
+
+enum RebuildSummary {
+    Published {
+        report: FlushReport,
+        unreadable_rows: usize,
+        build: brain_index::rebuild::RebuildReport,
+    },
+    Busy,
+    Stale {
+        unreadable_rows: usize,
+    },
+    Disabled,
+    Failed {
+        error: RebuildError,
+        unreadable_rows: Option<usize>,
+    },
+}
+
+impl RebuildSummary {
+    fn log(&self, started: Instant) {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match self {
+            Self::Published {
+                report,
+                unreadable_rows,
+                build,
+            } => {
+                macro_rules! emit_publication {
+                    ($level:expr) => {
+                        tracing::event!(
+                            $level,
+                            new_epoch = report.new_epoch,
+                            entries_flushed = report.entries_flushed,
+                            graph_len = report.main_len_after,
+                            build_insertions = build.memories_inserted,
+                            build_ms = build.duration.as_millis() as u64,
+                            elapsed_ms,
+                            unreadable_rows,
+                            outcome = "published",
+                            "memory HNSW publication complete"
+                        );
+                    };
+                }
+                if *unreadable_rows > 0 {
+                    emit_publication!(tracing::Level::WARN);
+                } else {
+                    emit_publication!(tracing::Level::DEBUG);
+                }
+            }
+            Self::Busy => {
+                tracing::debug!(outcome = "busy", elapsed_ms, "memory HNSW rebuild complete");
+            }
+            Self::Stale { unreadable_rows } => {
+                macro_rules! emit_stale {
+                    ($level:expr) => {
+                        tracing::event!(
+                            $level,
+                            outcome = "stale",
+                            elapsed_ms,
+                            unreadable_rows,
+                            "memory HNSW rebuild complete"
+                        );
+                    };
+                }
+                if *unreadable_rows > 0 {
+                    emit_stale!(tracing::Level::WARN);
+                } else {
+                    emit_stale!(tracing::Level::DEBUG);
+                }
+            }
+            Self::Disabled => {
+                tracing::debug!(
+                    outcome = "disabled",
+                    elapsed_ms,
+                    "memory HNSW rebuild complete"
+                );
+            }
+            Self::Failed {
+                error,
+                unreadable_rows,
+            } => {
+                tracing::warn!(
+                    outcome = "failed",
+                    elapsed_ms,
+                    unreadable_rows,
+                    error = %error,
+                    "memory HNSW rebuild complete"
+                );
+            }
+        }
+    }
+
+    fn finish(self, started: Instant) -> Result<RebuildOutcome, RebuildError> {
+        self.log(started);
+        match self {
+            Self::Published {
+                report,
+                unreadable_rows,
+                ..
+            } => Ok(RebuildOutcome::Published {
+                report,
+                unreadable_rows,
+            }),
+            Self::Busy => Ok(RebuildOutcome::Busy),
+            Self::Stale { .. } => Ok(RebuildOutcome::Stale),
+            Self::Disabled => Err(RebuildSourceError::Disabled.into()),
+            Self::Failed { error, .. } => Err(error),
+        }
+    }
+}
+
+/// Capture one publication lease before enumerating the durable source.
+/// Once started, publication completes even if the caller stops waiting.
+pub async fn rebuild_memory_index(
+    index: &SharedHnsw,
+    source: Arc<dyn RebuildSource<VECTOR_DIM>>,
+) -> Result<RebuildOutcome, RebuildError> {
+    let started = Instant::now();
+    let Some(lease) = index.try_begin_publication() else {
+        return RebuildSummary::Busy.finish(started);
+    };
+    rebuild_with_lease(index, source, lease, started).await
+}
+
+async fn rebuild_with_lease(
+    index: &SharedHnsw,
+    source: Arc<dyn RebuildSource<VECTOR_DIM>>,
+    lease: PendingPublication,
+    started: Instant,
+) -> Result<RebuildOutcome, RebuildError> {
+    let params = index.params();
+    let index = index.clone();
+    let (tx, rx) = flume::bounded(1);
+    glommio::spawn_local(
+        async move {
+            let build_index = index.clone();
+            let span = tracing::Span::current();
+            let built = glommio::executor()
+                .spawn_blocking(move || {
+                    let _entered = span.enter();
+                    if !build_index.reclaim_retired_epoch() {
+                        return Ok(None);
+                    }
+                    let scan = source.snapshot_vectors().map_err(|error| match error {
+                        RebuildSourceError::Disabled => RebuildSummary::Disabled,
+                        error => RebuildSummary::Failed {
+                            error: error.into(),
+                            unreadable_rows: None,
+                        },
+                    })?;
+                    let unreadable_rows = scan.unreadable_rows();
+                    let (mut vectors, carry_forward) = scan.into_vectors_and_carry_forward();
+                    lease.fold_unreadable_and_pending_into(&carry_forward, &mut vectors);
+                    let (graph, build) = brain_index::rebuild::rebuild_impl(params, vectors)
+                        .map_err(|error| RebuildSummary::Failed {
+                            error: error.into(),
+                            unreadable_rows: Some(unreadable_rows),
+                        })?;
+                    Ok(Some((lease.prepare(graph), unreadable_rows, build)))
+                })
+                .await;
+            let summary = match built {
+                Ok(Some((prepared, unreadable_rows, build))) => match prepared.publish() {
+                    Ok(report) => {
+                        let span = tracing::Span::current();
+                        glommio::executor()
+                            .spawn_blocking(move || span.in_scope(|| index.reclaim_retired_epoch()))
+                            .await;
+                        RebuildSummary::Published {
+                            report,
+                            unreadable_rows,
+                            build,
+                        }
+                    }
+                    Err(stale) => {
+                        let span = tracing::Span::current();
+                        glommio::executor()
+                            .spawn_blocking(move || span.in_scope(|| drop(stale)))
+                            .await;
+                        RebuildSummary::Stale { unreadable_rows }
+                    }
+                },
+                Ok(None) => RebuildSummary::Busy,
+                Err(summary) => summary,
+            };
+            let _ = tx.send_async(summary.finish(started)).await;
+        }
+        .in_current_span(),
+    )
+    .detach();
+    match rx.recv_async().await {
+        Ok(result) => result,
+        Err(_) => RebuildSummary::Failed {
+            error: RebuildError::JobEnded,
+            unreadable_rows: None,
+        }
+        .finish(started),
     }
 }
 
@@ -147,6 +391,7 @@ pub struct HnswMaintenanceWorker {
     config: WorkerConfig,
     thresholds: RebuildThresholds,
     rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>>,
+    pending_count: Option<flume::Receiver<()>>,
 }
 
 impl HnswMaintenanceWorker {
@@ -156,6 +401,7 @@ impl HnswMaintenanceWorker {
             config: WorkerConfig::defaults_for(WorkerKind::HnswMaintenance),
             thresholds: RebuildThresholds::default(),
             rebuild_source,
+            pending_count: None,
         }
     }
 
@@ -170,6 +416,12 @@ impl HnswMaintenanceWorker {
         self.thresholds = t;
         self
     }
+
+    #[must_use]
+    pub fn with_pending_count(mut self, index: &SharedHnsw) -> Self {
+        self.pending_count = Some(index.pending_count_receiver());
+        self
+    }
 }
 
 impl Worker for HnswMaintenanceWorker {
@@ -182,15 +434,43 @@ impl Worker for HnswMaintenanceWorker {
     fn config(&self) -> WorkerConfig {
         self.config.clone()
     }
+    fn work_notification(&self) -> Option<flume::Receiver<()>> {
+        self.pending_count.clone()
+    }
+    fn run_notified_work<'a>(
+        &'a self,
+        ctx: &'a WorkerContext,
+    ) -> Pin<Box<dyn Future<Output = Result<NotifiedWork, WorkerError>> + 'a>> {
+        Box::pin(async move {
+            if ctx.is_shutdown() {
+                return Ok(NotifiedWork::Complete(0));
+            }
+            let index = &ctx.ops.executor.index;
+            let started = Instant::now();
+            let lease = match index.try_begin_count_publication() {
+                Ok(Some(lease)) => lease,
+                Ok(None) => return Ok(NotifiedWork::Complete(0)),
+                Err(_) => {
+                    RebuildSummary::Busy.log(started);
+                    return Ok(NotifiedWork::Retry);
+                }
+            };
+            match rebuild_with_lease(index, self.rebuild_source.clone(), lease, started).await {
+                Ok(RebuildOutcome::Published { .. }) => Ok(NotifiedWork::Complete(1)),
+                Ok(RebuildOutcome::Busy | RebuildOutcome::Stale) => Ok(NotifiedWork::Retry),
+                Err(error) => Err(WorkerError::Ops(error.to_string())),
+            }
+        })
+    }
     fn run_cycle<'a>(
         &'a self,
         ctx: &'a WorkerContext,
     ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + 'a>> {
-        Box::pin(do_maintenance_cycle(self, ctx))
+        Box::pin(do_rebuild_cycle(self, ctx))
     }
 }
 
-async fn do_maintenance_cycle(
+async fn do_rebuild_cycle(
     worker: &HnswMaintenanceWorker,
     ctx: &WorkerContext,
 ) -> Result<usize, WorkerError> {
@@ -227,58 +507,11 @@ async fn do_maintenance_cycle(
             if ctx.is_shutdown() {
                 return Ok(0);
             }
-            match worker.rebuild_source.snapshot_vectors().await {
-                Ok(vectors) => {
-                    let params = index.params();
-                    // Fold the arena snapshot together with the pending
-                    // buffer so writes that landed after the snapshot
-                    // started are preserved in the new epoch. The
-                    // flush_with_rebuild call atomically publishes the
-                    // new main and drains pending.
-                    let flush = index
-                        .flush_with_rebuild(move |pending_snapshot| {
-                            let mut combined: Vec<(MemoryId, [f32; VECTOR_DIM])> = vectors;
-                            // Deduplicate against the arena snapshot:
-                            // pending entries shadow arena entries for
-                            // the same id (latest vector wins).
-                            let arena_ids: std::collections::HashSet<MemoryId> =
-                                combined.iter().map(|(id, _)| *id).collect();
-                            for entry in pending_snapshot {
-                                if entry.tombstoned {
-                                    continue;
-                                }
-                                if arena_ids.contains(&entry.memory_id) {
-                                    if let Some(slot) =
-                                        combined.iter_mut().find(|(id, _)| *id == entry.memory_id)
-                                    {
-                                        slot.1 = entry.vector;
-                                    }
-                                } else {
-                                    combined.push((entry.memory_id, entry.vector));
-                                }
-                            }
-                            let (idx, _) = brain_index::rebuild::rebuild_impl(params, combined)?;
-                            Ok(idx)
-                        })
-                        .map_err(|e| WorkerError::Ops(format!("rebuild: {e:?}")))?;
-                    trace!(
-                        ?stats,
-                        new_epoch = flush.new_epoch,
-                        entries_flushed = flush.entries_flushed,
-                        "hnsw maintenance: full rebuild complete"
-                    );
-                    Ok(1)
-                }
-                Err(RebuildSourceError::Disabled) => {
-                    trace!(
-                        ?stats,
-                        "hnsw maintenance: rebuild needed but source disabled (v1)"
-                    );
-                    Ok(0)
-                }
-                Err(RebuildSourceError::Failed(e)) => {
-                    Err(WorkerError::Ops(format!("rebuild source: {e}")))
-                }
+            match rebuild_memory_index(&index, worker.rebuild_source.clone()).await {
+                Ok(RebuildOutcome::Published { .. }) => Ok(1),
+                Ok(RebuildOutcome::Busy | RebuildOutcome::Stale)
+                | Err(RebuildError::Source(RebuildSourceError::Disabled)) => Ok(0),
+                Err(error) => Err(WorkerError::Ops(error.to_string())),
             }
         }
     }

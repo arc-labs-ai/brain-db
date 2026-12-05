@@ -4,13 +4,15 @@
 //! and when its content happened. The mechanical decisions — memory
 //! `kind`, `salience`, whether the write deduplicates, and which edges
 //! get wired — are decided here, server-side, not by the client. The
-//! wire `EncodeRequest` no longer carries them.
+//! wire `EncodeRequest` does not carry them.
 //!
-//! Without `txn_id`: validate + embed + reserve id + dedup check +
+//! Without `txn_id`: validate + dedup check + embed + reserve id +
 //! build a single-phase Write (UpsertMemory) and submit.
 //! With `txn_id`: validate + embed + reserve a `MemoryId`, push to
 //! the buffer, return a preview response. Writes happen at TXN_COMMIT.
 
+use crate::clock::now_unix_nanos;
+use redb::ReadableTable;
 use std::time::{Duration, Instant};
 
 use brain_core::{MemoryId, MemoryKind, Salience, SessionId};
@@ -26,7 +28,8 @@ use brain_protocol::StageKind;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::handlers::link::downcast_writer_pub;
+use crate::handlers::schema_scope;
+use crate::handlers::writer_handle::real_writer_handle;
 use crate::txn::{BufferedEncode, BufferedReplay};
 use crate::write::{Phase, PhaseAck, Write, WriteId};
 
@@ -50,24 +53,43 @@ fn stage_kind_name(kind: StageKind) -> &'static str {
 /// work; until then every text encode files as Episodic.
 const DEFAULT_KIND: MemoryKind = MemoryKind::Episodic;
 
-/// Router-owned salience floor for an ENCODE. The client no longer
-/// supplies a hint; the write router decides it.
+/// Router-owned salience floor for an ENCODE. The client supplies no
+/// hint; the write router decides it.
 const DEFAULT_SALIENCE: f32 = 0.5;
 
 #[tracing::instrument(name = "brain.encode", skip_all)]
-/// Reject the write when this namespace has no usable LLM provider credential.
+/// Reject the write when this namespace is KNOWN to have no usable LLM
+/// provider credential.
 ///
-/// Brain cannot store a memory it will not be able to ground: HyPE and the
-/// extraction tier are mandatory, so a write admitted without a credential
-/// lands as text with no questions, no entities and no statements — it looks
-/// stored, and recall quietly gets worse, with nothing telling the caller why.
-/// Failing at the door makes that visible and actionable.
+/// Brain cannot ground a memory it has no key for: HyPE and the extraction
+/// tier both need one, so a write admitted without a credential lands as text
+/// with no questions, no entities and no statements. It looks stored, and
+/// recall quietly gets worse.
 ///
-/// **Cache-only.** The probe never performs I/O: the synchronous write path
-/// must not block on a credential broker. `None` means "unknown without I/O"
-/// and **admits** the write — a cold cache is not evidence of a missing key,
-/// and the derivation stages re-resolve properly (and retry a transient
-/// failure) when they run.
+/// ## This gate is deterministic
+///
+/// The credential store is local, so the probe is one point read and the
+/// answer is definitive: a namespace with no registered key has **every**
+/// ENCODE refused, not an unlucky fraction of them. The synchronous write
+/// path still never blocks on a network round trip, because there is no
+/// longer a remote to ask.
+///
+/// `None` is reserved for "could not find out" — a storage fault, or a
+/// sealing key that is no longer loaded — and **admits** the write, because
+/// neither is evidence that the tenant has no key. The derivation stages
+/// re-resolve and retry when they run.
+///
+/// ## What a caller sees
+///
+/// A refusal is `LlmCredentialMissing`, terminal, naming the namespace and
+/// what to do about it. That is the signal for "no key registered".
+///
+/// It is not the signal for a write that was admitted and then degraded —
+/// the `Unavailable` case, and a deployment with no credential store at all.
+/// For those, `publish_hype_completed` reports `StageOutcome::Failed` on the
+/// encode trace, which is what separates "could not run" from "this text
+/// warranted no questions". A caller diagnosing an empty graph reads the
+/// stage statuses.
 fn reject_if_no_llm_credential(ctx: &OpsContext) -> Result<(), OpError> {
     let Some(resolver) = ctx.llm_credential_resolver.as_ref() else {
         // No resolver wired (tests, credential-free deployments): admit.
@@ -78,9 +100,13 @@ fn reject_if_no_llm_credential(ctx: &OpsContext) -> Result<(), OpError> {
     // An unresolvable id falls back to the system namespace, matching how the
     // extractor worker names namespaces — the two must agree or the gate and
     // the derivation would disagree about which tenant this write belongs to.
+    // The name→id registry is shard-level and is never split per tenant, so
+    // this is the shard store deliberately: a per-namespace handle holds no
+    // registry row and would name every caller the system namespace.
     let name = ctx
         .executor
-        .metadata
+        .stores
+        .shared()
         .read_txn()
         .ok()
         .and_then(|rtxn| {
@@ -124,12 +150,13 @@ pub async fn handle_encode(
     let mut stage_rx = trace_enabled.then(|| ctx.events.receiver());
 
     // 1. Input validation via the existing planner check. The plan now
-    // reports the router's policy kind/salience (the client no longer
-    // supplies them); we read them straight off the constants for
+    // reports the router's policy kind/salience (the client supplies
+    // neither); we read them straight off the constants for
     // clarity and use the plan only as the validation gate.
     let t_validate = trace_enabled.then(Instant::now);
     let _plan = plan_encode_inner(&req, &ctx.planner_ctx)?;
     reject_if_no_llm_credential(ctx)?;
+    crate::handlers::embed_credential::reject_if_no_embed_credential(ctx)?;
     if let Some(start) = t_validate {
         trace_stages.push(EncodeTraceStage {
             name: "validate".into(),
@@ -147,7 +174,7 @@ pub async fn handle_encode(
     // behind submit() — by then we've already burned embedding work
     // and a slot reservation. Peek it up-front so a replay is free.
     // A mismatched request hash on the same WriteId is a Conflict.
-    let real_writer = downcast_writer_pub(ctx)?;
+    let real_writer = real_writer_handle(ctx)?;
     let write_id = WriteId::from_request(
         brain_core::RequestId::from(req.request_id),
         ctx.executor.caller_space,
@@ -169,12 +196,53 @@ pub async fn handle_encode(
         crate::writer::submit::CacheLookup::Miss => {}
     }
 
-    // 2. Embed text → vector.
+    // 2. Content dedup is on by default; the client can opt out per request
+    // (`allow_duplicates`) to force a distinct memory for byte-identical text.
+    let content_hash = *blake3::hash(req.text.as_bytes()).as_bytes();
+    let deduplicate = !req.allow_duplicates;
+
+    // 3. Dedup check — default policy is content dedup, scoped to
+    // (space, subject) as §4c r1 scopes it. On hit, return the existing
+    // memory id without embedding or submitting a Write. The hit path
+    // writes nothing: a re-assertion by the same writer refreshes no
+    // recency, which is what stops re-submitting old text manufacturing a
+    // recency boost (§12).
+    if deduplicate {
+        if let Some(existing) = lookup_fingerprint(ctx, content_hash, ctx.memory_subject()?)? {
+            return Ok(EncodeResponse {
+                memory_id: existing.raw(),
+                was_deduplicated: true,
+                salience,
+                auto_edges_added: 0,
+                lsn: 0,
+                space_id: ctx.executor.caller_space.into(),
+                session_id: req.session_id,
+                kind: kind.into(),
+                created_at_unix_nanos: 0,
+                edges_out_count: 0,
+                embedding_model_fp,
+                // Dedup hit — no fresh write, so no background stages
+                // were queued. The client has nothing to wait for.
+                pending_stages: Vec::new(),
+                has_active_schema: schema_scope::has_active_schema(ctx),
+                trace: None,
+            });
+        }
+    }
+
+    // 4. Embed text → vector. This runs only for writes that survived the
+    // content-dedup check, because the duplicate path has no vector to store.
+    // The shard's batch window carries this text through the model alongside
+    // whatever other writes are waiting on the same shard, so a loaded shard
+    // spends one forward pass on many rows instead of one pass each.
     let t_embed = trace_enabled.then(Instant::now);
-    let vector = ctx
-        .executor
-        .embedder
-        .embed(&req.text)
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    let vector = crate::embedding::embed_batched_reactor_safe(&embedder, &req.text)
+        .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::EmbedFailed(e)))?;
     // Captured before `vector`/`req.text` are moved into the write phase, so
     // the persist stage's record artifact can report the stored dimensions.
@@ -195,44 +263,13 @@ pub async fn handle_encode(
             }),
         });
     }
-    let content_hash = *blake3::hash(req.text.as_bytes()).as_bytes();
 
-    // Content dedup is on by default; the client can opt out per request
-    // (`allow_duplicates`) to force a distinct memory for byte-identical text.
-    let deduplicate = !req.allow_duplicates;
-
-    // 3. Dedup check — default policy is content dedup. Look up
-    // (space, context, content_hash). On hit, return the existing
-    // memory id without submitting a Write.
-    if deduplicate {
-        if let Some(existing) = lookup_fingerprint(ctx, content_hash, session_id)? {
-            return Ok(EncodeResponse {
-                memory_id: existing.raw(),
-                was_deduplicated: true,
-                salience,
-                auto_edges_added: 0,
-                lsn: 0,
-                space_id: ctx.executor.caller_space.into(),
-                session_id: req.session_id,
-                kind: kind.into(),
-                created_at_unix_nanos: 0,
-                edges_out_count: 0,
-                embedding_model_fp,
-                // Dedup hit — no fresh write, so no background stages
-                // were queued. The client has nothing to wait for.
-                pending_stages: Vec::new(),
-                has_active_schema: true,
-                trace: None,
-            });
-        }
-    }
-
-    // 4. Reserve a fresh MemoryId via the writer's slot allocator.
+    // 5. Reserve a fresh MemoryId via the writer's slot allocator.
     let t_reserve = trace_enabled.then(Instant::now);
     let memory_id = ctx
         .executor
         .writer
-        .reserve_memory_id()
+        .reserve_memory_id(ctx.executor.caller_namespace)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
     if let Some(start) = t_reserve {
@@ -259,7 +296,7 @@ pub async fn handle_encode(
         "write stage: text embedded",
     );
 
-    // 5. Build the single-phase Write: UpsertMemory. ENCODE carries no
+    // 6. Build the single-phase Write: UpsertMemory. ENCODE carries no
     // client edges — auto/temporal-edge derivation is the workers' job,
     // enqueued post-commit by submit(). `req.text` is no longer read
     // after this point (the embedding ran off `&req.text` above and
@@ -267,6 +304,12 @@ pub async fn handle_encode(
     // the phase instead of cloning it — clients can ship multi-KB
     // memories and that clone showed up in hot-path allocator traces.
     let auto_edges_added: u32 = 0;
+    // §3c / §12a: both come from the credential and the path, never from the
+    // request. A self-declared tier is the first thing an attacker would set,
+    // and a self-declared subject would let one credential file its writes
+    // under an identity whose erasure it does not control.
+    let subject = ctx.memory_subject()?;
+    let tier = ctx.caller_trust_tier;
     let phases: Vec<Phase> = vec![Phase::UpsertMemory {
         id: memory_id,
         text: std::mem::take(&mut req.text),
@@ -274,6 +317,8 @@ pub async fn handle_encode(
         kind,
         salience: Salience::new(salience),
         session_id,
+        subject,
+        tier,
         created_at_unix_nanos: created_at,
         occurred_at_unix_nanos: req.occurred_at_unix_nanos,
         arena_slot: memory_id.slot(),
@@ -286,7 +331,7 @@ pub async fn handle_encode(
         deduplicate,
     }];
 
-    // 6. Submit.
+    // 7. Submit.
     let t_persist = trace_enabled.then(Instant::now);
     let write = Write::from_phases(write_id, ctx.executor.caller_space, phases)
         .with_namespace(ctx.executor.caller_namespace)
@@ -312,7 +357,7 @@ pub async fn handle_encode(
             detail: format!("lsn={}", ack.lsn_first.raw()),
             artifact: Some(EncodeStageArtifact {
                 record: Some(EncodeStageRecord {
-                    memory_id: memory_id.to_be_bytes(),
+                    memory_id: memory_id.raw(),
                     kind: kind_byte,
                     salience,
                     created_at_unix_nanos: created_at,
@@ -379,10 +424,13 @@ pub async fn handle_encode(
         // that event fires the HyPE questions are already durable
         // (`HypeGenerator::generate_for` persists before publishing), so
         // reading the bundle now sees them.
-        let bundle =
-            crate::memory_artifact::read_memory_artifact(ctx.executor.metadata.as_ref(), memory_id)
-                .ok()
-                .flatten();
+        let bundle = crate::memory_artifact::read_memory_artifact(
+            ctx.executor.tenant_store()?.as_ref(),
+            ctx.executor.caller_scope(),
+            memory_id,
+        )
+        .ok()
+        .flatten();
 
         // extractor → the derived knowledge graph.
         let graph = encode_artifacts_to_graph(&artifacts);
@@ -460,7 +508,7 @@ pub async fn handle_encode(
         edges_out_count: auto_edges_added,
         embedding_model_fp,
         pending_stages,
-        has_active_schema: true,
+        has_active_schema: schema_scope::has_active_schema(ctx),
         trace,
     })
 }
@@ -633,28 +681,40 @@ fn encode_artifacts_to_graph(artifacts: &EncodeTraceArtifacts) -> EncodeStageGra
         })
         .collect();
 
+    // Only named entities are keyed: an unnamed one has no name to be found
+    // by, and keying it under a stand-in would wire every unnamed endpoint
+    // to it.
     let id_by_name: std::collections::HashMap<&str, [u8; 16]> = artifacts
         .entities
         .iter()
-        .map(|e| (e.name.as_str(), e.id))
+        .filter_map(|e| e.name.as_deref().map(|name| (name, e.id)))
         .collect();
-    let lookup = |name: &str| id_by_name.get(name).copied();
+    let lookup = |name: Option<&str>| id_by_name.get(name?).copied();
 
     let mut seen_literals: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
     let mut edges: Vec<EncodeGraphEdge> = Vec::new();
     for s in &artifacts.statements {
-        let Some(source) = lookup(&s.subject_name) else {
+        let Some(source) = lookup(s.subject_name.as_deref()) else {
             tracing::debug!(
-                subject = %s.subject_name,
+                subject = ?s.subject_name,
                 predicate = %s.predicate,
                 "encode trace: statement subject not among this write's entities; edge skipped",
             );
             continue;
         };
-        let target = match lookup(&s.object_name) {
+        let target = match lookup(s.object_name.as_deref()) {
             Some(id) => id,
             None => {
-                let lit_id = literal_node_id(&source, &s.predicate, &s.object_name);
+                // No label means an entity object that is unnamed: there is
+                // neither a node to find nor a literal to mint.
+                let Some(label) = s.object_name.as_deref() else {
+                    tracing::debug!(
+                        predicate = %s.predicate,
+                        "encode trace: statement object is an unnamed entity; edge skipped",
+                    );
+                    continue;
+                };
+                let lit_id = literal_node_id(&source, &s.predicate, label);
                 if seen_literals.insert(lit_id) {
                     nodes.push(EncodeGraphNode {
                         id: lit_id,
@@ -676,11 +736,14 @@ fn encode_artifacts_to_graph(artifacts: &EncodeTraceArtifacts) -> EncodeStageGra
         });
     }
     for r in &artifacts.relations {
-        let (Some(source), Some(target)) = (lookup(&r.source_name), lookup(&r.target_name)) else {
+        let (Some(source), Some(target)) = (
+            lookup(r.source_name.as_deref()),
+            lookup(r.target_name.as_deref()),
+        ) else {
             tracing::debug!(
-                source = %r.source_name,
+                source = ?r.source_name,
                 predicate = %r.predicate,
-                target = %r.target_name,
+                target = ?r.target_name,
                 "encode trace: relation endpoint not among this write's entities; edge skipped",
             );
             continue;
@@ -713,13 +776,28 @@ fn build_encode_artifacts(
     was_deduplicated: bool,
     matched_memory_id: Option<MemoryId>,
 ) -> EncodeTraceArtifacts {
-    let (entities, statements, relations) = match ctx.executor.metadata.read_txn() {
-        Ok(rtxn) => {
+    // The store is held for the whole projection: the entity keys borrow
+    // from it, and a graph node's label is what a mention under a subject's
+    // key spells — there is no name column to read instead.
+    let store = ctx.executor.tenant_store();
+    let opened = store.as_ref().map_err(|e| e.to_string()).and_then(|s| {
+        let keys = s.entity_keys().map_err(|e| e.to_string())?;
+        let rtxn = s.read_txn().map_err(|e| e.to_string())?;
+        Ok((rtxn, keys))
+    });
+    let (entities, statements, relations) = match opened {
+        Ok((rtxn, keys)) => {
             let scope = brain_metadata::RowScope::new(
                 ctx.executor.caller_namespace,
                 ctx.executor.caller_space,
             );
-            match crate::handlers::recall::fetch_enrichment_for(&[memory_id], scope, None, &rtxn) {
+            match crate::handlers::graph_enrichment::fetch_enrichment_for(
+                &[memory_id],
+                scope,
+                None,
+                &rtxn,
+                keys,
+            ) {
                 Ok(mut enr) => {
                     let g = enr.pop().unwrap_or_else(|| {
                         brain_protocol::envelope::response::GraphEnrichment {
@@ -797,33 +875,68 @@ fn build_encode_artifacts(
         indexes,
         dedup: EncodeTraceDedup {
             was_deduplicated,
-            matched_memory_id: matched_memory_id.map(|m| m.to_be_bytes()),
+            matched_memory_id: matched_memory_id.map(|m| m.raw()),
         },
     }
 }
 
-/// Look up a content-hash fingerprint to deduplicate against an
-/// existing memory. Returns `Some(MemoryId)` if a
-/// row exists for `(caller_space, context, content_hash)`.
+/// Look up a dedup index entry to deduplicate against an existing memory.
+///
+/// Returns `Some(MemoryId)` when the caller's `(space, subject)` partition
+/// already holds this content under that partition's keyed digest.
+///
+/// Three outcomes, and only one of them is a miss. A partition with no MAC
+/// key has no entries, so there is nothing to collide with and `None` is the
+/// truth. A key that is present and will not open, and a storage failure
+/// reading the index, are **refusals**: an entry whose digest cannot be
+/// computed is not evidence that the text is new, and answering "no match"
+/// there would admit a duplicate write — a correctness failure, not a
+/// privacy one. What reaches the caller is coarse (**I5**); which key was
+/// missing is in the log and nowhere else.
 fn lookup_fingerprint(
     ctx: &OpsContext,
     content_hash: [u8; 32],
-    session_id: SessionId,
+    subject: Option<brain_metadata::tables::memory::MemorySubject>,
 ) -> Result<Option<MemoryId>, OpError> {
-    let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
-        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-    })?;
-    let t = rtxn
-        .open_table(brain_metadata::tables::fingerprint::FINGERPRINTS_TABLE)
-        .map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-    let key = brain_metadata::tables::fingerprint::fingerprint_key(
+    use brain_metadata::tables::fingerprint as fp;
+
+    let read_failed = |detail: &str| {
+        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(
+            detail.to_string(),
+        ))
+    };
+    let store = ctx.executor.tenant_store()?;
+    let rtxn = store.read_txn().map_err(|e| read_failed(&e.to_string()))?;
+    let subject_id = subject.map(brain_metadata::tables::memory::MemorySubject::subject);
+    let mac = match fp::dedup_mac(
+        &rtxn,
+        store.subject_keys(),
+        ctx.executor.caller_namespace.raw(),
         ctx.executor.caller_space,
-        session_id,
-        &content_hash,
+        subject_id,
+    ) {
+        Ok(Some(mac)) => mac,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            tracing::warn!(
+                target: "brain_ops::encode",
+                refusal = %e,
+                "dedup index key unreachable; refusing the write rather than admitting \
+                 a write that may be a duplicate",
+            );
+            return Err(read_failed("dedup index unavailable"));
+        }
+    };
+    let t = rtxn
+        .open_table(fp::FINGERPRINTS_TABLE)
+        .map_err(|e| read_failed(&e.to_string()))?;
+    let key = fp::fingerprint_key(
+        ctx.executor.caller_space,
+        subject_id,
+        &mac.digest(&content_hash),
     );
-    Ok(t.get(&key).ok().flatten().map(|g| g.value().memory_id()))
+    let found = t.get(&key).map_err(|e| read_failed(&e.to_string()))?;
+    Ok(found.map(|g| g.value().memory_id()))
 }
 
 /// Hash of the encode request used for idempotency conflict
@@ -856,10 +969,6 @@ fn encode_request_hash(
     crate::state::idempotency::hash_encode_request(&op)
 }
 
-fn now_unix_nanos() -> u64 {
-    crate::clock::now_unix_nanos()
-}
-
 /// Build the response for an idempotency-replay hit. The cached
 /// `WriteAck` carries the original memory_id (in phase_acks[0]) and
 /// LSN; the `created_at` field is recovered by reading the row from
@@ -890,7 +999,7 @@ fn reconstruct_encode_response(
     // are rare; the extra read is cheaper than carrying created_at on
     // every PhaseAck for this one case.
     let created_at = {
-        let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
         let t = rtxn
@@ -925,7 +1034,7 @@ fn reconstruct_encode_response(
         edges_out_count: auto_edges_added,
         embedding_model_fp,
         pending_stages,
-        has_active_schema: true,
+        has_active_schema: schema_scope::has_active_schema(ctx),
         trace: None,
     })
 }
@@ -1004,7 +1113,7 @@ async fn handle_encode_in_txn(
             // queued yet (workers fire post-commit). The COMMIT
             // ack carries the aggregated stages for the whole txn.
             pending_stages: Vec::new(),
-            has_active_schema: true,
+            has_active_schema: schema_scope::has_active_schema(ctx),
             trace: None,
         });
     }
@@ -1018,21 +1127,24 @@ async fn handle_encode_in_txn(
             buf.check_capacity_for_push()
         })?;
 
-    // 5. Embed.
-    let vector = ctx
-        .executor
-        .embedder
-        .embed(&req.text)
+    // 5. Embed, sharing a forward pass with the shard's other waiting writes.
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    let vector = crate::embedding::embed_batched_reactor_safe(&embedder, &req.text)
+        .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::EmbedFailed(e)))?;
 
     // 6. Reserve a MemoryId from the writer.
     let memory_id = ctx
         .executor
         .writer
-        .reserve_memory_id()
+        .reserve_memory_id(ctx.executor.caller_namespace)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
-    let created_at = crate::txn::now_unix_nanos_pub();
+    let created_at = now_unix_nanos();
 
     // 7. ENCODE carries no client edges — the auto/temporal-edge
     //    workers derive edges post-commit. The buffer therefore stores
@@ -1043,6 +1155,11 @@ async fn handle_encode_in_txn(
     //    the reserved id (`reserve_memory_id` consults the
     //    slot-version table) so reclaimed-then-reused slots get the
     //    bumped version, not a hardcoded 1.
+    // §3c / §12a: resolved from the credential at buffer time, so the
+    // transaction commits under the identity and tier that opened it rather
+    // than whatever is connected when COMMIT arrives.
+    let subject = ctx.memory_subject()?;
+    let tier = ctx.caller_trust_tier;
     let metadata = MemoryMetadata::new_active(
         memory_id,
         ctx.executor.caller_namespace,
@@ -1050,6 +1167,8 @@ async fn handle_encode_in_txn(
         SessionId::from(req.session_id),
         memory_id.slot(),
         memory_id.version(),
+        subject,
+        tier,
         DEFAULT_KIND,
         ctx.executor.embedder.fingerprint(),
         salience,
@@ -1073,6 +1192,8 @@ async fn handle_encode_in_txn(
         created_at_unix_nanos: created_at,
         occurred_at_unix_nanos: req.occurred_at_unix_nanos,
         space_id: ctx.executor.caller_space,
+        subject,
+        tier,
     };
 
     ctx.txn_store
@@ -1105,7 +1226,7 @@ async fn handle_encode_in_txn(
         // Workers fire post-commit; the COMMIT ack carries the
         // aggregated stages for the whole txn.
         pending_stages: Vec::new(),
-        has_active_schema: true,
+        has_active_schema: schema_scope::has_active_schema(ctx),
         trace: None,
     })
 }
@@ -1138,14 +1259,14 @@ mod tests {
         EncodeTraceArtifacts {
             entities: vec![EncodeTraceEntity {
                 id: priya_id(),
-                name: "Priya".into(),
+                name: Some("Priya".into()),
                 type_qname: "brain:person".into(),
             }],
             statements: vec![EncodeTraceStatement {
                 id: [2u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "manages".into(),
-                object_name: "the billing platform team".into(),
+                object_name: Some("the billing platform team".into()),
                 confidence: 0.9,
                 event_at_unix_nanos: None,
             }],
@@ -1163,14 +1284,14 @@ mod tests {
         let mut artifacts = literal_object_artifacts();
         artifacts.relations = vec![
             brain_protocol::envelope::response::EncodeTraceRelation {
-                source_name: "space:da6ce18abcb75e7bacc022e44956b287".into(),
+                source_name: Some("space:da6ce18abcb75e7bacc022e44956b287".into()),
                 predicate: "brain:works_at".into(),
-                target_name: "Priya".into(),
+                target_name: Some("Priya".into()),
             },
             brain_protocol::envelope::response::EncodeTraceRelation {
-                source_name: "Priya".into(),
+                source_name: Some("Priya".into()),
                 predicate: "brain:knows".into(),
-                target_name: "Priya".into(),
+                target_name: Some("Priya".into()),
             },
         ];
         let graph = encode_artifacts_to_graph(&artifacts);
@@ -1204,7 +1325,10 @@ mod tests {
             .iter()
             .find(|n| n.kind == "literal")
             .expect("a literal node must be synthesized for the literal-object statement");
-        assert_eq!(literal_node.name, "the billing platform team");
+        assert_eq!(
+            literal_node.name.as_deref(),
+            Some("the billing platform team")
+        );
         assert_eq!(literal_node.type_qname, "");
         assert_ne!(
             literal_node.id, [0u8; 16],
@@ -1326,20 +1450,20 @@ mod tests {
             entities: vec![
                 EncodeTraceEntity {
                     id: priya_id(),
-                    name: "Priya".into(),
+                    name: Some("Priya".into()),
                     type_qname: "brain:person".into(),
                 },
                 EncodeTraceEntity {
                     id: [3u8; 16],
-                    name: "Stripe".into(),
+                    name: Some("Stripe".into()),
                     type_qname: "brain:org".into(),
                 },
             ],
             statements: vec![EncodeTraceStatement {
                 id: [2u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "works_at".into(),
-                object_name: "Stripe".into(),
+                object_name: Some("Stripe".into()),
                 confidence: 0.95,
                 event_at_unix_nanos: None,
             }],

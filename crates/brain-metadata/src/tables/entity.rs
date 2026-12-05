@@ -1,12 +1,38 @@
-//! Entity family — 5 tables.
+//! Entity family — the identity row and its indexes.
 //!
-//! - [`ENTITIES_TABLE`]                — primary `EntityId → EntityMetadata`.
-//! - [`ENTITY_BY_CANONICAL_NAME_TABLE`] — exact-match resolution.
-//! - [`ENTITY_ALIASES_TABLE`]          — alias resolution (multi-value via key).
-//! - [`ENTITY_TRIGRAMS_TABLE`]         — fuzzy resolution via trigram index.
-//! - [`ENTITY_MENTIONS_TABLE`]         — reverse index (which memories mention an entity).
+//! - [`ENTITIES_TABLE`]            — primary `EntityId → EntityMetadata`.
+//! - [`ENTITY_BY_NAME_TAG_TABLE`]  — the uniqueness constraint, over the
+//!   name tag.
+//! - [`ENTITY_ALIAS_TAGS_TABLE`]   — alias resolution, also over tags.
+//! - [`ENTITY_TRIGRAMS_TABLE`]     — fuzzy resolution via trigram index.
+//! - [`ENTITY_VECTORS_TABLE`]      — durable entity vectors for the HNSW.
+//!
+//! ## An entity row is an identity row
+//!
+//! It carries its id, its type, its name tag and an optional `kb_ref` —
+//! no name, no subject, no session, no writer identity, no timestamps
+//! and no counters, because each of those would be a new plaintext
+//! identifier at space scope. Every spelling of the name lives on a
+//! per-subject entity mention
+//! ([`crate::tables::entity_mention`]), payload under that
+//! subject's data key.
+//!
+//! A canonical name is unique within `(space, entity type)`, enforced by
+//! the row store over the **name tag**: two concurrent writes creating
+//! "Acme Corp" produce one entity and one id. The single writer per
+//! space serialises them; without the constraint the serialisation only
+//! decides which duplicate is written first.
+//!
+//! ## What the trigram and vector indexes are
+//!
+//! Both are derived name structure at space scope, rebuilt from the
+//! mentions that survive. They are torn down the moment an entity has no
+//! readable mention, and rebuilt by the structural pass — the same
+//! treatment the lexical index and the graph adjacency get, and for the
+//! same reason: an index cannot be both encrypted and searchable.
 
 use crate::impl_redb_rkyv_value;
+use crate::tables::entity_mention::{NameTag, NAME_TAG_LEN, NO_NAME_TAG};
 use crate::tables::scope::RowScope;
 use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId, NamespaceId, SpaceId};
 use redb::TableDefinition;
@@ -20,53 +46,59 @@ use redb::TableDefinition;
 // space)` can physically never traverse another tenant's rows. The
 // primary `ENTITIES_TABLE` stays keyed by the (globally-unique)
 // `EntityId`; the scope lives on the row and is the discriminator that
-// makes the same NAME resolve to DISTINCT entity ids per scope.
+// makes the same NAME TAG resolve to DISTINCT entity ids per scope.
 
 // Scope-prefixed secondary-index key shapes. Factored into aliases so the
 // `(namespace, space)` prefix doesn't push the `TableDefinition` generics
 // past clippy's type-complexity threshold — and so each key reads as a
 // named shape rather than an anonymous tuple.
 
-/// `(namespace_id, space_id_bytes, entity_type_id, normalized_alias, EntityId)`.
-type AliasKey = (u32, [u8; 16], u32, &'static str, [u8; 16]);
+/// `(namespace_id, space_id_bytes, entity_type_id, name_tag, EntityId)`.
+pub type AliasTagKey = (u32, [u8; 16], u32, [u8; NAME_TAG_LEN], [u8; 16]);
 /// `(namespace_id, space_id_bytes, entity_type_id, EntityId)`.
 pub type ByTypeKey = (u32, [u8; 16], u32, [u8; 16]);
+/// `(namespace_id, space_id_bytes, entity_type_id, name_tag)`.
+pub type ByNameTagKey = (u32, [u8; 16], u32, [u8; NAME_TAG_LEN]);
 /// `(namespace_id, space_id_bytes, entity_type_id, trigram, EntityId)`.
 type TrigramKey = (u32, [u8; 16], u32, [u8; 3], [u8; 16]);
-/// `(namespace_id, space_id_bytes, EntityId, MemoryId)`.
-type MentionKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
 
 pub const ENTITIES_TABLE: TableDefinition<'static, [u8; 16], EntityMetadata> =
     TableDefinition::new("entities");
 
-/// `(namespace_id, space_id_bytes, entity_type_id, normalized_name)` →
-/// `EntityId.to_bytes()`. The leading scope makes each tenant's exact-name
-/// space private: the same canonical name under two scopes maps to two
-/// distinct entity ids.
-pub const ENTITY_BY_CANONICAL_NAME_TABLE: TableDefinition<
-    'static,
-    (u32, [u8; 16], u32, &'static str),
-    [u8; 16],
-> = TableDefinition::new("entity_by_canonical_name");
+/// `(namespace_id, space_id_bytes, entity_type_id, name_tag)` →
+/// `EntityId.to_bytes()`.
+///
+/// This single-valued index **is** the guarantee that a canonical name is
+/// unique within `(space, entity type)`. The key is a keyed digest under
+/// the space key, so it is comparable across every subject in the space
+/// and nothing derived from a subject's key is — any index key that lets
+/// one write find another's row must be computable by both, so it sits at
+/// space scope by necessity.
+///
+/// The leading scope makes each tenant's tag space private: a tag under
+/// another space's key is a different tag, and the same name under two
+/// scopes maps to two distinct entity ids.
+pub const ENTITY_BY_NAME_TAG_TABLE: TableDefinition<'static, ByNameTagKey, [u8; 16]> =
+    TableDefinition::new("entity_by_name_tag");
 
-/// `(namespace_id, space_id_bytes, entity_type_id, normalized_alias,
-/// EntityId.to_bytes())` → `()`. The trailing EntityId lets one alias map
-/// to multiple entities (ambiguity surfaces to the resolver).
-pub const ENTITY_ALIASES_TABLE: TableDefinition<'static, AliasKey, ()> =
-    TableDefinition::new("entity_aliases");
+/// `(namespace_id, space_id_bytes, entity_type_id, name_tag,
+/// EntityId.to_bytes())` → `()`.
+///
+/// Alternate spellings that normalise differently from the entity's
+/// identity key. Keyed on the tag for the same reason the identity index
+/// is, and multi-valued: one alias may name several entities, and the
+/// ambiguity surfaces to the resolver.
+pub const ENTITY_ALIAS_TAGS_TABLE: TableDefinition<'static, AliasTagKey, ()> =
+    TableDefinition::new("entity_alias_tags");
 
 /// `(namespace_id, space_id_bytes, entity_type_id, trigram,
 /// EntityId.to_bytes())` → `()`.
 ///
 /// Trigrams are fixed 3-byte windows (pg_trgm-style, byte-level),
-/// keyed as `[u8; 3]`.
+/// keyed as `[u8; 3]`. Derived from the mentions that survive, and torn
+/// down with the last readable one.
 pub const ENTITY_TRIGRAMS_TABLE: TableDefinition<'static, TrigramKey, ()> =
     TableDefinition::new("entity_trigrams");
-
-/// `(namespace_id, space_id_bytes, EntityId.to_bytes(),
-/// MemoryId.to_be_bytes())` → [`MentionMetadata`].
-pub const ENTITY_MENTIONS_TABLE: TableDefinition<'static, MentionKey, MentionMetadata> =
-    TableDefinition::new("entity_mentions");
 
 /// `(namespace_id, space_id_bytes, entity_type_id, EntityId.to_bytes())` →
 /// `()`. The by-`(scope, type)` listing index: `ENTITY_LIST` range-scans
@@ -76,29 +108,28 @@ pub const ENTITY_MENTIONS_TABLE: TableDefinition<'static, MentionKey, MentionMet
 /// row unique.
 ///
 /// Maintained on create ([`entity_put`]) and on a type change
-/// ([`entity_update`]); scope is immutable so a row never moves tenant.
+/// ([`entity_retype`]); scope is immutable so a row never moves tenant.
 /// Deliberately NOT torn down on tombstone or merge — unlike the resolver
 /// indexes — because the primary row is kept for audit/unmerge and the
 /// listing supports `include_tombstoned` / `include_merged`, which need
-/// those rows to remain discoverable.
+/// those rows to remain discoverable. It IS torn down when the row is
+/// collected, because then the id stops resolving.
 ///
 /// [`entity_put`]: crate::entity::ops::entity_put
-/// [`entity_update`]: crate::entity::ops::entity_update
+/// [`entity_retype`]: crate::entity::ops::entity_retype
 pub const ENTITY_BY_TYPE_TABLE: TableDefinition<'static, ByTypeKey, ()> =
     TableDefinition::new("entity_by_type");
 
-/// Bytes per persisted entity vector — 384 f32 components × 4 bytes
-/// each. Pinned to the BGE-small dimensionality. If/when a deployment
-/// migrates to a different model, the row's bytes are still valid for
-/// the model that wrote them; the recovery path re-embeds any row
-/// whose length doesn't match.
-pub const ENTITY_VECTOR_BYTES: usize = 384 * 4;
+/// Bytes per persisted entity vector. Each row holds exactly `VECTOR_DIM`
+/// little-endian `f32` lanes; the recovery path re-embeds any row whose
+/// length does not match that width.
+pub const ENTITY_VECTOR_BYTES: usize = brain_core::VECTOR_DIM * core::mem::size_of::<f32>();
 
-/// `EntityId.to_bytes()` → bytemuck-cast `[f32; 384]` as a fixed-size
-/// byte array. Written at entity-create alongside the HNSW insert so
-/// restart can rebuild the entity HNSW from durable vectors without
-/// re-embedding canonical names. A missing row (a pre-feature entity,
-/// or a write that landed before the vector existed) falls back to
+/// `EntityId.to_bytes()` → bytemuck-cast `[f32; VECTOR_DIM]` as a fixed-size
+/// byte array. Written when a mention gives the entity a name, so restart
+/// can rebuild the entity HNSW from durable vectors without re-embedding;
+/// removed when the entity loses its last readable mention, because a
+/// vector reconstructs its source text. A missing row falls back to
 /// re-embed at startup.
 pub const ENTITY_VECTORS_TABLE: TableDefinition<'static, [u8; 16], [u8; ENTITY_VECTOR_BYTES]> =
     TableDefinition::new("entity_vectors");
@@ -113,7 +144,7 @@ pub const ENTITY_VECTORS_TABLE: TableDefinition<'static, [u8; 16], [u8; ENTITY_V
 /// documented bits via `flags |= MASK` / `flags &= !MASK` patterns.
 pub mod flags {
     /// Bit 0: entity has been tombstoned. Secondary indexes
-    /// (`entity_by_canonical_name`, `entity_aliases`) are torn down on
+    /// (`entity_by_name_tag`, `entity_alias_tags`) are torn down on
     /// tombstone so the resolver never sees the row again. The primary
     /// row stays for audit + unmerge.
     pub const TOMBSTONED: u32 = 1 << 0;
@@ -123,33 +154,26 @@ pub mod flags {
     /// filters don't have to deref the option. Set by the merge path.
     pub const MERGED: u32 = 1 << 1;
 
-    /// Bits 2..=31 reserved.
-    pub const RESERVED_MASK: u32 = !(TOMBSTONED | MERGED);
-}
+    /// Bit 2: every subject that contributed a mention has been erased,
+    /// so no mention is recoverable and the row can never be named
+    /// again. There is no grace window: the key destruction already
+    /// happened. Set by erasure phase 1 and collected by the structural
+    /// pass, subject to nothing readable citing the row.
+    pub const ORPHANED: u32 = 1 << 2;
 
-// ---------------------------------------------------------------------------
-// Mention context discriminant.
-// ---------------------------------------------------------------------------
-
-/// `MentionMetadata::mention_context` byte values.
-pub mod mention_context {
-    /// Entity appears as the subject of a Statement.
-    pub const SUBJECT_OF: u8 = 0;
-    /// Entity appears as the object of a Statement.
-    pub const OBJECT_OF: u8 = 1;
-    /// Entity is mentioned in the memory text but not the subject /
-    /// object of any extracted Statement.
-    pub const IN_TEXT: u8 = 2;
+    /// Bits 3..=31 reserved.
+    pub const RESERVED_MASK: u32 = !(TOMBSTONED | MERGED | ORPHANED);
 }
 
 // ---------------------------------------------------------------------------
 // Value structs.
 // ---------------------------------------------------------------------------
 
-/// Primary entity record.
+/// The entity identity row.
 ///
-/// `aliases` is a typed `Vec<String>`. `attributes` remains an opaque
-/// blob until the schema DSL defines the typed `Value` union.
+/// There is no name here and no subject here. The name tag is the only
+/// name-derived field, and it is a keyed digest under the space key — not
+/// invertible, comparable across subjects, and emitted on no surface.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EntityMetadata {
     pub entity_id_bytes: [u8; 16],
@@ -160,26 +184,17 @@ pub struct EntityMetadata {
     pub namespace_id: u32,
     /// Owning space (app) — the inner half of the scope key.
     pub space_id_bytes: [u8; 16],
-    /// FIRST-MENTION provenance only: the session that first created this
-    /// entity. Entity identity is session-AGNOSTIC — the same "Priya"
-    /// appears across sessions 3 and 7 — so this is NOT the per-utterance
-    /// session (statements/relations carry that) and is NEVER overwritten
-    /// on a later mention. A GROUPING/FILTER column, never part of the
-    /// `(namespace, space)` isolation prefix. `0` is the default session.
-    /// Appended after the scope so old rkyv rows still decode (positional).
-    pub session_id: u64,
     pub entity_type_id: u32,
-    pub canonical_name: String,
-    pub normalized_name: String,
-    /// Alias list is capped at 32 by default; the cap is enforced by
-    /// the CRUD layer, not here.
-    pub aliases: Vec<String>,
-    /// rkyv-encoded `BTreeMap<String, Value>` (Value union resolves
-    /// with the schema DSL).
-    pub attributes_blob: Vec<u8>,
-    pub mention_count: u32,
-    pub created_at_unix_nanos: u64,
-    pub updated_at_unix_nanos: u64,
+    /// Keyed digest of `(entity type, normalised name)` under the space
+    /// key. The uniqueness constraint runs over this. `NO_NAME_TAG` for
+    /// a knowledge-base entity, which carries its name in the clear
+    /// because every key in the namespace reads it.
+    pub name_tag: NameTag,
+    /// Reference to an entity in the namespace knowledge base — the
+    /// canonical name for this thing in this namespace. Asserted, never
+    /// inferred. A plaintext pointer into the KB, which is why the KB
+    /// must name nothing subject-identifying.
+    pub kb_ref_bytes: Option<[u8; 16]>,
     /// `Some(_)` if this entity has been merged into another.
     pub merged_into_bytes: Option<[u8; 16]>,
     pub embedding_version: u32,
@@ -187,62 +202,24 @@ pub struct EntityMetadata {
 }
 
 impl EntityMetadata {
+    /// A live identity row for `name_tag`.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_active(
+    pub fn new_identity(
         entity_id: EntityId,
         scope: RowScope,
         entity_type_id: EntityTypeId,
-        canonical_name: String,
-        normalized_name: String,
-        created_at_unix_nanos: u64,
+        name_tag: NameTag,
     ) -> Self {
         Self {
             entity_id_bytes: entity_id.to_bytes(),
             namespace_id: scope.namespace_id,
             space_id_bytes: scope.space_id_bytes,
-            // Default first-mention session; `entity_put` stamps the real
-            // one on create and `entity_update` preserves the existing one.
-            session_id: brain_core::SessionId::DEFAULT.raw(),
             entity_type_id: entity_type_id.raw(),
-            canonical_name,
-            normalized_name,
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            mention_count: 0,
-            created_at_unix_nanos,
-            updated_at_unix_nanos: created_at_unix_nanos,
+            name_tag,
+            kb_ref_bytes: None,
             merged_into_bytes: None,
             embedding_version: 0,
             flags: 0,
-        }
-    }
-
-    /// Build a row from a brain-core [`Entity`] plus the owning scope.
-    /// Replaces the old `From<&Entity>` impl, which couldn't carry the
-    /// scope (brain-core has no namespace/space slot).
-    #[must_use]
-    pub fn from_entity(e: &Entity, scope: RowScope) -> Self {
-        Self {
-            entity_id_bytes: e.id.to_bytes(),
-            namespace_id: scope.namespace_id,
-            space_id_bytes: scope.space_id_bytes,
-            // Default first-mention session; `entity_put` stamps it on
-            // create and `entity_update` re-stamps the existing row's
-            // session so a later mention never overwrites it (the
-            // brain-core `Entity` carries no session slot).
-            session_id: brain_core::SessionId::DEFAULT.raw(),
-            entity_type_id: e.entity_type.raw(),
-            canonical_name: e.canonical_name.clone(),
-            normalized_name: e.normalized_name.clone(),
-            aliases: e.aliases.clone(),
-            attributes_blob: e.attributes.as_bytes().to_vec(),
-            mention_count: e.mention_count,
-            created_at_unix_nanos: e.created_at_unix_nanos,
-            updated_at_unix_nanos: e.updated_at_unix_nanos,
-            merged_into_bytes: e.merged_into.map(EntityId::to_bytes),
-            embedding_version: e.embedding_version,
-            flags: e.flags,
         }
     }
 
@@ -269,12 +246,6 @@ impl EntityMetadata {
         RowScope::from_bytes(self.namespace_id, self.space_id_bytes)
     }
 
-    /// First-mention session provenance (session-agnostic identity).
-    #[must_use]
-    pub fn session(&self) -> brain_core::SessionId {
-        brain_core::SessionId::from(self.session_id)
-    }
-
     #[must_use]
     pub fn entity_type(&self) -> EntityTypeId {
         EntityTypeId::from(self.entity_type_id)
@@ -285,71 +256,91 @@ impl EntityMetadata {
         self.merged_into_bytes.map(EntityId::from)
     }
 
-    /// Append an alias to this entity (no dedup or normalization;
-    /// callers should pre-normalize). The on-rename caller uses this to
-    /// move an old canonical_name into the alias list.
-    pub fn add_alias(&mut self, alias: String) {
-        self.aliases.push(alias);
+    #[must_use]
+    pub fn kb_ref(&self) -> Option<EntityId> {
+        self.kb_ref_bytes.map(EntityId::from)
     }
+
+    /// Whether this row's name tag is live. A knowledge-base entity has
+    /// none, and neither does a row whose tag has been destroyed.
+    #[must_use]
+    pub fn has_name_tag(&self) -> bool {
+        self.name_tag != NO_NAME_TAG
+    }
+
+    /// Whether every contributing subject has been erased.
+    #[must_use]
+    pub const fn is_orphaned(&self) -> bool {
+        self.flags & flags::ORPHANED != 0
+    }
+
+    #[must_use]
+    pub const fn is_tombstoned(&self) -> bool {
+        self.flags & flags::TOMBSTONED != 0
+    }
+
+    /// Project this row to a [`brain_core::Entity`] for a read.
+    ///
+    /// `name` is what the entity's **earliest surviving mention** says.
+    /// `None` renders the entity **unnamed**: `canonical_name`,
+    /// `normalized_name` and both timestamps are `None`, `aliases` is empty
+    /// and `mention_count` is `0`. That is what a read returns for an entity
+    /// whose mentions are all archived or unrecoverable, and it is why the
+    /// displayed name of an entity changes when the subject who first named
+    /// it is erased. The row itself supplies neither a spelling nor a time,
+    /// so nothing here stands in for them.
+    #[must_use]
+    pub fn render(&self, name: Option<&RenderedName>) -> Entity {
+        let (canonical_name, aliases, attributes, mention_count, created, updated) = match name {
+            Some(n) => (
+                Some(n.canonical_name.clone()),
+                n.aliases.clone(),
+                n.attributes.clone(),
+                n.mention_count,
+                Some(n.first_recorded_at_unix_nanos),
+                Some(n.last_recorded_at_unix_nanos),
+            ),
+            None => (None, Vec::new(), Vec::new(), 0, None, None),
+        };
+        Entity {
+            id: self.entity_id(),
+            entity_type: self.entity_type(),
+            normalized_name: canonical_name
+                .as_deref()
+                .map(crate::entity::ops::normalize_name),
+            canonical_name,
+            aliases,
+            attributes: EntityAttributes(attributes),
+            mention_count,
+            created_at_unix_nanos: created,
+            updated_at_unix_nanos: updated,
+            merged_into: self.merged_into(),
+            embedding_version: self.embedding_version,
+            flags: self.flags,
+        }
+    }
+}
+
+/// What an entity's surviving mentions say about its name.
+///
+/// Assembled by a read from the mentions it can open: the earliest by
+/// `recorded_at` supplies the canonical name, every other distinct
+/// spelling becomes an alias.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RenderedName {
+    /// The earliest surviving mention's spelling.
+    pub canonical_name: String,
+    /// Every other distinct spelling, earliest first.
+    pub aliases: Vec<String>,
+    /// The earliest surviving mention's attribute blob.
+    pub attributes: Vec<u8>,
+    /// How many surviving mentions were readable.
+    pub mention_count: u32,
+    pub first_recorded_at_unix_nanos: u64,
+    pub last_recorded_at_unix_nanos: u64,
 }
 
 impl_redb_rkyv_value!(EntityMetadata, "brain_metadata::EntityMetadata");
-
-// ---------------------------------------------------------------------------
-// brain-core ↔ brain-metadata boundary conversions.
-// ---------------------------------------------------------------------------
-
-// `EntityMetadata::from_entity(&Entity, RowScope)` replaces the old
-// `From<&Entity>` impl — the scope can't be reconstructed from a
-// brain-core `Entity` (it has no namespace/space slot), so it must be
-// supplied explicitly. The reverse projection drops the scope (again,
-// brain-core has nowhere to put it).
-
-impl From<&EntityMetadata> for Entity {
-    fn from(m: &EntityMetadata) -> Self {
-        Self {
-            id: m.entity_id(),
-            entity_type: m.entity_type(),
-            canonical_name: m.canonical_name.clone(),
-            normalized_name: m.normalized_name.clone(),
-            aliases: m.aliases.clone(),
-            attributes: EntityAttributes(m.attributes_blob.clone()),
-            mention_count: m.mention_count,
-            created_at_unix_nanos: m.created_at_unix_nanos,
-            updated_at_unix_nanos: m.updated_at_unix_nanos,
-            merged_into: m.merged_into(),
-            embedding_version: m.embedding_version,
-            flags: m.flags,
-        }
-    }
-}
-
-/// Per-mention metadata: how an entity appears in a given memory.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
-pub struct MentionMetadata {
-    pub mentioned_at_unix_nanos: u64,
-    pub mention_context: u8,
-    pub confidence: f32,
-    /// Byte offset of the mention within the memory text; `0` if not tracked.
-    pub text_offset: u32,
-    /// Byte length of the mention; `0` if not tracked.
-    pub text_length: u32,
-}
-
-impl MentionMetadata {
-    #[must_use]
-    pub fn new(mentioned_at_unix_nanos: u64, context: u8, confidence: f32) -> Self {
-        Self {
-            mentioned_at_unix_nanos,
-            mention_context: context,
-            confidence,
-            text_offset: 0,
-            text_length: 0,
-        }
-    }
-}
-
-impl_redb_rkyv_value!(MentionMetadata, "brain_metadata::MentionMetadata");
 
 // ---------------------------------------------------------------------------
 // Tests.
@@ -358,167 +349,200 @@ impl_redb_rkyv_value!(MentionMetadata, "brain_metadata::MentionMetadata");
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::tables::entity_mention::{InMemoryEntityKeys, NameTagKey, KEY_LEN};
     use crate::tables::fresh_db;
-    use brain_core::MemoryId;
-    use redb::ReadableDatabase;
+    use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
     /// Fixed test scope: system namespace + a stable test space.
     fn test_scope() -> RowScope {
         RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16])
     }
 
+    fn tag(name: &str) -> NameTag {
+        InMemoryEntityKeys::new([5u8; KEY_LEN])
+            .name_tag(EntityTypeId::from(1), name)
+            .unwrap()
+    }
+
     #[test]
-    fn entities_round_trip() {
+    fn an_entity_row_carries_no_name_and_no_subject() {
+        // The whole point of the identity row: nothing on it is a
+        // spelling and nothing on it names a subject, so an erasure has
+        // no plaintext here to leave behind. Asserted over the rkyv
+        // image, because a field that round-trips is a field that is
+        // stored.
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
         let id = EntityId::new();
-        let e = EntityMetadata::new_active(
+        let row = EntityMetadata::new_identity(
             id,
             test_scope(),
             EntityTypeId::from(1),
-            "Priya Patel".into(),
-            "priya patel".into(),
-            1_700_000_000_000_000_000,
+            tag("priya patel"),
         );
-        let key = e.entity_id_bytes;
-
         let wtxn = db.begin_write().unwrap();
         {
             let mut t = wtxn.open_table(ENTITIES_TABLE).unwrap();
-            t.insert(&key, &e).unwrap();
+            t.insert(&row.entity_id_bytes, &row).unwrap();
         }
         wtxn.commit().unwrap();
 
+        // Serialize the stored row and prove no spelling is in its
+        // bytes. The tag is a digest, so the name cannot be read back
+        // out of it.
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&row).unwrap();
+        assert!(
+            !bytes.windows(5).any(|w| w == b"priya"),
+            "the stored identity row must contain no spelling of the name"
+        );
+
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(ENTITIES_TABLE).unwrap();
-        let got = t.get(&key).unwrap().unwrap().value();
-        assert_eq!(got, e);
+        let got = t.get(&id.to_bytes()).unwrap().unwrap().value();
+        assert_eq!(got, row);
         assert_eq!(got.entity_id(), id);
+        assert!(got.has_name_tag());
     }
 
     #[test]
-    fn aliases_round_trip() {
-        // aliases is a typed `Vec<String>`, not a `Vec<u8>` blob.
-        // Verify the typed field round-trips through rkyv + redb.
-        let dir = tempfile::tempdir().unwrap();
-        let db = fresh_db(&dir);
-        let id = EntityId::new();
-        let mut e = EntityMetadata::new_active(
-            id,
+    fn an_unnamed_row_renders_without_a_name() {
+        // An entity with no surviving mention is returned unnamed, not
+        // with a stale name and not as an error.
+        let row = EntityMetadata::new_identity(
+            EntityId::new(),
             test_scope(),
             EntityTypeId::from(1),
-            "Priya Patel".into(),
-            "priya patel".into(),
-            1_700_000_000_000_000_000,
+            tag("acme corp"),
         );
-        e.add_alias("priya".into());
-        e.add_alias("p. patel".into());
-        e.add_alias("priya p.".into());
-        let key = e.entity_id_bytes;
-
-        let wtxn = db.begin_write().unwrap();
-        {
-            let mut t = wtxn.open_table(ENTITIES_TABLE).unwrap();
-            t.insert(&key, &e).unwrap();
-        }
-        wtxn.commit().unwrap();
-
-        let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(ENTITIES_TABLE).unwrap();
-        let got = t.get(&key).unwrap().unwrap().value();
-        assert_eq!(got.aliases.len(), 3);
-        assert_eq!(got.aliases[0], "priya");
-        assert_eq!(got.aliases[1], "p. patel");
-        assert_eq!(got.aliases[2], "priya p.");
+        let e = row.render(None);
+        assert_eq!(e.canonical_name, None);
+        assert_eq!(e.normalized_name, None);
+        // Truthful zeros: an unnamed entity has no readable spelling.
+        assert!(e.aliases.is_empty());
+        assert_eq!(e.mention_count, 0);
+        // The identity row records no time, so neither timestamp is claimed.
+        assert_eq!(e.created_at_unix_nanos, None);
+        assert_eq!(e.updated_at_unix_nanos, None);
     }
 
     #[test]
-    fn entity_from_entity_carries_scope_and_reverse_drops_it() {
-        // `from_entity(&Entity, scope)` stamps the scope; the reverse
-        // projection preserves every brain-core field (scope is not a
-        // brain-core field, so it round-trips through the scope-carrying
-        // metadata, not the brain-core type).
-        use brain_core::{Entity, EntityAttributes};
-        let id = EntityId::new();
-        let merged_into = EntityId::new();
-        let mut e = Entity::new_active(
-            id,
+    fn an_empty_name_renders_apart_from_no_name() {
+        // A mention that spells `""` is a name, and must not read as the
+        // absence of one.
+        let row = EntityMetadata::new_identity(
+            EntityId::new(),
+            test_scope(),
             EntityTypeId::from(1),
-            "Priya Patel".into(),
-            "priya patel".into(),
-            1_700_000_000_000_000_000,
+            tag(""),
         );
-        e.aliases.push("priya".into());
-        e.aliases.push("p. patel".into());
-        e.attributes = EntityAttributes::from(vec![0xDE, 0xAD, 0xBE, 0xEF]);
-        e.mention_count = 7;
-        e.updated_at_unix_nanos = 1_700_000_000_000_000_500;
-        e.merged_into = Some(merged_into);
-        e.embedding_version = 3;
-        e.flags = 0b0001;
-
-        let scope = test_scope();
-        let m = EntityMetadata::from_entity(&e, scope);
-        assert_eq!(m.scope(), scope);
-        let back: Entity = (&m).into();
-        assert_eq!(back, e);
+        let empty = RenderedName {
+            canonical_name: String::new(),
+            aliases: Vec::new(),
+            attributes: Vec::new(),
+            mention_count: 1,
+            first_recorded_at_unix_nanos: 100,
+            last_recorded_at_unix_nanos: 100,
+        };
+        let named_empty = row.render(Some(&empty));
+        let unnamed = row.render(None);
+        assert_eq!(named_empty.canonical_name.as_deref(), Some(""));
+        assert_eq!(named_empty.created_at_unix_nanos, Some(100));
+        assert_ne!(named_empty.canonical_name, unnamed.canonical_name);
+        assert_ne!(
+            named_empty.created_at_unix_nanos,
+            unnamed.created_at_unix_nanos
+        );
     }
 
     #[test]
-    fn canonical_name_index_round_trip() {
+    fn a_named_row_renders_the_earliest_surviving_mention() {
+        let row = EntityMetadata::new_identity(
+            EntityId::new(),
+            test_scope(),
+            EntityTypeId::from(1),
+            tag("acme corp"),
+        );
+        let name = RenderedName {
+            canonical_name: "Acme Corp".into(),
+            aliases: vec!["ACME".into()],
+            attributes: vec![1, 2],
+            mention_count: 2,
+            first_recorded_at_unix_nanos: 100,
+            last_recorded_at_unix_nanos: 200,
+        };
+        let e = row.render(Some(&name));
+        assert_eq!(e.canonical_name.as_deref(), Some("Acme Corp"));
+        assert_eq!(e.normalized_name.as_deref(), Some("acme corp"));
+        assert_eq!(e.aliases, vec!["ACME".to_string()]);
+        assert_eq!(e.attributes.as_bytes(), &[1, 2]);
+        assert_eq!(e.mention_count, 2);
+        assert_eq!(e.created_at_unix_nanos, Some(100));
+        assert_eq!(e.updated_at_unix_nanos, Some(200));
+    }
+
+    #[test]
+    fn name_tag_index_is_single_valued_per_scope_and_type() {
+        // One tag, one id: this index row IS the §6b constraint, so a
+        // second insert at the same key must displace rather than
+        // coexist. The CRUD layer refuses before it gets here; this is
+        // the store-level property it relies on.
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
-        let id = EntityId::new();
+        let first = EntityId::new();
+        let second = EntityId::new();
         let s = test_scope();
-        let key = (s.namespace_id, s.space_id_bytes, 1u32, "priya patel");
+        let key = (s.namespace_id, s.space_id_bytes, 1u32, tag("priya patel"));
 
         let wtxn = db.begin_write().unwrap();
         {
-            let mut t = wtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE).unwrap();
-            t.insert(&key, &id.to_bytes()).unwrap();
+            let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE).unwrap();
+            t.insert(&key, &first.to_bytes()).unwrap();
+            t.insert(&key, &second.to_bytes()).unwrap();
         }
         wtxn.commit().unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE).unwrap();
-        let got = t.get(&key).unwrap().unwrap().value();
-        assert_eq!(EntityId::from(got), id);
+        let t = rtxn.open_table(ENTITY_BY_NAME_TAG_TABLE).unwrap();
+        assert_eq!(t.len().unwrap(), 1);
+        assert_eq!(
+            EntityId::from(t.get(&key).unwrap().unwrap().value()),
+            second
+        );
     }
 
     #[test]
-    fn aliases_index_inserts_and_iterates() {
+    fn alias_tag_index_is_multi_valued() {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
         let id_a = EntityId::new();
         let id_b = EntityId::new();
-        let alias = "p patel";
-        let entity_type = 1u32;
         let s = test_scope();
+        let t_alias = tag("p patel");
         let k_a = (
             s.namespace_id,
             s.space_id_bytes,
-            entity_type,
-            alias,
+            1u32,
+            t_alias,
             id_a.to_bytes(),
         );
         let k_b = (
             s.namespace_id,
             s.space_id_bytes,
-            entity_type,
-            alias,
+            1u32,
+            t_alias,
             id_b.to_bytes(),
         );
 
         let wtxn = db.begin_write().unwrap();
         {
-            let mut t = wtxn.open_table(ENTITY_ALIASES_TABLE).unwrap();
+            let mut t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE).unwrap();
             t.insert(&k_a, &()).unwrap();
             t.insert(&k_b, &()).unwrap();
         }
         wtxn.commit().unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(ENTITY_ALIASES_TABLE).unwrap();
+        let t = rtxn.open_table(ENTITY_ALIAS_TAGS_TABLE).unwrap();
         assert!(t.get(&k_a).unwrap().is_some());
         assert!(t.get(&k_b).unwrap().is_some());
     }
@@ -548,33 +572,5 @@ mod tests {
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(ENTITY_TRIGRAMS_TABLE).unwrap();
         assert!(t.get(&key).unwrap().is_some());
-    }
-
-    #[test]
-    fn mentions_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = fresh_db(&dir);
-        let id = EntityId::new();
-        let memory = MemoryId::pack(1, 100, 1);
-        let s = test_scope();
-        let m = MentionMetadata::new(1_700_000_000_000_000_000, mention_context::SUBJECT_OF, 0.95);
-        let key = (
-            s.namespace_id,
-            s.space_id_bytes,
-            id.to_bytes(),
-            memory.to_be_bytes(),
-        );
-
-        let wtxn = db.begin_write().unwrap();
-        {
-            let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
-            t.insert(&key, &m).unwrap();
-        }
-        wtxn.commit().unwrap();
-
-        let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
-        let got = t.get(&key).unwrap().unwrap().value();
-        assert_eq!(got, m);
     }
 }

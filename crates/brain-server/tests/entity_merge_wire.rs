@@ -22,33 +22,7 @@ use brain_protocol::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
@@ -148,6 +122,18 @@ async fn round_trip(
     (resp_opcode, body)
 }
 
+/// Create a person named `name`, then give it each of `aliases`.
+///
+/// **One spelling per write.** Every spelling of an entity's name is a
+/// mention of its own, sealed under the writing subject's data key, so a
+/// create carries exactly one and a list of alternates alongside it is
+/// refused rather than dropped. Each alias is therefore its own
+/// `ENTITY_UPDATE`: a spelling that normalises away from the identity tag
+/// becomes an alias tag, and because a read renders the earliest surviving
+/// mention, `name` stays the canonical one.
+///
+/// `stream_id` is the first of up to `1 + aliases.len()` consecutive odd
+/// stream ids this uses, so callers space their ids accordingly.
 async fn create_person(
     client: &mut TcpStream,
     stream_id: u32,
@@ -160,7 +146,7 @@ async fn create_person(
         RequestBody::EntityCreate(EntityCreateRequest {
             entity_type_id: PERSON_TYPE_ID,
             canonical_name: name.into(),
-            aliases,
+            aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
@@ -168,10 +154,31 @@ async fn create_person(
         }),
     )
     .await;
-    match body {
+    let entity_id = match body {
         ResponseBody::EntityCreate(r) => r.entity_id,
         other => panic!("expected EntityCreate, got {other:?}"),
+    };
+    for (i, alias) in aliases.into_iter().enumerate() {
+        let (op, body) = round_trip(
+            client,
+            stream_id + 1000 + i as u32,
+            RequestBody::EntityUpdate(brain_protocol::EntityUpdateRequest {
+                entity_id,
+                canonical_name: alias.clone(),
+                aliases: vec![],
+                attributes_blob: Vec::new(),
+                request_id: *uuid::Uuid::now_v7().as_bytes(),
+                act_as: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            op,
+            Opcode::EntityUpdateResp.as_u16(),
+            "recording the alias {alias:?} as its own mention: {body:?}"
+        );
     }
+    entity_id
 }
 
 // ---------------------------------------------------------------------------
@@ -199,6 +206,7 @@ async fn merge_and_unmerge_round_trip() {
             confidence: 0.92,
             reason: "duplicate found".into(),
             request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
         }),
     )
     .await;
@@ -230,7 +238,8 @@ async fn merge_and_unmerge_round_trip() {
             // not the raw merged row. So we observe Alice — whose own
             // merged_into is empty and which now carries the folded alias.
             assert_eq!(
-                r.entity.canonical_name, "Alice",
+                r.entity.canonical_name.as_deref(),
+                Some("Alice"),
                 "entity_get(merged) redirects to the survivor"
             );
             assert_eq!(
@@ -253,7 +262,20 @@ async fn merge_and_unmerge_round_trip() {
         other => panic!("expected EntityGet, got {other:?}"),
     }
 
-    // GET Alice: gained Alyss's name + alias.
+    // GET Alice directly: the survivor's row gained nothing.
+    //
+    // A merge is a redirect, not a rewrite: names live on mentions sealed
+    // under the writing subject's data key, so the merge copies none of them
+    // and the merged row keeps its own where they are. The merged spellings
+    // are therefore reachable **through the merged id**, which is what the
+    // block above asserted, and a direct read of the survivor renders its own
+    // mentions alone — which is this block.
+    //
+    // That is narrower than `entity::merge`'s module doc, which says a read
+    // of the survivor unions the merged entity's mentions in. Only the
+    // redirect path does. Pinned here as the behaviour rather than the claim,
+    // because a caller holding the survivor's id is the common case and it
+    // does not see the merged names.
     let (_, body) = round_trip(
         &mut client,
         9,
@@ -265,14 +287,10 @@ async fn merge_and_unmerge_round_trip() {
     .await;
     match body {
         ResponseBody::EntityGet(r) => {
+            assert_eq!(r.entity.canonical_name.as_deref(), Some("Alice"));
             assert!(
-                r.entity.aliases.contains(&"Alyss".into()),
-                "Alice gained Alyss's canonical_name as alias: {:?}",
-                r.entity.aliases
-            );
-            assert!(
-                r.entity.aliases.contains(&"AL".into()),
-                "Alice gained AL alias: {:?}",
+                !r.entity.aliases.contains(&"Alyss".into()),
+                "a direct read of the survivor renders its own mentions alone: {:?}",
                 r.entity.aliases
             );
             // Alice is live — a direct hit, no redirect walked.
@@ -292,6 +310,7 @@ async fn merge_and_unmerge_round_trip() {
         RequestBody::EntityUnmerge(EntityUnmergeRequest {
             merged_entity: alyss,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
         }),
     )
     .await;
@@ -371,6 +390,7 @@ async fn merge_self_returns_error() {
             confidence: 0.9,
             reason: "self-merge".into(),
             request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
         }),
     )
     .await;
@@ -402,6 +422,7 @@ async fn merge_low_confidence_returns_error() {
             confidence: 0.5, // below threshold
             reason: "low-confidence test".into(),
             request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
         }),
     )
     .await;
@@ -427,6 +448,7 @@ async fn tombstone_then_get_shows_flag() {
             entity_id: alice,
             reason: "obsolete".into(),
             request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
         }),
     )
     .await;
@@ -485,6 +507,136 @@ async fn resolve_exact_match_via_canonical_name() {
             assert_eq!(r.tier, 1);
             assert_eq!(r.resolved_entity, alice);
             assert!(r.confidence >= 0.99);
+        }
+        other => panic!("expected EntityResolve, got {other:?}"),
+    }
+
+    server.stop().await;
+}
+
+/// An alias resolves with NO type hint.
+///
+/// The no-hint path is the grounded-read default — a caller asking about
+/// "Fola" should not have to know her entity type — so it must consult
+/// aliases, not canonical names alone. Consulting canonical names only makes
+/// an alias write-only: written, returned by a read, and invisible to the one
+/// operation whose job is to turn a name into an entity, unless the caller
+/// happens to supply a type.
+#[tokio::test(flavor = "current_thread")]
+async fn resolve_alias_without_a_type_hint() {
+    let server = start(1).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+
+    let fola = create_person(&mut client, 1, "Folake Adebayo", vec!["Fola".into()]).await;
+
+    let (_, body) = round_trip(
+        &mut client,
+        3,
+        RequestBody::EntityResolve(EntityResolveRequest {
+            candidate_name: "Fola".into(),
+            resolution_context: String::new(),
+            entity_type_hint: 0,
+            allow_create: false,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    match body {
+        ResponseBody::EntityResolve(r) => {
+            assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved);
+            assert_eq!(
+                r.tier, 1,
+                "an alias is an exact match, same tier as canonical"
+            );
+            assert_eq!(r.resolved_entity, fola);
+        }
+        other => panic!("expected EntityResolve, got {other:?}"),
+    }
+
+    server.stop().await;
+}
+
+/// A canonical name outranks another entity's alias for the same string.
+///
+/// The precedence matters: if "Fola" is one person's canonical name and
+/// another's alias, the first is what the cue names. Canonical is tried
+/// first and returns outright, so adding the alias tier cannot shadow it.
+#[tokio::test(flavor = "current_thread")]
+async fn canonical_name_beats_another_entitys_alias() {
+    let server = start(1).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+
+    let canonical = create_person(&mut client, 1, "Fola", vec![]).await;
+    let _aliased = create_person(&mut client, 3, "Folake Adebayo", vec!["Fola".into()]).await;
+
+    let (_, body) = round_trip(
+        &mut client,
+        5,
+        RequestBody::EntityResolve(EntityResolveRequest {
+            candidate_name: "Fola".into(),
+            resolution_context: String::new(),
+            entity_type_hint: 0,
+            allow_create: false,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    match body {
+        ResponseBody::EntityResolve(r) => {
+            assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved);
+            assert_eq!(
+                r.resolved_entity, canonical,
+                "the canonical holder wins; the alias does not shadow it"
+            );
+        }
+        other => panic!("expected EntityResolve, got {other:?}"),
+    }
+
+    server.stop().await;
+}
+
+/// Two entities carrying the same alias is ambiguous, not a silent pick.
+///
+/// The no-hint path has no fuzzy tier to break the tie — it is exact-only by
+/// design — so reporting both candidates is the honest answer, matching what
+/// it already does for two entities sharing a canonical name.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shared_alias_without_a_type_hint_is_ambiguous() {
+    let server = start(1).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+
+    let a = create_person(&mut client, 1, "Alexandra Stone", vec!["Alex".into()]).await;
+    let b = create_person(&mut client, 3, "Alexander Pike", vec!["Alex".into()]).await;
+
+    let (_, body) = round_trip(
+        &mut client,
+        5,
+        RequestBody::EntityResolve(EntityResolveRequest {
+            candidate_name: "Alex".into(),
+            resolution_context: String::new(),
+            entity_type_hint: 0,
+            allow_create: false,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    match body {
+        ResponseBody::EntityResolve(r) => {
+            assert_eq!(r.outcome, ResolutionOutcomeWire::Ambiguous);
+            assert_eq!(r.candidate_ids.len(), 2);
+            assert!(r.candidate_ids.contains(&a) && r.candidate_ids.contains(&b));
         }
         other => panic!("expected EntityResolve, got {other:?}"),
     }
@@ -636,7 +788,7 @@ async fn list_cursor_rejected_in_v1() {
     assert_eq!(
         opcode,
         Opcode::Error.as_u16(),
-        "cursor pagination is deferred to phase 23"
+        "cursor pagination is not supported"
     );
 
     server.stop().await;

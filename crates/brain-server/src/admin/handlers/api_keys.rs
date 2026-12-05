@@ -1,12 +1,18 @@
-//! Admin HTTP routes for scope-bound API keys (W2.5).
+//! Admin HTTP routes for scope-bound API keys.
 //!
 //! Three actions:
 //!
-//! - `POST /v1/api-keys` — mint a key. Body is JSON with `space_id`,
-//!   `namespace`, `permissions` (string array or `u32` bitfield), and
+//! - `POST /v1/api-keys` — mint a key. Body is JSON with exactly one of
+//!   `space` / `space_id_hex`, plus `namespace`, `permissions` (string array
+//!   or `u32` bitfield), and
 //!   optional `user_id` / `org_id` (both reserved audit tags, default
-//!   all-zero). Minting interns the namespace and binds the space +
-//!   permissions. The reply carries the raw secret once — never again.
+//!   all-zero). Minting binds the namespace name, the space and the
+//!   permissions onto the key row; it does NOT intern the namespace. The
+//!   interned `NamespaceId` is allocated on the key's first dispatched
+//!   operation — not at mint, and not at AUTH: a connection can hand back
+//!   diagnostics naming this namespace while the shard's metadata store
+//!   still has no row for it. The reply carries the raw secret
+//!   once — never again.
 //! - `GET /v1/api-keys?space=…` — list keys for the given space.
 //! - `DELETE /v1/api-keys/<hex>` — revoke a key by hex key-hash.
 //!
@@ -18,14 +24,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_http::body::{read_to_bytes, ResponseBody, MAX_BODY_BYTES};
 use brain_metadata::api_keys::bits;
+use brain_metadata::namespace::{validate_namespace_name, InvalidNamespaceName};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::{Body, Incoming};
 use serde::{Deserialize, Serialize};
 
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 use crate::auth::hex32;
+
+const API_KEY_SPACE_MAX_BYTES: usize = 256;
+const API_KEY_MAY_ACT_MAX_ENTRIES: usize = 256;
 
 /// JSON body of `POST /v1/api-keys`.
 #[derive(Debug, Deserialize)]
@@ -37,8 +47,12 @@ struct MintBody {
     /// 32 hex chars; optional. All-zero when omitted.
     #[serde(default)]
     user_id_hex: Option<String>,
-    /// 32 hex chars = 16 bytes.
-    space_id_hex: String,
+    /// Structured space string; mutually exclusive with `space_id_hex`.
+    #[serde(default)]
+    space: Option<String>,
+    /// 32 hex chars = 16 bytes; mutually exclusive with `space`.
+    #[serde(default)]
+    space_id_hex: Option<String>,
     /// Schema namespace ("acme", "brain", …).
     namespace: String,
     /// Either a list of named permissions or a raw `u32` bitfield.
@@ -46,19 +60,72 @@ struct MintBody {
     /// Allowlist of namespaces this key may act *for* under the `ACT_AS`
     /// grant. Only meaningful when the resolved permission set carries the
     /// `ACT_AS` bit; empty (the default) for every ordinary key. A single
-    /// `"*"` entry is the wildcard grant — the key may act as *any*
-    /// namespace, the trusted-front-door case for a gateway/edge that fronts
-    /// every tenant and can't enumerate an allowlist that grows per tenant.
+    /// `"*"` entry grants delegation across all namespaces to an explicitly
+    /// marked internal service principal.
     #[serde(default)]
     may_act: Vec<String>,
-    /// Opt-in marker for minting the internal gateway service principal.
-    /// The wildcard `may_act = ["*"]` grant is reserved for that principal;
-    /// an ordinary (customer-tier) mint MUST NOT carry it, since a wildcard
-    /// customer key is a cross-tenant hole. Defaults to `false`, so the
-    /// customer-facing path rejects wildcard unless the operator explicitly
-    /// asks for the service principal.
+    /// Opt-in marker for an internal service principal, such as gateway or
+    /// metadata. Wildcard `may_act` requires this marker. Ordinary keys
+    /// enumerate the namespaces they may act for.
     #[serde(default)]
     service_principal: bool,
+}
+
+#[derive(Debug)]
+enum MintBodyRefused {
+    Malformed(serde_json::Error),
+    Namespace(InvalidNamespaceName),
+    SpaceTooLong {
+        max: usize,
+    },
+    TooManyMayAct {
+        max: usize,
+    },
+    MayActEntry {
+        index: usize,
+        cause: InvalidNamespaceName,
+    },
+}
+
+impl MintBodyRefused {
+    fn into_response(self) -> Response<ResponseBody> {
+        let message = match self {
+            Self::Malformed(cause) => format!("invalid JSON body: {cause}\n"),
+            Self::Namespace(cause) => format!("{cause}\n"),
+            Self::SpaceTooLong { max } => format!("space exceeds {max} bytes\n"),
+            Self::TooManyMayAct { max } => format!("may_act exceeds {max} entries\n"),
+            Self::MayActEntry { index, cause } => format!("may_act[{index}]: {cause}\n"),
+        };
+        error_response(StatusCode::BAD_REQUEST, &message)
+    }
+}
+
+impl MintBody {
+    fn parse(body: &[u8]) -> Result<Self, MintBodyRefused> {
+        let parsed: Self = serde_json::from_slice(body).map_err(MintBodyRefused::Malformed)?;
+        validate_namespace_name(&parsed.namespace).map_err(MintBodyRefused::Namespace)?;
+        if parsed
+            .space
+            .as_ref()
+            .is_some_and(|space| space.len() > API_KEY_SPACE_MAX_BYTES)
+        {
+            return Err(MintBodyRefused::SpaceTooLong {
+                max: API_KEY_SPACE_MAX_BYTES,
+            });
+        }
+        if parsed.may_act.len() > API_KEY_MAY_ACT_MAX_ENTRIES {
+            return Err(MintBodyRefused::TooManyMayAct {
+                max: API_KEY_MAY_ACT_MAX_ENTRIES,
+            });
+        }
+        for (index, entry) in parsed.may_act.iter().enumerate() {
+            if entry != "*" {
+                validate_namespace_name(entry)
+                    .map_err(|cause| MintBodyRefused::MayActEntry { index, cause })?;
+            }
+        }
+        Ok(parsed)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +150,11 @@ impl PermissionsSpec {
                         "SCHEMA_UPLOAD" => bits::SCHEMA_UPLOAD,
                         "ADMIN" => bits::ADMIN,
                         "ACT_AS" => bits::ACT_AS,
+                        "LLM_CREDENTIAL" => bits::LLM_CREDENTIAL,
+                        "RESOLVE" => bits::RESOLVE,
+                        "INTROSPECT" => bits::INTROSPECT,
+                        "SCHEMA_ADMIN" => bits::SCHEMA_ADMIN,
+                        "MAINTENANCE" => bits::MAINTENANCE,
                         "STANDARD_SPACE" => bits::STANDARD_SPACE,
                         "READ_ONLY" => bits::READ_ONLY,
                         "READ_WRITE" => bits::READ_WRITE,
@@ -136,13 +208,13 @@ pub async fn handle(
         Method::POST => mint(req, state).await,
         Method::GET => list(req, state).await,
         Method::DELETE => revoke(req, state).await,
-        _ => Ok(text_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed\n",
-        )),
+        _ => Ok(brain_http::problem::method_not_allowed("DELETE, GET, POST")),
     }
 }
 
+/// Mint a key with a space of at most 256 bytes and at most 256
+/// may_act entries. Each entry must be a namespace name or "*", the
+/// wildcard reserved for internal service principals. Invalid values return 400.
 async fn mint(
     req: Request<Incoming>,
     state: Arc<AdminState>,
@@ -153,36 +225,35 @@ async fn mint(
         Ok(b) => b,
         Err(e) => return Ok(map_body_error(e)),
     };
-    let parsed: MintBody = match serde_json::from_slice(&body) {
+    let parsed = match MintBody::parse(&body) {
         Ok(b) => b,
-        Err(e) => {
-            return Ok(text_response(
-                StatusCode::BAD_REQUEST,
-                &format!("invalid JSON body: {e}\n"),
-            ))
-        }
+        Err(failure) => return Ok(failure.into_response()),
     };
     let org_id = match parsed.org_id_hex.as_deref() {
         Some(s) => match parse_16(s) {
             Ok(b) => b,
-            Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
+            Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
         },
         None => [0u8; 16],
     };
     let user_id = match parsed.user_id_hex.as_deref() {
         Some(s) => match parse_16(s) {
             Ok(b) => b,
-            Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
+            Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
         },
         None => [0u8; 16],
     };
-    let space_id = match parse_16(&parsed.space_id_hex) {
+    let space_id = match resolve_space_id(
+        &parsed.namespace,
+        parsed.space.as_deref(),
+        parsed.space_id_hex.as_deref(),
+    ) {
         Ok(b) => b,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
     };
     let permissions = match parsed.permissions.resolve() {
         Ok(b) => b,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
     // `may_act` is only meaningful under the ACT_AS grant. Reject the two
     // incoherent shapes: a `may_act` list without ACT_AS (the allowlist
@@ -191,27 +262,24 @@ async fn mint(
     // likely mistaken, grant).
     let has_act_as = permissions & bits::ACT_AS != 0;
     if !parsed.may_act.is_empty() && !has_act_as {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "may_act is only valid together with the ACT_AS permission\n",
         ));
     }
     if has_act_as && parsed.may_act.is_empty() {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "ACT_AS grant requires a non-empty may_act allowlist\n",
         ));
     }
-    // Wildcard `may_act = ["*"]` is reserved for the internal gateway service
-    // principal. A customer-tier mint carrying it would be a cross-tenant
-    // hole (the key could act for every namespace), so reject it unless the
-    // operator explicitly asked for the service principal.
+    // Cross-namespace wildcard delegation requires an explicit internal
+    // service-principal mint.
     if parsed.may_act.iter().any(|ns| ns == "*") && !parsed.service_principal {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
-            "wildcard may_act = [\"*\"] is reserved for the internal gateway service \
-             principal; a customer-tier key must enumerate its namespaces \
-             (set service_principal=true only for the gateway bootstrap)\n",
+            "wildcard may_act = [\"*\"] requires service_principal=true for an internal \
+             service principal. Customer keys must enumerate their namespaces.\n",
         ));
     }
     let now = SystemTime::now()
@@ -230,7 +298,7 @@ async fn mint(
     ) {
         Ok(m) => m,
         Err(e) => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("mint failed: {e}\n"),
             ))
@@ -254,19 +322,19 @@ async fn list(
         .find_map(|kv| kv.strip_prefix("space="))
         .unwrap_or("");
     if space_hex.is_empty() {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "missing ?space=<32-hex-space-id>\n",
         ));
     }
     let space_id = match parse_16(space_hex) {
         Ok(b) => b,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
     };
     let rows = match state.auth_store.list_for_space(&space_id) {
         Ok(r) => r,
         Err(e) => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("list failed: {e}\n"),
             ))
@@ -297,19 +365,19 @@ async fn revoke(
     let path = req.uri().path();
     let key_hash_hex = path.trim_start_matches("/v1/api-keys/");
     if key_hash_hex.is_empty() {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "missing key hash in path\n",
         ));
     }
     let key_hash = match parse_32(key_hash_hex) {
         Ok(b) => b,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
     };
     match state.auth_store.revoke(&key_hash) {
-        Ok(true) => Ok(text_response(StatusCode::NO_CONTENT, "")),
-        Ok(false) => Ok(text_response(StatusCode::NOT_FOUND, "key not found\n")),
-        Err(e) => Ok(text_response(
+        Ok(true) => Ok(error_response(StatusCode::NO_CONTENT, "")),
+        Ok(false) => Ok(error_response(StatusCode::NOT_FOUND, "key not found\n")),
+        Err(e) => Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("revoke failed: {e}\n"),
         )),
@@ -334,16 +402,40 @@ where
 
 fn map_body_error(e: brain_http::Error) -> Response<ResponseBody> {
     match e {
-        brain_http::Error::BodyTooLarge { limit, .. } => text_response(
+        brain_http::Error::BodyTooLarge { limit, .. } => error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
             &format!("request body exceeds {limit} bytes\n"),
         ),
-        _ => text_response(StatusCode::BAD_REQUEST, "failed to read request body\n"),
+        _ => error_response(StatusCode::BAD_REQUEST, "failed to read request body\n"),
     }
 }
 
 fn parse_16(s: &str) -> Result<[u8; 16], String> {
     decode_hex_bytes::<16>(s).map_err(|msg| msg + "\n")
+}
+
+fn resolve_space_id(
+    namespace: &str,
+    space: Option<&str>,
+    space_id_hex: Option<&str>,
+) -> Result<[u8; 16], String> {
+    let space_id =
+        match (space, space_id_hex) {
+            (Some(_), Some(_)) => return Err(
+                "space and space_id_hex conflict: exactly one must be present (both provided)\n"
+                    .into(),
+            ),
+            (None, None) => return Err(
+                "space and space_id_hex conflict: exactly one must be present (neither provided)\n"
+                    .into(),
+            ),
+            (Some(space), None) => brain_core::SpaceId::derive_from_string(namespace, space).into(),
+            (None, Some(space_id_hex)) => parse_16(space_id_hex)?,
+        };
+    if space_id == [0u8; 16] {
+        return Err("nil space id is reserved and a key must name a real space\n".into());
+    }
+    Ok(space_id)
 }
 
 fn parse_32(s: &str) -> Result<[u8; 32], String> {
@@ -389,6 +481,108 @@ mod tests {
 
     use hyper::body::{Frame, SizeHint};
 
+    #[test]
+    fn mint_space_limit_is_measured_in_bytes() {
+        let space = format!("{}a\0", "é".repeat(127));
+        let mut body = serde_json::json!({
+            "namespace": "acme",
+            "permissions": ["RECALL"],
+            "space": &space,
+        });
+        assert!(MintBody::parse(body.to_string().as_bytes()).is_ok());
+
+        body["space"] = format!("{space}a").into();
+        let err = MintBody::parse(body.to_string().as_bytes()).unwrap_err();
+        assert!(matches!(err, MintBodyRefused::SpaceTooLong { max: 256 }));
+    }
+
+    #[test]
+    fn mint_may_act_limit_is_measured_in_entries() {
+        let mut body = serde_json::json!({
+            "namespace": "acme",
+            "permissions": ["ACT_AS"],
+            "space": "support",
+            "may_act": vec!["acme"; 256],
+        });
+        assert!(MintBody::parse(body.to_string().as_bytes()).is_ok());
+
+        body["may_act"] = serde_json::json!(vec!["acme"; 257]);
+        let err = MintBody::parse(body.to_string().as_bytes()).unwrap_err();
+        assert!(matches!(err, MintBodyRefused::TooManyMayAct { max: 256 }));
+    }
+
+    #[test]
+    fn mint_may_act_rejects_an_invalid_namespace_at_its_index() {
+        let body = serde_json::json!({
+            "namespace": "acme",
+            "permissions": ["ACT_AS"],
+            "space": "support",
+            "may_act": ["acme", "invalid.name"],
+        });
+        let err = MintBody::parse(body.to_string().as_bytes()).unwrap_err();
+        assert!(matches!(
+            err,
+            MintBodyRefused::MayActEntry {
+                index: 1,
+                cause: InvalidNamespaceName::Shape,
+            }
+        ));
+    }
+
+    #[test]
+    fn mint_body_rejects_malformed_json_and_invalid_namespace() {
+        assert!(matches!(
+            MintBody::parse(b"{"),
+            Err(MintBodyRefused::Malformed(cause)) if cause.is_eof()
+        ));
+        assert!(matches!(
+            MintBody::parse(br#"{"namespace":"","permissions":["RECALL"]}"#),
+            Err(MintBodyRefused::Namespace(InvalidNamespaceName::Empty))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mint_body_refused_renders_400_with_same_text() {
+        let malformed = serde_json::from_slice::<MintBody>(b"{").unwrap_err();
+        let cases = [
+            (
+                MintBodyRefused::Malformed(malformed),
+                "invalid JSON body: EOF while parsing an object at line 1 column 1",
+            ),
+            (
+                MintBodyRefused::Namespace(InvalidNamespaceName::Empty),
+                "a namespace name must not be empty",
+            ),
+            (
+                MintBodyRefused::SpaceTooLong { max: 256 },
+                "space exceeds 256 bytes",
+            ),
+            (
+                MintBodyRefused::TooManyMayAct { max: 256 },
+                "may_act exceeds 256 entries",
+            ),
+            (
+                MintBodyRefused::MayActEntry {
+                    index: 1,
+                    cause: InvalidNamespaceName::Shape,
+                },
+                "may_act[1]: a namespace name must match [a-z0-9][a-z0-9_-]*",
+            ),
+        ];
+        for (failure, expected) in cases {
+            let response = failure.into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = read_to_bytes(response.into_body(), MAX_BODY_BYTES)
+                .await
+                .unwrap();
+            let expected_body = format!(
+                "{{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\
+                 \"detail\":\"{expected}\"}}\n"
+            );
+            assert_eq!(body.as_ref(), expected_body.as_bytes());
+        }
+    }
+
     /// A body that lies about being enormous but yields no data. Proves the
     /// bounded reader rejects on the size-hint cheap path — before buffering
     /// a single byte — so a hostile `Content-Length` can't OOM the process.
@@ -431,5 +625,130 @@ mod tests {
         let body = Full::new(Bytes::from(vec![0u8; 64]));
         let bytes = read_bounded_body(body).await.expect("small body accepted");
         assert_eq!(bytes.len(), 64);
+    }
+
+    // -----------------------------------------------------------------
+    // The permission-name table
+    // -----------------------------------------------------------------
+
+    /// Every single-bit permission, paired with the name the mint must accept.
+    ///
+    /// Adding a bit to `brain_metadata::api_keys::bits` without adding it here
+    /// makes the bit unreachable through the documented mint route — it can
+    /// then only be granted by `FULL` (which also grants `ADMIN`) or by the
+    /// undocumented raw-`u32` form. `LLM_CREDENTIAL` shipped in exactly that
+    /// state, so the pairing is asserted rather than assumed.
+    const NAMED_BITS: &[(&str, u32)] = &[
+        ("ENCODE", bits::ENCODE),
+        ("RECALL", bits::RECALL),
+        ("FORGET", bits::FORGET),
+        ("LINK", bits::LINK),
+        ("SCHEMA_UPLOAD", bits::SCHEMA_UPLOAD),
+        ("ADMIN", bits::ADMIN),
+        ("ACT_AS", bits::ACT_AS),
+        ("LLM_CREDENTIAL", bits::LLM_CREDENTIAL),
+        ("RESOLVE", bits::RESOLVE),
+        ("INTROSPECT", bits::INTROSPECT),
+        ("SCHEMA_ADMIN", bits::SCHEMA_ADMIN),
+        ("MAINTENANCE", bits::MAINTENANCE),
+    ];
+
+    #[test]
+    fn every_named_permission_resolves_to_its_bit() {
+        for (name, bit) in NAMED_BITS {
+            let spec = PermissionsSpec::Names(vec![(*name).to_string()]);
+            assert_eq!(
+                spec.resolve().ok(),
+                Some(*bit),
+                "`{name}` must mint to {bit:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_permission_bit_is_reachable_by_name() {
+        // Walks the bit space rather than a hand-kept list: a bit added to
+        // `bits` but not to the mint cannot hide behind this test.
+        let named: u32 = NAMED_BITS.iter().fold(0, |acc, (_, b)| acc | b);
+        // Every bit the engine defines, not a hand-kept union of bundles: the
+        // stale duplicate `FULL | ACT_AS | LLM_CREDENTIAL` is exactly why
+        // `RESOLVE` could be added to `bits` and stay unreachable through the
+        // documented mint route without this test noticing.
+        let unreachable = bits::ALL & !named;
+        assert_eq!(
+            unreachable, 0,
+            "permission bits in no bundle and reachable by no name: {unreachable:#x}. \
+             Add the name to `PermissionsSpec::resolve` and to NAMED_BITS."
+        );
+    }
+
+    #[test]
+    fn an_unknown_permission_name_is_refused() {
+        let spec = PermissionsSpec::Names(vec!["TELEPORT".to_string()]);
+        let err = spec.resolve().expect_err("unknown names must not mint");
+        assert!(err.contains("TELEPORT"), "{err}");
+    }
+
+    #[test]
+    fn nil_space_id_is_refused_at_mint() {
+        let err = resolve_space_id("acme", None, Some("00000000000000000000000000000000"))
+            .expect_err("the nil space id is reserved");
+        assert!(
+            err.contains("nil space id is reserved") && err.contains("real space"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn space_and_space_id_hex_cannot_both_be_present() {
+        let err = resolve_space_id(
+            "acme",
+            Some("support"),
+            Some("01010101010101010101010101010101"),
+        )
+        .expect_err("the two space forms conflict");
+        assert!(err.contains("space and space_id_hex conflict"), "{err}");
+        assert!(err.contains("both provided"), "{err}");
+    }
+
+    #[test]
+    fn one_space_form_is_required() {
+        let err = resolve_space_id("acme", None, None).expect_err("a key must name a space");
+        assert!(err.contains("space and space_id_hex conflict"), "{err}");
+        assert!(err.contains("neither provided"), "{err}");
+    }
+
+    #[test]
+    fn space_string_derives_the_same_id_as_space_id() {
+        let namespace = "acme";
+        let space = "support";
+        let expected: [u8; 16] = brain_core::SpaceId::derive_from_string(namespace, space).into();
+        let actual = resolve_space_id(namespace, Some(space), None).expect("space derives");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_namespace_the_request_surfaces_cannot_carry_is_refused_at_mint() {
+        use brain_metadata::namespace::validate_namespace_name;
+        for bad in ["Acme", "a.b", "../x", "", "-a", "é"] {
+            assert!(
+                validate_namespace_name(bad).is_err(),
+                "{bad:?} must not mint"
+            );
+        }
+        assert!(validate_namespace_name("acme-2_eu").is_ok());
+    }
+
+    #[test]
+    fn the_credential_bit_is_grantable_without_admin() {
+        // The separation the whole permission exists for: a tenant running
+        // their own extraction budget must not need operator powers.
+        let spec = PermissionsSpec::Names(vec![
+            "STANDARD_SPACE".to_string(),
+            "LLM_CREDENTIAL".to_string(),
+        ]);
+        let resolved = spec.resolve().expect("mints");
+        assert_ne!(resolved & bits::LLM_CREDENTIAL, 0);
+        assert_eq!(resolved & bits::ADMIN, 0, "must not drag in ADMIN");
     }
 }

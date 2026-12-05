@@ -1,0 +1,500 @@
+//! The entity graph on the real space key, and the rotation that
+//! re-keys it.
+//!
+//! Every test names the property it protects and asserts the mechanism:
+//!
+//! - a name tag is MAC'd under the space key, so it is stable within one
+//!   space and agrees across no two spaces;
+//! - destroying the space key makes every tag in it incomputable and
+//!   every subject data key under it unopenable, in one act;
+//! - a rotation re-derives every tag from the mentions, and the same
+//!   name still resolves to the same entity id afterwards;
+//! - a rotation whose reindexer refuses leaves every old tag valid and
+//!   the space on its old key;
+//! - a space with no key refuses rather than defaulting to any key;
+//! - a row with no surviving mention has no preimage, so a rotation
+//!   hands it to collection instead of carrying it forward.
+
+use std::sync::Arc;
+
+use brain_core::{EntityId, EntityType, EntityTypeId, MemoryId, SessionId};
+use brain_crypto::{
+    generate_kek, KeyRing, Keystore, KeystoreError, LogSigner, LogVerifier, MemoryReplica,
+    RefuseReindex,
+};
+use brain_metadata::entity::keys::KeystoreEntityKeys;
+use brain_metadata::entity::reindex::{subjects_in_scope, EntityTagReindex};
+use brain_metadata::{
+    entity_get, entity_identity_get, entity_lookup_by_alias, entity_lookup_by_name_tag,
+    entity_mention_record, entity_resolve_or_create, name_tag_of, MentionKeyError, MentionWrite,
+    MetadataDb, RowScope, SubjectDataKeys, SubjectId,
+};
+
+const NS: &str = "acme";
+const SPACE: &str = "prod";
+const NOW: u64 = 1_700_000_000_000_000_000;
+const SEC: u64 = 1_000_000_000;
+const AT_MS: u64 = 1_700_000_000_000;
+
+type Keys = KeystoreEntityKeys<Arc<MemoryReplica>>;
+
+/// The scope the rows are keyed on. Independent of the keystore's own
+/// `(namespace, space)` names, which are what its key ids derive from.
+fn scope() -> RowScope {
+    RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+}
+
+fn other_scope() -> RowScope {
+    RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xCD; 16])
+}
+
+fn person() -> EntityTypeId {
+    EntityType::PERSON_ID
+}
+
+fn alice() -> SubjectId {
+    SubjectId::from_bytes([1; 16])
+}
+
+fn bob() -> SubjectId {
+    SubjectId::from_bytes([2; 16])
+}
+
+fn carol() -> SubjectId {
+    SubjectId::from_bytes([3; 16])
+}
+
+/// A deployment: one destruction log, one key ring per keystore, and as
+/// many spaces as a test mints keys for.
+struct Deployment {
+    dir: tempfile::TempDir,
+    signer: LogSigner,
+    replica: Arc<MemoryReplica>,
+}
+
+impl Deployment {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            signer: LogSigner::generate().unwrap(),
+            replica: Arc::new(MemoryReplica::new()),
+        }
+    }
+
+    /// A key source for `space`, with no space key minted yet.
+    fn unkeyed(&self, space: &str) -> Arc<Keys> {
+        let ks = Keystore::open(
+            &self.dir.path().join(format!("keystore-{space}")),
+            Arc::clone(&self.replica),
+            LogVerifier::from_bytes(self.signer.verifier().as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+        Arc::new(KeystoreEntityKeys::new(ks, ring, NS, space))
+    }
+
+    /// A key source for `space` with its space key minted and `subjects`
+    /// data keys wrapped beneath it.
+    fn keyed(&self, space: &str, subjects: &[SubjectId]) -> Arc<Keys> {
+        let keys = self.unkeyed(space);
+        keys.mint_space_key().unwrap();
+        for s in subjects {
+            keys.mint_subject(*s).unwrap();
+        }
+        keys
+    }
+}
+
+/// A store whose entity graph reads the keystore.
+fn store(keys: &Arc<Keys>) -> (tempfile::TempDir, MetadataDb) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetadataDb::open(dir.path().join("meta.redb"))
+        .unwrap()
+        .with_entity_keys(keys.clone());
+    (dir, db)
+}
+
+/// What a refused rotation says it could not do. A rotation that failed
+/// for any other reason has no refusal to report, so the match is the
+/// first half of the assertion.
+fn refusal(err: &KeystoreError) -> String {
+    match err {
+        KeystoreError::RotationRefused { source, .. } => source.detail.clone(),
+        other => panic!("not a refused rotation: {other:?}"),
+    }
+}
+
+fn mention(subject: SubjectId, memory: u128, at: u64, spelling: &str) -> MentionWrite {
+    MentionWrite::named(
+        subject,
+        SessionId::DEFAULT,
+        MemoryId::from_raw(memory),
+        at,
+        spelling,
+    )
+}
+
+/// Create or resolve one entity by name, with one mention.
+fn name_it(
+    db: &MetadataDb,
+    keys: &Arc<Keys>,
+    scope: RowScope,
+    subject: SubjectId,
+    memory: u128,
+    at: u64,
+    spelling: &str,
+) -> EntityId {
+    let wtxn = db.write_txn().unwrap();
+    let id = entity_resolve_or_create(
+        &wtxn,
+        keys.as_ref(),
+        scope,
+        EntityId::new(),
+        person(),
+        &mention(subject, memory, at, spelling),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    id
+}
+
+/// The rotation, as a caller performs it: snapshot the subject keys the
+/// reindex needs, then rotate with the entity store's reindexer.
+fn rotate(db: &MetadataDb, keys: &Arc<Keys>) -> Result<usize, KeystoreError> {
+    let subjects = {
+        let rtxn = db.read_txn().unwrap();
+        subjects_in_scope(&rtxn, scope()).unwrap()
+    };
+    let snapshot = keys.subject_keys(subjects).unwrap();
+    let mut reindex = EntityTagReindex::new(db, NS, SPACE, scope(), &snapshot);
+    keys.rotate_space_key(&mut reindex)
+        .map(|r| r.tags_reindexed)
+}
+
+// ---------------------------------------------------------------------------
+// §9a — the tag is keyed by the space key, and by nothing else.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_name_tag_from_the_space_key_is_stable_and_differs_across_two_spaces() {
+    // The MAC key is derived from the space key, so the same name in two
+    // spaces is two different index keys — which is what makes each
+    // tenant's tag space private, and why no tag lookup can cross a
+    // space boundary even inside one namespace.
+    let d = Deployment::new();
+    let here = d.keyed(SPACE, &[alice()]);
+    let there = d.keyed("staging", &[alice()]);
+    let (_dir, db) = store(&here);
+
+    let id = name_it(&db, &here, scope(), alice(), 1, NOW, "Acme Corp");
+
+    let tag_here = name_tag_of(here.as_ref(), person(), "Acme Corp").unwrap();
+    assert_eq!(
+        tag_here,
+        name_tag_of(here.as_ref(), person(), "ACME  corp").unwrap(),
+        "one space, one key, one tag — spellings that normalise alike are one entity"
+    );
+    assert_ne!(
+        tag_here,
+        name_tag_of(there.as_ref(), person(), "Acme Corp").unwrap(),
+        "two space keys never agree on a tag"
+    );
+
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, here.as_ref(), scope(), person(), "Acme Corp").unwrap(),
+        Some(id),
+    );
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, there.as_ref(), scope(), person(), "Acme Corp").unwrap(),
+        None,
+        "the other space's key computes a tag this index does not hold"
+    );
+}
+
+#[test]
+fn a_space_with_no_key_refuses_rather_than_defaulting_to_any_key() {
+    // No fallback, in either direction: a write cannot name an entity
+    // and a read cannot resolve one. A handle that invented a key would
+    // file rows under a tag no later write computes.
+    let d = Deployment::new();
+    let keys = d.unkeyed(SPACE);
+    let (_dir, db) = store(&keys);
+
+    assert!(matches!(
+        name_tag_of(keys.as_ref(), person(), "Acme Corp"),
+        Err(brain_metadata::EntityOpError::Key(
+            MentionKeyError::NoSpaceKey
+        )),
+    ));
+
+    let wtxn = db.write_txn().unwrap();
+    let refused = entity_resolve_or_create(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        EntityId::new(),
+        person(),
+        &mention(alice(), 1, NOW, "Acme Corp"),
+    );
+    assert!(matches!(
+        refused,
+        Err(brain_metadata::EntityOpError::Key(
+            MentionKeyError::NoSpaceKey
+        )),
+    ));
+}
+
+#[test]
+fn destroying_the_space_key_makes_every_tag_incomputable_and_every_mention_unreadable() {
+    // A purge destroys the space key first, and that single act is what
+    // makes the space's contents unrecoverable — before any row is
+    // unlinked.
+    let d = Deployment::new();
+    let keys = d.keyed(SPACE, &[alice()]);
+    let (_dir, db) = store(&keys);
+    let id = name_it(&db, &keys, scope(), alice(), 1, NOW, "Acme Corp");
+
+    {
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            entity_get(&rtxn, keys.as_ref(), id)
+                .unwrap()
+                .unwrap()
+                .canonical_name
+                .as_deref(),
+            Some("Acme Corp")
+        );
+    }
+
+    keys.purge_space(&d.signer, AT_MS).unwrap();
+
+    assert!(matches!(
+        name_tag_of(keys.as_ref(), person(), "Acme Corp"),
+        Err(brain_metadata::EntityOpError::Key(
+            MentionKeyError::NoSpaceKey
+        )),
+    ));
+    assert!(
+        !keys.holds_subject(alice()),
+        "every subject data key under the space key dies with it"
+    );
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(
+        entity_get(&rtxn, keys.as_ref(), id)
+            .unwrap()
+            .unwrap()
+            .canonical_name,
+        None,
+        "the row survives the purge as an unnamed row; the name does not"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// §9a — the rotation, and the reindex that is its precondition.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_rotation_reindexes_the_tags_and_the_same_name_resolves_to_the_same_id() {
+    // A new space key is a new MAC key, so every stored tag is
+    // incomputable the moment it commits. The reindex re-derives each
+    // one from the mentions, which is why resolution survives a
+    // rotation at all — asserted by resolving the same name afterwards
+    // AND by checking the index moved rather than kept both keys.
+    let d = Deployment::new();
+    let keys = d.keyed(SPACE, &[alice(), bob()]);
+    let (_dir, db) = store(&keys);
+
+    let acme = name_it(&db, &keys, scope(), alice(), 1, NOW, "Acme Corp");
+    let globex = name_it(&db, &keys, scope(), bob(), 2, NOW + SEC, "Globex");
+    // A second spelling of Acme: an alias tag, which the reindex has to
+    // carry across too or the alias stops resolving.
+    {
+        let wtxn = db.write_txn().unwrap();
+        entity_mention_record(
+            &wtxn,
+            keys.as_ref(),
+            acme,
+            &mention(bob(), 3, NOW + 2 * SEC, "Acme Corporation"),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    let tag_before = name_tag_of(keys.as_ref(), person(), "Acme Corp").unwrap();
+    assert_eq!(keys.space_key_generation(), Some(1));
+
+    assert_eq!(rotate(&db, &keys).unwrap(), 2, "both rows were re-keyed");
+    assert_eq!(keys.space_key_generation(), Some(2));
+
+    let tag_after = name_tag_of(keys.as_ref(), person(), "Acme Corp").unwrap();
+    assert_ne!(tag_before, tag_after, "the MAC key moved");
+
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Acme Corp").unwrap(),
+        Some(acme),
+        "the same name, the same entity id"
+    );
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Globex").unwrap(),
+        Some(globex),
+    );
+    assert_eq!(
+        entity_lookup_by_alias(&rtxn, keys.as_ref(), scope(), person(), "Acme Corporation")
+            .unwrap(),
+        vec![acme],
+        "an alias tag is re-derived from its mention like every other tag"
+    );
+    assert_eq!(
+        entity_get(&rtxn, keys.as_ref(), acme)
+            .unwrap()
+            .unwrap()
+            .canonical_name
+            .as_deref(),
+        Some("Acme Corp"),
+        "a rotation rewrites no payload, so the rendered name is untouched"
+    );
+}
+
+#[test]
+fn a_rotation_whose_reindexer_refuses_leaves_the_old_tags_valid() {
+    // The refusal is the guarantee: the alternative is a committed new
+    // key with every tag in the space incomputable and the uniqueness
+    // index silently void.
+    let d = Deployment::new();
+    let keys = d.keyed(SPACE, &[alice()]);
+    let (_dir, db) = store(&keys);
+    let acme = name_it(&db, &keys, scope(), alice(), 1, NOW, "Acme Corp");
+    let tag_before = name_tag_of(keys.as_ref(), person(), "Acme Corp").unwrap();
+
+    let err = keys.rotate_space_key(&mut RefuseReindex).unwrap_err();
+    assert!(
+        matches!(err, KeystoreError::RotationRefused { .. }),
+        "{err:?}"
+    );
+
+    assert_eq!(keys.space_key_generation(), Some(1), "still the old key");
+    assert_eq!(
+        name_tag_of(keys.as_ref(), person(), "Acme Corp").unwrap(),
+        tag_before,
+        "and therefore still the old tag"
+    );
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Acme Corp").unwrap(),
+        Some(acme),
+    );
+}
+
+#[test]
+fn a_reindexer_built_for_another_space_refuses_the_rotation() {
+    // A reindexer rewrites the tags of exactly one space. One built for
+    // another would void the index it did not visit.
+    let d = Deployment::new();
+    let keys = d.keyed(SPACE, &[alice()]);
+    let (_dir, db) = store(&keys);
+    name_it(&db, &keys, scope(), alice(), 1, NOW, "Acme Corp");
+
+    let snapshot = keys.subject_keys([alice()]).unwrap();
+    let mut wrong = EntityTagReindex::new(&db, NS, "staging", other_scope(), &snapshot);
+    let err = keys.rotate_space_key(&mut wrong).unwrap_err();
+    assert!(
+        refusal(&err).contains("built for acme/staging"),
+        "the refusal names the mismatch: {err}"
+    );
+    assert_eq!(keys.space_key_generation(), Some(1));
+}
+
+#[test]
+fn a_rotation_hands_a_row_with_no_surviving_mention_to_collection() {
+    // Every subject that named it has been erased, so there is no
+    // preimage to re-derive from and the row can never be named again.
+    // Carrying its tag forward would leave an index key nothing can
+    // compute.
+    let d = Deployment::new();
+    let keys = d.keyed(SPACE, &[alice(), bob()]);
+    let (_dir, db) = store(&keys);
+    let only_alice = name_it(&db, &keys, scope(), alice(), 1, NOW, "Acme Corp");
+    let survives = name_it(&db, &keys, scope(), bob(), 2, NOW + SEC, "Globex");
+
+    keys.destroy_subject(&d.signer, alice(), AT_MS).unwrap();
+
+    assert_eq!(
+        rotate(&db, &keys).unwrap(),
+        1,
+        "only the row with a readable mention was re-keyed"
+    );
+
+    let rtxn = db.read_txn().unwrap();
+    let row = entity_identity_get(&rtxn, only_alice).unwrap().unwrap();
+    assert!(row.is_orphaned(), "marked for collection, not re-keyed");
+    assert!(
+        !row.has_name_tag(),
+        "a row nothing can name holds no tag either"
+    );
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Acme Corp").unwrap(),
+        None,
+        "and it resolves by no name"
+    );
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Globex").unwrap(),
+        Some(survives),
+    );
+}
+
+#[test]
+fn a_rotation_refuses_when_two_rows_would_claim_one_identity_tag() {
+    // An erasure can move which mention is earliest, so two rows can end
+    // up named the same thing. The uniqueness index is single-valued per
+    // (scope, type), so deciding which one keeps the identity key is a
+    // merge — and the rotation refuses rather than making that choice.
+    let d = Deployment::new();
+    let keys = d.keyed(SPACE, &[alice(), bob(), carol()]);
+    let (_dir, db) = store(&keys);
+
+    let acme = name_it(&db, &keys, scope(), alice(), 1, NOW, "Acme Corp");
+    let globex = name_it(&db, &keys, scope(), alice(), 2, NOW + SEC, "Globex");
+    {
+        let wtxn = db.write_txn().unwrap();
+        // Bob calls the Globex row "Acme Corp"; an alias, while Alice's
+        // "Globex" is still the earliest surviving mention.
+        entity_mention_record(
+            &wtxn,
+            keys.as_ref(),
+            globex,
+            &mention(bob(), 3, NOW + 2 * SEC, "Acme Corp"),
+        )
+        .unwrap();
+        // Carol names the Acme row the same way Alice did.
+        entity_mention_record(
+            &wtxn,
+            keys.as_ref(),
+            acme,
+            &mention(carol(), 4, NOW + 3 * SEC, "Acme Corp"),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    keys.destroy_subject(&d.signer, alice(), AT_MS).unwrap();
+
+    let err = rotate(&db, &keys).unwrap_err();
+    assert!(
+        refusal(&err).contains("already names"),
+        "the refusal is the uniqueness constraint, not a storage failure: {err}"
+    );
+    assert_eq!(keys.space_key_generation(), Some(1));
+
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Acme Corp").unwrap(),
+        Some(acme),
+        "nothing was rewritten: the refused reindex committed no transaction"
+    );
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Globex").unwrap(),
+        Some(globex),
+    );
+}

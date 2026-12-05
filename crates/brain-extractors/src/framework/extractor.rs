@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 
 use brain_core::ExtractorId;
@@ -44,9 +45,11 @@ pub struct ExtractorContext {
     /// `top_m` (10 by default) so the prompt budget can't grow
     /// unbounded.
     pub neighbors: Vec<NeighborMemory>,
-    /// Optional rolling summary of recent activity in the same
-    /// context. `None` when no summarizer is wired (v1 default);
-    /// `Some(s)` when a future summarizer worker provides one.
+    /// Optional rolling summary of recent activity in the same context.
+    /// The ENCODE-path context fetch
+    /// (`brain_ops::apply::encode_helpers::fetch_extractor_context`) always
+    /// leaves this `None`, so in production the LLM prompt never carries a
+    /// summary section.
     pub summary: Option<String>,
 }
 
@@ -90,9 +93,9 @@ pub struct NeighborMemory {
 /// natively for HTTP calls.
 pub type ExtractionFuture<'a> = Pin<Box<dyn Future<Output = ExtractionResult> + Send + 'a>>;
 
-/// Object-safe extractor interface. Pattern / classifier / LLM
-/// impls live in `pattern.rs`, `classifier.rs`, and `llm.rs`.
-/// The registry stores `Arc<dyn Extractor>`.
+/// Object-safe extractor interface. The pattern, classifier and LLM
+/// impls live in the [`crate::pattern`], [`crate::classifier`] and
+/// [`crate::llm`] modules. The registry stores `Arc<dyn Extractor>`.
 ///
 /// `run` returns a boxed future to let LLM extractors call out
 /// to HTTP providers without blocking the executor thread. Sync
@@ -166,7 +169,7 @@ pub trait Extractor: Send + Sync {
     /// the `degraded` variants (missing API key, missing model
     /// files, schema compile failure, …) return false. Used by the
     /// encode response so the renderer can tell operators when 0
-    /// statements is a "set BRAIN__LLM__API_KEY" condition versus a
+    /// statements is a "register a provider key" condition versus a
     /// content-coverage condition.
     fn is_wired(&self) -> bool {
         true
@@ -247,6 +250,30 @@ pub struct ExtractionContext<'a> {
     /// falls back to the labels baked in at construction; pattern + LLM tiers
     /// ignore it.
     pub entity_type_labels: Option<&'a [String]>,
+    /// What the LLM tier needs to reach the sealed response cache for this
+    /// batch. `None` caches nothing: the tier asks the model every time.
+    /// Pattern + classifier tiers ignore it.
+    pub llm_cache: Option<&'a LlmCacheContext<'a>>,
+}
+
+/// How the LLM tier addresses and opens a cached provider response.
+///
+/// A cached response is derived from a memory's text, so it is sealed under
+/// that memory's subject data key and keyed by the memory's scope, row and
+/// subject. Both halves come from the store the memories' rows live in, never
+/// from the request: the row names whose content it is.
+pub struct LlmCacheContext<'a> {
+    /// Per memory, the scope, row and subject its entry is keyed by.
+    ///
+    /// A memory with no entry names no subject or has no row, and is not
+    /// cached: an entry no subject's erasure could reach is one the engine
+    /// declines to create.
+    pub keying: &'a HashMap<MemoryId, brain_metadata::LlmCacheKeying>,
+    /// The key source of the store those rows live in.
+    ///
+    /// `Send + Sync` because the context is shared across the futures the
+    /// tiers run on.
+    pub keys: &'a (dyn brain_metadata::SubjectDataKeys + Send + Sync),
 }
 
 impl ExtractionContext<'_> {
@@ -301,10 +328,15 @@ pub struct ExtractionResult {
     pub failure_class: ExtractionFailureClass,
     pub started_at_unix_nanos: u64,
     pub completed_at_unix_nanos: u64,
-    /// Provider cost this run actually incurred, in micro-USD. Non-zero
-    /// only for LLM-tier runs that made a paid call (cache hits, budget
-    /// skips, and the free pattern/classifier tiers are `0`). The worker
-    /// sums this into the per-cycle spend gate and the
+    /// Provider spend for this run, in dollar micro-units (1e-6 USD), summed
+    /// across every billed call the run made including a schema retry.
+    ///
+    /// The worker writes it to the run's extraction audit row, where it is tied
+    /// to the one memory and extractor that spent it. That audit row is one of
+    /// Brain's two durable spend stores — see [`brain_llm::pricing`] for how it
+    /// and the `llm_spend` ledger combine into a total.
+    ///
+    /// The worker also sums it into per-cycle spend accounting and the
     /// `brain_extractor_llm_micro_usd_spent_total` metric.
     pub cost_micro_usd: u64,
 }
@@ -371,14 +403,14 @@ impl ExtractionResult {
 // Status.
 // ---------------------------------------------------------------------------
 
-/// Audit-row status discriminant. Bytes match — never
-/// reassigned; new variants append.
+/// Audit-row status discriminant. Bytes match the `extraction_status` constants
+/// in `brain_metadata` and are never reassigned; new variants append. Byte 3
+/// carries no variant and is not reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ExtractionStatus {
     Success = 1,
     Failure = 2,
-    SkippedBudget = 3,
     SkippedFilter = 4,
     SkippedDuplicate = 5,
     SkippedDisabled = 6,
@@ -395,7 +427,6 @@ impl ExtractionStatus {
         Some(match b {
             1 => Self::Success,
             2 => Self::Failure,
-            3 => Self::SkippedBudget,
             4 => Self::SkippedFilter,
             5 => Self::SkippedDuplicate,
             6 => Self::SkippedDisabled,
@@ -421,6 +452,13 @@ pub enum ExtractorError {
 
     #[error("classifier model not found: {id:?}")]
     ModelNotFound { id: String },
+
+    #[error("classifier model fingerprint mismatch at {path}: expected {expected}, got {actual}")]
+    ModelIdentityMismatch {
+        path: PathBuf,
+        expected: &'static str,
+        actual: String,
+    },
 
     #[error("feature extraction failed: {reason}")]
     FeatureExtractionFailed { reason: String },
@@ -448,7 +486,6 @@ mod tests {
         for s in [
             ExtractionStatus::Success,
             ExtractionStatus::Failure,
-            ExtractionStatus::SkippedBudget,
             ExtractionStatus::SkippedFilter,
             ExtractionStatus::SkippedDuplicate,
             ExtractionStatus::SkippedDisabled,
@@ -456,6 +493,8 @@ mod tests {
             assert_eq!(ExtractionStatus::from_u8(s.as_u8()), Some(s));
         }
         assert_eq!(ExtractionStatus::from_u8(0), None);
+        // Byte 3 carries no variant; a row holding it does not decode to a status.
+        assert_eq!(ExtractionStatus::from_u8(3), None);
         assert_eq!(ExtractionStatus::from_u8(255), None);
     }
 

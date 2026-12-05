@@ -5,7 +5,7 @@
 //!   protected token (`ACME-1247`).
 //! - Stop the server so the indexer drain task commits + drops
 //!   its writer (the drop-of-Sender path in `run_loop`).
-//! - Open `memory_text.tantivy/` from disk and query through
+//! - Open the namespace's own memory-text index from disk and query through
 //!   the public `LexicalRetriever` surface — the protected
 //!   token must surface the memory's id.
 //!
@@ -15,7 +15,7 @@
 
 use brain_index::{
     IndexStatus, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
-    RankedItemId, TantivyLexicalRetriever, TantivyShard,
+    NamespaceLexical, RankedItemId, TantivyLexicalRetriever,
 };
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
@@ -24,37 +24,11 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::request::{EncodeRequest, ForgetMode, ForgetRequest, RequestBody};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
-use brain_storage::ShardPaths;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
+use brain_server::shard;
 
 mod support_harness;
 
@@ -177,18 +151,36 @@ fn forget_request(memory_id: u128) -> RequestBody {
     })
 }
 
-/// Open the shard's `memory_text.tantivy/` after the server has
-/// stopped and query through the public retriever.
-fn retrieve_memory_hits(shard_dir: &std::path::Path, term: &str) -> Vec<RankedItemId> {
-    let startup = TantivyShard::open(shard_dir).expect("open tantivy post-stop");
-    assert!(
-        matches!(startup.memory_status, IndexStatus::Ready),
-        "memory_text must be Ready after server stop; got {:?}",
-        startup.memory_status,
+/// Open the namespace's memory-text index after the server has stopped and
+/// query through the public retriever.
+fn retrieve_memory_hits(
+    shard_dir: &std::path::Path,
+    namespace: brain_core::NamespaceId,
+    term: &str,
+) -> Vec<RankedItemId> {
+    let shard = std::sync::Arc::new(
+        brain_metadata::MetadataDb::open(brain_storage::ShardPaths::at(shard_dir).metadata_db())
+            .expect("open shard metadata post-stop"),
     );
-    let retriever = TantivyLexicalRetriever::new(startup.shard).expect("retriever");
+    let stores = brain_planner::executor::context::NamespaceStores::try_new(shard, shard_dir)
+        .expect("reconcile shard catalog post-stop");
+    let dirs =
+        brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(stores.catalog().clone());
+    let startup =
+        NamespaceLexical::open(&dirs, namespace).expect("open namespace lexical index post-stop");
+    {
+        assert!(
+            matches!(startup.memory_status, IndexStatus::Ready),
+            "memory_text must be Ready after server stop; got {:?}",
+            startup.memory_status,
+        );
+    }
+    drop(startup);
+    let indexes = brain_ops::index::text_indexer::lexical_indexes(dirs);
+    let retriever = TantivyLexicalRetriever::new(indexes);
     retriever
         .retrieve(
+            namespace,
             &LexicalQuery {
                 terms: vec![term.into()],
                 ..Default::default()
@@ -231,10 +223,11 @@ async fn encode_then_lexical_retrieve_returns_hit() {
     // sees Sender disconnected, commits the final batch, exits.
     server.stop().await;
 
-    let paths = ShardPaths::at(data_dir.path().join("0"));
-    let _ = paths.memory_text_tantivy(); // sanity
-
-    let hits = retrieve_memory_hits(&data_dir.path().join("0"), "acme-1247");
+    let hits = retrieve_memory_hits(
+        &data_dir.path().join("0"),
+        memory_id.namespace(),
+        "acme-1247",
+    );
     assert_eq!(
         hits.len(),
         1,
@@ -272,7 +265,11 @@ async fn forget_removes_memory_from_lexical_index() {
 
     server.stop().await;
 
-    let hits = retrieve_memory_hits(&data_dir.path().join("0"), "pineappl");
+    let hits = retrieve_memory_hits(
+        &data_dir.path().join("0"),
+        brain_core::MemoryId::from_raw(memory_id_bytes).namespace(),
+        "pineappl",
+    );
     assert!(
         hits.is_empty(),
         "FORGET must remove the doc from memory_text; got {hits:?}",
@@ -335,13 +332,13 @@ async fn live_tantivy_rebuild_preserves_data_and_resumes_indexing() {
     // 4. Stop (flushes the resumed indexer) and read the on-disk index.
     server.stop().await;
 
-    let acme = retrieve_memory_hits(&data_dir.path().join("0"), "acme-1247");
+    let acme = retrieve_memory_hits(&data_dir.path().join("0"), mem1.namespace(), "acme-1247");
     assert_eq!(
         acme,
         vec![RankedItemId::Memory(mem1)],
         "pre-rebuild memory survives the live rebuild (rebuilt from redb)",
     );
-    let sprocket = retrieve_memory_hits(&data_dir.path().join("0"), "sprocket-9");
+    let sprocket = retrieve_memory_hits(&data_dir.path().join("0"), mem2.namespace(), "sprocket-9");
     assert_eq!(
         sprocket,
         vec![RankedItemId::Memory(mem2)],

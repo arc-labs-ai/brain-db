@@ -15,17 +15,17 @@
 
 use std::sync::Arc;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, OpsContext, RealWriterHandle, RequestCaller};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, OpsContext, RequestCaller};
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{EncodeRequest, ForgetRequest, RequestBody};
 use brain_protocol::envelope::response::{EncodeResponse, ResponseBody};
 use brain_protocol::{
-    ForgetMode, MemoryListDirWire, MemoryListItem, MemoryListRequest, MemoryListResponseFrame,
-    MemoryListSortWire, MemoryListTimeAxisWire,
+    ForgetMode, MemoryListDirWire, MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire,
+    MemoryListTimeAxisWire,
 };
 
 // ---------------------------------------------------------------------------
@@ -35,18 +35,29 @@ use brain_protocol::{
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
@@ -78,14 +89,13 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         embedder,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
 
     Fixture {
@@ -106,7 +116,7 @@ fn caller_for(namespace: &str, space: [u8; 16]) -> RequestCaller {
     RequestCaller::from_scope(
         space,
         [0u8; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         namespace.to_string(),
         brain_metadata::api_keys::bits::FULL,
     )
@@ -191,11 +201,6 @@ async fn list(
     }
 }
 
-/// `memory_id` bytes → the u128 wire id used by ENCODE responses.
-fn item_id(item: &MemoryListItem) -> u128 {
-    u128::from_be_bytes(item.memory_id)
-}
-
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -235,7 +240,7 @@ fn paginates_full_corpus_without_dup_or_skip() {
             assert!(frame.is_final, "each MEMORY_LIST frame is final in v1");
             assert!(frame.items.len() <= 7, "page must not exceed limit");
             for it in &frame.items {
-                seen.push(item_id(it));
+                seen.push(it.memory_id);
             }
             pages += 1;
             if frame.next_cursor.is_empty() {
@@ -372,7 +377,7 @@ fn tombstoned_memory_excluded() {
         forget(&fix, caller(), [9; 16], drop).await;
 
         let frame = list(&fix, caller(), list_req()).await;
-        let ids: Vec<u128> = frame.items.iter().map(item_id).collect();
+        let ids: Vec<u128> = frame.items.iter().map(|it| it.memory_id).collect();
         assert!(ids.contains(&keep), "surviving memory must be listed");
         assert!(
             !ids.contains(&drop),
@@ -385,7 +390,7 @@ fn tombstoned_memory_excluded() {
         let mut req = list_req();
         req.include_tombstoned = true;
         let frame = list(&fix, caller(), req).await;
-        let ids: Vec<u128> = frame.items.iter().map(item_id).collect();
+        let ids: Vec<u128> = frame.items.iter().map(|it| it.memory_id).collect();
         assert!(ids.contains(&keep));
         assert!(!ids.contains(&drop));
     })
@@ -427,8 +432,9 @@ fn created_time_range_filter() {
             );
         }
         // Every row in the window must be present.
-        let want: Vec<u128> = all.items[1..=4].iter().map(item_id).collect();
-        let got: std::collections::BTreeSet<u128> = frame.items.iter().map(item_id).collect();
+        let want: Vec<u128> = all.items[1..=4].iter().map(|it| it.memory_id).collect();
+        let got: std::collections::BTreeSet<u128> =
+            frame.items.iter().map(|it| it.memory_id).collect();
         for id in want {
             assert!(got.contains(&id), "windowed row {id} missing");
         }
@@ -498,7 +504,7 @@ fn scope_isolation_between_spaces() {
         assert_ne!(a_mem, b_mem);
 
         let a_view = list(&fix, caller_for("acme", SPACE_A), list_req()).await;
-        let a_ids: Vec<u128> = a_view.items.iter().map(item_id).collect();
+        let a_ids: Vec<u128> = a_view.items.iter().map(|it| it.memory_id).collect();
         assert!(a_ids.contains(&a_mem), "A must see its own memory");
         assert!(
             !a_ids.contains(&b_mem),
@@ -506,7 +512,7 @@ fn scope_isolation_between_spaces() {
         );
 
         let b_view = list(&fix, caller_for("acme", SPACE_B), list_req()).await;
-        let b_ids: Vec<u128> = b_view.items.iter().map(item_id).collect();
+        let b_ids: Vec<u128> = b_view.items.iter().map(|it| it.memory_id).collect();
         assert!(b_ids.contains(&b_mem), "B must see its own memory");
         assert!(
             !b_ids.contains(&a_mem),

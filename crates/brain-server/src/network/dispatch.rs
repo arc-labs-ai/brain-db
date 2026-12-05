@@ -6,7 +6,8 @@
 //!   → Established → Closing).
 //! - Inline handlers for connection-management opcodes (HELLO, AUTH,
 //!   PING, CLIENT_PONG, BYE).
-//! - Op routing: BLAKE3(space_id) or MemoryId::shard() picks the shard;
+//! - Op routing: the request's NAMESPACE picks the shard — a namespace
+//!   lives on exactly one shard (architecture §3a);
 //!   `ShardHandle::dispatch_op` runs `brain_ops::dispatch` on the
 //!   target shard's Glommio executor.
 //! - Wire-error mapping: `OpError` → `ErrorResponse`.
@@ -16,13 +17,6 @@
 //! aside from `Frame` construction — testable as a pure state machine.
 
 #![cfg(target_os = "linux")]
-// Several fields/variants are wired into the response shape but
-// don't fan out into the connection-loop's match arms yet: SPACE id is
-// captured at AUTH_OK but not yet used to authorize ops;
-// `Action::Close` is the no-frame close case (CLIENT_PONG today) — not
-// yet emitted but reserved. Allow rather than churn the
-// surface in/out as each lands.
-#![allow(dead_code)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,8 +24,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use brain_core::SpaceId;
 use brain_metadata::api_keys::bits;
 use brain_ops::error::OpError;
+use brain_planner::PlanError;
 use brain_protocol::connection::handshake::{
-    AuthOkPayload, AuthPayload, HelloPayload, ServerCapabilities, SpacePermissions, WelcomePayload,
+    AuthOkPayload, AuthPayload, HelloPayload, ServerCapabilities, WelcomePayload,
 };
 use brain_protocol::error::ErrorCode;
 
@@ -39,13 +34,14 @@ use crate::auth::{
     act_as_grant_violation, derive_scope_from_handshake, hex32, AuthError, AuthStore, RequestScope,
 };
 use brain_protocol::codec::opcode::Opcode;
-use brain_protocol::envelope::request::RequestBody;
+use brain_protocol::envelope::request::{RecallScopeWire, RequestBody};
 use brain_protocol::envelope::response::{
-    ErrorCategoryWire, ErrorCodeWire, ErrorResponse, PongResponse, ResponseBody, ServerPingResponse,
+    ErrorCategoryWire, ErrorCodeWire, ErrorDetails, ErrorResponse, PongResponse, ResponseBody,
+    ServerPingResponse,
 };
-use brain_protocol::{Frame, ProtocolError};
+use brain_protocol::{Frame, ProtocolError, MAX_PAYLOAD_BYTES};
 
-use crate::routing::{shard_for_memory, RoutingTable};
+use crate::routing::RoutingTable;
 use crate::shard::{DispatchError, ShardHandle};
 
 // ---------------------------------------------------------------------------
@@ -58,11 +54,11 @@ pub(crate) enum ConnPhase {
     AwaitingHello,
     AwaitingAuth,
     Established {
-        space: SpaceId,
         bound_shard: u16,
-        permissions: SpacePermissions,
         /// Resolved scope for this connection, derived entirely from the
-        /// presented API key.
+        /// presented API key. The authoritative record of who the caller is:
+        /// the space id and permissions are read from here rather than
+        /// duplicated alongside it.
         scope: RequestScope,
     },
 }
@@ -96,10 +92,13 @@ pub(crate) struct ConnState {
     /// per-shard, so a txn's whole lifecycle must land on one shard. This
     /// router records the begin-time shard and pins the commit/abort to it.
     pub(crate) txn_shards: TxnShardRouter,
+    /// Whether this connection's transport protects its contents (TLS, mTLS,
+    /// or a loopback peer). Set once at accept and never changed.
+    pub(crate) transport_confidential: bool,
 }
 
 impl ConnState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(transport_confidential: bool) -> Self {
         Self {
             phase: ConnPhase::AwaitingHello,
             connection_id: [0u8; 16],
@@ -107,6 +106,7 @@ impl ConnState {
             last_revocation_check: Instant::now(),
             opened_txn: false,
             txn_shards: TxnShardRouter::new(),
+            transport_confidential,
         }
     }
 }
@@ -126,32 +126,38 @@ const TERMINATED_TXN_ROUTE_WINDOW: usize = 256;
 /// `TXN_COMMIT` / `TXN_ABORT` misroute to the bound shard (`TxnNotFound`,
 /// losing the buffered writes). So when the active tier is full a fresh
 /// `TXN_BEGIN` is instead REJECTED with `TransactionLimitExceeded`; only
-/// confirmed-terminated / begin-rejected routes ever leave the tier (via
+/// confirmed-terminated / definitively refused routes ever leave the tier (via
 /// [`TxnShardRouter::apply_outcome`]). Sized well above any realistic count of
 /// concurrently-open transactions on one connection.
 const ACTIVE_TXN_ROUTE_CAP: usize = 1024;
 
-/// Outcome of a dispatched transaction op, reported back to the router by the
-/// per-op task once the shard has actually answered. Drives route lifetime:
-/// a route is only demoted or dropped on a *confirmed* outcome, never
-/// optimistically at dispatch time (a commit that is lost, times out, or is
-/// rejected before reaching the shard leaves its route in place so an
-/// idempotent retry still resolves it).
+/// Completion of a BEGIN attempt or confirmation of a terminal transaction.
 pub(crate) struct TxnRouteOutcome {
     pub(crate) txn_id: [u8; 16],
     pub(crate) kind: TxnRouteOutcomeKind,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum TxnRouteOutcomeKind {
-    /// A `TXN_COMMIT` / `TXN_ABORT` reached a definitive terminal state — the
-    /// shard acked it, or reported the txn already gone (`TxnNotFound` /
-    /// `TxnExpired`). Demote the route into the bounded retry window so an
-    /// idempotent retry still reaches the shard holding the replay response.
-    ConfirmedTerminal,
-    /// A `TXN_BEGIN` was definitively rejected by the shard (it never opened).
-    /// Drop the optimistically-recorded route so it doesn't sit in the active
-    /// tier until the backstop cap reclaims it.
+    ConfirmedTerminal(u16),
+    BeginSucceeded(u16),
+    BeginUnconfirmed(u16),
     BeginRejected,
+}
+
+struct ActiveTxnRoute {
+    shard: u16,
+    latest_begin_shard: u16,
+    pending_begins: usize,
+    state: ActiveTxnRouteState,
+}
+
+#[derive(PartialEq, Eq)]
+enum ActiveTxnRouteState {
+    Optimistic,
+    Unconfirmed,
+    Succeeded,
+    Terminated,
 }
 
 /// Per-connection `txn_id` → begin-shard routing table.
@@ -159,26 +165,17 @@ pub(crate) enum TxnRouteOutcomeKind {
 /// Split into two tiers so the state a pooled, long-lived connection carries
 /// is bounded regardless of how many transactions it runs:
 ///
-/// - `active`: transactions begun on this connection whose terminal outcome
-///   has not been confirmed. A terminal `TXN_COMMIT` / `TXN_ABORT` moves an
-///   entry out *only once the shard confirms it* (see [`TxnRouteOutcome`]) —
-///   never at dispatch time — so a mid-flight or failed terminal keeps its
-///   route long enough for a retry to resolve. The tier is hard-capped at
-///   [`ACTIVE_TXN_ROUTE_CAP`]: a live route is never evicted (that would
-///   misroute a later commit/abort), so a `TXN_BEGIN` that would exceed the cap
-///   is rejected rather than admitted — see [`TxnShardRouter::begin`].
+/// - `active`: routes for open transactions and outstanding BEGIN attempts.
+///   A confirmed terminal moves its route to the retry window once outstanding
+///   BEGINs for that ID settle. A BEGIN that would exceed
+///   [`ACTIVE_TXN_ROUTE_CAP`] is refused.
 /// - `terminated`: a bounded FIFO window of confirmed-terminated txns. Retained
 ///   only briefly so an idempotent retry of a delegated `TXN_COMMIT` /
 ///   `TXN_ABORT` still routes to the shard holding the cached replay response.
 ///   Oldest entries are evicted once the window is full, so this tier can never
 ///   grow past [`TERMINATED_TXN_ROUTE_WINDOW`].
 pub(crate) struct TxnShardRouter {
-    active: std::collections::HashMap<[u8; 16], u16>,
-    /// Begin-order of active `txn_id`s, for oldest-begun backstop eviction.
-    /// May hold ids no longer in `active` (a confirmed terminal removes from
-    /// the map but not from here); such stale ids are skipped on eviction and
-    /// compacted out when the deque outgrows the live set.
-    active_order: std::collections::VecDeque<[u8; 16]>,
+    active: std::collections::HashMap<[u8; 16], ActiveTxnRoute>,
     terminated: std::collections::HashMap<[u8; 16], u16>,
     terminated_order: std::collections::VecDeque<[u8; 16]>,
 }
@@ -187,40 +184,36 @@ impl TxnShardRouter {
     pub(crate) fn new() -> Self {
         Self {
             active: std::collections::HashMap::new(),
-            active_order: std::collections::VecDeque::new(),
             terminated: std::collections::HashMap::new(),
             terminated_order: std::collections::VecDeque::new(),
         }
     }
 
-    /// Record the shard a `TXN_BEGIN` landed on, enforcing the active-tier
-    /// hard cap.
-    ///
-    /// Returns `true` when the route was recorded (dispatch the begin) and
-    /// `false` when the active tier is full of live, unconfirmed routes (reject
-    /// the begin — the caller surfaces `TransactionLimitExceeded`). A live route
-    /// is NEVER evicted to make room: evicting one would make its later
-    /// `TXN_COMMIT` / `TXN_ABORT` fail to resolve and misroute to the bound
-    /// shard, losing the buffered writes. Re-recording an already-active
-    /// `txn_id` (an idempotent re-begin) is always accepted — it updates the
-    /// existing entry rather than growing the tier.
+    /// Record a BEGIN attempt before dispatch. Both the active tier and the
+    /// number of outstanding BEGINs for any single ID are capped.
     #[must_use]
     pub(crate) fn begin(&mut self, txn_id: [u8; 16], shard: u16) -> bool {
-        let known = self.active.contains_key(&txn_id);
-        if !known && self.active.len() >= ACTIVE_TXN_ROUTE_CAP {
-            // Full of genuinely-open transactions. Reject rather than evict a
-            // live route; only terminated/rejected routes free up capacity.
+        let at_capacity = self.active.len() >= ACTIVE_TXN_ROUTE_CAP;
+        let route = match self.active.entry(txn_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) if !at_capacity => {
+                entry.insert(ActiveTxnRoute {
+                    shard,
+                    latest_begin_shard: shard,
+                    pending_begins: 0,
+                    state: ActiveTxnRouteState::Optimistic,
+                })
+            }
+            std::collections::hash_map::Entry::Vacant(_) => return false,
+        };
+        if route.pending_begins >= ACTIVE_TXN_ROUTE_CAP {
             return false;
         }
-        if self.active.insert(txn_id, shard).is_none() {
-            self.active_order.push_back(txn_id);
+        if route.state == ActiveTxnRouteState::Optimistic {
+            route.shard = shard;
         }
-        // Keep the order deque from accumulating stale ids (terminated txns
-        // whose id lingers here) without bound on a high-churn connection:
-        // once it dwarfs the live set, drop the dead ids.
-        if self.active_order.len() > self.active.len().saturating_mul(2) + ACTIVE_TXN_ROUTE_CAP {
-            self.active_order.retain(|id| self.active.contains_key(id));
-        }
+        route.latest_begin_shard = shard;
+        route.pending_begins += 1;
         true
     }
 
@@ -229,34 +222,79 @@ impl TxnShardRouter {
     pub(crate) fn route(&self, txn_id: &[u8; 16]) -> Option<u16> {
         self.active
             .get(txn_id)
-            .or_else(|| self.terminated.get(txn_id))
-            .copied()
+            .map(|route| route.shard)
+            .or_else(|| self.terminated.get(txn_id).copied())
     }
 
-    /// Apply a confirmed transaction outcome reported by the per-op task.
     pub(crate) fn apply_outcome(&mut self, outcome: TxnRouteOutcome) {
         match outcome.kind {
-            TxnRouteOutcomeKind::ConfirmedTerminal => self.confirm_terminated(&outcome.txn_id),
-            TxnRouteOutcomeKind::BeginRejected => self.remove_active(&outcome.txn_id),
+            TxnRouteOutcomeKind::ConfirmedTerminal(shard) => {
+                self.confirm_terminated(&outcome.txn_id, shard);
+            }
+            kind => self.finish_begin(&outcome.txn_id, kind),
         }
     }
 
-    /// Retire a transaction on a *confirmed* terminal `TXN_COMMIT` /
-    /// `TXN_ABORT`: drop it from the active tier and, if it was active, park
-    /// its route in the bounded terminated window so a delegated retry still
-    /// routes home. A confirmation for an already-terminated (or never-begun)
-    /// txn is a no-op against the active tier and leaves the window untouched.
-    pub(crate) fn confirm_terminated(&mut self, txn_id: &[u8; 16]) {
-        if let Some(shard) = self.active.remove(txn_id) {
+    pub fn reject_begin(&mut self, txn_id: &[u8; 16]) {
+        self.finish_begin(txn_id, TxnRouteOutcomeKind::BeginRejected);
+    }
+
+    fn finish_begin(&mut self, txn_id: &[u8; 16], kind: TxnRouteOutcomeKind) {
+        let Some(route) = self.active.get_mut(txn_id) else {
+            return;
+        };
+        route.pending_begins -= 1;
+        match kind {
+            TxnRouteOutcomeKind::BeginSucceeded(shard)
+                if route.state != ActiveTxnRouteState::Terminated || route.shard != shard =>
+            {
+                route.shard = shard;
+                route.state = ActiveTxnRouteState::Succeeded;
+            }
+            TxnRouteOutcomeKind::BeginUnconfirmed(shard)
+                if (shard == route.latest_begin_shard && shard != route.shard)
+                    || (shard == route.shard && route.state == ActiveTxnRouteState::Optimistic) =>
+            {
+                route.shard = shard;
+                route.state = ActiveTxnRouteState::Unconfirmed;
+            }
+            _ => {}
+        }
+        self.retire_completed_route(txn_id);
+    }
+
+    fn confirm_terminated(&mut self, txn_id: &[u8; 16], shard: u16) {
+        let Some(route) = self
+            .active
+            .get_mut(txn_id)
+            .filter(|route| route.shard == shard)
+        else {
+            return;
+        };
+        route.state = ActiveTxnRouteState::Terminated;
+        self.retire_completed_route(txn_id);
+    }
+
+    // Keep the active slot until its BEGIN results are accounted for, so a
+    // delayed completion cannot consume an attempt on a replacement route.
+    fn retire_completed_route(&mut self, txn_id: &[u8; 16]) {
+        let Some(route) = self.active.get(txn_id) else {
+            return;
+        };
+        if route.pending_begins != 0
+            || matches!(
+                route.state,
+                ActiveTxnRouteState::Unconfirmed | ActiveTxnRouteState::Succeeded
+            )
+        {
+            return;
+        }
+        let terminated_shard =
+            (route.state == ActiveTxnRouteState::Terminated).then_some(route.shard);
+        self.active.remove(txn_id);
+        if let Some(shard) = terminated_shard {
             self.push_terminated(*txn_id, shard);
         }
-    }
-
-    /// Drop a route from the active tier without parking it in the retry
-    /// window — used when a `TXN_BEGIN` was definitively rejected and the txn
-    /// never opened, so there is no replay response to route a retry to.
-    pub(crate) fn remove_active(&mut self, txn_id: &[u8; 16]) {
-        self.active.remove(txn_id);
     }
 
     fn push_terminated(&mut self, txn_id: [u8; 16], shard: u16) {
@@ -274,10 +312,13 @@ impl TxnShardRouter {
     }
 
     /// Total routing entries currently held (active + terminated window).
-    /// Test/introspection helper; the active tier is bounded by
-    /// [`ACTIVE_TXN_ROUTE_CAP`] and the terminated tier by
-    /// [`TERMINATED_TXN_ROUTE_WINDOW`].
-    pub(crate) fn len(&self) -> usize {
+    ///
+    /// Only the tests need this: it is how they assert that neither tier
+    /// grows without bound (`ACTIVE_TXN_ROUTE_CAP` and
+    /// `TERMINATED_TXN_ROUTE_WINDOW`). Gated rather than suppressed, so the
+    /// lib build is not carrying a method nothing calls.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
         self.active.len() + self.terminated.len()
     }
 }
@@ -333,7 +374,6 @@ pub(crate) enum Action {
     /// and the per-sub task emits its own final EOS.
     CancelSubscribe(CancelSubscribe),
     CloseWith(Frame),
-    Close,
     Nothing,
 }
 
@@ -351,6 +391,10 @@ pub(crate) struct OpDispatch {
     /// the originating connection — drives the connection-drop
     /// auto-abort sweep.
     pub(crate) connection_id: [u8; 16],
+    /// Whether the connection this op arrived on protects its contents.
+    /// Carried through to the `RequestCaller` so an op that accepts a secret
+    /// can refuse a transport that would expose it.
+    pub(crate) transport_confidential: bool,
     /// Effective-identity selector, present iff the request carried an
     /// `act_as` field that passed the R1/R2 authorization checks in
     /// `dispatch_frame`. When `Some`, `run_op_dispatch` builds the
@@ -372,6 +416,13 @@ pub(crate) struct SubscribeStart {
     /// Used to space-wall the one-time `similar_to` reference-vector
     /// lookup against the owning shard.
     pub(crate) space: SpaceId,
+    /// Effective namespace, chosen the same way as `space`: the `act_as`
+    /// target when present, else the connection's own. The reference-vector
+    /// lookup resolves one memory from a bare id, so it needs the owning
+    /// namespace to pick that tenant's store — without it the shard would have
+    /// to search every store and take the first match, which is a cross-tenant
+    /// read once stores are per-namespace.
+    pub(crate) namespace: String,
 }
 
 pub(crate) enum CancelSubscribe {
@@ -506,7 +557,7 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
             // routing they gate — are the exact same logic the normal
             // path runs; see `check_act_as` and `pick_target_shard`'s
             // `act_as` branch.
-            let (effective_space, target_shard) = match &sub_req.act_as {
+            let (effective_space, effective_namespace, target_shard) = match &sub_req.act_as {
                 Some(a) => {
                     if let Err((code, message)) = check_act_as(&scope, a) {
                         return Action::Inline(error_frame(stream_id, code, message));
@@ -516,14 +567,18 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
                     // the structured string selector (namespace folded into the
                     // seed). An empty selector means the connection's key-bound
                     // space. Must match `RequestScope::to_effective_caller`.
-                    let eff = if a.space_id.is_empty() {
+                    let eff = if a.space.is_empty() {
                         scope.space_id
                     } else {
-                        SpaceId::derive_from_string(&a.namespace, &a.space_id)
+                        SpaceId::derive_from_string(&a.namespace, &a.space)
                     };
-                    (eff, routing.shard_for_space(eff))
+                    (
+                        eff,
+                        a.namespace.clone(),
+                        pick_target_shard(bound_shard, &routing, Some(a)).unwrap_or(bound_shard),
+                    )
                 }
-                None => (scope.space_id, bound_shard),
+                None => (scope.space_id, scope.namespace.clone(), bound_shard),
             };
             // Under scoped API-key auth, a subscriber may only receive its
             // own (effective) space's events. `filter.spaces == None`/empty
@@ -546,6 +601,7 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
                 req: sub_req,
                 target_shard,
                 space: effective_space,
+                namespace: effective_namespace,
             });
         }
         RequestBody::Unsubscribe(un_req) => {
@@ -576,13 +632,14 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
         }
     }
 
-    // Route + dispatch. `act_as` ops route to the TARGET space's shard so
-    // the impersonated op lands on that identity's real timeline /
-    // idempotency domain; memory-bearing requests route to the memory's
-    // shard; everything else lands on the principal's bound shard.
+    // Route + dispatch. An `act_as` request lands on the target identity's
+    // shard so the impersonated write joins that identity's timeline and
+    // idempotency domain. Every other request uses its own namespace's bound
+    // shard; memories a caller may act on belong to a space of that namespace,
+    // and a namespace lives on exactly one shard (architecture §3a).
     let routing = topology.routing.load_full();
     let mut target_shard =
-        pick_target_shard(&req, bound_shard, &routing, brain_protocol::act_as_of(&req))
+        pick_target_shard(bound_shard, &routing, brain_protocol::act_as_of(&req))
             .unwrap_or(bound_shard);
     // Transaction shard affinity. A txn's `TxnStore` lives on the shard the
     // `TXN_BEGIN` landed on; a delegated begin routes to the target space's
@@ -646,6 +703,7 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
         // on the new entry; the connection-drop sweep needs it to
         // find buffered work owned by a dying connection.
         connection_id: state.connection_id,
+        transport_confidential: state.transport_confidential,
         act_as,
     })
 }
@@ -741,7 +799,7 @@ fn on_auth(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
                     ErrorCode::Unauthenticated
                 }
                 AuthError::UnsupportedMethod => ErrorCode::NoSuchAuthMethod,
-                AuthError::Storage(_) => ErrorCode::Internal,
+                AuthError::Storage(_) => ErrorCode::AuthBackendUnavailable,
             };
             return Action::CloseWith(error_frame(0, code, &e.to_string()));
         }
@@ -751,12 +809,13 @@ fn on_auth(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
     // Refcount-bump load. The published table may swap between AUTH
     // and a later request; both observers see a coherent snapshot.
     let routing = topology.routing.load_full();
-    let bound_shard = routing.shard_for_space(space);
+    // The connection binds to the shard that owns its key's NAMESPACE: a
+    // namespace lives on exactly one shard, so every space the key can
+    // reach is on that shard (architecture §3a).
+    let bound_shard = routing.shard_for_namespace(&scope.namespace);
     let permissions = scope.to_space_permissions();
     state.phase = ConnPhase::Established {
-        space,
         bound_shard,
-        permissions,
         scope: scope.clone(),
     };
     // AUTH is the authoritative revocation check; anchor the live-re-check
@@ -826,13 +885,21 @@ pub(crate) async fn run_op_dispatch(
     shards: Arc<Vec<ShardHandle>>,
     txn_route_tx: Option<flume::Sender<TxnRouteOutcome>>,
 ) -> Vec<Frame> {
+    let txn_kind = txn_route_tx
+        .as_ref()
+        .and_then(|_| txn_req_kind(&op.req, op.target_shard));
+    let mut pending_begin = match (&txn_route_tx, &txn_kind) {
+        (Some(tx), Some(TxnReqKind::Begin(txn_id, _))) => Some(PendingBeginOutcome {
+            tx,
+            txn_id: *txn_id,
+            kind: TxnRouteOutcomeKind::BeginUnconfirmed(op.target_shard),
+        }),
+        _ => None,
+    };
     let stream_id = op.stream_id;
     let shard = match shards.get(op.target_shard as usize) {
         Some(s) => s,
         None => {
-            // The op never reached a shard, so any txn route it carries stays
-            // active (unconfirmed): no outcome is reported. A retry that lands
-            // on a valid shard will still resolve the route.
             return vec![error_frame(
                 stream_id,
                 ErrorCode::ShardUnavailable,
@@ -844,19 +911,50 @@ pub(crate) async fn run_op_dispatch(
             )];
         }
     };
-    // Build the caller. For an `act_as` request the effective caller runs
-    // as the target `(namespace, space)` under the fixed STANDARD_SPACE
-    // mask; otherwise the op runs as the connection principal's own
-    // key-bound identity. Authorization (R1/R2) was already enforced in
-    // `dispatch_frame`; this only materializes the identity.
+    // Build the caller. For an `act_as` request the effective caller runs as
+    // the target `(namespace, space)`, for the end user the selector names,
+    // holding `grant & principal & DELEGABLE` and nothing else; otherwise
+    // the op runs as the connection principal's own key-bound identity.
+    // Authorization (R1/R2) was already enforced in `dispatch_frame`; this
+    // only materializes the identity.
     let caller = match &op.act_as {
-        Some(a) => op.scope.to_effective_caller(a, op.connection_id),
+        // A selector naming a subject that is not a subject is refused here,
+        // before any work runs: the rows of a reshaped subject string would
+        // belong to an end user nobody can name again and nobody can erase.
+        Some(a) => match op.scope.to_effective_caller(a, op.connection_id) {
+            Ok(caller) => caller,
+            Err(message) => {
+                if let Some(begin) = &mut pending_begin {
+                    begin.kind = TxnRouteOutcomeKind::BeginRejected;
+                }
+                return vec![error_frame(stream_id, ErrorCode::ActAsDenied, &message)];
+            }
+        },
         None => op.scope.to_caller(op.connection_id),
+    };
+    if matches!(&op.req, RequestBody::Recall(recall) if recall.scope == RecallScopeWire::Namespace)
+    {
+        if let Err(error) = caller.require(bits::RECALL, "RECALL") {
+            return vec![error_frame_from_op_error(stream_id, &error)];
+        }
+        return vec![error_frame(
+            stream_id,
+            ErrorCode::InvalidArgument,
+            "recall requires exactly one space",
+        )];
+    }
+    // A delegated caller can never hold LLM_CREDENTIAL (it is not delegable),
+    // so this only ever matters for the principal's own identity.
+    let caller = if op.transport_confidential {
+        caller.with_confidential_transport()
+    } else {
+        caller
     };
     // Root of the per-request trace. Held open for the whole op; the shard
     // re-enters a clone via `.instrument()` so `brain.encode` nests under it
-    // across the Tokio→Glommio hop. In Phase 1 this is a trace root; once the
-    // wire carries `traceparent` it becomes a child of the remote context.
+    // across the Tokio→Glommio hop. This is a trace root while the wire carries
+    // no `traceparent`; once the wire carries one it becomes a child of the
+    // remote context.
     //
     // `brain.space_id` is the EFFECTIVE identity (the target under act_as).
     // Under delegation we also record the acting connection principal —
@@ -904,52 +1002,17 @@ pub(crate) async fn run_op_dispatch(
             request_span.record("span_id", span_ctx.span_id().to_string());
         }
     }
-    // Namespace-wide RECALL cannot be served by a single shard — a namespace's
-    // spaces are spread across shards. Fan the raw-candidate gather out to every
-    // shard, merge the pools, and shape once on the bound (coordinator) shard.
-    if let RequestBody::Recall(r) = &op.req {
-        if matches!(
-            r.scope,
-            brain_protocol::ops::memory::RecallScopeWire::Namespace
-        ) {
-            // A transaction lives on exactly one shard; a namespace-wide read
-            // fans out to all of them, where the txn does not exist. The two
-            // are incoherent — reject rather than fail with TxnNotFound on the
-            // other shards.
-            if r.txn_id.is_some() {
-                return vec![error_frame(
-                    stream_id,
-                    ErrorCode::InvalidArgument,
-                    "namespace-wide recall (scope=Namespace) is not supported inside a transaction",
-                )];
-            }
-            return run_namespace_recall(
-                stream_id,
-                r.clone(),
-                caller,
-                op.target_shard,
-                shards,
-                request_span,
-            )
-            .await;
-        }
-    }
-
-    // Capture the txn identity before the request is consumed by dispatch, so
-    // the confirmed outcome can be reported back to the router once the shard
-    // answers. Only txn ops carry a kind; everything else reports nothing.
-    let txn_kind = txn_route_tx.as_ref().and_then(|_| txn_req_kind(&op.req));
-
     let result = shard
         .dispatch_op(op.req, caller, request_span.clone())
         .await;
 
-    // Report the confirmed transaction outcome to the per-connection router.
-    // Absent a confirmation (transient failure, disconnect, unreachable shard)
-    // the route is deliberately left in the active tier so a retry resolves it.
     if let (Some(tx), Some(kind)) = (txn_route_tx.as_ref(), txn_kind) {
         if let Some(outcome) = classify_txn_route_outcome(kind, &result) {
-            let _ = tx.send(outcome);
+            if let Some(mut begin) = pending_begin.take() {
+                begin.kind = outcome.kind;
+            } else {
+                let _ = tx.send(outcome);
+            }
         }
     }
 
@@ -959,12 +1022,19 @@ pub(crate) async fn run_op_dispatch(
                 vec![build_response_frame(stream_id, true, body)]
             }
             brain_ops::DispatchOutcome::Stream(bodies) => {
+                // A replaced frame carries EOS, so the stream is over at that
+                // point; emitting the remaining bodies would put frames on a
+                // stream the client has already seen terminate.
                 let n = bodies.len();
-                bodies
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, body)| build_response_frame(stream_id, i + 1 == n, body))
-                    .collect()
+                let mut out = Vec::with_capacity(n);
+                for (i, body) in bodies.into_iter().enumerate() {
+                    let (frame, replaced) = encode_response_frame(stream_id, i + 1 == n, body);
+                    out.push(frame);
+                    if replaced {
+                        break;
+                    }
+                }
+                out
             }
         },
         Err(DispatchError::ShardDisconnected) => vec![error_frame(
@@ -976,99 +1046,18 @@ pub(crate) async fn run_op_dispatch(
     }
 }
 
-/// Namespace-wide RECALL fan-out (Phase C). A namespace's spaces are spread
-/// across shards, so this:
-///   1. fans the raw-candidate gather out to EVERY shard in parallel (each
-///      shard scopes to the caller's namespace across its own spaces),
-///   2. merges the pools into one global candidate pool (RRF by within-shard
-///      rank, deduped, bounded),
-///   3. shapes once on the bound (coordinator) shard, over the merged pool.
-///
-/// Fail-closed: if any shard's gather errors, the whole read fails rather than
-/// silently returning a partial answer that drops a shard's spaces. The tenant
-/// wall is enforced per shard (Phase B `admits`, namespace unconditional), so
-/// the fan-out can never gather another tenant's rows.
-async fn run_namespace_recall(
-    stream_id: u32,
-    req: brain_protocol::ops::memory::RecallRequest,
-    caller: brain_ops::RequestCaller,
-    coordinator_shard: u16,
-    shards: Arc<Vec<ShardHandle>>,
-    request_span: tracing::Span,
-) -> Vec<Frame> {
-    use brain_protocol::envelope::response::ResponseBody;
+struct PendingBeginOutcome<'a> {
+    tx: &'a flume::Sender<TxnRouteOutcome>,
+    txn_id: [u8; 16],
+    kind: TxnRouteOutcomeKind,
+}
 
-    if shards.is_empty() {
-        return vec![error_frame(
-            stream_id,
-            ErrorCode::ShardUnavailable,
-            "no shards available for namespace-wide recall",
-        )];
-    }
-
-    // Stage 1 — parallel fan-out of the raw-candidate gather to every shard.
-    let mut set = tokio::task::JoinSet::new();
-    for shard in shards.iter() {
-        let shard = shard.clone();
-        let req = req.clone();
-        let caller = caller.clone();
-        let span = request_span.clone();
-        set.spawn(async move { shard.recall_gather(req, caller, span).await });
-    }
-    let mut partials: Vec<brain_ops::NamespaceRecallPartial> = Vec::with_capacity(shards.len());
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(Ok(partial)) => partials.push(partial),
-            Ok(Err(DispatchError::ShardDisconnected)) => {
-                return vec![error_frame(
-                    stream_id,
-                    ErrorCode::ShardUnavailable,
-                    "a shard is no longer accepting requests (namespace recall)",
-                )];
-            }
-            Ok(Err(DispatchError::Op(e))) => return vec![error_frame_from_op_error(stream_id, &e)],
-            Err(join_err) => {
-                return vec![error_frame(
-                    stream_id,
-                    ErrorCode::Internal,
-                    &format!("namespace recall gather task failed: {join_err}"),
-                )];
-            }
-        }
-    }
-
-    // Stage 2 — global merge across shards: candidate pool + HyPE union + the
-    // best grounded answer (so a grounded commit fires even when the subject's
-    // facts live off the coordinator).
-    let merged = brain_ops::merge_namespace_partials(partials);
-
-    // Stage 3 — single global shaping pass on the coordinator (bound) shard.
-    let Some(coordinator) = shards.get(coordinator_shard as usize) else {
-        return vec![error_frame(
-            stream_id,
-            ErrorCode::ShardUnavailable,
-            &format!(
-                "coordinator shard {} out of range [0, {})",
-                coordinator_shard,
-                shards.len()
-            ),
-        )];
-    };
-    match coordinator
-        .recall_shape_merged(merged, req, caller, request_span)
-        .await
-    {
-        Ok(frame) => vec![build_response_frame(
-            stream_id,
-            true,
-            ResponseBody::Recall(frame),
-        )],
-        Err(DispatchError::ShardDisconnected) => vec![error_frame(
-            stream_id,
-            ErrorCode::ShardUnavailable,
-            "coordinator shard is no longer accepting requests",
-        )],
-        Err(DispatchError::Op(e)) => vec![error_frame_from_op_error(stream_id, &e)],
+impl Drop for PendingBeginOutcome<'_> {
+    fn drop(&mut self) {
+        let _ = self.tx.send(TxnRouteOutcome {
+            txn_id: self.txn_id,
+            kind: self.kind,
+        });
     }
 }
 
@@ -1076,34 +1065,27 @@ async fn run_namespace_recall(
 /// Captured before `dispatch_op` consumes the request body so the router can
 /// be updated from the shard's actual outcome.
 enum TxnReqKind {
-    Begin([u8; 16]),
-    Commit([u8; 16]),
-    Abort([u8; 16]),
+    Begin([u8; 16], u16),
+    Commit([u8; 16], u16),
+    Abort([u8; 16], u16),
 }
 
-fn txn_req_kind(req: &RequestBody) -> Option<TxnReqKind> {
+fn txn_req_kind(req: &RequestBody, shard: u16) -> Option<TxnReqKind> {
     match req {
-        RequestBody::TxnBegin(r) => Some(TxnReqKind::Begin(r.txn_id)),
-        RequestBody::TxnCommit(r) => Some(TxnReqKind::Commit(r.txn_id)),
-        RequestBody::TxnAbort(r) => Some(TxnReqKind::Abort(r.txn_id)),
+        RequestBody::TxnBegin(r) => Some(TxnReqKind::Begin(r.txn_id, shard)),
+        RequestBody::TxnCommit(r) => Some(TxnReqKind::Commit(r.txn_id, shard)),
+        RequestBody::TxnAbort(r) => Some(TxnReqKind::Abort(r.txn_id, shard)),
         _ => None,
     }
 }
 
-/// Map a dispatched txn op's shard result to the route-lifetime action, if any.
-///
-/// - A committed/aborted txn that the shard acked, or reports already gone
-///   (`TxnNotFound` / `TxnExpired`), is a confirmed terminal: demote the route.
-/// - A begin the shard *definitively* rejected (a client/logic error, not a
-///   transient infra failure) never opened: drop its optimistic route.
-/// - Every other failure (transient overload / internal / retrieval error, a
-///   shard disconnect) is left unreported so the route stays active for a retry.
+/// Every BEGIN settles an attempt. COMMIT and ABORT report confirmed terminals.
 fn classify_txn_route_outcome(
     kind: TxnReqKind,
     result: &Result<brain_ops::DispatchOutcome, DispatchError>,
 ) -> Option<TxnRouteOutcome> {
     match kind {
-        TxnReqKind::Commit(txn_id) | TxnReqKind::Abort(txn_id) => {
+        TxnReqKind::Commit(txn_id, shard) | TxnReqKind::Abort(txn_id, shard) => {
             let confirmed = match result {
                 Ok(_) => true,
                 Err(DispatchError::Op(e)) => matches!(
@@ -1115,19 +1097,19 @@ fn classify_txn_route_outcome(
             };
             confirmed.then_some(TxnRouteOutcome {
                 txn_id,
-                kind: TxnRouteOutcomeKind::ConfirmedTerminal,
+                kind: TxnRouteOutcomeKind::ConfirmedTerminal(shard),
             })
         }
-        TxnReqKind::Begin(txn_id) => match result {
-            // Begin succeeded: the route stays active for the txn's lifetime.
-            Ok(_) => None,
-            Err(e) if is_transient_dispatch_error(e) => None,
-            // Definitive rejection: the txn never opened — drop the route.
-            Err(_) => Some(TxnRouteOutcome {
-                txn_id,
-                kind: TxnRouteOutcomeKind::BeginRejected,
-            }),
-        },
+        TxnReqKind::Begin(txn_id, shard) => Some(TxnRouteOutcome {
+            txn_id,
+            kind: match result {
+                Ok(_) => TxnRouteOutcomeKind::BeginSucceeded(shard),
+                Err(e) if is_transient_dispatch_error(e) => {
+                    TxnRouteOutcomeKind::BeginUnconfirmed(shard)
+                }
+                Err(_) => TxnRouteOutcomeKind::BeginRejected,
+            },
+        }),
     }
 }
 
@@ -1136,11 +1118,10 @@ fn classify_txn_route_outcome(
 fn is_transient_dispatch_error(e: &DispatchError) -> bool {
     match e {
         DispatchError::ShardDisconnected => true,
+        DispatchError::Op(brain_ops::error::OpError::TxnStoreFull) => false,
         DispatchError::Op(op) => matches!(
             op.error_code(),
-            brain_ops::error::ErrorCode::Overloaded
-                | brain_ops::error::ErrorCode::RetrievalUnavailable
-                | brain_ops::error::ErrorCode::InternalError
+            brain_ops::error::ErrorCode::Overloaded | brain_ops::error::ErrorCode::InternalError
         ),
     }
 }
@@ -1181,13 +1162,12 @@ fn check_act_as(
             "act_as: target namespace is not in the principal's may_act allowlist",
         ));
     }
-    // R4 extension — explicit delegated grant. A delegated op normally runs
-    // under the fixed STANDARD_SPACE mask; `act_as.grant` lets the trusted
-    // delegator add SCHEMA_UPLOAD / ADMIN for this one op. Hard-reject (never
-    // silently mask) a grant that names a non-delegable bit or one the
-    // delegator does not itself hold: a caller asking for rights it can't
-    // have gets a clear ActAsDenied rather than a confusing downstream
-    // PermissionDenied.
+    // R4 — the delegated grant. A delegated op holds `grant & principal &
+    // DELEGABLE` and nothing more: there is no floor, so a selector names
+    // every bit its op needs. Hard-reject (never silently mask) a grant that
+    // names a non-delegable bit or one the delegator does not itself hold: a
+    // caller asking for rights it can't have gets a clear ActAsDenied rather
+    // than a confusing downstream PermissionDenied.
     if let Some(message) = act_as_grant_violation(scope.permissions, a.grant) {
         return Err((ErrorCode::ActAsDenied, message));
     }
@@ -1246,50 +1226,34 @@ fn enforce_live_revocation(
             );
             Some(Action::CloseWith(error_frame(
                 stream_id,
-                ErrorCode::Internal,
+                ErrorCode::AuthBackendUnavailable,
                 "api-key store unavailable; closing connection",
             )))
         }
     }
 }
 
+/// Selects the shard for a request. An `act_as` request lands on the target
+/// identity's shard so its impersonated write joins that identity's timeline
+/// and idempotency domain. Every other request lands on its own namespace's
+/// shard; memories a caller may act on belong to a space of that namespace,
+/// and a namespace lives on exactly one shard (architecture §3a).
 fn pick_target_shard(
-    req: &RequestBody,
     bound_shard: u16,
     routing: &RoutingTable,
     act_as: Option<&brain_protocol::ActAs>,
 ) -> Option<u16> {
-    // `act_as` ops route to the TARGET space's shard, unconditionally and
-    // generically over every act-as-capable op — the impersonated op must
-    // land on the target identity's timeline / idempotency domain, not the
-    // memory's or the principal's. This takes precedence over the
-    // memory-shard routing below; for a target's own memories the two
-    // agree (the MemoryId was minted on that same shard at write time).
+    // An impersonated write joins the target identity's timeline and
+    // idempotency domain.
     if let Some(a) = act_as {
-        // A non-empty selector routes to the derived target space's shard;
-        // an empty selector (key-bound space) falls through to the
-        // memory/space routing below. Must match `to_effective_caller`.
-        if !a.space_id.is_empty() {
-            return Some(
-                routing.shard_for_space(SpaceId::derive_from_string(&a.namespace, &a.space_id)),
-            );
+        // A non-empty selector names a space of the target NAMESPACE, which
+        // is owned by one shard. An empty selector means the connection's own
+        // key-bound space, which is already on the bound shard.
+        if !a.space.is_empty() {
+            return Some(routing.shard_for_namespace(&a.namespace));
         }
     }
-    // Requests carrying a target MemoryId route by memory shard; other
-    // requests use the space's bound shard. The `source` end of LINK /
-    // UNLINK is the routing anchor; the `target`
-    // memory's shard may differ (cross-shard edges land later).
-    match req {
-        RequestBody::Forget(r) => Some(shard_for_memory(brain_core::MemoryId::from_raw(
-            r.memory_id,
-        ))),
-        RequestBody::Link(r) => Some(shard_for_memory(brain_core::MemoryId::from_raw(r.source))),
-        RequestBody::Unlink(r) => Some(shard_for_memory(brain_core::MemoryId::from_raw(r.source))),
-        _ => {
-            let _ = routing; // bound_shard already came from routing
-            Some(bound_shard)
-        }
-    }
+    Some(bound_shard)
 }
 
 // ---------------------------------------------------------------------------
@@ -1310,10 +1274,49 @@ pub(crate) fn build_server_ping_frame() -> Frame {
 const FLAG_EOS: u8 = 1 << 7;
 
 fn build_response_frame(stream_id: u32, eos: bool, body: ResponseBody) -> Frame {
+    encode_response_frame(stream_id, eos, body).0
+}
+
+/// Encode one response body into a frame, reporting whether the body had to
+/// be replaced because it did not fit a frame.
+///
+/// Every response the server emits passes through here, which is why the
+/// frame-size bound is enforced at this point rather than in each handler:
+/// the per-item limits a handler enforces (rows per page, bytes per memory)
+/// multiply out past the 16 MiB frame cap, and `Frame::new` asserts on that,
+/// which under `panic = "abort"` would end the process rather than the
+/// request.
+fn encode_response_frame(stream_id: u32, eos: bool, body: ResponseBody) -> (Frame, bool) {
     let opcode = body.opcode().as_u16();
     let flags = if eos { FLAG_EOS } else { 0 };
     let payload = body.encode();
-    Frame::new(opcode, flags, stream_id, payload)
+    let len = payload.len();
+    match Frame::try_new(opcode, flags, stream_id, payload) {
+        Ok(frame) => (frame, false),
+        Err(_) => (oversize_response_frame(stream_id, len), true),
+    }
+}
+
+/// The frame sent in place of a response body that exceeds the frame cap.
+///
+/// Built with `Frame::new` directly, and deliberately not routed back
+/// through `encode_response_frame`: the message is fixed-shape and a few
+/// dozen bytes, so it fits by construction, and the oversize path therefore
+/// has no way to re-enter itself. It always carries EOS — the stream this
+/// terminates has no further frame coming.
+fn oversize_response_frame(stream_id: u32, encoded_len: usize) -> Frame {
+    let code = ErrorCode::OversizePayload;
+    let body = ResponseBody::Error(ErrorResponse {
+        code: ErrorCodeWire::from(code) as u16,
+        category: ErrorCategoryWire::from(code.category()) as u8,
+        message: format!(
+            "response body is {encoded_len} bytes, over the \
+             {MAX_PAYLOAD_BYTES}-byte frame limit; request fewer items per page"
+        ),
+        details: None,
+        retry_after_ms: None,
+    });
+    Frame::new(body.opcode().as_u16(), FLAG_EOS, stream_id, body.encode())
 }
 
 /// Whether a SUBSCRIBE's `filter.spaces` is allowed for this scope.
@@ -1329,13 +1332,41 @@ fn subscribe_spaces_allowed(own: SpaceId, spaces: Option<&[[u8; 16]]>) -> bool {
 
 pub(crate) fn error_frame(stream_id: u32, code: ErrorCode, message: &str) -> Frame {
     let body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(code),
-        category: ErrorCategoryWire::from(code.category()),
+        code: ErrorCodeWire::from(code) as u16,
+        category: ErrorCategoryWire::from(code.category()) as u8,
         message: message.to_owned(),
         details: None,
         retry_after_ms: None,
     });
     build_response_frame(stream_id, true, body)
+}
+
+/// The structured detail block for an `OpError`, when the error knows which
+/// input it is complaining about.
+///
+/// Clients branch on `details.field` rather than parsing the message, so
+/// every error that carries the offending input's name must surface it here.
+/// Errors that only have a sentence return `None` and the client falls back
+/// to the message.
+fn error_details_for(e: &OpError) -> Option<ErrorDetails> {
+    match e {
+        OpError::InvalidField {
+            field,
+            expected,
+            actual,
+            ..
+        } => Some(ErrorDetails {
+            field: Some(field.clone()),
+            expected: expected.clone(),
+            actual: actual.clone(),
+        }),
+        OpError::PlanError(PlanError::InvalidParameters { field, .. }) => Some(ErrorDetails {
+            field: Some((*field).to_owned()),
+            expected: None,
+            actual: None,
+        }),
+        _ => None,
+    }
 }
 
 fn error_frame_from_op_error(stream_id: u32, e: &OpError) -> Frame {
@@ -1363,14 +1394,15 @@ fn error_frame_from_op_error(stream_id: u32, e: &OpError) -> Frame {
             (ErrorCode::LlmCredentialMissing, None)
         }
         brain_ops::error::ErrorCode::Overloaded => (ErrorCode::Overloaded, Some(1000u32)),
-        brain_ops::error::ErrorCode::RetrievalUnavailable => (ErrorCode::ShardUnavailable, None),
+        brain_ops::error::ErrorCode::ShardStorageFaulted => (ErrorCode::ShardStorageFaulted, None),
+        brain_ops::error::ErrorCode::PermanentFault => (ErrorCode::UnrecoverableInternal, None),
         brain_ops::error::ErrorCode::InternalError => (ErrorCode::Internal, None),
     };
     let body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(code),
-        category: ErrorCategoryWire::from(code.category()),
+        code: ErrorCodeWire::from(code) as u16,
+        category: ErrorCategoryWire::from(code.category()) as u8,
         message: e.to_string(),
-        details: None,
+        details: error_details_for(e),
         retry_after_ms,
     });
     build_response_frame(stream_id, true, body)
@@ -1452,6 +1484,35 @@ mod tests {
     use super::*;
     use brain_protocol::connection::handshake::{AuthCredentials, AuthMethod, HelloCapabilities};
 
+    #[test]
+    fn oversized_response_body_becomes_an_error_frame() {
+        let stream_id = 41;
+        let body = ResponseBody::Error(ErrorResponse {
+            code: ErrorCodeWire::InvalidArgument as u16,
+            category: ErrorCategoryWire::Validation as u8,
+            message: "x".repeat(MAX_PAYLOAD_BYTES + 1),
+            details: None,
+            retry_after_ms: None,
+        });
+
+        let frame = build_response_frame(stream_id, true, body);
+
+        assert!(frame.payload.len() <= MAX_PAYLOAD_BYTES);
+        assert_eq!(frame.header.flags_u8() & FLAG_EOS, FLAG_EOS);
+        assert_eq!(frame.header.stream_id_u32(), stream_id);
+        let decoded = ResponseBody::decode(Opcode::Error, &frame.payload)
+            .expect("replacement frame payload decodes");
+        match decoded {
+            ResponseBody::Error(error) => {
+                assert_eq!(
+                    error.code,
+                    ErrorCodeWire::from(ErrorCode::OversizePayload) as u16
+                )
+            }
+            other => panic!("expected an error response, got {other:?}"),
+        }
+    }
+
     fn test_topology() -> Topology {
         let tmp = tempfile::tempdir().expect("tmpdir");
         let auth_store = Arc::new(
@@ -1516,7 +1577,7 @@ mod tests {
 
     #[test]
     fn hello_transitions_to_awaiting_auth_and_emits_welcome() {
-        let mut state = ConnState::new();
+        let mut state = ConnState::new(true);
         let topo = test_topology();
         let action = dispatch_frame(build_hello_frame(), &mut state, &topo);
         match action {
@@ -1532,7 +1593,7 @@ mod tests {
 
     #[test]
     fn op_before_auth_returns_not_authenticated() {
-        let mut state = ConnState::new();
+        let mut state = ConnState::new(true);
         let topo = test_topology();
         let _ = dispatch_frame(build_hello_frame(), &mut state, &topo);
         // Try an ENCODE while still AwaitingAuth.
@@ -1558,7 +1619,7 @@ mod tests {
 
     #[test]
     fn hello_with_unsupported_version_closes() {
-        let mut state = ConnState::new();
+        let mut state = ConnState::new(true);
         let topo = test_topology();
         let bad = HelloPayload {
             client_id: "tester".into(),
@@ -1584,7 +1645,7 @@ mod tests {
         };
         let body = RequestBody::Ping(payload);
         let frame = Frame::new(Opcode::Ping.as_u16(), FLAG_EOS, 0, body.encode());
-        let mut state = ConnState::new();
+        let mut state = ConnState::new(true);
         let topo = test_topology();
         match dispatch_frame(frame, &mut state, &topo) {
             Action::Inline(f) => assert_eq!(f.header.opcode_u16(), Opcode::Pong.as_u16()),
@@ -1599,7 +1660,7 @@ mod tests {
         // HELLO payload is valid; the only violation is stream_id=1.
         let hello = build_hello_frame();
         let frame = Frame::new(Opcode::Hello.as_u16(), FLAG_EOS, 1, hello.payload);
-        let mut state = ConnState::new();
+        let mut state = ConnState::new(true);
         let topo = test_topology();
         match dispatch_frame(frame, &mut state, &topo) {
             Action::Inline(reply) => {
@@ -1616,7 +1677,7 @@ mod tests {
         // EncodeReq on stream_id = 2 (even). The op is client-bound
         // (`is_request() == true`, `is_connection_level() == false`).
         let frame = Frame::new(Opcode::EncodeReq.as_u16(), FLAG_EOS, 2, Vec::new());
-        let mut state = ConnState::new();
+        let mut state = ConnState::new(true);
         let topo = test_topology();
         match dispatch_frame(frame, &mut state, &topo) {
             Action::Inline(reply) => {
@@ -1645,7 +1706,7 @@ mod tests {
     #[test]
     fn op_stream_must_be_nonzero() {
         let frame = Frame::new(Opcode::EncodeReq.as_u16(), FLAG_EOS, 0, Vec::new());
-        let mut state = ConnState::new();
+        let mut state = ConnState::new(true);
         let topo = test_topology();
         match dispatch_frame(frame, &mut state, &topo) {
             Action::Inline(reply) => {
@@ -1677,7 +1738,7 @@ mod tests {
 
     /// Drive HELLO + AUTH with `secret` and return the established state.
     fn establish(topo: &Topology, secret: Vec<u8>) -> ConnState {
-        let mut state = ConnState::new();
+        let mut state = ConnState::new(true);
         let _ = dispatch_frame(build_hello_frame(), &mut state, topo);
         let auth = AuthPayload {
             method: AuthMethod::Token,
@@ -1710,7 +1771,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
 
         // Within the freshly-anchored window: the op is admitted.
         match dispatch_frame(encode_op_frame(), &mut state, &topo) {
@@ -1750,7 +1811,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
 
         // Force the window to have elapsed without revoking the key.
         state.last_revocation_check = Instant::now()
@@ -1765,17 +1826,34 @@ mod tests {
         assert!(state.last_revocation_check.elapsed() < REVOCATION_RECHECK_WINDOW);
     }
 
-    /// A delegated (`act_as`) transaction whose target space lands on a
-    /// different shard than the connection's bound shard: the `TXN_BEGIN`
-    /// routes to the target space's shard, and the subsequent
-    /// `TXN_COMMIT` / `TXN_ABORT` — which carry no `act_as` — must be
-    /// pinned to that same shard rather than falling back to the bound
-    /// shard (where the txn was never begun, yielding `TxnNotFound`).
+    /// The wire code carried by an ERROR frame.
+    fn error_code_of(frame: &Frame) -> u16 {
+        assert_eq!(frame.header.opcode_u16(), Opcode::Error.as_u16());
+        match ResponseBody::decode(Opcode::Error, &frame.payload).expect("error body decodes") {
+            ResponseBody::Error(e) => e.code,
+            other => panic!("expected an error response, got {other:?}"),
+        }
+    }
+
+    /// Drop the primary key table, so every lookup against the store fails
+    /// the way an unreachable auth backend does.
+    fn break_key_store(topo: &Topology) {
+        topo.auth_store
+            .write(|db| {
+                let wtxn = db.write_txn()?;
+                wtxn.delete_table(brain_metadata::tables::api_keys::API_KEYS_TABLE)?;
+                wtxn.commit()?;
+                Ok(())
+            })
+            .expect("drop the api-key table");
+    }
+
+    /// A store it cannot read leaves AUTH unable to judge the credential at
+    /// all, so the server names the backend as unavailable rather than
+    /// reporting a credential it never checked as rejected.
     #[test]
-    fn delegated_txn_commit_abort_pin_to_begin_shard() {
-        const SHARDS: u16 = 8;
-        let topo = test_topology_shards(SHARDS);
-        // Mint a key that holds ACT_AS and may act as "target-ns".
+    fn auth_reports_backend_unavailable_when_key_store_is_unreadable() {
+        let topo = test_topology();
         let minted = topo
             .auth_store
             .mint(
@@ -1783,39 +1861,125 @@ mod tests {
                 [0u8; 16],
                 "acme".into(),
                 space_id_bytes(7),
-                bits::STANDARD_SPACE | bits::ACT_AS,
-                vec!["target-ns".to_owned()],
+                bits::STANDARD_SPACE,
+                Vec::new(),
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        break_key_store(&topo);
+
+        let mut state = ConnState::new(true);
+        let _ = dispatch_frame(build_hello_frame(), &mut state, &topo);
+        let auth = AuthPayload {
+            method: AuthMethod::Token,
+            credentials: AuthCredentials::Token(minted.secret_bytes.to_vec()),
+        };
+        let frame = Frame::new(Opcode::Auth.as_u16(), FLAG_EOS, 0, auth.encode());
+        match dispatch_frame(frame, &mut state, &topo) {
+            Action::CloseWith(f) => assert_eq!(
+                error_code_of(&f),
+                ErrorCodeWire::from(ErrorCode::AuthBackendUnavailable) as u16,
+            ),
+            _ => panic!("expected CloseWith(ERROR) when the key store is unreadable"),
+        }
+        assert!(!matches!(state.phase, ConnPhase::Established { .. }));
+    }
+
+    /// The live re-check names the same unavailability: an established
+    /// connection whose store stops answering can no longer prove its key
+    /// is active, so it is denied and closed.
+    #[test]
+    fn live_recheck_reports_backend_unavailable_when_key_store_is_unreadable() {
+        let topo = test_topology();
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+
+        break_key_store(&topo);
+        state.last_revocation_check = Instant::now()
+            .checked_sub(REVOCATION_RECHECK_WINDOW * 2)
+            .unwrap();
+
+        match dispatch_frame(encode_op_frame(), &mut state, &topo) {
+            Action::CloseWith(f) => assert_eq!(
+                error_code_of(&f),
+                ErrorCodeWire::from(ErrorCode::AuthBackendUnavailable) as u16,
+            ),
+            _ => panic!("expected CloseWith(ERROR) when the key store is unreadable"),
+        }
+    }
+
+    /// A delegated (`act_as`) transaction whose target NAMESPACE lands on a
+    /// different shard than the connection's bound shard: the `TXN_BEGIN`
+    /// routes to the target namespace's shard, and the subsequent
+    /// `TXN_COMMIT` / `TXN_ABORT` — which carry no `act_as` — must be
+    /// pinned to that same shard rather than falling back to the bound
+    /// shard (where the txn was never begun, yielding `TxnNotFound`).
+    #[test]
+    fn delegated_txn_commit_abort_pin_to_begin_shard() {
+        const SHARDS: u16 = 8;
+        let topo = test_topology_shards(SHARDS);
+        // A namespace lives on exactly one shard (§3a), so the shard a
+        // delegated op lands on is fixed by the target NAMESPACE. Pick one
+        // that is not the connection namespace's own shard, or the test
+        // exercises nothing.
+        let routing = topo.routing.load_full();
+        let bound_namespace = "acme";
+        let namespace: String = (0..10_000)
+            .map(|i| format!("target-ns-{i}"))
+            .find(|ns| {
+                routing.shard_for_namespace(ns) != routing.shard_for_namespace(bound_namespace)
+            })
+            .expect("some namespace must hash to a non-bound shard across 8 shards");
+        let target_shard = routing.shard_for_namespace(&namespace);
+
+        // Mint a key that holds ACT_AS and may act as that namespace.
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                bound_namespace.into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE | bits::ACT_AS,
+                vec![namespace.clone()],
+                1,
+            )
+            .unwrap();
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
         let bound_shard = match &state.phase {
             ConnPhase::Established { bound_shard, .. } => *bound_shard,
             _ => panic!("not established"),
         };
-
-        // Find an act_as target space that routes to a shard other than
-        // the connection's bound shard, so the bug is actually exercised.
-        let routing = topo.routing.load_full();
-        let namespace = "target-ns";
-        let (space_sel, target_shard) = (0..10_000)
-            .map(|i| format!("space-{i}"))
-            .map(|s| {
-                let shard = routing.shard_for_space(SpaceId::derive_from_string(namespace, &s));
-                (s, shard)
-            })
-            .find(|(_, shard)| *shard != bound_shard)
-            .expect("some target space must hash to a non-bound shard across 8 shards");
+        assert_eq!(
+            bound_shard,
+            routing.shard_for_namespace(bound_namespace),
+            "AUTH must bind the connection to its key namespace's shard"
+        );
         assert_ne!(
             target_shard, bound_shard,
             "test precondition: target must differ from bound shard"
         );
+        let space_sel = "space-0".to_owned();
 
         let txn_id = [0x5a; 16];
         let act_as = brain_protocol::ActAs {
-            namespace: namespace.to_owned(),
-            space_id: space_sel,
-            grant: 0,
+            namespace: namespace.clone(),
+            space: space_sel,
+            subject: String::new(),
+            // Delegation has no floor: a selector that drives ordinary tenant
+            // work names the standard set.
+            grant: brain_metadata::api_keys::bits::STANDARD_SPACE,
         };
 
         // TXN_BEGIN with act_as → routes to the target space's shard and
@@ -1879,6 +2043,115 @@ mod tests {
         }
     }
 
+    /// §3a's rule, stated as a test: **a namespace lives on exactly one
+    /// shard, so two spaces of ONE namespace dispatch to the SAME shard.**
+    ///
+    /// This is the property whose absence minted byte-identical `MemoryId`s.
+    /// `MemoryId` is `namespace | slot | version` with no shard and no
+    /// `space_ord`, and each shard allocates arena slots from its own
+    /// shard-root cursor, so two spaces of one namespace on two shards both
+    /// receive slot 1 — and the cross-shard pool merge, which dedups by
+    /// memory id, keeps whichever arrives first and silently drops the other
+    /// space's memory. Two spaces on ONE shard draw from ONE cursor, so the
+    /// slots differ and the ids differ.
+    ///
+    /// Asserted on the dispatcher's own routing decision, not on the routing
+    /// table in isolation: the hazard was a call site that keyed on something
+    /// space-derived, which a table-level test cannot see.
+    #[test]
+    fn two_spaces_of_one_namespace_dispatch_to_the_same_shard() {
+        const SHARDS: u16 = 8;
+        let topo = test_topology_shards(SHARDS);
+        let routing = topo.routing.load_full();
+        let tenant = "acme";
+
+        // A key in `tenant` that may also act as `tenant` (so a delegated op
+        // names a second space of the SAME namespace).
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                tenant.into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE | bits::ACT_AS,
+                vec![tenant.to_owned()],
+                1,
+            )
+            .unwrap();
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let bound_shard = match &state.phase {
+            ConnPhase::Established { bound_shard, .. } => *bound_shard,
+            _ => panic!("not established"),
+        };
+
+        // Two space selectors whose DERIVED ids would have hashed to
+        // different shards under the old space-keyed router — otherwise this
+        // test does not reach the hazard it exists to pin.
+        let mut pair: Option<(String, String)> = None;
+        let space_hash = |sel: &str| -> u16 {
+            let id = SpaceId::derive_from_string(tenant, sel);
+            let h = blake3::hash(id.0.as_bytes());
+            let prefix: [u8; 8] = h.as_bytes()[..8].try_into().unwrap();
+            (u64::from_le_bytes(prefix) % u64::from(SHARDS)) as u16
+        };
+        let first = "space-0".to_owned();
+        for i in 1..10_000 {
+            let candidate = format!("space-{i}");
+            if space_hash(&candidate) != space_hash(&first) {
+                pair = Some((first.clone(), candidate));
+                break;
+            }
+        }
+        let (space_a, space_b) = pair.expect("two space selectors must hash apart across 8 shards");
+
+        // Both spaces dispatch to the namespace's one shard.
+        let mut shards_reached = std::collections::HashSet::new();
+        for (stream, sel) in [(11u32, &space_a), (13, &space_b)] {
+            let body = RequestBody::Encode(brain_protocol::envelope::request::EncodeRequest {
+                text: "hello".into(),
+                session_id: 0,
+                request_id: [stream as u8; 16],
+                txn_id: None,
+                occurred_at_unix_nanos: None,
+                act_as: Some(brain_protocol::ActAs {
+                    namespace: tenant.to_owned(),
+                    space: sel.clone(),
+                    subject: String::new(),
+                    grant: bits::STANDARD_SPACE,
+                }),
+                wait: brain_protocol::WaitMode::Ack,
+                allow_duplicates: false,
+            });
+            let frame = Frame::new(Opcode::EncodeReq.as_u16(), FLAG_EOS, stream, body.encode());
+            match dispatch_frame(frame, &mut state, &topo) {
+                Action::OpDispatch(op) => {
+                    shards_reached.insert(op.target_shard);
+                }
+                _ => panic!("expected OpDispatch for ENCODE on space selector {sel}"),
+            }
+        }
+        assert_eq!(
+            shards_reached.len(),
+            1,
+            "two spaces of namespace {tenant:?} straddled shards {shards_reached:?} — \
+             §3a forbids it, and a straddling namespace mints colliding MemoryIds \
+             because each shard allocates arena slots from its own cursor"
+        );
+        let owner = *shards_reached.iter().next().unwrap();
+        assert_eq!(
+            owner,
+            routing.shard_for_namespace(tenant),
+            "the shard both spaces reached must be the one the routing table \
+             assigns to the namespace"
+        );
+        assert_eq!(
+            owner, bound_shard,
+            "the connection's bound shard is its namespace's shard, so a \
+             sibling space of the same namespace needs no cross-shard hop"
+        );
+    }
+
     /// Regression: the per-connection txn→shard router must not grow without
     /// bound across many begin/commit cycles on a single long-lived (pooled)
     /// connection. Each terminal commit evicts the active entry; the retained
@@ -1892,7 +2165,11 @@ mod tests {
             assert!(router.begin(txn_id, (i % 8) as u16));
             // Confirmed terminal: the entry leaves the active tier and parks
             // in the bounded retry window.
-            router.confirm_terminated(&txn_id);
+            router.finish_begin(
+                &txn_id,
+                TxnRouteOutcomeKind::BeginUnconfirmed((i % 8) as u16),
+            );
+            router.confirm_terminated(&txn_id, (i % 8) as u16);
             assert!(
                 router.len() <= TERMINATED_TXN_ROUTE_WINDOW,
                 "router grew to {} entries at cycle {i} — should stay <= {}",
@@ -1905,11 +2182,7 @@ mod tests {
         assert_eq!(router.len(), TERMINATED_TXN_ROUTE_WINDOW);
     }
 
-    /// The active tier is bounded even when transactions never produce a client
-    /// terminal — an abandoned / expired txn that only ever gets a `TXN_BEGIN`.
-    /// A live route is never evicted to make room: once the tier is full, every
-    /// further begin is rejected, so the tier never exceeds the cap and the
-    /// order deque never accumulates stale ids without bound.
+    /// The active tier is capped even when transactions never produce a terminal.
     #[test]
     fn active_tier_bounded_across_abandoned_begins() {
         let mut router = TxnShardRouter::new();
@@ -1933,9 +2206,6 @@ mod tests {
         }
         assert_eq!(router.active.len(), ACTIVE_TXN_ROUTE_CAP);
         assert_eq!(router.terminated.len(), 0);
-        // Rejected begins never push onto the order deque, so it exactly tracks
-        // the live set here.
-        assert_eq!(router.active_order.len(), ACTIVE_TXN_ROUTE_CAP);
     }
 
     /// The active tier full of live routes rejects a *new* begin (never
@@ -1970,8 +2240,7 @@ mod tests {
         );
         assert_eq!(router.active.len(), ACTIVE_TXN_ROUTE_CAP);
 
-        // An idempotent re-begin of an already-active txn is still accepted: it
-        // updates the existing entry rather than growing the tier.
+        // A re-begin of an active txn can share its route slot.
         let mut existing = [0u8; 16];
         existing[..4].copy_from_slice(&0u32.to_le_bytes());
         assert!(
@@ -2012,7 +2281,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
         let bound_shard = match &state.phase {
             ConnPhase::Established { bound_shard, .. } => *bound_shard,
             _ => panic!("not established"),
@@ -2041,7 +2310,7 @@ mod tests {
                 match ResponseBody::decode(Opcode::Error, &reply.payload) {
                     Ok(ResponseBody::Error(e)) => assert_eq!(
                         e.code,
-                        ErrorCodeWire::from(ErrorCode::TransactionLimitExceeded),
+                        ErrorCodeWire::from(ErrorCode::TransactionLimitExceeded) as u16,
                         "a begin at the cap must fail as TransactionLimitExceeded"
                     ),
                     other => panic!("expected an Error body, got {other:?}"),
@@ -2068,21 +2337,506 @@ mod tests {
         }
     }
 
-    /// FIX (2): a definitively-rejected `TXN_BEGIN` drops its optimistic route
-    /// immediately (not only when the backstop cap reclaims it), and does not
-    /// leave a phantom entry in the retry window.
     #[test]
-    fn begin_rejected_drops_active_route() {
+    fn txn_route_begin_store_full_refusals_release_capacity() {
+        let topo = test_topology_shards(8);
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let begin_frame = |txn_id| {
+            let begin = RequestBody::TxnBegin(brain_protocol::envelope::request::TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 30,
+                act_as: None,
+            });
+            Frame::new(Opcode::TxnBegin.as_u16(), FLAG_EOS, 1, begin.encode())
+        };
+
+        for i in 0..ACTIVE_TXN_ROUTE_CAP {
+            let txn_id = (i as u128).to_le_bytes();
+            let Action::OpDispatch(op) = dispatch_frame(begin_frame(txn_id), &mut state, &topo)
+            else {
+                panic!("expected BEGIN dispatch at refusal {i}");
+            };
+            let outcome = classify_txn_route_outcome(
+                TxnReqKind::Begin(txn_id, op.target_shard),
+                &Err(DispatchError::Op(brain_ops::error::OpError::TxnStoreFull)),
+            )
+            .unwrap();
+            state.txn_shards.apply_outcome(outcome);
+            assert_eq!(state.txn_shards.len(), 0);
+        }
+
+        assert!(matches!(
+            dispatch_frame(begin_frame([0xff; 16]), &mut state, &topo),
+            Action::OpDispatch(_)
+        ));
+    }
+
+    #[test]
+    fn txn_route_begin_transient_error_retains_route_and_settles_attempt() {
+        for error in [
+            DispatchError::Op(brain_ops::error::OpError::Overloaded("busy".into())),
+            DispatchError::Op(brain_ops::error::OpError::Internal("fault".into())),
+            DispatchError::ShardDisconnected,
+        ] {
+            let mut router = TxnShardRouter::new();
+            let txn_id = [0x33; 16];
+            assert!(router.begin(txn_id, 4));
+            router.apply_outcome(
+                classify_txn_route_outcome(TxnReqKind::Begin(txn_id, 4), &Err(error)).unwrap(),
+            );
+            assert_eq!(router.active[&txn_id].pending_begins, 0);
+            assert!(router.begin(txn_id, 5));
+            router.reject_begin(&txn_id);
+            assert_eq!(router.route(&txn_id), Some(4));
+            assert_eq!(router.active[&txn_id].pending_begins, 0);
+        }
+    }
+
+    #[test]
+    fn txn_route_begin_same_id_success_survives_rejection_in_both_orders() {
+        for reject_first in [true, false] {
+            let mut router = TxnShardRouter::new();
+            let txn_id = [0x33; 16];
+            assert!(router.begin(txn_id, 4));
+            assert!(router.begin(txn_id, 5));
+            let rejected = classify_txn_route_outcome(
+                TxnReqKind::Begin(txn_id, 5),
+                &Err(DispatchError::Op(brain_ops::error::OpError::TxnStoreFull)),
+            )
+            .unwrap();
+            let succeeded = classify_txn_route_outcome(
+                TxnReqKind::Begin(txn_id, 4),
+                &Ok(brain_ops::DispatchOutcome::Single(ResponseBody::TxnBegin(
+                    brain_protocol::envelope::response::TxnBeginResponse {
+                        txn_id,
+                        timeout_seconds: 30,
+                        started_at_unix_nanos: 1,
+                    },
+                ))),
+            )
+            .unwrap();
+            let outcomes = if reject_first {
+                [rejected, succeeded]
+            } else {
+                [succeeded, rejected]
+            };
+            for outcome in outcomes {
+                router.apply_outcome(outcome);
+                assert!(router.route(&txn_id).is_some());
+            }
+            assert_eq!(router.route(&txn_id), Some(4));
+            assert_eq!(router.active[&txn_id].pending_begins, 0);
+        }
+    }
+
+    #[test]
+    fn txn_route_begin_cross_shard_success_survives_old_terminal_in_both_orders() {
+        use brain_protocol::envelope::{
+            request::{TxnAbortRequest, TxnBeginRequest, TxnCommitRequest},
+            response::{TxnAbortResponse, TxnBeginResponse, TxnCommitResponse},
+        };
+
+        let topo = test_topology_shards(8);
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let txn_id = [0x33; 16];
+        let begin = RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 30,
+            act_as: None,
+        });
+        let begin_succeeded = |shard| {
+            classify_txn_route_outcome(
+                txn_req_kind(&begin, shard).unwrap(),
+                &Ok(brain_ops::DispatchOutcome::Single(ResponseBody::TxnBegin(
+                    TxnBeginResponse {
+                        txn_id,
+                        timeout_seconds: 30,
+                        started_at_unix_nanos: 1,
+                    },
+                ))),
+            )
+            .unwrap()
+        };
+        let commit = RequestBody::TxnCommit(TxnCommitRequest { txn_id });
+        let abort = RequestBody::TxnAbort(TxnAbortRequest { txn_id });
+        for (opcode, request, response) in [
+            (
+                Opcode::TxnCommit,
+                &commit,
+                ResponseBody::TxnCommit(TxnCommitResponse {
+                    txn_id,
+                    committed_at_unix_nanos: 1,
+                    operations_applied: 0,
+                }),
+            ),
+            (
+                Opcode::TxnAbort,
+                &abort,
+                ResponseBody::TxnAbort(TxnAbortResponse {
+                    txn_id,
+                    operations_discarded: 0,
+                }),
+            ),
+        ] {
+            for terminal_first in [true, false] {
+                let mut state = establish(&topo, minted.secret_bytes.to_vec());
+                let dispatch_terminal =
+                    |state: &mut ConnState, opcode: Opcode, req: &RequestBody| {
+                        let frame = Frame::new(opcode.as_u16(), FLAG_EOS, 3, req.encode());
+                        let Action::OpDispatch(op) = dispatch_frame(frame, state, &topo) else {
+                            panic!("expected terminal dispatch");
+                        };
+                        op
+                    };
+                let confirmed_terminal = |op: &OpDispatch| {
+                    classify_txn_route_outcome(
+                        txn_req_kind(&op.req, op.target_shard).unwrap(),
+                        &Ok(brain_ops::DispatchOutcome::Single(response.clone())),
+                    )
+                    .unwrap()
+                };
+
+                assert!(state.txn_shards.begin(txn_id, 4));
+                state.txn_shards.apply_outcome(begin_succeeded(4));
+                let old_terminal = dispatch_terminal(&mut state, opcode, request);
+                assert_eq!(old_terminal.target_shard, 4);
+                assert!(state.txn_shards.begin(txn_id, 5));
+                let terminal = confirmed_terminal(&old_terminal);
+                let succeeded = begin_succeeded(5);
+                let outcomes = if terminal_first {
+                    [terminal, succeeded]
+                } else {
+                    [succeeded, terminal]
+                };
+                for outcome in outcomes {
+                    state.txn_shards.apply_outcome(outcome);
+                }
+
+                assert_eq!(state.txn_shards.route(&txn_id), Some(5));
+                assert!(state.txn_shards.active.contains_key(&txn_id));
+                assert_eq!(state.txn_shards.active[&txn_id].pending_begins, 0);
+                let next_commit = dispatch_terminal(&mut state, Opcode::TxnCommit, &commit);
+                let next_abort = dispatch_terminal(&mut state, Opcode::TxnAbort, &abort);
+                assert_eq!(next_commit.target_shard, 5);
+                assert_eq!(next_abort.target_shard, 5);
+
+                assert!(state.txn_shards.begin(txn_id, 5));
+                let current_terminal = match opcode {
+                    Opcode::TxnCommit => next_commit,
+                    Opcode::TxnAbort => next_abort,
+                    _ => unreachable!(),
+                };
+                state
+                    .txn_shards
+                    .apply_outcome(confirmed_terminal(&current_terminal));
+                state.txn_shards.apply_outcome(begin_succeeded(5));
+                assert!(!state.txn_shards.active.contains_key(&txn_id));
+                assert_eq!(state.txn_shards.terminated.get(&txn_id), Some(&5));
+                assert_eq!(
+                    dispatch_terminal(&mut state, opcode, request).target_shard,
+                    5
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn txn_route_begin_outcome_matrix_follows_latest_begin() {
+        use brain_ops::{error::OpError, DispatchOutcome};
+        use brain_protocol::envelope::{
+            request::{TxnAbortRequest, TxnBeginRequest, TxnCommitRequest},
+            response::{TxnAbortResponse, TxnBeginResponse, TxnCommitResponse},
+        };
+
+        #[derive(Clone, Copy, Debug)]
+        enum BeginResult {
+            Success,
+            Transient,
+            Drop,
+            Rejected,
+        }
+
+        let topo = test_topology_shards(8);
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let txn_id = [0x33; 16];
+        let begin = RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 30,
+            act_as: None,
+        });
+        let begin_success = || {
+            Ok(DispatchOutcome::Single(ResponseBody::TxnBegin(
+                TxnBeginResponse {
+                    txn_id,
+                    timeout_seconds: 30,
+                    started_at_unix_nanos: 1,
+                },
+            )))
+        };
+        let commit = RequestBody::TxnCommit(TxnCommitRequest { txn_id });
+        let abort = RequestBody::TxnAbort(TxnAbortRequest { txn_id });
+        let dispatch = |state: &mut ConnState, opcode: Opcode, req: &RequestBody, cell: &str| {
+            let frame = Frame::new(opcode.as_u16(), FLAG_EOS, 1, req.encode());
+            let Action::OpDispatch(op) = dispatch_frame(frame, state, &topo) else {
+                panic!("{cell}: expected transaction dispatch");
+            };
+            op
+        };
+        let dispatch_begin = |state: &mut ConnState, shard, cell: &str| {
+            let ConnPhase::Established { bound_shard, .. } = &mut state.phase else {
+                panic!("{cell}: expected established connection");
+            };
+            *bound_shard = shard;
+            let op = dispatch(state, Opcode::TxnBegin, &begin, cell);
+            assert_eq!(op.target_shard, shard, "{cell}: BEGIN target");
+            op
+        };
+        let classify = |op: &OpDispatch, result, cell: &str| {
+            let kind = txn_req_kind(&op.req, op.target_shard)
+                .unwrap_or_else(|| panic!("{cell}: expected transaction request"));
+            classify_txn_route_outcome(kind, &result)
+                .unwrap_or_else(|| panic!("{cell}: expected route outcome"))
+        };
+        let check_route = |state: &mut ConnState, shard: u16, active: bool, cell: &str| {
+            let router = &state.txn_shards;
+            let route = router.active.get(&txn_id);
+            assert_eq!(router.route(&txn_id), Some(shard), "{cell}: route");
+            assert_eq!(route.is_some(), active, "{cell}: active");
+            assert_eq!(
+                route.map_or(0, |route| route.pending_begins),
+                0,
+                "{cell}: pending BEGINs"
+            );
+            if !active {
+                assert_eq!(
+                    router.terminated.get(&txn_id),
+                    Some(&shard),
+                    "{cell}: replay"
+                );
+            }
+            let ConnPhase::Established { bound_shard, .. } = &mut state.phase else {
+                panic!("{cell}: expected established connection");
+            };
+            *bound_shard = 7;
+            for (opcode, request) in [(Opcode::TxnCommit, &commit), (Opcode::TxnAbort, &abort)] {
+                assert_eq!(
+                    dispatch(state, opcode, request, cell).target_shard,
+                    shard,
+                    "{cell}: next {opcode:?} target"
+                );
+            }
+        };
+
+        for (opcode, request, response) in [
+            (
+                Opcode::TxnCommit,
+                &commit,
+                ResponseBody::TxnCommit(TxnCommitResponse {
+                    txn_id,
+                    committed_at_unix_nanos: 1,
+                    operations_applied: 0,
+                }),
+            ),
+            (
+                Opcode::TxnAbort,
+                &abort,
+                ResponseBody::TxnAbort(TxnAbortResponse {
+                    txn_id,
+                    operations_discarded: 0,
+                }),
+            ),
+        ] {
+            for new_shard in [4, 5] {
+                for result in [
+                    BeginResult::Success,
+                    BeginResult::Transient,
+                    BeginResult::Drop,
+                    BeginResult::Rejected,
+                ] {
+                    for terminal_first in [true, false] {
+                        let cell = format!("{opcode:?}, BEGIN on {new_shard} {result:?}, terminal_first={terminal_first}");
+                        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+                        let old_begin = dispatch_begin(&mut state, 4, &cell);
+                        state.txn_shards.apply_outcome(classify(
+                            &old_begin,
+                            begin_success(),
+                            &cell,
+                        ));
+                        let old_terminal = dispatch(&mut state, opcode, request, &cell);
+                        assert_eq!(old_terminal.target_shard, 4, "{cell}: old terminal target");
+                        let new_begin = dispatch_begin(&mut state, new_shard, &cell);
+
+                        let terminal = || {
+                            classify(
+                                &old_terminal,
+                                Ok(DispatchOutcome::Single(response.clone())),
+                                &cell,
+                            )
+                        };
+                        if terminal_first {
+                            state.txn_shards.apply_outcome(terminal());
+                        }
+                        let outcome = match result {
+                            BeginResult::Success => classify(&new_begin, begin_success(), &cell),
+                            BeginResult::Transient => {
+                                classify(&new_begin, Err(DispatchError::ShardDisconnected), &cell)
+                            }
+                            BeginResult::Drop => {
+                                let (tx, rx) = flume::unbounded();
+                                run_op_dispatch(new_begin, Arc::new(Vec::new()), Some(tx)).await;
+                                let outcome = rx.try_recv().unwrap_or_else(|error| {
+                                    panic!("{cell}: expected drop outcome, got {error}")
+                                });
+                                assert!(rx.try_recv().is_err(), "{cell}: duplicate drop outcome");
+                                outcome
+                            }
+                            BeginResult::Rejected => classify(
+                                &new_begin,
+                                Err(DispatchError::Op(OpError::TxnStoreFull)),
+                                &cell,
+                            ),
+                        };
+                        state.txn_shards.apply_outcome(outcome);
+                        if !terminal_first {
+                            state.txn_shards.apply_outcome(terminal());
+                        }
+
+                        let active = new_shard == 5 && !matches!(result, BeginResult::Rejected);
+                        check_route(&mut state, if active { 5 } else { 4 }, active, &cell);
+                    }
+                }
+            }
+        }
+
+        let cell = "overlapping BEGINs with stale transient outcome";
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let old_begin = dispatch_begin(&mut state, 4, cell);
+        let new_begin = dispatch_begin(&mut state, 5, cell);
+        state
+            .txn_shards
+            .apply_outcome(classify(&new_begin, begin_success(), cell));
+        state.txn_shards.apply_outcome(classify(
+            &old_begin,
+            Err(DispatchError::ShardDisconnected),
+            cell,
+        ));
+        check_route(&mut state, 5, true, cell);
+    }
+
+    #[test]
+    fn txn_route_begin_local_rejection_releases_attempt_at_cap() {
+        let mut router = TxnShardRouter::new();
+        let txn_id = [0x33; 16];
+        for _ in 0..ACTIVE_TXN_ROUTE_CAP {
+            assert!(router.begin(txn_id, 4));
+        }
+        assert!(!router.begin(txn_id, 4));
+        for _ in 1..ACTIVE_TXN_ROUTE_CAP {
+            router.reject_begin(&txn_id);
+            assert_eq!(router.route(&txn_id), Some(4));
+        }
+        router.reject_begin(&txn_id);
+        assert_eq!(router.len(), 0);
+    }
+
+    #[test]
+    fn txn_route_begin_pending_rejection_settles_after_terminal_confirmation() {
         let mut router = TxnShardRouter::new();
         let txn_id = [0x33; 16];
         assert!(router.begin(txn_id, 4));
+        router.finish_begin(&txn_id, TxnRouteOutcomeKind::BeginSucceeded(4));
+        assert!(router.begin(txn_id, 5));
+
+        router.confirm_terminated(&txn_id, 4);
+        assert_eq!(router.active[&txn_id].pending_begins, 1);
+        router.reject_begin(&txn_id);
+        assert!(router.active.is_empty());
+        assert_eq!(router.terminated.get(&txn_id), Some(&4));
+    }
+
+    #[tokio::test]
+    async fn txn_route_begin_unreachable_shard_settles_attempt() {
+        let mut router = TxnShardRouter::new();
+        let txn_id = [0x33; 16];
+        assert!(router.begin(txn_id, 4));
+        let op = OpDispatch {
+            stream_id: 3,
+            req: RequestBody::TxnBegin(brain_protocol::envelope::request::TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 30,
+                act_as: None,
+            }),
+            target_shard: 4,
+            scope: test_scope(),
+            connection_id: [0u8; 16],
+            transport_confidential: true,
+            act_as: None,
+        };
+        let (tx, rx) = flume::unbounded();
+        let frames = run_op_dispatch(op, Arc::new(Vec::new()), Some(tx)).await;
+        let ResponseBody::Error(error) =
+            ResponseBody::decode(Opcode::Error, &frames[0].payload).unwrap()
+        else {
+            panic!("expected a shard-unavailable error");
+        };
+        assert_eq!(error.code, ErrorCodeWire::ShardUnavailable as u16);
+        router.apply_outcome(rx.try_recv().unwrap());
+        assert!(rx.try_recv().is_err());
         assert_eq!(router.route(&txn_id), Some(4));
-        router.apply_outcome(TxnRouteOutcome {
-            txn_id,
-            kind: TxnRouteOutcomeKind::BeginRejected,
-        });
-        assert_eq!(router.route(&txn_id), None);
-        assert_eq!(router.len(), 0);
+        assert_eq!(router.active[&txn_id].pending_begins, 0);
+    }
+
+    #[test]
+    fn txn_route_begin_store_full_matches_overloaded_wire_frame() {
+        use brain_ops::error::OpError;
+
+        let refused = error_frame_from_op_error(7, &OpError::TxnStoreFull);
+        let overloaded = error_frame_from_op_error(
+            7,
+            &OpError::Overloaded("transaction store capacity reached".into()),
+        );
+        assert_eq!(refused.encode(), overloaded.encode());
+        let ResponseBody::Error(error) =
+            ResponseBody::decode(Opcode::Error, &refused.payload).unwrap()
+        else {
+            panic!("expected an overload error");
+        };
+        assert_eq!(error.code, ErrorCodeWire::Overloaded as u16);
+        assert_eq!(error.retry_after_ms, Some(1000));
     }
 
     /// FIX (1): a still-active route survives the terminal churn of *other*
@@ -2105,7 +2859,8 @@ mod tests {
             txn_id[..4].copy_from_slice(&i.to_le_bytes());
             txn_id[15] = 0xBB; // keep distinct from `a`
             assert!(router.begin(txn_id, 6));
-            router.confirm_terminated(&txn_id);
+            router.finish_begin(&txn_id, TxnRouteOutcomeKind::BeginUnconfirmed(6));
+            router.confirm_terminated(&txn_id, 6);
         }
 
         // `a` was never confirmed terminal, so its route is still resolvable.
@@ -2126,7 +2881,8 @@ mod tests {
         let txn_id = [0x11; 16];
         assert!(router.begin(txn_id, 5));
         assert_eq!(router.route(&txn_id), Some(5));
-        router.confirm_terminated(&txn_id);
+        router.finish_begin(&txn_id, TxnRouteOutcomeKind::BeginUnconfirmed(5));
+        router.confirm_terminated(&txn_id, 5);
         // Retry after terminal still routes home (from the retry window).
         assert_eq!(router.route(&txn_id), Some(5));
         // But the entry no longer occupies the active tier.
@@ -2144,7 +2900,8 @@ mod tests {
             let mut txn_id = [0u8; 16];
             txn_id[..4].copy_from_slice(&i.to_le_bytes());
             assert!(router.begin(txn_id, 3));
-            router.confirm_terminated(&txn_id);
+            router.finish_begin(&txn_id, TxnRouteOutcomeKind::BeginUnconfirmed(3));
+            router.confirm_terminated(&txn_id, 3);
         }
         // The very first txn was evicted; the last remains.
         let mut first = [0u8; 16];
@@ -2174,7 +2931,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
         let bound_shard = match &state.phase {
             ConnPhase::Established { bound_shard, .. } => *bound_shard,
             _ => panic!("not established"),
@@ -2195,7 +2952,7 @@ mod tests {
     fn unknown_opcode_stays_open() {
         // 0xAA is not in the Opcode enum.
         let frame = Frame::new(0xAA, 0, 7, Vec::new());
-        let mut state = ConnState::new();
+        let mut state = ConnState::new(true);
         let topo = test_topology();
         match dispatch_frame(frame, &mut state, &topo) {
             Action::Inline(reply) => {
@@ -2210,7 +2967,7 @@ mod tests {
                     "error should be on the offending stream id"
                 );
             }
-            Action::CloseWith(_) => panic!("F-3 regression: connection closed on unknown opcode"),
+            Action::CloseWith(_) => panic!("connection closed on unknown opcode"),
             _ => panic!("expected Action::Inline(ERROR)"),
         }
     }
@@ -2227,11 +2984,10 @@ mod tests {
         }
     }
 
-    /// Regression for FIX (1): dispatching a `TXN_COMMIT` must NOT demote the
-    /// route at dispatch time. Previously `terminate()` ran synchronously here,
-    /// parking the route in the small retry window before the terminal outcome
-    /// was known; the route must instead stay in the active tier until the
-    /// shard confirms the terminal.
+    /// Dispatching a `TXN_COMMIT` must NOT demote the route at dispatch time.
+    /// Running `terminate()` synchronously here parks the route in the small
+    /// retry window before the terminal outcome is known; the route stays in
+    /// the active tier until the shard confirms the terminal.
     #[test]
     fn txn_commit_dispatch_does_not_demote_route() {
         let topo = test_topology_shards(8);
@@ -2247,7 +3003,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
         let txn_id = [0x7e; 16];
 
         let begin = RequestBody::TxnBegin(brain_protocol::envelope::request::TxnBeginRequest {
@@ -2279,10 +3035,14 @@ mod tests {
             "the commit dispatch must not demote the route into the retry window"
         );
 
+        let shard = state.txn_shards.route(&txn_id).unwrap();
+        state
+            .txn_shards
+            .finish_begin(&txn_id, TxnRouteOutcomeKind::BeginUnconfirmed(shard));
         // Only the confirmed terminal (reported by the per-op task) demotes it.
         state.txn_shards.apply_outcome(TxnRouteOutcome {
             txn_id,
-            kind: TxnRouteOutcomeKind::ConfirmedTerminal,
+            kind: TxnRouteOutcomeKind::ConfirmedTerminal(shard),
         });
         assert!(!state.txn_shards.active.contains_key(&txn_id));
         assert!(
@@ -2305,6 +3065,7 @@ mod tests {
             target_shard: 0,
             scope: test_scope(),
             connection_id: [0u8; 16],
+            transport_confidential: true,
             act_as: None,
         };
         // Empty shard vec → target shard 0 is out of range → ShardUnavailable,
@@ -2321,7 +3082,7 @@ mod tests {
     #[test]
     fn classify_commit_success_confirms_terminal() {
         let out = classify_txn_route_outcome(
-            TxnReqKind::Commit([1u8; 16]),
+            TxnReqKind::Commit([1u8; 16], 4),
             &Ok(brain_ops::DispatchOutcome::Single(ResponseBody::TxnCommit(
                 brain_protocol::envelope::response::TxnCommitResponse {
                     txn_id: [1u8; 16],
@@ -2333,7 +3094,7 @@ mod tests {
         assert!(matches!(
             out,
             Some(TxnRouteOutcome {
-                kind: TxnRouteOutcomeKind::ConfirmedTerminal,
+                kind: TxnRouteOutcomeKind::ConfirmedTerminal(4),
                 ..
             })
         ));
@@ -2342,14 +3103,14 @@ mod tests {
     #[test]
     fn classify_commit_transient_failure_keeps_route() {
         let out = classify_txn_route_outcome(
-            TxnReqKind::Commit([1u8; 16]),
+            TxnReqKind::Commit([1u8; 16], 4),
             &Err(DispatchError::Op(brain_ops::error::OpError::Overloaded(
                 "shedding".into(),
             ))),
         );
         assert!(out.is_none(), "an overloaded shard is a transient failure");
         let out = classify_txn_route_outcome(
-            TxnReqKind::Abort([1u8; 16]),
+            TxnReqKind::Abort([1u8; 16], 4),
             &Err(DispatchError::ShardDisconnected),
         );
         assert!(out.is_none(), "a disconnect is a transient failure");
@@ -2362,14 +3123,14 @@ mod tests {
             brain_ops::error::OpError::TxnExpired,
         ] {
             let out = classify_txn_route_outcome(
-                TxnReqKind::Commit([1u8; 16]),
+                TxnReqKind::Commit([1u8; 16], 4),
                 &Err(DispatchError::Op(e)),
             );
             assert!(
                 matches!(
                     out,
                     Some(TxnRouteOutcome {
-                        kind: TxnRouteOutcomeKind::ConfirmedTerminal,
+                        kind: TxnRouteOutcomeKind::ConfirmedTerminal(4),
                         ..
                     })
                 ),
@@ -2382,7 +3143,7 @@ mod tests {
     fn classify_begin_rejection_vs_transient_vs_success() {
         // Definitive rejection (idempotency conflict) drops the route.
         let out = classify_txn_route_outcome(
-            TxnReqKind::Begin([1u8; 16]),
+            TxnReqKind::Begin([1u8; 16], 4),
             &Err(DispatchError::Op(brain_ops::error::OpError::Conflict(
                 "dup".into(),
             ))),
@@ -2396,15 +3157,21 @@ mod tests {
         ));
         // Transient begin failure keeps the optimistic route.
         let out = classify_txn_route_outcome(
-            TxnReqKind::Begin([1u8; 16]),
+            TxnReqKind::Begin([1u8; 16], 4),
             &Err(DispatchError::Op(brain_ops::error::OpError::Overloaded(
                 "busy".into(),
             ))),
         );
-        assert!(out.is_none());
+        assert!(matches!(
+            out,
+            Some(TxnRouteOutcome {
+                kind: TxnRouteOutcomeKind::BeginUnconfirmed(4),
+                ..
+            })
+        ));
         // Successful begin keeps the route active for the txn's lifetime.
         let out = classify_txn_route_outcome(
-            TxnReqKind::Begin([1u8; 16]),
+            TxnReqKind::Begin([1u8; 16], 4),
             &Ok(brain_ops::DispatchOutcome::Single(ResponseBody::TxnBegin(
                 brain_protocol::envelope::response::TxnBeginResponse {
                     txn_id: [1u8; 16],
@@ -2413,6 +3180,33 @@ mod tests {
                 },
             ))),
         );
-        assert!(out.is_none());
+        assert!(matches!(
+            out,
+            Some(TxnRouteOutcome {
+                kind: TxnRouteOutcomeKind::BeginSucceeded(4),
+                ..
+            })
+        ));
+    }
+
+    /// A corrupt row has no useful retry delay: the wire category must tell
+    /// clients and HTTP proxies to stop immediately.
+    #[test]
+    fn permanent_fault_error_frame_is_operator_intervention() {
+        let frame = error_frame_from_op_error(
+            7,
+            &brain_ops::error::OpError::PermanentFault("chain dangling at 7".into()),
+        );
+        match ResponseBody::decode(Opcode::Error, &frame.payload).unwrap() {
+            ResponseBody::Error(error) => {
+                assert_eq!(error.code, ErrorCodeWire::UnrecoverableInternal as u16);
+                assert_eq!(
+                    error.category,
+                    ErrorCategoryWire::OperatorIntervention as u8
+                );
+                assert_eq!(error.retry_after_ms, None);
+            }
+            other => panic!("expected an Error body, got {other:?}"),
+        }
     }
 }

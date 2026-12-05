@@ -6,56 +6,210 @@
 //!
 //! - **Fresh DB** (table absent): writes [`CURRENT_SCHEMA_VERSION`].
 //! - **Same version**: returns the stored version.
-//! - **Older version**: returns the stored version (the caller may
-//!   dispatch to a migration registry — none exist at v1).
+//! - **Older version**: returns [`SchemaError::SchemaTooOld`]. The file is
+//!   refused at open, and reading it requires a fresh data directory.
 //! - **Newer version**: returns [`SchemaError::SchemaVersionTooNew`];
 //!   the binary is older than the file it's trying to read.
 //!
-//! ## Single global version vs per-table versions
+//! ## One version for the whole file
 //!
-//! In principle each table could carry its own format version embedded
-//! in its metadata. A literal implementation would maintain 13
-//! separate version rows. We instead carry one global row covering the
-//! whole metadata file. The 13 tables ship from the same crate and
-//! co-evolve — bumping one means bumping the whole file's format — and
-//! the per-table machinery (13× the open-time checks and migration
-//! registry entries) adds bookkeeping with no concrete benefit. If a
-//! future version diverges per-table, we'll extend this module.
+//! The single `__schema_meta` row covers every table in the file. They
+//! ship from the same crate and co-evolve: bumping one table's format
+//! bumps the file's.
 //!
-//! Internal "private" tables get an underscore-prefixed name; the 13
+//! Internal "private" tables get an underscore-prefixed name; the
 //! domain tables never use that prefix.
+//!
+//! ## The sealed-payload format is a second version in the same singleton
+//!
+//! A table that seals payloads has a second way to become unreadable that
+//! the schema version does not describe: the AEAD associated data can
+//! change without any redb type or key layout changing. Every such store
+//! therefore carries [`SEALED_FORMAT_KEY`] in the same `__schema_meta`
+//! singleton, checked by [`open_or_init_sealed_format`], and a store
+//! sealed under an earlier binding is refused at open with
+//! [`SchemaError::SealedFormatTooOld`] rather than failing per row.
+//!
+//! The two versions are separate rows because they name different causes:
+//! a schema mismatch means a row cannot be decoded, and a sealed-format
+//! mismatch means a row decodes and its payload cannot be opened. A
+//! reader who cannot tell them apart looks for the wrong fault.
 
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 
-/// The schema version this crate writes. Bumped on backward-incompatible
-/// changes to the redb table layout or value encoding.
+pub mod space_stamp;
+
+pub const SPACE_RECORDS_OWNER_STAMP_VERSION: u32 = 1;
+pub const SPACE_RECORDS_OWNER_STAMP_LENGTH: usize = 68;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpaceRecordsOwnerStampError {
+    #[error(
+        "space records owner stamp has length {0}; expected {}",
+        SPACE_RECORDS_OWNER_STAMP_LENGTH
+    )]
+    Length(usize),
+    #[error("space records owner stamp version {0} is unsupported")]
+    Version(u32),
+    #[error("space records owner stamp disagrees with authenticated scope or binding")]
+    Mismatch,
+}
+
+/// Exact records format bound to an authenticated point-in-time key snapshot.
+/// This stamp grants no ongoing key/lifecycle authority.
+#[derive(Debug)]
+pub struct SpaceRecordsOwnerStamp {
+    snapshot: crate::GenerationKeySnapshot,
+}
+
+impl SpaceRecordsOwnerStamp {
+    #[must_use]
+    pub fn from_snapshot(snapshot: crate::GenerationKeySnapshot) -> Self {
+        Self { snapshot }
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> brain_storage::SpaceIdentity {
+        self.snapshot.identity()
+    }
+
+    #[must_use]
+    pub fn binding(&self) -> brain_crypto::GenerationBindingId {
+        self.snapshot.binding()
+    }
+
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; SPACE_RECORDS_OWNER_STAMP_LENGTH] {
+        let identity = self.identity();
+        let mut bytes = [0; SPACE_RECORDS_OWNER_STAMP_LENGTH];
+        bytes[..4].copy_from_slice(&SPACE_RECORDS_OWNER_STAMP_VERSION.to_le_bytes());
+        bytes[4..20].copy_from_slice(identity.namespace().as_bytes());
+        bytes[20..36].copy_from_slice(identity.space().0.as_bytes());
+        bytes[36..52].copy_from_slice(identity.generation().as_bytes());
+        bytes[52..].copy_from_slice(self.binding().as_bytes());
+        bytes
+    }
+
+    pub fn require_exact(&self, bytes: &[u8]) -> Result<(), SpaceRecordsOwnerStampError> {
+        if bytes.len() != SPACE_RECORDS_OWNER_STAMP_LENGTH {
+            return Err(SpaceRecordsOwnerStampError::Length(bytes.len()));
+        }
+        let mut version = [0; 4];
+        version.copy_from_slice(&bytes[..4]);
+        let version = u32::from_le_bytes(version);
+        if version != SPACE_RECORDS_OWNER_STAMP_VERSION {
+            return Err(SpaceRecordsOwnerStampError::Version(version));
+        }
+        if bytes != self.to_bytes().as_slice() {
+            return Err(SpaceRecordsOwnerStampError::Mismatch);
+        }
+        Ok(())
+    }
+}
+
+/// The schema version this crate writes. Every redb file carries it, and a
+/// file written against a different version is refused at open, so a layout
+/// mismatch is reported as a version error.
 ///
-/// The v2 layout unified the substrate edge tables and the
-/// typed-relation tables under a single `NodeRef`-keyed layout. The on-disk shape is
-/// not readable by a v1 binary, and a v1 DB is not readable by a v2
-/// binary — operators must run the migration tool to copy data into a
-/// fresh v2 directory.
+/// Refusal at open is what makes the mismatch visible, because the readers
+/// resolve a stored row without surfacing a decode failure: `memory_artifact.rs`
+/// parses its bundle with `serde_json::from_str(..).ok().unwrap_or_default()`,
+/// so a row written against another layout reads as an EMPTY bundle and blanks
+/// the inspect view of every stored memory; `tables/mod.rs` resolves rkyv rows
+/// with `expect("... redb file is corrupt")`, so the same mismatch panics the
+/// reading thread, which both the admin audit query and the audit sweeper are.
 ///
-/// v3 prepends a `slot` byte to each `statement_question_vectors` value
-/// (reified slot-filling): the stored value width changed from 1536 to
-/// 1537 bytes, so a v2 file's rows are not readable under the v3 fixed-size
-/// value type. No migration tool — pre-user, fresh-start on bump.
+/// A version change requires a fresh data directory.
 ///
-/// v4 scopes entity types by tenant and gives predicates a subject domain:
+/// v3: a relation's properties became payload. `relation_metadata` lost
+/// its plaintext `properties_blob` and gained `subject_bytes` and a
+/// `sealed_properties` ciphertext under the contributing subject's data
+/// key. There is no dual read and no plaintext fallback, so a v2 row is
+/// unreadable by construction rather than merely stale.
 ///
-/// - `EntityTypeDefinition` gains `namespace_id`, plus a new
-///   `entity_types_by_scope` index keyed `(namespace_id, name)`. The
-///   registry used to be keyed on bare `name` globally, so two tenants
-///   declaring the same type name either shared one definition or the
-///   second tenant's `SCHEMA_UPLOAD` failed over a name they never wrote.
-/// - `PredicateDefinition` gains `subject_entity_type_id`, backing
-///   `subject: Entity<T>` in the schema DSL. A predicate could constrain
-///   its object but not its subject, so nothing stopped a predicate
-///   landing on the wrong kind of entity.
+/// v4: the cell index arrived. `statements_by_cell` keys statements by
+/// `(namespace, space, subject, predicate, is_current, statement_id)`, which
+/// is what makes a declared `(subject, predicate)` cell prefix-addressable.
+/// A v3 file carries no such table, so every cell in it reads as absent —
+/// which is a wrong answer, not a slow one. Refused at open; there is no
+/// backfill path.
 ///
-/// Both change the rkyv row layout, and the new index has no rows in an
-/// older file. No migration tool — pre-user, fresh-start on bump.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+/// v5: the contest index carries its scope. `statement_contradiction_audit`
+/// keys a contest by `(namespace, space, subject, predicate)` — the cell
+/// index's own key, under the same tenant prefix — where v4 keyed it by
+/// `(subject, predicate)` alone. A v4 row is addressed by no v5 reader, so
+/// every open contest in such a file would read as absent and a contested
+/// cell would answer `EMPTY`. Refused at open; there is no backfill path.
+///
+/// v6: an evidence entry names its writer. `(writer, source)` is the key
+/// evidence is kept under (§6), so `evidence_inline` on `statement_metadata`,
+/// the `evidence_overflow` row's parallel vectors, and `forget_undo_log`'s
+/// dropped-entry columns each carry the citing writer's key id. A v5 row
+/// carries no such column and there is nothing to backfill it from: the
+/// writer of a past citation is not recoverable from the row, and inventing
+/// one would file every entry under a single identity, which is the collapse
+/// the version closes. Refused at open; a fresh data directory.
+///
+/// v7: a merge records the contests it re-keyed. The contest index is keyed
+/// on the cell (§5b), so a merge that re-points a claim's subject moves the
+/// contest over that cell with it — and `merge_log`'s `MergeRecord` gains
+/// `rerouted_contests`, the per-cell diff an unmerge needs to put each moved
+/// row back under the id an operator holds. A v6 row carries no such column
+/// and nothing can backfill it: which of two unioned contests a claim came
+/// from is not recoverable from the merged row. Refused at open; a fresh data
+/// directory.
+///
+/// v8: a memory row names its subject and its tier. `memory_metadata` gains
+/// `subject_bytes` — the plaintext scope column **I2** already lists, which
+/// is what lets an extraction file a mention under the subject whose memory
+/// supplied it — and `tier`, the provenance tier §12a's inheritance rule
+/// takes the `MIN` over. A v7 row carries neither and nothing can backfill
+/// them: which end user contributed a stored memory is not recoverable from
+/// the row, and stamping a stand-in would file every subject's mentions
+/// under one identity, while defaulting a tier would hand every v7 memory
+/// the tier an attacker would have chosen. Refused at open; a fresh data
+/// directory.
+///
+/// v9: a memory's text and its write-artifact bundle are **sealed payloads**.
+/// `texts` and `memory_artifacts` carry `MemoryPayload` — ciphertext under
+/// the row's subject data key, bound to the scope-qualified row id and the
+/// payload class — in place of raw UTF-8 and raw JSON. §9a names memory text
+/// among the classes a destroyed subject key must reach, and the artifact
+/// bundle holds the analyzed term list for that same text, so leaving either
+/// in the clear left the other's seal cosmetic. A v8 row is plaintext in a
+/// column typed as a seal and nothing can migrate it: re-sealing needs the
+/// subject's data key, which is minted at that subject's first seal and so
+/// does not exist for a store that has never sealed one. Refused at open; a
+/// fresh data directory.
+///
+/// v10 introduced sealed embeddings. At that version, a memory that
+/// names no subject is sealed under the space-level payload key rather than
+/// stored in the clear. `memory_vectors` carried `MemoryPayload` in place of
+/// a flat little-endian `f32` run — §14's physics is that a stored embedding
+/// reconstructs an approximation of its source text, so a plaintext vector
+/// beside sealed text was the same exposure through a side door, and this
+/// table was the embedding's durable home before frames replaced it. In the same break
+/// `MemoryPayload::Unattributed` is gone: both variants are ciphertext now,
+/// one under a subject data key and one under the space-level payload key
+/// (§3c). A v9 store has plaintext vectors in a column typed as a seal and
+/// plaintext payloads in a variant that no longer exists; neither can be
+/// migrated, because re-sealing needs keys that a store which never sealed
+/// has never minted. Refused at open; a fresh data directory.
+///
+/// v11: the **retrieval aids left this file**. `hype_question_vectors`, the
+/// HyPE generation gate and `statement_question_vectors` are now rows in
+/// `aids.cache` ([`crate::aids`]), the file §2 has always specified and
+/// nothing created. They were the row store's only plaintext vectors with no
+/// subject in their key, which put them inside **I2**'s declared snapshot set
+/// with no key reaching them, and §9a phase 2 claimed they were both shredded
+/// by phase 1 and dropped as a cache when neither was true. A v10 store holds
+/// them in the three tables this build no longer opens; nothing migrates them
+/// and nothing needs to, because they are a cache and a cold cache is the
+/// correct state for a store this build has not derived into. Refused at
+/// open, like every other version break here; a fresh data directory, and the
+/// aids re-derive from the question text the sealed write-artifact bundle
+/// already holds.
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Singleton key inside [`SCHEMA_META_TABLE`].
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -63,6 +217,32 @@ pub const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// Table tracking the on-disk schema version.
 pub const SCHEMA_META_TABLE: TableDefinition<'static, &'static str, u32> =
     TableDefinition::new("__schema_meta");
+
+/// The sealed-payload format this build seals and opens.
+///
+/// This is the version of the **authenticated encoding** every sealed
+/// payload in a `brain-metadata` store is bound to — not of any row layout.
+/// `brain_crypto::sealed::Binding` renders the associated data for every
+/// seal, so a change to that rendering makes every existing ciphertext fail
+/// to open while leaving redb's types, keys and row encodings identical.
+///
+/// The rendering leads with a structural kind discriminant, so a credential
+/// ciphertext cannot open as a row payload whatever strings the caller
+/// passes.
+///
+/// A store stamped with any other value is refused. There is nothing to
+/// migrate to, because a payload cannot be read in order to be re-sealed;
+/// the operator deletes the store.
+///
+/// **The value is `brain-crypto`'s**, not this crate's. It describes an encoding
+/// that crate owns, so a change to the binding and the bump that change requires
+/// are one edit in one file. Re-declaring it here would mean a third change to
+/// the binding could ship with a stale stamp and nothing would fail to build.
+pub const CURRENT_SEALED_FORMAT: u32 = brain_crypto::BINDING_FORMAT;
+
+/// Singleton key inside [`SCHEMA_META_TABLE`] recording the sealed-payload
+/// format the store's ciphertexts are bound to.
+pub const SEALED_FORMAT_KEY: &str = "sealed_format";
 
 /// Errors returned by [`open_or_init_schema`].
 #[derive(thiserror::Error, Debug)]
@@ -82,6 +262,12 @@ pub enum SchemaError {
     #[error("redb storage error: {0}")]
     Storage(#[from] redb::StorageError),
 
+    #[error("existing space records have no schema-version stamp")]
+    MissingSchemaStamp,
+
+    #[error("existing space records have no sealed-format stamp")]
+    MissingSealedStamp,
+
     #[error(
         "schema version {found} is newer than this binary supports ({supported}); \
          upgrade the substrate or restore from a compatible backup"
@@ -93,6 +279,87 @@ pub enum SchemaError {
          Phase C is a hard break — delete the data/ directory and restart for a fresh DB."
     )]
     SchemaTooOld { found: u32, current: u32 },
+
+    /// The store's sealed payloads are bound to an earlier authenticated
+    /// encoding, so none of them can be opened.
+    ///
+    /// Distinct from a wrong key and from a tampered row on purpose. A
+    /// `brain_crypto::CryptoError::OpenFailed` is deliberately coarse — it
+    /// cannot tell those two apart, and must not — so a whole-store format
+    /// break with no version of its own would report itself as one of them,
+    /// once per row, and send the reader hunting a key problem that does not
+    /// exist.
+    #[error(
+        "this store's sealed payloads are bound to sealed-payload format v{found}; \
+         this build seals and opens v{current}. The AEAD associated data differs \
+         between the two formats, so every payload sealed under the older binding \
+         fails to open. Refused at open rather than per row, because a per-row open \
+         failure cannot be told from a wrong key or a tampered row. There is no \
+         migration: a payload cannot be read in order to be re-sealed. Delete the \
+         store and start fresh."
+    )]
+    SealedFormatTooOld { found: u32, current: u32 },
+
+    #[error(
+        "this store holds sealed payloads but carries no sealed-format stamp. The stamp is \
+         written before any payload is sealed, so a store in this state was interrupted \
+         between its first seal and its stamp. It is refused rather than stamped at the \
+         current format, because stamping it would claim a binding its existing payloads \
+         were never sealed under. There is no migration: a payload cannot be read in order \
+         to be re-sealed. Delete the store and start fresh."
+    )]
+    SealedFormatUnstamped,
+
+    /// The store was sealed by a newer build than this one.
+    #[error(
+        "this store's sealed payloads are bound to sealed-payload format v{found}, \
+         newer than the v{supported} this build can open; run a newer binary or \
+         restore a store this one sealed"
+    )]
+    SealedFormatTooNew { found: u32, supported: u32 },
+}
+
+/// Validate both exact stamps on existing space records without writing or
+/// interpreting an absent stamp as an empty store.
+pub fn require_existing_space_stamps(txn: &ReadTransaction) -> Result<u32, SchemaError> {
+    let table = match txn.open_table(SCHEMA_META_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Err(SchemaError::MissingSchemaStamp),
+        Err(error) => return Err(error.into()),
+    };
+    let schema = table
+        .get(SCHEMA_VERSION_KEY)?
+        .ok_or(SchemaError::MissingSchemaStamp)?
+        .value();
+    if schema > CURRENT_SCHEMA_VERSION {
+        return Err(SchemaError::SchemaVersionTooNew {
+            found: schema,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    if schema < CURRENT_SCHEMA_VERSION {
+        return Err(SchemaError::SchemaTooOld {
+            found: schema,
+            current: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    let sealed = table
+        .get(SEALED_FORMAT_KEY)?
+        .ok_or(SchemaError::MissingSealedStamp)?
+        .value();
+    if sealed > CURRENT_SEALED_FORMAT {
+        return Err(SchemaError::SealedFormatTooNew {
+            found: sealed,
+            supported: CURRENT_SEALED_FORMAT,
+        });
+    }
+    if sealed < CURRENT_SEALED_FORMAT {
+        return Err(SchemaError::SealedFormatTooOld {
+            found: sealed,
+            current: CURRENT_SEALED_FORMAT,
+        });
+    }
+    Ok(schema)
 }
 
 /// Read the schema version from `db`, or initialize it on a fresh DB.
@@ -129,8 +396,9 @@ pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
             });
         }
         if v < CURRENT_SCHEMA_VERSION {
-            // No in-place migration and no migration tool: Brain is
-            // pre-user, fresh-start is acceptable.
+            // No in-place migration and no migration tool: a file written by
+            // an older schema is refused, and the operator starts from a fresh
+            // store.
             return Err(SchemaError::SchemaTooOld {
                 found: v,
                 current: CURRENT_SCHEMA_VERSION,
@@ -139,9 +407,9 @@ pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
     }
 
     // Single write-txn does both jobs: stamp the version (if fresh) and
-    // materialize every catalog table. Running this on every open keeps
-    // the invariant "every table this binary knows about exists" in one
-    // place — read paths can drop their `TableDoesNotExist` arms.
+    // materialize the tables `materialize_all_tables` lists. Running it
+    // on every open keeps that set present from byte zero; tables it
+    // omits are created by their first write.
     let wtxn = db.begin_write()?;
     {
         let mut table = wtxn.open_table(SCHEMA_META_TABLE)?;
@@ -150,43 +418,116 @@ pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
         }
     }
     crate::tables::materialize_all_tables(&wtxn)?;
-    // Build the by-(scope, type) entity listing index from the primary
-    // rows if a pre-index DB is being opened. Idempotent — a no-op once
-    // the index holds any row. Derived data, rebuilt like the in-RAM
-    // indexes, so it is index construction, not a format migration.
-    let backfilled = crate::entity::ops::backfill_entity_by_type_index(&wtxn)?;
-    // Build the immutable id-ordered statement pagination indexes from the
-    // primary rows if a pre-index DB is being opened. Idempotent — a no-op
-    // once the index holds any row. Derived data, rebuilt like the in-RAM
-    // indexes, so it is index construction, not a format migration.
-    let statement_ids_backfilled = crate::statement::backfill_statement_id_indexes(&wtxn)?;
     wtxn.commit()?;
 
-    if backfilled > 0 {
-        tracing::info!(
-            entities_indexed = backfilled,
-            "backfilled entity_by_type listing index for pre-index DB"
-        );
-    }
-    if statement_ids_backfilled > 0 {
-        tracing::info!(
-            statements_indexed = statement_ids_backfilled,
-            "backfilled statement id-ordered pagination indexes for pre-index DB"
-        );
-    }
+    // The sealed-payload gate. Runs after the tables exist so the question
+    // "does this store already hold a sealed payload" can be asked of the
+    // tables themselves, and before any caller is handed the database, so no
+    // payload is ever decrypted under a binding the store was not sealed
+    // with.
+    //
+    // The sealed row tables are entity mentions, texts, and memory artifacts.
+    // Embeddings live in frames and do not participate in this row-payload gate.
+    // A store whose every memory was hard-forgotten has empty text and artifact
+    // tables while its dedup MAC keys survive. Folding this into the
+    // clause above would stamp such a store current and then fail per row, so
+    // each sealed table answers for itself.
+    let holds_sealed = crate::tables::entity_mention::holds_sealed_mentions(db)?
+        || crate::tables::memory_payload::holds_sealed_memory_payloads(db)?
+        || crate::tables::fingerprint::holds_sealed_dedup_keys(db)?;
+    open_or_init_sealed_format(db, holds_sealed)?;
 
     if fresh {
-        tracing::info!(
+        tracing::debug!(
             schema_version = CURRENT_SCHEMA_VERSION,
             "initialized brain-metadata schema"
         );
     } else {
-        tracing::info!(
+        tracing::debug!(
             schema_version = CURRENT_SCHEMA_VERSION,
             "opened brain-metadata at existing schema"
         );
     }
     Ok(CURRENT_SCHEMA_VERSION)
+}
+
+/// Check the store's sealed-payload format, or stamp it on a store that has
+/// nothing sealed yet.
+///
+/// Mirrors the keystore's `STATE_FORMAT` rule: a store bound to any other
+/// format is refused, named, and not migrated. The caller answers one local
+/// question — whether the store already holds a sealed payload — because
+/// only the caller knows which of its tables seal.
+///
+/// Four cases:
+///
+/// - **Stamped, current**: returns [`CURRENT_SEALED_FORMAT`].
+/// - **Stamped, older**: [`SchemaError::SealedFormatTooOld`].
+/// - **Stamped, newer**: [`SchemaError::SealedFormatTooNew`].
+/// - **Unstamped**: stamps the current format when `holds_sealed_rows` is
+///   false, because a store with nothing sealed is bound to no format and
+///   every payload it goes on to hold will be sealed by this build. When it
+///   is true, the store holds payloads sealed under a binding no stamp
+///   names — a store interrupted between its first seal and its stamp — and
+///   is refused as [`SchemaError::SealedFormatUnstamped`] rather than
+///   stamped at a binding its existing payloads were never sealed under.
+///
+/// The refusal is a property of the stamp and never of a row, so it does not
+/// depend on which row a reader would have reached first, and it fires on a
+/// store whose rows would all have opened cleanly had the stamp matched.
+///
+/// # Errors
+/// [`SchemaError`] on a redb failure, or one of the two format refusals.
+pub fn open_or_init_sealed_format(
+    db: &Database,
+    holds_sealed_rows: bool,
+) -> Result<u32, SchemaError> {
+    let stored = {
+        let rtxn = db.begin_read()?;
+        match rtxn.open_table(SCHEMA_META_TABLE) {
+            Ok(table) => table.get(SEALED_FORMAT_KEY)?.map(|v| v.value()),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(e) => return Err(e.into()),
+        }
+    };
+
+    match stored {
+        Some(v) if v > CURRENT_SEALED_FORMAT => Err(SchemaError::SealedFormatTooNew {
+            found: v,
+            supported: CURRENT_SEALED_FORMAT,
+        }),
+        Some(v) if v < CURRENT_SEALED_FORMAT => Err(SchemaError::SealedFormatTooOld {
+            found: v,
+            current: CURRENT_SEALED_FORMAT,
+        }),
+        Some(v) => Ok(v),
+        None if holds_sealed_rows => Err(SchemaError::SealedFormatUnstamped),
+        None => {
+            let wtxn = db.begin_write()?;
+            {
+                let mut table = wtxn.open_table(SCHEMA_META_TABLE)?;
+                table.insert(SEALED_FORMAT_KEY, &CURRENT_SEALED_FORMAT)?;
+            }
+            wtxn.commit()?;
+            Ok(CURRENT_SEALED_FORMAT)
+        }
+    }
+}
+
+/// Whether `db` carries a sealed-payload format stamp at all.
+///
+/// Exposed so a store's own open path can report what it refused on, and so
+/// a test can prove the stamp is written rather than assumed.
+///
+/// # Errors
+/// [`SchemaError`] on a redb failure.
+pub fn stored_sealed_format(db: &Database) -> Result<Option<u32>, SchemaError> {
+    let rtxn = db.begin_read()?;
+    match rtxn.open_table(SCHEMA_META_TABLE) {
+        Ok(table) => Ok(table.get(SEALED_FORMAT_KEY)?.map(|v| v.value())),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -200,6 +541,13 @@ mod tests {
     use super::*;
     use redb::Database;
     use std::path::PathBuf;
+
+    /// A sealed-format stamp one below the current binding.
+    ///
+    /// Nothing writes this: a store is always stamped at the current format.
+    /// Defined against it so these tests keep meaning "older" if the binding
+    /// ever moves forward again.
+    const OLDER_THAN_CURRENT: u32 = CURRENT_SEALED_FORMAT - 1;
 
     fn fresh_db(dir: &tempfile::TempDir) -> (Database, PathBuf) {
         let path = dir.path().join("test.redb");
@@ -260,18 +608,21 @@ mod tests {
     }
 
     #[test]
-    fn schema_too_old_on_v1_db() {
-        // A v1 DB on disk is unreachable from the v2 layout. No
-        // migration tool exists — operators delete data/ and restart.
+    fn a_file_from_an_older_layout_is_refused_rather_than_read() {
+        // There is no migration path: a file whose rows were written against
+        // an earlier layout is rejected at open so the operator deletes the
+        // directory, rather than being read by a binary whose decoders would
+        // resolve those rows as empty or panic on them.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.redb");
+        let older = CURRENT_SCHEMA_VERSION - 1;
 
         {
             let db = Database::create(&path).unwrap();
             let wtxn = db.begin_write().unwrap();
             {
                 let mut t = wtxn.open_table(SCHEMA_META_TABLE).unwrap();
-                t.insert(SCHEMA_VERSION_KEY, &1_u32).unwrap();
+                t.insert(SCHEMA_VERSION_KEY, &older).unwrap();
             }
             wtxn.commit().unwrap();
         }
@@ -280,12 +631,229 @@ mod tests {
         let err = open_or_init_schema(&db).unwrap_err();
         match err {
             SchemaError::SchemaTooOld { found, current } => {
-                assert_eq!(found, 1);
+                assert_eq!(found, older);
                 assert_eq!(current, CURRENT_SCHEMA_VERSION);
-                assert_eq!(current, 4);
             }
             other => panic!("expected SchemaTooOld, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------
+    // The sealed-payload format.
+    // -----------------------------------------------------------------
+
+    use crate::tables::entity_mention::{EntityMentionRow, ENTITY_MENTIONS_TABLE};
+
+    /// One mention row, sealed under a throwaway key. Its payload is only
+    /// ever asked whether it exists, so the key is irrelevant: the point is
+    /// that the file holds a ciphertext bound to the current binding.
+    fn insert_one_sealed_mention(db: &Database) {
+        let ring =
+            brain_crypto::KeyRing::new(1, brain_crypto::generate_kek().unwrap().as_ref()).unwrap();
+        let sealed = ring
+            .seal(
+                b"a mention payload",
+                brain_crypto::Binding::row("acme", "row-1", "brain:entity-mention:v1"),
+            )
+            .unwrap();
+        let row = EntityMentionRow {
+            entity_id_bytes: [1u8; 16],
+            subject_bytes: [2u8; 16],
+            session_id: 7,
+            memory_id_bytes: [3u8; 16],
+            recorded_at_unix_nanos: 1_700_000_000_000_000_000,
+            sealed: crate::tables::entity_mention::MentionSeal::Subject(sealed),
+            flags: 0,
+        };
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
+            t.insert(&row.key(), &row).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    fn write_sealed_stamp(db: &Database, version: Option<u32>) {
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut t = wtxn.open_table(SCHEMA_META_TABLE).unwrap();
+            match version {
+                Some(v) => {
+                    t.insert(SEALED_FORMAT_KEY, &v).unwrap();
+                }
+                None => {
+                    t.remove(SEALED_FORMAT_KEY).unwrap();
+                }
+            }
+        }
+        wtxn.commit().unwrap();
+    }
+
+    /// A file this build created records the sealed-payload format it seals
+    /// under, so the next open has something to check rather than a
+    /// convention to assume.
+    #[test]
+    fn a_fresh_file_records_the_sealed_format_it_seals_under() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = fresh_db(&dir);
+        open_or_init_schema(&db).unwrap();
+        assert_eq!(
+            stored_sealed_format(&db).unwrap(),
+            Some(CURRENT_SEALED_FORMAT)
+        );
+    }
+
+    /// A file whose mention payloads were sealed before `Binding` gained its
+    /// structural tag is refused at open, naming the format — not a key and
+    /// not a row.
+    #[test]
+    fn a_file_sealed_under_the_previous_binding_is_refused_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.redb");
+        {
+            let db = Database::create(&path).unwrap();
+            open_or_init_schema(&db).unwrap();
+            insert_one_sealed_mention(&db);
+            write_sealed_stamp(&db, Some(OLDER_THAN_CURRENT));
+        }
+
+        let db = Database::open(&path).unwrap();
+        let err = open_or_init_schema(&db).unwrap_err();
+        match err {
+            SchemaError::SealedFormatTooOld { found, current } => {
+                assert_eq!(found, OLDER_THAN_CURRENT);
+                assert_eq!(current, CURRENT_SEALED_FORMAT);
+                let rendered = err.to_string();
+                assert!(
+                    rendered.contains("sealed-payload format"),
+                    "the message must name the format as the cause: {rendered}"
+                );
+                assert!(
+                    rendered.contains("wrong key"),
+                    "the message must rule out the causes it is confused with: {rendered}"
+                );
+            }
+            other => panic!("expected SealedFormatTooOld, got {other:?}"),
+        }
+    }
+
+    /// The stamp is written before any payload is sealed, so a file holding
+    /// sealed rows without one was interrupted between its first seal and its
+    /// stamp. It is refused as unstamped rather than read as a missing row.
+    #[test]
+    fn an_unstamped_file_holding_a_sealed_mention_is_refused_as_unstamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.redb");
+        {
+            let db = Database::create(&path).unwrap();
+            open_or_init_schema(&db).unwrap();
+            insert_one_sealed_mention(&db);
+            write_sealed_stamp(&db, None);
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert!(matches!(
+            open_or_init_schema(&db),
+            Err(SchemaError::SealedFormatUnstamped)
+        ));
+    }
+
+    /// A file with nothing sealed in it is bound to no format: every payload
+    /// it goes on to hold will be sealed by this build, so it is stamped
+    /// rather than refused.
+    #[test]
+    fn an_unstamped_file_with_no_sealed_mention_is_stamped_rather_than_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.redb");
+        {
+            let db = Database::create(&path).unwrap();
+            open_or_init_schema(&db).unwrap();
+            write_sealed_stamp(&db, None);
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(open_or_init_schema(&db).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            stored_sealed_format(&db).unwrap(),
+            Some(CURRENT_SEALED_FORMAT)
+        );
+    }
+
+    /// The refusal is a property of the stamp, so it fires on a file holding
+    /// no row at all — which is how we know no per-row decryption is reached
+    /// first, and that the failure cannot depend on scan order.
+    #[test]
+    fn the_sealed_format_refusal_fires_before_any_row_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.redb");
+        {
+            let db = Database::create(&path).unwrap();
+            open_or_init_schema(&db).unwrap();
+            write_sealed_stamp(&db, Some(OLDER_THAN_CURRENT));
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert!(matches!(
+            open_or_init_schema(&db),
+            Err(SchemaError::SealedFormatTooOld { .. })
+        ));
+    }
+
+    /// Two different causes, two different errors. A row-layout break and a
+    /// sealed-payload break both mean "wipe the directory", but they send a
+    /// reader to different code, so they are never the same error.
+    #[test]
+    fn a_sealed_format_break_is_a_different_error_from_a_schema_version_break() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let stale_schema = dir.path().join("schema.redb");
+        {
+            let db = Database::create(&stale_schema).unwrap();
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut t = wtxn.open_table(SCHEMA_META_TABLE).unwrap();
+                t.insert(SCHEMA_VERSION_KEY, &(CURRENT_SCHEMA_VERSION - 1))
+                    .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        let db = Database::open(&stale_schema).unwrap();
+        let schema_err = open_or_init_schema(&db).unwrap_err();
+        drop(db);
+
+        let stale_seal = dir.path().join("seal.redb");
+        {
+            let db = Database::create(&stale_seal).unwrap();
+            open_or_init_schema(&db).unwrap();
+            insert_one_sealed_mention(&db);
+            write_sealed_stamp(&db, Some(OLDER_THAN_CURRENT));
+        }
+        let db = Database::open(&stale_seal).unwrap();
+        let seal_err = open_or_init_schema(&db).unwrap_err();
+
+        assert!(matches!(schema_err, SchemaError::SchemaTooOld { .. }));
+        assert!(matches!(seal_err, SchemaError::SealedFormatTooOld { .. }));
+        assert_ne!(schema_err.to_string(), seal_err.to_string());
+    }
+
+    /// A file at the current format on both counts opens, and reopening is a
+    /// no-op rather than a second stamp.
+    #[test]
+    fn a_current_format_file_opens_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.redb");
+        {
+            let db = Database::create(&path).unwrap();
+            open_or_init_schema(&db).unwrap();
+            insert_one_sealed_mention(&db);
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(open_or_init_schema(&db).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(open_or_init_schema(&db).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            stored_sealed_format(&db).unwrap(),
+            Some(CURRENT_SEALED_FORMAT)
+        );
     }
 
     #[test]
@@ -301,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn table_present_but_row_missing_initializes_to_v1() {
+    fn table_present_but_row_missing_initializes_to_the_current_version() {
         // Edge case: someone created the table but didn't write the row.
         // Our code treats this as fresh and initializes.
         let dir = tempfile::tempdir().unwrap();

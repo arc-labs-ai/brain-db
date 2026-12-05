@@ -115,7 +115,7 @@ mod tests {
         let wire: WireMemoryId = id.into();
         let back: MemoryId = wire.into();
         assert_eq!(back, id);
-        assert_eq!(back.shard(), 7);
+        assert_eq!(back.namespace(), brain_core::NamespaceId::from(7));
         assert_eq!(back.slot(), 0x1234_5678);
         assert_eq!(back.version(), 42);
     }

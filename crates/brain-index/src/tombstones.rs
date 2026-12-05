@@ -27,7 +27,7 @@
 /// All operations are idempotent: setting an already-set bit (or
 /// clearing an already-clear one) is a no-op and doesn't perturb the
 /// count.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct TombstoneBitmap {
     bits: Vec<u64>,
     count: usize,

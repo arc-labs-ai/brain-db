@@ -14,7 +14,7 @@
 //!
 //! Mocked retrievers return a fixed list of `RankedItem` so the
 //! bench measures planner + executor + RRF fusion + filter chain +
-//! result projection. Production-scale (real BGE embedder + 100K
+//! result projection. Production-scale (the embedding endpoint + 100K
 //! HNSW + tantivy + redb-backed graph) is validated in end-to-end
 //! acceptance.
 //!
@@ -69,6 +69,7 @@ struct CannedLexicalRetriever {
 impl LexicalRetriever for CannedLexicalRetriever {
     fn retrieve(
         &self,
+        _namespace: brain_core::NamespaceId,
         _query: &LexicalQuery,
         _scope: LexicalScope,
         _config: &LexicalRetrieverConfig,
@@ -145,6 +146,7 @@ fn build_fixture(
         scope_mode: brain_metadata::ScopeMode::Space,
         cross_encoder: None,
         space_vectors: None,
+        semantic_query: Some(brain_index::SemanticQuery::Text("bench query".into())),
     };
 
     Fixture { _dir: dir, ctx }
