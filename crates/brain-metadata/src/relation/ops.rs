@@ -718,7 +718,7 @@ pub fn relation_create(
             )?;
             Ok(to_insert.id)
         }
-        1 => relation_supersede(
+        1 => supersede_relation(
             wtxn,
             scope,
             attribution,
@@ -726,6 +726,7 @@ pub fn relation_create(
             conflicting[0],
             &to_insert,
             now_unix_nanos,
+            Supersession::Cardinality,
         ),
         _ => Err(RelationOpError::CardinalityViolation {
             variant: cardinality,
@@ -738,6 +739,8 @@ pub fn relation_create(
 ///
 /// Both replacement endpoints must reside in the caller's exact scope;
 /// absent and non-resident endpoints return [`RelationOpError::UnknownEntity`].
+/// The replacement must connect the same entities in the same order, with
+/// either order accepted for a symmetric relation.
 ///
 /// `attribution` is the subject asserting the replacement, and the
 /// replacement's properties seal under it. The superseded row keeps its
@@ -752,6 +755,35 @@ pub fn relation_supersede(
     old_id: RelationId,
     new_relation: &Relation,
     now_unix_nanos: u64,
+) -> Result<RelationId, RelationOpError> {
+    supersede_relation(
+        wtxn,
+        scope,
+        attribution,
+        session,
+        old_id,
+        new_relation,
+        now_unix_nanos,
+        Supersession::Explicit,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Supersession {
+    Explicit,
+    Cardinality,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn supersede_relation(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    attribution: &RelationAttribution<'_>,
+    session: brain_core::SessionId,
+    old_id: RelationId,
+    new_relation: &Relation,
+    now_unix_nanos: u64,
+    supersession: Supersession,
 ) -> Result<RelationId, RelationOpError> {
     if new_relation.confidence.is_nan() || !(0.0..=1.0).contains(&new_relation.confidence) {
         return Err(RelationOpError::InvalidArgument(
@@ -789,6 +821,14 @@ pub fn relation_supersede(
             old: RelationTypeId::from(old.relation_type_id),
             new: new_relation.relation_type,
         });
+    }
+    if supersession == Supersession::Explicit {
+        let from = new_relation.from_entity;
+        let to = new_relation.to_entity;
+        let endpoints = old.entity_endpoints();
+        if endpoints != Some((from, to)) && !(old.is_symmetric() && endpoints == Some((to, from))) {
+            return Err(RelationOpError::EndpointMismatch);
+        }
     }
     {
         let t = wtxn.open_table(RELATION_METADATA_TABLE)?;
@@ -1966,6 +2006,95 @@ mod tests {
         wtxn.commit().unwrap();
         let rtxn = db.read_txn().unwrap();
         assert_eq!(relation_get(&rtxn, stored).unwrap(), Some(relation));
+    }
+
+    #[test]
+    fn supersede_refuses_different_target_without_writes() {
+        let (_dir, mut db) = open_db();
+        let from = make_entity(&mut db, "from");
+        let to = make_entity(&mut db, "to");
+        let other = make_entity(&mut db, "other");
+        let ty = intern_type(&mut db, "directed", Cardinality::ManyToMany, false);
+        let old = fresh_rel(ty, from, to, false);
+        let replacement = fresh_rel(ty, from, other, false);
+        let session = brain_core::SessionId::DEFAULT;
+        create_in_session(&mut db, session, &old);
+
+        let wtxn = db.write_txn().unwrap();
+        let err = relation_supersede(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            session,
+            old.id,
+            &replacement,
+            1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RelationOpError::EndpointMismatch));
+        assert_eq!(
+            wtxn.open_table(EDGES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            1
+        );
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(relation_get(&rtxn, old.id).unwrap(), Some(old));
+        assert!(relation_get(&rtxn, replacement.id).unwrap().is_none());
+    }
+
+    fn assert_supersede_preserves_chain(symmetric: bool, swap_endpoints: bool) {
+        let (_dir, mut db) = open_db();
+        let from = make_entity(&mut db, "from");
+        let to = make_entity(&mut db, "to");
+        let ty = intern_type(&mut db, "connected", Cardinality::ManyToMany, symmetric);
+        let old = fresh_rel(ty, from, to, symmetric);
+        let session = brain_core::SessionId::DEFAULT;
+        create_in_session(&mut db, session, &old);
+        let (from, to) = if swap_endpoints {
+            let (first, second) = canonical_pair(from, to);
+            (second, first)
+        } else {
+            (from, to)
+        };
+        let replacement = fresh_rel(ty, from, to, false);
+
+        let wtxn = db.write_txn().unwrap();
+        let id = relation_supersede(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            session,
+            old.id,
+            &replacement,
+            1,
+        )
+        .unwrap();
+        assert_eq!(id, replacement.id);
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        let superseded = relation_get(&rtxn, old.id).unwrap().unwrap();
+        let successor = relation_get(&rtxn, id).unwrap().unwrap();
+        assert_eq!(superseded.superseded_by, Some(id));
+        assert_eq!(successor.supersedes, Some(old.id));
+        assert_eq!(successor.chain_root, old.id);
+        assert_eq!(successor.version, 2);
+        assert_eq!(successor.is_symmetric, symmetric);
+    }
+
+    #[test]
+    fn supersede_allows_swapped_symmetric_endpoints() {
+        assert_supersede_preserves_chain(true, true);
+    }
+
+    #[test]
+    fn supersede_allows_same_endpoints() {
+        assert_supersede_preserves_chain(false, false);
     }
 
     #[test]

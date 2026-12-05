@@ -1280,7 +1280,7 @@ fn scenario_h_relation_link_supersede_tombstone_replays() {
     let create_a = relation_link_payload(1, 2, 3, None, r1, vec![mem_a], ty);
 
     // r2: supersedes r1, two evidence memories.
-    let mut create_b = relation_link_payload(2, 2, 4, Some(r1), r1, vec![mem_b, mem_a], ty);
+    let mut create_b = relation_link_payload(2, 2, 3, Some(r1), r1, vec![mem_b, mem_a], ty);
     create_b.extracted_at_unix_nanos = T0 + 100;
 
     // r3: fresh create that will be tombstoned at the end.
