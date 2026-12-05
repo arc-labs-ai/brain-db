@@ -15,6 +15,11 @@
 //! a pair of memories only when that scope owns every existing memory endpoint.
 //! A link also requires every memory endpoint to exist and be live.
 //!
+//! A link naming another tenant's memory is a tenant-wall fault and is
+//! skipped with a warning. A link whose memory endpoint is missing or
+//! forgotten is the live outcome too (acknowledged without an edge), so its
+//! skip logs at debug.
+//!
 //! Entity and statement endpoints carry no by-id wall here. They are minted
 //! only by scoped extractor and typed-graph writes, which is the same
 //! reason the live apply path walls memory endpoints alone.
@@ -99,7 +104,11 @@ impl MetadataDb {
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
             match validate_link(&wtxn, p)? {
-                Err(refusal @ LinkRefusal::Endpoint(_)) => tracing::debug!(
+                Err(
+                    refusal @ LinkRefusal::Endpoint(
+                        edge::EndpointRefusal::NotFound | edge::EndpointRefusal::Forgotten,
+                    ),
+                ) => tracing::debug!(
                     target: "brain_metadata::recovery",
                     lsn,
                     source = %p.source,
@@ -110,7 +119,10 @@ impl MetadataDb {
                     refusal = %refusal,
                     "replayed link skipped; endpoint not live",
                 ),
-                Err(refusal @ LinkRefusal::Weight(_)) => tracing::warn!(
+                Err(
+                    refusal @ (LinkRefusal::Weight(_)
+                    | LinkRefusal::Endpoint(edge::EndpointRefusal::Foreign)),
+                ) => tracing::warn!(
                     target: "brain_metadata::recovery",
                     lsn,
                     source = %p.source,

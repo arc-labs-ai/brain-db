@@ -1565,9 +1565,9 @@ mod tests {
         }
     }
 
-    /// A link naming a memory with no row in the store is refused on replay
-    /// as the write path refuses it: the record is skipped with one warning,
-    /// no edge is written, and the LSN still advances.
+    /// A link naming a memory with no row in the store is skipped on replay
+    /// as the write path acknowledges it without an edge: no warning, one
+    /// debug event naming the refusal, no edge, and the LSN still advances.
     #[test]
     fn edge_replay_skips_a_link_naming_an_absent_endpoint() {
         let dir = tempfile::tempdir().unwrap();
@@ -1595,10 +1595,15 @@ mod tests {
             )
         });
         outcome.expect("a link to an absent endpoint is a skip, never a boot failure");
-        let warning = log_capture::one_recovery_warning(&events);
-        assert_eq!(warning.field("lsn"), Some("1"));
+        log_capture::no_recovery_warnings(&events);
+        let skipped: Vec<_> = events
+            .iter()
+            .filter(|e| e.target == "brain_metadata::recovery" && e.level == tracing::Level::DEBUG)
+            .collect();
+        assert_eq!(skipped.len(), 1, "one debug event for the skipped link");
+        assert_eq!(skipped[0].field("lsn"), Some("1"));
         assert_eq!(
-            warning.field("refusal"),
+            skipped[0].field("refusal"),
             Some("edge endpoint does not exist")
         );
         assert_eq!(
