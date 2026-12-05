@@ -420,6 +420,83 @@ fn fresh_writer(
     (writer, sink)
 }
 
+#[test]
+fn schema_upload_refuses_an_oversized_predicate_before_wal_append() {
+    use brain_ops::handlers::schema::handle_schema_upload;
+    use brain_ops::test_support::{
+        executor_sharing_stores, keyed_stores_for_tests, ops_context_for_tests,
+    };
+    use brain_protocol::{SchemaScope, SchemaUploadRequest};
+
+    struct UnusedEmbedder;
+
+    impl brain_embed::Dispatcher for UnusedEmbedder {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            panic!("schema validation must not embed")
+        }
+
+        fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            panic!("schema validation must not embed")
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    run_in_glommio(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+        let txn = db.write_txn().unwrap();
+        let namespace =
+            brain_metadata::namespace::namespace_intern_or_get(&txn, OWNER_NAMESPACE_NAME, NOW)
+                .unwrap();
+        txn.commit().unwrap();
+
+        let (index, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let stores = keyed_stores_for_tests(db, dir.path());
+        let sink = Arc::new(RecordingWalSink::new());
+        let writer = Arc::new(
+            RealWriterHandle::new(stores.clone(), hnsw_writer).with_wal_sink(sink.clone()),
+        );
+        let executor =
+            executor_sharing_stores(Arc::new(UnusedEmbedder), index, stores, writer.clone())
+                .with_caller_namespace(namespace)
+                .with_caller_space(SpaceId::from(SPACE));
+        let ctx = ops_context_for_tests(executor, dir.path());
+
+        let wal_count = sink.len();
+        let name = "p".repeat(65);
+        let response = handle_schema_upload(
+            SchemaUploadRequest {
+                schema_document: format!(
+                    "namespace {OWNER_NAMESPACE_NAME}\ndefine predicate {name} {{ kind: Preference object: Value<text> }}\n"
+                ),
+                dry_run: false,
+                allow_breaking: false,
+                request_id: [1; 16],
+                act_as: None,
+                scope: SchemaScope::Namespace,
+            },
+            &ctx,
+        )
+        .await
+        .expect("schema upload returns a validation response");
+
+        assert_eq!(response.schema_version, 0);
+        assert!(response
+            .validation_errors
+            .iter()
+            .any(|error| error.code == "NameTooLong" && error.message.contains("64")));
+        assert_eq!(sink.len(), wal_count);
+        assert!(writer.writer_metrics().snapshot().by_phase.is_empty());
+    });
+}
+
 fn write_as(namespace: u32, space: [u8; 16], phase: Phase) -> Write {
     Write::single(WriteId::new(), SpaceId::from(space), phase)
         .with_namespace(NamespaceId::from(namespace))

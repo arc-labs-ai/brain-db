@@ -31,6 +31,42 @@ fn assert_has_code(schema: &Schema, code: ValidationErrorCode) {
 }
 
 #[test]
+fn declared_names_are_limited_to_64_characters() {
+    let declarations = [
+        ("entity_type", "{}", 'P'),
+        ("predicate", "{ kind: Preference object: Value<text> }", 'p'),
+        (
+            "relation_type",
+            "{ from: Person to: Person cardinality: many-to-one }",
+            'r',
+        ),
+        (
+            "extractor",
+            r"{ kind: pattern target: entity Person patterns [ /Person/ ] confidence: 0.7 }",
+            'e',
+        ),
+    ];
+    for (kind, body, letter) in declarations {
+        let schema_with_name_len = |len| {
+            let name = letter.to_string().repeat(len);
+            parse_schema(&format!(
+                "namespace acme\ndefine entity_type Person {{}}\ndefine {kind} {name} {body}\n"
+            ))
+            .expect("parse declaration")
+        };
+
+        validate(&schema_with_name_len(64)).expect("accept a 64-character declaration name");
+        let errors = validate(&schema_with_name_len(65)).expect_err("refuse a 65-character name");
+        assert!(
+            errors.iter().any(|error| {
+                error.code == ValidationErrorCode::NameTooLong && error.message.contains("64")
+            }),
+            "expected a 64-character limit for {kind}, got {errors:?}",
+        );
+    }
+}
+
+#[test]
 fn missing_namespace_fails() {
     let mut s = s_with_items(vec![person_entity()]);
     s.namespace.clear();

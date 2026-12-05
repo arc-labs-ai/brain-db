@@ -4,9 +4,10 @@
 
 use brain_core::NAMESPACE_NAME_MAX_LEN;
 use brain_metadata::schema::predicate::{
-    predicate_intern_or_get, predicate_lookup_by_qname, PredicateOpError, NAME_MAX_LEN,
+    predicate_intern_or_get, predicate_lookup_by_qname, PredicateOpError,
 };
 use brain_metadata::DeclScope;
+use brain_protocol::schema::validator::SCHEMA_NAME_MAX_LEN;
 use redb::ReadableDatabase;
 
 fn fresh_db(dir: &tempfile::TempDir) -> redb::Database {
@@ -25,13 +26,13 @@ fn assert_invalid(err: PredicateOpError) {
 
 #[test]
 fn name_at_max_len_is_accepted() {
-    assert_eq!(NAME_MAX_LEN, 64);
+    assert_eq!(SCHEMA_NAME_MAX_LEN, 64);
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
 
     // First char must be [a-z]; pad with 'a' to reach exactly 64.
-    let name: String = "a".repeat(NAME_MAX_LEN);
+    let name: String = "a".repeat(SCHEMA_NAME_MAX_LEN);
     assert_eq!(name.len(), 64);
     let id = predicate_intern_or_get(&wtxn, DeclScope::base("acme"), &name, 0, 0)
         .expect("64 chars accepted");
@@ -51,7 +52,7 @@ fn name_one_over_max_len_is_rejected() {
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
 
-    let name: String = "a".repeat(NAME_MAX_LEN + 1);
+    let name: String = "a".repeat(SCHEMA_NAME_MAX_LEN + 1);
     assert_eq!(name.len(), 65);
     let err = predicate_intern_or_get(&wtxn, DeclScope::base("acme"), &name, 0, 0).unwrap_err();
     assert_invalid(err);

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use brain_core::PredicateId;
 use brain_core::{Predicate, StatementKind};
+use brain_protocol::schema::validator::validate_schema_name;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
@@ -153,9 +154,6 @@ fn row_matches_constraints(
 // Identifier validation.
 // ---------------------------------------------------------------------------
 
-/// Max length for `name`.
-pub const NAME_MAX_LEN: usize = 64;
-
 fn validate_namespace(s: &str) -> Result<(), PredicateOpError> {
     brain_core::validate_namespace_name(s).map_err(|err| PredicateOpError::InvalidIdentifier {
         reason: err.to_string().into(),
@@ -174,16 +172,9 @@ fn validate_namespace(s: &str) -> Result<(), PredicateOpError> {
 /// or symbol-bearing relation. Length is bounded by code points, not bytes, so
 /// a multibyte name isn't unfairly clipped.
 fn validate_name(s: &str) -> Result<(), PredicateOpError> {
-    if s.is_empty() {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: "name must not be empty".into(),
-        });
-    }
-    if s.chars().count() > NAME_MAX_LEN {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: "name exceeds 64 characters".into(),
-        });
-    }
+    validate_schema_name(s).map_err(|err| PredicateOpError::InvalidIdentifier {
+        reason: err.to_string().into(),
+    })?;
     let mut saw_alnum = false;
     let mut first = true;
     for c in s.chars() {
@@ -2478,6 +2469,17 @@ mod tests {
             .unwrap_or_else(|e| panic!("open-vocab name {name:?} must intern, got {e:?}"));
         }
         wtxn.commit().unwrap();
+    }
+
+    #[test]
+    fn name_length_is_limited_to_64_code_points() {
+        for letter in ["p", "作"] {
+            assert!(validate_name(&letter.repeat(64)).is_ok());
+            assert!(matches!(
+                validate_name(&letter.repeat(65)),
+                Err(PredicateOpError::InvalidIdentifier { reason }) if reason.contains("64")
+            ));
+        }
     }
 
     #[test]

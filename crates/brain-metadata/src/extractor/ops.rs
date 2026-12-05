@@ -5,6 +5,7 @@
 //! `AlreadyExists` on diverging redefinition.
 
 use brain_core::{ExtractorId, ExtractorKind};
+use brain_protocol::schema::validator::validate_schema_name;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::extractor::{
@@ -446,8 +447,6 @@ pub fn extractor_drop_declared(
 // Helpers.
 // ---------------------------------------------------------------------------
 
-pub const NAME_MAX_LEN: usize = 64;
-
 fn qname(namespace: &str, name: &str) -> String {
     format!("{namespace}:{name}")
 }
@@ -459,20 +458,9 @@ fn validate_namespace(s: &str) -> Result<(), ExtractorOpError> {
 }
 
 fn validate_name(s: &str) -> Result<(), ExtractorOpError> {
-    if s.is_empty() {
-        return Err(ExtractorOpError::InvalidIdentifier {
-            reason: "name must be non-empty".into(),
-        });
-    }
-    // Code points, not bytes — matches the predicate/relation-type name
-    // validators so a multibyte name isn't clipped below the stated char
-    // limit. 64 code points is ≤ 256 bytes, within the wire identifier bound.
-    if s.chars().count() > NAME_MAX_LEN {
-        return Err(ExtractorOpError::InvalidIdentifier {
-            reason: "name exceeds 64-char limit".into(),
-        });
-    }
-    Ok(())
+    validate_schema_name(s).map_err(|err| ExtractorOpError::InvalidIdentifier {
+        reason: err.to_string().into(),
+    })
 }
 
 // ---------------------------------------------------------------------------

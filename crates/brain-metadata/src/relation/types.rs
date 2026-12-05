@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use brain_core::RelationType;
 use brain_core::{Cardinality, EdgeKindRef, EntityTypeId, NodeRef, RelationTypeId};
+use brain_protocol::schema::validator::validate_schema_name;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::edge::EDGES_TABLE;
@@ -83,8 +84,6 @@ pub enum RelationTypeOpError {
 // Identifier validation.
 // ---------------------------------------------------------------------------
 
-pub const NAME_MAX_LEN: usize = 64;
-
 fn validate_namespace(s: &str) -> Result<(), RelationTypeOpError> {
     brain_core::validate_namespace_name(s).map_err(|err| RelationTypeOpError::InvalidIdentifier {
         reason: err.to_string().into(),
@@ -92,20 +91,9 @@ fn validate_namespace(s: &str) -> Result<(), RelationTypeOpError> {
 }
 
 fn validate_name(s: &str) -> Result<(), RelationTypeOpError> {
-    if s.is_empty() {
-        return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: "name must not be empty".into(),
-        });
-    }
-    // Bounded by Unicode code points, not bytes, so a multibyte name
-    // (作用于, wirkt_gegen) isn't clipped far below the stated char limit —
-    // matching the predicate-name validator. 64 code points is ≤ 256 bytes,
-    // so it stays within the wire identifier bound.
-    if s.chars().count() > NAME_MAX_LEN {
-        return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: "name exceeds 64 chars".into(),
-        });
-    }
+    validate_schema_name(s).map_err(|err| RelationTypeOpError::InvalidIdentifier {
+        reason: err.to_string().into(),
+    })?;
     let mut chars = s.chars();
     let first = chars.next().expect("non-empty checked above");
     if !first.is_ascii_lowercase() {

@@ -78,12 +78,8 @@ pub enum ValidationErrorCode {
 
 const RESERVED_NAMESPACE: &str = "brain";
 const ATTRIBUTE_NAME_MAX_LEN: usize = 64;
-/// Upper bound on a declared type name (entity_type / predicate /
-/// relation_type / extractor). These names are interned as redb keys, so
-/// an unbounded name would let a caller write a multi-megabyte key. Set
-/// above the attribute-name cap (64) to leave room for descriptive
-/// compound names while still bounding the key.
-const TYPE_NAME_MAX_LEN: usize = 128;
+/// Maximum number of Unicode code points in a declared schema name.
+pub const SCHEMA_NAME_MAX_LEN: usize = 64;
 const ANY_TYPE_LITERAL: &str = "Any";
 
 // ---------------------------------------------------------------------------
@@ -342,20 +338,34 @@ fn resolves_to_entity(name: &str, entity_names: &[&str]) -> bool {
     name == ANY_TYPE_LITERAL || entity_names.contains(&name)
 }
 
-/// Bound a declared item's own name: reject empty names and names past
-/// [`TYPE_NAME_MAX_LEN`]. `item_label` is the DSL keyword (`entity_type`,
-/// `predicate`, …) used in the error message.
-fn check_type_name(name: &str, item_label: &str, errors: &mut ValidationErrors) {
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidSchemaName {
+    #[error("must not be empty")]
+    Empty,
+    #[error("must contain at most {SCHEMA_NAME_MAX_LEN} characters")]
+    TooLong,
+}
+
+/// Require a non-empty schema name of at most [`SCHEMA_NAME_MAX_LEN`] Unicode code points.
+pub fn validate_schema_name(name: &str) -> Result<(), InvalidSchemaName> {
     if name.is_empty() {
+        return Err(InvalidSchemaName::Empty);
+    }
+    if name.chars().count() > SCHEMA_NAME_MAX_LEN {
+        return Err(InvalidSchemaName::TooLong);
+    }
+    Ok(())
+}
+
+fn check_type_name(name: &str, item_label: &str, errors: &mut ValidationErrors) {
+    if let Err(err) = validate_schema_name(name) {
+        let code = match err {
+            InvalidSchemaName::Empty => ValidationErrorCode::NameInvalidIdentifier,
+            InvalidSchemaName::TooLong => ValidationErrorCode::NameTooLong,
+        };
         errors.push(ValidationError {
-            code: ValidationErrorCode::NameInvalidIdentifier,
-            message: format!("{item_label} name must not be empty"),
-            source_span: None,
-        });
-    } else if name.len() > TYPE_NAME_MAX_LEN {
-        errors.push(ValidationError {
-            code: ValidationErrorCode::NameTooLong,
-            message: format!("{item_label} name {name:?} exceeds {TYPE_NAME_MAX_LEN} bytes"),
+            code,
+            message: format!("{item_label} name {name:?} {err}"),
             source_span: None,
         });
     }
@@ -884,7 +894,7 @@ mod tests {
         let mut s = base_schema();
         s.items.push(SchemaItem::Predicate(PredicateDef {
             subject: None,
-            name: "p".repeat(TYPE_NAME_MAX_LEN + 1),
+            name: "p".repeat(SCHEMA_NAME_MAX_LEN + 1),
             kind: StatementKindAst::Fact,
             object: ObjectTypeDecl::Any,
             stateful: None,
