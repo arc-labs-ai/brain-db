@@ -17,6 +17,7 @@ use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
 
 use super::{ApplyError, RedbFault};
+use crate::error::mention_cap_reason;
 use crate::write::{
     Phase, PhaseAck, SupersedeReplacement, SupersedeTarget, TombstoneTarget, Write,
 };
@@ -131,6 +132,9 @@ fn relation_op_err(ctx: &'static str, e: RelationOpError) -> ApplyError {
         )
         | E::EntityOp(EntityOpError::UnknownEntityType(_) | EntityOpError::Unnamed(_)) => {
             ApplyError::InvalidRequest(detail)
+        }
+        E::EntityOp(EntityOpError::MentionCap { max, .. }) => {
+            ApplyError::InvalidRequest(mention_cap_reason(max))
         }
         E::EntityOp(EntityOpError::Merged { .. }) => {
             ApplyError::Refused(WriteRefusal::EntityMergeConflict(detail))

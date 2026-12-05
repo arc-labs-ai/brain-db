@@ -30,13 +30,14 @@ use brain_metadata::entity::lifecycle::{
     entity_collect_orphaned, entity_erase_subject_phase1, entity_forget_grace_expire,
     entity_forget_memory, entity_forget_revert, try_collect, Collected,
 };
+use brain_metadata::entity::ops::MAX_ENTITY_MENTIONS;
 use brain_metadata::tables::entity_mention::MentionPayload;
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{
     entity_get, entity_identity_get, entity_lookup_by_name_tag, entity_mention_record,
     entity_mentions, entity_put, entity_recoverable_name, entity_rendered_name,
-    entity_resolve_or_create, statement_create, statement_get, InMemoryEntityKeys, MentionWrite,
-    MetadataDb, RowScope, SubjectId,
+    entity_resolve_or_create, statement_create, statement_get, EntityOpError, InMemoryEntityKeys,
+    MentionWrite, MetadataDb, RowScope, SubjectId,
 };
 use smallvec::SmallVec;
 
@@ -151,6 +152,109 @@ fn entity_get_returns_updated_attributes_and_the_original_name() {
     let entity = entity_get(&rtxn, keys.as_ref(), id).unwrap().unwrap();
     assert_eq!(entity.canonical_name.as_deref(), Some("Priya Patel"));
     assert_eq!(entity.attributes.as_bytes(), b"B");
+}
+
+#[test]
+fn repeated_subject_spelling_keeps_the_latest_payload_and_memory() {
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 1, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    for offset in 1..=300 {
+        let update = mention(alice(), u128::from(offset + 1), NOW + offset, "PRIYA PATEL");
+        entity_mention_record(&wtxn, keys.as_ref(), id, &update).unwrap();
+    }
+    let older = mention(alice(), 1, NOW, "Priya Patel");
+    entity_mention_record(&wtxn, keys.as_ref(), id, &older).unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    let rows = entity_mentions(&rtxn, id).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].recorded_at_unix_nanos, NOW + 300);
+    assert_eq!(
+        entity_rendered_name(&rtxn, keys.as_ref(), id)
+            .unwrap()
+            .unwrap()
+            .canonical_name,
+        "PRIYA PATEL"
+    );
+    drop(rtxn);
+
+    let wtxn = db.write_txn().unwrap();
+    let old = entity_forget_memory(&wtxn, keys.as_ref(), scope(), MemoryId::from_raw(1)).unwrap();
+    assert_eq!(old.archived_mentions, 0);
+    let latest =
+        entity_forget_memory(&wtxn, keys.as_ref(), scope(), MemoryId::from_raw(301)).unwrap();
+    assert_eq!(latest.archived_mentions, 1);
+    assert_eq!(latest.unnamed, vec![id]);
+    wtxn.commit().unwrap();
+}
+
+#[test]
+fn mention_cap_is_checked_against_each_write_transaction() {
+    let (_dir, db, keys) = store(&[alice(), bob()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 1, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    for offset in 1..MAX_ENTITY_MENTIONS - 1 {
+        let spelling = format!("alias {offset}");
+        let update = mention(alice(), 1, NOW + offset as u64, &spelling);
+        entity_mention_record(&wtxn, keys.as_ref(), id, &update).unwrap();
+    }
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let last = mention(bob(), 2, NOW + SEC, "Last alias");
+    entity_mention_record(&wtxn, keys.as_ref(), id, &last).unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let overflow = mention(bob(), 3, NOW + 2 * SEC, "Overflow");
+    assert!(matches!(
+        entity_mention_record(&wtxn, keys.as_ref(), id, &overflow),
+        Err(EntityOpError::MentionCap { entity, max })
+            if entity == id && max == MAX_ENTITY_MENTIONS
+    ));
+    assert!(matches!(
+        brain_metadata::entity_rename(&wtxn, keys.as_ref(), id, &overflow),
+        Err(EntityOpError::MentionCap { entity, max })
+            if entity == id && max == MAX_ENTITY_MENTIONS
+    ));
+    let replacement = mention(bob(), 4, NOW + 3 * SEC, "LAST ALIAS");
+    entity_mention_record(&wtxn, keys.as_ref(), id, &replacement).unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    let rows = entity_mentions(&rtxn, id).unwrap();
+    assert_eq!(rows.len(), MAX_ENTITY_MENTIONS);
+    assert!(rows
+        .iter()
+        .all(|row| row.memory_id_bytes != 3u128.to_be_bytes()));
+    assert!(rows
+        .iter()
+        .any(|row| row.memory_id_bytes == 4u128.to_be_bytes()));
+    let identity = entity_identity_get(&rtxn, id).unwrap().unwrap();
+    assert_eq!(
+        identity.name_tag,
+        brain_metadata::name_tag_of(keys.as_ref(), person(), "Priya Patel").unwrap()
+    );
 }
 
 #[test]

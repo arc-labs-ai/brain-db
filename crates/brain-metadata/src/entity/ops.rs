@@ -58,8 +58,8 @@ use crate::tables::entity::{
 };
 use crate::tables::entity_mention::{
     mention_flags, mentions_of_entity_bounds, mentions_of_memory_bounds,
-    mentions_of_subject_bounds, EntityKeys, EntityMentionRow, MentionAad, MentionKeyError,
-    MentionPayload, NameTag, SubjectId, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+    mentions_of_subject_bounds, EntityKeys, EntityMentionRow, MentionAad, MentionKey,
+    MentionKeyError, MentionPayload, NameTag, SubjectId, ENTITY_MENTIONS_BY_MEMORY_TABLE,
     ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
 };
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
@@ -86,6 +86,13 @@ pub enum EntityOpError {
 
     #[error("entity was merged into {into:?}")]
     Merged { id: EntityId, into: EntityId },
+
+    /// The entity holds `max` mention rows, including archived rows.
+    /// This write would add a row because the subject has no row for the
+    /// normalized spelling, even if another subject contributed it.
+    /// The refusal writes nothing.
+    #[error("entity {entity:?} has the maximum number of mentions ({max})")]
+    MentionCap { entity: EntityId, max: usize },
 
     /// A write was handed an entity that renders unnamed: there is no
     /// spelling to file as its mention.
@@ -285,11 +292,12 @@ impl MentionWrite {
 /// tenant's name for the entity, and no subject on an ordinary mention
 /// puts an end user's own spelling beyond the reach of their erasure.
 ///
-/// Recording the same `(entity, subject, memory, instant)` twice
-/// overwrites, so a replay is idempotent.
+/// Each subject retains its latest mention of each normalized spelling.
+/// Equal timestamps keep the incoming payload and provenance.
 ///
 /// # Errors
 /// [`EntityOpError::NotFound`] if the entity has no row;
+/// [`EntityOpError::MentionCap`] if a distinct mention would exceed the cap;
 /// [`EntityOpError::Key`] carrying
 /// [`MentionKeyError::SubjectScopeMismatch`] when the write's subject and
 /// the entity's space disagree, [`MentionKeyError::NoSubjectKey`] if the
@@ -305,9 +313,55 @@ pub fn entity_mention_record(
     let row =
         read_entity_inside_wtxn(wtxn, entity_id)?.ok_or(EntityOpError::NotFound(entity_id))?;
     require_live(&row)?;
+    record_mention(wtxn, keys, &row, mention)
+}
+
+fn record_mention(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    row: &EntityMetadata,
+    mention: &MentionWrite,
+) -> Result<(), EntityOpError> {
+    let entity_id = row.entity_id();
     let scope = row.scope();
     if mention.subject.is_some() == scope.is_knowledge_space() {
         return Err(EntityOpError::Key(MentionKeyError::SubjectScopeMismatch));
+    }
+
+    let normalized = normalize_name(&mention.payload.spelling);
+    let subject_bytes = mention
+        .subject
+        .unwrap_or(SubjectId::KNOWLEDGE_BASE)
+        .to_bytes();
+    let mut replaced: Vec<MentionKey> = Vec::new();
+    let mut count = 0;
+    {
+        let table = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+        let (lo, hi) = mentions_of_entity_bounds(entity_id);
+        for entry in table.range(lo..=hi)? {
+            let (key, value) = entry?;
+            count += 1;
+            let key = key.value();
+            if key.2 != subject_bytes {
+                continue;
+            }
+            let existing = value.value();
+            let aad = MentionAad::of_row(scope, &existing);
+            let plain = keys.open_mention(existing.subject(), &aad, &existing.sealed)?;
+            let payload = MentionPayload::decode(&plain)?;
+            if normalize_name(&payload.spelling) == normalized {
+                if existing.recorded_at_unix_nanos > mention.recorded_at_unix_nanos {
+                    return Ok(());
+                }
+                replaced.push(key);
+            }
+        }
+    }
+    if replaced.is_empty() && count >= MAX_ENTITY_MENTIONS {
+        return Err(EntityOpError::MentionCap {
+            entity: entity_id,
+            max: MAX_ENTITY_MENTIONS,
+        });
     }
 
     let aad = MentionAad::new(
@@ -320,10 +374,7 @@ pub fn entity_mention_record(
     let sealed = keys.seal_mention(mention.subject, &aad, &mention.payload.encode())?;
     let m = EntityMentionRow {
         entity_id_bytes: entity_id.to_bytes(),
-        subject_bytes: mention
-            .subject
-            .unwrap_or(SubjectId::KNOWLEDGE_BASE)
-            .to_bytes(),
+        subject_bytes,
         session_id: mention.session.raw(),
         memory_id_bytes: mention.memory_id.to_be_bytes(),
         recorded_at_unix_nanos: mention.recorded_at_unix_nanos,
@@ -331,6 +382,10 @@ pub fn entity_mention_record(
         flags: 0,
     };
 
+    index_spelling(wtxn, keys, row, &mention.payload.spelling)?;
+    for key in replaced {
+        remove_mention(wtxn, scope, key)?;
+    }
     {
         let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
         t.insert(&m.key(), &m)?;
@@ -364,7 +419,6 @@ pub fn entity_mention_record(
         )?;
     }
 
-    index_spelling(wtxn, keys, &row, &mention.payload.spelling)?;
     Ok(())
 }
 
@@ -416,8 +470,8 @@ fn index_spelling(
     Ok(())
 }
 
-/// Maximum mention row count for an entity when adding a new spelling.
-/// A spelling the entity already answers to remains allowed at the cap.
+/// Maximum mention row count for an entity. A subject may replace its own
+/// mention of a spelling at the cap.
 pub const MAX_ENTITY_MENTIONS: usize = 256;
 
 /// Count stored mention rows, including archived rows, without opening their payloads.
@@ -1850,7 +1904,8 @@ pub fn entity_retype(
 ///
 /// # Errors
 /// [`EntityOpError::DuplicateNameTag`] if another entity of this type
-/// already holds the new name's tag.
+/// already holds the new name's tag, or [`EntityOpError::MentionCap`] if
+/// the subject cannot record a distinct mention at capacity.
 pub fn entity_rename(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -1863,17 +1918,17 @@ pub fn entity_rename(
     let entity_type = current.entity_type();
     let new_tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;
     if new_tag == current.name_tag {
-        return entity_mention_record(wtxn, keys, id, mention);
+        return record_mention(wtxn, keys, &current, mention);
     }
 
+    let key: ByNameTagKey = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        entity_type.raw(),
+        new_tag,
+    );
     {
-        let key: ByNameTagKey = (
-            scope.namespace_id,
-            scope.space_id_bytes,
-            entity_type.raw(),
-            new_tag,
-        );
-        let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
+        let t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
         let taken = t.get(&key)?.map(|g| g.value());
         if let Some(bytes) = taken {
             return Err(EntityOpError::DuplicateNameTag {
@@ -1881,37 +1936,45 @@ pub fn entity_rename(
                 existing: EntityId::from(bytes),
             });
         }
+    }
+
+    let old_tag = current.name_tag;
+    let had_name_tag = current.has_name_tag();
+    let mut next = current;
+    next.name_tag = new_tag;
+    next.embedding_version = next.embedding_version.saturating_add(1);
+    record_mention(wtxn, keys, &next, mention)?;
+
+    {
+        let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
         t.remove(&(
             scope.namespace_id,
             scope.space_id_bytes,
             entity_type.raw(),
-            current.name_tag,
+            old_tag,
         ))?;
-        t.insert(&key, &current.entity_id_bytes)?;
+        t.insert(&key, &next.entity_id_bytes)?;
     }
     // The displaced spelling keeps resolving, as an alias.
-    if current.has_name_tag() {
+    if had_name_tag {
         let mut t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
         t.insert(
             &(
                 scope.namespace_id,
                 scope.space_id_bytes,
                 entity_type.raw(),
-                current.name_tag,
-                current.entity_id_bytes,
+                old_tag,
+                next.entity_id_bytes,
             ),
             &(),
         )?;
     }
 
-    let mut next = current;
-    next.name_tag = new_tag;
-    next.embedding_version = next.embedding_version.saturating_add(1);
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
         t.insert(&next.entity_id_bytes, &next)?;
     }
-    entity_mention_record(wtxn, keys, id, mention)
+    Ok(())
 }
 
 /// Point this entity at a knowledge-base entity — the canonical name for
@@ -2396,8 +2459,8 @@ mod tests {
         let id = put(&db, "Priya Patel");
         let wtxn = db.write_txn().unwrap();
         for offset in 1..=2 {
-            entity_mention_record(&wtxn, keys, id, &mention(1, NOW + offset, "Priya Patel"))
-                .unwrap();
+            let spelling = format!("alias {offset}");
+            entity_mention_record(&wtxn, keys, id, &mention(1, NOW + offset, &spelling)).unwrap();
         }
         wtxn.commit().unwrap();
         assert_eq!(

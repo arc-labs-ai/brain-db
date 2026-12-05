@@ -18,6 +18,7 @@ use redb::{ReadableTable, WriteTransaction};
 use smallvec::SmallVec;
 
 use super::{ApplyError, RedbFault};
+use crate::error::mention_cap_reason;
 use crate::write::{
     EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, SupersedeTarget, TombstoneTarget,
     Write,
@@ -325,6 +326,9 @@ fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
         | E::Kind(KindOpError::Capacity | KindOpError::Conflict(_))
         | E::EntityOp(EntityOpError::UnknownEntityType(_) | EntityOpError::Unnamed(_)) => {
             ApplyError::InvalidRequest(detail)
+        }
+        E::EntityOp(EntityOpError::MentionCap { max, .. }) => {
+            ApplyError::InvalidRequest(mention_cap_reason(max))
         }
         E::EntityOp(EntityOpError::Merged { .. }) => {
             ApplyError::Refused(WriteRefusal::EntityMergeConflict(detail))

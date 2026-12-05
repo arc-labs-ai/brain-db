@@ -609,6 +609,10 @@ impl From<brain_metadata::statement::StatementOpError> for OpError {
     }
 }
 
+pub fn mention_cap_reason(max: usize) -> String {
+    format!("entity has the maximum number of mentions ({max})")
+}
+
 impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
     fn from(err: brain_metadata::entity::ops::EntityOpError) -> Self {
         use brain_metadata::entity::ops::EntityOpError as E;
@@ -630,6 +634,12 @@ impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
             E::DuplicateNameTag { type_id, existing } => OpError::Refused(WriteRefusal::NameTaken(
                 format!("an entity of type {type_id:?} already carries this name: {existing:?}"),
             )),
+            E::MentionCap { max, .. } => OpError::InvalidField {
+                field: "canonical_name".into(),
+                expected: None,
+                actual: None,
+                reason: mention_cap_reason(max),
+            },
             E::Key(e) => OpError::Internal(format!("entity key: {e}")),
             E::Storage(e) => storage_op_error(&e, format!("redb storage: {e}")),
             E::Table(e) => storage_op_error(&e, format!("redb table: {e}")),

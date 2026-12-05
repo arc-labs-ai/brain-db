@@ -1165,6 +1165,26 @@ fn resolve_verdict(
     }
 }
 
+fn record_resolved_mention(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    entity_id: EntityId,
+    mention: &MentionWrite,
+) -> Result<(), EntityOpError> {
+    match entity_mention_record(wtxn, keys, entity_id, mention) {
+        Err(EntityOpError::MentionCap { entity, max }) => {
+            tracing::debug!(
+                target: "brain_extractors::resolver",
+                entity_id = %entity.0.simple(),
+                max,
+                "resolved entity mention skipped at capacity",
+            );
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 /// Resolve `surface_form` against the entity registry without the
 /// embedding tier or the disambiguator. Equivalent to
 /// [`resolve_or_create_with_deps`] called with both dep slots `None`.
@@ -1270,7 +1290,7 @@ pub fn resolve_or_create_with_deps(
     if let Some(candidate) = lookup_name_tag_wtxn(wtxn, ctx, scope, type_id, &normalized)? {
         if let Some(id) = live_candidate(wtxn, candidate)? {
             if id != candidate {
-                entity_mention_record(
+                record_resolved_mention(
                     wtxn,
                     ctx.keys,
                     id,
@@ -1289,7 +1309,7 @@ pub fn resolve_or_create_with_deps(
     for candidate in lookup_alias_tag_wtxn(wtxn, ctx, scope, type_id, &normalized)? {
         if let Some(id) = live_candidate(wtxn, candidate)? {
             if id != candidate {
-                entity_mention_record(
+                record_resolved_mention(
                     wtxn,
                     ctx.keys,
                     id,
@@ -1328,7 +1348,7 @@ pub fn resolve_or_create_with_deps(
             }
         }
         if let Some(id) = matched {
-            entity_mention_record(
+            record_resolved_mention(
                 wtxn,
                 ctx.keys,
                 id,
@@ -1342,9 +1362,9 @@ pub fn resolve_or_create_with_deps(
         }
     }
 
-    // Tier 3a — trigram fuzzy lookup. Candidates whose Jaccard against
-    // the query is above `DEFAULT_FUZZY_THRESHOLD` get the surface
-    // form added as an alias and are returned as the match.
+    // Tier 3a — trigram fuzzy lookup. A candidate above
+    // `DEFAULT_FUZZY_THRESHOLD` is returned as the match, and the surface
+    // form is recorded when the mention cap allows it.
     let candidate_ids = trigram_candidates_wtxn(wtxn, scope, type_id, &normalized)?;
     // Numbers in a name are identifiers: `eval-0916` and `eval-0917`,
     // `env-v1` and `env-v2` are distinct however close their trigrams. No
@@ -1376,9 +1396,7 @@ pub fn resolve_or_create_with_deps(
                 }
             }
             if let Some((cid, score)) = best {
-                // The surface form is now associated with this entity;
-                // re-runs of the same string hit tier 2 directly.
-                entity_mention_record(
+                record_resolved_mention(
                     wtxn,
                     ctx.keys,
                     cid,
@@ -1431,7 +1449,7 @@ pub fn resolve_or_create_with_deps(
             }
             if !ambiguous {
                 if let Some(cid) = containment {
-                    entity_mention_record(
+                    record_resolved_mention(
                         wtxn,
                         ctx.keys,
                         cid,
@@ -1498,7 +1516,7 @@ pub fn resolve_or_create_with_deps(
             }
             if !ambiguous {
                 if let Some(cid) = prefix_of {
-                    entity_mention_record(
+                    record_resolved_mention(
                         wtxn,
                         ctx.keys,
                         cid,
@@ -1570,7 +1588,7 @@ pub fn resolve_or_create_with_deps(
                 if !ambiguous {
                     if let Some((cid, nick_tok)) = nickname {
                         if nickname_entity_free_for_fuller(wtxn, ctx, cid, &nick_tok, q_first)? {
-                            entity_mention_record(
+                            record_resolved_mention(
                                 wtxn,
                                 ctx.keys,
                                 cid,
@@ -1645,7 +1663,7 @@ pub fn resolve_or_create_with_deps(
                     }
                     MatchVerdict::Confirmed { entity, confidence } => {
                         if let Some(entity) = live_candidate(wtxn, entity)? {
-                            entity_mention_record(
+                            record_resolved_mention(
                                 wtxn,
                                 ctx.keys,
                                 entity,
@@ -1669,7 +1687,7 @@ pub fn resolve_or_create_with_deps(
                     // cleared the auto-alias threshold, so preserve the
                     // pre-disambiguator behaviour and merge.
                     MatchVerdict::Uncertain | MatchVerdict::Skipped { .. } => {
-                        entity_mention_record(
+                        record_resolved_mention(
                             wtxn,
                             ctx.keys,
                             entity_id,
@@ -1715,7 +1733,7 @@ pub fn resolve_or_create_with_deps(
         ) {
             MatchVerdict::Confirmed { entity, confidence } => {
                 if let Some(entity) = live_candidate(wtxn, entity)? {
-                    entity_mention_record(
+                    record_resolved_mention(
                         wtxn,
                         ctx.keys,
                         entity,
@@ -2343,6 +2361,54 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(rendered.has_alias("P. Patel"));
+    }
+
+    #[test]
+    fn mention_cap_keeps_resolved_entity_without_recording_new_spelling() {
+        use brain_metadata::entity::ops::{entity_mentions, MAX_ENTITY_MENTIONS};
+
+        let dir = TempDir::new().unwrap();
+        let db = db(&dir);
+        let keys = tkeys();
+        let ctx = mctx(&keys);
+        let wtxn = db.write_txn().unwrap();
+        let source = named_person(&wtxn, &ctx, "P. Patel");
+        let survivor = named_person(&wtxn, &ctx, "Priya Patel");
+        for n in 1..MAX_ENTITY_MENTIONS {
+            let spelling = format!("Alias {n}");
+            entity_mention_record(
+                &wtxn,
+                &keys,
+                survivor,
+                &ctx.mention(&spelling, NOW + n as u64),
+            )
+            .unwrap();
+        }
+        merge_people(&wtxn, source, survivor);
+        wtxn.commit().unwrap();
+
+        let mentions_before = entity_mentions(&db.read_txn().unwrap(), survivor).unwrap();
+        assert_eq!(mentions_before.len(), MAX_ENTITY_MENTIONS);
+
+        let wtxn = db.write_txn().unwrap();
+        let result = resolve_or_create(
+            &wtxn,
+            &ctx,
+            test_scope(),
+            "P. Patel",
+            "brain:Person",
+            1.0,
+            NOW + MAX_ENTITY_MENTIONS as u64,
+        )
+        .unwrap();
+        assert_eq!(result.entity_id, survivor);
+        assert_eq!(result.tier, ResolutionTier::Exact);
+        wtxn.commit().unwrap();
+
+        assert_eq!(
+            entity_mentions(&db.read_txn().unwrap(), survivor).unwrap(),
+            mentions_before
+        );
     }
 
     #[test]

@@ -29,6 +29,7 @@ use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
 
 use super::ApplyError;
+use crate::error::mention_cap_reason;
 use crate::write::{Phase, PhaseAck, TombstoneTarget, Write};
 
 /// Classifies entity mutations: a taken name is `NameTaken`, an unknown type is
@@ -54,6 +55,7 @@ fn entity_op_err(ctx: &'static str, e: EntityOpError) -> ApplyError {
         E::UnknownEntityType(_) => {
             ApplyError::Refused(WriteRefusal::EntityTypeMismatch(format!("{ctx}: {e}")))
         }
+        E::MentionCap { max, .. } => ApplyError::InvalidRequest(mention_cap_reason(max)),
         E::Unnamed(_) => ApplyError::Refused(WriteRefusal::StateConflict(format!("{ctx}: {e}"))),
         E::Storage(error) | E::TrigramOp(TrigramOpError::Storage(error)) => {
             ApplyError::storage(ctx, &error)

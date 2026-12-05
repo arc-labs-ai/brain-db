@@ -1813,7 +1813,7 @@ mod tests {
         let keys = fixture_entity_keys();
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
         let id = EntityId::new();
-        let mention = |at, spelling| {
+        let mention = |at, spelling: &str| {
             MentionWrite::named(
                 FIXTURE_SUBJECT,
                 SessionId::DEFAULT,
@@ -1834,7 +1834,8 @@ mod tests {
         )
         .unwrap();
         for at in 2..MAX_ENTITY_MENTIONS {
-            entity_mention_record(&wtxn, &keys, id, &mention(at as u64, "P. Patel")).unwrap();
+            let spelling = format!("Patel Alias {at}");
+            entity_mention_record(&wtxn, &keys, id, &mention(at as u64, &spelling)).unwrap();
         }
         wtxn.commit().unwrap();
         {

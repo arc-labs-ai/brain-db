@@ -18,7 +18,7 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::RequestBody;
-use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::Frame;
 use brain_protocol::{
     EntityCreateRequest, EntityGetRequest, EntityRenameRequest, EntityUpdateRequest,
@@ -393,6 +393,138 @@ async fn entity_create_unknown_type_returns_error() {
         }
         other => panic!("expected Error, got {other:?}"),
     }
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn entity_update_replaces_only_the_callers_mention_at_capacity() {
+    let server = start(1).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+
+    let (_, created) = round_trip(
+        &mut client,
+        1,
+        RequestBody::EntityCreate(EntityCreateRequest {
+            entity_type_id: PERSON_TYPE_ID,
+            canonical_name: "Alice".into(),
+            aliases: vec![],
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    let ResponseBody::EntityCreate(created) = created else {
+        panic!("expected EntityCreateResp, got {created:?}");
+    };
+    let entity_id = created.entity_id;
+    let update = |spelling: String, attributes_blob| {
+        RequestBody::EntityUpdate(EntityUpdateRequest {
+            entity_id,
+            canonical_name: spelling,
+            aliases: vec![],
+            attributes_blob,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        })
+    };
+
+    for i in 1..=255 {
+        let (_, body) = round_trip(
+            &mut client,
+            2 * i + 1,
+            update(format!("Alias {i}"), Vec::new()),
+        )
+        .await;
+        let ResponseBody::EntityUpdate(response) = body else {
+            panic!("expected EntityUpdateResp for alias {i}, got {body:?}");
+        };
+        assert_eq!(response.entity.mention_count, i + 1);
+    }
+
+    for i in 0..300 {
+        let (_, body) = round_trip(
+            &mut client,
+            513 + 2 * i,
+            update("Alias 1".into(), Vec::new()),
+        )
+        .await;
+        let ResponseBody::EntityUpdate(response) = body else {
+            panic!("expected EntityUpdateResp for replacement {i}, got {body:?}");
+        };
+        assert_eq!(response.entity.mention_count, 256);
+    }
+
+    let get = || {
+        RequestBody::EntityGet(EntityGetRequest {
+            entity_id,
+            act_as: None,
+        })
+    };
+    let (_, before) = round_trip(&mut client, 1113, get()).await;
+    let ResponseBody::EntityGet(before) = before else {
+        panic!("expected EntityGetResp, got {before:?}");
+    };
+
+    let (opcode, body) = round_trip(
+        &mut client,
+        1115,
+        update("New spelling".into(), b"refused attributes".to_vec()),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    let ResponseBody::Error(early) = body else {
+        panic!("expected cap error, got {body:?}");
+    };
+    assert_eq!(early.code, ErrorCodeWire::InvalidArgument as u16);
+    assert_eq!(
+        early.message,
+        "invalid request: entity has the maximum number of mentions (256)"
+    );
+
+    let second_key = server
+        .auth_store
+        .mint(
+            [0; 16],
+            [0x22; 16],
+            "test".into(),
+            server.default_space,
+            brain_metadata::api_keys::bits::FULL,
+            Vec::new(),
+            0,
+        )
+        .expect("mint a key for another subject");
+    let mut second_client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut second_client, &second_key.secret_bytes).await;
+
+    let (opcode, body) = round_trip(
+        &mut second_client,
+        1,
+        update("Alias 1".into(), b"refused attributes".to_vec()),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    let ResponseBody::Error(applied) = body else {
+        panic!("expected writer cap error, got {body:?}");
+    };
+    assert_eq!(applied.code, early.code);
+    assert_eq!(
+        applied.message,
+        format!("writer rejected: {}", early.message)
+    );
+
+    let (_, after) = round_trip(&mut client, 1117, get()).await;
+    let ResponseBody::EntityGet(after) = after else {
+        panic!("expected EntityGetResp, got {after:?}");
+    };
+    assert_eq!(before.entity, after.entity);
 
     server.stop().await;
 }

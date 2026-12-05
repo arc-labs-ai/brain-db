@@ -1137,7 +1137,8 @@ fn entity_rejection_is_replayable(e: &EntityOpError) -> bool {
         | EntityOpError::Tombstoned(_)
         | EntityOpError::Merged { .. }
         | EntityOpError::UnknownEntityType(_)
-        | EntityOpError::DuplicateNameTag { .. } => true,
+        | EntityOpError::DuplicateNameTag { .. }
+        | EntityOpError::MentionCap { .. } => true,
         // A missing key is not a refused request: it says this space's
         // key source is absent, and replaying entity writes without it
         // would silently produce unnamed rows.
@@ -1416,7 +1417,7 @@ mod tests {
 
     use super::{entity_rejection_is_replayable, EntityOpError, MetadataSinkError};
     use crate::db::MetadataDb;
-    use crate::entity::ops::{entity_get, entity_put_named, normalize_name};
+    use crate::entity::ops::{entity_get, entity_put_named, normalize_name, MAX_ENTITY_MENTIONS};
     use crate::recovery::phase_bodies::{
         encode_entity_create, encode_entity_tombstone, EntityTombstoneBody,
     };
@@ -2231,6 +2232,10 @@ mod tests {
         for refusal in [
             EntityOpError::NotFound(id),
             EntityOpError::Tombstoned(id),
+            EntityOpError::MentionCap {
+                entity: id,
+                max: MAX_ENTITY_MENTIONS,
+            },
             EntityOpError::Merged {
                 id,
                 into: EntityId::new(),
