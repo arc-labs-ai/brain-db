@@ -17,8 +17,8 @@
 use std::sync::Arc;
 
 use brain_core::{
-    Cardinality, Entity, EntityId, EntityType, ExtractorId, NamespaceId, RelationId, SessionId,
-    SpaceId,
+    Cardinality, EdgeKind, EdgeKindRef, Entity, EntityId, EntityType, ExtractorId, MemoryId,
+    NamespaceId, NodeRef, RelationId, SessionId, SpaceId,
 };
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::entity::merge::MergeActor;
@@ -29,7 +29,8 @@ use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::{DeclScope, MetadataDb, RowScope};
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::writer::wal_sink::RecordingWalSink;
-use brain_ops::{Phase, RealWriterHandle, TombstoneTarget, Write, WriteId};
+use brain_ops::{Phase, PhaseAck, RealWriterHandle, TombstoneTarget, Write, WriteId};
+use brain_planner::WriterError;
 use brain_storage::arena::ArenaFile;
 use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
 use brain_storage::wal::kinds::WalRecordKind;
@@ -1569,4 +1570,190 @@ fn a_link_from_another_space_forges_no_edge_after_replay() {
         1,
         "replay forges no edge for the record whose tenant owns neither endpoint",
     );
+}
+
+fn link_envelope(sibling: MemoryId, from: MemoryId, to: MemoryId, weight: f32) -> Write {
+    Write::from_phases(
+        WriteId::new(),
+        SpaceId::from(SPACE),
+        vec![
+            upsert_memory_phase(sibling),
+            Phase::Link {
+                from: NodeRef::Memory(from),
+                to: NodeRef::Memory(to),
+                kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+                weight,
+                origin: 0,
+                derived_by: 0,
+                disambiguator: [0; 16],
+                created_at_unix_nanos: NOW,
+            },
+        ],
+    )
+    .with_namespace(NamespaceId::from(OWNER_NAMESPACE))
+}
+
+fn assert_link_envelope_rows(
+    db: &MetadataDb,
+    sibling: MemoryId,
+    from: MemoryId,
+    to: MemoryId,
+    sibling_present: bool,
+    edge_present: bool,
+) {
+    use brain_metadata::tables::edge::{EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+
+    let rtxn = db.read_txn().unwrap();
+    let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+    assert_eq!(
+        memories.get(&sibling.to_be_bytes()).unwrap().is_some(),
+        sibling_present
+    );
+    let key = EdgeKey {
+        from: NodeRef::Memory(from),
+        to: NodeRef::Memory(to),
+        kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+        disambiguator: [0; 16],
+    };
+    let edges = rtxn.open_table(EDGES_TABLE).unwrap();
+    assert_eq!(
+        edges.get(key.encode().as_slice()).unwrap().is_some(),
+        edge_present
+    );
+    let reverse_key = EdgeKey {
+        from: key.to,
+        to: key.from,
+        ..key
+    };
+    let reverse = rtxn.open_table(EDGES_REVERSE_TABLE).unwrap();
+    assert_eq!(
+        reverse
+            .get(reverse_key.encode().as_slice())
+            .unwrap()
+            .is_some(),
+        edge_present
+    );
+}
+
+#[test]
+fn link_envelope_with_forgotten_endpoint_keeps_its_sibling_on_apply_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let (writer, sink) = fresh_writer(db, dir.path());
+    let source = MemoryId::pack(0, 1, 0);
+    let target = MemoryId::pack(0, 2, 0);
+    let sibling = MemoryId::pack(0, 3, 0);
+    for id in [source, target] {
+        futures_lite::future::block_on(writer.submit(write_as(
+            OWNER_NAMESPACE,
+            SPACE,
+            upsert_memory_phase(id),
+        )))
+        .unwrap();
+    }
+    let live = writer
+        .store_for_tests(NamespaceId::from(OWNER_NAMESPACE))
+        .unwrap();
+    assert!(memory_is_active(&live, target));
+    let pending = link_envelope(sibling, source, target, 1.0);
+    futures_lite::future::block_on(writer.submit(write_as(
+        OWNER_NAMESPACE,
+        SPACE,
+        tombstone_phase(TombstoneTarget::Memory {
+            id: target,
+            mode: brain_ops::write::phase::TombstoneMode::Soft,
+        }),
+    )))
+    .unwrap();
+
+    let ack = futures_lite::future::block_on(writer.submit(pending)).unwrap();
+    assert!(matches!(
+        ack.phase_acks.as_slice(),
+        [PhaseAck::UpsertedMemory(id), PhaseAck::Linked] if *id == sibling
+    ));
+    assert!(!memory_is_active(&live, target));
+    assert_link_envelope_rows(&live, sibling, source, target, true, false);
+
+    let (replayed, _) = replay_into_fresh_store(dir.path(), sink.appended());
+    assert!(!memory_is_active(&replayed, target));
+    assert_link_envelope_rows(&replayed, sibling, source, target, true, false);
+}
+
+#[test]
+fn link_envelope_with_invalid_weight_leaves_no_wal_records_or_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let (writer, sink) = fresh_writer(db, dir.path());
+    let source = MemoryId::pack(0, 1, 0);
+    let sibling = MemoryId::pack(0, 2, 0);
+    futures_lite::future::block_on(writer.submit(write_as(
+        OWNER_NAMESPACE,
+        SPACE,
+        upsert_memory_phase(source),
+    )))
+    .unwrap();
+    let before = sink.appended();
+
+    let refusal =
+        futures_lite::future::block_on(writer.submit(link_envelope(sibling, source, sibling, 1.5)))
+            .unwrap_err();
+    assert!(matches!(
+        refusal,
+        WriterError::InvalidRequest(detail) if detail.starts_with("LINK weight ")
+    ));
+    let appended = sink.appended();
+    assert_eq!(appended, before);
+    let live = writer
+        .store_for_tests(NamespaceId::from(OWNER_NAMESPACE))
+        .unwrap();
+    assert_link_envelope_rows(&live, sibling, source, sibling, false, false);
+
+    let (replayed, _) = replay_into_fresh_store(dir.path(), appended);
+    assert!(memory_is_active(&replayed, source));
+    assert_link_envelope_rows(&replayed, sibling, source, sibling, false, false);
+}
+
+#[test]
+fn valid_link_envelope_applies_every_phase_live_and_from_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let (writer, sink) = fresh_writer(db, dir.path());
+    let source = MemoryId::pack(0, 1, 0);
+    let sibling = MemoryId::pack(0, 2, 0);
+    futures_lite::future::block_on(writer.submit(write_as(
+        OWNER_NAMESPACE,
+        SPACE,
+        upsert_memory_phase(source),
+    )))
+    .unwrap();
+    let before = sink.appended().len();
+
+    let ack =
+        futures_lite::future::block_on(writer.submit(link_envelope(sibling, source, sibling, 1.0)))
+            .unwrap();
+    assert!(matches!(
+        ack.phase_acks.as_slice(),
+        [PhaseAck::UpsertedMemory(id), PhaseAck::Linked] if *id == sibling
+    ));
+    let live = writer
+        .store_for_tests(NamespaceId::from(OWNER_NAMESPACE))
+        .unwrap();
+    assert_link_envelope_rows(&live, sibling, source, sibling, true, true);
+
+    let appended = sink.appended();
+    assert_eq!(
+        appended[before..]
+            .iter()
+            .map(|record| record.kind)
+            .collect::<Vec<_>>(),
+        [
+            WalRecordKind::TxnBegin,
+            WalRecordKind::Encode,
+            WalRecordKind::Link,
+            WalRecordKind::TxnCommit,
+        ]
+    );
+    let (replayed, _) = replay_into_fresh_store(dir.path(), appended);
+    assert_link_envelope_rows(&replayed, sibling, source, sibling, true, true);
 }

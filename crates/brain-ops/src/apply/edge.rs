@@ -43,23 +43,18 @@ pub fn apply_link(
         EdgeKindRef::Mentions | EdgeKindRef::Typed(_) => *weight,
     };
 
-    // Missing and foreign memory endpoints both acknowledge without writing an edge.
+    // A memory endpoint that is absent, foreign or forgotten leaves the graph unchanged.
     let caller = RowScope::new(write.namespace, write.space_id);
     for endpoint in [from, to] {
         if let NodeRef::Memory(mem_id) = endpoint {
             let memories = wtxn
                 .open_table(MEMORIES_TABLE)
                 .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-            match require_live_owned_endpoint(&memories, caller, *mem_id)
+            if require_live_owned_endpoint(&memories, caller, *mem_id)
                 .map_err(|e| ApplyError::storage("MEMORIES get", &e))?
+                .is_err()
             {
-                Ok(()) => {}
-                Err(EndpointRefusal::NotFound) => return Ok(PhaseAck::Linked),
-                Err(EndpointRefusal::Forgotten) => {
-                    return Err(ApplyError::InvalidRequest(
-                        "LINK endpoint is forgotten".into(),
-                    ));
-                }
+                return Ok(PhaseAck::Linked);
             }
         }
     }

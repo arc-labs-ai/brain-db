@@ -19,8 +19,10 @@
 //! only by scoped extractor and typed-graph writes, which is the same
 //! reason the live apply path walls memory endpoints alone.
 
+use std::fmt;
+
 use brain_core::edges::edge::{EdgeWeight, InvalidEdgeWeight};
-use brain_core::{EdgeKindRef, MemoryId, NodeRef};
+use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{LinkPayload, UnlinkPayload};
 use redb::{ReadableTable, WriteTransaction};
@@ -38,6 +40,28 @@ enum LinkRefusal {
     Weight(#[from] InvalidEdgeWeight),
     #[error(transparent)]
     Endpoint(#[from] edge::EndpointRefusal),
+}
+
+struct LoggedEdgeKind(EdgeKindRef);
+
+impl fmt::Display for LoggedEdgeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self.0 {
+            EdgeKindRef::Builtin(kind) => match kind {
+                EdgeKind::Caused => "caused",
+                EdgeKind::FollowedBy => "followed_by",
+                EdgeKind::DerivedFrom => "derived_from",
+                EdgeKind::SimilarTo => "similar_to",
+                EdgeKind::Contradicts => "contradicts",
+                EdgeKind::Supports => "supports",
+                EdgeKind::References => "references",
+                EdgeKind::PartOf => "part_of",
+            },
+            EdgeKindRef::Mentions => "mentions",
+            EdgeKindRef::Typed(id) => return write!(f, "typed:{}", id.raw()),
+        };
+        f.write_str(name)
+    }
 }
 
 fn validate_link(
@@ -75,16 +99,27 @@ impl MetadataDb {
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
             match validate_link(&wtxn, p)? {
-                Err(refusal) => tracing::warn!(
+                Err(refusal @ LinkRefusal::Endpoint(_)) => tracing::debug!(
                     target: "brain_metadata::recovery",
                     lsn,
                     source = %p.source,
                     target = %p.target,
-                    edge_kind = %p.edge_kind,
+                    edge_kind = %LoggedEdgeKind(p.edge_kind),
                     space_id = %p.space_id.0.simple(),
                     namespace_id = p.namespace_id.raw(),
                     refusal = %refusal,
-                    "replayed link refused at write time; skipping",
+                    "replayed link skipped; endpoint not live",
+                ),
+                Err(refusal @ LinkRefusal::Weight(_)) => tracing::warn!(
+                    target: "brain_metadata::recovery",
+                    lsn,
+                    source = %p.source,
+                    target = %p.target,
+                    edge_kind = %LoggedEdgeKind(p.edge_kind),
+                    space_id = %p.space_id.0.simple(),
+                    namespace_id = p.namespace_id.raw(),
+                    refusal = %refusal,
+                    "replayed link refused; skipping",
                 ),
                 Ok(weight) => {
                     let data = EdgeData::new(
@@ -130,13 +165,13 @@ impl MetadataDb {
                 tracing::warn!(
                     target: "brain_metadata::recovery",
                     lsn,
-                    source = ?p.source,
-                    target = ?p.target,
-                    edge_kind = ?p.edge_kind,
-                    space_id = ?p.space_id,
+                    source = %p.source,
+                    target = %p.target,
+                    edge_kind = %LoggedEdgeKind(p.edge_kind),
+                    space_id = %p.space_id.0.simple(),
                     namespace_id = p.namespace_id.raw(),
                     refusal = "edge endpoint belongs to another tenant",
-                    "replayed unlink refused at write time; skipping",
+                    "replayed unlink refused; skipping",
                 );
             } else {
                 let mut out = wtxn.open_table(EDGES_TABLE).map_err(transient)?;

@@ -434,7 +434,7 @@ fn link_to_forgotten_memory_refused_in_txn() {
 }
 
 #[test]
-fn txn_link_commit_refused_when_endpoint_forgotten_after_push() {
+fn txn_link_commit_acknowledged_without_edge_when_endpoint_forgotten_after_push() {
     run_in_glommio(|| async {
         let fix = build_fixture();
         let a = encode(&fix, [1; 16], "alpha").await;
@@ -451,16 +451,18 @@ fn txn_link_commit_refused_when_endpoint_forgotten_after_push() {
         );
         soft_forget(&fix, b).await;
 
-        let err = dispatch(
+        // A LINK admitted at push whose endpoint is forgotten before commit is
+        // acknowledged at apply without writing an edge, the same as replay.
+        let outcome = dispatch(
             RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
             RequestCaller::for_tests(),
             &fix.ctx,
         )
         .await
-        .unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
-        assert!(err.to_string().contains("endpoint is forgotten"));
+        .unwrap();
+        assert!(matches!(single_body(outcome), ResponseBody::TxnCommit(_)));
         assert_no_link(&fix, a, b);
+        assert!(!edge_exists(&fix, b, CoreEdgeKind::Caused, a));
     })
 }
 

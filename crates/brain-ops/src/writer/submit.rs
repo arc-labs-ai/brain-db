@@ -35,7 +35,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use brain_core::{MemoryId, MemoryKind, NodeRef, SessionId, SubjectId, VECTOR_DIM};
+use brain_core::edges::edge::EdgeWeight;
+use brain_core::{EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId, SubjectId, VECTOR_DIM};
 use brain_index::{PendingAdmissionError, PendingMutation};
 use brain_metadata::frame_crypto::FrameCrypto;
 use brain_metadata::{memory_vector_pointer_put, SealedUnder, VectorPointer};
@@ -473,7 +474,8 @@ impl RealWriterHandle {
     /// - [`WriterError::NotFound`] for missing rows.
     /// - [`WriterError::Refused`] when a write violates a domain rule.
     /// - [`WriterError::PendingIndexFull`] when publication must free pending slots.
-    /// - [`WriterError::InvalidRequest`] when the memory batch exceeds total capacity.
+    /// - [`WriterError::InvalidRequest`] for an invalid LINK weight or a memory
+    ///   batch that exceeds total capacity.
     /// - [`WriterError::Internal`] for storage / apply failures (the
     ///   wtxn auto-rolls-back on drop).
     /// - [`WriterError::StorageFaulted`] when the shard WAL is terminally
@@ -484,7 +486,14 @@ impl RealWriterHandle {
         let start = Instant::now();
         let metrics = self.writer_metrics().clone();
 
-        // 0. Embedding-model gate. A vector produced by a model other
+        // 0a. An out-of-range built-in LINK weight refuses the whole write
+        //     before WAL append, leaving no record for recovery.
+        if let Err(e) = refuse_invalid_link_weight(&write) {
+            record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+            return Err(e);
+        }
+
+        // 0b. Embedding-model gate. A vector produced by a model other
         //    than the one this shard's arena holds is refused
         //    here — ahead of the WAL append, so no record survives for
         //    recovery to replay, and ahead of the HNSW side effects and
@@ -1191,6 +1200,21 @@ fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), Write
                      vectors from two models are not comparable, so the write is refused"
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+fn refuse_invalid_link_weight(write: &Write) -> Result<(), WriterError> {
+    for phase in &write.phases {
+        if let Phase::Link {
+            kind: EdgeKindRef::Builtin(kind),
+            weight,
+            ..
+        } = phase
+        {
+            EdgeWeight::new(*weight, *kind)
+                .map_err(|err| WriterError::InvalidRequest(format!("LINK {err}")))?;
         }
     }
     Ok(())
