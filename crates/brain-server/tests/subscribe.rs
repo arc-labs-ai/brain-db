@@ -11,8 +11,9 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload, ServerCapabilities,
 };
 use brain_protocol::envelope::request::{
-    CancelStreamRequest, CancellationReason, EncodeRequest, MemoryKindWire, PingRequest,
-    RequestBody, SimilarityFilter, SubscribeRequest, SubscriptionFilter, UnsubscribeRequest,
+    CancelStreamRequest, CancellationReason, EncodeRequest, EncodeVectorDirectRequest,
+    MemoryKindWire, PingRequest, RequestBody, SimilarityFilter, SubscribeRequest,
+    SubscriptionFilter, UnsubscribeRequest,
 };
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::Frame;
@@ -1308,8 +1309,7 @@ async fn subscribe_similar_to_delivers_near_duplicate_not_unrelated() {
         .expect("connect writer");
     complete_handshake(&mut writer_client, &server.mint(space_id)).await;
 
-    // Encode the reference memory BEFORE subscribing (live-tail, so the
-    // reference itself is not re-delivered).
+    // Persist the reference vector before registering the live subscription.
     let reference_id =
         encode_and_get_id(&mut writer_client, 1, "the quick brown fox jumps over").await;
 
@@ -1360,6 +1360,105 @@ async fn subscribe_similar_to_delivers_near_duplicate_not_unrelated() {
     assert!(
         unrelated_event.is_none(),
         "unrelated encode must not be delivered on a similarity subscription"
+    );
+
+    server.stop().await;
+}
+
+async fn encode_vector_direct_and_get_id(
+    client: &mut TcpStream,
+    stream: u32,
+    text: &str,
+    slot: usize,
+) -> u128 {
+    let mut vector = vec![0.0; VECTOR_DIM];
+    vector[slot] = 1.0;
+    let request = EncodeVectorDirectRequest {
+        text: text.into(),
+        vector,
+        model_fingerprint: [0; 16],
+        session_id: 0,
+        kind: MemoryKindWire::Episodic,
+        salience_hint: 0.5,
+        edges: vec![],
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        txn_id: None,
+        deduplicate: false,
+        act_as: None,
+    };
+    send_frame(
+        client,
+        Frame::new(
+            Opcode::EncodeVectorDirectReq.as_u16(),
+            FLAG_EOS,
+            stream,
+            RequestBody::EncodeVectorDirect(request).encode(),
+        ),
+    )
+    .await;
+    let frame = read_one_frame(client)
+        .await
+        .expect("vector-direct response");
+    assert_eq!(
+        frame.header.opcode_u16(),
+        Opcode::EncodeVectorDirectResp.as_u16(),
+        "expected EncodeVectorDirect response on stream {stream}",
+    );
+    let body = ResponseBody::decode(Opcode::EncodeVectorDirectResp, &frame.payload)
+        .expect("decode vector-direct response");
+    let ResponseBody::EncodeVectorDirect(encoded) = body else {
+        panic!("expected EncodeVectorDirect response, got {body:?}");
+    };
+    encoded.memory_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribe_similar_to_uses_vector_direct_anchor() {
+    // The text dispatcher yields zero vectors. The supplied vectors define
+    // the similarity of these memories.
+    let server = start_with_shards(1).await;
+    let space_id = *uuid::Uuid::now_v7().as_bytes();
+    let mut subscriber = TcpStream::connect(server.addr).await.expect("connect sub");
+    complete_handshake(&mut subscriber, &server.mint(space_id)).await;
+    let mut writer = TcpStream::connect(server.addr)
+        .await
+        .expect("connect writer");
+    complete_handshake(&mut writer, &server.mint(space_id)).await;
+
+    let anchor = encode_vector_direct_and_get_id(&mut writer, 1, "anchor text", 0).await;
+    let sub_stream = 5;
+    send_frame(
+        &mut subscriber,
+        Frame::new(
+            Opcode::SubscribeReq.as_u16(),
+            FLAG_EOS,
+            sub_stream,
+            RequestBody::Subscribe(subscribe_request(similarity_filter(space_id, anchor, 0.95)))
+                .encode(),
+        ),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let matched = encode_vector_direct_and_get_id(&mut writer, 3, "matching text", 0).await;
+    encode_vector_direct_and_get_id(&mut writer, 5, "orthogonal text", 1).await;
+
+    let frame = read_event_within(&mut subscriber, Duration::from_secs(3))
+        .await
+        .expect("expected event for the matching vector");
+    assert_eq!(frame.header.stream_id_u32(), sub_stream);
+    assert_eq!(frame.header.opcode_u16(), Opcode::SubscribeEvent.as_u16());
+    let body = ResponseBody::decode(Opcode::SubscribeEvent, &frame.payload)
+        .expect("decode subscription event");
+    let ResponseBody::SubscribeEvent(event) = body else {
+        panic!("expected SubscribeEvent, got {body:?}");
+    };
+    assert_eq!(event.memory_id, matched);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(800), read_one_frame(&mut subscriber))
+            .await
+            .is_err(),
+        "expected the subscription to stay open without a second event",
     );
 
     server.stop().await;

@@ -136,14 +136,7 @@ use tracing::{debug, error, info, warn, Instrument as _};
 pub(crate) enum ShardRequest {
     /// Trivial round-trip. The shard replies with `()`.
     Ping { reply_tx: Sender<()> },
-    /// Resolve a memory's embedding vector by id, space-walled to
-    /// `space`. Used once at SUBSCRIBE registration to fetch the
-    /// reference vector for a `similar_to` filter — a one-time,
-    /// pure-data round-trip so the per-event filter never reaches into
-    /// shard state. The reply is `Some([f32; VECTOR_DIM])` for a live
-    /// memory owned by `space`, `None` when the memory is missing,
-    /// tombstoned, stale (slot-version mismatch), or belongs to another
-    /// space.
+    /// Read a live memory's stored vector within its namespace and space.
     GetMemoryVector {
         /// Owning namespace, so the lookup can pick that tenant's store
         /// instead of searching every store for a first match.
@@ -1820,11 +1813,9 @@ impl ShardHandle {
         Ok(())
     }
 
-    /// Resolve a memory's embedding vector by id, space-walled to
-    /// `space`. One-time round-trip used by SUBSCRIBE to fetch the
-    /// reference vector for a `similar_to` filter. Returns `Ok(None)`
-    /// when the memory is missing, tombstoned, stale, or owned by a
-    /// different space; `Err` only if the shard is unreachable.
+    /// Read the memory's stored vector within the given namespace and space.
+    /// Returns `Ok(None)` when the memory is missing, inactive, in another
+    /// space, or has no readable stored vector.
     pub async fn get_memory_vector(
         &self,
         namespace: &str,
@@ -2676,89 +2667,69 @@ impl Shard {
             .sum()
     }
 
-    /// Resolve a memory's full-precision embedding vector by id,
-    /// space-walled to `space`. Returns `None` when the row is missing,
-    /// tombstoned, belongs to another space, or has no stored text.
-    /// Never a silent cross-tenant read: the caller (SUBSCRIBE
-    /// similarity registration) rejects `None` with `InvalidRequest`.
-    ///
-    /// The vector is produced by re-embedding the memory's stored text
-    /// (`TEXTS_TABLE`) rather than reading the arena: the arena is
-    /// populated only by WAL recovery on shard restart, so a memory
-    /// encoded in the current run has no arena slot yet. The embedder is
-    /// deterministic, so re-embedding reproduces the exact vector indexed
-    /// at encode time.
+    /// Read the memory's stored vector within the given namespace and space.
+    /// Returns `None` when the memory is missing, inactive, in another space,
+    /// or has no readable stored vector.
     async fn memory_vector_for(
         &self,
-        namespace: &str,
+        namespace: String,
         space: brain_core::SpaceId,
         memory_id: brain_core::MemoryId,
     ) -> Option<[f32; VECTOR_DIM]> {
+        use brain_metadata::memory_frames::MemoryFrameReader;
         use brain_metadata::tables::memory::MEMORIES_TABLE;
+        use brain_metadata::RowScope;
 
-        let text = {
-            // The caller passes the owning namespace, so this reads exactly one
-            // tenant's store. It must never search `sweep_targets()` for a first
-            // match: `MemoryId` is an enumerable packed integer, so that would be a
-            // cross-tenant read wearing a by-id disguise once stores are split.
-            //
-            // The name resolves through the shard-level registry first, because a
-            // store cannot be chosen before the name is interned. An unknown
-            // namespace has no memories, so it answers `None` — the same
-            // "not visible" the caller already handles, never a wrong-tenant row.
-            let namespace_id = {
-                let shard_rtxn = self.ops.executor.stores.shared().read_txn().ok()?;
-                brain_metadata::namespace::namespace_lookup_by_name(&shard_rtxn, namespace)
-                    .ok()
-                    .flatten()?
-            };
-            let store = self.ops.executor.stores.get(namespace_id).ok()?;
-            let rtxn = store.read_txn().ok()?;
-            let table = rtxn.open_table(MEMORIES_TABLE).ok()?;
-            let row = table.get(memory_id.to_be_bytes()).ok().flatten()?.value();
-            // Space wall + liveness: a subscriber may only anchor similarity
-            // on a live memory its own (effective) space owns.
-            if !row.is_active() || row.space_id_bytes != space.0.into_bytes() {
-                return None;
-            }
-            // Resolve the reference vector by re-embedding the memory's stored
-            // text, NOT by reading the arena. The arena is populated only by
-            // WAL recovery on shard restart, so a memory encoded in the
-            // current run has no arena slot yet and would resolve to None —
-            // which silently rejected every same-run similarity subscription.
-            // The embedder is deterministic, so re-embedding the stored text
-            // reproduces the exact vector that was indexed at encode time.
-            //
-            // The text is sealed under this memory's own subject's data key,
-            // so this read needs the key source. A text that will not open —
-            // the subject was erased — answers `None`, which the caller turns
-            // into `InvalidRequest`: a similarity subscription anchored on a
-            // memory nobody can read is not a subscription that can be served.
-            // The open was `.ok()?` while the text was plaintext and a failure
-            // there meant only a missing table; it now also means a destroyed
-            // key, and both correctly refuse the registration.
-            let texts = brain_metadata::TextReader::open(
-                &rtxn,
-                store.subject_keys(),
-                brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
-            )
-            .ok()?;
-            match texts.get_string_of_row(&row) {
-                Ok(t) => t?,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "brain_server::shard",
-                        ?memory_id,
-                        error = %e,
-                        "similarity anchor refused: the memory's text did not open",
+        let stores = self.ops.executor.stores.clone();
+        let span = tracing::Span::current();
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    let namespace_id = {
+                        let shard_rtxn = stores.shared().read_txn().ok()?;
+                        brain_metadata::namespace::namespace_lookup_by_name(&shard_rtxn, &namespace)
+                            .ok()
+                            .flatten()?
+                    };
+                    let store = stores.get(namespace_id).ok()?;
+                    let rtxn = store.read_txn().ok()?;
+                    let table = rtxn.open_table(MEMORIES_TABLE).ok()?;
+                    let row = table.get(memory_id.to_be_bytes()).ok().flatten()?.value();
+                    // Space wall + liveness: a subscriber may only anchor similarity
+                    // on a live memory its own (effective) space owns.
+                    if !row.is_active() || row.space_id_bytes != space.0.into_bytes() {
+                        return None;
+                    }
+
+                    let reader = MemoryFrameReader::new(
+                        &store,
+                        &rtxn,
+                        RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
                     );
-                    return None;
-                }
-            }
-        };
-        brain_ops::embedding::embed_reactor_safe(&self.ops.executor.embedder, &text)
+                    let error = match reader.get_of_row(&row) {
+                        Ok(Some(vector)) => return Some(vector),
+                        Ok(None) => None,
+                        Err(error) => Some(error),
+                    };
+                    let memory_id = memory_id.raw();
+                    if let Some(error) = error {
+                        tracing::warn!(
+                            target: "brain_server::shard",
+                            memory_id = %format_args!("{memory_id:032x}"),
+                            error = %error,
+                            "anchor memory has no stored vector",
+                        );
+                    } else {
+                        tracing::warn!(
+                            target: "brain_server::shard",
+                            memory_id = %format_args!("{memory_id:032x}"),
+                            "anchor memory has no stored vector",
+                        );
+                    }
+                    None
+                })
+            })
             .await
-            .ok()
     }
 
     /// Read one page of the historical audit tables under a single redb
@@ -5872,7 +5843,7 @@ async fn shard_main_loop(
                 memory_id,
                 reply_tx,
             } => {
-                let vector = shard.memory_vector_for(&namespace, space, memory_id).await;
+                let vector = shard.memory_vector_for(namespace, space, memory_id).await;
                 if reply_tx.send_async(vector).await.is_err() {
                     warn!("GetMemoryVector reply dropped (caller gone)");
                 }
