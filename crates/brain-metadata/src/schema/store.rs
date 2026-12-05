@@ -99,9 +99,7 @@ fn item_key(item: &SchemaItem) -> (u8, &str) {
 }
 
 /// Union of `active` and `incoming`, preserving `active`'s order and letting
-/// `incoming` win on a same-kind/same-name collision. A conflicting
-/// redefinition is already rejected by the upload pre-flight, so "wins" here
-/// only ever resolves an identical re-declaration.
+/// `incoming` win on a same-kind/same-name collision.
 fn merge_schema_items(active: &Schema, incoming: &Schema) -> Vec<SchemaItem> {
     let incoming_keys: std::collections::HashSet<(u8, String)> = incoming
         .items
@@ -457,16 +455,7 @@ pub fn schema_active_exact(
     Ok(got)
 }
 
-/// Which scope a reader at `space` takes its declarations from: its own,
-/// when it declares a document, otherwise the namespace base.
-///
-/// Every read that reports a scope's schema as a whole — its active version,
-/// its row, its version history — must resolve this once and then stay in
-/// that scope. Resolving each question independently is how a space ends up
-/// told its active version is its own while its version list is the
-/// tenant's.
-///
-/// `None` when neither scope declares anything.
+/// The nearest scope with an active schema, or `None` when neither has one.
 ///
 /// # Errors
 /// Propagates a schema-store read failure.
@@ -483,20 +472,146 @@ pub fn declaring_scope(
     Ok(None)
 }
 
-/// Version history of the scope `space` reads its declarations from,
-/// **newest first** — empty when neither scope declares anything.
+#[derive(thiserror::Error, Debug)]
+pub enum EffectiveSchemaError {
+    #[error(transparent)]
+    Store(#[from] SchemaStoreError),
+
+    #[error("invalid schema AST for {namespace:?}, version {version}: {source}")]
+    Decode {
+        namespace: String,
+        space: [u8; 16],
+        version: u32,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("schema AST for {namespace:?}, version {version}, declares namespace {found:?}")]
+    ForeignNamespace {
+        namespace: String,
+        found: String,
+        version: u32,
+    },
+}
+
+pub struct EffectiveSchema {
+    schema: Schema,
+    rows: EffectiveSchemaRows,
+}
+
+enum EffectiveSchemaRows {
+    Base(SchemaVersionRow),
+    Overlay {
+        base: Option<SchemaVersionRow>,
+        overlay: SchemaVersionRow,
+    },
+}
+
+impl EffectiveSchema {
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    pub fn base_row(&self) -> Option<&SchemaVersionRow> {
+        match &self.rows {
+            EffectiveSchemaRows::Base(base) => Some(base),
+            EffectiveSchemaRows::Overlay { base, .. } => base.as_ref(),
+        }
+    }
+
+    pub fn overlay_row(&self) -> Option<&SchemaVersionRow> {
+        match &self.rows {
+            EffectiveSchemaRows::Base(_) => None,
+            EffectiveSchemaRows::Overlay { overlay, .. } => Some(overlay),
+        }
+    }
+
+    pub fn reported_row(&self) -> &SchemaVersionRow {
+        match &self.rows {
+            EffectiveSchemaRows::Base(base) => base,
+            EffectiveSchemaRows::Overlay { overlay, .. } => overlay,
+        }
+    }
+}
+
+/// Active namespace declarations with same-kind, same-name space declarations
+/// taking precedence.
 ///
 /// # Errors
-/// Propagates a schema-store read failure.
-pub fn schema_list_resolved(
+/// Propagates store failures and refuses ASTs that fail to decode or declare a
+/// different namespace.
+pub fn effective_schema(
     rtxn: &ReadTransaction,
     scope: DeclScope<'_>,
-) -> Result<Vec<SchemaVersionRow>, SchemaStoreError> {
+) -> Result<Option<EffectiveSchema>, EffectiveSchemaError> {
+    let base_scope = DeclScope::base(scope.namespace());
+    let base = read_active_source_strict(rtxn, base_scope)?;
+    let overlay = if scope.space_id() == base_scope.space_id() {
+        None
+    } else {
+        read_active_source_strict(rtxn, scope)?
+    };
+
+    Ok(match (base, overlay) {
+        (Some((schema, base)), None) => Some(EffectiveSchema {
+            schema,
+            rows: EffectiveSchemaRows::Base(base),
+        }),
+        (None, Some((schema, overlay))) => Some(EffectiveSchema {
+            schema,
+            rows: EffectiveSchemaRows::Overlay {
+                base: None,
+                overlay,
+            },
+        }),
+        (Some((base_schema, base)), Some((overlay_schema, overlay))) => Some(EffectiveSchema {
+            schema: Schema {
+                items: merge_schema_items(&base_schema, &overlay_schema),
+                namespace: overlay_schema.namespace,
+                source: None,
+            },
+            rows: EffectiveSchemaRows::Overlay {
+                base: Some(base),
+                overlay,
+            },
+        }),
+        (None, None) => None,
+    })
+}
+
+fn read_active_source_strict(
+    rtxn: &ReadTransaction,
+    scope: DeclScope<'_>,
+) -> Result<Option<(Schema, SchemaVersionRow)>, EffectiveSchemaError> {
+    let Some(version) = schema_active_exact(rtxn, scope)? else {
+        return Ok(None);
+    };
+    let Some(row) = schema_get(rtxn, scope, version)? else {
+        return Ok(None);
+    };
+    Ok(Some((decode_source_strict(scope, &row)?, row)))
+}
+
+fn decode_source_strict(
+    scope: DeclScope<'_>,
+    row: &SchemaVersionRow,
+) -> Result<Schema, EffectiveSchemaError> {
     let namespace = scope.namespace();
-    match declaring_scope(rtxn, scope)? {
-        Some(sp) => schema_list(rtxn, DeclScope::space(namespace, sp)),
-        None => Ok(Vec::new()),
+    let schema: Schema =
+        serde_json::from_slice(&row.source).map_err(|source| EffectiveSchemaError::Decode {
+            namespace: namespace.to_owned(),
+            space: scope.space_id(),
+            version: row.version,
+            source,
+        })?;
+    if schema.namespace != namespace {
+        return Err(EffectiveSchemaError::ForeignNamespace {
+            namespace: namespace.to_owned(),
+            found: schema.namespace,
+            version: row.version,
+        });
     }
+    Ok(schema)
 }
 
 /// The active version for one scope, resolved narrowest-first.
@@ -662,6 +777,116 @@ mod tests {
         let ver = schema_upload(&wtxn, v, space, 1).unwrap();
         wtxn.commit().unwrap();
         ver
+    }
+
+    const BASE_P1: &str = "namespace acme
+        define predicate p1 { kind: Fact object: Value<text> description: \"base\" }";
+    const OVERLAY_P2: &str = "namespace acme
+        define predicate p2 { kind: Fact object: Value<text> }";
+    const OVERLAY_P1: &str = "namespace acme
+        define predicate p1 { kind: Fact object: Value<text> description: \"overlay\" }";
+
+    #[test]
+    fn effective_schema_reads_base_for_base_and_spaces_without_overlays() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        assert_eq!(up_at(&db, &validated(BASE_P1), SPACE_BASE), 1);
+        let rtxn = db.begin_read().unwrap();
+        for scope in [DeclScope::base("acme"), DeclScope::space("acme", SP_B)] {
+            let effective = effective_schema(&rtxn, scope).unwrap().unwrap();
+            assert_eq!(
+                effective.schema().items,
+                parse_schema(BASE_P1).unwrap().items
+            );
+            assert_eq!(effective.reported_row().version, 1);
+            assert!(std::ptr::eq(
+                effective.reported_row(),
+                effective.base_row().unwrap()
+            ));
+            assert!(effective.overlay_row().is_none());
+        }
+    }
+
+    #[test]
+    fn effective_schema_combines_scopes_and_prefers_overlay_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        assert_eq!(up_at(&db, &validated(OVERLAY_P2), SP_A), 1);
+        assert_eq!(up_at(&db, &validated(BASE_P1), SPACE_BASE), 1);
+        let scope = DeclScope::space("acme", SP_A);
+        let effective = effective_schema(&db.begin_read().unwrap(), scope)
+            .unwrap()
+            .unwrap();
+        let mut expected = parse_schema(BASE_P1).unwrap().items;
+        expected.extend(parse_schema(OVERLAY_P2).unwrap().items);
+        assert_eq!(effective.schema().items, expected);
+
+        assert_eq!(up_at(&db, &validated(OVERLAY_P1), SP_A), 2);
+        let effective = effective_schema(&db.begin_read().unwrap(), scope)
+            .unwrap()
+            .unwrap();
+        let mut expected = parse_schema(OVERLAY_P2).unwrap().items;
+        expected.extend(parse_schema(OVERLAY_P1).unwrap().items);
+        assert_eq!(effective.schema().items, expected);
+        assert_eq!(effective.base_row().unwrap().version, 1);
+        assert_eq!(effective.reported_row().version, 2);
+        assert!(std::ptr::eq(
+            effective.reported_row(),
+            effective.overlay_row().unwrap()
+        ));
+    }
+
+    fn seed_base_source(db: &Database, source: Vec<u8>) {
+        let wtxn = db.begin_write().unwrap();
+        {
+            let row = SchemaVersionRow {
+                namespace: "acme".into(),
+                version: 1,
+                uploaded_at_unix_nanos: 0,
+                source,
+                source_text: None,
+                validator_version: VALIDATOR_VERSION,
+            };
+            let mut versions = wtxn.open_table(SCHEMA_VERSIONS_TABLE).unwrap();
+            versions.insert(&("acme", SPACE_BASE, 1), &row).unwrap();
+            let mut active = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE).unwrap();
+            active.insert(&("acme", SPACE_BASE), &1).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    #[test]
+    fn effective_schema_refuses_invalid_base_even_with_an_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        up_at(&db, &validated(OVERLAY_P2), SP_A);
+        let scope = DeclScope::space("acme", SP_A);
+
+        seed_base_source(&db, b"not JSON".to_vec());
+        assert!(matches!(
+            effective_schema(&db.begin_read().unwrap(), scope),
+            Err(EffectiveSchemaError::Decode {
+                namespace,
+                space: SPACE_BASE,
+                version: 1,
+                ..
+            }) if namespace == "acme"
+        ));
+
+        let source = serde_json::to_vec(&Schema {
+            namespace: "foreign".into(),
+            ..Schema::default()
+        })
+        .unwrap();
+        seed_base_source(&db, source);
+        assert!(matches!(
+            effective_schema(&db.begin_read().unwrap(), scope),
+            Err(EffectiveSchemaError::ForeignNamespace {
+                namespace,
+                found,
+                version: 1,
+            }) if namespace == "acme" && found == "foreign"
+        ));
     }
 
     #[test]

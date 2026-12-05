@@ -38,10 +38,12 @@ use brain_ops::{dispatch, OpError, OpsContext, RequestCaller};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::schema::{parse_schema, SchemaItem};
 use brain_protocol::{
     schema_drop_target, ActAs, EntityCreateRequest, EvidenceRefWire, RelationCreateRequest,
-    SchemaDropRequest, SchemaScope, SchemaUploadRequest, StatementCreateRequest, StatementKindWire,
-    StatementObjectWire, StatementValueWire,
+    SchemaDropRequest, SchemaGetRequest, SchemaGetResponse, SchemaListRequest,
+    SchemaListResponseFrame, SchemaScope, SchemaUploadRequest, StatementCreateRequest,
+    StatementKindWire, StatementObjectWire, StatementValueWire,
 };
 
 struct NopDispatcher;
@@ -440,5 +442,141 @@ fn strict_relation_create_accepts_a_type_from_an_earlier_upload() {
             single_body(outcome),
             ResponseBody::RelationCreate(_)
         ));
+    })
+}
+
+async fn get_schema(ctx: &OpsContext, space: &str, version: u32) -> SchemaGetResponse {
+    let outcome = dispatch(
+        RequestBody::SchemaGet(SchemaGetRequest {
+            namespace: NS.into(),
+            version,
+            act_as: None,
+        }),
+        caller_in(space),
+        ctx,
+    )
+    .await
+    .unwrap();
+    match single_body(outcome) {
+        ResponseBody::SchemaGet(response) => response,
+        other => panic!("expected SchemaGet, got {other:?}"),
+    }
+}
+
+async fn list_schema(
+    ctx: &OpsContext,
+    space: &str,
+    cursor: Vec<u8>,
+) -> Result<SchemaListResponseFrame, OpError> {
+    let outcome = dispatch(
+        RequestBody::SchemaList(SchemaListRequest {
+            namespace: NS.into(),
+            limit: 1,
+            cursor,
+            act_as: None,
+        }),
+        caller_in(space),
+        ctx,
+    )
+    .await?;
+    match single_body(outcome) {
+        ResponseBody::SchemaList(response) => Ok(response),
+        other => panic!("expected SchemaList, got {other:?}"),
+    }
+}
+
+#[test]
+fn schema_reads_merge_active_scopes_and_page_their_histories() {
+    run_in_glommio(|| async {
+        const SPACE: &str = "gateway:user-a";
+        const SIBLING: &str = "gateway:user-b";
+        const BASE_P1: &str = "namespace acme
+            define predicate p1 { kind: Fact object: Value<text> description: \"base\" }";
+        const OVERLAY_P2: &str = "namespace acme
+            define predicate p2 { kind: Fact object: Value<text> }";
+        const OVERLAY_P1: &str = "namespace acme
+            define predicate p1 { kind: Fact object: Value<text> description: \"overlay\" }
+            define entity_type Ticket { attributes {} }";
+
+        let (_dir, ctx, _metadata) = build_ctx();
+        let missing = dispatch(
+            RequestBody::SchemaGet(SchemaGetRequest {
+                namespace: NS.into(),
+                version: 0,
+                act_as: None,
+            }),
+            caller_in(SPACE),
+            &ctx,
+        )
+        .await;
+        assert!(matches!(
+            missing,
+            Err(OpError::NotFound { what: "schema", .. })
+        ));
+
+        let apply = |doc, scope, rid| upload(&ctx, caller_in(SPACE), SPACE, doc, scope, rid);
+        assert_eq!(apply(BASE_P1, SchemaScope::Namespace, 21).await.unwrap(), 1);
+        assert_eq!(apply(OVERLAY_P2, SchemaScope::Space, 22).await.unwrap(), 1);
+        assert_eq!(
+            apply(BASE_DOC, SchemaScope::Namespace, 23).await.unwrap(),
+            2
+        );
+
+        let effective = get_schema(&ctx, SPACE, 0).await;
+        assert_eq!(effective.schema_version, 1);
+        let base = get_schema(&ctx, SIBLING, 0).await;
+        assert_eq!(base.schema_version, 2);
+
+        let mut expected = parse_schema(BASE_P1).unwrap().items;
+        expected.extend(parse_schema(BASE_DOC).unwrap().items);
+        assert_eq!(parse_schema(&base.schema_document).unwrap().items, expected);
+        expected.extend(parse_schema(OVERLAY_P2).unwrap().items);
+        let merged = parse_schema(&effective.schema_document).unwrap();
+        assert_eq!(merged.items.len(), expected.len());
+        assert!(expected.iter().all(|item| merged.items.contains(item)));
+
+        assert_eq!(apply(OVERLAY_P1, SchemaScope::Space, 24).await.unwrap(), 2);
+        let effective = get_schema(&ctx, SPACE, 0).await;
+        assert_eq!(effective.schema_version, 2);
+        let parsed = parse_schema(&effective.schema_document).unwrap();
+        let p1_descriptions: Vec<_> = parsed
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SchemaItem::Predicate(p) if p.name == "p1" => Some(p.description.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(p1_descriptions, [Some("overlay")]);
+
+        let mut cursor = Vec::new();
+        for (space, version, cursor_space, is_final) in [
+            (SPACE, 2, space_bytes(SPACE), false),
+            (SPACE, 1, space_bytes(SPACE), false),
+            (SIBLING, 2, SPACE_BASE, false),
+            (SIBLING, 1, SPACE_BASE, true),
+        ] {
+            let stored = get_schema(&ctx, space, version).await;
+            let page = list_schema(&ctx, SPACE, cursor).await.unwrap();
+            assert_eq!(page.total, 4);
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].schema_version, version);
+            assert_eq!(
+                page.items[0].uploaded_at_unix_nanos,
+                stored.uploaded_at_unix_nanos
+            );
+            assert_eq!(page.is_final, is_final);
+            assert_eq!(page.next_cursor.is_empty(), is_final);
+            if !is_final {
+                assert_eq!(&page.next_cursor[1..17], &cursor_space);
+            }
+            if space == SPACE && version == 1 {
+                assert!(matches!(
+                    list_schema(&ctx, SIBLING, page.next_cursor.clone()).await,
+                    Err(OpError::InvalidField { field, .. }) if field == "cursor"
+                ));
+            }
+            cursor = page.next_cursor;
+        }
     })
 }
