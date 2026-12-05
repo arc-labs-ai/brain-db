@@ -6,16 +6,20 @@
 
 use std::sync::Arc;
 
+use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, TrustTier};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
+use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
-use brain_ops::test_support::{run_in_glommio, single_body};
+use brain_ops::test_support::{default_tenant, run_in_glommio, single_body};
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
-    EdgeKindWire, EdgeRequest, EncodeVectorDirectRequest, MemoryKindWire, RequestBody,
+    EdgeKindWire, EdgeRequest, EncodeVectorDirectRequest, ForgetMode, ForgetRequest,
+    MemoryKindWire, RequestBody,
 };
 use brain_protocol::envelope::response::{EncodeResponse, ResponseBody};
+use redb::ReadableTableMetadata;
 
 // ---------------------------------------------------------------------------
 // Mock dispatcher: deterministic per-text vector + stable fingerprint.
@@ -305,33 +309,153 @@ fn vector_direct_txn_id_rejected() {
     })
 }
 
-// ---------------------------------------------------------------------------
-// 8. Edge attached to a missing target degrades gracefully.
-// ---------------------------------------------------------------------------
+fn reference_edge(target: u128) -> EdgeRequest {
+    EdgeRequest {
+        target,
+        kind: EdgeKindWire::References,
+        weight: 0.5,
+    }
+}
+
+fn memory_count(fix: &Fixture) -> u64 {
+    let (_, store) = default_tenant(&fix.ctx);
+    let rtxn = store.read_txn().unwrap();
+    rtxn.open_table(MEMORIES_TABLE).unwrap().len().unwrap()
+}
+
+async fn encode_target(fix: &Fixture) -> u128 {
+    unwrap_resp(
+        dispatch(
+            RequestBody::EncodeVectorDirect(vector_direct_req([1; 16], 1)),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap(),
+    )
+    .memory_id
+}
 
 #[test]
-fn vector_direct_missing_edge_target_silently_dropped() {
+fn vector_direct_foreign_and_unknown_edge_targets_return_same_error() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        let mut req = vector_direct_req([8; 16], 7);
-        req.edges = vec![EdgeRequest {
-            target: 0xDEAD_BEEF_u128,
-            kind: EdgeKindWire::References,
-            weight: 0.5,
-        }];
+        let owned_target = encode_target(&fix).await;
+        let (caller_ns, store) = default_tenant(&fix.ctx);
+        let foreign_namespace = NamespaceId::from(caller_ns.raw() ^ 1);
+        let foreign_id = MemoryId::pack(foreign_namespace.raw(), 2, 1);
+        let unknown_id = MemoryId::pack(foreign_namespace.raw(), 3, 1);
+        let row = MemoryMetadata::new_active(
+            foreign_id,
+            foreign_namespace,
+            fix.ctx.executor.caller_space,
+            SessionId(42),
+            foreign_id.slot(),
+            1,
+            None,
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            MOCK_FP,
+            0.5,
+            0,
+            0,
+        );
+        let wtxn = store.write_txn().unwrap();
+        wtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(foreign_id.to_be_bytes(), row)
+            .unwrap();
+        wtxn.commit().unwrap();
 
-        let resp = unwrap_resp(
-            dispatch(
+        for target in [unknown_id.raw(), foreign_id.raw()] {
+            let mut req = vector_direct_req([8; 16], 7);
+            req.edges = vec![reference_edge(owned_target), reference_edge(target)];
+            let err = dispatch(
                 RequestBody::EncodeVectorDirect(req),
                 brain_ops::RequestCaller::for_tests(),
                 &fix.ctx,
             )
             .await
-            .unwrap(),
-        );
-        assert_eq!(
-            resp.auto_edges_added, 0,
-            "missing target drops the edge silently"
-        );
+            .unwrap_err();
+
+            assert_eq!(err.error_code(), ErrorCode::MemoryNotFound);
+            assert!(matches!(
+                err,
+                OpError::NotFound { what: "memory", ref detail } if detail == "edges[1].target"
+            ));
+            assert_eq!(err.to_string(), "memory not found: edges[1].target");
+            assert_eq!(memory_count(&fix), 2);
+        }
+    })
+}
+
+#[test]
+fn vector_direct_tombstoned_edge_target_is_refused() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let target = encode_target(&fix).await;
+        dispatch(
+            RequestBody::Forget(ForgetRequest {
+                memory_id: target,
+                mode: ForgetMode::Soft,
+                request_id: [2; 16],
+                txn_id: None,
+                act_as: None,
+            }),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+
+        let mut req = vector_direct_req([3; 16], 7);
+        req.edges = vec![reference_edge(target)];
+        let err = dispatch(
+            RequestBody::EncodeVectorDirect(req),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+        assert!(matches!(
+            err,
+            OpError::InvalidField { field, .. } if field == "edges[0].target"
+        ));
+        assert_eq!(memory_count(&fix), 1);
+    })
+}
+
+#[test]
+fn vector_direct_counts_each_target_and_kind_once() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let target = encode_target(&fix).await;
+        let mut req = vector_direct_req([2; 16], 7);
+        req.edges = vec![
+            reference_edge(target),
+            reference_edge(target),
+            EdgeRequest {
+                target,
+                kind: EdgeKindWire::PartOf,
+                weight: 0.5,
+            },
+        ];
+
+        for _ in 0..2 {
+            let resp = unwrap_resp(
+                dispatch(
+                    RequestBody::EncodeVectorDirect(req.clone()),
+                    brain_ops::RequestCaller::for_tests(),
+                    &fix.ctx,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(resp.auto_edges_added, 2);
+            assert_eq!(resp.edges_out_count, 2);
+        }
+        assert_eq!(memory_count(&fix), 2);
     })
 }
