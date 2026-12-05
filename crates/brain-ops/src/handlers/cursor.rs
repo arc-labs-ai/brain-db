@@ -46,6 +46,45 @@ impl PageBudget {
             max_bytes: RESPONSE_PAGE_MAX_BYTES,
         }
     }
+
+    /// Start admitting rows for a single page.
+    #[must_use]
+    pub fn start(self) -> PageFill {
+        PageFill {
+            max_rows: self.max_rows,
+            rows: 0,
+            remaining_bytes: Some(self.max_bytes),
+        }
+    }
+}
+
+/// Admission state for one page.
+pub struct PageFill {
+    max_rows: usize,
+    rows: usize,
+    remaining_bytes: Option<usize>,
+}
+
+impl PageFill {
+    /// Admit a row if it fits. With a positive row limit, an oversized
+    /// first row is admitted alone. Stop filling the page on refusal.
+    #[must_use]
+    pub fn admit(&mut self, row_bytes: usize) -> bool {
+        if self.rows == self.max_rows {
+            return false;
+        }
+
+        let remaining_bytes = self
+            .remaining_bytes
+            .and_then(|remaining| remaining.checked_sub(row_bytes));
+        if remaining_bytes.is_none() && self.rows != 0 {
+            return false;
+        }
+
+        self.rows += 1;
+        self.remaining_bytes = remaining_bytes;
+        true
+    }
 }
 
 /// Encode an opaque continuation token: resume strictly after `last_id`
@@ -136,16 +175,13 @@ pub fn paginate_within<T>(
     if let Some(after) = resume_after {
         items.retain(|it| id_of(it) > after);
     }
-    let mut remaining_bytes = budget.max_bytes;
-    let mut rows = 0;
+    let mut fill = budget.start();
     for item in items.iter().take(budget.max_rows) {
-        let Some(remaining) = remaining_bytes.checked_sub(size_of(item)) else {
+        if !fill.admit(size_of(item)) || fill.remaining_bytes.is_none() {
             break;
-        };
-        remaining_bytes = remaining;
-        rows += 1;
+        }
     }
-    let rows = rows.max(1).min(budget.max_rows);
+    let rows = fill.rows;
     let has_more = items.len() > rows;
     items.truncate(rows);
     let next = if has_more {
@@ -169,6 +205,47 @@ mod tests {
 
     fn id(n: u8) -> [u8; 16] {
         [n; 16]
+    }
+
+    #[test]
+    fn page_fill_refuses_at_row_cap() {
+        let mut fill = PageBudget::for_response(2).start();
+        assert!(fill.admit(1));
+        assert!(fill.admit(1));
+        assert!(!fill.admit(0));
+        assert!(!PageBudget::for_response(0).start().admit(0));
+    }
+
+    #[test]
+    fn page_fill_refuses_overflowing_row_without_charging_it() {
+        let mut fill = PageBudget {
+            max_rows: 3,
+            max_bytes: 10,
+        }
+        .start();
+        assert!(fill.admit(6));
+        assert!(!fill.admit(5));
+        assert!(fill.admit(4));
+        assert!(!fill.admit(1));
+    }
+
+    #[test]
+    fn page_fill_admits_oversized_first_row_alone() {
+        let mut fill = PageBudget::for_response(2).start();
+        assert!(fill.admit(usize::MAX));
+        assert!(!fill.admit(0));
+    }
+
+    #[test]
+    fn page_fill_admits_all_rows_with_unlimited_budget() {
+        let mut fill = PageBudget {
+            max_rows: usize::MAX,
+            max_bytes: usize::MAX,
+        }
+        .start();
+        for row_bytes in [1, 1024, 4096] {
+            assert!(fill.admit(row_bytes));
+        }
     }
 
     #[test]
