@@ -25,6 +25,8 @@ use brain_metadata::{
     api_key_create, api_key_list_for_space, api_key_lookup_by_hash, api_key_lookup_by_secret,
     api_key_revoke, ApiKeyDb, ApiKeyError,
 };
+use brain_ops::error::OpError;
+use brain_ops::handlers::limits::{check_byte_len, check_printable, SPACE_STRING_MAX_BYTES};
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, SpacePermissions,
 };
@@ -190,6 +192,15 @@ pub fn act_as_grant_violation(delegator_permissions: u32, grant: u32) -> Option<
         return Some("act_as: grant exceeds the connection principal's own permissions");
     }
     None
+}
+
+/// Validate a named space. An empty selector selects the key-bound space.
+pub fn act_as_space_violation(space: &str) -> Result<(), OpError> {
+    if space.is_empty() {
+        return Ok(());
+    }
+    check_byte_len("act_as.space", space.len(), SPACE_STRING_MAX_BYTES)?;
+    check_printable("act_as.space", space)
 }
 
 /// Auth-time failure modes. Each maps to a specific wire error.

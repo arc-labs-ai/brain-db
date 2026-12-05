@@ -31,7 +31,8 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::error::ErrorCode;
 
 use crate::auth::{
-    act_as_grant_violation, derive_scope_from_handshake, hex32, AuthError, AuthStore, RequestScope,
+    act_as_grant_violation, act_as_space_violation, derive_scope_from_handshake, hex32, AuthError,
+    AuthStore, RequestScope,
 };
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::request::RequestBody;
@@ -542,26 +543,22 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
         }
     };
 
+    if let Some(selector) = brain_protocol::act_as_of(&req) {
+        if let Err((code, message)) = check_act_as(&scope, selector) {
+            return Action::Inline(error_frame(stream_id, code, message));
+        }
+        if let Err(error) = act_as_space_violation(&selector.space) {
+            return Action::Inline(error_frame_from_op_error(opcode, stream_id, &error));
+        }
+    }
+
     // SUBSCRIBE / UNSUBSCRIBE / CANCEL_STREAM bypass
     // the shard-dispatch path: they mutate the connection-layer
     // SubscriptionRegistry rather than fanning a request to brain_ops.
-    let stream_id = frame.header.stream_id_u32();
     let req = match req {
         RequestBody::Subscribe(sub_req) => {
-            // SUBSCRIBE supports `act_as` the same way every other
-            // act-as-capable op does, but reaches the R1/R2 checks here
-            // instead of via the normal `act_as_of` block below (this
-            // branch returns before that point) because SUBSCRIBE
-            // structurally bypasses `brain_ops::dispatch` entirely. The
-            // checks themselves — and the effective-identity / shard
-            // routing they gate — are the exact same logic the normal
-            // path runs; see `check_act_as` and `pick_target_shard`'s
-            // `act_as` branch.
             let (effective_space, effective_namespace, target_shard) = match &sub_req.act_as {
                 Some(a) => {
-                    if let Err((code, message)) = check_act_as(&scope, a) {
-                        return Action::Inline(error_frame(stream_id, code, message));
-                    }
                     let routing = topology.routing.load_full();
                     // Ingress hashing: derive the 16-byte effective space from
                     // the structured string selector (namespace folded into the
@@ -618,19 +615,6 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
         }
         other => other,
     };
-
-    // Effective-identity (`act_as`) enforcement, fully generic over
-    // whichever op variants `act_as_of` matches — no verb is special-cased
-    // here. When a request carries an `act_as` selector, the connection
-    // principal must (R1) hold the ACT_AS grant and (R2) name a target
-    // namespace inside its `may_act` allowlist. Denials are hard: a
-    // failed act_as request is rejected with `ActAsDenied`, never silently
-    // downgraded to the principal's own identity.
-    if let Some(a) = brain_protocol::act_as_of(&req) {
-        if let Err((code, message)) = check_act_as(&scope, a) {
-            return Action::Inline(error_frame(stream_id, code, message));
-        }
-    }
 
     // Route + dispatch. An `act_as` request lands on the target identity's
     // shard so the impersonated write joins that identity's timeline and
@@ -1255,13 +1239,7 @@ fn is_transient_dispatch_error(e: &DispatchError) -> bool {
 // Routing helpers
 // ---------------------------------------------------------------------------
 
-/// R1 (`ACT_AS` grant) + R2 (`may_act` allowlist, wildcard-`"*"`-aware)
-/// authorization for an `act_as` selector. Returns `Err((code,
-/// message))` on denial — always `ErrorCode::ActAsDenied`, the same
-/// code and the same two checks every act-as-capable op's normal
-/// dispatch path enforces. The single point both the normal
-/// `act_as_of` block and SUBSCRIBE's structurally-separate branch
-/// call into, so the two can never drift.
+/// Authorize the selector's namespace and delegated grant before routing.
 fn check_act_as(
     scope: &RequestScope,
     a: &brain_protocol::ActAs,
