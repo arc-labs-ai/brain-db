@@ -14,8 +14,7 @@
 //! 1. **Exact** (`Exact`) — the normalized form in the
 //!    `(entity_type_id, normalized_name)` canonical-name index.
 //! 2. **Alias** (`Alias`) — the same normalized form in the alias
-//!    index. That index is multi-valued; the smallest `EntityId` wins so
-//!    the answer is stable across re-runs.
+//!    index. It tries candidates in ascending `EntityId` order.
 //! 3. **Cross-type exact** (`Exact`) — the same normalized name under a
 //!    DIFFERENT entity type, taken only when EXACTLY ONE such entity
 //!    exists. Two differently-typed entities sharing a normalized name
@@ -62,6 +61,9 @@
 //!     memory still collapse onto one entity. A candidate left in the
 //!     ambiguous band also enqueues a `Pending` merge proposal here.
 //!
+//! Merged candidates resolve to their live survivor. Tombstoned candidates
+//! are skipped.
+//!
 //! Steps 4 through 7 only ever consider the trigram candidate set, and
 //! every string-matching step plus the embedding auto-alias refuses to
 //! merge across differing digit runs: `eval-0916` and `eval-0917`,
@@ -94,9 +96,9 @@ use brain_embed::Dispatcher;
 use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_index::VECTOR_DIM;
 use brain_metadata::entity::ops::{
-    entity_get_inside_wtxn, entity_mention_record, entity_put,
+    entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record, entity_put,
     entity_resolve_canonical_all_types_wtxn, entity_vector_put, name_tag_of, normalize_name,
-    EntityOpError, MentionWrite,
+    EntityOpError, MentionWrite, MERGE_REDIRECT_MAX_HOPS,
 };
 use brain_metadata::entity::review::{enqueue_merge_proposal, MergeReviewError};
 use brain_metadata::entity::trigram::TrigramOpError;
@@ -583,6 +585,27 @@ fn resolve_entity_type(
         Vec::new(),
         now_unix_nanos,
     )?)
+}
+
+/// Resolve a candidate to its live identity within the current write transaction.
+fn live_candidate(
+    wtxn: &WriteTransaction,
+    candidate: EntityId,
+) -> Result<Option<EntityId>, ResolverError> {
+    let mut id = candidate;
+    for _ in 0..=MERGE_REDIRECT_MAX_HOPS {
+        let Some(row) = entity_identity_get_inside_wtxn(wtxn, id)? else {
+            return Ok(None);
+        };
+        if row.is_tombstoned() {
+            return Ok(None);
+        }
+        match row.merged_into() {
+            Some(survivor) => id = survivor,
+            None => return Ok(Some(id)),
+        }
+    }
+    Err(EntityOpError::MergeRedirectCycle(candidate).into())
 }
 
 /// Fetch the trigram set for every spelling `entity_id`'s surviving
@@ -1244,27 +1267,41 @@ pub fn resolve_or_create_with_deps(
     )?;
 
     // Tier 1 — exact identity-tag lookup.
-    if let Some(id) = lookup_name_tag_wtxn(wtxn, ctx, scope, type_id, &normalized)? {
-        return Ok(Resolution {
-            entity_id: id,
-            tier: ResolutionTier::Exact,
-            confidence: 1.0,
-        });
+    if let Some(candidate) = lookup_name_tag_wtxn(wtxn, ctx, scope, type_id, &normalized)? {
+        if let Some(id) = live_candidate(wtxn, candidate)? {
+            if id != candidate {
+                entity_mention_record(
+                    wtxn,
+                    ctx.keys,
+                    id,
+                    &ctx.mention(surface_form, now_unix_nanos),
+                )?;
+            }
+            return Ok(Resolution {
+                entity_id: id,
+                tier: ResolutionTier::Exact,
+                confidence: 1.0,
+            });
+        }
     }
 
-    // Tier 2 — alias lookup. The alias index is multi-valued; if more
-    // than one entity shares this alias we pick the first (smallest
-    // EntityId, which is a deterministic byte order) so the result
-    // stays stable across re-runs. A future ambiguity-aware resolver
-    // could surface the conflict; the worker drops mentions with
-    // ambiguous aliases at the cost of one extra resolve.
-    let alias_hits = lookup_alias_tag_wtxn(wtxn, ctx, scope, type_id, &normalized)?;
-    if let Some(id) = alias_hits.into_iter().min() {
-        return Ok(Resolution {
-            entity_id: id,
-            tier: ResolutionTier::Alias,
-            confidence: 1.0,
-        });
+    // Tier 2 — alias lookup in ascending EntityId order.
+    for candidate in lookup_alias_tag_wtxn(wtxn, ctx, scope, type_id, &normalized)? {
+        if let Some(id) = live_candidate(wtxn, candidate)? {
+            if id != candidate {
+                entity_mention_record(
+                    wtxn,
+                    ctx.keys,
+                    id,
+                    &ctx.mention(surface_form, now_unix_nanos),
+                )?;
+            }
+            return Ok(Resolution {
+                entity_id: id,
+                tier: ResolutionTier::Alias,
+                confidence: 1.0,
+            });
+        }
     }
 
     // Tier 1b — cross-type exact canonical. Every tier above is scoped to the
@@ -1278,10 +1315,19 @@ pub fn resolve_or_create_with_deps(
     // Guard: only when EXACTLY ONE cross-type entity matches — a normalized name
     // shared by two different-typed entities is a genuine homograph ("Apple" the
     // company vs the fruit), so fall through to mint rather than conflate them.
-    {
-        let cross = entity_resolve_canonical_all_types_wtxn(wtxn, ctx.keys, scope, surface_form)?;
-        if cross.len() == 1 {
-            let id = cross[0];
+    'cross_type: {
+        let mut matched = None;
+        for candidate in
+            entity_resolve_canonical_all_types_wtxn(wtxn, ctx.keys, scope, surface_form)?
+        {
+            if let Some(id) = live_candidate(wtxn, candidate)? {
+                if matched.is_some_and(|other| other != id) {
+                    break 'cross_type;
+                }
+                matched = Some(id);
+            }
+        }
+        if let Some(id) = matched {
             entity_mention_record(
                 wtxn,
                 ctx.keys,
@@ -1299,23 +1345,24 @@ pub fn resolve_or_create_with_deps(
     // Tier 3a — trigram fuzzy lookup. Candidates whose Jaccard against
     // the query is above `DEFAULT_FUZZY_THRESHOLD` get the surface
     // form added as an alias and are returned as the match.
-    let mut candidate_ids = trigram_candidates_wtxn(wtxn, scope, type_id, &normalized)?;
+    let candidate_ids = trigram_candidates_wtxn(wtxn, scope, type_id, &normalized)?;
     // Numbers in a name are identifiers: `eval-0916` and `eval-0917`,
     // `env-v1` and `env-v2` are distinct however close their trigrams. No
     // string tier below may merge across differing digit runs.
-    let mut kept = HashSet::with_capacity(candidate_ids.len());
-    for cid in candidate_ids {
-        if rendered_digit_runs_compatible(wtxn, ctx, cid, &normalized)? {
-            kept.insert(cid);
+    let mut candidates = Vec::with_capacity(candidate_ids.len());
+    for candidate in candidate_ids {
+        if rendered_digit_runs_compatible(wtxn, ctx, candidate, &normalized)? {
+            if let Some(id) = live_candidate(wtxn, candidate)? {
+                candidates.push((candidate, id));
+            }
         }
     }
-    candidate_ids = kept;
-    if !candidate_ids.is_empty() {
+    if !candidates.is_empty() {
         let query_tgs = trigrams::extract_trigrams(&normalized);
         if !query_tgs.is_empty() {
             let mut best: Option<(EntityId, f32)> = None;
-            for &cid in &candidate_ids {
-                let cid_tgs = trigram_set_for_entity(wtxn, ctx, cid)?;
+            for &(candidate, cid) in &candidates {
+                let cid_tgs = trigram_set_for_entity(wtxn, ctx, candidate)?;
                 if cid_tgs.is_empty() {
                     continue;
                 }
@@ -1363,8 +1410,8 @@ pub fn resolve_or_create_with_deps(
         if !q_tokens.is_empty() {
             let mut containment: Option<EntityId> = None;
             let mut ambiguous = false;
-            for &cid in &candidate_ids {
-                let Some(cn) = read_entity_rendered_name(wtxn, ctx, cid)? else {
+            for &(candidate, cid) in &candidates {
+                let Some(cn) = read_entity_rendered_name(wtxn, ctx, candidate)? else {
                     continue;
                 };
                 let c_norm = normalize_name(&cn);
@@ -1375,7 +1422,7 @@ pub fn resolve_or_create_with_deps(
                 if c_tokens.len() > q_tokens.len()
                     && q_tokens.iter().all(|qt| c_tokens.contains(qt))
                 {
-                    if containment.is_some() {
+                    if containment.is_some_and(|id| id != cid) {
                         ambiguous = true;
                         break;
                     }
@@ -1430,8 +1477,8 @@ pub fn resolve_or_create_with_deps(
             let query = q_tokens[0];
             let mut prefix_of: Option<EntityId> = None;
             let mut ambiguous = false;
-            for &cid in &candidate_ids {
-                let Some(cn) = read_entity_rendered_name(wtxn, ctx, cid)? else {
+            for &(candidate, cid) in &candidates {
+                let Some(cn) = read_entity_rendered_name(wtxn, ctx, candidate)? else {
                     continue;
                 };
                 let c_norm = normalize_name(&cn);
@@ -1442,7 +1489,7 @@ pub fn resolve_or_create_with_deps(
                 // as a leading substring AND is strictly longer ("mel" →
                 // "melanie", never "mel" → "mel", which tiers 1 / 3a' handle).
                 if c_first != query && c_first.starts_with(query) {
-                    if prefix_of.is_some() {
+                    if prefix_of.is_some_and(|id| id != cid) {
                         ambiguous = true;
                         break;
                     }
@@ -1497,8 +1544,8 @@ pub fn resolve_or_create_with_deps(
             if let Some(&q_first) = q_tokens.first() {
                 let mut nickname: Option<(EntityId, String)> = None;
                 let mut ambiguous = false;
-                for &cid in &candidate_ids {
-                    let Some(cn) = read_entity_rendered_name(wtxn, ctx, cid)? else {
+                for &(candidate, cid) in &candidates {
+                    let Some(cn) = read_entity_rendered_name(wtxn, ctx, candidate)? else {
                         continue;
                     };
                     let c_norm = normalize_name(&cn);
@@ -1564,7 +1611,10 @@ pub fn resolve_or_create_with_deps(
                     "embedding auto-alias skipped: digit runs differ",
                 );
             }
-            Ok(EmbeddingProbe::AutoAlias { entity_id, score }) => {
+            Ok(EmbeddingProbe::AutoAlias { entity_id, score }) => 'auto_alias: {
+                let Some(entity_id) = live_candidate(wtxn, entity_id)? else {
+                    break 'auto_alias;
+                };
                 // A high cosine alone is not proof of identity: two
                 // distinct same-type entities ("Japan" vs "Tokyo", both
                 // Places) can sit above the auto-alias threshold and the
@@ -1594,23 +1644,25 @@ pub fn resolve_or_create_with_deps(
                         );
                     }
                     MatchVerdict::Confirmed { entity, confidence } => {
-                        entity_mention_record(
-                            wtxn,
-                            ctx.keys,
-                            entity,
-                            &ctx.mention(surface_form, now_unix_nanos),
-                        )?;
-                        tracing::debug!(
-                            target: "brain_extractors::resolver",
-                            ?entity,
-                            confidence,
-                            "high-cosine auto-alias confirmed by disambiguator",
-                        );
-                        return Ok(Resolution {
-                            entity_id: entity,
-                            tier: ResolutionTier::Disambiguated,
-                            confidence,
-                        });
+                        if let Some(entity) = live_candidate(wtxn, entity)? {
+                            entity_mention_record(
+                                wtxn,
+                                ctx.keys,
+                                entity,
+                                &ctx.mention(surface_form, now_unix_nanos),
+                            )?;
+                            tracing::debug!(
+                                target: "brain_extractors::resolver",
+                                ?entity,
+                                confidence,
+                                "high-cosine auto-alias confirmed by disambiguator",
+                            );
+                            return Ok(Resolution {
+                                entity_id: entity,
+                                tier: ResolutionTier::Disambiguated,
+                                confidence,
+                            });
+                        }
                     }
                     // No disambiguator, or it declined to commit either
                     // way (Uncertain / Skipped). The cosine already
@@ -1632,7 +1684,7 @@ pub fn resolve_or_create_with_deps(
                 }
             }
             Ok(EmbeddingProbe::PartialMatch { entity_id, score }) => {
-                partial_match = Some((entity_id, score));
+                partial_match = live_candidate(wtxn, entity_id)?.map(|id| (id, score));
             }
             Ok(EmbeddingProbe::None) => {}
             Err(reason) => {
@@ -1662,23 +1714,27 @@ pub fn resolve_or_create_with_deps(
             entity_type_qname,
         ) {
             MatchVerdict::Confirmed { entity, confidence } => {
-                entity_mention_record(
-                    wtxn,
-                    ctx.keys,
-                    entity,
-                    &ctx.mention(surface_form, now_unix_nanos),
-                )?;
-                tracing::debug!(
-                    target: "brain_extractors::resolver",
-                    ?entity,
-                    confidence,
-                    "partial match confirmed by disambiguator",
-                );
-                return Ok(Resolution {
-                    entity_id: entity,
-                    tier: ResolutionTier::Disambiguated,
-                    confidence,
-                });
+                if let Some(entity) = live_candidate(wtxn, entity)? {
+                    entity_mention_record(
+                        wtxn,
+                        ctx.keys,
+                        entity,
+                        &ctx.mention(surface_form, now_unix_nanos),
+                    )?;
+                    tracing::debug!(
+                        target: "brain_extractors::resolver",
+                        ?entity,
+                        confidence,
+                        "partial match confirmed by disambiguator",
+                    );
+                    return Ok(Resolution {
+                        entity_id: entity,
+                        tier: ResolutionTier::Disambiguated,
+                        confidence,
+                    });
+                } else {
+                    partial_match = None;
+                }
             }
             MatchVerdict::Rejected => {
                 // Confirmed distinct: drop the partial match so the
@@ -2227,6 +2283,147 @@ mod tests {
 
     fn db(dir: &TempDir) -> MetadataDb {
         MetadataDb::open(dir.path().join("metadata.redb")).expect("open")
+    }
+
+    fn named_person(wtxn: &WriteTransaction, ctx: &MentionContext<'_>, name: &str) -> EntityId {
+        let id = EntityId::new();
+        entity_put(
+            wtxn,
+            ctx.keys,
+            test_scope(),
+            id,
+            EntityType::PERSON_ID,
+            &ctx.mention(name, NOW),
+        )
+        .unwrap();
+        id
+    }
+
+    fn merge_people(wtxn: &WriteTransaction, merged: EntityId, survivor: EntityId) {
+        use brain_metadata::entity::merge::{merge_entity, MergeActor};
+
+        merge_entity(
+            wtxn,
+            survivor,
+            merged,
+            1.0,
+            "duplicate".into(),
+            MergeActor::Space(test_scope().space_id_bytes),
+            60,
+            NOW + 1,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn merged_cross_type_exact_match_records_mention_on_survivor() {
+        let dir = TempDir::new().unwrap();
+        let db = db(&dir);
+        let wtxn = db.write_txn().unwrap();
+        let keys = tkeys();
+        let ctx = mctx(&keys);
+        let merged = named_person(&wtxn, &ctx, "P. Patel");
+        let survivor = named_person(&wtxn, &ctx, "Priya Patel");
+        merge_people(&wtxn, merged, survivor);
+
+        let result = resolve_or_create(
+            &wtxn,
+            &ctx,
+            test_scope(),
+            "P. Patel",
+            "brain:Organization",
+            1.0,
+            NOW + 2,
+        )
+        .unwrap();
+
+        assert_eq!(result.entity_id, survivor);
+        assert_eq!(result.tier, ResolutionTier::Exact);
+        let rendered = entity_get_inside_wtxn(&wtxn, &keys, survivor)
+            .unwrap()
+            .unwrap();
+        assert!(rendered.has_alias("P. Patel"));
+    }
+
+    #[test]
+    fn exact_match_redirecting_to_tombstone_falls_through_to_alias() {
+        use brain_metadata::entity::ops::entity_tombstone;
+
+        let dir = TempDir::new().unwrap();
+        let db = db(&dir);
+        let wtxn = db.write_txn().unwrap();
+        let keys = tkeys();
+        let ctx = mctx(&keys);
+        let merged = named_person(&wtxn, &ctx, "Priya");
+        let deleted = named_person(&wtxn, &ctx, "Priya Patel");
+        let live = named_person(&wtxn, &ctx, "Priya Shah");
+        entity_mention_record(&wtxn, &keys, live, &ctx.mention("Priya", NOW + 1)).unwrap();
+        merge_people(&wtxn, merged, deleted);
+        entity_tombstone(&wtxn, &keys, deleted).unwrap();
+
+        let result = resolve_or_create(
+            &wtxn,
+            &ctx,
+            test_scope(),
+            "Priya",
+            "brain:Person",
+            1.0,
+            NOW + 2,
+        )
+        .unwrap();
+
+        assert_eq!(result.entity_id, live);
+        assert_eq!(result.tier, ResolutionTier::Alias);
+    }
+
+    #[test]
+    fn exact_match_follows_merge_chain_and_refuses_overlong_chain() {
+        use brain_metadata::entity::ops::entity_mentions_inside_wtxn;
+
+        for unrelated_count in [0, 32] {
+            let dir = TempDir::new().unwrap();
+            let db = db(&dir);
+            let wtxn = db.write_txn().unwrap();
+            let keys = tkeys();
+            let ctx = mctx(&keys);
+            for n in 0..unrelated_count {
+                named_person(&wtxn, &ctx, &format!("Unrelated {n}"));
+            }
+
+            let source = named_person(&wtxn, &ctx, "Priya");
+            let intermediate = named_person(&wtxn, &ctx, "P. Patel");
+            let mut survivor = named_person(&wtxn, &ctx, "Priya Patel");
+            merge_people(&wtxn, source, intermediate);
+            merge_people(&wtxn, intermediate, survivor);
+
+            let resolve = || {
+                resolve_or_create(
+                    &wtxn,
+                    &ctx,
+                    test_scope(),
+                    "Priya",
+                    "brain:Person",
+                    1.0,
+                    NOW + 2,
+                )
+            };
+            assert_eq!(resolve().unwrap().entity_id, survivor);
+
+            for hop in 2..MERGE_REDIRECT_MAX_HOPS {
+                let next = named_person(&wtxn, &ctx, &format!("Chain {hop}"));
+                merge_people(&wtxn, survivor, next);
+                survivor = next;
+            }
+            assert_eq!(resolve().unwrap().entity_id, survivor);
+
+            let beyond = named_person(&wtxn, &ctx, "Beyond the redirect limit");
+            merge_people(&wtxn, survivor, beyond);
+            assert!(matches!(
+                resolve(),
+                Err(ResolverError::EntityOp(EntityOpError::MergeRedirectCycle(id))) if id == source
+            ));
+            assert_eq!(entity_mentions_inside_wtxn(&wtxn, beyond).unwrap().len(), 1);
+        }
     }
 
     #[test]
