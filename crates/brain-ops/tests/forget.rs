@@ -463,7 +463,14 @@ fn forget_counts_live_edges_and_hides_them_when_cascade_is_full() {
             let first = forget(request.clone()).await;
             assert!(!first.was_already_forgotten);
             assert_eq!(first.edges_removed, 3);
-            assert_eq!(forget(request).await.edges_removed, 0);
+            let retry = forget(request).await;
+            if transactional {
+                // A transactional retry replays the stored first reply; a direct retry
+                // answers from the writer's ack, which carries no edge count.
+                assert_eq!(retry.edges_removed, first.edges_removed);
+            } else {
+                assert_eq!(retry.edges_removed, 0);
+            }
 
             if transactional {
                 assert!(memory_row(&fix, memory).is_active());

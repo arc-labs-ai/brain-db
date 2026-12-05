@@ -23,7 +23,9 @@ use brain_metadata::tables::memory::MemoryMetadata;
 use brain_protocol::envelope::request::{
     ForgetMode, TxnAbortRequest, TxnBeginRequest, TxnCommitRequest,
 };
-use brain_protocol::envelope::response::{TxnAbortResponse, TxnBeginResponse, TxnCommitResponse};
+use brain_protocol::envelope::response::{
+    ForgetResponse, TxnAbortResponse, TxnBeginResponse, TxnCommitResponse,
+};
 use parking_lot::Mutex;
 
 use crate::context::OpsContext;
@@ -36,8 +38,8 @@ const MAX_TIMEOUT_SECONDS: u32 = 300;
 const DEFAULT_TIMEOUT_SECONDS: u32 = 30;
 
 /// Maximum number of buffered operations (ENCODE + FORGET + LINK +
-/// UNLINK) a single transaction may hold. The limit is 1000; beyond
-/// it, TXN_COMMIT returns `TransactionTooLarge`
+/// UNLINK), including replay-only FORGETs, a single transaction may hold.
+/// The limit is 1000. Further requests return `TransactionTooLarge`
 /// and the client splits into multiple transactions.
 ///
 /// Fixed at a compile-time constant in v1.0: the value is a protocol
@@ -222,10 +224,7 @@ pub enum BufferedReplay {
         memory_id: MemoryId,
         edge_outcomes: Vec<brain_planner::EdgeOutcome>,
     },
-    Forget {
-        memory_id: MemoryId,
-        outcome: brain_planner::ForgetOutcome,
-    },
+    Forget(ForgetResponse),
     Link {
         source: MemoryId,
         target: MemoryId,
@@ -256,6 +255,7 @@ pub struct TxnBuffer {
     pub request_id_cache: HashMap<[u8; 16], BufferedReplay>,
     /// For request-hash conflict detection on intra-txn replay.
     pub request_hashes: HashMap<[u8; 16], [u8; 32]>,
+    replay_only_forgets: u32,
 }
 
 impl TxnBuffer {
@@ -265,6 +265,84 @@ impl TxnBuffer {
         u32::try_from(n).unwrap_or(u32::MAX)
     }
 
+    fn capacity_used(&self) -> u32 {
+        self.ops_count().saturating_add(self.replay_only_forgets)
+    }
+
+    pub fn replay_forget(
+        &self,
+        request_id: [u8; 16],
+        request_hash: [u8; 32],
+    ) -> Result<Option<ForgetResponse>, OpError> {
+        if self
+            .request_hashes
+            .get(&request_id)
+            .is_some_and(|prior| *prior != request_hash)
+        {
+            return Err(OpError::Conflict(
+                "forget in-txn request_id replay with different params".into(),
+            ));
+        }
+        match self.request_id_cache.get(&request_id) {
+            Some(BufferedReplay::Forget(response)) => Ok(Some(*response)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn record_forget(
+        &mut self,
+        forget: BufferedForget,
+        outcome: brain_planner::ForgetOutcome,
+        edges_removed: u32,
+    ) -> ForgetResponse {
+        let tombstoned = matches!(outcome, brain_planner::ForgetOutcome::Tombstoned);
+        let response = ForgetResponse {
+            memory_id: forget.memory_id.raw(),
+            was_already_forgotten: !tombstoned,
+            edges_removed,
+        };
+        if tombstoned {
+            self.forgets.push(forget);
+            self.tombstoned.insert(forget.memory_id);
+        } else {
+            self.replay_only_forgets += 1;
+        }
+        self.request_hashes
+            .insert(forget.request_id, forget.request_hash);
+        self.request_id_cache
+            .insert(forget.request_id, BufferedReplay::Forget(response));
+        response
+    }
+
+    /// Buffered directed edge rows incident to the anchor and visible in the transaction.
+    pub fn linked_edges_at(&self, anchor: MemoryId) -> HashSet<(MemoryId, EdgeKind, MemoryId)> {
+        let mut edges = HashSet::new();
+        let mut add = |source, kind: EdgeKind, target| {
+            if (source == anchor || target == anchor)
+                && !self.edge_is_unlinked(source, kind, target)
+            {
+                edges.insert((source, kind, target));
+                if kind.is_symmetric() {
+                    edges.insert((target, kind, source));
+                }
+            }
+        };
+        for encode in &self.encodes {
+            for edge in &encode.edges {
+                add(encode.memory_id, edge.kind, edge.target);
+            }
+        }
+        for link in &self.links {
+            add(link.source, link.kind, link.target);
+        }
+        edges
+    }
+
+    pub fn edge_is_unlinked(&self, source: MemoryId, kind: EdgeKind, target: MemoryId) -> bool {
+        self.unlinked_edges.contains(&(source, kind, target))
+            || (kind.is_symmetric() && self.unlinked_edges.contains(&(target, kind, source)))
+    }
+
     /// Reject a buffer mutation that would push past the per-transaction
     /// op cap. Called at the top of every buffer-mutating in-txn handler
     /// so the 1001st op fails fast — the space learns about the cap
@@ -272,7 +350,7 @@ impl TxnBuffer {
     /// be rejected at TXN_COMMIT. `handle_txn_commit` runs the same
     /// check on the taken buffer as defense-in-depth.
     pub fn check_capacity_for_push(&self) -> Result<(), OpError> {
-        let current = self.ops_count();
+        let current = self.capacity_used();
         if current >= MAX_TXN_OPS {
             return Err(OpError::TransactionTooLarge {
                 ops: current,
@@ -857,10 +935,11 @@ where
     // would breach `MAX_TXN_OPS`, but a future code path that extends
     // the buffer through a different route would slip past it. Reject
     // an oversized buffer here too, before we touch the writer.
-    if ops_applied > MAX_TXN_OPS {
+    let capacity_used = buffer.capacity_used();
+    if capacity_used > MAX_TXN_OPS {
         record_commit_bookkeeping("abort", store.abort_commit(req.txn_id, ops_applied));
         return Err(OpError::TransactionTooLarge {
-            ops: ops_applied,
+            ops: capacity_used,
             cap: MAX_TXN_OPS,
         });
     }

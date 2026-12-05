@@ -176,7 +176,7 @@ mod tests {
     use super::super::{BufferedForget, BufferedReplay, BufferedUnlink, ForgetMode};
     use super::*;
     use brain_core::{EdgeKind, MemoryId, SpaceId};
-    use brain_planner::ForgetOutcome;
+    use brain_protocol::envelope::response::ForgetResponse;
     use std::collections::{HashMap, HashSet};
 
     fn populated_buffer(seed: u8) -> TxnBuffer {
@@ -205,10 +205,11 @@ mod tests {
             request_id_cache: HashMap::from([
                 (
                     forget.request_id,
-                    BufferedReplay::Forget {
-                        memory_id: forget.memory_id,
-                        outcome: ForgetOutcome::Tombstoned,
-                    },
+                    BufferedReplay::Forget(ForgetResponse {
+                        memory_id: forget.memory_id.raw(),
+                        was_already_forgotten: false,
+                        edges_removed: 1,
+                    }),
                 ),
                 (
                     unlink.request_id,
@@ -241,7 +242,7 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     enum ReplaySnapshot {
-        Forget(MemoryId, ForgetOutcome),
+        Forget(ForgetResponse),
         Unlink(MemoryId, MemoryId, EdgeKind, bool),
     }
 
@@ -305,8 +306,8 @@ mod tests {
                         .iter()
                         .map(|(&id, replay)| {
                             let replay = match *replay {
-                                BufferedReplay::Forget { memory_id, outcome } => {
-                                    ReplaySnapshot::Forget(memory_id, outcome)
+                                BufferedReplay::Forget(response) => {
+                                    ReplaySnapshot::Forget(response)
                                 }
                                 BufferedReplay::Unlink {
                                     source,
