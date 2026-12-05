@@ -54,6 +54,7 @@ use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::aids::question::{statement_question_has_vectors, statement_question_put};
 use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
+use brain_metadata::statement::embed_text::{bound_embed_text, EMBED_TEXT_MAX_BYTES};
 use brain_metadata::statement::{
     render_embed_text, render_statement_value, statement_embed_queue_peek,
     statement_embed_queue_remove_many, statement_get,
@@ -860,11 +861,9 @@ fn is_eligible_for_embedding(s: &Statement) -> bool {
 ///     unbound, answered by the statement's event time when present, else the
 ///     evidence memory's `occurred_at`.
 ///
-/// Each question embeds the FULL surface (subject name + predicate words + when
-/// present the object), never a bare predicate name, so the embedding is
-/// discriminative and avoids the short-name cosine trap. Returns empty when the
-/// subject entity or predicate can't be resolved (the statement then simply
-/// contributes no bridge questions).
+/// Questions use the subject or object surface and predicate words within the
+/// statement embedding byte budget. Returns empty when the subject entity or
+/// predicate can't be resolved.
 fn render_bridge_questions(
     rtxn: &redb::ReadTransaction,
     keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
@@ -919,6 +918,10 @@ fn render_bridge_questions(
         out.push((Slot::Time, format!("when did {subj} {pred}?")));
     }
 
+    for (_, question) in &mut out {
+        let end = bound_embed_text(question, EMBED_TEXT_MAX_BYTES).len();
+        question.truncate(end);
+    }
     out
 }
 
@@ -1614,6 +1617,36 @@ mod tests {
         assert!(qs
             .iter()
             .any(|(sl, q)| *sl == Slot::Subject && q.contains("CharityRace0")));
+    }
+
+    #[test]
+    fn bridge_questions_bound_large_values_at_utf8_boundary() {
+        let fx = fixture();
+        let id = seed_event_statement(&fx.metadata, 0, Some(now()));
+        let rtxn = fx.metadata.read_txn().unwrap();
+        let mut statement = statement_get(&rtxn, id).unwrap().unwrap();
+        let prefix = "who ran ";
+        let object_prefix = "x".repeat(EMBED_TEXT_MAX_BYTES - prefix.len() - 1);
+        let expected = format!("{prefix}{object_prefix}");
+        for bytes in [16 * 1024, 40 * 1024] {
+            let tail = "x".repeat(bytes - object_prefix.len() - '🙂'.len_utf8());
+            let value = format!("{object_prefix}🙂{tail}");
+            assert_eq!(value.len(), bytes);
+            statement.object = StatementObject::Value(StatementValue::Text(value));
+            let questions = render_bridge_questions(
+                &rtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                &statement,
+            );
+            assert!(questions
+                .iter()
+                .all(|(_, text)| text.len() <= EMBED_TEXT_MAX_BYTES));
+            let (_, question) = questions
+                .iter()
+                .find(|(slot, _)| *slot == Slot::Subject)
+                .unwrap();
+            assert_eq!(question, &expected);
+        }
     }
 
     #[test]

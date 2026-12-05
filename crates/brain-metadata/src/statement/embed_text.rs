@@ -12,8 +12,13 @@ use crate::entity::ops::entity_get;
 use crate::schema::predicate::predicate_get;
 use crate::tables::entity_mention::EntityKeys;
 
-/// Maximum UTF-8 bytes in canonical statement embedding text.
+/// Maximum UTF-8 bytes in statement embedding input.
 pub const EMBED_TEXT_MAX_BYTES: usize = 8 * 1024;
+
+/// Return the longest UTF-8 prefix within the remaining embedding byte budget.
+pub fn bound_embed_text(text: &str, remaining: usize) -> &str {
+    &text[..text.floor_char_boundary(remaining.min(EMBED_TEXT_MAX_BYTES))]
+}
 
 /// Render `(subject, predicate, object)` to the canonical embed text
 /// per `crates/brain-index/src/statement_hnsw.rs` module docs.
@@ -68,9 +73,9 @@ pub fn render_embed_text(
     let mut text = String::with_capacity(len.min(EMBED_TEXT_MAX_BYTES));
     for part in parts {
         let remaining = EMBED_TEXT_MAX_BYTES - text.len();
-        let end = part.floor_char_boundary(remaining);
-        text.push_str(&part[..end]);
-        if end < part.len() {
+        let prefix = bound_embed_text(part, remaining);
+        text.push_str(prefix);
+        if prefix.len() < part.len() {
             break;
         }
     }
@@ -167,6 +172,17 @@ mod tests {
             1,
         );
         render_embed_text(&db.read_txn().unwrap(), &keys, &statement).unwrap()
+    }
+
+    #[test]
+    fn shared_bound_preserves_utf8_prefix() {
+        for bytes in [16 * 1024, 40 * 1024] {
+            let prefix = "x".repeat(EMBED_TEXT_MAX_BYTES - 1);
+            let input = format!("{prefix}🙂{}", "x".repeat(bytes - prefix.len() - 4));
+            assert_eq!(bound_embed_text(&input, usize::MAX), prefix);
+            assert_eq!(bound_embed_text("a🙂b", 4), "a");
+            assert_eq!(bound_embed_text("a🙂", 5), "a🙂");
+        }
     }
 
     #[test]
