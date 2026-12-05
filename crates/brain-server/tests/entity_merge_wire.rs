@@ -186,6 +186,107 @@ async fn create_person(
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
+async fn resolve_merged_name_returns_survivor_with_consistent_canonical_name() {
+    let server = start(1).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+
+    let source = create_person(&mut client, 1, "Acme Corp", vec!["Acme Group".into()]).await;
+    let survivor = create_person(&mut client, 3, "Acme", vec!["Acme Group".into()]).await;
+    let (opcode, _) = round_trip(
+        &mut client,
+        5,
+        RequestBody::EntityMerge(EntityMergeRequest {
+            survivor,
+            merged: source,
+            confidence: 0.92,
+            reason: "duplicate found".into(),
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::EntityMergeResp.as_u16());
+
+    for (stream_id, entity_type_hint, candidate_name) in [
+        (7, PERSON_TYPE_ID, "Acme Corp"),
+        (9, 0, "Acme Corp"),
+        (11, PERSON_TYPE_ID, "Acme Group"),
+        (13, 0, "Acme Group"),
+    ] {
+        let (_, body) = round_trip(
+            &mut client,
+            stream_id,
+            RequestBody::EntityResolve(EntityResolveRequest {
+                candidate_name: candidate_name.into(),
+                resolution_context: String::new(),
+                entity_type_hint,
+                allow_create: false,
+                request_id: *uuid::Uuid::now_v7().as_bytes(),
+                act_as: None,
+            }),
+        )
+        .await;
+        let ResponseBody::EntityResolve(response) = body else {
+            panic!("expected EntityResolve, got {body:?}");
+        };
+        assert_eq!(response.outcome, ResolutionOutcomeWire::Resolved);
+        assert_eq!(response.tier, 1);
+        assert_eq!(response.resolved_entity, survivor);
+    }
+
+    for (stream_id, entity_id) in [(15, source), (17, survivor)] {
+        let (_, body) = round_trip(
+            &mut client,
+            stream_id,
+            RequestBody::EntityGet(EntityGetRequest {
+                entity_id,
+                act_as: None,
+            }),
+        )
+        .await;
+        let ResponseBody::EntityGet(response) = body else {
+            panic!("expected EntityGet, got {body:?}");
+        };
+        assert_eq!(response.entity.entity_id, survivor);
+        assert_eq!(response.entity.canonical_name.as_deref(), Some("Acme"));
+    }
+
+    let (opcode, _) = round_trip(
+        &mut client,
+        19,
+        RequestBody::EntityTombstone(EntityTombstoneRequest {
+            entity_id: survivor,
+            reason: "obsolete".into(),
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::EntityTombstoneResp.as_u16());
+    let (_, body) = round_trip(
+        &mut client,
+        21,
+        RequestBody::EntityResolve(EntityResolveRequest {
+            candidate_name: "Acme Corp".into(),
+            resolution_context: String::new(),
+            entity_type_hint: PERSON_TYPE_ID,
+            allow_create: false,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    let ResponseBody::EntityResolve(response) = body else {
+        panic!("expected EntityResolve, got {body:?}");
+    };
+    assert_eq!(response.outcome, ResolutionOutcomeWire::NotFound);
+    assert_eq!(response.resolved_entity, [0; 16]);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn merge_and_unmerge_round_trip() {
     let server = start(1).await;
     let mut client = TcpStream::connect(server.data_plane_addr)

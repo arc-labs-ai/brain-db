@@ -17,6 +17,7 @@
 //! `From<EntityOpError>` impl.
 
 use crate::clock::now_unix_nanos;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId, RequestId};
@@ -24,8 +25,8 @@ use brain_index::EntityVectorIndex;
 use brain_metadata::entity::merge::MergeActor;
 use brain_metadata::entity::ops::{
     entity_answers_to, entity_get, entity_get_resolved_with_chain, entity_list_by_type_page,
-    entity_lookup_by_alias, entity_lookup_by_name_tag, entity_mention_count, EntityListFilter,
-    MAX_ENTITY_MENTIONS,
+    entity_lookup_by_alias, entity_lookup_by_name_tag, entity_mention_count, resolve_survivor,
+    EntityListFilter, EntityOpError, MAX_ENTITY_MENTIONS,
 };
 use brain_metadata::entity::trigram::{
     candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
@@ -1042,6 +1043,35 @@ fn entity_list_item_size(entity: &Entity) -> usize {
 // The extractor pipeline runs its own resolve-or-create primitive
 // (resolve_or_create_with_deps) separately.
 
+fn live_resolve_candidate(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<Option<EntityId>, OpError> {
+    match resolve_survivor(rtxn, keys, id) {
+        Ok(survivor) => Ok(Some(survivor)),
+        Err(EntityOpError::NotFound(_) | EntityOpError::Tombstoned(_)) => Ok(None),
+        Err(error) => Err(OpError::from(error)),
+    }
+}
+
+fn distinct_survivors(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    candidates: Vec<EntityId>,
+) -> Result<Vec<EntityId>, OpError> {
+    let mut seen = HashSet::new();
+    let mut survivors = Vec::new();
+    for id in candidates {
+        if let Some(survivor) = live_resolve_candidate(rtxn, keys, id)? {
+            if seen.insert(survivor) {
+                survivors.push(survivor);
+            }
+        }
+    }
+    Ok(survivors)
+}
+
 pub async fn handle_entity_resolve(
     req: EntityResolveRequest,
     ctx: &OpsContext,
@@ -1082,21 +1112,23 @@ pub async fn handle_entity_resolve(
         let rtxn = store
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let mut ids = brain_metadata::entity_resolve_canonical_all_types(
+        let canonical_hits = brain_metadata::entity_resolve_canonical_all_types(
             &rtxn,
             keys,
             scope,
             &req.candidate_name,
         )
         .map_err(OpError::from)?;
+        let mut ids = distinct_survivors(&rtxn, keys, canonical_hits)?;
         if ids.is_empty() {
-            ids = brain_metadata::entity_resolve_alias_all_types(
+            let alias_hits = brain_metadata::entity_resolve_alias_all_types(
                 &rtxn,
                 keys,
                 scope,
                 &req.candidate_name,
             )
             .map_err(OpError::from)?;
+            ids = distinct_survivors(&rtxn, keys, alias_hits)?;
         }
         drop(rtxn);
         return Ok(match ids.as_slice() {
@@ -1138,9 +1170,13 @@ pub async fn handle_entity_resolve(
     // Tier 1: exact identity-tag match — the keyed digest of
     // `(type, normalised name)`, which is where the uniqueness constraint
     // lives now that the row carries no name.
-    if let Some(eid) = entity_lookup_by_name_tag(&rtxn, keys, scope, type_id, &req.candidate_name)
-        .map_err(OpError::from)?
-    {
+    let exact_hit = entity_lookup_by_name_tag(&rtxn, keys, scope, type_id, &req.candidate_name)
+        .map_err(OpError::from)?;
+    let exact_survivor = match exact_hit {
+        Some(id) => live_resolve_candidate(&rtxn, keys, id)?,
+        None => None,
+    };
+    if let Some(eid) = exact_survivor {
         return Ok(EntityResolveResponse {
             outcome: ResolutionOutcomeWire::Resolved,
             tier: 1,
@@ -1154,6 +1190,7 @@ pub async fn handle_entity_resolve(
     // Tier 1b: alias match.
     let alias_hits = entity_lookup_by_alias(&rtxn, keys, scope, type_id, &req.candidate_name)
         .map_err(OpError::from)?;
+    let alias_hits = distinct_survivors(&rtxn, keys, alias_hits)?;
     if alias_hits.len() == 1 {
         return Ok(EntityResolveResponse {
             outcome: ResolutionOutcomeWire::Resolved,
@@ -1170,17 +1207,26 @@ pub async fn handle_entity_resolve(
     let trigram_candidates = candidates_for_query(&rtxn, scope, type_id, &candidate_norm)
         .map_err(|e| OpError::Internal(format!("trigram lookup: {e}")))?;
 
-    let mut scored: Vec<(EntityId, f32)> = Vec::new();
+    let mut best_scores = HashMap::<EntityId, f32>::new();
     for cand_id in trigram_candidates {
         if let Some(cand_entity) = entity_get(&rtxn, keys, cand_id).map_err(OpError::from)? {
             let cand_trigrams = trigrams_of_entity(&cand_entity);
             let score = jaccard(&candidate_trigrams, &cand_trigrams);
             if score >= 0.85 {
-                scored.push((cand_id, score));
+                if let Some(survivor) = live_resolve_candidate(&rtxn, keys, cand_id)? {
+                    best_scores
+                        .entry(survivor)
+                        .and_modify(|best| *best = best.max(score))
+                        .or_insert(score);
+                }
             }
         }
     }
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut scored: Vec<_> = best_scores.into_iter().collect();
+    scored.sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.0.to_bytes().cmp(&b.0.to_bytes()))
+    });
 
     drop(rtxn);
 
@@ -1379,7 +1425,13 @@ async fn resolve_via_embedding(
         if jaccard(&candidate_trigrams, &cand_trigrams) < EMBEDDING_LEXICAL_CORROBORATION {
             continue;
         }
-        in_band.push((id, score));
+        let Some(survivor) = live_resolve_candidate(&rtxn, keys, id)? else {
+            continue;
+        };
+        if in_band.iter().any(|(id, _)| *id == survivor) {
+            continue;
+        }
+        in_band.push((survivor, score));
         if in_band.len() == EMBEDDING_TOP_K {
             break;
         }

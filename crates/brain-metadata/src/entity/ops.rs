@@ -721,8 +721,8 @@ pub fn entity_get_resolved(
 /// - `A → B` (get A): `[A]`.
 /// - `A → B → C` (get A): `[A, B]`.
 ///
-/// A merge is a redirect, not a rewrite: the survivor renders from its
-/// own mentions and the mentions of entities merged into it.
+/// The survivor supplies the canonical spelling. Readable mentions on the
+/// walked redirects contribute alternate spellings to the rendered entity.
 ///
 /// # Errors
 /// [`EntityOpError::MergeRedirectCycle`] if the chain exceeds
@@ -732,27 +732,73 @@ pub fn entity_get_resolved_with_chain(
     keys: &dyn EntityKeys,
     id: EntityId,
 ) -> Result<Option<(Entity, Vec<EntityId>)>, EntityOpError> {
+    let mut chain = Vec::new();
+    let Some(row) = walk_merge_redirect(rtxn, id, |hop| chain.push(hop))? else {
+        return Ok(None);
+    };
+    let mut mentions = entity_mentions(rtxn, row.entity_id())?;
+    let name = rendered_name_from(row.scope(), keys, &mentions, MentionResidency::Live);
+    let Some(survivor_name) = name else {
+        return Ok(Some((row.render(None), chain)));
+    };
+    if chain.is_empty() {
+        return Ok(Some((row.render(Some(&survivor_name)), chain)));
+    }
+
+    for merged in &chain {
+        mentions.extend(entity_mentions(rtxn, *merged)?);
+    }
+    mentions.sort_by_key(|m| (m.recorded_at_unix_nanos, m.subject_bytes));
+    let name = match rendered_name_from(row.scope(), keys, &mentions, MentionResidency::Live) {
+        Some(mut combined) => {
+            let canonical =
+                std::mem::replace(&mut combined.canonical_name, survivor_name.canonical_name);
+            let canonical_norm = normalize_name(&combined.canonical_name);
+            combined
+                .aliases
+                .retain(|alias| normalize_name(alias) != canonical_norm);
+            if normalize_name(&canonical) != canonical_norm {
+                combined.aliases.insert(0, canonical);
+            }
+            combined
+        }
+        None => survivor_name,
+    };
+    Ok(Some((row.render(Some(&name)), chain)))
+}
+
+/// Return the terminal live id without rendering entity mentions.
+pub fn resolve_survivor(
+    rtxn: &ReadTransaction,
+    _keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<EntityId, EntityOpError> {
+    let row = walk_merge_redirect(rtxn, id, |_| {})?.ok_or(EntityOpError::NotFound(id))?;
+    let survivor = row.entity_id();
+    if row.is_tombstoned() {
+        return Err(EntityOpError::Tombstoned(survivor));
+    }
+    Ok(survivor)
+}
+
+fn walk_merge_redirect(
+    rtxn: &ReadTransaction,
+    id: EntityId,
+    mut visit_hop: impl FnMut(EntityId),
+) -> Result<Option<EntityMetadata>, EntityOpError> {
     let mut current = id;
-    let mut chain: Vec<EntityId> = Vec::new();
-    for _ in 0..=MERGE_REDIRECT_MAX_HOPS {
+    for hops in 0..=MERGE_REDIRECT_MAX_HOPS {
         let Some(row) = entity_identity_get(rtxn, current)? else {
             return Ok(None);
         };
-        match row.merged_into() {
-            None => {
-                let mut mentions = entity_mentions(rtxn, current)?;
-                for merged in &chain {
-                    mentions.extend(entity_mentions(rtxn, *merged)?);
-                }
-                mentions.sort_by_key(|m| (m.recorded_at_unix_nanos, m.subject_bytes));
-                let name = rendered_name_from(row.scope(), keys, &mentions, MentionResidency::Live);
-                return Ok(Some((row.render(name.as_ref()), chain)));
-            }
-            Some(next) => {
-                chain.push(current);
-                current = next;
-            }
+        let Some(next) = row.merged_into() else {
+            return Ok(Some(row));
+        };
+        if hops == MERGE_REDIRECT_MAX_HOPS {
+            break;
         }
+        visit_hop(current);
+        current = next;
     }
     Err(EntityOpError::MergeRedirectCycle(id))
 }
@@ -915,6 +961,12 @@ pub fn entity_resolve_scored(
 
     let type_ids = registered_type_ids(rtxn)?;
 
+    let live_candidate = |id| match resolve_survivor(rtxn, keys, id) {
+        Ok(survivor) => Ok(Some(survivor)),
+        Err(EntityOpError::NotFound(_) | EntityOpError::Tombstoned(_)) => Ok(None),
+        Err(error) => Err(error),
+    };
+
     // Best score per entity. A later, lower-tier hit never overwrites a
     // higher-tier one (we only raise).
     let mut best: std::collections::HashMap<EntityId, f32> = std::collections::HashMap::new();
@@ -933,10 +985,14 @@ pub fn entity_resolve_scored(
     for &tid in &type_ids {
         let type_id = EntityTypeId::from(tid);
         if let Some(id) = entity_lookup_by_name_tag(rtxn, keys, scope, type_id, surface)? {
-            raise(id, 1.0, &mut best);
+            if let Some(survivor) = live_candidate(id)? {
+                raise(survivor, 1.0, &mut best);
+            }
         }
         for id in entity_lookup_by_alias(rtxn, keys, scope, type_id, surface)? {
-            raise(id, 0.95, &mut best);
+            if let Some(survivor) = live_candidate(id)? {
+                raise(survivor, 0.95, &mut best);
+            }
         }
     }
 
@@ -960,7 +1016,7 @@ pub fn entity_resolve_scored(
     let query_trigrams = extract_trigrams(&normalized);
     if !query_trigrams.is_empty() {
         let mut scanned: HashSet<EntityId> = HashSet::new();
-        let mut partial_supersets: Vec<EntityId> = Vec::new();
+        let mut partial_supersets = HashSet::new();
         for &tid in &type_ids {
             let type_id = EntityTypeId::from(tid);
             for cand in candidates_for_query(rtxn, scope, type_id, &normalized)? {
@@ -974,9 +1030,12 @@ pub fn entity_resolve_scored(
                 let Some(cand_name) = entity.canonical_name.as_deref() else {
                     continue;
                 };
+                let Some(survivor) = live_candidate(cand)? else {
+                    continue;
+                };
                 let score = jaccard(&query_trigrams, &trigrams_of_entity(&entity));
                 if score >= READ_RESOLVE_TRIGRAM_FLOOR {
-                    raise(cand, score, &mut best);
+                    raise(survivor, score, &mut best);
                 }
                 if !surface_tokens.is_empty() {
                     let cand_norm = normalize_name(cand_name);
@@ -987,13 +1046,15 @@ pub fn entity_resolve_scored(
                     if surface_tokens.len() < cand_tokens.len()
                         && surface_tokens.iter().all(|t| cand_tokens.contains(t))
                     {
-                        partial_supersets.push(cand);
+                        partial_supersets.insert(survivor);
                     }
                 }
             }
         }
         if partial_supersets.len() == 1 {
-            raise(partial_supersets[0], PARTIAL_NAME_SCORE, &mut best);
+            for survivor in partial_supersets {
+                raise(survivor, PARTIAL_NAME_SCORE, &mut best);
+            }
         }
     }
 
@@ -2156,6 +2217,80 @@ mod tests {
         .unwrap();
         wtxn.commit().unwrap();
         id
+    }
+
+    fn merge_for_resolution(db: &MetadataDb, source: EntityId, survivor: EntityId) {
+        use crate::entity::merge::{merge_entity, MergeActor};
+
+        let wtxn = db.write_txn().unwrap();
+        merge_entity(
+            &wtxn,
+            survivor,
+            source,
+            0.99,
+            "duplicate".into(),
+            MergeActor::Space(test_scope().space_id_bytes),
+            60,
+            NOW + 1,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    #[test]
+    fn resolve_survivor_enforces_redirect_hop_limit() {
+        for unrelated_count in [0, 32] {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            for index in 0..unrelated_count {
+                put(&db, &format!("unrelated {index}"));
+            }
+            let ids: Vec<_> = (0..=MERGE_REDIRECT_MAX_HOPS + 1)
+                .map(|index| put(&db, &format!("redirect {index}")))
+                .collect();
+            for pair in ids.windows(2) {
+                merge_for_resolution(&db, pair[0], pair[1]);
+            }
+
+            let rtxn = db.read_txn().unwrap();
+            let keys = db.entity_keys().unwrap();
+            assert_eq!(
+                resolve_survivor(&rtxn, keys, ids[1]).unwrap(),
+                ids[MERGE_REDIRECT_MAX_HOPS + 1]
+            );
+            assert!(matches!(
+                resolve_survivor(&rtxn, keys, ids[0]),
+                Err(EntityOpError::MergeRedirectCycle(id)) if id == ids[0]
+            ));
+
+            let mut hops = 0;
+            assert!(matches!(
+                walk_merge_redirect(&rtxn, ids[0], |_| hops += 1),
+                Err(EntityOpError::MergeRedirectCycle(_))
+            ));
+            assert_eq!(hops, MERGE_REDIRECT_MAX_HOPS);
+        }
+    }
+
+    #[test]
+    fn scored_resolution_uses_the_live_survivor() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let source = put(&db, "Acme Corp");
+        let survivor = put(&db, "Acme");
+        merge_for_resolution(&db, source, survivor);
+
+        let keys = db.entity_keys().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            entity_resolve_scored(&rtxn, keys, test_scope(), "Acme Corp", 5).unwrap(),
+            vec![(survivor, 1.0)]
+        );
+        let missing = EntityId::new();
+        assert!(matches!(
+            resolve_survivor(&rtxn, keys, missing),
+            Err(EntityOpError::NotFound(id)) if id == missing
+        ));
     }
 
     fn put_with_attribute_update(
