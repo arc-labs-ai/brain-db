@@ -79,6 +79,7 @@ use brain_planner::resolution::{
 use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::handlers::graph_enrichment::fetch_enrichment_for;
+use crate::handlers::limits;
 use crate::metrics::{QueryOutcome, RetrieverKind};
 use crate::txn::BufferedEncode;
 
@@ -459,14 +460,24 @@ fn normalize_recall_request(req: &mut RecallRequest) -> Result<(), OpError> {
     validate_probability("confidence_threshold", req.confidence_threshold)?;
     validate_probability("salience_floor", req.salience_floor)?;
 
-    // The cue is trimmed once, here, before anything reads it. A client that
-    // appends a newline asks the same question as one that does not, and
-    // trimming at the boundary is what makes that ONE question: the cache key,
-    // the text the model is handed, the lexical lane's query and the trace all
-    // see the same bytes. Nothing else is folded — case, internal whitespace
-    // and punctuation each change what the model is handed, and the index this
-    // cue is matched against was built from un-folded text.
+    limits::check_byte_len("cue_text", req.cue_text.len(), limits::RECALL_CUE_MAX_BYTES)?;
+
+    // Retrieval uses the same trimmed cue across all lanes.
     let trimmed = req.cue_text.trim();
+    if trimmed.is_empty()
+        && req.subject_name.trim().is_empty()
+        && req.session_filter.is_none()
+        && req.kind_filter.is_none()
+        && req.age_bound_unix_nanos.is_none()
+        && req.as_of_record_time_unix_nanos.is_none()
+    {
+        return Err(OpError::InvalidField {
+            field: "cue_text".into(),
+            expected: None,
+            actual: None,
+            reason: "an empty cue needs an anchor or a filter".into(),
+        });
+    }
     if trimmed.len() != req.cue_text.len() {
         req.cue_text = trimmed.to_owned();
     }
@@ -1228,7 +1239,7 @@ async fn retrieve_memories(
         }
         tracing::debug!(
             target: "brain_ops::recall_trace",
-            cue = %req.cue_text,
+            cue_bytes = req.cue_text.len(),
             statements_searched = true,
             anchor = ?anchors.graph,
             fused_total = result.items.len(),
@@ -3334,12 +3345,11 @@ mod tests {
         assert!(dropped_ids_wire(&[]).is_empty());
     }
 
-    /// Minimal `RecallRequest` for ceiling-logic tests. Only `max_results`
-    /// matters here; everything else is a benign zero/empty value.
+    /// Valid baseline for normalization tests.
     fn req_with_max(max_results: u32) -> RecallRequest {
         RecallRequest {
             scope: Default::default(),
-            cue_text: String::new(),
+            cue_text: "cue".into(),
             subject_name: String::new(),
             max_results,
             confidence_threshold: 0.0,
