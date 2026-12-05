@@ -15,15 +15,18 @@
 //! none is. Without the second, the first would still pass if the assertion
 //! had stopped measuring anything.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 use brain_core::{
     ExtractorId, ExtractorKind, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId,
 };
+use brain_extractors::classifier::model::{ClassifyBudget, ClassifyOutcome};
 use brain_extractors::{
-    build_registry_from_definitions, ClassifiedSpan, ClassifierModel, ExtractionContext,
-    ExtractorError, ExtractorRegistry, MaterializeDeps,
+    build_registry_from_definitions, ClassifiedSpan, ClassifierModel, ClassifierOffload,
+    ExtractionContext, ExtractorError, ExtractorRegistry, MaterializeDeps,
 };
 use brain_metadata::tables::extractor::ExtractorDefinition;
 use brain_protocol::schema::{
@@ -175,4 +178,92 @@ fn without_an_offloader_the_forward_pass_holds_the_reactor_thread() {
         "with no offloader the pass runs inline; if it does not, the sibling \
          test proves nothing",
     );
+}
+
+struct WindowedModel {
+    entered: flume::Sender<()>,
+}
+
+impl ClassifierModel for WindowedModel {
+    fn predict(
+        &self,
+        _text: &str,
+        _labels: &[&str],
+    ) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
+        panic!("budgeted offload must use predict_batch_within");
+    }
+
+    fn predict_batch_within(
+        &self,
+        inputs: &[(&str, &[&str])],
+        budget: &ClassifyBudget,
+    ) -> Result<ClassifyOutcome, ExtractorError> {
+        self.entered.try_send(()).unwrap();
+        while !budget.is_spent() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(ClassifyOutcome::from_rows(
+            inputs.iter().map(|_| (Vec::new(), false)),
+            0,
+        ))
+    }
+
+    fn version(&self) -> &str {
+        "windowed-test"
+    }
+}
+
+#[test]
+fn budget_deadline_returns_partial_within_margin() {
+    glommio::LocalExecutor::default().run(async {
+        let offload = GlommioClassifierOffload::default();
+        let (entered, running) = flume::bounded(1);
+        let started = Instant::now();
+        let outcome = offload
+            .predict_batch_within(
+                Arc::new(WindowedModel { entered }),
+                vec!["Alice".into()],
+                vec!["Person".into()],
+                ClassifyBudget::new(started + Duration::from_millis(200), Arc::default()),
+            )
+            .await
+            .unwrap();
+
+        assert!(started.elapsed() <= Duration::from_millis(250));
+        assert!(running.try_recv().is_ok());
+        assert_eq!(outcome.spans().len(), 1);
+        assert!(!outcome.is_finished(0));
+    });
+}
+
+#[test]
+fn cancel_flag_stops_call_and_drain_returns() {
+    glommio::LocalExecutor::default().run(async {
+        let offload = GlommioClassifierOffload::default();
+        let (entered, running) = flume::bounded(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prediction = offload.predict_batch_within(
+            Arc::new(WindowedModel { entered }),
+            vec!["Alice".into()],
+            vec!["Person".into()],
+            ClassifyBudget::new(Instant::now() + Duration::from_secs(5), cancel.clone()),
+        );
+        glommio::timer::timeout(Duration::from_secs(1), async {
+            running.recv_async().await.unwrap();
+            Ok(())
+        })
+        .await
+        .expect("the classifier must start before cancellation");
+
+        cancel.store(true, Ordering::Relaxed);
+        glommio::timer::timeout(Duration::from_millis(250), async {
+            offload.drain().await;
+            Ok(())
+        })
+        .await
+        .expect("the admitted classifier call must stop when cancelled");
+        let outcome = prediction.await.unwrap();
+        assert_eq!(outcome.spans().len(), 1);
+        assert!(!outcome.is_finished(0));
+    });
 }

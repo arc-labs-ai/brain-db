@@ -61,6 +61,8 @@ use brain_core::{
     SessionId, SpaceId,
 };
 use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
+use brain_extractors::classifier::model::ClassifyBudget;
+use brain_extractors::framework::extractor::BatchRowOutcome;
 use brain_extractors::{
     build_registry_from_definitions,
     resolver::{
@@ -572,14 +574,14 @@ async fn do_extractor_cycle_inner(
     // Stop launching at the cycle deadline or on shutdown. A launched
     // batch settles committed work and leaves deferred work queued.
     let max_in_flight = overlapped_batches(brain_core::bounds::active(), micro_batch);
-    let mut processed = 0usize;
+    let mut work = ChunkReport::default();
+    let mut remaining = cycle_cap;
     let stop_launching = || ctx.is_shutdown() || deadline.expired();
     let targets = ctx.ops.executor.stores.sweep_namespaces();
     for (_, store) in &targets {
-        if stop_launching() {
+        if stop_launching() || remaining == 0 {
             break;
         }
-        let remaining = cycle_cap.saturating_sub(processed);
         let cycle_ids = match crate::derivation_probe::timed_sync(
             crate::derivation_probe::Stage::LoadPending,
             || load_pending_batch_in_store(worker, store, remaining),
@@ -594,7 +596,8 @@ async fn do_extractor_cycle_inner(
                 Vec::new()
             }
         };
-        processed += crate::derivation_probe::timed(
+        remaining = remaining.saturating_sub(cycle_ids.len());
+        work += crate::derivation_probe::timed(
             crate::derivation_probe::Stage::Chunks,
             run_bounded_concurrently(
                 cycle_ids
@@ -640,29 +643,64 @@ async fn do_extractor_cycle_inner(
 
     let elapsed = started.elapsed();
     worker.metrics.observe_cycle_duration(elapsed.as_secs_f64());
-    trace!(
-        drained = processed,
-        cycle_ms = elapsed.as_millis() as u64,
-        "extractor cycle",
-    );
-    Ok(processed)
+    CycleSummary {
+        work,
+        cycle_ms: elapsed.as_millis() as u64,
+    }
+    .log();
+    Ok(work.drained)
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChunkReport {
+    drained: usize,
+    deferred: usize,
+    partial: usize,
+}
+
+impl std::ops::AddAssign for ChunkReport {
+    fn add_assign(&mut self, other: Self) {
+        self.drained += other.drained;
+        self.deferred += other.deferred;
+        self.partial += other.partial;
+    }
+}
+
+struct CycleSummary {
+    work: ChunkReport,
+    cycle_ms: u64,
+}
+
+impl CycleSummary {
+    fn log(&self) {
+        let ChunkReport {
+            drained,
+            deferred,
+            partial,
+        } = self.work;
+        let cycle_ms = self.cycle_ms;
+        if deferred == 0 {
+            trace!(drained, cycle_ms, deferred, partial, "extractor cycle");
+        } else {
+            tracing::info!(drained, cycle_ms, deferred, partial, "extractor cycle");
+        }
+    }
 }
 
 /// Run one micro-batch end to end: resolve each queued id to its text, put the
 /// survivors through the extraction pipeline, and settle every memory's
 /// durable queue row and stage announcement.
 ///
-/// Returns how many queue entries this batch accounted for, which the cycle
-/// sums into its processed count. A stale or unreadable row counts as
-/// accounted for too — the cycle made a decision about it either way.
+/// Stale and unreadable rows count as drained. Rows deferred by the
+/// classifier budget remain pending and are counted separately.
 async fn process_chunk(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     store: &MetadataStore,
     pending: &[MemoryId],
     deadline: CycleDeadline,
-) -> usize {
-    let mut processed = 0usize;
+) -> ChunkReport {
+    let mut report = ChunkReport::default();
 
     // Resolve each pending id to its text from TEXTS_TABLE. A
     // missing text means the memory was forgotten before extraction
@@ -680,11 +718,11 @@ async fn process_chunk(
                 if let Err(e) = remove_queue_row(store, memory_id) {
                     warn!(memory_id = ?memory_id, error = %e, "queue row remove failed");
                 }
-                processed += 1;
+                report.drained += 1;
             }
             Err(e) => {
                 warn!(memory_id = ?memory_id, error = %e, "text load failed; leaving in queue");
-                processed += 1;
+                report.drained += 1;
             }
         }
     }
@@ -696,7 +734,7 @@ async fn process_chunk(
         // Every id in this batch resolved to a stale or erroring row, so there
         // is nothing to extract. The rows are already accounted for; the rest
         // of the queue is other batches' work.
-        return processed;
+        return report;
     }
 
     // Each stage reports one outcome per memory in input order.
@@ -705,7 +743,6 @@ async fn process_chunk(
         drain_batch_in_store(worker, ctx, store, &micro, deadline),
     )
     .await;
-    let mut settled = 0;
     for (((memory_id, _), decision), hype_settlement) in
         micro.iter().zip(decisions).zip(hype_settlements)
     {
@@ -727,10 +764,14 @@ async fn process_chunk(
             }
             HypeSettlement::Deferred | HypeSettlement::TimedOut => false,
         };
+        if matches!(decision, StageDecision::ClassifierDeferred) {
+            report.deferred += 1;
+            continue;
+        }
         if matches!(decision, StageDecision::Deferred) {
             continue;
         }
-        settled += 1;
+        report.drained += 1;
         // GateFailed, AppliedFailed, and Applied with a pending retry stay queued
         // within the bounded extraction retry budget, using the worker's backoff ladder.
         // HyPE keeps the row queued until it settles or exhausts the attempt budget.
@@ -744,7 +785,9 @@ async fn process_chunk(
                 }
         );
         let (counts, audit_status, reason) = match decision {
-            StageDecision::Deferred => unreachable!("deferred work is left queued"),
+            StageDecision::Deferred | StageDecision::ClassifierDeferred => {
+                unreachable!("deferred work is left queued")
+            }
             StageDecision::Applied {
                 counts,
                 status_byte,
@@ -782,12 +825,12 @@ async fn process_chunk(
             }
         }
     }
-    processed += settled;
+    report.partial = usize::from(report.deferred > 0);
 
     // Cooperative yield after every micro-batch so the scheduler
     // stays responsive even when a batch lands in one tick.
     glommio::executor().yield_if_needed().await;
-    processed
+    report
 }
 
 /// Drive `tasks` with at most `max_in_flight` of them live at once, summing
@@ -801,14 +844,11 @@ async fn process_chunk(
 /// always runs to the end. This is for work whose side effects — a durable row
 /// removed, an event published — must not be left half-done when a deadline or
 /// a shutdown arrives.
-async fn run_bounded_concurrently<I, Fut, S>(
-    tasks: I,
-    max_in_flight: usize,
-    should_stop: S,
-) -> usize
+async fn run_bounded_concurrently<I, Fut, S, T>(tasks: I, max_in_flight: usize, should_stop: S) -> T
 where
     I: IntoIterator<Item = Fut>,
-    Fut: Future<Output = usize>,
+    Fut: Future<Output = T>,
+    T: Default + std::ops::AddAssign,
     S: Fn() -> bool,
 {
     use futures_util::stream::StreamExt;
@@ -818,7 +858,7 @@ where
     let window = max_in_flight.max(1);
     let mut queued = tasks.into_iter();
     let mut in_flight = futures_util::stream::FuturesUnordered::new();
-    let mut total = 0usize;
+    let mut total = T::default();
 
     loop {
         while in_flight.len() < window && !should_stop() {
@@ -828,7 +868,7 @@ where
             }
         }
         match in_flight.next().await {
-            Some(done) => total = total.saturating_add(done),
+            Some(done) => total += done,
             None => return total,
         }
     }
@@ -1057,6 +1097,8 @@ fn remove_queue_row(store: &MetadataStore, memory_id: MemoryId) -> Result<(), St
 enum StageDecision {
     /// The durable queue row remains eligible for a later cycle.
     Deferred,
+    /// Classification exhausted its budget before completing this memory.
+    ClassifierDeferred,
     /// Pipeline ran and `apply_outcome` committed. `counts` and
     /// `status_byte` come from the apply commit; the publish maps
     /// `status_byte` through `audit_status_from_byte`.
@@ -1752,6 +1794,8 @@ async fn drain_batch_in_store(
         keying: &cache_keying,
         keys: keys as &(dyn brain_metadata::SubjectDataKeys + Send + Sync),
     });
+    let classifier_budget =
+        ClassifyBudget::new(Instant::now() + deadline.remaining(), ctx.shutdown.clone());
     let extract_and_apply = async {
         let Some(outcomes) = ctx
             .until_shutdown(crate::derivation_probe::timed(
@@ -1765,6 +1809,7 @@ async fn drain_batch_in_store(
                     candidate_predicate_map.as_ref(),
                     &declared_kinds,
                     llm_cache.as_ref(),
+                    &classifier_budget,
                 ),
             ))
             .await
@@ -1807,6 +1852,10 @@ async fn drain_batch_in_store(
         for (((idx, memory_id, _), outcome), namespace) in
             live.into_iter().zip(outcomes).zip(mem_namespaces.iter())
         {
+            if outcome.classifier_deferred {
+                decisions[idx] = StageDecision::ClassifierDeferred;
+                continue;
+            }
             if ctx.is_shutdown() {
                 decisions[idx] = StageDecision::Deferred;
                 continue;
@@ -2731,6 +2780,7 @@ struct TierAudit {
 
 /// Aggregate of one pipeline run across all enabled extractors.
 struct PipelineOutcome {
+    classifier_deferred: bool,
     items: Vec<ExtractedItem>,
     pattern: u8,
     classifier: u8,
@@ -2821,6 +2871,7 @@ async fn run_pipeline_per_namespace(
     candidate_predicate_map: Option<&HashMap<MemoryId, String>>,
     declared_kinds: &HashMap<String, String>,
     llm_cache: Option<&LlmCacheContext<'_>>,
+    classifier_budget: &ClassifyBudget,
 ) -> Vec<PipelineOutcome> {
     const NO_LABELS: &[String] = &[];
     let vocab_for = |ns: &str| -> (Option<&str>, Option<&[String]>) {
@@ -2855,6 +2906,7 @@ async fn run_pipeline_per_namespace(
             kinds,
             labels,
             llm_cache,
+            classifier_budget,
         )
         .await;
     }
@@ -2896,6 +2948,7 @@ async fn run_pipeline_per_namespace(
                 kinds,
                 labels,
                 llm_cache,
+                classifier_budget,
             )
             .await
         });
@@ -2916,6 +2969,7 @@ async fn run_pipeline_per_namespace(
         .into_iter()
         .map(|o| {
             o.unwrap_or_else(|| PipelineOutcome {
+                classifier_deferred: false,
                 items: Vec::new(),
                 pattern: tier_status::ABSENT,
                 classifier: tier_status::ABSENT,
@@ -2937,10 +2991,7 @@ async fn run_pipeline_per_namespace(
 /// regardless of registration order, so the LLM tier sees the cheap
 /// tiers' entity mentions through `ExtractionContext::prior_tier_items`
 /// and can reuse canonical names instead of re-extracting them. The
-/// classifier tier uses `run_batch` so the GLiNER forward pass
-/// amortises across the whole batch in one GEMM; pattern + LLM tiers
-/// fall through to the default per-row impl because they don't benefit
-/// from batching.
+/// classifier tier runs batched inference within the cycle budget.
 #[allow(clippy::too_many_arguments)]
 async fn run_pipeline_batch(
     extractors: Vec<Arc<dyn Extractor>>,
@@ -2952,6 +3003,7 @@ async fn run_pipeline_batch(
     declared_kinds: Option<&str>,
     entity_type_labels: Option<&[String]>,
     llm_cache: Option<&LlmCacheContext<'_>>,
+    classifier_budget: &ClassifyBudget,
 ) -> Vec<PipelineOutcome> {
     use brain_core::ExtractorKind;
 
@@ -2977,6 +3029,7 @@ async fn run_pipeline_batch(
 
     let mut outcomes: Vec<PipelineOutcome> = (0..mems.len())
         .map(|_| PipelineOutcome {
+            classifier_deferred: false,
             items: Vec::new(),
             pattern: tier_status::ABSENT,
             classifier: tier_status::ABSENT,
@@ -3032,6 +3085,7 @@ async fn run_pipeline_batch(
                 mems,
                 &mut outcomes,
                 ExtractorKind::Pattern,
+                None,
             ),
         )
         .await;
@@ -3061,6 +3115,7 @@ async fn run_pipeline_batch(
                 mems,
                 &mut outcomes,
                 ExtractorKind::Classifier,
+                Some(classifier_budget),
             ),
         )
         .await;
@@ -3143,10 +3198,21 @@ async fn run_tier_into(
     mems: &[CoreMemory],
     outcomes: &mut [PipelineOutcome],
     tier_kind: brain_core::ExtractorKind,
+    budget: Option<&ClassifyBudget>,
 ) {
     let mut runs = Vec::with_capacity(tier_exts.len());
     for extractor in tier_exts {
-        runs.push(extractor.run_batch(ctx, mems));
+        runs.push(async move {
+            match budget {
+                Some(budget) => extractor.run_batch_within(ctx, mems, budget).await,
+                None => extractor
+                    .run_batch(ctx, mems)
+                    .await
+                    .into_iter()
+                    .map(BatchRowOutcome::Finished)
+                    .collect(),
+            }
+        });
     }
     let batches = futures_util::future::join_all(runs).await;
 
@@ -3154,7 +3220,11 @@ async fn run_tier_into(
         let ext_id = extractor.id().raw();
         let ext_version = extractor.extractor_version();
         debug_assert_eq!(results.len(), mems.len());
-        for (i, result) in results.into_iter().enumerate() {
+        for (i, row) in results.into_iter().enumerate() {
+            let BatchRowOutcome::Finished(result) = row else {
+                outcomes[i].classifier_deferred = true;
+                continue;
+            };
             fold_tier_result(
                 &mut outcomes[i],
                 result,
@@ -3322,6 +3392,9 @@ async fn run_llm_tier_into(
         let mut sub_idx: Vec<usize> = Vec::new();
         let mut sub_mems: Vec<CoreMemory> = Vec::new();
         for (i, m) in mems.iter().enumerate() {
+            if outcomes[i].classifier_deferred {
+                continue;
+            }
             let mem_ns = mem_namespaces
                 .get(i)
                 .map(String::as_str)
@@ -7873,6 +7946,7 @@ fn classify_apply_failures(
                 reason.as_str(),
             ),
             StageDecision::GateFailed { reason } => ("gate_abandoned", false, reason.as_str()),
+            StageDecision::ClassifierDeferred => continue,
             _ if *hype == HypeSettlement::TimedOut => {
                 ("apply_abandoned_exhausted", false, HYPE_TIMEOUT_REASON)
             }
@@ -7938,6 +8012,8 @@ fn classify_apply_failures(
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
+    use std::time::Duration;
+
     /// The fail-open audit, extractor.
     ///
     /// `load_memory_text` read the bytes with `String::from_utf8_lossy` and
@@ -8733,6 +8809,7 @@ mod tests {
 
     fn outcome(pattern: u8, classifier: u8, llm: u8) -> PipelineOutcome {
         PipelineOutcome {
+            classifier_deferred: false,
             items: Vec::new(),
             pattern,
             classifier,
@@ -8962,6 +9039,7 @@ mod tests {
         MemoryId as TestMemoryId, MemoryKind, Salience, SessionId as TestSessionId,
         SpaceId as TestSpaceId,
     };
+    use brain_extractors::classifier::model::ClassifyOutcome;
     use brain_extractors::{
         ClassifiedSpan, ClassifierExtractor, ClassifierModel, ExtractorError as TestExtractorError,
     };
@@ -8973,6 +9051,7 @@ mod tests {
     /// drain into one classifier forward pass.
     #[derive(Default)]
     struct BatchRecordingModel {
+        wait_for_budget: bool,
         per_row_calls: parking_lot::Mutex<usize>,
         batch_calls: parking_lot::Mutex<Vec<usize>>,
     }
@@ -8993,9 +9072,30 @@ mod tests {
             self.batch_calls.lock().push(inputs.len());
             Ok(vec![Vec::new(); inputs.len()])
         }
+        fn predict_batch_within(
+            &self,
+            inputs: &[(&str, &[&str])],
+            budget: &ClassifyBudget,
+        ) -> Result<ClassifyOutcome, TestExtractorError> {
+            let rows = self.predict_batch(inputs)?;
+            if self.wait_for_budget {
+                while !budget.is_spent() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Ok(ClassifyOutcome::from_rows(
+                rows.into_iter().map(|row| (row, !self.wait_for_budget)),
+                0,
+            ))
+        }
+
         fn version(&self) -> &str {
             "batch-recording"
         }
+    }
+
+    fn test_classifier_budget() -> ClassifyBudget {
+        ClassifyBudget::new(Instant::now() + Duration::from_secs(30), Arc::default())
     }
 
     fn make_mem(id_seq: u64, text: &str) -> CoreMemory {
@@ -9046,6 +9146,7 @@ mod tests {
             None,
             None,
             None,
+            &test_classifier_budget(),
         ));
         assert_eq!(outcomes.len(), mems.len());
 
@@ -9072,6 +9173,70 @@ mod tests {
             assert_eq!(o.classifier, tier_status::RAN);
             assert!(o.items.is_empty());
         }
+    }
+
+    #[test]
+    fn classifier_deadline_leaves_memory_queued_without_extraction() {
+        let (mut worker, ctx, metadata) = __join_env();
+        let (hint_tx, hint_rx) = flume::bounded(1);
+        worker.queue = hint_rx;
+        worker.config.max_runtime = Duration::from_millis(200);
+        let model = Arc::new(BatchRecordingModel {
+            wait_for_budget: true,
+            ..Default::default()
+        });
+        let classifier = ClassifierExtractor::new(
+            ExtractorId::from(7),
+            "brain:gliner".into(),
+            ExtractorTarget::Entity {
+                entity_type: "brain:Person".into(),
+            },
+            1,
+            0.5,
+            model.clone(),
+            Arc::new(vec!["brain:Person".into()]),
+        )
+        .with_offload(Some(Arc::new(crate::GlommioClassifierOffload::default())));
+        ctx.ops
+            .extractor_registry
+            .write()
+            .register(Arc::new(classifier));
+
+        let id = MemoryId::pack(__ts().namespace().raw(), 1, 1);
+        let text = "Alice met Bob";
+        __seed_memory_row(&metadata, id, __ts());
+        let wtxn = metadata.write_txn().unwrap();
+        brain_metadata::entity::types::entity_type_intern(
+            &wtxn,
+            brain_metadata::TypeScope::base(__ts().namespace().raw()),
+            "ClassifierTestPerson",
+            Vec::new(),
+            now_unix_nanos(),
+        )
+        .unwrap();
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            metadata.subject_keys(),
+            id,
+            text.as_bytes(),
+        )
+        .unwrap();
+        brain_metadata::extraction_queue_enqueue(&wtxn, id, now_unix_nanos()).unwrap();
+        wtxn.commit().unwrap();
+
+        let mut events = ctx.ops.events.receiver();
+        hint_tx.send((id, Arc::from(text))).unwrap();
+        glommio::LocalExecutor::default().run(async {
+            assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 0);
+        });
+        assert_eq!(model.batch_calls.lock().as_slice(), &[1]);
+        assert_eq!(load_pending_batch(&worker, &ctx, 2).unwrap(), vec![id]);
+        let rtxn = metadata.read_txn().unwrap();
+        assert!(brain_metadata::pipeline_audit_entry(&rtxn, id)
+            .unwrap()
+            .is_none());
+        assert!(std::iter::from_fn(|| events.try_recv().ok())
+            .all(|event| event.memory_id != id || event.stage_kind != Some(StageKind::Extractor)));
     }
 
     /// `run_pipeline_batch` must invoke the LLM tier with a populated
@@ -9204,6 +9369,7 @@ mod tests {
             None,
             None,
             None,
+            &test_classifier_budget(),
         ));
 
         let observed = seen.lock().unwrap().clone().expect(
@@ -9372,6 +9538,7 @@ mod tests {
         };
         let mut outcomes: Vec<PipelineOutcome> = (0..mems.len())
             .map(|_| PipelineOutcome {
+                classifier_deferred: false,
                 items: Vec::new(),
                 pattern: tier_status::ABSENT,
                 classifier: tier_status::ABSENT,
@@ -9457,6 +9624,7 @@ mod tests {
             })
         };
         PipelineOutcome {
+            classifier_deferred: false,
             items: vec![
                 mention(who),
                 mention(whom),
@@ -9862,6 +10030,7 @@ mod tests {
             })
         };
         let outcome = PipelineOutcome {
+            classifier_deferred: false,
             items: vec![
                 mention("Priya", "brain:Person"),
                 mention("Dana", "brain:Person"),
@@ -10248,6 +10417,7 @@ mod tests {
             })
         };
         let outcome = PipelineOutcome {
+            classifier_deferred: false,
             items: vec![
                 mention("李明", "brain:Person"),
                 // Non-ASCII, open-vocab predicate — must persist, must not abort
@@ -10518,6 +10688,7 @@ mod tests {
         };
         const T: u64 = 1_577_836_800_000_000_000; // 2020-01-01
         let outcome = PipelineOutcome {
+            classifier_deferred: false,
             items: vec![
                 mention("Alice"),
                 // Entity object (Tokyo) the LLM flags but that wasn't separately
@@ -10868,6 +11039,7 @@ mod tests {
         ];
         items.extend(temporal_items.iter().cloned());
         let outcome = PipelineOutcome {
+            classifier_deferred: false,
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::RAN,
@@ -11080,6 +11252,7 @@ mod tests {
         ];
         items.extend(temporal_items.iter().cloned());
         let outcome = PipelineOutcome {
+            classifier_deferred: false,
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::RAN,
@@ -11229,6 +11402,7 @@ mod tests {
         let worker = ExtractorWorker::new(rx);
 
         let outcome = PipelineOutcome {
+            classifier_deferred: false,
             items: vec![
                 ExtractedItem::EntityMention(EntityMention {
                     entity_type_qname: "brain:Person".into(),
@@ -11776,6 +11950,7 @@ mod tests {
     #[cfg(test)]
     fn __outcome(items: Vec<ExtractedItem>) -> PipelineOutcome {
         PipelineOutcome {
+            classifier_deferred: false,
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::ABSENT,
@@ -13821,6 +13996,7 @@ define kind audit_entry {
             None,
             &HashMap::new(),
             None,
+            &test_classifier_budget(),
         ));
         let recorded = seen.lock().unwrap();
         assert_eq!(recorded.len(), 1);
@@ -13930,6 +14106,7 @@ define kind audit_entry {
             None,
             &HashMap::new(),
             None,
+            &test_classifier_budget(),
         ));
 
         // Outcomes are scattered back into batch order.
@@ -14160,6 +14337,7 @@ define kind audit_entry {
             None,
             None,
             None,
+            &test_classifier_budget(),
         ));
 
         let id = mems[0].id.raw();
@@ -14212,6 +14390,7 @@ define kind audit_entry {
             None,
             &HashMap::new(),
             None,
+            &test_classifier_budget(),
         ));
 
         let (first, second) = (mems[0].id.raw(), mems[1].id.raw());
@@ -14525,7 +14704,7 @@ define kind audit_entry {
                 trigger_shutdown,
             )
             .await;
-            assert_eq!(processed, 2);
+            assert_eq!(processed.drained, 2);
 
             let payload = std::iter::from_fn(|| events.try_recv().ok())
                 .filter(|event| event.memory_id == target)

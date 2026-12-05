@@ -6,8 +6,8 @@
 //! micro-batch — 97% of one extraction cycle — with no await point inside it,
 //! so a pass run on that thread holds every request on the shard for its full
 //! length: against a 1.80 ms median, two writes in a ten-second window took
-//! 3.93 s and 3.86 s, one per one-second tick. It also overshoots the worker's
-//! 5 s `max_runtime` ceiling, which can only be checked between batches.
+//! 3.93 s and 3.86 s, one per one-second tick. Budgeted calls pass the cycle
+//! deadline and cancellation signal to the model.
 //!
 //! Glommio's blocking pool is where [`crate::statement_embed`] already sends
 //! its embedder batch, for the same reason and with the same shape.
@@ -20,11 +20,18 @@
 //! therefore lives in its own local task and the `Send` future waits on a
 //! one-slot channel for what that task produces.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+
+use brain_extractors::classifier::model::ClassifyBudget;
+use brain_extractors::classifier::offload::ClassifiedOutcomeFuture;
 
 use brain_extractors::{ClassifiedBatchFuture, ClassifierModel, ClassifierOffload, ExtractorError};
 use parking_lot::Mutex;
 use tracing::Instrument;
+
+type OffloadFuture<T> = Pin<Box<dyn Future<Output = Result<T, ExtractorError>> + Send + 'static>>;
 
 /// Runs the classifier's batched forward pass on glommio's blocking pool,
 /// leaving the shard's reactor free to answer requests while it runs.
@@ -49,34 +56,38 @@ impl Default for GlommioClassifierOffload {
 
 impl GlommioClassifierOffload {
     /// Close admission and wait for the reactor to collect every admitted result.
+    ///
+    /// Callers set the cancel flag for every admitted budget before draining.
+    /// Budgeted calls stop at their next window boundary.
     pub async fn drain(&self) {
         drop(self.admission.lock().take());
         let _ = self.active.recv_async().await;
     }
-}
 
-impl ClassifierOffload for GlommioClassifierOffload {
-    fn predict_batch(
+    fn offload<T: Send + 'static>(
         &self,
-        model: Arc<dyn ClassifierModel>,
         texts: Vec<String>,
         labels: Vec<String>,
-    ) -> ClassifiedBatchFuture {
+        predict: impl FnOnce(&[(&str, &[&str])]) -> Result<T, ExtractorError> + Send + 'static,
+    ) -> OffloadFuture<T> {
         let Some(lease) = self.admission.lock().as_ref().cloned() else {
             return Box::pin(std::future::ready(Err(ExtractorError::InferenceFailed {
                 reason: "classifier offload is draining".into(),
             })));
         };
         let (tx, rx) = flume::bounded(1);
+        let span = tracing::Span::current();
         let classify = async move {
             let classified = glommio::executor()
                 .spawn_blocking(move || {
-                    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                    let inputs: Vec<(&str, &[&str])> = texts
-                        .iter()
-                        .map(|text| (text.as_str(), label_refs.as_slice()))
-                        .collect();
-                    model.predict_batch(&inputs)
+                    span.in_scope(|| {
+                        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                        let inputs: Vec<(&str, &[&str])> = texts
+                            .iter()
+                            .map(|text| (text.as_str(), label_refs.as_slice()))
+                            .collect();
+                        predict(&inputs)
+                    })
                 })
                 .await;
             let _ = tx.send_async(classified).await;
@@ -90,6 +101,29 @@ impl ClassifierOffload for GlommioClassifierOffload {
                     reason: "classifier offload task ended without returning a result".into(),
                 })
             })
+        })
+    }
+}
+
+impl ClassifierOffload for GlommioClassifierOffload {
+    fn predict_batch(
+        &self,
+        model: Arc<dyn ClassifierModel>,
+        texts: Vec<String>,
+        labels: Vec<String>,
+    ) -> ClassifiedBatchFuture {
+        self.offload(texts, labels, move |inputs| model.predict_batch(inputs))
+    }
+
+    fn predict_batch_within(
+        &self,
+        model: Arc<dyn ClassifierModel>,
+        texts: Vec<String>,
+        labels: Vec<String>,
+        budget: ClassifyBudget,
+    ) -> ClassifiedOutcomeFuture {
+        self.offload(texts, labels, move |inputs| {
+            model.predict_batch_within(inputs, &budget)
         })
     }
 }
