@@ -119,17 +119,10 @@ pub fn statement_question_delete(
     let lo = row_key(statement_id, 0);
     let hi = row_key(statement_id, u8::MAX);
     let mut t = wtxn.inner().open_table(STATEMENT_QUESTION_VECTORS_TABLE)?;
-    let mut keys: Vec<[u8; 17]> = Vec::new();
-    for entry in t.range(lo..=hi)? {
-        let (k, _) = entry?;
-        let key = k.value();
-        if key[..16] == prefix {
-            keys.push(key);
-        }
-    }
-    let removed = keys.len();
-    for key in keys {
-        t.remove(&key)?;
+    let mut removed = 0usize;
+    for entry in t.extract_if(lo..=hi, |key, _| key[..16] == prefix)? {
+        entry?;
+        removed += 1;
     }
     Ok(removed)
 }

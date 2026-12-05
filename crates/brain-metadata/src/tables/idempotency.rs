@@ -187,27 +187,18 @@ pub fn prune_expired(
     now_unix_nanos: u64,
     ttl_nanos: u64,
 ) -> Result<u64, redb::StorageError> {
-    use redb::ReadableTable;
-
-    let mut victims: Vec<[u8; 16]> = Vec::new();
-    for entry in table.iter()? {
-        let (key, value) = entry?;
-        if value.value().is_expired(now_unix_nanos, ttl_nanos) {
-            victims.push(key.value());
-        }
+    let mut removed = 0u64;
+    for entry in table.extract_if(.., |_, value| value.is_expired(now_unix_nanos, ttl_nanos))? {
+        entry?;
+        removed += 1;
     }
-
-    let count = victims.len() as u64;
-    for key in &victims {
-        table.remove(key)?;
-    }
-    Ok(count)
+    Ok(removed)
 }
 
-/// Like [`prune_expired`] but stops after collecting `max` expired
-/// keys for deletion. Returns `(deleted_count, scanned_to_end)` where
-/// `scanned_to_end` is `true` iff the iterator completed without
-/// hitting the `max` cap.
+/// Like [`prune_expired`] but removes at most `max` expired rows.
+/// Returns `(deleted_count, scanned_to_end)` where `scanned_to_end` is
+/// `true` iff the scan reached the end of the table without hitting the
+/// `max` cap.
 ///
 /// The idempotency-cleanup worker uses this to bound work per
 /// transaction to its configured `batch_size` (10 000 by default),
@@ -219,30 +210,27 @@ pub fn prune_expired_bounded(
     ttl_nanos: u64,
     max: usize,
 ) -> Result<(u64, bool), redb::StorageError> {
-    use redb::ReadableTable;
-
     if max == 0 {
         return Ok((0, false));
     }
 
-    let mut victims: Vec<[u8; 16]> = Vec::with_capacity(max.min(1024));
-    let mut scanned_to_end = true;
-    for entry in table.iter()? {
-        let (key, value) = entry?;
-        if value.value().is_expired(now_unix_nanos, ttl_nanos) {
-            victims.push(key.value());
-            if victims.len() >= max {
-                scanned_to_end = false;
-                break;
+    let mut removed = 0usize;
+    {
+        let mut expired =
+            table.extract_if(.., |_, value| value.is_expired(now_unix_nanos, ttl_nanos))?;
+        // Only the rows read from the iterator are removed, so stopping at
+        // `max` leaves the rest of the backlog for the next pass.
+        while removed < max {
+            match expired.next() {
+                Some(entry) => {
+                    entry?;
+                    removed += 1;
+                }
+                None => break,
             }
         }
     }
-
-    let count = victims.len() as u64;
-    for key in &victims {
-        table.remove(key)?;
-    }
-    Ok((count, scanned_to_end))
+    Ok((removed as u64, removed < max))
 }
 
 // ---------------------------------------------------------------------------

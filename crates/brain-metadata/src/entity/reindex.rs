@@ -54,7 +54,7 @@ use super::ops::{
 };
 use crate::db::MetadataDb;
 use crate::tables::entity::{
-    flags, AliasTagKey, ByNameTagKey, EntityMetadata, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE,
+    flags, ByNameTagKey, EntityMetadata, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE,
     ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
 };
 use crate::tables::entity_mention::{
@@ -363,16 +363,8 @@ fn drop_tags_of(wtxn: &WriteTransaction, row: &EntityMetadata) -> Result<(), Ent
         [0xFFu8; 32],
         [0xFFu8; 16],
     );
-    let mut victims: Vec<AliasTagKey> = Vec::new();
-    for entry in t.range(lo..=hi)? {
-        let (k, _) = entry?;
-        let key = k.value();
-        if key.4 == row.entity_id_bytes {
-            victims.push(key);
-        }
-    }
-    for v in victims {
-        t.remove(&v)?;
+    for entry in t.extract_if(lo..=hi, |key, _| key.4 == row.entity_id_bytes)? {
+        entry?;
     }
     Ok(())
 }
