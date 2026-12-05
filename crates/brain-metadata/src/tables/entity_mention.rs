@@ -1340,11 +1340,13 @@ pub struct MentionPayload {
     pub spelling: String,
     attribute_intent: AttributeIntent,
     attribute_recorded_at: Option<u64>,
+    last_seen_at: Option<u64>,
 }
 
 impl MentionPayload {
     const SET_MARK: u32 = 1 << 31;
     const CARRIED_MARK: u32 = 1 << 30;
+    const LAST_SEEN_MARK: u32 = 1 << 29;
 
     #[must_use]
     pub fn named(spelling: impl Into<String>) -> Self {
@@ -1357,6 +1359,7 @@ impl MentionPayload {
             spelling: spelling.into(),
             attribute_intent,
             attribute_recorded_at: None,
+            last_seen_at: None,
         }
     }
 
@@ -1377,24 +1380,38 @@ impl MentionPayload {
             spelling: spelling.to_owned(),
             attribute_intent: AttributeIntent::Set(attributes),
             attribute_recorded_at: Some(recorded_at),
+            last_seen_at: None,
         }
+    }
+
+    /// Store the latest sighting when it differs from the row's first sighting.
+    #[must_use]
+    pub fn with_last_seen_at(mut self, row_recorded_at: u64, last_seen_at: u64) -> Self {
+        self.last_seen_at = (last_seen_at != row_recorded_at).then_some(last_seen_at);
+        self
+    }
+
+    /// The latest sighting, using the row time for payloads without a separate time.
+    #[must_use]
+    pub fn last_seen_at(&self, row_recorded_at: u64) -> u64 {
+        self.last_seen_at.unwrap_or(row_recorded_at)
     }
 
     /// Return the spelling and any attribute write with its own record time.
     #[must_use]
     pub fn into_parts(self, mention_recorded_at: u64) -> (String, Option<(u64, Vec<u8>)>) {
+        let last_seen_at = self.last_seen_at(mention_recorded_at);
         let attributes = match self.attribute_intent {
-            AttributeIntent::Set(bytes) => Some((
-                self.attribute_recorded_at.unwrap_or(mention_recorded_at),
-                bytes,
-            )),
+            AttributeIntent::Set(bytes) => {
+                Some((self.attribute_recorded_at.unwrap_or(last_seen_at), bytes))
+            }
             AttributeIntent::Unchanged => None,
         };
         (self.spelling, attributes)
     }
 
-    /// Encode the marked spelling length, spelling, optional carried timestamp,
-    /// and attribute bytes.
+    /// Encode the marked spelling length, spelling, optional last-seen timestamp,
+    /// optional carried attribute timestamp, and attribute bytes, in that order.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let (mark, attributes) = match &self.attribute_intent {
@@ -1408,13 +1425,22 @@ impl MentionPayload {
             0
         };
         let timestamp_len = if timestamp.is_some() { 8 } else { 0 };
-        let capacity = 4 + self.spelling.len() + timestamp_len + attributes.len();
-        let mut out = Vec::with_capacity(capacity);
+        let (last_seen_mark, last_seen_len) = if self.last_seen_at.is_some() {
+            (Self::LAST_SEEN_MARK, 8)
+        } else {
+            (0, 0)
+        };
         let n = u32::try_from(self.spelling.len())
             .unwrap_or(u32::MAX)
-            .min(Self::CARRIED_MARK - 1);
-        out.extend_from_slice(&(n | mark | carried).to_be_bytes());
-        out.extend_from_slice(self.spelling.as_bytes());
+            .min(Self::LAST_SEEN_MARK - 1);
+        let n = self.spelling.floor_char_boundary(n as usize);
+        let capacity = 4 + n + last_seen_len + timestamp_len + attributes.len();
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(&(n as u32 | mark | carried | last_seen_mark).to_be_bytes());
+        out.extend_from_slice(&self.spelling.as_bytes()[..n]);
+        if let Some(last_seen_at) = self.last_seen_at {
+            out.extend_from_slice(&last_seen_at.to_be_bytes());
+        }
         if let Some(timestamp) = timestamp {
             out.extend_from_slice(&timestamp);
         }
@@ -1426,7 +1452,7 @@ impl MentionPayload {
     ///
     /// # Errors
     /// [`MentionKeyError::Unreadable`] if the length, spelling or
-    /// carried attribute timestamp is invalid.
+    /// either marked timestamp is invalid.
     pub fn decode(bytes: &[u8]) -> Result<Self, MentionKeyError> {
         let (header, bytes) = bytes
             .split_first_chunk()
@@ -1434,16 +1460,26 @@ impl MentionPayload {
         let header = u32::from_be_bytes(*header);
         let is_set = header & Self::SET_MARK != 0;
         let is_carried = is_set && header & Self::CARRIED_MARK != 0;
+        let has_last_seen = header & Self::LAST_SEEN_MARK != 0;
+        let length = header & !Self::LAST_SEEN_MARK;
         let n = if is_set {
-            header & !(Self::SET_MARK | Self::CARRIED_MARK)
+            length & !(Self::SET_MARK | Self::CARRIED_MARK)
         } else {
-            header
+            length
         };
         let (spelling, bytes) = bytes
             .split_at_checked(n as usize)
             .ok_or(MentionKeyError::Unreadable)?;
         let spelling =
             String::from_utf8(spelling.to_vec()).map_err(|_| MentionKeyError::Unreadable)?;
+        let (last_seen_at, bytes) = if has_last_seen {
+            let (timestamp, rest) = bytes
+                .split_first_chunk()
+                .ok_or(MentionKeyError::Unreadable)?;
+            (Some(u64::from_be_bytes(*timestamp)), rest)
+        } else {
+            (None, bytes)
+        };
         let (attribute_recorded_at, attributes) = if is_carried {
             let (timestamp, attributes) = bytes
                 .split_first_chunk()
@@ -1461,6 +1497,7 @@ impl MentionPayload {
             spelling,
             attribute_intent,
             attribute_recorded_at,
+            last_seen_at,
         })
     }
 }
@@ -1719,6 +1756,53 @@ mod tests {
         assert_eq!(MentionPayload::decode(&empty.encode()).unwrap(), empty);
         assert_eq!(
             MentionPayload::decode(&[0u8; 2]),
+            Err(MentionKeyError::Unreadable)
+        );
+    }
+
+    #[test]
+    fn payload_round_trips_last_seen_for_each_attribute_intent() {
+        for (payload, expected) in [
+            (
+                MentionPayload::new("Alice", AttributeIntent::Set(vec![1])),
+                Some((30, vec![1])),
+            ),
+            (
+                MentionPayload::with_carried_attributes("Alice", 20, vec![2]),
+                Some((20, vec![2])),
+            ),
+            (MentionPayload::named("Alice"), None),
+        ] {
+            assert_eq!(payload.clone().with_last_seen_at(10, 10), payload);
+            let original = MentionPayload::decode(&payload.encode()).unwrap();
+            assert_eq!(original, payload);
+            assert_eq!(original.last_seen_at(10), 10);
+
+            let marked = payload.with_last_seen_at(10, 30);
+            let decoded = MentionPayload::decode(&marked.encode()).unwrap();
+            assert_eq!(decoded, marked);
+            assert_eq!(decoded.last_seen_at(10), 30);
+            assert_eq!(decoded.into_parts(10), ("Alice".to_owned(), expected));
+        }
+    }
+
+    #[test]
+    fn payload_without_last_seen_mark_uses_row_time() {
+        for (bytes, expected) in [
+            (&b"\x00\x00\x00\x01A"[..], None),
+            (&b"\x00\x00\x00\x01A\x01"[..], Some((10, vec![1]))),
+            (&b"\x80\x00\x00\x01A"[..], Some((10, Vec::new()))),
+            (
+                &b"\xc0\x00\x00\x01A\x00\x00\x00\x00\x00\x00\x00\x05\x01"[..],
+                Some((5, vec![1])),
+            ),
+        ] {
+            let payload = MentionPayload::decode(bytes).unwrap();
+            assert_eq!(payload.last_seen_at(10), 10);
+            assert_eq!(payload.into_parts(10), ("A".to_owned(), expected));
+        }
+        assert_eq!(
+            MentionPayload::decode(b"\x20\x00\x00\x01A"),
             Err(MentionKeyError::Unreadable)
         );
     }

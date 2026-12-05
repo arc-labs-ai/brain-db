@@ -292,8 +292,14 @@ impl MentionWrite {
 /// tenant's name for the entity, and no subject on an ordinary mention
 /// puts an end user's own spelling beyond the reach of their erasure.
 ///
-/// Each subject retains its latest mention of each normalized spelling.
-/// Equal timestamps keep the incoming payload and provenance.
+/// Each subject has one row per normalized spelling. The row keeps the
+/// first-seen time and the spelling as first recorded. A mention at or after
+/// the row's latest sighting supplies the memory, session and attribute
+/// intent and sets the latest sighting to its time. The incoming mention wins
+/// ties. An older mention can only replace the attributes, and only if it
+/// carries a Set newer than the row's attribute time. If the replacement key
+/// belongs to another spelling, the row keeps its own memory and session and
+/// continues citing its own memory.
 ///
 /// # Errors
 /// [`EntityOpError::NotFound`] if the entity has no row;
@@ -335,7 +341,10 @@ fn record_mention(
         .to_bytes();
     let mut replaced: Vec<MentionKey> = Vec::new();
     let mut count = 0;
-    let mut carried_attributes = None;
+    let mut first = None;
+    let mut newest = None;
+    let mut latest_attributes = None;
+    let incoming_at = mention.recorded_at_unix_nanos;
     {
         let table = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
         let (lo, hi) = mentions_of_entity_bounds(entity_id);
@@ -350,26 +359,28 @@ fn record_mention(
             let aad = MentionAad::of_row(scope, &existing);
             let plain = keys.open_mention(existing.subject(), &aad, &existing.sealed)?;
             let payload = MentionPayload::decode(&plain)?;
-            if normalize_name(&payload.spelling) == normalized {
-                if existing.recorded_at_unix_nanos > mention.recorded_at_unix_nanos {
-                    return Ok(());
-                }
-                if matches!(
-                    mention.payload.attribute_intent(),
-                    AttributeIntent::Unchanged
-                ) {
-                    let (_, attributes) = payload.into_parts(existing.recorded_at_unix_nanos);
-                    if let Some((at, attributes)) = attributes {
-                        if carried_attributes
-                            .as_ref()
-                            .is_none_or(|(current, _)| at >= *current)
-                        {
-                            carried_attributes = Some((at, attributes));
-                        }
-                    }
-                }
-                replaced.push(key);
+            if normalize_name(payload.spelling()) != normalized {
+                continue;
             }
+            let last_seen_at = payload.last_seen_at(existing.recorded_at_unix_nanos);
+            let (spelling, attributes) = payload.into_parts(existing.recorded_at_unix_nanos);
+            if let Some((at, bytes)) = attributes.filter(|(at, _)| {
+                latest_attributes
+                    .as_ref()
+                    .is_none_or(|(current, _)| at >= current)
+            }) {
+                latest_attributes = Some((at, bytes));
+            }
+            if first.is_none() {
+                first = Some((key, spelling.clone(), existing.session_id, existing.flags));
+            }
+            if newest
+                .as_ref()
+                .is_none_or(|(current, _, _)| last_seen_at >= *current)
+            {
+                newest = Some((last_seen_at, existing, spelling));
+            }
+            replaced.push(key);
         }
     }
     if replaced.is_empty() && count >= MAX_ENTITY_MENTIONS {
@@ -379,29 +390,66 @@ fn record_mention(
         });
     }
 
-    let aad = MentionAad::new(
-        scope,
-        entity_id,
-        mention.subject,
-        mention.memory_id,
-        mention.recorded_at_unix_nanos,
-    );
-    let encoded = match carried_attributes {
-        Some((at, attributes)) => {
-            MentionPayload::with_carried_attributes(mention.payload.spelling(), at, attributes)
-                .encode()
+    if let Some((last_seen_at, existing, spelling)) =
+        newest.filter(|(last_seen_at, _, _)| incoming_at < *last_seen_at)
+    {
+        let AttributeIntent::Set(attributes) = mention.payload.attribute_intent() else {
+            return Ok(());
+        };
+        if latest_attributes.is_some_and(|(current, _)| incoming_at <= current) {
+            return Ok(());
         }
-        None => mention.payload.encode(),
+        let encoded =
+            MentionPayload::with_carried_attributes(&spelling, incoming_at, attributes.clone())
+                .with_last_seen_at(existing.recorded_at_unix_nanos, last_seen_at)
+                .encode();
+        let aad = MentionAad::of_row(scope, &existing);
+        let sealed = keys.seal_mention(existing.subject(), &aad, &encoded)?;
+        let existing = EntityMentionRow { sealed, ..existing };
+        let mut table = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+        table.insert(&existing.key(), &existing)?;
+        return Ok(());
+    }
+
+    let mut recorded_at = incoming_at;
+    let mut memory_id = mention.memory_id;
+    let mut session_id = mention.session.raw();
+    let mut flags = 0;
+    let encoded = if let Some((first_key, spelling, first_session_id, first_flags)) = first {
+        recorded_at = first_key.1;
+        let replacement_key = (
+            entity_id.to_bytes(),
+            recorded_at,
+            subject_bytes,
+            memory_id.to_be_bytes(),
+        );
+        let table = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+        if !replaced.contains(&replacement_key) && table.get(&replacement_key)?.is_some() {
+            // Both spellings retain their own keys and provenance.
+            memory_id = MemoryId::from_be_bytes(first_key.3);
+            session_id = first_session_id;
+            flags = first_flags;
+        }
+        let payload = match (mention.payload.attribute_intent(), latest_attributes) {
+            (AttributeIntent::Unchanged, Some((at, attributes))) => {
+                MentionPayload::with_carried_attributes(&spelling, at, attributes)
+            }
+            (intent, _) => MentionPayload::new(spelling, intent.clone()),
+        };
+        payload.with_last_seen_at(recorded_at, incoming_at).encode()
+    } else {
+        mention.payload.encode()
     };
+    let aad = MentionAad::new(scope, entity_id, mention.subject, memory_id, recorded_at);
     let sealed = keys.seal_mention(mention.subject, &aad, &encoded)?;
     let m = EntityMentionRow {
         entity_id_bytes: entity_id.to_bytes(),
         subject_bytes,
-        session_id: mention.session.raw(),
-        memory_id_bytes: mention.memory_id.to_be_bytes(),
-        recorded_at_unix_nanos: mention.recorded_at_unix_nanos,
+        session_id,
+        memory_id_bytes: memory_id.to_be_bytes(),
+        recorded_at_unix_nanos: recorded_at,
         sealed,
-        flags: 0,
+        flags,
     };
 
     index_spelling(wtxn, keys, row, &mention.payload.spelling)?;
@@ -597,6 +645,7 @@ impl MentionResidency {
 /// name. Every other distinct spelling becomes an alias. The latest readable
 /// attribute write supplies the attributes, including an explicit clear.
 /// At equal attribute timestamps, the later mention in iteration order wins.
+/// The last recorded time is the latest sighting across readable mentions.
 ///
 /// Returns `None` when no mention is readable: the entity is **unnamed**.
 pub fn rendered_name_from(
@@ -619,6 +668,7 @@ pub fn rendered_name_from(
         let Ok(payload) = MentionPayload::decode(&plain) else {
             continue;
         };
+        let last_seen_at = payload.last_seen_at(m.recorded_at_unix_nanos);
         let (spelling, attributes) = payload.into_parts(m.recorded_at_unix_nanos);
         if let Some((at, attributes)) = attributes {
             if latest_attributes
@@ -638,12 +688,12 @@ pub fn rendered_name_from(
                     attributes: Vec::new(),
                     mention_count: 1,
                     first_recorded_at_unix_nanos: m.recorded_at_unix_nanos,
-                    last_recorded_at_unix_nanos: m.recorded_at_unix_nanos,
+                    last_recorded_at_unix_nanos: last_seen_at,
                 });
             }
             Some(n) => {
                 n.mention_count = n.mention_count.saturating_add(1);
-                n.last_recorded_at_unix_nanos = m.recorded_at_unix_nanos;
+                n.last_recorded_at_unix_nanos = n.last_recorded_at_unix_nanos.max(last_seen_at);
                 if seen_norm.insert(norm) {
                     n.aliases.push(spelling);
                 }

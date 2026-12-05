@@ -180,7 +180,7 @@ async fn entity_create_get_update_rename_lifecycle() {
     )
     .await;
     assert_eq!(get_opcode, Opcode::EntityGetResp.as_u16());
-    match body {
+    let created_at = match body {
         ResponseBody::EntityGet(r) => {
             assert_eq!(r.entity.entity_id, entity_id);
             assert_eq!(r.entity.canonical_name.as_deref(), Some("Alice"));
@@ -188,9 +188,10 @@ async fn entity_create_get_update_rename_lifecycle() {
             assert_eq!(r.entity.entity_type_id, PERSON_TYPE_ID);
             assert!(r.entity.aliases.is_empty());
             assert_eq!(r.entity.embedding_version, 0);
+            r.entity.created_at_unix_nanos.expect("created time")
         }
         other => panic!("expected EntityGetResp, got {other:?}"),
-    }
+    };
 
     // UPDATE records ONE more mention, spelled as the request spells it.
     // An alias list alongside it is refused rather than dropped: a spelling
@@ -238,7 +239,7 @@ async fn entity_create_get_update_rename_lifecycle() {
     )
     .await;
     assert_eq!(update_opcode, Opcode::EntityUpdateResp.as_u16());
-    match body {
+    let alias_at = match body {
         ResponseBody::EntityUpdate(r) => {
             assert_eq!(
                 r.entity.canonical_name.as_deref(),
@@ -248,14 +249,47 @@ async fn entity_create_get_update_rename_lifecycle() {
             assert_eq!(r.entity.aliases, vec!["A.".to_string()]);
             // The canonical name did not move, so nothing to re-embed.
             assert_eq!(r.entity.embedding_version, 0);
+            r.entity.updated_at_unix_nanos.expect("alias time")
         }
         other => panic!("expected EntityUpdateResp, got {other:?}"),
-    }
+    };
+
+    let (opcode, body) = round_trip(
+        &mut client,
+        9,
+        RequestBody::EntityUpdate(EntityUpdateRequest {
+            entity_id,
+            canonical_name: "ALICE".into(),
+            aliases: vec![],
+            attributes_blob: Vec::new(),
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::EntityUpdateResp.as_u16(), "{body:?}");
+    let (_, body) = round_trip(
+        &mut client,
+        11,
+        RequestBody::EntityGet(EntityGetRequest {
+            entity_id,
+            act_as: None,
+        }),
+    )
+    .await;
+    let ResponseBody::EntityGet(read) = body else {
+        panic!("expected EntityGetResp after a repeated spelling, got {body:?}");
+    };
+    assert_eq!(read.entity.canonical_name.as_deref(), Some("Alice"));
+    assert_eq!(read.entity.aliases, ["A."]);
+    assert_eq!(read.entity.created_at_unix_nanos, Some(created_at));
+    assert!(read.entity.updated_at_unix_nanos.expect("updated time") > alias_at);
+    assert_eq!(read.entity.mention_count, 2);
 
     // RENAME (move_to_alias=true)
     let (rename_opcode, body) = round_trip(
         &mut client,
-        9,
+        13,
         RequestBody::EntityRename(EntityRenameRequest {
             entity_id,
             new_canonical_name: "Alice Cooper".into(),
@@ -299,7 +333,7 @@ async fn entity_create_get_update_rename_lifecycle() {
     // GET again to confirm post-rename persistence.
     let (_, body) = round_trip(
         &mut client,
-        11,
+        15,
         RequestBody::EntityGet(EntityGetRequest {
             entity_id,
             act_as: None,
