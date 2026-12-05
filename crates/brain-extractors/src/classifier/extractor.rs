@@ -1,6 +1,8 @@
 //! ClassifierExtractor — `Extractor` impl for the GLiNER classifier tier.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use brain_core::ExtractorId;
@@ -8,10 +10,13 @@ use brain_core::{ExtractorKind, Memory};
 use brain_protocol::schema::ExtractorTarget;
 
 use super::gliner_label;
-use super::model::{ClassifiedSpan, ClassifierModel};
+use super::model::{
+    ClassifiedSpan, ClassifierModel, ClassifyBudget, ClassifyCompletion, ClassifyOutcome,
+};
 use super::offload::ClassifierOffload;
 use crate::framework::extractor::{
-    ExtractionContext, ExtractionFuture, ExtractionResult, ExtractionStatus, Extractor,
+    BatchRowOutcome, ExtractionContext, ExtractionFuture, ExtractionResult, ExtractionStatus,
+    Extractor,
 };
 use crate::framework::item::{EntityMention, ExtractedItem};
 
@@ -251,6 +256,157 @@ impl ClassifierExtractor {
             _ => None,
         }
     }
+
+    async fn run_batch_core(
+        &self,
+        ctx: &ExtractionContext<'_>,
+        mems: &[Memory],
+        budget: Option<&ClassifyBudget>,
+    ) -> Vec<BatchRowOutcome> {
+        let split_outcome = |outcome: ClassifyOutcome| {
+            let finished = (outcome.completion() == ClassifyCompletion::Partial).then(|| {
+                (0..outcome.spans().len())
+                    .map(|i| outcome.is_finished(i))
+                    .collect::<Vec<_>>()
+            });
+            (outcome.into_spans(), finished)
+        };
+
+        let at = ctx.now_unix_nanos;
+        if mems.is_empty() {
+            return Vec::new();
+        }
+
+        // No model / no labels: every row gets the same skipped
+        // result, no model work.
+        let Some(model) = self.model.as_ref() else {
+            let reason = self
+                .degraded_reason
+                .as_deref()
+                .unwrap_or("classifier model not loaded");
+            return mems
+                .iter()
+                .map(|_| ExtractionResult::skipped(ExtractionStatus::SkippedDisabled, reason, at))
+                .map(BatchRowOutcome::Finished)
+                .collect();
+        };
+        let labels = self.effective_labels(ctx);
+        if labels.is_empty() {
+            return mems
+                .iter()
+                .map(|_| {
+                    ExtractionResult::skipped(
+                        ExtractionStatus::SkippedDisabled,
+                        "no entity-type labels declared by the active schema",
+                        at,
+                    )
+                })
+                .map(BatchRowOutcome::Finished)
+                .collect();
+        }
+
+        let (label_owned, qname_by_label) = self.resolve_labels(labels);
+
+        let pass_width = pass_width(brain_core::bounds::active());
+
+        let mut out = Vec::with_capacity(mems.len());
+        for pass in mems.chunks(pass_width) {
+            if budget.is_some_and(ClassifyBudget::is_spent) {
+                out.resize_with(mems.len(), || BatchRowOutcome::Deferred);
+                break;
+            }
+
+            let texts: Vec<String> = pass
+                .iter()
+                .map(|m| m.text.as_deref().unwrap_or("").to_string())
+                .collect();
+
+            // The forward pass is uninterruptible CPU work — 3.82 s per
+            // micro-batch, 97% of an extraction cycle — and this tier is
+            // driven from a worker that shares its shard's reactor thread
+            // with every request that shard serves. Run on that thread it
+            // stalls all of them: against a 1.80 ms median, two writes in a
+            // ten-second window took 3.93 s and 3.86 s, one per one-second
+            // tick. An offloader moves the pass to a thread the reactor does
+            // not wait on. With none attached — a test, a benchmark, an
+            // offline tool, none of which has a reactor to protect — the pass
+            // runs here, as the single-input path does.
+            let outcome = match &self.offload {
+                Some(offload) => match budget {
+                    Some(budget) => offload
+                        .predict_batch_within(
+                            Arc::clone(model),
+                            texts,
+                            label_owned.clone(),
+                            budget.clone(),
+                        )
+                        .await
+                        .map(split_outcome),
+                    None => offload
+                        .predict_batch(Arc::clone(model), texts, label_owned.clone())
+                        .await
+                        .map(|spans| (spans, None)),
+                },
+                None => {
+                    let label_refs: Vec<&str> = label_owned.iter().map(String::as_str).collect();
+                    let batch_inputs: Vec<(&str, &[&str])> = texts
+                        .iter()
+                        .map(|t| (t.as_str(), label_refs.as_slice()))
+                        .collect();
+                    match budget {
+                        Some(budget) => model
+                            .predict_batch_within(&batch_inputs, budget)
+                            .map(split_outcome),
+                        None => model
+                            .predict_batch(&batch_inputs)
+                            .map(|spans| (spans, None)),
+                    }
+                }
+            };
+
+            // A failed pass fails only the memories that were inside it.
+            let (batched, finished) = match outcome {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "brain_extractors::classifier",
+                        error = %e,
+                        batch_size = pass.len(),
+                        "gliner predict_batch failed"
+                    );
+                    let msg = e.to_string();
+                    out.extend(pass.iter().map(|_| {
+                        BatchRowOutcome::Finished(ExtractionResult::failure(msg.clone(), at, at))
+                    }));
+                    continue;
+                }
+            };
+
+            debug_assert_eq!(batched.len(), pass.len());
+            for (index, spans) in batched.into_iter().enumerate() {
+                if finished.as_ref().is_some_and(|rows| !rows[index]) {
+                    out.push(BatchRowOutcome::Deferred);
+                    continue;
+                }
+
+                for s in &spans {
+                    tracing::debug!(
+                        target: "brain_extractors::classifier",
+                        label = %s.label,
+                        score = s.confidence,
+                        threshold = self.confidence_threshold,
+                        accepted = s.confidence >= self.confidence_threshold,
+                        "gliner span"
+                    );
+                }
+                let items = self.project_spans(spans, &qname_by_label);
+                out.push(BatchRowOutcome::Finished(ExtractionResult::success(
+                    items, at, at,
+                )));
+            }
+        }
+        out
+    }
 }
 
 /// True for spans that name no real referent and must not become
@@ -394,118 +550,32 @@ impl Extractor for ClassifierExtractor {
     fn run_batch<'a>(
         &'a self,
         ctx: &'a ExtractionContext<'a>,
-        mems: &'a [brain_core::Memory],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<ExtractionResult>> + Send + 'a>>
-    {
+        mems: &'a [Memory],
+    ) -> Pin<Box<dyn Future<Output = Vec<ExtractionResult>> + Send + 'a>> {
         Box::pin(async move {
-            let at = ctx.now_unix_nanos;
-            if mems.is_empty() {
-                return Vec::new();
-            }
-
-            // No model / no labels: every row gets the same skipped
-            // result, no model work.
-            let Some(model) = self.model.as_ref() else {
-                let reason = self
-                    .degraded_reason
-                    .as_deref()
-                    .unwrap_or("classifier model not loaded");
-                return mems
-                    .iter()
-                    .map(|_| {
-                        ExtractionResult::skipped(ExtractionStatus::SkippedDisabled, reason, at)
-                    })
-                    .collect();
-            };
-            let labels = self.effective_labels(ctx);
-            if labels.is_empty() {
-                return mems
-                    .iter()
-                    .map(|_| {
-                        ExtractionResult::skipped(
-                            ExtractionStatus::SkippedDisabled,
-                            "no entity-type labels declared by the active schema",
-                            at,
-                        )
-                    })
-                    .collect();
-            }
-
-            let (label_owned, qname_by_label) = self.resolve_labels(labels);
-
-            let pass_width = pass_width(brain_core::bounds::active());
-
-            let mut out = Vec::with_capacity(mems.len());
-            for pass in mems.chunks(pass_width) {
-                let texts: Vec<String> = pass
-                    .iter()
-                    .map(|m| m.text.as_deref().unwrap_or("").to_string())
-                    .collect();
-
-                // The forward pass is uninterruptible CPU work — 3.82 s per
-                // micro-batch, 97% of an extraction cycle — and this tier is
-                // driven from a worker that shares its shard's reactor thread
-                // with every request that shard serves. Run on that thread it
-                // stalls all of them: against a 1.80 ms median, two writes in a
-                // ten-second window took 3.93 s and 3.86 s, one per one-second
-                // tick. An offloader moves the pass to a thread the reactor does
-                // not wait on. With none attached — a test, a benchmark, an
-                // offline tool, none of which has a reactor to protect — the pass
-                // runs here, as the single-input path does.
-                let outcome = match &self.offload {
-                    Some(offload) => {
-                        offload
-                            .predict_batch(Arc::clone(model), texts, label_owned.clone())
-                            .await
-                    }
-                    None => {
-                        let label_refs: Vec<&str> =
-                            label_owned.iter().map(String::as_str).collect();
-                        let batch_inputs: Vec<(&str, &[&str])> = texts
-                            .iter()
-                            .map(|t| (t.as_str(), label_refs.as_slice()))
-                            .collect();
-                        model.predict_batch(&batch_inputs)
-                    }
-                };
-
-                // A failed pass fails only the memories that were inside it.
-                let batched = match outcome {
-                    Ok(b) => b,
-                    Err(e) => {
-                        tracing::error!(
-                            target: "brain_extractors::classifier",
-                            error = %e,
-                            batch_size = pass.len(),
-                            "gliner predict_batch failed"
-                        );
-                        let msg = e.to_string();
-                        out.extend(
-                            pass.iter()
-                                .map(|_| ExtractionResult::failure(msg.clone(), at, at)),
-                        );
-                        continue;
-                    }
-                };
-
-                debug_assert_eq!(batched.len(), pass.len());
-                for spans in batched {
-                    for s in &spans {
-                        tracing::debug!(
-                            target: "brain_extractors::classifier",
-                            label = %s.label,
-                            score = s.confidence,
-                            threshold = self.confidence_threshold,
-                            accepted = s.confidence >= self.confidence_threshold,
-                            "gliner span"
-                        );
-                    }
-                    let items = self.project_spans(spans, &qname_by_label);
-                    out.push(ExtractionResult::success(items, at, at));
-                }
-            }
-            out
+            self.run_batch_core(ctx, mems, None)
+                .await
+                .into_iter()
+                .map(|row| match row {
+                    BatchRowOutcome::Finished(result) => result,
+                    // A batch without a budget cannot defer.
+                    BatchRowOutcome::Deferred => ExtractionResult::failure(
+                        "classifier budget spent before this memory was classified",
+                        ctx.now_unix_nanos,
+                        ctx.now_unix_nanos,
+                    ),
+                })
+                .collect()
         })
+    }
+
+    fn run_batch_within<'a>(
+        &'a self,
+        ctx: &'a ExtractionContext<'a>,
+        mems: &'a [Memory],
+        budget: &'a ClassifyBudget,
+    ) -> Pin<Box<dyn Future<Output = Vec<BatchRowOutcome>> + Send + 'a>> {
+        Box::pin(self.run_batch_core(ctx, mems, Some(budget)))
     }
 }
 
@@ -614,6 +684,183 @@ mod conjunction_tests {
         for (split, range) in out.iter().zip([9..16, 18..21, 27..34]) {
             assert_eq!(split.start..split.end, range);
             assert_eq!(source.get(range), Some(split.text.as_str()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use brain_core::{MemoryId, MemoryKind, Salience, SessionId, SpaceId};
+    use futures_lite::future::block_on;
+
+    use super::*;
+    use crate::classifier::offload::{ClassifiedBatchFuture, ClassifiedOutcomeFuture};
+    use crate::framework::extractor::ExtractorError;
+    use crate::framework::registry::ExtractorRegistry;
+
+    struct OffloadedModel;
+
+    impl ClassifierModel for OffloadedModel {
+        fn predict(&self, _: &str, _: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
+            panic!("the batch must use the offload port");
+        }
+
+        fn version(&self) -> &str {
+            "test"
+        }
+    }
+
+    #[derive(Default)]
+    struct TestOffload {
+        calls: AtomicUsize,
+    }
+
+    fn spans(text: String) -> Vec<ClassifiedSpan> {
+        vec![ClassifiedSpan {
+            label: "Person".into(),
+            char_start: 0,
+            char_end: text.len(),
+            text,
+            confidence: 0.97,
+        }]
+    }
+
+    impl ClassifierOffload for TestOffload {
+        fn predict_batch(
+            &self,
+            _: Arc<dyn ClassifierModel>,
+            texts: Vec<String>,
+            _: Vec<String>,
+        ) -> ClassifiedBatchFuture {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move { Ok(texts.into_iter().map(spans).collect()) })
+        }
+
+        fn predict_batch_within(
+            &self,
+            _: Arc<dyn ClassifierModel>,
+            texts: Vec<String>,
+            _: Vec<String>,
+            _: ClassifyBudget,
+        ) -> ClassifiedOutcomeFuture {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                Ok(ClassifyOutcome::from_rows(
+                    texts.into_iter().map(|text| {
+                        let finished = text != "Carol";
+                        (spans(text), finished)
+                    }),
+                    0,
+                ))
+            })
+        }
+    }
+
+    fn extractor(offload: Arc<TestOffload>) -> ClassifierExtractor {
+        ClassifierExtractor::new(
+            ExtractorId::from(1),
+            "brain:gliner".into(),
+            ExtractorTarget::Entity {
+                entity_type: "brain:Person".into(),
+            },
+            1,
+            0.5,
+            Arc::new(OffloadedModel),
+            Arc::new(vec!["brain:Person".into()]),
+        )
+        .with_offload(Some(offload))
+    }
+
+    fn context(registry: &ExtractorRegistry) -> ExtractionContext<'_> {
+        ExtractionContext {
+            memory_namespaces: None,
+            declared_entity_types: None,
+            candidate_predicates: None,
+            declared_kinds: None,
+            entity_type_labels: None,
+            llm_cache: None,
+            schema_version: 1,
+            now_unix_nanos: 0,
+            registry,
+            prior_tier_items: None,
+            extractor_context: None,
+        }
+    }
+
+    fn memories() -> [Memory; 3] {
+        let space = SpaceId::new();
+        ["Alice", "Bob", "Carol"].map(|name| Memory {
+            id: MemoryId::pack(0, 1, 0),
+            space,
+            session_id: SessionId(0),
+            kind: MemoryKind::Episodic,
+            salience: Salience::default(),
+            text: Some(name.into()),
+            created_at_unix_ms: 0,
+            last_accessed_at_unix_ms: 0,
+            occurred_at_unix_nanos: None,
+        })
+    }
+
+    fn budget(cancelled: bool) -> ClassifyBudget {
+        ClassifyBudget::new(
+            Instant::now() + Duration::from_secs(60),
+            Arc::new(AtomicBool::new(cancelled)),
+        )
+    }
+
+    fn assert_success(result: &ExtractionResult, text: &str) {
+        assert_eq!(result.status, ExtractionStatus::Success);
+        assert!(matches!(
+            result.items.as_slice(),
+            [ExtractedItem::EntityMention(mention)]
+                if mention.entity_type_qname == "brain:Person" && mention.text == text
+        ));
+    }
+
+    #[test]
+    fn budget_spent_mid_batch_defers_unfinished_rows() {
+        let ext = extractor(Arc::new(TestOffload::default()));
+        let registry = ExtractorRegistry::new();
+        let rows = block_on(ext.run_batch_within(&context(&registry), &memories(), &budget(false)));
+        let [BatchRowOutcome::Finished(alice), BatchRowOutcome::Finished(bob), BatchRowOutcome::Deferred] =
+            rows.as_slice()
+        else {
+            panic!("expected two finished rows followed by one deferred row");
+        };
+        assert_success(alice, "Alice");
+        assert_success(bob, "Bob");
+    }
+
+    #[test]
+    fn no_budget_batch_is_unchanged() {
+        let ext = extractor(Arc::new(TestOffload::default()));
+        let registry = ExtractorRegistry::new();
+        let rows = block_on(ext.run_batch(&context(&registry), &memories()));
+        assert_eq!(rows.len(), 3);
+        for (row, name) in rows.iter().zip(["Alice", "Bob", "Carol"]) {
+            assert_success(row, name);
+        }
+    }
+
+    #[test]
+    fn spent_budget_defers_without_calling_model() {
+        let offload = Arc::new(TestOffload::default());
+        let ext = extractor(offload.clone());
+        let registry = ExtractorRegistry::new();
+        let memories = memories();
+        let ctx = context(&registry);
+        let budget = budget(true);
+        for batch in [&memories[..1], &memories[..]] {
+            let rows = block_on(ext.run_batch_within(&ctx, batch, &budget));
+            assert_eq!(rows.len(), batch.len());
+            assert!(rows
+                .iter()
+                .all(|row| matches!(row, BatchRowOutcome::Deferred)));
+            assert_eq!(offload.calls.load(Ordering::Relaxed), 0);
         }
     }
 }
