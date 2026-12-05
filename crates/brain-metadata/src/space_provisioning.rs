@@ -14,7 +14,9 @@ use brain_storage::{
 };
 
 use super::space_records::{AttestedStageRecords, StageClassification};
-use super::space_registration::{verify_pinned_registration, VerifiedRegistration};
+use super::space_registration::{
+    verify_pinned_registration, StagedGeneration, VerifiedRegistration,
+};
 use crate::{
     CreatePlacement, GenerationKeyError, GenerationKeySnapshot, GenerationKeyState,
     GenerationRootKeys, MetadataDb, PlacementError, PlacementState, RecordsEvidence,
@@ -169,11 +171,9 @@ impl<'a, R: WriteOnceReplica> SpacePublicationContinuation<'a, R> {
                 let initializing = self
                     .placements
                     .attest_initializing(reserved.intent(), evidence)?;
+                let staged = StagedGeneration::new(&paths, records, snapshot, initializing)?;
                 request.initialize(
-                    &paths,
-                    records,
-                    snapshot,
-                    initializing,
+                    staged,
                     self.namespace,
                     self.catalog,
                     self.cache_bytes,

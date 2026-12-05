@@ -16,7 +16,7 @@ use brain_metadata::{
     verify_staged_registration, CreatePlacement, GenerationKeySnapshot, GenerationKeyState,
     GenerationRootKeys, MetadataDb, PlacementState, RecordsEvidence, ReservePlacement,
     SpaceCreateReceipt, SpacePlacement, SpacePlacements, SpaceProvisionOutcome,
-    SpacePublicationContinuation, SpacePublicationError, SpaceRegistrationError,
+    SpacePublicationContinuation, SpacePublicationError, SpaceRegistrationError, StagedGeneration,
     StagedSpaceRegistration,
 };
 use brain_storage::{
@@ -147,10 +147,7 @@ impl Fixture {
             .unwrap();
         let receipt = request
             .initialize(
-                &paths,
-                records,
-                snapshot,
-                reserved,
+                StagedGeneration::new(&paths, records, snapshot, reserved).unwrap(),
                 NamespaceId::from(LOCAL),
                 &self.catalog,
                 cache(),
@@ -1233,10 +1230,7 @@ fn run_recovery_child_if_requested() {
     .unwrap();
     let receipt = request
         .initialize(
-            &paths,
-            records,
-            snapshot,
-            initializing,
+            StagedGeneration::new(&paths, records, snapshot, initializing).unwrap(),
             NamespaceId::from(LOCAL),
             &catalog,
             cache(),

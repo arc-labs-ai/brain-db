@@ -183,10 +183,7 @@ impl Fixture {
             .unwrap();
         let receipt = request
             .initialize(
-                &paths,
-                records,
-                snapshot,
-                initializing,
+                StagedGeneration::new(&paths, records, snapshot, initializing).unwrap(),
                 NamespaceId::from(LOCAL_NAMESPACE),
                 &self.catalog,
                 cache(),

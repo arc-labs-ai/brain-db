@@ -76,7 +76,7 @@ pub use audit::ops::{
 };
 #[cfg(target_os = "linux")]
 pub use db::{
-    verify_staged_registration, SpaceCreateReceipt, SpaceRegistrationError,
+    verify_staged_registration, SpaceCreateReceipt, SpaceRegistrationError, StagedGeneration,
     StagedSpaceRegistration, VerifiedStagedRegistration,
 };
 #[cfg(target_os = "linux")]

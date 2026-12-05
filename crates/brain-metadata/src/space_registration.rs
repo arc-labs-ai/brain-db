@@ -150,16 +150,9 @@ impl StagedSpaceRegistration {
     /// Runs entirely on the provisioning blocking owner. On any error the
     /// consumed new-file authority is not reusable; partial files are retained.
     /// No receipt is returned for an uncertain commit or failed readback.
-    // `paths`, `records`, `snapshot` and `reserved` must all name the same
-    // generation, which this refuses as `WrongGeneration`; they are passed
-    // separately because each is consumed from a different owner.
-    #[allow(clippy::too_many_arguments)]
     pub fn initialize(
         self,
-        paths: &SpaceGenerationPaths,
-        records: NewSpaceRecords,
-        snapshot: GenerationKeySnapshot,
-        reserved: SpacePlacement,
+        staged: StagedGeneration<'_>,
         namespace: NamespaceId,
         catalog: &NamespaceCatalog,
         cache_bytes: NonZeroUsize,
@@ -167,16 +160,53 @@ impl StagedSpaceRegistration {
     ) -> Result<SpaceCreateReceipt, SpaceRegistrationError> {
         initialize(
             self,
-            paths,
-            records,
-            snapshot,
-            reserved,
+            staged,
             namespace,
             catalog,
             cache_bytes,
             control,
             |_| Ok(()),
         )
+    }
+}
+
+/// The four owners of one staged generation, each consumed from a different
+/// holder and proven here to name the same generation: the file paths, the
+/// exclusively created records, the key snapshot and the control reservation.
+///
+/// A set that does not name one generation describes no space that can be
+/// created, so it is refused at construction rather than carried into
+/// initialization. Holding one is the proof; initialization does not re-check.
+pub struct StagedGeneration<'paths> {
+    paths: &'paths SpaceGenerationPaths,
+    records: NewSpaceRecords,
+    snapshot: GenerationKeySnapshot,
+    reserved: SpacePlacement,
+}
+
+impl<'paths> StagedGeneration<'paths> {
+    /// # Errors
+    /// `WrongGeneration` unless all four name the same generation. The
+    /// consumed records and snapshot are dropped with the refusal; neither is
+    /// reusable.
+    pub fn new(
+        paths: &'paths SpaceGenerationPaths,
+        records: NewSpaceRecords,
+        snapshot: GenerationKeySnapshot,
+        reserved: SpacePlacement,
+    ) -> Result<Self, SpaceRegistrationError> {
+        if reserved.intent().identity() != paths.identity()
+            || records.identity() != paths.identity()
+            || snapshot.identity() != paths.identity()
+        {
+            return Err(SpaceRegistrationError::WrongGeneration);
+        }
+        Ok(Self {
+            paths,
+            records,
+            snapshot,
+            reserved,
+        })
     }
 }
 
@@ -275,26 +305,22 @@ impl SpaceCreateReceipt {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn initialize(
     request: StagedSpaceRegistration,
-    paths: &SpaceGenerationPaths,
-    records: NewSpaceRecords,
-    snapshot: GenerationKeySnapshot,
-    reserved: SpacePlacement,
+    staged: StagedGeneration<'_>,
     namespace: NamespaceId,
     catalog: &NamespaceCatalog,
     cache_bytes: NonZeroUsize,
     control: &SpacePlacements<'_>,
     before_commit: impl FnOnce(&WriteTransaction) -> Result<(), SpaceRegistrationError>,
 ) -> Result<SpaceCreateReceipt, SpaceRegistrationError> {
+    let StagedGeneration {
+        paths,
+        records,
+        snapshot,
+        reserved,
+    } = staged;
     let evidence = require_initializing(reserved, control)?;
-    if reserved.intent().identity() != paths.identity()
-        || records.identity() != paths.identity()
-        || snapshot.identity() != paths.identity()
-    {
-        return Err(SpaceRegistrationError::WrongGeneration);
-    }
     if request.reservation(paths.identity())? != reserved.intent() {
         return Err(SpaceRegistrationError::RequestMismatch);
     }
@@ -778,10 +804,13 @@ mod tests {
         let identity = fixture.paths.identity();
         let outcome = initialize(
             request(identity),
-            &fixture.paths,
-            fixture.records,
-            fixture.snapshot,
-            fixture.reserved,
+            StagedGeneration::new(
+                &fixture.paths,
+                fixture.records,
+                fixture.snapshot,
+                fixture.reserved,
+            )
+            .unwrap(),
             NamespaceId::from(LOCAL),
             &fixture.catalog,
             cache(),
@@ -1008,10 +1037,13 @@ mod tests {
             .unwrap();
             input
                 .initialize(
-                    &fixture.paths,
-                    fixture.records,
-                    fixture.snapshot,
-                    fixture.reserved,
+                    StagedGeneration::new(
+                        &fixture.paths,
+                        fixture.records,
+                        fixture.snapshot,
+                        fixture.reserved,
+                    )
+                    .unwrap(),
                     NamespaceId::from(LOCAL),
                     &fixture.catalog,
                     cache(),
@@ -1187,10 +1219,13 @@ mod tests {
         let snapshot = fixture.snapshot();
         request(fixture.paths.identity())
             .initialize(
-                &fixture.paths,
-                fixture.records,
-                fixture.snapshot,
-                fixture.reserved,
+                StagedGeneration::new(
+                    &fixture.paths,
+                    fixture.records,
+                    fixture.snapshot,
+                    fixture.reserved,
+                )
+                .unwrap(),
                 NamespaceId::from(LOCAL),
                 &fixture.catalog,
                 cache(),
