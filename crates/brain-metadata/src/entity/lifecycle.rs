@@ -318,13 +318,7 @@ pub fn entity_forget_memory(
     let mut report = ForgetReport::default();
     let mut touched: Vec<EntityId> = Vec::new();
 
-    for (entity, at, subject) in memory_mention_keys(wtxn, scope, memory_id)? {
-        let key = (
-            entity.to_bytes(),
-            at,
-            subject.to_bytes(),
-            memory_id.to_be_bytes(),
-        );
+    for (entity, key) in memory_mention_keys(wtxn, scope, memory_id)? {
         if set_mention_archived(wtxn, key, true)? {
             report.archived_mentions += 1;
         }
@@ -352,12 +346,11 @@ pub fn entity_forget_memory(
 /// Outside the window there is nothing to restore, which is why the
 /// archived rows are range-deleted at expiry rather than at the forget.
 ///
-/// **The mention set is derived, not journalled.** The forward pass sets
-/// a flag and removes nothing, so the memory's mention index still names
-/// every row it archived, and that index is the record this replays. The
-/// undo journal carries only what the forward pass destroyed — evidence
-/// entries, confidence, currency — and a mention archive destroys none
-/// of them.
+/// The memory's mention index enumerates the rows it still cites. A
+/// spelling that another memory has since cited is already live and
+/// outside the original memory's index. The undo journal carries the
+/// evidence entries, confidence and currency that the forward pass
+/// removed.
 ///
 /// The restore surface refuses a hard-forgotten memory and one past
 /// grace before it submits the phase that reaches here, so this is
@@ -371,13 +364,7 @@ pub fn entity_forget_revert(
     memory_id: MemoryId,
 ) -> Result<ForgetReport, EntityOpError> {
     let mut report = ForgetReport::default();
-    for (entity, at, subject) in memory_mention_keys(wtxn, scope, memory_id)? {
-        let key = (
-            entity.to_bytes(),
-            at,
-            subject.to_bytes(),
-            memory_id.to_be_bytes(),
-        );
+    for (_, key) in memory_mention_keys(wtxn, scope, memory_id)? {
         if set_mention_archived(wtxn, key, false)? {
             report.archived_mentions += 1;
         }
@@ -419,13 +406,7 @@ pub fn entity_forget_grace_expire(
     let mut report = CollectionReport::default();
     let mut touched: Vec<EntityId> = Vec::new();
 
-    for (entity, at, subject) in memory_mention_keys(wtxn, scope, memory_id)? {
-        let key = (
-            entity.to_bytes(),
-            at,
-            subject.to_bytes(),
-            memory_id.to_be_bytes(),
-        );
+    for (entity, key) in memory_mention_keys(wtxn, scope, memory_id)? {
         let archived = {
             let t = wtxn.open_table(crate::tables::entity_mention::ENTITY_MENTIONS_TABLE)?;
             let found = t.get(&key)?.map(|g| g.value().is_archived());
@@ -567,13 +548,7 @@ pub fn entity_erase_subject_phase1(
         }
     }
 
-    for (entity, at, memory) in subject_mention_keys(wtxn, scope, subject)? {
-        let key = (
-            entity.to_bytes(),
-            at,
-            subject.to_bytes(),
-            memory.to_be_bytes(),
-        );
+    for (entity, key, _) in subject_mention_keys(wtxn, scope, subject)? {
         if remove_mention(wtxn, scope, key)? {
             report.mentions_removed += 1;
         }

@@ -141,7 +141,11 @@ pub mod space_stamp;
 /// open, like every other version break here; a fresh data directory, and the
 /// aids re-derive from the question text the sealed write-artifact bundle
 /// already holds.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+///
+/// v3: entity mention keys order rows by first-seen time and creation
+/// sequence. A v2 store keys entity mentions by citing memory and is
+/// refused at open. Use a fresh data directory.
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// Singleton key inside [`SCHEMA_META_TABLE`].
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -491,14 +495,14 @@ mod tests {
     }
 
     #[test]
-    fn a_file_from_an_older_layout_is_refused_rather_than_read() {
+    fn opening_a_v2_store_refuses_the_old_mention_layout() {
         // There is no migration path: a file whose rows were written against
         // an earlier layout is rejected at open so the operator deletes the
         // directory, rather than being read by a binary whose decoders would
         // resolve those rows as empty or panic on them.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.redb");
-        let older = CURRENT_SCHEMA_VERSION - 1;
+        let older = 2;
 
         {
             let db = Database::create(&path).unwrap();
@@ -510,10 +514,9 @@ mod tests {
             wtxn.commit().unwrap();
         }
 
-        let db = Database::open(&path).unwrap();
-        let err = open_or_init_schema(&db).unwrap_err();
+        let err = crate::MetadataDb::open(&path).unwrap_err();
         match err {
-            SchemaError::SchemaTooOld { found, current } => {
+            crate::MetadataDbError::Schema(SchemaError::SchemaTooOld { found, current }) => {
                 assert_eq!(found, older);
                 assert_eq!(current, CURRENT_SCHEMA_VERSION);
             }
@@ -525,7 +528,10 @@ mod tests {
     // The sealed-payload format.
     // -----------------------------------------------------------------
 
-    use crate::tables::entity_mention::{EntityMentionRow, ENTITY_MENTIONS_TABLE};
+    use crate::tables::entity_mention::{
+        EntityMentionRow, MentionCitation, MentionIdentity, MentionSeal, MentionSequence,
+        SubjectId, ENTITY_MENTIONS_TABLE,
+    };
 
     /// One mention row, sealed under a throwaway key. Its payload is only
     /// ever asked whether it exists, so the key is irrelevant: the point is
@@ -539,15 +545,19 @@ mod tests {
                 brain_crypto::Binding::row("acme", "row-1", "brain:entity-mention:v1"),
             )
             .unwrap();
-        let row = EntityMentionRow {
-            entity_id_bytes: [1u8; 16],
-            subject_bytes: [2u8; 16],
-            session_id: 7,
-            memory_id_bytes: [3u8; 16],
-            recorded_at_unix_nanos: 1_700_000_000_000_000_000,
-            sealed: crate::tables::entity_mention::MentionSeal::Subject(sealed),
-            flags: 0,
-        };
+        let row = EntityMentionRow::new(
+            MentionIdentity::new(
+                brain_core::EntityId::from([1; 16]),
+                1_700_000_000_000_000_000,
+                MentionSequence::FIRST,
+                Some(SubjectId::from_bytes([2; 16])),
+            ),
+            MentionCitation::new(
+                brain_core::MemoryId::from_be_bytes([3; 16]),
+                brain_core::SessionId::from(7),
+            ),
+            MentionSeal::Subject(sealed),
+        );
         let wtxn = db.begin_write().unwrap();
         {
             let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();

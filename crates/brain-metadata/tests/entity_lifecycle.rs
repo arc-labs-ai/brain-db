@@ -23,8 +23,9 @@ use std::sync::Arc;
 
 use brain_core::{
     Currency, EntityId, EntityType, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId,
-    MemoryId, NamespaceId, Polarity, PredicateId, SessionId, Statement, StatementId, StatementKind,
-    StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+    MemoryId, NamespaceId, Polarity, PredicateId, RequestId, SessionId, SpaceId, Statement,
+    StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier,
+    WriterChannel,
 };
 use brain_metadata::entity::lifecycle::{
     entity_collect_orphaned, entity_erase_subject_phase1, entity_forget_grace_expire,
@@ -45,9 +46,13 @@ use brain_metadata::{
     MentionWrite, MetadataDb, RowScope, SubjectId,
 };
 use brain_storage::arena::file::ArenaFile;
-use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
+use brain_storage::recovery::{
+    recover, MetadataSink, MetadataSinkError, RecoverySinks, SinkRouteError,
+};
 use brain_storage::wal::kinds::WalRecordKind;
-use brain_storage::wal::payload::{PhaseBodyRecord, WalPayload};
+use brain_storage::wal::payload::{
+    ForgetMode, ForgetPayload, ForgetReason, PhaseBodyRecord, RestorePayload, WalPayload,
+};
 use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::wal::Wal;
 use smallvec::SmallVec;
@@ -159,11 +164,45 @@ fn entity_get_returns_updated_attributes_and_the_original_name() {
     assert_eq!(entity.attributes.as_bytes(), b"B");
 }
 
-struct EntityReplayStore(Arc<MetadataDb>);
+struct EntityReplayStore {
+    db: Arc<MetadataDb>,
+    keys: Arc<InMemoryEntityKeys>,
+}
+
+impl MetadataSink for EntityReplayStore {
+    fn durable_lsn(&self) -> u64 {
+        MetadataSink::durable_lsn(self.db.as_ref())
+    }
+
+    fn apply(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        payload: &WalPayload,
+    ) -> Result<(), MetadataSinkError> {
+        self.db.apply(lsn, timestamp_ns, payload)?;
+        // Memory WAL replay applies the tombstone or restore. Run the entity
+        // cascade at this boundary so the next sighting sees its effects.
+        match payload {
+            WalPayload::Forget(p) => {
+                let txn = self.db.write_txn().unwrap();
+                entity_forget_memory(&txn, self.keys.as_ref(), scope(), p.memory_id).unwrap();
+                txn.commit().unwrap();
+            }
+            WalPayload::RestoreMemory(p) => {
+                let txn = self.db.write_txn().unwrap();
+                entity_forget_revert(&txn, scope(), p.memory_id).unwrap();
+                txn.commit().unwrap();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
 
 impl RecoverySinks for EntityReplayStore {
     fn durable_lsn(&self) -> u64 {
-        MetadataSink::durable_lsn(self.0.as_ref())
+        MetadataSink::durable_lsn(self)
     }
 
     fn namespace_sink(
@@ -175,7 +214,10 @@ impl RecoverySinks for EntityReplayStore {
     }
 
     fn shard_sink(&self) -> Arc<dyn MetadataSink> {
-        self.0.clone()
+        Arc::new(Self {
+            db: self.db.clone(),
+            keys: self.keys.clone(),
+        })
     }
 
     fn phase_body_namespace(&self, _: &PhaseBodyRecord) -> Result<NamespaceId, SinkRouteError> {
@@ -274,26 +316,47 @@ fn empty_attribute_update_survives_rename_live_and_on_wal_replay() {
         ));
     }
 
-    let recovered = replay_entity_phases(dir.path(), keys.clone(), phases);
+    let recovered = replay_entity_update_phases(dir.path(), keys.clone(), phases);
     assert_attributes(&recovered, b"");
+}
+
+fn replay_entity_update_phases(
+    dir: &std::path::Path,
+    keys: Arc<InMemoryEntityKeys>,
+    phases: Vec<(WalRecordKind, Vec<u8>)>,
+) -> Arc<MetadataDb> {
+    replay_entity_phases(
+        dir,
+        keys,
+        phases
+            .into_iter()
+            .map(|(kind, body)| entity_phase(kind, body))
+            .collect(),
+    )
+}
+
+fn entity_phase(kind: WalRecordKind, body: Vec<u8>) -> WalPayload {
+    WalPayload::PhaseBody(PhaseBodyRecord::new(
+        kind,
+        SpaceId::from(scope().space_id_bytes),
+        body,
+    ))
 }
 
 fn replay_entity_phases(
     dir: &std::path::Path,
     keys: Arc<InMemoryEntityKeys>,
-    phases: Vec<(WalRecordKind, Vec<u8>)>,
+    phases: Vec<WalPayload>,
 ) -> Arc<MetadataDb> {
     const SHARD_UUID: [u8; 16] = [0xAB; 16];
     let expected = phases.len() as u64;
     let wal_dir = dir.join("wal");
     let writer_dir = wal_dir.clone();
-    let record_space = brain_core::SpaceId::from(scope().space_id_bytes);
     glommio::LocalExecutorBuilder::default()
         .name("entity-lifecycle-test-wal")
         .spawn(move || async move {
             let wal = Wal::create(&writer_dir, SHARD_UUID).await.unwrap();
-            for (offset, (kind, body)) in phases.into_iter().enumerate() {
-                let payload = WalPayload::PhaseBody(PhaseBodyRecord::new(kind, record_space, body));
+            for (offset, payload) in phases.into_iter().enumerate() {
                 let record =
                     WalRecord::from_typed(Lsn(0), 0, NOW + offset as u64 * SEC, 0, &payload);
                 wal.append(record).await.unwrap();
@@ -304,15 +367,18 @@ fn replay_entity_phases(
         .join()
         .unwrap();
 
-    let recovered = EntityReplayStore(Arc::new(
-        MetadataDb::open(dir.join("recovered.redb"))
-            .unwrap()
-            .with_entity_keys(keys),
-    ));
+    let recovered = EntityReplayStore {
+        db: Arc::new(
+            MetadataDb::open(dir.join("recovered.redb"))
+                .unwrap()
+                .with_entity_keys(keys.clone()),
+        ),
+        keys,
+    };
     let mut arena = ArenaFile::open(dir.join("arena.bin"), SHARD_UUID, 64).unwrap();
     let (report, _) = recover(&mut arena, &wal_dir, SHARD_UUID, &recovered).unwrap();
     assert_eq!(report.records_replayed, expected);
-    recovered.0
+    recovered.db
 }
 
 #[test]
@@ -340,7 +406,7 @@ fn repeated_subject_spelling_keeps_first_seen_order_and_latest_memory() {
     let rtxn = db.read_txn().unwrap();
     let rows = entity_mentions(&rtxn, id).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].recorded_at_unix_nanos, NOW);
+    assert_eq!(rows[0].first_seen_at(), NOW);
     assert_eq!(rows[0].memory_id(), MemoryId::from_raw(301));
     assert_eq!(
         entity_rendered_name(&rtxn, keys.as_ref(), id)
@@ -430,7 +496,7 @@ fn repeated_spelling_after_an_alias_keeps_canonical_name_live_and_on_wal_replay(
         assert_eq!(rows[1].memory_id(), MemoryId::from_raw(2));
     };
     assert_entity(&db);
-    let recovered = replay_entity_phases(dir.path(), keys.clone(), phases);
+    let recovered = replay_entity_update_phases(dir.path(), keys.clone(), phases);
     assert_entity(&recovered);
 }
 
@@ -472,40 +538,269 @@ fn late_attribute_write_keeps_newer_mention_provenance() {
     assert_eq!(rows[0].session(), SessionId::from(3));
 }
 
-#[test]
-fn replacement_key_collision_preserves_both_spellings() {
-    let (_dir, db, keys) = store(&[alice()]);
-    let id = EntityId::new();
-    let wtxn = db.write_txn().unwrap();
-    entity_put(
-        &wtxn,
-        keys.as_ref(),
-        scope(),
-        id,
-        person(),
-        &mention(alice(), 1, NOW, "Alice"),
-    )
-    .unwrap();
-    let alias = mention(alice(), 2, NOW, "A.");
-    let collision = MentionWrite {
-        payload: MentionPayload::new("ALICE", AttributeIntent::Set(b"updated".to_vec())),
-        ..mention(alice(), 2, NOW + 1, "ALICE")
-    };
-    entity_mention_record(&wtxn, keys.as_ref(), id, &alias).unwrap();
-    entity_mention_record(&wtxn, keys.as_ref(), id, &collision).unwrap();
-    wtxn.commit().unwrap();
+struct MentionHistory {
+    dir: tempfile::TempDir,
+    db: MetadataDb,
+    keys: Arc<InMemoryEntityKeys>,
+    id: EntityId,
+    records: Vec<WalPayload>,
+}
 
-    let rtxn = db.read_txn().unwrap();
-    let entity = entity_get(&rtxn, keys.as_ref(), id).unwrap().unwrap();
-    assert_eq!(entity.canonical_name.as_deref(), Some("Alice"));
-    assert_eq!(entity.aliases, ["A."]);
-    assert_eq!(entity.created_at_unix_nanos, Some(NOW));
-    assert_eq!(entity.updated_at_unix_nanos, Some(NOW + 1));
-    assert_eq!(entity.attributes.as_bytes(), b"updated");
-    let rows = entity_mentions(&rtxn, id).unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].memory_id(), MemoryId::from_raw(1));
-    assert_eq!(rows[1].memory_id(), MemoryId::from_raw(2));
+impl MentionHistory {
+    fn new() -> Self {
+        let (dir, db, keys) = store(&[alice()]);
+        Self {
+            dir,
+            db,
+            keys,
+            id: EntityId::new(),
+            records: Vec::new(),
+        }
+    }
+
+    fn sight(&mut self, memory: u128, offset: u64, spelling: &str, attributes: &[u8]) {
+        self.sightings(&[(memory, offset, spelling, attributes)]);
+    }
+
+    fn sightings(&mut self, sightings: &[(u128, u64, &str, &[u8])]) {
+        let txn = self.db.write_txn().unwrap();
+        for &(memory, offset, spelling, attributes) in sightings {
+            let mention = MentionBody {
+                subject: alice().to_bytes(),
+                session_id: SessionId::DEFAULT.raw(),
+                memory_id: MemoryId::from_raw(memory).to_be_bytes(),
+                recorded_at_unix_nanos: NOW + offset,
+                spelling: spelling.to_owned(),
+                attributes_blob: attributes.to_vec(),
+            };
+            let record = if self.records.is_empty() {
+                let tag = name_tag_of(self.keys.as_ref(), person(), spelling).unwrap();
+                entity_put(
+                    &txn,
+                    self.keys.as_ref(),
+                    scope(),
+                    self.id,
+                    person(),
+                    &mention.to_mention(AttributeIntent::Unchanged),
+                )
+                .unwrap();
+                entity_phase(
+                    WalRecordKind::EntityCreate,
+                    encode_entity_create(&EntityCreateBody {
+                        row: EntityMetadata::new_identity(self.id, scope(), person(), tag),
+                        mention,
+                    }),
+                )
+            } else {
+                entity_mention_record(
+                    &txn,
+                    self.keys.as_ref(),
+                    self.id,
+                    &mention.to_mention(AttributeIntent::Set(attributes.to_vec())),
+                )
+                .unwrap();
+                entity_phase(
+                    WalRecordKind::EntityUpdate,
+                    encode_entity_update(&EntityUpdateBody {
+                        id: self.id.to_bytes(),
+                        namespace_id: scope().namespace_id,
+                        space_id: scope().space_id_bytes,
+                        mention,
+                    }),
+                )
+            };
+            self.records.push(record);
+        }
+        txn.commit().unwrap();
+    }
+
+    fn forget(&mut self, memory: u128, archived: usize) {
+        let memory_id = MemoryId::from_raw(memory);
+        let txn = self.db.write_txn().unwrap();
+        let report = entity_forget_memory(&txn, self.keys.as_ref(), scope(), memory_id).unwrap();
+        assert_eq!(report.archived_mentions, archived);
+        txn.commit().unwrap();
+        self.records.push(WalPayload::Forget(ForgetPayload {
+            memory_id,
+            request_id: RequestId::new(),
+            space_id: SpaceId::from(scope().space_id_bytes),
+            namespace_id: NamespaceId::SYSTEM,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        }));
+    }
+
+    fn restore(&mut self, memory: u128) {
+        let memory_id = MemoryId::from_raw(memory);
+        let txn = self.db.write_txn().unwrap();
+        let report = entity_forget_revert(&txn, scope(), memory_id).unwrap();
+        assert_eq!(report.archived_mentions, 0);
+        txn.commit().unwrap();
+        self.records.push(WalPayload::RestoreMemory(RestorePayload {
+            memory_id,
+            request_id: RequestId::new(),
+            space_id: SpaceId::from(scope().space_id_bytes),
+            namespace_id: NamespaceId::SYSTEM,
+        }));
+    }
+
+    fn assert_live_and_replayed(
+        &self,
+        expected: MentionView<'_>,
+        rows: &[(u64, u128, u128, bool)],
+    ) {
+        self.assert_state(&self.db, &expected, rows);
+        let replay_dir = tempfile::tempdir_in(self.dir.path()).unwrap();
+        let replayed =
+            replay_entity_phases(replay_dir.path(), self.keys.clone(), self.records.clone());
+        self.assert_state(&replayed, &expected, rows);
+    }
+
+    fn assert_state(
+        &self,
+        db: &MetadataDb,
+        expected: &MentionView<'_>,
+        rows: &[(u64, u128, u128, bool)],
+    ) {
+        let txn = db.read_txn().unwrap();
+        let entity = entity_get(&txn, self.keys.as_ref(), self.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entity.canonical_name.as_deref(), expected.canonical);
+        assert_eq!(entity.aliases.as_slice(), expected.aliases);
+        assert_eq!(
+            entity.created_at_unix_nanos,
+            expected.created.map(|at| NOW + at)
+        );
+        assert_eq!(
+            entity.updated_at_unix_nanos,
+            expected.updated.map(|at| NOW + at)
+        );
+        assert_eq!(entity.attributes.as_bytes(), expected.attributes);
+        assert_eq!(
+            entity.mention_count as usize,
+            rows.iter().filter(|row| !row.3).count()
+        );
+        let actual: Vec<_> = entity_mentions(&txn, self.id)
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.first_seen_at() - NOW,
+                    u128::from_be_bytes(row.sequence().to_key_bytes()),
+                    u128::from_be_bytes(row.memory_id().to_be_bytes()),
+                    row.is_archived(),
+                )
+            })
+            .collect();
+        assert_eq!(actual.as_slice(), rows);
+    }
+}
+
+#[derive(Default)]
+struct MentionView<'a> {
+    canonical: Option<&'a str>,
+    aliases: &'a [&'a str],
+    created: Option<u64>,
+    updated: Option<u64>,
+    attributes: &'a [u8],
+}
+
+#[test]
+fn equal_first_seen_time_repeat_keeps_canonical_live_and_replayed() {
+    let mut history = MentionHistory::new();
+    history.sight(1, 0, "Alice", b"");
+    history.sight(2, 0, "A.", b"");
+    history.sight(3, 1, "ALICE", b"");
+    history.assert_live_and_replayed(
+        MentionView {
+            canonical: Some("Alice"),
+            aliases: &["A."],
+            created: Some(0),
+            updated: Some(1),
+            attributes: b"",
+        },
+        &[(0, 0, 3, false), (0, 1, 2, false)],
+    );
+}
+
+#[test]
+fn collision_citation_follows_newest_memory_live_and_replayed() {
+    for forgotten in [1, 2] {
+        let mut history = MentionHistory::new();
+        history.sight(1, 0, "Alice", b"");
+        history.sight(2, 0, "A.", b"");
+        history.sight(2, 1, "ALICE", b"from-memory-2");
+        if forgotten == 1 {
+            history.forget(1, 0);
+            history.assert_live_and_replayed(
+                MentionView {
+                    canonical: Some("Alice"),
+                    aliases: &["A."],
+                    created: Some(0),
+                    updated: Some(1),
+                    attributes: b"from-memory-2",
+                },
+                &[(0, 0, 2, false), (0, 1, 2, false)],
+            );
+        } else {
+            history.forget(2, 2);
+            history.assert_live_and_replayed(
+                MentionView::default(),
+                &[(0, 0, 2, true), (0, 1, 2, true)],
+            );
+        }
+    }
+}
+
+#[test]
+fn one_memory_two_spellings_same_instant_keeps_both_live_and_replayed() {
+    let mut history = MentionHistory::new();
+    history.sightings(&[(1, 0, "Alice", b""), (1, 0, "A.", b"")]);
+    history.assert_live_and_replayed(
+        MentionView {
+            canonical: Some("Alice"),
+            aliases: &["A."],
+            created: Some(0),
+            updated: Some(0),
+            attributes: b"",
+        },
+        &[(0, 0, 1, false), (0, 1, 1, false)],
+    );
+    history.forget(1, 2);
+    history.assert_live_and_replayed(MentionView::default(), &[(0, 0, 1, true), (0, 1, 1, true)]);
+    history.sightings(&[(2, 1, "Al", b""), (2, 1, "ALICE", b"")]);
+    history.assert_live_and_replayed(
+        MentionView {
+            canonical: Some("Alice"),
+            aliases: &["Al"],
+            created: Some(0),
+            updated: Some(1),
+            attributes: b"",
+        },
+        &[(0, 0, 2, false), (0, 1, 1, true), (1, 2, 2, false)],
+    );
+}
+
+#[test]
+fn archived_first_citation_resighted_by_live_memory_live_and_replayed() {
+    let mut history = MentionHistory::new();
+    history.sight(1, 2, "Alice", b"");
+    history.forget(1, 1);
+    history.sight(2, 1, "alice", b"");
+    history.restore(1);
+    history.assert_live_and_replayed(
+        MentionView {
+            canonical: Some("Alice"),
+            aliases: &[],
+            created: Some(2),
+            updated: Some(2),
+            attributes: b"",
+        },
+        &[(2, 0, 2, false)],
+    );
+    history.forget(2, 1);
+    history.assert_live_and_replayed(MentionView::default(), &[(2, 0, 2, true)]);
 }
 
 #[test]

@@ -550,7 +550,7 @@ fn entity_recorded_by(
         return Ok(false);
     };
     let (_, row) = first.map_err(|e| FilterError::Metadata(format!("entity mention get: {e}")))?;
-    Ok(row.value().recorded_at_unix_nanos <= record_time)
+    Ok(row.value().first_seen_at() <= record_time)
 }
 
 fn memory_created_at_ms(
@@ -716,6 +716,7 @@ mod record_time_tests {
     use brain_metadata::tables::memory::MemoryMetadata;
     use brain_metadata::tables::relation::{metadata_from_relation, RelationAttribution};
     use brain_metadata::{RowScope, TypeScope};
+    use redb::ReadableTable;
 
     const ANCHOR: u64 = 1_500;
 
@@ -841,13 +842,19 @@ mod record_time_tests {
         let wtxn = db.write_txn().expect("write txn");
         {
             let mut mentions = wtxn.open_table(ENTITY_MENTIONS_TABLE).expect("mentions");
-            let key = (
-                entity.to_bytes(),
-                ANCHOR,
-                FIXTURE_SUBJECT.to_bytes(),
-                MemoryId::from_raw(1).to_be_bytes(),
-            );
-            mentions.remove(&key).expect("remove mention");
+            let (start, end) = mentions_of_entity_bounds(entity);
+            let keys: Vec<_> = mentions
+                .range(start..=end)
+                .expect("mention range")
+                .map(|entry| {
+                    let (_, row) = entry.expect("mention row");
+                    row.value().key()
+                })
+                .collect();
+            assert!(!keys.is_empty());
+            for key in keys {
+                mentions.remove(&key).expect("remove mention");
+            }
         }
         wtxn.commit().expect("commit");
         let ids = vec![

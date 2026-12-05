@@ -101,8 +101,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use brain_core::{EntityId, MemoryId};
 use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::entity_mention::{
-    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
-    RELATIONS_BY_SUBJECT_TABLE,
+    mention_key_of_by_memory, mentions_of_entity_bounds, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+    ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE, RELATIONS_BY_SUBJECT_TABLE,
 };
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::worker_checkpoints::{self, CheckpointSubject};
@@ -436,11 +436,11 @@ fn grace_candidates(
         .map_err(|e| WorkerError::Ops(format!("iter entity_mentions_by_memory: {e}")))?
     {
         let (k, _) = entry.map_err(|e| WorkerError::Ops(format!("mention index row: {e}")))?;
-        let (namespace_id, space_id_bytes, memory_bytes, entity_bytes, at, subject_bytes) =
-            k.value();
+        let key = k.value();
+        let (namespace_id, space_id_bytes, memory_bytes, entity_bytes, _, _) = key;
         let group = (namespace_id, space_id_bytes, memory_bytes);
         let archived = mentions
-            .get(&(entity_bytes, at, subject_bytes, memory_bytes))
+            .get(&mention_key_of_by_memory(key))
             .map_err(|e| WorkerError::Ops(format!("mention get: {e}")))?
             .is_some_and(|g| g.value().is_archived());
         // The cap bounds returned candidates, not scanned mention rows.
@@ -513,9 +513,7 @@ fn residency_of(wtxn: &redb::WriteTransaction, entity: EntityId) -> Result<Resid
     let table = wtxn
         .open_table(ENTITY_MENTIONS_TABLE)
         .map_err(|e| WorkerError::Ops(format!("open entity_mentions: {e}")))?;
-    let id = entity.to_bytes();
-    let lo = (id, 0u64, [0u8; 16], [0u8; 16]);
-    let hi = (id, u64::MAX, [0xFFu8; 16], [0xFFu8; 16]);
+    let (lo, hi) = mentions_of_entity_bounds(entity);
     let mut any = false;
     for entry in table
         .range(lo..=hi)

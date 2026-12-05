@@ -650,3 +650,95 @@ async fn entity_update_replaces_only_the_callers_mention_at_capacity() {
 
     server.stop().await;
 }
+
+async fn assert_equal_time_mentions_over_tcp(alias_memory: u128, resight: bool) {
+    use brain_core::{EntityId, EntityType, MemoryId, SessionId};
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::{entity_mention_record, entity_put, MentionWrite, MetadataDb, RowScope};
+    use brain_storage::{NamespaceCatalog, ShardPaths};
+
+    const TENANT: &str = "mention-ties";
+    const FIRST_SEEN: u64 = 1_700_000_000_000_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let shard_root = dir.path().join("0");
+    brain_storage::ensure_dirs(&shard_root).unwrap();
+    let ns = {
+        let db = MetadataDb::open(ShardPaths::at(&shard_root).metadata_db()).unwrap();
+        let txn = db.write_txn().unwrap();
+        let ns =
+            brain_metadata::namespace::namespace_intern_or_get(&txn, TENANT, FIRST_SEEN).unwrap();
+        txn.commit().unwrap();
+        ns
+    };
+    let paths = NamespaceCatalog::reconcile(&shard_root, &[(ns.raw(), TENANT.to_owned())])
+        .unwrap()
+        .resolve(ns)
+        .unwrap();
+    brain_storage::ensure_namespace_dirs_at(&paths).unwrap();
+    let space = *uuid::Uuid::now_v7().as_bytes();
+    let id = EntityId::new();
+    {
+        // The wire writes assign their own timestamps. Seed both spellings
+        // at the same instant through the metadata write entry points.
+        let db = MetadataDb::open(paths.metadata_db()).unwrap();
+        let keys = fixture_entity_keys();
+        let txn = db.write_txn().unwrap();
+        let mention = |memory, at, spelling: &str| {
+            MentionWrite::named(
+                FIXTURE_SUBJECT,
+                SessionId::DEFAULT,
+                MemoryId::from_raw(memory),
+                at,
+                spelling,
+            )
+        };
+        entity_put(
+            &txn,
+            &keys,
+            RowScope::from_bytes(ns.raw(), space),
+            id,
+            EntityType::PERSON_ID,
+            &mention(1, FIRST_SEEN, "Alice"),
+        )
+        .unwrap();
+        entity_mention_record(&txn, &keys, id, &mention(alias_memory, FIRST_SEEN, "A.")).unwrap();
+        if resight {
+            entity_mention_record(&txn, &keys, id, &mention(3, FIRST_SEEN + 1, "ALICE")).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let server = support_harness::start_in(dir.path(), 1).await;
+    let token = server.mint(TENANT, space, brain_metadata::api_keys::bits::FULL);
+    let mut client = TcpStream::connect(server.data_plane_addr).await.unwrap();
+    complete_handshake(&mut client, &token).await;
+    let (opcode, body) = round_trip(
+        &mut client,
+        1,
+        RequestBody::EntityGet(EntityGetRequest {
+            entity_id: id.to_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::EntityGetResp.as_u16(), "{body:?}");
+    let ResponseBody::EntityGet(response) = body else {
+        panic!("expected EntityGetResp, got {body:?}");
+    };
+    assert_eq!(response.entity.canonical_name.as_deref(), Some("Alice"));
+    assert_eq!(response.entity.aliases, ["A."]);
+    assert_eq!(response.entity.created_at_unix_nanos, Some(FIRST_SEEN));
+    assert_eq!(response.entity.mention_count, 2);
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn equal_first_seen_time_repeat_keeps_canonical_over_tcp() {
+    assert_equal_time_mentions_over_tcp(2, true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn one_memory_two_spellings_same_instant_keeps_both_over_tcp() {
+    assert_equal_time_mentions_over_tcp(1, false).await;
+}

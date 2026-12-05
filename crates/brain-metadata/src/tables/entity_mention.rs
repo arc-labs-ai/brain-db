@@ -4,8 +4,8 @@
 //! `kb_ref`. Every spelling of the name lives here instead, on a
 //! **mention**, whose payload is sealed under whichever key the mention's
 //! own subject column names. A read renders an entity by its earliest
-//! surviving mention by `recorded_at`; an entity with no surviving
-//! mention is unnamed.
+//! surviving mention by first-seen time and creation sequence. An entity with
+//! no surviving mention is unnamed.
 //!
 //! ## Which key seals a mention
 //!
@@ -61,8 +61,8 @@
 //!   in the space and dies only with the space. That is **cover, not
 //!   erasure**, and it is the point: a tenant-level name must not be
 //!   destroyable by one end user's erasure request.
-//! - The seal is bound to the scope-qualified mention key, so a
-//!   ciphertext cannot be relocated to another entity, subject, memory
+//! - The seal binds the entity, subject, citing memory, first-seen time
+//!   and scope, so a ciphertext cannot move to another entity, subject, memory
 //!   or space and still open.
 //! - An archived mention is ciphertext under a live key and is
 //!   restorable, so residency is not recoverability: an entity whose
@@ -1067,11 +1067,7 @@ impl RowAad {
 pub(crate) const SPACE_KEYED: &str = "space";
 
 /// The associated data a mention's seal authenticates: the
-/// scope-qualified mention key.
-///
-/// A ciphertext is bound to the exact entity, subject, memory, instant
-/// and scope it was written for, so it cannot be relocated to another
-/// row and still decrypt.
+/// mention's entity, subject, citing memory, first-seen time and scope.
 pub struct MentionAad(RowAad);
 
 impl MentionAad {
@@ -1106,7 +1102,7 @@ impl MentionAad {
         ))
     }
 
-    /// The same associated data a mention row's own key implies.
+    /// The associated data for the row's identity and current citation.
     #[must_use]
     pub fn of_row(scope: RowScope, m: &EntityMentionRow) -> Self {
         Self::new(
@@ -1114,7 +1110,7 @@ impl MentionAad {
             m.entity_id(),
             m.subject(),
             m.memory_id(),
-            m.recorded_at_unix_nanos,
+            m.first_seen_at(),
         )
     }
 
@@ -1136,14 +1132,11 @@ pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) {
 // Tables.
 // ---------------------------------------------------------------------------
 
-/// `(entity_id, recorded_at_unix_nanos, subject, memory_id)` →
-/// [`EntityMentionRow`].
+/// `(entity_id, first_seen_at_unix_nanos, sequence)` → [`EntityMentionRow`].
 ///
-/// Keyed so that a range scan over one entity's prefix yields its
-/// mentions in `recorded_at` order: the first readable row is the one a
-/// read renders the entity's name from. The entity id is globally
-/// unique, so the prefix is already tenant-private.
-pub type MentionKey = ([u8; 16], u64, [u8; 16], [u8; 16]);
+/// A range scan over one entity yields mentions in first-seen order, with
+/// equal times ordered by creation sequence.
+pub type MentionKey = ([u8; 16], u64, [u8; 16]);
 
 pub const ENTITY_MENTIONS_TABLE: TableDefinition<'static, MentionKey, EntityMentionRow> =
     TableDefinition::new("entity_mentions");
@@ -1182,8 +1175,8 @@ pub fn holds_sealed_mentions(
     }
 }
 
-/// `(namespace_id, space_id_bytes, subject, entity_id, recorded_at,
-/// memory_id)` → `()`.
+/// `(namespace_id, space_id_bytes, subject, entity_id, first_seen_at,
+/// sequence)` → `()`.
 ///
 /// The enumeration an erasure walks: every mention a subject
 /// contributed, in every entity, so phase 1 is an index walk rather than
@@ -1193,15 +1186,27 @@ pub type MentionBySubjectKey = (u32, [u8; 16], [u8; 16], [u8; 16], u64, [u8; 16]
 pub const ENTITY_MENTIONS_BY_SUBJECT_TABLE: TableDefinition<'static, MentionBySubjectKey, ()> =
     TableDefinition::new("entity_mentions_by_subject");
 
-/// `(namespace_id, space_id_bytes, memory_id, entity_id, recorded_at,
-/// subject)` → `()`.
+/// `(namespace_id, space_id_bytes, citing_memory, entity_id, first_seen_at,
+/// sequence)` → `()`.
 ///
-/// The enumeration a `FORGET` walks: the mentions a memory produced,
+/// The enumeration a `FORGET` walks: the mentions a memory cites,
 /// which move to the archive with its text.
 pub type MentionByMemoryKey = (u32, [u8; 16], [u8; 16], [u8; 16], u64, [u8; 16]);
 
 pub const ENTITY_MENTIONS_BY_MEMORY_TABLE: TableDefinition<'static, MentionByMemoryKey, ()> =
     TableDefinition::new("entity_mentions_by_memory");
+
+/// The mention row key referenced by a by-memory index entry.
+#[must_use]
+pub fn mention_key_of_by_memory(k: MentionByMemoryKey) -> MentionKey {
+    (k.3, k.4, k.5)
+}
+
+/// The mention row key referenced by a by-subject index entry.
+#[must_use]
+pub fn mention_key_of_by_subject(k: MentionBySubjectKey) -> MentionKey {
+    (k.3, k.4, k.5)
+}
 
 /// `(namespace_id, space_id_bytes, subject, relation_id)` → `()`.
 ///
@@ -1237,7 +1242,74 @@ pub mod mention_flags {
 // Value struct.
 // ---------------------------------------------------------------------------
 
-/// One spelling of one entity, produced by one memory.
+/// An entity-local creation sequence, ordered numerically in table keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MentionSequence(u128);
+
+impl MentionSequence {
+    /// The sequence assigned to an entity's first mention row.
+    pub const FIRST: Self = Self(0);
+
+    /// The next creation sequence, or `None` when the sequence is exhausted.
+    #[must_use]
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+
+    /// Encode the sequence in key order.
+    #[must_use]
+    pub const fn to_key_bytes(self) -> [u8; 16] {
+        self.0.to_be_bytes()
+    }
+
+    /// Decode a creation sequence from its key bytes.
+    #[must_use]
+    pub const fn from_key_bytes(bytes: [u8; 16]) -> Self {
+        Self(u128::from_be_bytes(bytes))
+    }
+}
+
+/// The immutable identity of one subject's spelling of an entity.
+pub struct MentionIdentity {
+    entity_id: EntityId,
+    first_seen_at: u64,
+    sequence: MentionSequence,
+    subject: Option<SubjectId>,
+}
+
+impl MentionIdentity {
+    /// Fix the entity, first-seen time, creation sequence and subject of a mention.
+    #[must_use]
+    pub fn new(
+        entity_id: EntityId,
+        first_seen_at: u64,
+        sequence: MentionSequence,
+        subject: Option<SubjectId>,
+    ) -> Self {
+        Self {
+            entity_id,
+            first_seen_at,
+            sequence,
+            subject,
+        }
+    }
+}
+
+/// The memory and session currently citing a spelling.
+pub struct MentionCitation {
+    memory_id: MemoryId,
+    session: brain_core::SessionId,
+}
+
+impl MentionCitation {
+    /// Identify the citing memory and its session.
+    #[must_use]
+    pub fn new(memory_id: MemoryId, session: brain_core::SessionId) -> Self {
+        Self { memory_id, session }
+    }
+}
+
+/// One spelling of one entity, cited by one memory.
 ///
 /// Everything identifying on this row is scope and plaintext by
 /// necessity — the indexes an erasure and a `FORGET` walk are keyed on
@@ -1253,22 +1325,78 @@ pub struct EntityMentionRow {
     /// payload key instead. Read it through [`Self::subject`], which
     /// reports those bytes as `None`.
     pub subject_bytes: [u8; 16],
-    /// The session the mention was written in. Per-utterance, unlike
-    /// entity identity, which is session-agnostic.
+    /// The citing memory's session.
     pub session_id: u64,
-    /// The memory that cited the entity. A `FORGET` of this memory
+    /// The memory currently citing this spelling. A `FORGET` of this memory
     /// archives this mention.
     pub memory_id_bytes: [u8; 16],
-    /// Record-axis instant. A read renders an entity by its earliest
-    /// surviving mention by this value.
-    pub recorded_at_unix_nanos: u64,
-    /// The spelling and the attributes, sealed under the key this row's
-    /// subject column names and bound to this row's scope-qualified key.
+    /// The record-axis instant when this spelling was first sighted.
+    pub first_seen_at_unix_nanos: u64,
+    /// Big-endian entity-local creation sequence.
+    pub sequence: [u8; 16],
+    /// The spelling and attributes, sealed under the subject's key and bound
+    /// to the space, entity, subject, citing memory and first-seen time.
     pub sealed: MentionSeal,
     pub flags: u32,
 }
 
 impl EntityMentionRow {
+    /// Create a live mention row with its sort identity, citation and sealed payload.
+    #[must_use]
+    pub fn new(identity: MentionIdentity, citation: MentionCitation, sealed: MentionSeal) -> Self {
+        Self {
+            entity_id_bytes: identity.entity_id.to_bytes(),
+            subject_bytes: identity
+                .subject
+                .unwrap_or(SubjectId::KNOWLEDGE_BASE)
+                .to_bytes(),
+            session_id: citation.session.raw(),
+            memory_id_bytes: citation.memory_id.to_be_bytes(),
+            first_seen_at_unix_nanos: identity.first_seen_at,
+            sequence: identity.sequence.to_key_bytes(),
+            sealed,
+            flags: 0,
+        }
+    }
+
+    /// Replace the citation and its seal, making the mention live.
+    #[must_use]
+    pub fn cited_by(mut self, citation: MentionCitation, sealed: MentionSeal) -> Self {
+        self.memory_id_bytes = citation.memory_id.to_be_bytes();
+        self.session_id = citation.session.raw();
+        self.with_sealed(sealed).with_archived(false)
+    }
+
+    /// Replace the sealed payload while retaining the citation and archive state.
+    #[must_use]
+    pub fn with_sealed(mut self, sealed: MentionSeal) -> Self {
+        self.sealed = sealed;
+        self
+    }
+
+    /// Set whether the mention is archived.
+    #[must_use]
+    pub fn with_archived(mut self, archived: bool) -> Self {
+        if archived {
+            self.flags |= mention_flags::ARCHIVED;
+        } else {
+            self.flags &= !mention_flags::ARCHIVED;
+        }
+        self
+    }
+
+    /// The record-axis time when this spelling was first sighted.
+    #[must_use]
+    pub const fn first_seen_at(&self) -> u64 {
+        self.first_seen_at_unix_nanos
+    }
+
+    /// The creation sequence that orders mentions with the same first-seen time.
+    #[must_use]
+    pub const fn sequence(&self) -> MentionSequence {
+        MentionSequence::from_key_bytes(self.sequence)
+    }
+
     #[must_use]
     pub fn entity_id(&self) -> EntityId {
         EntityId::from(self.entity_id_bytes)
@@ -1306,11 +1434,32 @@ impl EntityMentionRow {
     /// This mention's own key in [`ENTITY_MENTIONS_TABLE`].
     #[must_use]
     pub const fn key(&self) -> MentionKey {
+        (self.entity_id_bytes, self.first_seen_at(), self.sequence)
+    }
+
+    /// The index key that enumerates this row under its contributing subject.
+    #[must_use]
+    pub fn by_subject_key(&self, scope: RowScope) -> MentionBySubjectKey {
         (
-            self.entity_id_bytes,
-            self.recorded_at_unix_nanos,
+            scope.namespace_id,
+            scope.space_id_bytes,
             self.subject_bytes,
+            self.entity_id_bytes,
+            self.first_seen_at(),
+            self.sequence,
+        )
+    }
+
+    /// The index key that enumerates this row under its current citing memory.
+    #[must_use]
+    pub fn by_memory_key(&self, scope: RowScope) -> MentionByMemoryKey {
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
             self.memory_id_bytes,
+            self.entity_id_bytes,
+            self.first_seen_at(),
+            self.sequence,
         )
     }
 }
@@ -1507,14 +1656,11 @@ impl MentionPayload {
 // ---------------------------------------------------------------------------
 
 /// Inclusive key bounds over every mention of one entity, in
-/// `recorded_at` order.
+/// first-seen order, with creation sequence breaking ties.
 #[must_use]
 pub fn mentions_of_entity_bounds(entity_id: EntityId) -> (MentionKey, MentionKey) {
     let e = entity_id.to_bytes();
-    (
-        (e, 0, [0x00; 16], [0x00; 16]),
-        (e, u64::MAX, [0xFF; 16], [0xFF; 16]),
-    )
+    ((e, 0, [0x00; 16]), (e, u64::MAX, [0xFF; 16]))
 }
 
 /// Inclusive key bounds over every mention one subject contributed in
@@ -1819,17 +1965,12 @@ mod tests {
         k.mint_subject(s).unwrap();
         let eid = EntityId::new();
         let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(2), 42);
-        let row = EntityMentionRow {
-            entity_id_bytes: eid.to_bytes(),
-            subject_bytes: s.to_bytes(),
-            session_id: 7,
-            memory_id_bytes: MemoryId::from_raw(2).to_be_bytes(),
-            recorded_at_unix_nanos: 42,
-            sealed: k
-                .seal_mention(Some(s), &aad, &MentionPayload::named("Acme").encode())
+        let row = EntityMentionRow::new(
+            MentionIdentity::new(eid, 42, MentionSequence::FIRST, Some(s)),
+            MentionCitation::new(MemoryId::from_raw(2), brain_core::SessionId::from(7)),
+            k.seal_mention(Some(s), &aad, &MentionPayload::named("Acme").encode())
                 .unwrap(),
-            flags: 0,
-        };
+        );
 
         let wtxn = db.begin_write().unwrap();
         {
@@ -1872,17 +2013,17 @@ mod tests {
                 let s = SubjectId::from_bytes([u8::try_from(i).unwrap() + 1; 16]);
                 k.mint_subject(s).unwrap();
                 let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(1), at);
-                let row = EntityMentionRow {
-                    entity_id_bytes: eid.to_bytes(),
-                    subject_bytes: s.to_bytes(),
-                    session_id: 0,
-                    memory_id_bytes: MemoryId::from_raw(1).to_be_bytes(),
-                    recorded_at_unix_nanos: at,
-                    sealed: k
-                        .seal_mention(Some(s), &aad, &MentionPayload::named("x").encode())
+                let row = EntityMentionRow::new(
+                    MentionIdentity::new(
+                        eid,
+                        at,
+                        MentionSequence::from_key_bytes(u128::try_from(i).unwrap().to_be_bytes()),
+                        Some(s),
+                    ),
+                    MentionCitation::new(MemoryId::from_raw(1), brain_core::SessionId::from(0)),
+                    k.seal_mention(Some(s), &aad, &MentionPayload::named("x").encode())
                         .unwrap(),
-                    flags: 0,
-                };
+                );
                 t.insert(&row.key(), &row).unwrap();
             }
         }
@@ -1894,7 +2035,7 @@ mod tests {
         let order: Vec<u64> = t
             .range(lo..=hi)
             .unwrap()
-            .map(|e| e.unwrap().1.value().recorded_at_unix_nanos)
+            .map(|e| e.unwrap().1.value().first_seen_at())
             .collect();
         assert_eq!(order, vec![100, 200, 300]);
     }
