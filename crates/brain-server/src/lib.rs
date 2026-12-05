@@ -24,6 +24,18 @@ pub mod network;
 pub mod residency;
 #[cfg(target_os = "linux")]
 pub mod shard;
+#[cfg(target_os = "linux")]
+mod space_create;
+#[cfg(target_os = "linux")]
+pub use space_create::{SpaceCreateError, SpaceCreateOwner, SpaceCreateResources};
+#[cfg(target_os = "linux")]
+mod space_create_queue;
+#[cfg(target_os = "linux")]
+pub use space_create_queue::{
+    space_create_queue, RefusedSpaceCreateJob, SpaceCreateInputError, SpaceCreateJob,
+    SpaceCreateObservation, SpaceCreateReceiver, SpaceCreateResultError, SpaceCreateSubmitError,
+    SpaceCreateSubmitter,
+};
 pub mod storage_layout;
 
 // Crate-root aliases. Each module lives in a thematic sub-module
@@ -1293,7 +1305,7 @@ mod linux_main {
             summarizer.clone(),
             Some(embedder.identity().clone()),
             Some(credentials.clone()),
-            key_sources.map(|sources| {
+            key_sources.clone().map(|sources| {
                 sources as Arc<dyn brain_planner::executor::context::NamespaceKeySources>
             }),
             classifier,
@@ -1303,7 +1315,8 @@ mod linux_main {
                 tracing::error!(error = %error, "invalid shard spawn configuration");
                 ExitCode::FAILURE
             })?
-            .with_live_worker_intervals(worker_intervals);
+            .with_live_worker_intervals(worker_intervals)
+            .with_generation_custody(key_sources);
         let configs = vec![spawn_cfg; shard_count];
 
         std::thread::scope(|scope| {

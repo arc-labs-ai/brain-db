@@ -215,6 +215,171 @@ pub async fn handle_recall(
     resolve_gathered(gathered, &req, ctx, recall_started)
 }
 
+/// A passage query normalized for the exact space read owner.
+pub struct ResidentRecall {
+    request: RecallRequest,
+    query_vector: Option<([u8; 16], [f32; brain_embed::VECTOR_DIM])>,
+}
+
+impl ResidentRecall {
+    pub async fn prepare(
+        mut req: RecallRequest,
+        caller: &crate::RequestCaller,
+        ctx: &OpsContext,
+    ) -> Result<Self, OpError> {
+        if req.scope != RecallScopeWire::Space {
+            return Err(OpError::InvalidRequest(
+                "recall requires exactly one space".into(),
+            ));
+        }
+        normalize_recall_request(&mut req)?;
+        if req.txn_id.is_some() {
+            return Err(OpError::InvalidRequest(
+                "space recall requires committed records".into(),
+            ));
+        }
+        if req.include_graph
+            || !req.subject_name.is_empty()
+            || req.resolved_cell.is_some()
+            || !req.claims_cursor.is_empty()
+            || req.trace
+        {
+            return Err(OpError::InvalidRequest(
+                "space passage recall requires a cue without graph, claim, or trace options".into(),
+            ));
+        }
+        let embedder = crate::handlers::embed_credential::embedder_for(
+            ctx,
+            &caller.namespace,
+            caller.space_id.into(),
+        );
+        let query_vector = if !req.cue_text.is_empty() {
+            embed_or_report(&embedder, &req.cue_text, EmbedStage::Query)
+                .await
+                .map(|vector| (embedder.fingerprint(), vector))
+        } else {
+            None
+        };
+        Ok(Self {
+            request: req,
+            query_vector,
+        })
+    }
+
+    pub fn execute<K: brain_metadata::SubjectDataKeys>(
+        self,
+        resident: &brain_planner::executor::ResidentSpaceUse,
+        keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
+    ) -> Result<RecallResponseFrame, OpError> {
+        use brain_planner::executor::{ResidentSpaceRecordsError, SpaceMemoryQuery};
+
+        let req = self.request;
+        let limit = std::num::NonZeroUsize::new(req.max_results as usize).unwrap();
+        let query = SpaceMemoryQuery::new(
+            &req.cue_text,
+            self.query_vector
+                .as_ref()
+                .map(|(model, vector)| (*model, vector)),
+            limit,
+            req.confidence_threshold,
+            req.include_edges,
+        );
+        let matches = resident
+            .search_memories(
+                query,
+                |row| {
+                    row.salience >= req.salience_floor
+                        && passes_age_bound(
+                            req.age_bound_unix_nanos,
+                            row.occurred_at_unix_nanos,
+                            row.created_at_unix_nanos,
+                        )
+                        && req
+                            .as_of_record_time_unix_nanos
+                            .is_none_or(|at| row.created_at_unix_nanos <= at)
+                        && req
+                            .session_filter
+                            .as_ref()
+                            .is_none_or(|filter| filter.contains(&row.session_id))
+                        && req.kind_filter.as_ref().is_none_or(|filter| {
+                            row.kind()
+                                .is_ok_and(|kind| filter.contains(&MemoryKindWire::from(kind)))
+                        })
+                },
+                keys,
+            )
+            .map_err(|error| match error {
+                ResidentSpaceRecordsError::SearchBudget { .. } => {
+                    OpError::QuotaExceeded(error.to_string())
+                }
+                _ => OpError::NamespaceStorageUnavailable {
+                    detail: error.to_string(),
+                },
+            })?;
+        let mut ids = Vec::with_capacity(matches.len());
+        let mut memories = Vec::with_capacity(matches.len());
+        for hit in matches {
+            let (row, text, ranking, edges) = hit.into_parts();
+            let kind = row
+                .kind()
+                .map_err(|_| OpError::Internal("invalid memory kind".into()))?;
+            let similarity = ranking
+                .contributing
+                .iter()
+                .find(|entry| entry.retriever == Retriever::Semantic)
+                .map_or(0.0, |entry| entry.raw_score);
+            ids.push(ranking.id);
+            memories.push(MemoryResult {
+                memory_id: row.memory_id().raw(),
+                text,
+                similarity_score: similarity,
+                confidence: similarity,
+                salience: row.salience,
+                kind: kind.into(),
+                space_id: row.space_id_bytes,
+                session_id: row.session_id,
+                created_at_unix_nanos: row.created_at_unix_nanos,
+                last_accessed_at_unix_nanos: row.last_accessed_at_unix_nanos,
+                edges: edges.map(|page| {
+                    page.rows
+                        .into_iter()
+                        .map(
+                            |(kind, peer, data)| brain_protocol::envelope::response::EdgeView {
+                                target: peer.into(),
+                                kind: kind.into(),
+                                weight: data.weight,
+                            },
+                        )
+                        .collect()
+                }),
+                graph: None,
+                contributing_retrievers: ranking
+                    .contributing
+                    .iter()
+                    .map(|entry| retriever_to_wire_name(entry.retriever))
+                    .collect(),
+                fused_score: ranking.fused_score as f32,
+                rerank_score: None,
+                salience_initial: row.salience_initial,
+                access_count: row.access_count,
+                lsn: row.encoded_at_lsn,
+                flags: row.flags,
+                consolidated_at_unix_nanos: row.consolidated_at_unix_nanos,
+                occurred_at_unix_nanos: row.occurred_at_unix_nanos,
+                edges_out_count: row.edges_out_count,
+                edges_in_count: row.edges_in_count,
+            });
+        }
+        let answer = crate::resolution::resolve_passages(
+            &ids,
+            Some(limit.get()),
+            crate::clock::now_unix_nanos(),
+            &[],
+        )?;
+        Ok(recall_frame(memories, &answer, None, None))
+    }
+}
+
 /// The raw candidate pool a single shard produced for a recall.
 ///
 /// It carries candidates and nothing that decides an answer. A pool is a

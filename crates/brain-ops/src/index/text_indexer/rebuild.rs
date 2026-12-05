@@ -305,13 +305,6 @@ fn iterate_statements(
     index: &Index,
     metadata: &MetadataDb,
 ) -> Result<u64, RebuildError> {
-    // A statement's indexed subject and object strings are entity names, and
-    // an entity name lives on a per-subject mention. Without the space's key
-    // source there is nothing to render, so the rebuild refuses rather than
-    // writing blank subject names over a live index.
-    let keys = metadata
-        .entity_keys()
-        .map_err(|e| RebuildError::Metadata(format!("entity keys: {e}")))?;
     let schema = index.schema();
     let statement_id_field = schema
         .get_field("statement_id")
@@ -373,6 +366,11 @@ fn iterate_statements(
         if stmt.tombstoned != 0 {
             continue;
         }
+
+        // A live statement's indexed entity names require their keys.
+        let keys = metadata
+            .entity_keys()
+            .map_err(|e| RebuildError::Metadata(format!("entity keys: {e}")))?;
 
         // Subject canonical_name: only for resolved Entity subjects.
         // SubjectRef::Pending statements are skipped (no canonical

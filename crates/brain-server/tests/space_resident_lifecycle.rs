@@ -4,14 +4,19 @@ use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use brain_core::{NamespaceId, SpaceId};
-use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+use brain_crypto::{
+    generate_kek, GenerationKeystore, KeyRing, Keystore, KeystoreError, LogSigner, MemoryReplica,
+};
 use brain_metadata::{
+    select_active_space,
+    tables::memory::{flags as memory_flags, MemoryMetadata, MEMORIES_TABLE},
     tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE},
-    ActiveSpaceProvision, GenerationKeySnapshot, GenerationKeyState, GenerationRootKeys,
-    MetadataDb, PublishedSpaceRecords, RecordsEvidence, ReservePlacement, SpacePlacement,
+    ActiveSpaceProvision, ActiveSpaceSelectionError, GenerationKeyError, GenerationKeyScope,
+    GenerationKeySnapshot, GenerationKeyState, GenerationRootKeys, MemoryPayloadError, MetadataDb,
+    PublishedSpaceRecords, RecordsEvidence, ReservePlacement, SelectedActiveSpace, SpacePlacement,
     SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
-    SpaceRegistrationError, StagedGeneration, StagedSpaceRegistration,
+    SpaceRegistrationError, StagedSpaceRegistration, SubjectDataKeys, SubjectId,
 };
 use brain_planner::executor::{
     FailedSpaceOpenCleanup, ResidentSpaceAdmission, ResidentSpaceClose, ResidentSpaceDirectory,
@@ -20,12 +25,22 @@ use brain_planner::executor::{
     SpaceStoreCapacity, SpaceStoreCharge, SpaceStoreOpenAttempt, SpaceStoreResource,
     SpaceUsePermitError,
 };
-use brain_storage::{
-    publish_space_generation, NamespaceCatalog, NewSpaceStage, SpaceGenerationPaths, SpaceIdentity,
+use brain_protocol::{SpaceCreateRequest, SpaceCreateResponse};
+use brain_server::{
+    space_create_queue, SpaceCreateError, SpaceCreateInputError, SpaceCreateJob, SpaceCreateOwner,
+    SpaceCreateResources, SpaceCreateResultError, SpaceCreateSubmitError,
 };
-use redb::{ReadableTable, TableDefinition};
+use brain_storage::{
+    publish_space_generation, GenerationIoError, NamespaceCatalog, NewSpaceStage,
+    SpaceGenerationPaths, SpaceIdentity,
+};
+use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use tempfile::TempDir;
 use uuid::Uuid;
+
+use brain_metadata::entity::keys::KeystoreEntityKeys;
+use brain_metadata::memory_frames::{append_memory_frame_at, read_generation_memory_frame};
+use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
 
 const LOCAL_NAMESPACE: u32 = 7;
 const CACHE: usize = 1024 * 1024;
@@ -46,6 +61,39 @@ struct Published {
 }
 
 impl Fixture {
+    fn custody(&self) -> GenerationKeystore<Arc<MemoryReplica>> {
+        GenerationKeystore::open_existing(
+            &self.root.path().join("fixture-custody"),
+            Arc::clone(&self.replica),
+            self.signer.verifier(),
+        )
+        .unwrap()
+    }
+
+    fn select(
+        &self,
+        custody: &mut GenerationKeystore<Arc<MemoryReplica>>,
+        space: SpaceId,
+    ) -> Result<SelectedActiveSpace, ActiveSpaceSelectionError> {
+        select_active_space(
+            &self.control,
+            &self.catalog,
+            NamespaceId::from(LOCAL_NAMESPACE),
+            space,
+            custody,
+            &self.ring,
+            NonZeroU64::new(4).unwrap(),
+        )
+    }
+
+    fn selection_bytes(&self, sibling: &Published) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        (
+            fs::read(self.control.path()).unwrap(),
+            fs::read(sibling.paths.records()).unwrap(),
+            fs::read(self.root.path().join("fixture-custody")).unwrap(),
+        )
+    }
+
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let catalog = NamespaceCatalog::reconcile(
@@ -249,7 +297,7 @@ impl Fixture {
                 *published.paths.identity().space().0.as_bytes(),
             );
             let receipts: TableDefinition<&[u8; 16], &[u8]> =
-                TableDefinition::new("__space_create_receipts_v1");
+                TableDefinition::new("__space_create_receipts");
             match fault {
                 0 => {
                     txn.open_table(receipts).unwrap().remove(&[77; 16]).unwrap();
@@ -294,7 +342,7 @@ impl Fixture {
 
     fn fault_active(&self, published: &Published, fault: u8) {
         let placements: TableDefinition<&[u8; 32], &[u8]> =
-            TableDefinition::new("space_placements_v1");
+            TableDefinition::new("space_placements");
         let identity = published.paths.identity();
         let mut key = [0; 32];
         key[..16].copy_from_slice(identity.namespace().as_bytes());
@@ -335,6 +383,2087 @@ fn request(
 
 fn cache() -> NonZeroUsize {
     NonZeroUsize::new(CACHE).unwrap()
+}
+
+fn create_resources(resident_cache: usize) -> SpaceCreateResources {
+    SpaceCreateResources::new(
+        cache(),
+        NonZeroUsize::new(resident_cache).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+        NonZeroU64::new(4).unwrap(),
+        NonZeroU64::new(4).unwrap(),
+    )
+    .unwrap()
+}
+
+fn native_create(
+    fixture: &mut Fixture,
+    custody: &mut GenerationKeystore<Arc<MemoryReplica>>,
+    directory: &mut ResidentSpaceDirectory,
+    number: u8,
+    id: [u8; 16],
+    metadata: Option<Vec<u8>>,
+    time: u64,
+) -> Result<SpaceCreateResponse, SpaceCreateError> {
+    SpaceCreateOwner::new(
+        &mut fixture.control,
+        &fixture.catalog,
+        NamespaceId::from(LOCAL_NAMESPACE),
+        custody,
+        &fixture.ring,
+        directory,
+        create_resources(CACHE),
+    )
+    .unwrap()
+    .create(
+        SpaceId::from([number; 16]),
+        format!("native-{number}"),
+        SpaceCreateRequest {
+            metadata,
+            request_id: id,
+            act_as: None,
+        },
+        time,
+    )
+}
+
+fn active_paths(fixture: &Fixture, number: u8) -> SpaceGenerationPaths {
+    let namespace = fixture
+        .catalog
+        .lookup(NamespaceId::from(LOCAL_NAMESPACE))
+        .unwrap();
+    let placement = SpacePlacements::new(
+        fixture.control.db(),
+        namespace.uuid(),
+        NonZeroU64::new(4).unwrap(),
+    )
+    .unwrap()
+    .lookup(SpaceId::from([number; 16]))
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        placement.state(),
+        brain_metadata::PlacementState::Active(_)
+    ));
+    SpaceGenerationPaths::new(
+        fixture.root.path(),
+        &namespace,
+        placement.intent().identity(),
+    )
+    .unwrap()
+}
+
+fn close_directory(directory: &mut ResidentSpaceDirectory, identity: SpaceIdentity) {
+    directory.begin_close(identity).unwrap();
+    assert!(matches!(
+        directory.poll_close(identity).unwrap(),
+        ResidentSpaceClose::Closed(_)
+    ));
+}
+
+fn resident_memory_row(published: &Published, id: MemoryId, marker: u8) -> MemoryMetadata {
+    MemoryMetadata::new_active(
+        id,
+        NamespaceId::from(LOCAL_NAMESPACE),
+        published.paths.identity().space(),
+        SessionId::DEFAULT,
+        id.slot(),
+        id.version(),
+        None,
+        TrustTier::Observed,
+        MemoryKind::Episodic,
+        [marker; 16],
+        0.5,
+        u32::from(marker),
+        1000 + u64::from(marker),
+    )
+}
+
+fn populate_resident_memories(
+    fixture: &Fixture,
+    published: &Published,
+    rows: &[(MemoryId, MemoryMetadata)],
+) {
+    let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    {
+        let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
+        for (id, row) in rows {
+            table.insert(id.to_be_bytes(), row).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    drop(db);
+}
+
+fn generation_payload_keys(
+    fixture: &Fixture,
+    published: &Published,
+    name: &str,
+    space_payload: bool,
+    subject: Option<SubjectId>,
+) -> KeystoreEntityKeys<Arc<MemoryReplica>> {
+    let store = Keystore::open(
+        &fixture.root.path().join(name),
+        Arc::new(MemoryReplica::new()),
+        fixture.signer.verifier(),
+    )
+    .unwrap();
+    let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+    let scope = GenerationKeyScope::new(published.paths.identity()).unwrap();
+    let keys = KeystoreEntityKeys::new(
+        store,
+        ring,
+        scope.names().namespace(),
+        scope.names().space(),
+    );
+    keys.mint_space_key().unwrap();
+    if space_payload {
+        keys.mint_space_payload_key().unwrap();
+    }
+    if let Some(subject) = subject {
+        keys.mint_subject(subject).unwrap();
+    }
+    keys
+}
+
+fn put_generation_content(
+    fixture: &Fixture,
+    published: &Published,
+    keys: &dyn SubjectDataKeys,
+    id: MemoryId,
+    subject: Option<SubjectId>,
+    text: Option<&str>,
+    vector: Option<[f32; brain_core::VECTOR_DIM]>,
+) {
+    let (db, pin) = fixture.pin(published).open_clean_pinned(cache()).unwrap();
+    let scope = brain_metadata::RowScope::new(
+        NamespaceId::from(LOCAL_NAMESPACE),
+        published.paths.identity().space(),
+    );
+    let mut row = resident_memory_row(published, id, 20);
+    row.text_size = text.map_or(0, |value| u32::try_from(value.len()).unwrap());
+    row.subject_bytes = subject.map(|value| value.to_bytes());
+    let txn = db.write_txn().unwrap();
+    txn.open_table(MEMORIES_TABLE)
+        .unwrap()
+        .insert(id.to_be_bytes(), &row)
+        .unwrap();
+    if let Some(text) = text {
+        let keying = MemoryKeying::of_row(scope, &row).unwrap();
+        put_text_keyed(&txn, Some(keys), &keying, id, text.as_bytes()).unwrap();
+    }
+    if let Some(vector) = vector {
+        append_memory_frame_at(
+            &txn,
+            &pin.generation().frame_paths().unwrap(),
+            scope,
+            keys,
+            id,
+            &vector,
+        )
+        .unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+    drop(pin);
+}
+
+#[test]
+fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
+    use brain_planner::executor::SpaceMemoryQuery;
+
+    let fixture = Fixture::new();
+    for (number, rows, text_size, resource) in [
+        (2, 4097, 0, "row"),
+        (4, 1, 8 * 1024 * 1024 + 1, "text byte"),
+    ] {
+        let published = fixture.publish(number);
+        let (db, pin) = fixture.pin(&published).open_clean_pinned(cache()).unwrap();
+        let txn = db.write_txn().unwrap();
+        {
+            let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
+            for slot in 1..=rows {
+                let id = MemoryId::pack(LOCAL_NAMESPACE, slot, 1);
+                let mut row = resident_memory_row(&published, id, 20);
+                row.text_size = text_size;
+                table.insert(id.to_be_bytes(), &row).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        drop(db);
+        drop(pin);
+
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(published.paths.identity()).unwrap();
+        let query = SpaceMemoryQuery::new("known term", None, NonZeroUsize::MIN, 0.0, false);
+        let result = operation.search_memories(
+            query,
+            |_| true,
+            |_| -> Result<brain_metadata::InMemoryEntityKeys, _> {
+                panic!("over-budget rows must never ask for payload keys")
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(ResidentSpaceRecordsError::SearchBudget { resource: actual, .. }) if actual == resource
+        ));
+    }
+}
+
+#[test]
+fn counted_generation_content_returns_independent_text_and_vectors_with_owned_lifetime() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let space_id = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let subject_id = MemoryId::pack(LOCAL_NAMESPACE, 2, 1);
+    let subject = SubjectId::from_bytes([9; 16]);
+    let first_keys =
+        generation_payload_keys(&fixture, &first, "first-payload-keys", true, Some(subject));
+    let sibling_keys = generation_payload_keys(
+        &fixture,
+        &sibling,
+        "sibling-payload-keys",
+        true,
+        Some(subject),
+    );
+    put_generation_content(
+        &fixture,
+        &first,
+        &first_keys,
+        space_id,
+        None,
+        Some("first text"),
+        Some([0.25; brain_core::VECTOR_DIM]),
+    );
+    put_generation_content(
+        &fixture,
+        &first,
+        &first_keys,
+        subject_id,
+        Some(subject),
+        Some("first subject text"),
+        Some([0.5; brain_core::VECTOR_DIM]),
+    );
+    put_generation_content(
+        &fixture,
+        &sibling,
+        &sibling_keys,
+        space_id,
+        None,
+        Some("sibling text"),
+        Some([0.75; brain_core::VECTOR_DIM]),
+    );
+    put_generation_content(
+        &fixture,
+        &sibling,
+        &sibling_keys,
+        subject_id,
+        Some(subject),
+        Some("sibling subject text"),
+        Some([1.0; brain_core::VECTOR_DIM]),
+    );
+    let resident = fixture.open(&first);
+    let bystander = fixture.open(&sibling);
+    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    let first_content = operation
+        .memory_content_get(space_id, &first_keys)
+        .unwrap()
+        .unwrap();
+    let sibling_content = sibling_use
+        .memory_content_get(space_id, &sibling_keys)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_content.0.memory_id(), sibling_content.0.memory_id());
+    assert_ne!(first_content.0.space_id(), sibling_content.0.space_id());
+    assert_eq!(first_content.1.as_deref(), Some("first text"));
+    assert_eq!(sibling_content.1.as_deref(), Some("sibling text"));
+    assert_eq!(first_content.2, Some([0.25; brain_core::VECTOR_DIM]));
+    assert_eq!(sibling_content.2, Some([0.75; brain_core::VECTOR_DIM]));
+    assert_eq!(
+        operation
+            .memory_content_get(subject_id, &first_keys)
+            .unwrap()
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("first subject text")
+    );
+    assert_eq!(
+        sibling_use
+            .memory_content_get(subject_id, &sibling_keys)
+            .unwrap()
+            .unwrap()
+            .2,
+        Some([1.0; brain_core::VECTOR_DIM])
+    );
+    assert!(matches!(
+        operation.memory_content_get(space_id, &sibling_keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::Unreadable
+        ))
+    ));
+    assert_eq!(
+        operation
+            .memory_content_get(MemoryId::pack(8, 1, 1), &first_keys)
+            .unwrap(),
+        None
+    );
+    let draining = resident.begin_close();
+    assert_eq!(draining.active(), 1);
+    let draining = match draining.try_close() {
+        Err(owner) => owner,
+        Ok(_) => panic!("content use owns file"),
+    };
+    assert_eq!(
+        operation
+            .memory_content_get(space_id, &first_keys)
+            .unwrap()
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("first text")
+    );
+    drop(operation);
+    assert!(draining.try_close().is_ok());
+    drop(sibling_use);
+    assert!(bystander.begin_close().try_close().is_ok());
+    assert_eq!(first_content.1.as_deref(), Some("first text"));
+    assert_eq!(sibling_content.2.unwrap()[0], 0.75);
+}
+
+#[test]
+fn generation_frame_read_refuses_missing_key_frame_text_and_substituted_directory() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let id = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let subject_id = MemoryId::pack(LOCAL_NAMESPACE, 2, 1);
+    let empty = MemoryId::pack(LOCAL_NAMESPACE, 3, 1);
+    let bad_text = MemoryId::pack(LOCAL_NAMESPACE, 4, 1);
+    let subject = SubjectId::from_bytes([9; 16]);
+    let keys = generation_payload_keys(&fixture, &first, "read-payload-keys", true, Some(subject));
+    let no_keys = generation_payload_keys(&fixture, &first, "empty-payload-keys", false, None);
+    let wrong_keys = generation_payload_keys(&fixture, &first, "wrong-payload-keys", true, None);
+    put_generation_content(
+        &fixture,
+        &first,
+        &keys,
+        id,
+        None,
+        None,
+        Some([0.25; brain_core::VECTOR_DIM]),
+    );
+    put_generation_content(
+        &fixture,
+        &first,
+        &keys,
+        subject_id,
+        Some(subject),
+        None,
+        Some([0.5; brain_core::VECTOR_DIM]),
+    );
+    put_generation_content(&fixture, &first, &keys, empty, None, None, None);
+    let mut bad = resident_memory_row(&first, bad_text, 10);
+    bad.text_size = 10;
+    populate_resident_memories(&fixture, &first, &[(bad_text, bad)]);
+    let (segment, frame_offset) = {
+        let db = fixture.pin(&first).open_clean(cache()).unwrap();
+        let txn = db.read_txn().unwrap();
+        let pointer = brain_metadata::memory_vector_pointer_get(&txn, id)
+            .unwrap()
+            .unwrap();
+        (pointer.segment, pointer.frame_offset)
+    };
+    let resident = fixture.open(&first);
+    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    assert!(matches!(
+        operation.memory_content_get(id, &no_keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::NoSpaceKey
+        ))
+    ));
+    assert!(matches!(
+        operation.memory_content_get(subject_id, &wrong_keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::NoSubjectKey
+        ))
+    ));
+    assert!(matches!(
+        operation.memory_content_get(id, &wrong_keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::Unreadable
+        ))
+    ));
+    let content = operation
+        .memory_content_get(empty, &no_keys)
+        .unwrap()
+        .unwrap();
+    assert!(content.1.is_none() && content.2.is_none());
+    assert!(matches!(
+        operation.memory_content_get(bad_text, &keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::Unreadable
+        ))
+    ));
+    // The standalone frame adapter also refuses a row paired with a sibling pin.
+    let sibling_pin = fixture.pin(&sibling);
+    let db = sibling_pin.open_clean(cache()).unwrap();
+    let txn = db.read_txn().unwrap();
+    let row = operation.memory_get(id).unwrap().unwrap();
+    let sibling_pin = fixture.pin(&sibling);
+    assert_eq!(
+        read_generation_memory_frame(
+            sibling_pin.generation(),
+            &txn,
+            NamespaceId::from(LOCAL_NAMESPACE),
+            &row,
+            &keys
+        ),
+        Err(MemoryPayloadError::NoRow)
+    );
+    drop(txn);
+    drop(db);
+    drop(sibling_pin);
+    let segment_path = brain_storage::layout::SpacePaths {
+        root: first.paths.root().to_path_buf(),
+    }
+    .vector_segment(segment);
+    let retained = fixture.root.path().join("retained-segment");
+    fs::rename(&segment_path, &retained).unwrap();
+    assert!(matches!(
+        operation.memory_content_get(id, &keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::AbsentVectorSegment { .. }
+        ))
+    ));
+    fs::rename(&retained, &segment_path).unwrap();
+    let original = fs::read(&segment_path).unwrap();
+    let mut bytes = original.clone();
+    let sealed_start = usize::try_from(frame_offset).unwrap()
+        + brain_storage::frames::FRAME_NONCE_BYTES
+        + brain_storage::frames::FRAME_LEN_BYTES;
+    bytes[sealed_start] ^= 1;
+    fs::write(&segment_path, &bytes).unwrap();
+    assert!(matches!(
+        operation.memory_content_get(id, &keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::Unreadable
+        ))
+    ));
+    fs::write(&segment_path, original).unwrap();
+    assert_eq!(
+        operation.memory_content_get(id, &keys).unwrap().unwrap().2,
+        Some([0.25; brain_core::VECTOR_DIM])
+    );
+    let retained_vectors = fixture.root.path().join("retained-vectors");
+    fs::rename(first.paths.vectors(), &retained_vectors).unwrap();
+    std::os::unix::fs::symlink(sibling.paths.vectors(), first.paths.vectors()).unwrap();
+    assert!(operation.memory_content_get(id, &keys).is_err());
+    drop(operation);
+    assert!(resident.begin_close().try_close().is_ok());
+}
+
+#[test]
+fn generation_frame_paths_remain_at_the_held_root_after_pathname_substitution() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let id = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let keys = generation_payload_keys(&fixture, &first, "held-path-keys", true, None);
+    put_generation_content(
+        &fixture,
+        &first,
+        &keys,
+        id,
+        None,
+        Some("held first text"),
+        Some([0.25; brain_core::VECTOR_DIM]),
+    );
+    let resident = fixture.open(&first);
+    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    let retained = fixture.root.path().join("retained-generation");
+    fs::rename(first.paths.root(), &retained).unwrap();
+    std::os::unix::fs::symlink(sibling.paths.root(), first.paths.root()).unwrap();
+    let before = fs::read(sibling.paths.records()).unwrap();
+    let content = operation.memory_content_get(id, &keys).unwrap().unwrap();
+    assert_eq!(content.1.as_deref(), Some("held first text"));
+    assert_eq!(content.2, Some([0.25; brain_core::VECTOR_DIM]));
+    assert_eq!(fs::read(sibling.paths.records()).unwrap(), before);
+    assert!(brain_storage::PinnedSpaceGeneration::open_published(
+        &first.paths,
+        brain_storage::GenerationFileIdentity::new(1, 1).unwrap()
+    )
+    .is_err());
+    drop(operation);
+    assert!(resident.begin_close().try_close().is_ok());
+}
+
+#[test]
+fn counted_memory_reads_keep_identical_sibling_ids_separate_and_hydrate_in_input_order() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let live = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let other = MemoryId::pack(LOCAL_NAMESPACE, 2, 1);
+    let tombstone = MemoryId::pack(LOCAL_NAMESPACE, 3, 1);
+    let missing = MemoryId::pack(LOCAL_NAMESPACE, 4, 1);
+    let foreign = MemoryId::pack(8, 1, 1);
+    let mut expected = Vec::new();
+    for (published, marker) in [(&first, 20), (&sibling, 40)] {
+        let first_row = resident_memory_row(published, live, marker);
+        let second_row = resident_memory_row(published, other, marker + 1);
+        let mut tombstone_row = resident_memory_row(published, tombstone, marker + 2);
+        tombstone_row.set_flag(memory_flags::ACTIVE, false);
+        tombstone_row.tombstoned_at_unix_nanos = Some(1999);
+        // Reading this foreign key would encounter a mismatched stored ID.
+        // Namespace exclusion must happen before looking up that ID.
+        let foreign_row = resident_memory_row(published, live, marker + 3);
+        populate_resident_memories(
+            &fixture,
+            published,
+            &[
+                (live, first_row.clone()),
+                (other, second_row.clone()),
+                (tombstone, tombstone_row),
+                (foreign, foreign_row),
+            ],
+        );
+        expected.push((first_row, second_row));
+    }
+    let resident = fixture.open(&first);
+    let bystander = fixture.open(&sibling);
+    let first_use = resident.try_acquire(first.paths.identity()).unwrap();
+    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    let before = (
+        fs::read(first.paths.records()).unwrap(),
+        fs::read(sibling.paths.records()).unwrap(),
+    );
+    let candidates = [other, missing, live, tombstone, foreign, live];
+    let budget = NonZeroUsize::new(candidates.len()).unwrap();
+    let first_rows = first_use.memory_hydrate(&candidates, budget).unwrap();
+    let sibling_rows = sibling_use.memory_hydrate(&candidates, budget).unwrap();
+    for (operation, rows, own) in [
+        (&first_use, &first_rows, &expected[0]),
+        (&sibling_use, &sibling_rows, &expected[1]),
+    ] {
+        assert_eq!(
+            rows,
+            &vec![
+                Some(own.1.clone()),
+                None,
+                Some(own.0.clone()),
+                None,
+                None,
+                Some(own.0.clone())
+            ]
+        );
+        assert_eq!(operation.memory_get(live).unwrap(), Some(own.0.clone()));
+        for absent in [missing, tombstone, foreign] {
+            assert_eq!(operation.memory_get(absent).unwrap(), None);
+        }
+        assert_eq!(
+            operation
+                .memory_hydrate(&[], NonZeroUsize::new(1).unwrap())
+                .unwrap(),
+            Vec::new()
+        );
+    }
+    assert_eq!(
+        first_rows[2].as_ref().unwrap().memory_id(),
+        sibling_rows[2].as_ref().unwrap().memory_id()
+    );
+    assert_ne!(
+        first_rows[2].as_ref().unwrap().space_id(),
+        sibling_rows[2].as_ref().unwrap().space_id()
+    );
+    assert_eq!(first_rows[2].as_ref().unwrap().text_size, 20);
+    assert_eq!(sibling_rows[2].as_ref().unwrap().text_size, 40);
+    assert_eq!(
+        (
+            fs::read(first.paths.records()).unwrap(),
+            fs::read(sibling.paths.records()).unwrap()
+        ),
+        before
+    );
+    drop(first_use);
+    drop(sibling_use);
+    assert!(resident.begin_close().try_close().is_ok());
+    assert!(bystander.begin_close().try_close().is_ok());
+    assert_eq!(first_rows[0].as_ref().unwrap().text_size, 21); // fully owned after engine close
+    assert_eq!(sibling_rows[0].as_ref().unwrap().text_size, 41);
+}
+
+#[test]
+fn counted_memory_key_and_owner_faults_are_typed_and_budget_precedes_bad_rows() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let live = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let wrong_space = MemoryId::pack(LOCAL_NAMESPACE, 7, 1);
+    let wrong_key = MemoryId::pack(LOCAL_NAMESPACE, 8, 1);
+    let wrong_namespace = MemoryId::pack(LOCAL_NAMESPACE, 9, 1);
+    let dead_wrong_owner = MemoryId::pack(LOCAL_NAMESPACE, 10, 1);
+    let mut wrong_space_row = resident_memory_row(&first, wrong_space, 27);
+    wrong_space_row.space_id_bytes = *sibling.paths.identity().space().0.as_bytes();
+    let wrong_key_row = resident_memory_row(&first, MemoryId::pack(LOCAL_NAMESPACE, 88, 1), 28);
+    let mut wrong_namespace_row = resident_memory_row(&first, wrong_namespace, 29);
+    wrong_namespace_row.namespace_id = 8;
+    let mut dead_row = resident_memory_row(&first, dead_wrong_owner, 30);
+    dead_row.space_id_bytes = *sibling.paths.identity().space().0.as_bytes();
+    dead_row.set_flag(memory_flags::ACTIVE, false);
+    populate_resident_memories(
+        &fixture,
+        &first,
+        &[
+            (live, resident_memory_row(&first, live, 20)),
+            (wrong_space, wrong_space_row),
+            (wrong_key, wrong_key_row),
+            (wrong_namespace, wrong_namespace_row),
+            (dead_wrong_owner, dead_row),
+        ],
+    );
+    let faults = [wrong_space, wrong_key, wrong_namespace, dead_wrong_owner];
+    let sibling_rows: Vec<_> = faults
+        .iter()
+        .map(|id| (*id, resident_memory_row(&sibling, *id, 40)))
+        .collect();
+    populate_resident_memories(&fixture, &sibling, &sibling_rows);
+    let resident = fixture.open(&first);
+    let bystander = fixture.open(&sibling);
+    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    let before = (
+        fs::read(first.paths.records()).unwrap(),
+        fs::read(sibling.paths.records()).unwrap(),
+    );
+    for id in faults {
+        let single = operation.memory_get(id);
+        let batch = operation.memory_hydrate(&[id], NonZeroUsize::new(1).unwrap());
+        if id == wrong_key {
+            assert!(matches!(
+                single,
+                Err(ResidentSpaceRecordsError::MemoryKeyMismatch)
+            ));
+            assert!(matches!(
+                batch,
+                Err(ResidentSpaceRecordsError::MemoryKeyMismatch)
+            ));
+        } else {
+            assert!(matches!(
+                single,
+                Err(ResidentSpaceRecordsError::MemoryOwnerMismatch)
+            ));
+            assert!(matches!(
+                batch,
+                Err(ResidentSpaceRecordsError::MemoryOwnerMismatch)
+            ));
+        }
+        assert!(
+            matches!(operation.memory_hydrate(&[id, live], NonZeroUsize::new(1).unwrap()),
+            Err(ResidentSpaceRecordsError::MemoryBatchLimit { requested: 2, budget }) if budget.get() == 1)
+        );
+        assert_eq!(
+            sibling_use.memory_get(id).unwrap(),
+            Some(resident_memory_row(&sibling, id, 40))
+        );
+    }
+    assert!(matches!(
+        operation.memory_hydrate(&[live, wrong_space], NonZeroUsize::new(2).unwrap()),
+        Err(ResidentSpaceRecordsError::MemoryOwnerMismatch)
+    ));
+    assert_eq!(
+        (
+            fs::read(first.paths.records()).unwrap(),
+            fs::read(sibling.paths.records()).unwrap()
+        ),
+        before
+    );
+    drop(operation);
+    drop(sibling_use);
+    assert!(resident.begin_close().try_close().is_ok());
+    assert!(bystander.begin_close().try_close().is_ok());
+}
+
+#[test]
+fn foreign_memory_ids_skip_missing_table_and_failed_reads_keep_the_counted_owner() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let local = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let foreign = [MemoryId::pack(8, 1, 1), MemoryId::pack(9, 1, 1)];
+    populate_resident_memories(
+        &fixture,
+        &sibling,
+        &[(local, resident_memory_row(&sibling, local, 40))],
+    );
+    let db = fixture.pin(&first).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    assert!(txn.delete_table(MEMORIES_TABLE).unwrap());
+    txn.commit().unwrap();
+    drop(db);
+    let resident = fixture.open(&first);
+    let bystander = fixture.open(&sibling);
+    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    for id in foreign {
+        assert_eq!(operation.memory_get(id).unwrap(), None);
+    }
+    assert_eq!(
+        operation
+            .memory_hydrate(&foreign, NonZeroUsize::new(2).unwrap())
+            .unwrap(),
+        vec![None, None]
+    );
+    assert!(matches!(
+        operation.memory_get(local),
+        Err(ResidentSpaceRecordsError::MemoryTable(
+            redb::TableError::TableDoesNotExist(_)
+        ))
+    ));
+    assert!(matches!(
+        operation.memory_hydrate(&[local, foreign[0]], NonZeroUsize::new(1).unwrap()),
+        Err(ResidentSpaceRecordsError::MemoryBatchLimit { requested: 2, .. })
+    ));
+    let draining = resident.begin_close();
+    assert_eq!(draining.active(), 1);
+    let draining = match draining.try_close() {
+        Err(owner) => owner,
+        Ok(_) => panic!("read permit still owns file"),
+    };
+    assert!(fixture.pin(&first).open_clean(cache()).is_err());
+    assert_eq!(operation.memory_get(foreign[0]).unwrap(), None);
+    assert_eq!(
+        sibling_use.memory_get(local).unwrap(),
+        Some(resident_memory_row(&sibling, local, 40))
+    );
+    drop(operation);
+    assert!(draining.try_close().is_ok());
+    drop(sibling_use);
+    assert!(bystander.begin_close().try_close().is_ok());
+}
+
+fn queued_create(
+    number: u8,
+    metadata: Option<Vec<u8>>,
+    time: u64,
+    deadline: std::time::Instant,
+) -> SpaceCreateJob {
+    SpaceCreateJob::new(
+        "fixture".into(),
+        SpaceId::from([number; 16]),
+        format!("native-{number}"),
+        SpaceCreateRequest {
+            metadata,
+            request_id: [77; 16],
+            act_as: None,
+        },
+        time,
+        deadline,
+    )
+    .unwrap()
+}
+
+fn execute_queued_create(
+    fixture: &mut Fixture,
+    custody: &mut GenerationKeystore<Arc<MemoryReplica>>,
+    directory: &mut ResidentSpaceDirectory,
+    job: SpaceCreateJob,
+) -> Result<SpaceCreateResponse, SpaceCreateError> {
+    let (name, space, label, request, time) = job.into_parts();
+    // The actual namespace lookup belongs here, on the blocking owner. This
+    // isolated fixture has one deterministic authenticated name-to-ID mapping.
+    let namespace = match name.as_str() {
+        "fixture" => NamespaceId::from(LOCAL_NAMESPACE),
+        _ => return Err(SpaceCreateError::UnknownNamespace),
+    };
+    SpaceCreateOwner::new(
+        &mut fixture.control,
+        &fixture.catalog,
+        namespace,
+        custody,
+        &fixture.ring,
+        directory,
+        create_resources(CACHE),
+    )?
+    .create(space, label, request, time)
+}
+
+#[test]
+fn create_queue_validates_current_payload_and_namespace_before_admission() {
+    use brain_metadata::namespace::{InvalidNamespaceName, NAMESPACE_NAME_MAX_LEN};
+    use brain_protocol::ops::memory::ActAs;
+    let deadline = std::time::Instant::now();
+    let request = || SpaceCreateRequest {
+        metadata: None,
+        request_id: [77; 16],
+        act_as: None,
+    };
+    let limit = brain_protocol::MAX_PAYLOAD_BYTES as usize;
+    assert!(SpaceCreateJob::new(
+        "fixture".into(),
+        SpaceId::from([2; 16]),
+        "a".repeat(limit),
+        request(),
+        1,
+        deadline
+    )
+    .is_ok());
+    let mut too_large = request();
+    too_large.metadata = Some(vec![0]);
+    assert!(matches!(
+        SpaceCreateJob::new(
+            "fixture".into(),
+            SpaceId::from([2; 16]),
+            "a".repeat(limit),
+            too_large,
+            1,
+            deadline
+        ),
+        Err(SpaceCreateInputError::InputTooLarge)
+    ));
+    for (name, reason) in [
+        ("".into(), InvalidNamespaceName::Empty),
+        (
+            "x".repeat(NAMESPACE_NAME_MAX_LEN + 1),
+            InvalidNamespaceName::TooLong,
+        ),
+        ("Uppercase".into(), InvalidNamespaceName::Shape),
+    ] {
+        assert!(
+            matches!(SpaceCreateJob::new(name, SpaceId::from([2;16]), "native-2".into(),
+            request(), 1, deadline), Err(SpaceCreateInputError::Namespace(actual)) if actual == reason)
+        );
+    }
+    let mut unresolved = request();
+    unresolved.act_as = Some(ActAs {
+        namespace: "fixture".into(),
+        space: "native-2".into(),
+        subject: String::new(),
+        grant: 0,
+    });
+    assert!(matches!(
+        SpaceCreateJob::new(
+            "fixture".into(),
+            SpaceId::from([2; 16]),
+            "native-2".into(),
+            unresolved,
+            1,
+            deadline
+        ),
+        Err(SpaceCreateInputError::UnresolvedScope)
+    ));
+}
+
+#[test]
+fn create_queue_full_stopping_and_reply_observation_keep_distinct_ownership() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let (submit, receiver) = space_create_queue(NonZeroUsize::new(1).unwrap());
+    let mut observed = submit
+        .try_submit(queued_create(2, None, 200, now + Duration::from_secs(1)))
+        .unwrap();
+    assert!(matches!(observed.try_result(), Ok(None)));
+    let refused = submit
+        .try_submit(queued_create(4, Some(vec![4]), 400, now))
+        .err()
+        .unwrap();
+    assert_eq!(refused.reason(), SpaceCreateSubmitError::Full);
+    let (reason, job) = refused.into_parts();
+    assert_eq!(reason, SpaceCreateSubmitError::Full);
+    let (namespace, space, label, request, time) = job.into_parts();
+    assert_eq!(
+        (
+            namespace.as_str(),
+            space,
+            label.as_str(),
+            request.metadata,
+            time
+        ),
+        (
+            "fixture",
+            SpaceId::from([4; 16]),
+            "native-4",
+            Some(vec![4]),
+            400
+        )
+    );
+    submit.close();
+    let mut calls = 0;
+    let operation = receiver.run_with_clock(
+        |job| {
+            calls += 1;
+            let (_, _, label, _, time) = job.into_parts();
+            Ok(SpaceCreateResponse {
+                space: label,
+                created: true,
+                created_at_unix_nanos: time,
+                last_active_unix_nanos: time,
+                memory_count: 0,
+                session_count: 0,
+            })
+        },
+        || now,
+    );
+    drop(operation);
+    assert_eq!(calls, 1);
+    assert_eq!(
+        observed
+            .try_result()
+            .unwrap()
+            .unwrap()
+            .created_at_unix_nanos,
+        200
+    );
+    let (submit, receiver) = space_create_queue(NonZeroUsize::new(1).unwrap());
+    let mut observation = submit.try_submit(queued_create(2, None, 200, now)).unwrap();
+    drop(receiver);
+    assert!(matches!(
+        observation.try_result(),
+        Err(SpaceCreateResultError::WorkerStopped)
+    ));
+    let refused = submit
+        .try_submit(queued_create(4, None, 400, now))
+        .err()
+        .unwrap();
+    assert_eq!(refused.reason(), SpaceCreateSubmitError::Stopping);
+    assert_eq!(refused.into_parts().1.space(), SpaceId::from([4; 16]));
+}
+
+#[test]
+fn create_queue_checks_absolute_deadline_at_actual_start_including_equality() {
+    use std::time::{Duration, Instant};
+    let origin = Instant::now();
+    let actual_start = origin + Duration::from_secs(2);
+    let (submit, receiver) = space_create_queue(NonZeroUsize::new(3).unwrap());
+    let past = submit
+        .try_submit(queued_create(2, None, 200, origin + Duration::from_secs(1)))
+        .unwrap();
+    let equal = submit
+        .try_submit(queued_create(4, None, 400, actual_start))
+        .unwrap();
+    let future = submit
+        .try_submit(queued_create(
+            6,
+            None,
+            600,
+            actual_start + Duration::from_secs(1),
+        ))
+        .unwrap();
+    submit.close();
+    let mut calls = Vec::new();
+    let operation = receiver.run_with_clock(
+        |job| {
+            calls.push(job.space());
+            Err(SpaceCreateError::UnknownNamespace)
+        },
+        || actual_start,
+    );
+    drop(operation);
+    assert_eq!(calls, vec![SpaceId::from([6; 16])]);
+    for observation in [past, equal] {
+        assert!(matches!(
+            futures_lite::future::block_on(observation.result()),
+            Err(SpaceCreateResultError::ExpiredBeforeStart)
+        ));
+    }
+    assert!(matches!(
+        futures_lite::future::block_on(future.result()),
+        Err(SpaceCreateResultError::Create(
+            SpaceCreateError::UnknownNamespace
+        ))
+    ));
+}
+
+#[test]
+fn create_queue_admitted_publication_survives_observer_drop_and_drains_sibling() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    let mut fixture = Fixture::new();
+    let mut custody = GenerationKeystore::create(
+        &fixture.root.path().join("fixture-custody"),
+        Arc::clone(&fixture.replica),
+        fixture.signer.verifier(),
+    )
+    .unwrap();
+    let mut directory = directory(2, 1);
+    let origin = Instant::now();
+    let clock = AtomicU64::new(0);
+    let (submit, receiver) = space_create_queue(NonZeroUsize::new(1).unwrap());
+    let abandoned = submit
+        .try_submit(queued_create(
+            2,
+            Some(vec![2]),
+            200,
+            origin + Duration::from_secs(1),
+        ))
+        .unwrap();
+    std::thread::scope(|scope| {
+        let (entered, admitted) = flume::bounded(0);
+        let (release, gate) = flume::bounded(0);
+        let fixture = &mut fixture;
+        let custody = &mut custody;
+        let directory = &mut directory;
+        let worker_clock = &clock;
+        let worker = scope.spawn(move || {
+            let mut first = true;
+            let operation = receiver.run_with_clock(
+                |job| {
+                    let (name, space, label, request, time) = job.into_parts();
+                    let namespace = match name.as_str() {
+                        "fixture" => NamespaceId::from(LOCAL_NAMESPACE),
+                        _ => return Err(SpaceCreateError::UnknownNamespace),
+                    };
+                    let mut owner = SpaceCreateOwner::new(
+                        &mut fixture.control,
+                        &fixture.catalog,
+                        namespace,
+                        custody,
+                        &fixture.ring,
+                        directory,
+                        create_resources(CACHE),
+                    )?;
+                    if first {
+                        first = false;
+                        // Handshake is inside the admitted real operation, holding
+                        // its actual namespace/custody/directory borrows.
+                        entered.send(()).unwrap();
+                        gate.recv().unwrap();
+                    }
+                    owner.create(space, label, request, time)
+                },
+                || origin + Duration::from_secs(worker_clock.load(Ordering::Acquire)),
+            );
+            drop(operation); // returned to the owning blocking worker after drain
+        });
+        admitted.recv().unwrap();
+        drop(abandoned);
+        clock.store(2, Ordering::Release); // started first job is now past deadline
+        let sibling = submit
+            .try_submit(queued_create(
+                4,
+                Some(vec![4]),
+                400,
+                origin + Duration::from_secs(10),
+            ))
+            .unwrap();
+        let refused = submit
+            .try_submit(queued_create(
+                6,
+                None,
+                600,
+                origin + Duration::from_secs(10),
+            ))
+            .err()
+            .unwrap();
+        assert_eq!(refused.reason(), SpaceCreateSubmitError::Full);
+        submit.close();
+        release.send(()).unwrap();
+        // Join before consuming this still-live observation: it holds no input
+        // sender and neither bounded reply send can block worker shutdown.
+        worker.join().unwrap();
+        let response = futures_lite::future::block_on(sibling.result()).unwrap();
+        assert!(response.created);
+        assert_eq!(response.created_at_unix_nanos, 400);
+    });
+    let first = active_paths(&fixture, 2);
+    let sibling = active_paths(&fixture, 4);
+    let response = native_create(
+        &mut fixture,
+        &mut custody,
+        &mut directory,
+        2,
+        [77; 16],
+        Some(vec![2]),
+        99999,
+    )
+    .unwrap();
+    assert!(response.created);
+    assert_eq!(response.created_at_unix_nanos, 200);
+    assert_eq!(response.space, "native-2");
+    close_directory(&mut directory, first.identity());
+    close_directory(&mut directory, sibling.identity());
+    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
+}
+
+#[test]
+fn create_queue_preserves_real_conflict_and_expires_before_storage_mutation() {
+    use std::time::{Duration, Instant};
+    let mut fixture = Fixture::new();
+    let mut custody = GenerationKeystore::create(
+        &fixture.root.path().join("fixture-custody"),
+        Arc::clone(&fixture.replica),
+        fixture.signer.verifier(),
+    )
+    .unwrap();
+    let mut directory = directory(1, 1);
+    native_create(
+        &mut fixture,
+        &mut custody,
+        &mut directory,
+        2,
+        [77; 16],
+        Some(vec![2]),
+        200,
+    )
+    .unwrap();
+    let paths = active_paths(&fixture, 2);
+    let before = (
+        fs::read(fixture.control.path()).unwrap(),
+        fs::read(paths.records()).unwrap(),
+        fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
+    );
+    let now = Instant::now();
+    let (submit, receiver) = space_create_queue(NonZeroUsize::new(2).unwrap());
+    let conflict = submit
+        .try_submit(queued_create(
+            2,
+            Some(vec![]),
+            999,
+            now + Duration::from_secs(1),
+        ))
+        .unwrap();
+    let expired = submit
+        .try_submit(queued_create(4, Some(vec![4]), 400, now))
+        .unwrap();
+    submit.close();
+    let operation = receiver.run_with_clock(
+        |job| execute_queued_create(&mut fixture, &mut custody, &mut directory, job),
+        || now,
+    );
+    drop(operation);
+    assert!(matches!(
+        futures_lite::future::block_on(conflict.result()),
+        Err(SpaceCreateResultError::Create(
+            SpaceCreateError::Publication(brain_metadata::SpacePublicationError::Placement(
+                brain_metadata::PlacementError::RequestConflict
+            ))
+        ))
+    ));
+    assert!(matches!(
+        futures_lite::future::block_on(expired.result()),
+        Err(SpaceCreateResultError::ExpiredBeforeStart)
+    ));
+    assert_eq!(
+        (
+            fs::read(fixture.control.path()).unwrap(),
+            fs::read(paths.records()).unwrap(),
+            fs::read(fixture.root.path().join("fixture-custody")).unwrap()
+        ),
+        before
+    );
+    assert_eq!(
+        directory.reserved(),
+        SpaceStoreCapacity::new(1, 0, CACHE as u64, 4)
+    );
+    close_directory(&mut directory, paths.identity());
+}
+
+#[test]
+fn native_create_owner_preserves_durable_result_and_current_scoped_protocol_fields() {
+    let mut fixture = Fixture::new();
+    let mut custody = GenerationKeystore::create(
+        &fixture.root.path().join("fixture-custody"),
+        Arc::clone(&fixture.replica),
+        fixture.signer.verifier(),
+    )
+    .unwrap();
+    let mut directory = directory(2, 1);
+    let first = native_create(
+        &mut fixture,
+        &mut custody,
+        &mut directory,
+        2,
+        [77; 16],
+        Some(vec![2]),
+        200,
+    )
+    .unwrap();
+    let sibling = native_create(
+        &mut fixture,
+        &mut custody,
+        &mut directory,
+        4,
+        [77; 16],
+        Some(vec![4]),
+        400,
+    )
+    .unwrap();
+    assert_eq!(
+        first,
+        SpaceCreateResponse {
+            space: "native-2".into(),
+            created: true,
+            created_at_unix_nanos: 200,
+            last_active_unix_nanos: 200,
+            memory_count: 0,
+            session_count: 0
+        }
+    );
+    assert!(sibling.created);
+    assert_eq!(sibling.created_at_unix_nanos, 400);
+    let first_paths = active_paths(&fixture, 2);
+    let sibling_paths = active_paths(&fixture, 4);
+    assert_ne!(first_paths.identity(), sibling_paths.identity());
+    let before = (
+        fs::read(fixture.control.path()).unwrap(),
+        fs::read(first_paths.records()).unwrap(),
+        fs::read(sibling_paths.records()).unwrap(),
+        fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
+    );
+    assert_eq!(
+        native_create(
+            &mut fixture,
+            &mut custody,
+            &mut directory,
+            2,
+            [77; 16],
+            Some(vec![2]),
+            999
+        )
+        .unwrap(),
+        first
+    );
+    assert!(matches!(
+        native_create(
+            &mut fixture,
+            &mut custody,
+            &mut directory,
+            2,
+            [77; 16],
+            Some(vec![]),
+            999
+        ),
+        Err(SpaceCreateError::Publication(
+            brain_metadata::SpacePublicationError::Placement(
+                brain_metadata::PlacementError::RequestConflict
+            )
+        ))
+    ));
+    assert_eq!(
+        (
+            fs::read(fixture.control.path()).unwrap(),
+            fs::read(first_paths.records()).unwrap(),
+            fs::read(sibling_paths.records()).unwrap(),
+            fs::read(fixture.root.path().join("fixture-custody")).unwrap()
+        ),
+        before
+    );
+    // Evolve the actual current row after releasing its prior resident writer.
+    close_directory(&mut directory, first_paths.identity());
+    let db = fixture
+        .select(&mut custody, first_paths.identity().space())
+        .unwrap()
+        .pin()
+        .unwrap()
+        .open_clean(cache())
+        .unwrap();
+    let mut row = SpaceMetadata::new(200, "updated-native-2".into(), None);
+    row.memory_count = 41;
+    row.session_count = 7;
+    row.last_active_unix_nanos = 12345;
+    let txn = db.write_txn().unwrap();
+    txn.open_table(SPACES_TABLE)
+        .unwrap()
+        .insert(&space_key(LOCAL_NAMESPACE, [2; 16]), &row)
+        .unwrap();
+    txn.commit().unwrap();
+    drop(db);
+    let repeated = native_create(
+        &mut fixture,
+        &mut custody,
+        &mut directory,
+        2,
+        [77; 16],
+        Some(vec![2]),
+        99999,
+    )
+    .unwrap();
+    assert_eq!(
+        repeated,
+        SpaceCreateResponse {
+            space: "updated-native-2".into(),
+            created: true,
+            created_at_unix_nanos: 200,
+            last_active_unix_nanos: 12345,
+            memory_count: 41,
+            session_count: 7
+        }
+    );
+    let existing = native_create(
+        &mut fixture,
+        &mut custody,
+        &mut directory,
+        2,
+        [78; 16],
+        None,
+        99999,
+    )
+    .unwrap();
+    assert_eq!(
+        existing,
+        SpaceCreateResponse {
+            created: false,
+            ..repeated
+        }
+    );
+    assert_eq!(
+        native_create(
+            &mut fixture,
+            &mut custody,
+            &mut directory,
+            4,
+            [77; 16],
+            Some(vec![4]),
+            99999
+        )
+        .unwrap(),
+        sibling
+    );
+    close_directory(&mut directory, first_paths.identity());
+    close_directory(&mut directory, sibling_paths.identity());
+    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
+}
+
+#[test]
+fn native_create_owner_bounds_cache_from_actual_open_config_and_keeps_published_receipt_on_refusal()
+{
+    let mut fixture = Fixture::new();
+    let mut custody = GenerationKeystore::create(
+        &fixture.root.path().join("fixture-custody"),
+        Arc::clone(&fixture.replica),
+        fixture.signer.verifier(),
+    )
+    .unwrap();
+    let mut directory = directory(1, 1);
+    let mut owner = SpaceCreateOwner::new(
+        &mut fixture.control,
+        &fixture.catalog,
+        NamespaceId::from(LOCAL_NAMESPACE),
+        &mut custody,
+        &fixture.ring,
+        &mut directory,
+        create_resources(2 * CACHE),
+    )
+    .unwrap();
+    assert!(matches!(
+        owner.create(
+            SpaceId::from([2; 16]),
+            "native-2".into(),
+            SpaceCreateRequest {
+                metadata: Some(vec![2]),
+                request_id: [77; 16],
+                act_as: None
+            },
+            200
+        ),
+        Err(SpaceCreateError::Directory(
+            ResidentSpaceDirectoryError::Budget(SpaceStoreBudgetError::Exhausted(
+                SpaceStoreResource::CacheBytes
+            ))
+        ))
+    ));
+    drop(owner);
+    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
+    let published = active_paths(&fixture, 2);
+    let generation = published.identity();
+    let original = native_create(
+        &mut fixture,
+        &mut custody,
+        &mut directory,
+        2,
+        [77; 16],
+        Some(vec![2]),
+        999,
+    )
+    .unwrap();
+    assert!(original.created);
+    assert_eq!(original.created_at_unix_nanos, 200);
+    assert_eq!(
+        directory.reserved(),
+        SpaceStoreCapacity::new(1, 0, CACHE as u64, 4)
+    );
+    assert!(matches!(
+        native_create(
+            &mut fixture,
+            &mut custody,
+            &mut directory,
+            4,
+            [77; 16],
+            Some(vec![4]),
+            400
+        ),
+        Err(SpaceCreateError::Directory(
+            ResidentSpaceDirectoryError::Budget(SpaceStoreBudgetError::Exhausted(
+                SpaceStoreResource::Entries
+            ))
+        ))
+    ));
+    let sibling = active_paths(&fixture, 4);
+    assert_eq!(active_paths(&fixture, 2).identity(), generation);
+    assert_eq!(
+        native_create(
+            &mut fixture,
+            &mut custody,
+            &mut directory,
+            2,
+            [77; 16],
+            Some(vec![2]),
+            9999
+        )
+        .unwrap(),
+        original
+    );
+    close_directory(&mut directory, generation);
+    let retried = native_create(
+        &mut fixture,
+        &mut custody,
+        &mut directory,
+        4,
+        [77; 16],
+        Some(vec![4]),
+        9999,
+    )
+    .unwrap();
+    assert!(retried.created);
+    assert_eq!(retried.created_at_unix_nanos, 400);
+    assert_eq!(active_paths(&fixture, 4).identity(), sibling.identity());
+    close_directory(&mut directory, sibling.identity());
+    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
+}
+
+#[test]
+fn native_create_owner_reports_pending_and_join_pending_without_new_work() {
+    let mut fixture = Fixture::new();
+    let mut custody = GenerationKeystore::create(
+        &fixture.root.path().join("fixture-custody"),
+        Arc::clone(&fixture.replica),
+        fixture.signer.verifier(),
+    )
+    .unwrap();
+    let mut directory = directory(2, 1);
+    let original = native_create(
+        &mut fixture,
+        &mut custody,
+        &mut directory,
+        2,
+        [77; 16],
+        None,
+        200,
+    )
+    .unwrap();
+    let first = active_paths(&fixture, 2);
+    let namespace = fixture
+        .catalog
+        .lookup(NamespaceId::from(LOCAL_NAMESPACE))
+        .unwrap();
+    let pending = SpaceIdentity::new(
+        namespace.uuid(),
+        SpaceId::from([6; 16]),
+        SpaceId::from([7; 16]).0,
+    )
+    .unwrap();
+    let intent = StagedSpaceRegistration::new(
+        namespace.uuid(),
+        pending.space(),
+        [55; 16],
+        600,
+        "pending-6".into(),
+        None,
+    )
+    .unwrap()
+    .reservation(pending)
+    .unwrap();
+    SpacePlacements::new(
+        fixture.control.db(),
+        namespace.uuid(),
+        NonZeroU64::new(4).unwrap(),
+    )
+    .unwrap()
+    .reserve(intent)
+    .unwrap();
+    let before = (
+        fs::read(fixture.control.path()).unwrap(),
+        fs::read(first.records()).unwrap(),
+        fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
+    );
+    assert!(
+        matches!(native_create(&mut fixture, &mut custody, &mut directory, 6, [77;16], None, 999),
+        Err(SpaceCreateError::Pending(identity)) if identity == pending)
+    );
+    let pending_paths =
+        SpaceGenerationPaths::new(fixture.root.path(), &namespace, pending).unwrap();
+    assert!(!pending_paths.root().exists());
+    assert!(!pending_paths.staged_root().exists());
+    assert_eq!(
+        (
+            fs::read(fixture.control.path()).unwrap(),
+            fs::read(first.records()).unwrap(),
+            fs::read(fixture.root.path().join("fixture-custody")).unwrap()
+        ),
+        before
+    );
+    assert_eq!(
+        directory.reserved(),
+        SpaceStoreCapacity::new(1, 0, CACHE as u64, 4)
+    );
+    close_directory(&mut directory, first.identity());
+    let opening = directory_start(&mut directory, first.identity());
+    let before = (
+        fs::read(fixture.control.path()).unwrap(),
+        fs::read(first.records()).unwrap(),
+        fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
+    );
+    assert!(
+        matches!(native_create(&mut fixture, &mut custody, &mut directory, 2, [77;16], None, 999),
+        Err(SpaceCreateError::Opening(identity)) if identity == first.identity())
+    );
+    assert_eq!(
+        directory.reserved(),
+        SpaceStoreCapacity::new(1, 1, CACHE as u64, 4)
+    );
+    assert_eq!(
+        (
+            fs::read(fixture.control.path()).unwrap(),
+            fs::read(first.records()).unwrap(),
+            fs::read(fixture.root.path().join("fixture-custody")).unwrap()
+        ),
+        before
+    );
+    assert!(directory
+        .cleanup_failed_open(&opening, || Ok::<(), ()>(()))
+        .is_ok());
+    assert_eq!(
+        native_create(
+            &mut fixture,
+            &mut custody,
+            &mut directory,
+            2,
+            [77; 16],
+            None,
+            999
+        )
+        .unwrap(),
+        original
+    );
+    close_directory(&mut directory, first.identity());
+}
+
+#[test]
+fn native_create_owner_pin_and_clean_open_failures_release_only_failed_open_credit() {
+    for owner_fault in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut custody = GenerationKeystore::create(
+            &fixture.root.path().join("fixture-custody"),
+            Arc::clone(&fixture.replica),
+            fixture.signer.verifier(),
+        )
+        .unwrap();
+        let mut directory = directory(2, 1);
+        native_create(
+            &mut fixture,
+            &mut custody,
+            &mut directory,
+            2,
+            [77; 16],
+            Some(vec![2]),
+            200,
+        )
+        .unwrap();
+        let sibling_response = native_create(
+            &mut fixture,
+            &mut custody,
+            &mut directory,
+            4,
+            [77; 16],
+            Some(vec![4]),
+            400,
+        )
+        .unwrap();
+        let first = active_paths(&fixture, 2);
+        let sibling = active_paths(&fixture, 4);
+        close_directory(&mut directory, first.identity());
+        let observed = if owner_fault {
+            let db = fixture
+                .select(&mut custody, first.identity().space())
+                .unwrap()
+                .pin()
+                .unwrap()
+                .open_clean(cache())
+                .unwrap();
+            let txn = db.write_txn().unwrap();
+            {
+                let owners: TableDefinition<&str, &[u8]> =
+                    TableDefinition::new("__space_records_owner");
+                let mut table = txn.open_table(owners).unwrap();
+                let mut bytes = table.get("generation").unwrap().unwrap().value().to_vec();
+                bytes[52..68].copy_from_slice(&[99; 16]);
+                table.insert("generation", bytes.as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+            drop(db);
+            first.records()
+        } else {
+            let retained = fixture.root.path().join("retained-native-records");
+            fs::rename(first.records(), &retained).unwrap();
+            retained
+        };
+        let before = (
+            fs::read(fixture.control.path()).unwrap(),
+            fs::read(&observed).unwrap(),
+            fs::read(sibling.records()).unwrap(),
+            fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
+        );
+        let result = native_create(
+            &mut fixture,
+            &mut custody,
+            &mut directory,
+            2,
+            [77; 16],
+            Some(vec![2]),
+            99999,
+        );
+        if owner_fault {
+            assert!(matches!(
+                result,
+                Err(SpaceCreateError::Records(
+                    ResidentSpaceRecordsError::Records(SpaceRecordsError::OwnerStampMismatch)
+                ))
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(SpaceCreateError::Selection(
+                    ActiveSpaceSelectionError::Records(SpaceRecordsError::Generation(
+                        GenerationIoError::Missing
+                    ))
+                ))
+            ));
+            assert!(!first.records().exists());
+        }
+        assert_eq!(
+            directory.reserved(),
+            SpaceStoreCapacity::new(1, 0, CACHE as u64, 4)
+        );
+        assert_eq!(
+            (
+                fs::read(fixture.control.path()).unwrap(),
+                fs::read(&observed).unwrap(),
+                fs::read(sibling.records()).unwrap(),
+                fs::read(fixture.root.path().join("fixture-custody")).unwrap()
+            ),
+            before
+        );
+        assert_eq!(
+            native_create(
+                &mut fixture,
+                &mut custody,
+                &mut directory,
+                4,
+                [77; 16],
+                Some(vec![4]),
+                99999
+            )
+            .unwrap(),
+            sibling_response
+        );
+        close_directory(&mut directory, sibling.identity());
+        assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
+        // The error returned after all failed cold-open handles closed: the
+        // malformed-owner file can still be acquired as an existing reader.
+        let reader = redb::Database::builder().open_read_only(&observed).unwrap();
+        let txn = reader.begin_read().unwrap();
+        let receipts: TableDefinition<&[u8; 16], &[u8]> =
+            TableDefinition::new("__space_create_receipts");
+        let table = txn.open_table(receipts).unwrap();
+        let receipt = table.get(&[77; 16]).unwrap().unwrap();
+        assert_eq!(receipt.value().len(), 106);
+        assert_eq!(&receipt.value()[50..66], &[77; 16]);
+        assert_eq!(
+            u64::from_le_bytes(receipt.value()[98..106].try_into().unwrap()),
+            200
+        );
+    }
+}
+
+#[test]
+fn publication_disposition_requires_full_exact_current_active_receipt_intent() {
+    let mut fixture = Fixture::new();
+    let mut custody = GenerationKeystore::create(
+        &fixture.root.path().join("fixture-custody"),
+        Arc::clone(&fixture.replica),
+        fixture.signer.verifier(),
+    )
+    .unwrap();
+    let namespace = fixture
+        .catalog
+        .lookup(NamespaceId::from(LOCAL_NAMESPACE))
+        .unwrap();
+    let receipt = {
+        let mut publication = SpacePublicationContinuation::new(
+            &mut fixture.control,
+            &fixture.catalog,
+            NamespaceId::from(LOCAL_NAMESPACE),
+            &mut custody,
+            &fixture.ring,
+            cache(),
+            NonZeroU64::new(4).unwrap(),
+        )
+        .unwrap();
+        let request = StagedSpaceRegistration::new(
+            namespace.uuid(),
+            SpaceId::from([2; 16]),
+            [77; 16],
+            200,
+            "native-2".into(),
+            None,
+        )
+        .unwrap();
+        let SpaceProvisionOutcome::Published(receipt) =
+            publication.provision_first(request).unwrap()
+        else {
+            panic!("first publication")
+        };
+        let active = publication.active_after_publication(receipt).unwrap();
+        assert_eq!(
+            active.request(),
+            brain_metadata::ActiveSpaceRequest::OriginalRequest
+        );
+        assert_eq!(active.placement().intent().identity(), receipt.identity());
+        receipt
+    };
+    let placements: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("space_placements");
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(namespace.uuid().as_bytes());
+    key[16..].copy_from_slice(receipt.identity().space().0.as_bytes());
+    // Keep the generation, request ID and digest, but change the control time.
+    let txn = fixture.control.write_txn().unwrap();
+    {
+        let mut table = txn.open_table(placements).unwrap();
+        let mut bytes = table.get(&key).unwrap().unwrap().value().to_vec();
+        bytes[66..74].copy_from_slice(&201u64.to_be_bytes());
+        table.insert(&key, bytes.as_slice()).unwrap();
+    }
+    txn.commit().unwrap();
+    let before = fs::read(fixture.control.path()).unwrap();
+    let publication = SpacePublicationContinuation::new(
+        &mut fixture.control,
+        &fixture.catalog,
+        NamespaceId::from(LOCAL_NAMESPACE),
+        &mut custody,
+        &fixture.ring,
+        cache(),
+        NonZeroU64::new(4).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        publication.active_after_publication(receipt),
+        Err(brain_metadata::SpacePublicationError::StalePlacement)
+    ));
+    drop(publication);
+    assert_eq!(fs::read(fixture.control.path()).unwrap(), before);
+}
+
+#[test]
+fn active_selection_hands_exact_siblings_to_admission_before_consuming_pin() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let second = fixture.publish(4);
+    let mut custody = fixture.custody();
+    let before = fixture.selection_bytes(&second);
+    let mut directory = directory(2, 1);
+    for published in [&first, &second] {
+        let selected = fixture
+            .select(&mut custody, published.paths.identity().space())
+            .unwrap();
+        assert_eq!(selected.identity(), published.paths.identity());
+        assert_eq!(selected.namespace(), NamespaceId::from(LOCAL_NAMESPACE));
+        assert_eq!(selected.placement(), published.active);
+        let attempt = directory_start(&mut directory, selected.identity());
+        let namespace = selected.namespace();
+        let pin = selected.pin().unwrap();
+        let resident =
+            ResidentSpaceRecords::open(pin, namespace, &fixture.catalog, cache(), 2).unwrap();
+        assert!(directory.complete_open(&attempt, resident).is_ok());
+        let ResidentSpaceAdmission::Use(operation) = directory
+            .acquire(
+                published.paths.identity(),
+                SpaceStoreAdmissionClass::Ordinary,
+                directory_charge(),
+            )
+            .unwrap()
+        else {
+            panic!("selected resident")
+        };
+        assert_eq!(
+            operation.registry_read().unwrap(),
+            Some(published.expected.clone())
+        );
+        drop(operation);
+    }
+    assert_eq!(fs::read(fixture.control.path()).unwrap(), before.0);
+    assert_eq!(
+        fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
+        before.2
+    );
+    for published in [&first, &second] {
+        directory.begin_close(published.paths.identity()).unwrap();
+        assert!(matches!(
+            directory.poll_close(published.paths.identity()).unwrap(),
+            ResidentSpaceClose::Closed(_)
+        ));
+    }
+    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
+}
+
+#[test]
+fn active_selection_missing_and_all_pending_states_remain_invisible_without_mutation() {
+    let fixture = Fixture::new();
+    let sibling = fixture.publish(2);
+    let mut custody = fixture.custody();
+    let namespace = fixture
+        .catalog
+        .lookup(NamespaceId::from(LOCAL_NAMESPACE))
+        .unwrap();
+    let identity = SpaceIdentity::new(
+        namespace.uuid(),
+        SpaceId(Uuid::from_bytes([6; 16])),
+        Uuid::from_bytes([7; 16]),
+    )
+    .unwrap();
+    let paths = SpaceGenerationPaths::new(fixture.root.path(), &namespace, identity).unwrap();
+    let before = fixture.selection_bytes(&sibling);
+    assert!(matches!(
+        fixture.select(&mut custody, identity.space()),
+        Err(ActiveSpaceSelectionError::MissingPlacement)
+    ));
+    assert_eq!(fixture.selection_bytes(&sibling), before);
+    assert!(!paths.root().exists());
+    assert!(!paths.staged_root().exists());
+    let placements = SpacePlacements::new(
+        fixture.control.db(),
+        namespace.uuid(),
+        NonZeroU64::new(4).unwrap(),
+    )
+    .unwrap();
+    let intent = request(identity, [77; 16], 6, 6)
+        .reservation(identity)
+        .unwrap();
+    let ReservePlacement::Reserved(reserved) = placements.reserve(intent).unwrap() else {
+        panic!("new pending")
+    };
+    let before = fixture.selection_bytes(&sibling);
+    assert!(matches!(
+        fixture.select(&mut custody, identity.space()),
+        Err(ActiveSpaceSelectionError::PendingPlacement)
+    ));
+    assert_eq!(fixture.selection_bytes(&sibling), before);
+    assert!(!paths.staged_root().exists());
+    // Advance the same owned incomplete intent to each pending phase. Neither
+    // custody nor stage existence turns it into a selected Active generation.
+    let stage = NewSpaceStage::create(&paths).unwrap();
+    let (stage, records) = stage.into_parts().unwrap();
+    let snapshot = GenerationRootKeys::new(identity, &mut custody, &fixture.ring)
+        .unwrap()
+        .mint_root()
+        .unwrap();
+    let file = records.file_identity();
+    let evidence =
+        RecordsEvidence::new(*snapshot.binding().as_bytes(), file.device(), file.inode()).unwrap();
+    placements
+        .attest_initializing(reserved.intent(), evidence)
+        .unwrap();
+    for prepared in [false, true] {
+        if prepared {
+            placements.prepare(intent, evidence).unwrap();
+        }
+        let before = fixture.selection_bytes(&sibling);
+        assert!(matches!(
+            fixture.select(&mut custody, identity.space()),
+            Err(ActiveSpaceSelectionError::PendingPlacement)
+        ));
+        assert_eq!(fixture.selection_bytes(&sibling), before);
+        assert_eq!(fs::metadata(paths.staged_records()).unwrap().len(), 0);
+        assert!(!paths.root().exists());
+    }
+    drop(records);
+    drop(stage);
+}
+
+#[test]
+fn active_selection_rejects_mismatched_control_before_reading_its_placement() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let mut custody = fixture.custody();
+    let foreign = MetadataDb::open(fixture.root.path().join("foreign-control.redb")).unwrap();
+    let before = fixture.selection_bytes(&sibling);
+    let foreign_before = fs::read(foreign.path()).unwrap();
+    for namespace in [8, 99] {
+        assert!(matches!(
+            select_active_space(
+                &fixture.control,
+                &fixture.catalog,
+                NamespaceId::from(namespace),
+                first.paths.identity().space(),
+                &mut custody,
+                &fixture.ring,
+                NonZeroU64::new(4).unwrap()
+            ),
+            Err(ActiveSpaceSelectionError::ControlLocatorMismatch)
+        ));
+    }
+    assert!(matches!(
+        select_active_space(
+            &foreign,
+            &fixture.catalog,
+            NamespaceId::from(LOCAL_NAMESPACE),
+            first.paths.identity().space(),
+            &mut custody,
+            &fixture.ring,
+            NonZeroU64::new(4).unwrap()
+        ),
+        Err(ActiveSpaceSelectionError::ControlLocatorMismatch)
+    ));
+    assert_eq!(fixture.selection_bytes(&sibling), before);
+    assert_eq!(fs::read(foreign.path()).unwrap(), foreign_before);
+    assert_eq!(
+        fixture
+            .select(&mut custody, sibling.paths.identity().space())
+            .unwrap()
+            .pin()
+            .unwrap()
+            .identity(),
+        sibling.paths.identity()
+    );
+}
+
+#[test]
+fn active_selection_refuses_wrong_absent_or_destroyed_custody_without_sibling_fallback() {
+    for fault in 0..3 {
+        let fixture = Fixture::new();
+        let first = fixture.publish(2);
+        let sibling = fixture.publish(4);
+        let mut custody = fixture.custody();
+        if fault == 0 {
+            fixture.fault_active(&first, 1);
+        }
+        if fault == 2 {
+            let scope = GenerationKeyScope::new(first.paths.identity()).unwrap();
+            custody
+                .destroy_root(&fixture.signer, scope.names(), 123)
+                .unwrap();
+        }
+        let before = fixture.selection_bytes(&sibling);
+        let first_bytes = fs::read(first.paths.records()).unwrap();
+        if fault == 1 {
+            let absent_path = fixture.root.path().join("owned-absent-target-custody");
+            let mut absent = GenerationKeystore::create(
+                &absent_path,
+                Arc::new(MemoryReplica::new()),
+                fixture.signer.verifier(),
+            )
+            .unwrap();
+            // Persist another exact scope, so this is an actual existing store
+            // with no target root, rather than a synthetic lookup response.
+            GenerationRootKeys::new(sibling.paths.identity(), &mut absent, &fixture.ring)
+                .unwrap()
+                .mint_root()
+                .unwrap();
+            let absent_before = fs::read(&absent_path).unwrap();
+            assert!(matches!(
+                fixture.select(&mut absent, first.paths.identity().space()),
+                Err(ActiveSpaceSelectionError::KeyAbsent)
+            ));
+            assert_eq!(fs::read(&absent_path).unwrap(), absent_before);
+        } else {
+            let result = fixture.select(&mut custody, first.paths.identity().space());
+            match fault {
+                0 => assert!(matches!(
+                    result,
+                    Err(ActiveSpaceSelectionError::Key(GenerationKeyError::Custody(
+                        KeystoreError::GenerationBindingMismatch
+                    )))
+                )),
+                2 => assert!(matches!(
+                    result,
+                    Err(ActiveSpaceSelectionError::KeyDestroyed)
+                )),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(fixture.selection_bytes(&sibling), before);
+        assert_eq!(fs::read(first.paths.records()).unwrap(), first_bytes);
+        assert_eq!(
+            fixture
+                .select(&mut custody, sibling.paths.identity().space())
+                .unwrap()
+                .pin()
+                .unwrap()
+                .identity(),
+            sibling.paths.identity()
+        );
+        assert_eq!(fixture.selection_bytes(&sibling), before);
+    }
+}
+
+#[test]
+fn active_selection_does_not_touch_records_until_pin_and_never_recreates_missing_or_replaced_file()
+{
+    for replaced in [false, true] {
+        let fixture = Fixture::new();
+        let first = fixture.publish(2);
+        let sibling = fixture.publish(4);
+        let mut custody = fixture.custody();
+        let retained = fixture.root.path().join("retained-original-records");
+        fs::rename(first.paths.records(), &retained).unwrap();
+        let original_bytes = fs::read(&retained).unwrap();
+        if replaced {
+            fs::write(first.paths.records(), b"owned-foreign-inode").unwrap();
+        }
+        let before = fixture.selection_bytes(&sibling);
+        // Selection succeeds with absent/foreign records: it cannot have
+        // pinned or opened that file. File admission belongs to consuming pin.
+        let selected = fixture
+            .select(&mut custody, first.paths.identity().space())
+            .unwrap();
+        assert_eq!(fixture.selection_bytes(&sibling), before);
+        let result = selected.pin();
+        if replaced {
+            assert!(matches!(
+                result,
+                Err(ActiveSpaceSelectionError::Records(
+                    SpaceRecordsError::Generation(GenerationIoError::Changed)
+                ))
+            ));
+            assert_eq!(
+                fs::read(first.paths.records()).unwrap(),
+                b"owned-foreign-inode"
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(ActiveSpaceSelectionError::Records(
+                    SpaceRecordsError::Generation(GenerationIoError::Missing)
+                ))
+            ));
+            assert!(!first.paths.records().exists());
+        }
+        assert_eq!(fs::read(&retained).unwrap(), original_bytes);
+        assert_eq!(fixture.selection_bytes(&sibling), before);
+        assert_eq!(
+            fixture
+                .select(&mut custody, sibling.paths.identity().space())
+                .unwrap()
+                .pin()
+                .unwrap()
+                .identity(),
+            sibling.paths.identity()
+        );
+        assert_eq!(fixture.selection_bytes(&sibling), before);
+    }
 }
 
 fn directory(entries: u64, opens: u64) -> ResidentSpaceDirectory {

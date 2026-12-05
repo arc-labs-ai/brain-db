@@ -15,6 +15,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
+use crate::layout::{SpacePaths, SPACE_VECTORS_DIR};
 use crate::{SpaceCatalogError, SpaceGenerationPaths, SpaceIdentity, SpacePublicationRecord};
 
 const MAX_COMPONENTS: usize = 80;
@@ -371,6 +372,7 @@ fn member_name(path: &Path) -> Result<&OsStr, GenerationIoError> {
 pub struct PinnedSpaceGeneration {
     identity: SpaceIdentity,
     directory: Directory,
+    vectors: Directory,
     publication: File,
     records: File,
     file_identity: GenerationFileIdentity,
@@ -414,6 +416,7 @@ impl PinnedSpaceGeneration {
         regular(&publication)?;
         SpacePublicationRecord::from_reader(&publication, paths.identity())?;
         let records = open_at(&directory.0, member_name(&paths.records())?, false)?;
+        let vectors = directory.child(OsStr::new(SPACE_VECTORS_DIR))?;
         let metadata = regular(&records)?;
         if metadata.len() == 0 {
             return Err(GenerationIoError::EmptyRecords);
@@ -426,6 +429,7 @@ impl PinnedSpaceGeneration {
         Ok(Self {
             identity: paths.identity(),
             directory,
+            vectors,
             publication,
             records,
             file_identity,
@@ -451,6 +455,19 @@ impl PinnedSpaceGeneration {
     #[must_use]
     pub fn records_path(&self) -> PathBuf {
         descriptor_path(&self.records)
+    }
+
+    /// Existing frame codecs use this held generation directory, never its
+    /// former pathname. Keep this pin borrowed through all frame I/O. The
+    /// caller's lifecycle authority excludes mutation during that operation.
+    pub fn frame_paths(&self) -> Result<SpacePaths, GenerationIoError> {
+        let current = self.directory.child(OsStr::new(SPACE_VECTORS_DIR))?;
+        if current.identity()? != self.vectors.identity()? {
+            return Err(GenerationIoError::Changed);
+        }
+        Ok(SpacePaths {
+            root: self.directory.anchor(),
+        })
     }
 
     fn sync(&self, paths: &SpaceGenerationPaths) -> Result<(), GenerationIoError> {

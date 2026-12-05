@@ -35,6 +35,10 @@ use brain_core::{
     NodeRefError, RelationId, RelationTypeId, RequestId, SessionId, SpaceId, TxnId,
 };
 
+use crate::{NamespaceUuid, SpaceIdentity, SpaceLayoutError};
+
+use super::record::MAX_PAYLOAD;
+
 /// Opaque 16-byte fingerprint of an embedding model.
 pub type EmbeddingModelFp = [u8; 16];
 
@@ -127,6 +131,167 @@ pub struct EncodePayload {
     /// a replay that re-decided the tier from the live credential would
     /// re-tier every replayed memory to whatever key is connected now.
     pub tier: u8,
+}
+
+// The marker's first 16 bytes cannot be a valid unscoped MemoryId. Its
+// reserved bytes at offsets 14–15 would be nonzero.
+const SPACE_ENCODE_MARKER: &[u8] = b"space-native-encode\0";
+const SPACE_ENCODE_HEADER_BYTES: usize = SPACE_ENCODE_MARKER.len() + 4 * 16;
+
+/// A sealed ENCODE body owned by one physical space generation.
+///
+/// The packed memory namespace and the body space are row consistency fields.
+/// The header stores the original native request ID. The body's request ID
+/// carries the writer's durable correlation key. Response bytes remain opaque.
+#[derive(Debug, PartialEq)]
+pub struct SpaceEncodePayload {
+    identity: SpaceIdentity,
+    native_request_id: RequestId,
+    body: EncodePayload,
+    encoded_len: usize,
+}
+
+impl SpaceEncodePayload {
+    pub fn new(
+        identity: SpaceIdentity,
+        native_request_id: RequestId,
+        body: EncodePayload,
+    ) -> Result<Self, SpaceEncodePayloadError> {
+        if body.space_id != identity.space() {
+            return Err(SpaceEncodePayloadError::BodySpaceMismatch);
+        }
+        if body.memory_id.namespace() != body.namespace_id {
+            return Err(SpaceEncodePayloadError::BodyNamespaceMismatch);
+        }
+        if body.memory_id.version() == 0 || body.memory_id.reserved() != 0 {
+            return Err(SpaceEncodePayloadError::InvalidMemoryId);
+        }
+        if body.request_hash == [0; 32] {
+            return Err(SpaceEncodePayloadError::MissingRequestDigest);
+        }
+        let encoded_len = space_encode_len(&body)?;
+        validate_encode_seals(&body.sealed_text, &body.sealed_vector, body.vector_dims)?;
+        if body.subject == Some([0; 16]) {
+            return Err(WalPayloadError::KnowledgeBaseSubject.into());
+        }
+        if body.tier > 3 {
+            return Err(WalPayloadError::BadTrustTier(body.tier).into());
+        }
+        Ok(Self {
+            identity,
+            native_request_id,
+            body,
+            encoded_len,
+        })
+    }
+
+    /// The full physical lookup key for locating a replay owner.
+    #[must_use]
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+
+    /// The original native request identifier used to derive the scoped receipt.
+    #[must_use]
+    pub fn native_request_id(&self) -> RequestId {
+        self.native_request_id
+    }
+
+    /// Shard-local locator. The owner must verify its durable address.
+    #[must_use]
+    pub fn local_namespace(&self) -> NamespaceId {
+        self.body.namespace_id
+    }
+
+    /// Build the standalone WAL record. The append owner assigns its LSN.
+    #[must_use]
+    pub fn wal_record(&self) -> super::record::WalRecord {
+        super::record::WalRecord {
+            lsn: super::record::Lsn::ZERO,
+            kind: WalRecordKind::SpaceEncode,
+            flags: 0,
+            timestamp_ns: self.body.created_at_unix_nanos,
+            space_id_lo64: self.space_id_lo64(),
+            payload: self.encode_to_bytes(),
+        }
+    }
+
+    pub fn space_id_lo64(&self) -> u64 {
+        self.identity.space().0.as_u128() as u64
+    }
+
+    /// Admit the body against an independently resolved owner and local row namespace.
+    pub fn body_for(
+        &self,
+        expected: SpaceIdentity,
+        local_namespace: NamespaceId,
+    ) -> Result<&EncodePayload, SpaceEncodePayloadError> {
+        if self.identity != expected {
+            return Err(SpaceEncodePayloadError::ScopeMismatch);
+        }
+        if self.body.namespace_id != local_namespace {
+            return Err(SpaceEncodePayloadError::BodyNamespaceMismatch);
+        }
+        Ok(&self.body)
+    }
+
+    #[must_use]
+    pub fn encode_to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len);
+        out.extend_from_slice(SPACE_ENCODE_MARKER);
+        out.extend_from_slice(self.identity.namespace().as_bytes());
+        put_uuid_bytes(&mut out, self.identity.space().into());
+        out.extend_from_slice(self.identity.generation().as_bytes());
+        put_uuid_bytes(&mut out, self.native_request_id.into());
+        encode_encode(&self.body, &mut out);
+        debug_assert_eq!(out.len(), self.encoded_len);
+        out
+    }
+
+    /// Decode only a generation-scoped ENCODE payload.
+    pub fn decode(bytes: &[u8]) -> Result<Self, SpaceEncodePayloadError> {
+        check_space_encode_size(bytes.len())?;
+        let fields = bytes
+            .strip_prefix(SPACE_ENCODE_MARKER)
+            .filter(|_| bytes.len() >= SPACE_ENCODE_HEADER_BYTES)
+            .ok_or(SpaceEncodePayloadError::MissingIdentity)?;
+        let mut reader = Reader::new(fields);
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::from_bytes(reader.array16()?),
+            reader.array16()?.into(),
+            uuid::Uuid::from_bytes(reader.array16()?),
+        )?;
+        let native_request_id = reader.array16()?.into();
+        let body = decode_encode(&mut reader)?;
+        if !reader.is_at_end() {
+            return Err(WalPayloadError::TrailingBytes(reader.remaining()).into());
+        }
+        Self::new(identity, native_request_id, body)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpaceEncodePayloadError {
+    #[error("missing space ENCODE identity")]
+    MissingIdentity,
+    #[error("invalid space ENCODE identity: {0}")]
+    InvalidIdentity(#[from] SpaceLayoutError),
+    #[error("space ENCODE belongs to a different physical generation")]
+    ScopeMismatch,
+    #[error("ENCODE row space differs from the physical owner")]
+    BodySpaceMismatch,
+    #[error("ENCODE row namespace differs from the packed or selected namespace")]
+    BodyNamespaceMismatch,
+    #[error("space ENCODE memory ID has an invalid slot version or reserved bits")]
+    InvalidMemoryId,
+    #[error("space ENCODE is missing the request digest")]
+    MissingRequestDigest,
+    #[error("space ENCODE payload of {0} bytes exceeds the WAL framing limit")]
+    TooLarge(usize),
+    #[error("space ENCODE contains {0} inline edges, exceeding the encoded count")]
+    TooManyEdges(usize),
+    #[error(transparent)]
+    Body(#[from] WalPayloadError),
 }
 
 /// Inline edge attached to an ENCODE payload.
@@ -643,6 +808,7 @@ impl WalPayload {
         let mut r = Reader::new(bytes);
         let payload = match kind {
             WalRecordKind::Encode => Self::Encode(decode_encode(&mut r)?),
+            WalRecordKind::SpaceEncode => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::Forget => Self::Forget(decode_forget(&mut r)?),
             WalRecordKind::Link => Self::Link(decode_link(&mut r)?),
             WalRecordKind::Unlink => Self::Unlink(decode_unlink(&mut r)?),
@@ -747,6 +913,9 @@ impl WalPayload {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WalPayloadError {
+    #[error("space ENCODE requires exact-generation recovery")]
+    ExactSpaceDispatch,
+
     #[error("payload underrun: needed {needed} more byte(s), had {had}")]
     Underrun { needed: usize, had: usize },
 
@@ -1127,9 +1296,6 @@ fn encode_encode(p: &EncodePayload, out: &mut Vec<u8>) {
     let edge_count = u16::try_from(p.edges.len()).expect("invariant: edges len fits in u16");
     put_u16_le(out, edge_count);
     for e in &p.edges {
-        // Edge layout (variable-length): 17 (source NodeRef) + 17 (target
-        // NodeRef) + (1..17) (kind EdgeKindRef) + 4 (weight LE) + 1
-        // (origin) = 40..56 bytes.
         put_node_ref(out, e.source);
         put_node_ref(out, e.target);
         put_edge_kind_ref(out, e.kind);
@@ -1144,6 +1310,63 @@ fn encode_encode(p: &EncodePayload, out: &mut Vec<u8>) {
     put_option_array16(out, p.subject);
     out.push(p.tier);
     put_option_array32(out, p.content_hash);
+}
+
+fn space_encode_len(body: &EncodePayload) -> Result<usize, SpaceEncodePayloadError> {
+    if body.edges.len() > usize::from(u16::MAX) {
+        return Err(SpaceEncodePayloadError::TooManyEdges(body.edges.len()));
+    }
+    // Fixed fields include every length prefix and option tag.
+    const ROW: usize = 16 + 16 + 16 + 4 + 8 + 1 + 4 + 16;
+    const SEALED: usize = 4 + 4 + 4 + 2 + 2;
+    const REQUEST_AND_METADATA: usize = 32 + 4 + 1 + 1 + 8 + 1 + 1 + 1;
+    const EDGE_FIXED_BYTES: usize = 2 * NodeRef::BYTES + 4 + 1;
+    let edge_bytes: usize = body
+        .edges
+        .iter()
+        .map(|edge| EDGE_FIXED_BYTES + edge.kind.encoded_len())
+        .sum();
+    let optional_bytes = 8 * usize::from(body.occurred_at_unix_nanos.is_some())
+        + 16 * usize::from(body.subject.is_some())
+        + 32 * usize::from(body.content_hash.is_some());
+    let len = (SPACE_ENCODE_HEADER_BYTES
+        + ROW
+        + SEALED
+        + REQUEST_AND_METADATA
+        + edge_bytes
+        + optional_bytes)
+        .saturating_add(body.sealed_text.len())
+        .saturating_add(body.sealed_vector.len())
+        .saturating_add(body.response_payload.len());
+    check_space_encode_size(len)?;
+    if body.response_payload.len() > RESPONSE_BLOB_MAX as usize {
+        return Err(WalPayloadError::BadBlobLength(body.response_payload.len() as u32).into());
+    }
+    Ok(len)
+}
+
+fn check_space_encode_size(len: usize) -> Result<(), SpaceEncodePayloadError> {
+    if len > MAX_PAYLOAD as usize {
+        return Err(SpaceEncodePayloadError::TooLarge(len));
+    }
+    Ok(())
+}
+
+fn validate_encode_seals(
+    sealed_text: &[u8],
+    sealed_vector: &[u8],
+    vector_dims: u16,
+) -> Result<(), WalPayloadError> {
+    if sealed_vector.is_empty() != (vector_dims == 0) {
+        return Err(WalPayloadError::SealedVectorDimsMismatch(vector_dims));
+    }
+    if vector_dims > VECTOR_DIMS_MAX {
+        return Err(WalPayloadError::BadVectorDims(vector_dims));
+    }
+    if sealed_text.is_empty() {
+        return Err(WalPayloadError::MissingSealedText);
+    }
+    Ok(())
 }
 
 fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
@@ -1163,17 +1386,7 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
     // would leave replay unable to stamp the bundle it rebuilds, and a
     // dimension with no ciphertext would claim an embedding this record does
     // not carry. Neither is a state the encode path produces.
-    if sealed_vector.is_empty() != (vector_dims == 0) {
-        return Err(WalPayloadError::SealedVectorDimsMismatch(vector_dims));
-    }
-    if vector_dims > VECTOR_DIMS_MAX {
-        return Err(WalPayloadError::BadVectorDims(vector_dims));
-    }
-    // A record with no sealed text is one no encode path can write: the seal
-    // happens before the append, and a seal that fails refuses the write.
-    if sealed_text.is_empty() {
-        return Err(WalPayloadError::MissingSealedText);
-    }
+    validate_encode_seals(&sealed_text, &sealed_vector, vector_dims)?;
     let edge_count = r.u16_le()?;
     // Edge size is variable now (40..56); the conservative lower bound
     // is 40 bytes. We only reject when there is no possible way the
@@ -3111,6 +3324,265 @@ mod tests {
             tier: 1,
             content_hash: None,
         }
+    }
+
+    const NATIVE_ENCODE_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([0x51; 16]));
+
+    fn space_encode_fixture() -> (SpaceIdentity, EncodePayload) {
+        let mut body = encode_payload_fixture();
+        body.memory_id = MemoryId::pack(body.namespace_id.raw(), 0, 1);
+        body.request_hash = [0xCC; 32];
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::from_bytes([0xA1; 16]),
+            body.space_id,
+            uuid::Uuid::from_bytes([0xB2; 16]),
+        )
+        .unwrap();
+        (identity, body)
+    }
+
+    #[test]
+    fn space_encode_wal_round_trips_a_framed_record() {
+        use super::super::record::{DecodeOutcome, Lsn, WalRecord};
+
+        let (identity, mut body) = space_encode_fixture();
+        body.deduplicate = true;
+        body.content_hash = Some([0xAB; 32]);
+        body.subject = Some([0xCD; 16]);
+        body.occurred_at_unix_nanos = Some(42);
+        body.created_at_unix_nanos = 43;
+        body.response_payload = vec![0x12, 0x34];
+        body.edges = [
+            EdgeKindRef::Builtin(brain_core::EdgeKind::Caused),
+            EdgeKindRef::Mentions,
+            EdgeKindRef::Typed(rtype(9)),
+        ]
+        .map(|kind| EdgePayload {
+            source: NodeRef::Memory(body.memory_id),
+            target: enode(5),
+            kind,
+            weight: 0.4,
+            origin: EdgeOrigin::Explicit,
+        })
+        .into();
+        let payload =
+            SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body.clone()).unwrap();
+        let mut record = payload.wal_record();
+        record.lsn = Lsn(1);
+        let framed = record.encode();
+        let DecodeOutcome::Record { record, consumed } = WalRecord::decode_one(&framed).unwrap()
+        else {
+            panic!("expected a complete ENCODE frame");
+        };
+        assert_eq!(consumed, framed.len());
+        assert_eq!(record.kind, WalRecordKind::SpaceEncode);
+        assert_eq!(record.timestamp_ns, body.created_at_unix_nanos);
+        assert_eq!(record.space_id_lo64, payload.space_id_lo64());
+        let decoded = SpaceEncodePayload::decode(&record.payload).unwrap();
+        assert_eq!(decoded.identity(), identity);
+        assert_eq!(decoded.native_request_id(), NATIVE_ENCODE_REQUEST);
+        assert_ne!(decoded.native_request_id(), body.request_id);
+        assert_eq!(
+            decoded.body_for(identity, body.namespace_id).unwrap(),
+            &body
+        );
+    }
+
+    #[test]
+    fn space_encode_wal_refuses_other_owners_and_local_namespaces() {
+        let (identity, body) = space_encode_fixture();
+        let namespace_id = body.namespace_id;
+        let payload = SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body).unwrap();
+        let mut sibling = *identity.space().0.as_bytes();
+        sibling[0] ^= 1;
+        let foreign = [
+            (identity.namespace(), sibling.into(), identity.generation()),
+            (
+                identity.namespace(),
+                identity.space(),
+                uuid::Uuid::from_bytes([0xB3; 16]),
+            ),
+            (
+                NamespaceUuid::from_bytes([0xA2; 16]),
+                identity.space(),
+                identity.generation(),
+            ),
+        ];
+        for (namespace, space, generation) in foreign {
+            let expected = SpaceIdentity::new(namespace, space, generation).unwrap();
+            assert!(matches!(
+                payload.body_for(expected, namespace_id),
+                Err(SpaceEncodePayloadError::ScopeMismatch)
+            ));
+        }
+        assert!(matches!(
+            payload.body_for(identity, NamespaceId::from(9u32)),
+            Err(SpaceEncodePayloadError::BodyNamespaceMismatch)
+        ));
+    }
+
+    #[test]
+    fn space_encode_wal_rejects_mismatched_body_addresses_and_zero_digest() {
+        let (identity, mut body) = space_encode_fixture();
+        let header_len = SPACE_ENCODE_HEADER_BYTES;
+        let bytes = SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body.clone())
+            .unwrap()
+            .encode_to_bytes();
+
+        body.memory_id = MemoryId::pack(2, 1, 1);
+        assert!(matches!(
+            SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body.clone()),
+            Err(SpaceEncodePayloadError::BodyNamespaceMismatch)
+        ));
+        let mut invalid_namespace = bytes.clone();
+        invalid_namespace[header_len..header_len + 16]
+            .copy_from_slice(&body.memory_id.to_be_bytes());
+        assert!(matches!(
+            SpaceEncodePayload::decode(&invalid_namespace),
+            Err(SpaceEncodePayloadError::BodyNamespaceMismatch)
+        ));
+
+        let (_, mut body) = space_encode_fixture();
+        body.space_id = aid(9);
+        let mut invalid_space = bytes.clone();
+        invalid_space[header_len + 32..header_len + 48]
+            .copy_from_slice(&<[u8; 16]>::from(body.space_id));
+        assert!(matches!(
+            SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body),
+            Err(SpaceEncodePayloadError::BodySpaceMismatch)
+        ));
+        assert!(matches!(
+            SpaceEncodePayload::decode(&invalid_space),
+            Err(SpaceEncodePayloadError::BodySpaceMismatch)
+        ));
+
+        let (_, mut body) = space_encode_fixture();
+        body.request_hash = [0; 32];
+        let mut missing_digest = bytes[..header_len].to_vec();
+        encode_encode(&body, &mut missing_digest);
+        assert!(matches!(
+            SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body),
+            Err(SpaceEncodePayloadError::MissingRequestDigest)
+        ));
+        assert!(matches!(
+            SpaceEncodePayload::decode(&missing_digest),
+            Err(SpaceEncodePayloadError::MissingRequestDigest)
+        ));
+    }
+
+    #[test]
+    fn space_encode_wal_refuses_a_noncanonical_memory_id() {
+        let (identity, body) = space_encode_fixture();
+        let valid = SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body.clone())
+            .unwrap()
+            .encode_to_bytes();
+        let memory_id_start = SPACE_ENCODE_HEADER_BYTES;
+        for memory_id in [
+            MemoryId::pack(body.namespace_id.raw(), 0, 0),
+            MemoryId::from_raw(body.memory_id.raw() | 1),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[memory_id_start..memory_id_start + 16]
+                .copy_from_slice(&memory_id.to_be_bytes());
+            assert!(matches!(
+                SpaceEncodePayload::decode(&invalid),
+                Err(SpaceEncodePayloadError::InvalidMemoryId)
+            ));
+
+            let mut invalid_body = body.clone();
+            invalid_body.memory_id = memory_id;
+            assert!(matches!(
+                SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, invalid_body),
+                Err(SpaceEncodePayloadError::InvalidMemoryId)
+            ));
+        }
+    }
+
+    #[test]
+    fn space_encode_wal_requires_complete_identity_and_strict_body_framing() {
+        let (identity, body) = space_encode_fixture();
+        let unscoped = WalPayload::Encode(body.clone()).encode_to_bytes();
+        let valid = SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body)
+            .unwrap()
+            .encode_to_bytes();
+        let marker_len = SPACE_ENCODE_MARKER.len();
+        let header_len = SPACE_ENCODE_HEADER_BYTES;
+        let mut earlier = b"space-wal-encode\0".to_vec();
+        earlier.extend_from_slice(&valid[marker_len..marker_len + 3 * 16]);
+        earlier.extend_from_slice(&valid[header_len..]);
+        for missing_identity in [&[][..], &valid[..header_len - 1], &unscoped, &earlier] {
+            assert!(matches!(
+                SpaceEncodePayload::decode(missing_identity),
+                Err(SpaceEncodePayloadError::MissingIdentity)
+            ));
+        }
+        for offset in [marker_len, marker_len + 16, marker_len + 32] {
+            let mut nil = valid.clone();
+            nil[offset..offset + 16].fill(0);
+            assert!(matches!(
+                SpaceEncodePayload::decode(&nil),
+                Err(SpaceEncodePayloadError::InvalidIdentity(
+                    SpaceLayoutError::NilIdentity(_)
+                ))
+            ));
+        }
+        assert!(matches!(
+            SpaceEncodePayload::decode(&valid[..valid.len() - 1]),
+            Err(SpaceEncodePayloadError::Body(
+                WalPayloadError::Underrun { .. }
+            ))
+        ));
+        let mut trailing = valid;
+        trailing.push(0);
+        assert!(matches!(
+            SpaceEncodePayload::decode(&trailing),
+            Err(SpaceEncodePayloadError::Body(
+                WalPayloadError::TrailingBytes(1)
+            ))
+        ));
+    }
+
+    #[test]
+    fn space_encode_wal_bounds_outer_and_nested_lengths() {
+        let (identity, mut body) = space_encode_fixture();
+        let mut malformed = SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body.clone())
+            .unwrap()
+            .encode_to_bytes();
+        let sealed_len = SPACE_ENCODE_HEADER_BYTES + 81;
+        malformed[sealed_len..sealed_len + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            SpaceEncodePayload::decode(&malformed),
+            Err(SpaceEncodePayloadError::Body(
+                WalPayloadError::BadSealedLength(u32::MAX)
+            ))
+        ));
+        body.response_payload = vec![0; RESPONSE_BLOB_MAX as usize + 1];
+        assert!(matches!(
+            SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body),
+            Err(SpaceEncodePayloadError::Body(
+                WalPayloadError::BadBlobLength(_)
+            ))
+        ));
+
+        let (_, mut body) = space_encode_fixture();
+        let available = MAX_PAYLOAD as usize - space_encode_len(&body).unwrap();
+        let max_text = body.sealed_text.len() + available;
+        body.sealed_text.resize(max_text + 1, 0xAA);
+        assert!(matches!(
+            SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body.clone()),
+            Err(SpaceEncodePayloadError::TooLarge(len)) if len == MAX_PAYLOAD as usize + 1
+        ));
+        body.sealed_text.pop();
+        let mut at_limit = SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body)
+            .unwrap()
+            .encode_to_bytes();
+        assert_eq!(at_limit.len(), MAX_PAYLOAD as usize);
+        assert!(SpaceEncodePayload::decode(&at_limit).is_ok());
+        at_limit.push(0);
+        assert!(matches!(
+            SpaceEncodePayload::decode(&at_limit),
+            Err(SpaceEncodePayloadError::TooLarge(len)) if len == MAX_PAYLOAD as usize + 1
+        ));
     }
 
     /// The framing layer carries the seal and does not look inside it: the

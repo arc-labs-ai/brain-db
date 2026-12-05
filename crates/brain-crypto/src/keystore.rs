@@ -1193,6 +1193,39 @@ impl<R: WriteOnceReplica> Keystore<R> {
         self.wrapped_material(ring, namespace, key_id)
     }
 
+    /// Open a directly wrapped payload key under the admitted generation root.
+    pub fn unwrap_generation_payload(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+        subject: Option<&str>,
+    ) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
+        let key_id = match subject {
+            Some(subject) => KeyId::subject_data_key(names.namespace(), names.space(), subject),
+            None => KeyId::space_payload_key(names.namespace(), names.space()),
+        };
+        let root = KeyId::space_key(names.namespace(), names.space());
+        let entry = self
+            .state
+            .space_keys
+            .get(&root)
+            .ok_or(KeystoreError::UnknownSpaceKey { key_id: root })?;
+        if self.format != CustodyFormat::Generation || generation_binding(&entry.sealed)? != binding
+        {
+            return Err(KeystoreError::GenerationBindingMismatch);
+        }
+        if self
+            .state
+            .wrapped
+            .get(&key_id)
+            .is_some_and(|entry| entry.parent != root)
+        {
+            return Err(KeystoreError::GenerationBindingMismatch);
+        }
+        self.unwrap_data_key(ring, names.namespace(), key_id)
+    }
+
     /// Every key wrapped directly beneath `parent`, in id order.
     ///
     /// Called with a subject's data key id, this **is** the per-subject index

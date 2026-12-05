@@ -18,10 +18,13 @@
 //! The edge view is capped per direction, and the response carries the full
 //! count and a truncation flag.
 
-use brain_core::{EdgeKind, MemoryId};
+use std::num::NonZeroUsize;
+
+use brain_core::{EdgeKind, MemoryId, SubjectId};
 use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to, MemoryEdgePage};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::{ArtifactReader, TextReader};
+use brain_metadata::{ArtifactReader, GenerationKeyError, SubjectDataKeys, TextReader};
+use brain_planner::executor::ResidentSpaceUse;
 use brain_protocol::envelope::response::EncodeStageArtifact;
 use brain_protocol::shared::primitives::EdgeKindWire;
 use brain_protocol::{
@@ -64,6 +67,38 @@ const FRAME_EDGE_CEILING_PER_DIRECTION: usize =
 const MAX_EDGES_PER_DIRECTION: usize = 256;
 
 const _: () = assert!(MAX_EDGES_PER_DIRECTION <= FRAME_EDGE_CEILING_PER_DIRECTION);
+
+/// Project an inspection from the blocking owner's selected generation.
+pub fn inspect_resident<K: SubjectDataKeys>(
+    memory_id: MemoryId,
+    resident: &ResidentSpaceUse,
+    keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+) -> Result<MemoryInspectResponse, OpError> {
+    let limit = NonZeroUsize::new(MAX_EDGES_PER_DIRECTION).unwrap();
+    let inspection = resident
+        .inspect_memory(memory_id, limit, keys, |bytes| {
+            serde_json::from_slice::<EncodeStageArtifact>(bytes).ok()
+        })
+        .map_err(|error| OpError::NamespaceStorageUnavailable {
+            detail: error.to_string(),
+        })?
+        .ok_or_else(|| OpError::NotFound {
+            what: "memory",
+            detail: format!("memory {} does not exist", memory_id.raw()),
+        })?;
+    let (text, vector, artifact, outgoing, incoming) = inspection.into_parts();
+    let mut artifact = artifact.unwrap_or_default();
+    artifact.vector = vector.map(|vector| vector.to_vec()).unwrap_or_default();
+    let (edges, edge_total_count, edges_truncated) = bounded_edges(outgoing, incoming);
+    Ok(MemoryInspectResponse {
+        memory_id: memory_id.raw(),
+        text,
+        artifact,
+        edges,
+        edge_total_count: Some(edge_total_count),
+        edges_truncated,
+    })
+}
 
 pub async fn handle_memory_inspect(
     req: MemoryInspectRequest,
