@@ -50,6 +50,8 @@ pub enum SpaceTxnReceiptError {
     TransactionKeyMismatch,
     #[error("transaction receipt is missing its ordered LSN index entry")]
     MissingOrderIndex,
+    #[error("transaction receipt ordered index points to another transaction")]
+    OrderIndexMismatch,
     #[error("transaction receipt conflicts with the existing committed result")]
     Conflict,
     #[error("transaction receipt table: {0}")]
@@ -203,8 +205,11 @@ pub fn read_space_txn_receipt(
     let ordered = transaction
         .open_table(ORDER)
         .map_err(|_| SpaceTxnReceiptError::MissingOrderIndex)?;
-    if ordered.get(&receipt.order_key())?.is_none() {
+    let Some(indexed_transaction) = ordered.get(&receipt.order_key())? else {
         return Err(SpaceTxnReceiptError::MissingOrderIndex);
+    };
+    if indexed_transaction.value() != *transaction_id.0.as_bytes() {
+        return Err(SpaceTxnReceiptError::OrderIndexMismatch);
     }
     Ok(Some(receipt))
 }
@@ -360,6 +365,33 @@ mod tests {
         assert!(matches!(
             read_space_txn_receipt(&read, expected.identity(), expected.transaction_id()),
             Err(SpaceTxnReceiptError::MissingOrderIndex)
+        ));
+    }
+
+    #[test]
+    fn space_txn_repair_proof_rejects_an_order_index_for_another_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let expected = receipt(identity(1, 2), 4);
+        let write = db.write_txn().unwrap();
+        write
+            .open_table(RECEIPTS)
+            .unwrap()
+            .insert(
+                expected.transaction_id.0.as_bytes(),
+                expected.encode().as_slice(),
+            )
+            .unwrap();
+        write
+            .open_table(ORDER)
+            .unwrap()
+            .insert(&expected.order_key(), [0xA5; 16])
+            .unwrap();
+        write.commit().unwrap();
+        let read = db.read_txn().unwrap();
+        assert!(matches!(
+            read_space_txn_receipt(&read, expected.identity(), expected.transaction_id()),
+            Err(SpaceTxnReceiptError::OrderIndexMismatch)
         ));
     }
 

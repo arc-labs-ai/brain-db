@@ -35,15 +35,16 @@ use brain_storage::wal::payload::{
     UpdateSessionPayload,
 };
 use redb::ReadableTable;
+use std::collections::HashMap;
 
 #[cfg(target_os = "linux")]
 use {
     crate::{
-        insert_space_encode_receipt, insert_space_txn_receipt, PublishedSpaceRecords,
-        SpaceEncodeReceipt, SpaceEncodeReceiptInsert, SpacePlacement, SpaceTxnReceipt,
-        SpaceTxnReceiptInsert,
+        insert_space_encode_receipt, insert_space_txn_receipt, read_space_encode_receipt,
+        read_space_txn_receipt, PublishedSpaceRecords, SpaceEncodeReceipt,
+        SpaceEncodeReceiptInsert, SpacePlacement, SpaceTxnReceipt, SpaceTxnReceiptInsert,
     },
-    brain_core::NamespaceId,
+    brain_core::{EdgeKindRef, MemoryId, NamespaceId, NodeRef},
     brain_storage::{
         wal::payload::{
             SpaceEncodePayload, SpaceTransactionOperationPayload, SpaceTransactionPayload,
@@ -74,6 +75,323 @@ use crate::tables::text::TEXTS_TABLE;
 use crate::tables::vector_pointer::memory_vector_pointer_remove;
 
 use super::{edge_payload_to_data, names_another_tenants_row, transient};
+
+#[cfg(target_os = "linux")]
+impl PublishedSpaceRecords {
+    /// Verify a transaction's durable redb result before pending repair accepts its WAL LSN.
+    pub fn verify_space_transaction(
+        &self,
+        db: &MetadataDb,
+        namespace: NamespaceId,
+        lsn: Lsn,
+        transaction: &SpaceTransactionPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let identity = self.identity();
+        if transaction.identity() != identity
+            || transaction.local_namespace() != namespace
+            || db.path() != self.generation().records_path()
+        {
+            return Err(MetadataSinkError::ScopeMismatch(
+                "transaction proof does not match the pinned space generation".into(),
+            ));
+        }
+        let read = db.read_txn().map_err(transient)?;
+        verify_space_transaction_state(&read, identity, namespace, lsn, transaction)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_space_transaction_state(
+    read: &redb::ReadTransaction,
+    identity: brain_storage::SpaceIdentity,
+    namespace: NamespaceId,
+    lsn: Lsn,
+    transaction: &SpaceTransactionPayload,
+) -> Result<(), MetadataSinkError> {
+    let digest = *blake3::hash(&transaction.encode_to_bytes()).as_bytes();
+    let expected_receipt = SpaceTxnReceipt::new(
+        identity,
+        transaction.transaction_id(),
+        digest,
+        lsn,
+        transaction.committed_at_unix_nanos(),
+        u32::try_from(transaction.members().len()).map_err(|_| {
+            MetadataSinkError::Corruption("transaction operation count exceeds u32".into())
+        })?,
+    )
+    .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+    let receipt = read_space_txn_receipt(read, identity, transaction.transaction_id())
+        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+    if receipt != Some(expected_receipt) {
+        return Err(MetadataSinkError::Corruption(
+            "pending repair requires the exact committed transaction receipt".into(),
+        ));
+    }
+
+    let mut edges = HashMap::new();
+    let mut forgotten = HashMap::new();
+    let mut forget_idempotency = HashMap::new();
+    for member in transaction.members() {
+        match member.payload() {
+            SpaceTransactionOperationPayload::Encode(record) => {
+                verify_transaction_encode(read, identity, namespace, lsn, record)?;
+            }
+            SpaceTransactionOperationPayload::Link(payload) => {
+                let data = edge::EdgeData::new(
+                    payload.weight,
+                    payload.origin as u8,
+                    edge::derived_by::CLIENT,
+                    member.created_at_unix_nanos(),
+                );
+                for key in transaction_edge_keys(payload.source, payload.edge_kind, payload.target)
+                {
+                    edges.insert(key, Some(data.clone()));
+                }
+            }
+            SpaceTransactionOperationPayload::Unlink(payload) => {
+                for key in transaction_edge_keys(payload.source, payload.edge_kind, payload.target)
+                {
+                    edges.insert(key, None);
+                }
+            }
+            SpaceTransactionOperationPayload::Forget(payload) => {
+                let expected = forgotten
+                    .entry(payload.memory_id)
+                    .or_insert((member.created_at_unix_nanos(), false));
+                expected.0 = member.created_at_unix_nanos();
+                expected.1 |= payload.mode == ForgetMode::Hard;
+                forget_idempotency.insert(
+                    <[u8; 16]>::from(payload.request_id),
+                    (payload.memory_id, member.created_at_unix_nanos()),
+                );
+            }
+        }
+    }
+
+    verify_transaction_edges(read, &edges)?;
+    verify_transaction_forgets(
+        read,
+        namespace,
+        identity,
+        lsn,
+        &forgotten,
+        &forget_idempotency,
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_transaction_encode(
+    read: &redb::ReadTransaction,
+    identity: brain_storage::SpaceIdentity,
+    namespace: NamespaceId,
+    lsn: Lsn,
+    record: &SpaceEncodePayload,
+) -> Result<(), MetadataSinkError> {
+    let body = record
+        .body_for(identity, namespace)
+        .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
+    let expected = SpaceEncodeReceipt::from_payload(namespace, lsn, record)
+        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+    let receipt = read_space_encode_receipt(read, identity, namespace, record.native_request_id())
+        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+    let row = read
+        .open_table(MEMORIES_TABLE)
+        .map_err(transient)?
+        .get(body.memory_id.to_be_bytes())
+        .map_err(transient)?
+        .map(|row| row.value());
+    let row_matches = row.is_some_and(|row| {
+        row.memory_id_bytes == body.memory_id.to_be_bytes()
+            && row.namespace_id == namespace.raw()
+            && row.space_id_bytes == <[u8; 16]>::from(identity.space())
+            && row.slot_id == body.memory_id.slot()
+            && row.slot_version == body.memory_id.version()
+            && row.encoded_at_lsn == lsn.raw()
+            && row.created_at_unix_nanos == body.created_at_unix_nanos
+            && row.occurred_at_unix_nanos == body.occurred_at_unix_nanos
+            && row.subject_bytes == body.subject
+            && row.embedding_model_fp == body.embedding_model_fp
+    });
+    if receipt != Some(expected) || !row_matches {
+        return Err(MetadataSinkError::Corruption(
+            "pending repair requires exact committed ENCODE evidence".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn transaction_edge_keys(
+    source: NodeRef,
+    kind: EdgeKindRef,
+    target: NodeRef,
+) -> Vec<edge::EdgeKey> {
+    let mut keys = vec![edge::EdgeKey {
+        from: source,
+        kind,
+        to: target,
+        disambiguator: zero_disambiguator(),
+    }];
+    if source != target
+        && matches!(kind, EdgeKindRef::Builtin(edge_kind) if edge_kind.is_symmetric())
+    {
+        keys.push(edge::EdgeKey {
+            from: target,
+            kind,
+            to: source,
+            disambiguator: zero_disambiguator(),
+        });
+    }
+    keys
+}
+
+#[cfg(target_os = "linux")]
+fn verify_transaction_edges(
+    read: &redb::ReadTransaction,
+    expected: &HashMap<edge::EdgeKey, Option<edge::EdgeData>>,
+) -> Result<(), MetadataSinkError> {
+    let edges = read.open_table(EDGES_TABLE).map_err(transient)?;
+    let reverse = read.open_table(EDGES_REVERSE_TABLE).map_err(transient)?;
+    for (key, expected_data) in expected {
+        let forward = edges
+            .get(key.encode().as_slice())
+            .map_err(transient)?
+            .map(|data| data.value());
+        let reverse_key = edge::EdgeKey {
+            from: key.to,
+            kind: key.kind,
+            to: key.from,
+            disambiguator: key.disambiguator,
+        };
+        let reverse_value = reverse
+            .get(reverse_key.encode().as_slice())
+            .map_err(transient)?
+            .map(|data| data.value());
+        if forward.as_ref() != expected_data.as_ref()
+            || reverse_value.as_ref() != expected_data.as_ref()
+        {
+            return Err(MetadataSinkError::Corruption(
+                "pending repair requires exact committed LINK and UNLINK effects".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_transaction_forgets(
+    read: &redb::ReadTransaction,
+    namespace: NamespaceId,
+    identity: brain_storage::SpaceIdentity,
+    lsn: Lsn,
+    expected: &HashMap<MemoryId, (u64, bool)>,
+    expected_idempotency: &HashMap<[u8; 16], (MemoryId, u64)>,
+) -> Result<(), MetadataSinkError> {
+    let rows = read.open_table(MEMORIES_TABLE).map_err(transient)?;
+    for (memory_id, (timestamp, hard)) in expected {
+        let row = rows
+            .get(memory_id.to_be_bytes())
+            .map_err(transient)?
+            .map(|row| row.value());
+        let scope_matches = row.as_ref().is_some_and(|row| {
+            row.namespace_id == namespace.raw()
+                && row.space_id_bytes == <[u8; 16]>::from(identity.space())
+        });
+        let forgotten = row.as_ref().is_some_and(|row| {
+            !row.is_active()
+                && row.tombstoned_at_unix_nanos == Some(*timestamp)
+                && (!hard || row.is_hard_forgotten())
+        });
+        if !scope_matches || !forgotten {
+            return Err(MetadataSinkError::Corruption(
+                "pending repair requires the exact committed FORGET effect".into(),
+            ));
+        }
+        let row = row.expect("a matching forgotten row is present");
+        let timeline_key = space_timeline_key(
+            row.namespace_id,
+            row.space_id_bytes,
+            row.created_at_unix_nanos,
+            row.session_id,
+            row.memory_id_bytes,
+        );
+        if read
+            .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
+            .map_err(transient)?
+            .get(timeline_key.as_slice())
+            .map_err(transient)?
+            .is_some()
+        {
+            return Err(MetadataSinkError::Corruption(
+                "pending repair requires the forgotten memory to leave its timeline".into(),
+            ));
+        }
+        if let Some(content_hash) = row.content_hash {
+            let key = fingerprint_key(identity.space(), row.subject(), &content_hash);
+            if read
+                .open_table(FINGERPRINTS_TABLE)
+                .map_err(transient)?
+                .get(&key)
+                .map_err(transient)?
+                .is_some()
+            {
+                return Err(MetadataSinkError::Corruption(
+                    "pending repair requires the forgotten fingerprint to be removed".into(),
+                ));
+            }
+        }
+        if *hard {
+            let key = memory_id.to_be_bytes();
+            if crate::tables::vector_pointer::memory_vector_pointer_get(read, *memory_id)
+                .map_err(transient)?
+                .is_some()
+                || table_has_memory_key(read, TEXTS_TABLE, &key)?
+                || table_has_memory_key(read, MEMORY_ARTIFACTS_TABLE, &key)?
+            {
+                return Err(MetadataSinkError::Corruption(
+                    "pending repair requires hard-FORGET payload erasure".into(),
+                ));
+            }
+        }
+    }
+    if !expected_idempotency.is_empty() {
+        let entries = read.open_table(IDEMPOTENCY_TABLE).map_err(transient)?;
+        for (request_id, (memory_id, timestamp)) in expected_idempotency {
+            let expected_entry = IdempotencyEntry::new(
+                response_kind::FORGET,
+                Some(memory_id.to_be_bytes()),
+                Vec::new(),
+                [0; 32],
+                *timestamp,
+                lsn.raw(),
+            );
+            let actual = entries
+                .get(request_id)
+                .map_err(transient)?
+                .map(|entry| entry.value());
+            if actual.as_ref() != Some(&expected_entry) {
+                return Err(MetadataSinkError::Corruption(
+                    "pending repair requires the committed FORGET idempotency entry".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn table_has_memory_key(
+    read: &redb::ReadTransaction,
+    definition: redb::TableDefinition<'static, [u8; 16], MemoryPayload>,
+    key: &[u8; 16],
+) -> Result<bool, MetadataSinkError> {
+    match read.open_table(definition) {
+        Ok(table) => Ok(table.get(key).map_err(transient)?.is_some()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(error) => Err(transient(error)),
+    }
+}
 
 #[derive(Clone, Copy)]
 enum EncodeTarget<'a> {
@@ -1671,8 +1989,132 @@ mod tests {
     use crate::tables::vector_pointer::{
         memory_vector_pointer_get, memory_vector_pointer_put, SealedUnder, VectorPointer,
     };
+    use brain_core::TxnId;
     use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId};
-    use brain_storage::wal::payload::ForgetReason;
+    use brain_storage::wal::payload::{SpaceTransactionOperation, SpaceTransactionPayload};
+    use brain_storage::wal::{payload::ForgetReason, Lsn};
+    use brain_storage::{NamespaceUuid, SpaceIdentity};
+
+    fn repair_forget_fixture() -> (
+        tempfile::TempDir,
+        MetadataDb,
+        MemoryId,
+        NamespaceId,
+        SpaceIdentity,
+        SpaceTransactionPayload,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("memory.redb")).unwrap();
+        let namespace = NamespaceId::from(1u32);
+        let space = SpaceId::from([1; 16]);
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::from_bytes([2; 16]),
+            space,
+            uuid::Uuid::from_bytes([3; 16]),
+        )
+        .unwrap();
+        let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
+        let write = db.write_txn().unwrap();
+        crate::test_support::write_memory(&write, RowScope::new(namespace, space), memory_id)
+            .unwrap();
+        write.commit().unwrap();
+
+        let forget = ForgetPayload {
+            memory_id,
+            request_id: RequestId::from([4; 16]),
+            space_id: space,
+            namespace_id: namespace,
+            mode: ForgetMode::Hard,
+            reason: ForgetReason::ClientRequest,
+        };
+        let timestamp = 1_700_000_000_000_000_001;
+        let transaction = SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([5; 16])),
+            timestamp + 1,
+            vec![SpaceTransactionOperation::forget(forget, [6; 32], timestamp).unwrap()],
+        )
+        .unwrap();
+        db.apply_forget(2, timestamp, &forget).unwrap();
+        let receipt = SpaceTxnReceipt::new(
+            identity,
+            transaction.transaction_id(),
+            *blake3::hash(&transaction.encode_to_bytes()).as_bytes(),
+            Lsn(2),
+            transaction.committed_at_unix_nanos(),
+            1,
+        )
+        .unwrap();
+        let write = db.write_txn().unwrap();
+        insert_space_txn_receipt(&write, receipt).unwrap();
+        write.commit().unwrap();
+
+        (dir, db, memory_id, namespace, identity, transaction)
+    }
+
+    #[test]
+    fn space_txn_repair_proof_accepts_exact_forget_receipt_and_effect() {
+        let (_dir, db, _memory_id, namespace, identity, transaction) = repair_forget_fixture();
+        verify_space_transaction_state(
+            &db.read_txn().unwrap(),
+            identity,
+            namespace,
+            Lsn(2),
+            &transaction,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn space_txn_repair_proof_rejects_mismatched_receipt_and_forget_effect() {
+        let (_dir, db, _memory_id, namespace, identity, transaction) = repair_forget_fixture();
+        let write = db.write_txn().unwrap();
+        let wrong = SpaceTxnReceipt::new(
+            identity,
+            transaction.transaction_id(),
+            [0xA5; 32],
+            Lsn(2),
+            transaction.committed_at_unix_nanos(),
+            1,
+        )
+        .unwrap();
+        let receipts: redb::TableDefinition<[u8; 16], &[u8]> =
+            redb::TableDefinition::new("__space_txn_receipts");
+        write
+            .open_table(receipts)
+            .unwrap()
+            .insert(
+                transaction.transaction_id().0.as_bytes(),
+                wrong.encode().as_slice(),
+            )
+            .unwrap();
+        write.commit().unwrap();
+        assert!(verify_space_transaction_state(
+            &db.read_txn().unwrap(),
+            identity,
+            namespace,
+            Lsn(2),
+            &transaction,
+        )
+        .is_err());
+
+        let (_dir, db, memory_id, namespace, identity, transaction) = repair_forget_fixture();
+        let write = db.write_txn().unwrap();
+        let mut rows = write.open_table(MEMORIES_TABLE).unwrap();
+        let mut row = rows.get(memory_id.to_be_bytes()).unwrap().unwrap().value();
+        row.flags |= flags::ACTIVE;
+        rows.insert(memory_id.to_be_bytes(), row).unwrap();
+        drop(rows);
+        write.commit().unwrap();
+        assert!(verify_space_transaction_state(
+            &db.read_txn().unwrap(),
+            identity,
+            namespace,
+            Lsn(2),
+            &transaction,
+        )
+        .is_err());
+    }
 
     #[test]
     fn hard_forget_removes_vector_pointer_and_accepts_its_absence() {

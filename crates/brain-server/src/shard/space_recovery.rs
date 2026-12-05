@@ -333,11 +333,8 @@ impl ReplayGeneration {
             if lsn.raw() > ceiling.raw() {
                 return Err(scope("WAL record exceeds its pending space repair ceiling"));
             }
-            for member in transaction.members() {
-                if let SpaceTransactionOperationPayload::Encode(record) = member.payload() {
-                    self.verify_committed(lsn, record)?;
-                }
-            }
+            self.pin
+                .verify_space_transaction(&self.db, self.namespace, lsn, transaction)?;
             return Ok(());
         }
         let encode_subject = transaction.members().iter().find_map(|member| {
@@ -444,12 +441,16 @@ mod tests {
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
 
-    use brain_core::{MemoryId, MemoryKind, RequestId, Salience, SessionId, SpaceId, TrustTier};
+    use brain_core::{
+        EdgeKind, EdgeKindRef, EdgeOrigin, MemoryId, MemoryKind, NodeRef, RequestId, Salience,
+        SessionId, SpaceId, TrustTier, TxnId,
+    };
     use brain_crypto::{FileReplica, KeyId, Keystore};
     use brain_metadata::{
-        tables::fingerprint::content_hash, ContentHitRequest, GenerationKeyScope,
-        GenerationPayloadKey, RowScope, SpacePlacements, SpaceProvisionOutcome,
-        SpacePublicationContinuation, SpaceRecordsError, StagedSpaceRegistration, TextReader,
+        tables::{edge, fingerprint::content_hash},
+        ContentHitRequest, GenerationKeyScope, GenerationPayloadKey, RowScope, SpacePlacements,
+        SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
+        StagedSpaceRegistration, TextReader,
     };
     use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
     use brain_ops::{DispatchOutcome, OpError, RequestCaller};
@@ -457,6 +458,10 @@ mod tests {
     use brain_protocol::ops::memory::{RecallRequest, RecallScopeWire};
     use brain_protocol::MemoryInspectRequest;
     use brain_storage::recovery::{MetadataSink, RecoveryError};
+    use brain_storage::wal::payload::{
+        ForgetMode, ForgetPayload, ForgetReason, LinkPayload, SpaceTransactionOperation,
+        SpaceTransactionPayload, TxnAbortPayload, UnlinkPayload,
+    };
     use brain_storage::wal::{
         CheckpointBeginPayload, CheckpointEndPayload, Wal, WalPayload, WalRecord,
     };
@@ -1236,6 +1241,206 @@ mod tests {
             .unwrap()
     }
 
+    fn mixed_transaction(fixture: &Fixture) -> SpaceTransactionPayload {
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let identity = encode.identity();
+        let memory = NodeRef::Memory(fixture.memory());
+        let namespace = fixture.namespace;
+        let space = SpaceId::from([DIRTY_TARGET; 16]);
+        let members = vec![
+            SpaceTransactionOperation::encode(encode).unwrap(),
+            SpaceTransactionOperation::link(
+                LinkPayload {
+                    source: memory,
+                    target: memory,
+                    edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+                    weight: 0.7,
+                    origin: EdgeOrigin::Explicit,
+                    space_id: space,
+                    namespace_id: namespace,
+                },
+                RequestId::from([10; 16]),
+                [10; 32],
+                20,
+            )
+            .unwrap(),
+            SpaceTransactionOperation::unlink(
+                UnlinkPayload {
+                    source: memory,
+                    target: memory,
+                    edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+                    edge_seq: 0,
+                    space_id: space,
+                    namespace_id: namespace,
+                },
+                RequestId::from([11; 16]),
+                [11; 32],
+                21,
+            )
+            .unwrap(),
+            SpaceTransactionOperation::link(
+                LinkPayload {
+                    source: memory,
+                    target: memory,
+                    edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+                    weight: 0.8,
+                    origin: EdgeOrigin::Explicit,
+                    space_id: space,
+                    namespace_id: namespace,
+                },
+                RequestId::from([12; 16]),
+                [12; 32],
+                22,
+            )
+            .unwrap(),
+            SpaceTransactionOperation::unlink(
+                UnlinkPayload {
+                    source: memory,
+                    target: memory,
+                    edge_kind: EdgeKindRef::Builtin(EdgeKind::Supports),
+                    edge_seq: 0,
+                    space_id: space,
+                    namespace_id: namespace,
+                },
+                RequestId::from([13; 16]),
+                [13; 32],
+                23,
+            )
+            .unwrap(),
+            SpaceTransactionOperation::forget(
+                ForgetPayload {
+                    memory_id: fixture.memory(),
+                    request_id: RequestId::from([14; 16]),
+                    space_id: space,
+                    namespace_id: namespace,
+                    mode: ForgetMode::Hard,
+                    reason: ForgetReason::ClientRequest,
+                },
+                [14; 32],
+                24,
+            )
+            .unwrap(),
+        ];
+        SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([20; 16])),
+            25,
+            members,
+        )
+        .unwrap()
+    }
+
+    fn seed_mixed_transaction(
+        fixture: &Fixture,
+        transaction: &SpaceTransactionPayload,
+    ) -> (MetadataDb, PublishedSpaceRecords) {
+        let (selected, placement, keys) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        pin.commit_space_transaction_with_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(2),
+            transaction,
+            &keys,
+        )
+        .unwrap();
+        (db, pin)
+    }
+
+    fn forget_only_transaction(
+        fixture: &Fixture,
+        identity: SpaceIdentity,
+    ) -> SpaceTransactionPayload {
+        let member = SpaceTransactionOperation::forget(
+            ForgetPayload {
+                memory_id: fixture.memory(),
+                request_id: RequestId::from([14; 16]),
+                space_id: SpaceId::from([DIRTY_TARGET; 16]),
+                namespace_id: fixture.namespace,
+                mode: ForgetMode::Hard,
+                reason: ForgetReason::ClientRequest,
+            },
+            [14; 32],
+            30,
+        )
+        .unwrap();
+        SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([15; 16])),
+            31,
+            vec![member],
+        )
+        .unwrap()
+    }
+
+    fn preceding_abort() -> WalRecord {
+        WalRecord::from_typed(
+            Lsn::ZERO,
+            0,
+            10,
+            0,
+            &WalPayload::TxnAbort(TxnAbortPayload {
+                txn_id: TxnId(uuid::Uuid::from_bytes([16; 16])),
+                reason_code: 0,
+            }),
+        )
+    }
+
+    fn assert_pending_transaction_refused(fixture: &Fixture, intent: SpaceRepairIntent) {
+        assert!(matches!(
+            spawn_shard(
+                0,
+                fixture.spawn_config(crate::shard::tests::stub_dispatcher())
+            ),
+            Err(ShardError::Recovery(RecoveryError::SinkError {
+                lsn: 2,
+                source: MetadataSinkError::Corruption(_),
+            }))
+        ));
+        let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
+        assert_eq!(MetadataSink::durable_lsn(&shared), 0);
+        assert_eq!(
+            SpaceRepairJournal::new(&shared, &fixture.layout, SHARD)
+                .unwrap()
+                .pending()
+                .unwrap(),
+            Some(intent)
+        );
+    }
+
+    async fn assert_pending_transaction_resolved(fixture: &Fixture) {
+        let (handle, joiner) =
+            spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))).unwrap();
+        let opened = handle
+            .dispatch_op(
+                RequestBody::Recall(cue("repair")),
+                fixture_caller(DIRTY_TARGET),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            opened,
+            DispatchOutcome::Single(ResponseBody::Recall(frame)) if frame.memories.is_empty()
+        ));
+        drop(handle);
+        tokio::task::spawn_blocking(move || joiner.join())
+            .await
+            .unwrap()
+            .unwrap();
+        let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
+        assert_eq!(MetadataSink::durable_lsn(&shared), 0);
+        assert_eq!(
+            SpaceRepairJournal::new(&shared, &fixture.layout, SHARD)
+                .unwrap()
+                .pending()
+                .unwrap(),
+            None
+        );
+    }
+
     fn fixture_caller(number: u8) -> RequestCaller {
         RequestCaller::from_scope(
             SpaceId::from([number; 16]),
@@ -1404,6 +1609,164 @@ mod tests {
         kill_with_open_records(&fixture, Some(Lsn(1)));
         checkpointed_space_reads(&fixture, "restart with an uncheckpointed repaired receipt").await;
         assert_eq!(pending_intent(&fixture), None);
+    }
+
+    #[tokio::test]
+    async fn pending_repair_transaction_accepts_exact_mixed_effects() {
+        let fixture = Fixture::new();
+        let transaction = mixed_transaction(&fixture);
+        fixture.write_wal(vec![preceding_abort(), transaction.wal_record()]);
+        drop(seed_mixed_transaction(&fixture, &transaction));
+        record_intent(&fixture, Lsn(2));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture).await;
+    }
+
+    #[tokio::test]
+    async fn pending_repair_forget_only_transaction_accepts_exact_effect_without_payload_key() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let transaction = forget_only_transaction(&fixture, encode.identity());
+        fixture.write_wal(vec![preceding_abort(), transaction.wal_record()]);
+        let (selected, placement, keys) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        pin.commit_space_encode_with_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(1),
+            &encode,
+            &keys,
+        )
+        .unwrap();
+        pin.commit_space_transaction_without_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(2),
+            &transaction,
+        )
+        .unwrap();
+        drop(db);
+        drop(pin);
+        record_intent(&fixture, Lsn(2));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture).await;
+    }
+
+    #[test]
+    fn pending_repair_transaction_refuses_a_mismatched_mixed_edge_effect() {
+        let fixture = Fixture::new();
+        let transaction = mixed_transaction(&fixture);
+        fixture.write_wal(vec![preceding_abort(), transaction.wal_record()]);
+        let (db, pin) = seed_mixed_transaction(&fixture, &transaction);
+        let write = db.write_txn().unwrap();
+        let key = edge::EdgeKey {
+            from: NodeRef::Memory(fixture.memory()),
+            kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+            to: NodeRef::Memory(fixture.memory()),
+            disambiguator: edge::zero_disambiguator(),
+        };
+        let mut forward = write.open_table(edge::EDGES_TABLE).unwrap();
+        let mut forward_data = forward
+            .get(key.encode().as_slice())
+            .unwrap()
+            .unwrap()
+            .value();
+        forward_data.weight = 0.9;
+        forward
+            .insert(key.encode().as_slice(), forward_data.clone())
+            .unwrap();
+        drop(forward);
+        let reverse_key = edge::EdgeKey {
+            from: key.to,
+            kind: key.kind,
+            to: key.from,
+            disambiguator: key.disambiguator,
+        };
+        write
+            .open_table(edge::EDGES_REVERSE_TABLE)
+            .unwrap()
+            .insert(reverse_key.encode().as_slice(), forward_data)
+            .unwrap();
+        write.commit().unwrap();
+        drop(db);
+        drop(pin);
+
+        let intent = record_intent(&fixture, Lsn(2));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_refused(&fixture, intent);
+    }
+
+    #[test]
+    fn pending_repair_transaction_refuses_a_missing_receipt() {
+        let fixture = Fixture::new();
+        let transaction = mixed_transaction(&fixture);
+        fixture.write_wal(vec![preceding_abort(), transaction.wal_record()]);
+        let (db, pin) = seed_mixed_transaction(&fixture, &transaction);
+        let write = db.write_txn().unwrap();
+        let receipts: redb::TableDefinition<[u8; 16], &[u8]> =
+            redb::TableDefinition::new("__space_txn_receipts");
+        write
+            .open_table(receipts)
+            .unwrap()
+            .remove(transaction.transaction_id().0.as_bytes())
+            .unwrap();
+        write.commit().unwrap();
+        drop(db);
+        drop(pin);
+
+        let intent = record_intent(&fixture, Lsn(2));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_refused(&fixture, intent);
+    }
+
+    #[test]
+    fn pending_repair_forget_only_transaction_refuses_a_mismatched_tombstone() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let transaction = forget_only_transaction(&fixture, encode.identity());
+        fixture.write_wal(vec![preceding_abort(), transaction.wal_record()]);
+        let (selected, placement, keys) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        pin.commit_space_encode_with_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(1),
+            &encode,
+            &keys,
+        )
+        .unwrap();
+        pin.commit_space_transaction_without_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(2),
+            &transaction,
+        )
+        .unwrap();
+        let write = db.write_txn().unwrap();
+        let mut memories = write.open_table(MEMORIES_TABLE).unwrap();
+        let mut row = memories
+            .get(fixture.memory().to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        row.flags |= brain_metadata::tables::memory::flags::ACTIVE;
+        memories
+            .insert(fixture.memory().to_be_bytes(), row)
+            .unwrap();
+        drop(memories);
+        write.commit().unwrap();
+        drop(db);
+        drop(pin);
+
+        let intent = record_intent(&fixture, Lsn(2));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_refused(&fixture, intent);
     }
 
     #[test]
