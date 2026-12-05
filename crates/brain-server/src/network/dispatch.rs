@@ -489,7 +489,7 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
         Opcode::Hello => return on_hello(frame, state, topology),
         Opcode::Auth => return on_auth(frame, state, topology),
         Opcode::Ping => return on_ping(frame),
-        Opcode::Bye => return on_bye(frame),
+        Opcode::Bye => return on_bye(),
         Opcode::ClientPong => return Action::Nothing,
         _ => {}
     }
@@ -725,7 +725,7 @@ fn on_hello(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action 
     let negotiated =
         match brain_protocol::connection::handshake::negotiate(&hello, &topology.server_caps) {
             Ok(n) => n,
-            Err(_) => {
+            Err(ProtocolError::BadVersion { .. }) => {
                 let server_max = topology
                     .server_caps
                     .supported_versions
@@ -740,6 +740,13 @@ fn on_hello(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action 
                     &format!(
                         "no mutual version (client max={client_max}, server max={server_max})"
                     ),
+                ));
+            }
+            Err(e) => {
+                return Action::CloseWith(error_frame(
+                    0,
+                    protocol_error_to_code(&e),
+                    &e.to_string(),
                 ));
             }
         };
@@ -861,11 +868,8 @@ fn on_ping(frame: Frame) -> Action {
     ))
 }
 
-fn on_bye(frame: Frame) -> Action {
-    // Echo a BYE back, then close. The protocol uses the same `Bye`
-    // opcode for both directions, so we hand-build
-    // the frame rather than going through `ResponseBody`.
-    let reply = Frame::new(Opcode::Bye.as_u16(), FLAG_EOS, 0, frame.payload.clone());
+fn on_bye() -> Action {
+    let reply = Frame::new(Opcode::Bye.as_u16(), FLAG_EOS, 0, Vec::new());
     Action::CloseWith(reply)
 }
 

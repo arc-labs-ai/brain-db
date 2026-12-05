@@ -387,8 +387,35 @@ async fn pre_auth_payload_over_64_kib_is_rejected_without_body() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hello_client_id_over_256_bytes_is_refused_and_closed() {
+    let server = start(None, ConnectionLimits::default()).await;
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    let hello = hello_frame(format!("{}x", "é".repeat(128)));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        client.write_all(&hello.encode()).await.expect("send HELLO");
+        let response = read_one_frame(&mut client).await.expect("read refusal");
+        assert_eq!(response.header.opcode_u16(), Opcode::Error.as_u16());
+        let ResponseBody::Error(error) =
+            ResponseBody::decode(Opcode::Error, &response.payload).expect("decode refusal")
+        else {
+            panic!("expected an error response");
+        };
+        assert_eq!(
+            error.code,
+            ErrorCodeWire::from(ErrorCode::MalformedPayload) as u16
+        );
+        assert_eq!(client.read(&mut [0; 1]).await.expect("read EOF"), 0);
+    })
+    .await
+    .expect("HELLO refused and connection closed within 2s");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_payload_at_configured_limit_is_accepted() {
-    let payload_len = 64 * 1024 + 1;
+    let payload_len = 1024 * 1024;
     let topology = empty_topology();
     let key = topology
         .auth_store
@@ -412,32 +439,16 @@ async fn authenticated_payload_at_configured_limit_is_accepted() {
     );
 
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
-    let hello = RequestBody::Hello(HelloPayload {
-        client_id: "connection-test".to_owned(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
-    });
+    let hello = hello_frame("é".repeat(128));
     let auth = RequestBody::Auth(AuthPayload {
         method: AuthMethod::Token,
         credentials: AuthCredentials::Token(key.secret_bytes.to_vec()),
     });
     for (request, reply) in [
-        (
-            Frame::new(Opcode::Hello.as_u16(), 0, 0, hello.encode()),
-            Opcode::Welcome,
-        ),
+        (hello, Opcode::Welcome),
         (
             Frame::new(Opcode::Auth.as_u16(), 0, 0, auth.encode()),
             Opcode::AuthOk,
-        ),
-        (
-            Frame::new(Opcode::Bye.as_u16(), 0, 0, vec![0; payload_len as usize]),
-            Opcode::Bye,
         ),
     ] {
         client.write_all(&request.encode()).await.expect("send");
@@ -447,6 +458,17 @@ async fn authenticated_payload_at_configured_limit_is_accepted() {
             .expect("read response");
         assert_eq!(response.header.opcode_u16(), reply.as_u16());
     }
+
+    let bye = Frame::new(Opcode::Bye.as_u16(), 0, 0, vec![0; payload_len as usize]);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        client.write_all(&bye.encode()).await.expect("send BYE");
+        let response = read_one_frame(&mut client).await.expect("read BYE reply");
+        assert_eq!(response.header.opcode_u16(), Opcode::Bye.as_u16());
+        assert!(response.payload.is_empty());
+        assert_eq!(client.read(&mut [0; 1]).await.expect("read EOF"), 0);
+    })
+    .await
+    .expect("BYE acknowledged and connection closed within 2s");
 
     server.stop().await;
 }
@@ -486,6 +508,20 @@ async fn auth_timeout_closes_unauthenticated_connection() {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn hello_frame(client_id: String) -> Frame {
+    let hello = RequestBody::Hello(HelloPayload {
+        client_id,
+        supported_versions: vec![brain_protocol::VERSION],
+        capabilities: HelloCapabilities {
+            streaming: true,
+            compression_zstd: false,
+            server_push: false,
+        },
+        client_connection_token: None,
+    });
+    Frame::new(Opcode::Hello.as_u16(), 0, 0, hello.encode())
+}
 
 /// A PING carrying a valid `PingRequest` body — the dispatcher answers it with
 /// PONG (an empty-payload PING decodes to an error instead), so a PONG reply
