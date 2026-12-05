@@ -4,13 +4,16 @@
 //! Supersede(Relation).
 
 use brain_core::{Relation, RelationId};
+use brain_metadata::entity::{ops::EntityOpError, trigram::TrigramOpError};
 use brain_metadata::relation::ops::{
     relation_create, relation_supersede, relation_tombstone, RelationOpError,
 };
 use brain_metadata::relation::types::{relation_type_intern_or_get, RelationTypeOpError};
+use brain_metadata::tables::edge::EdgeOpError;
 use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use brain_metadata::tables::relation_type::{RelationTypeDefinition, RELATION_TYPES_TABLE};
 use brain_metadata::DeclScope;
+use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
 
 use super::{ApplyError, RedbFault};
@@ -49,57 +52,99 @@ fn relation_scope_guard(
     }
 }
 
-/// Classify a [`RelationTypeOpError`] for the wire. A qname already taken by
-/// a differently-constrained relation type is the caller racing committed state;
-/// everything else is the engine's own fault.
+/// Incompatible redeclarations are refused as `StateConflict`. Invalid
+/// identifiers are `InvalidRequest`. redb faults retain their retry
+/// classification as `Storage`.
 fn relation_type_op_err(ctx: &'static str, e: RelationTypeOpError) -> ApplyError {
-    use brain_metadata::relation::types::RelationTypeOpError as E;
-    let detail = format!("{ctx}: {e}");
+    use RelationTypeOpError as E;
     match e {
-        E::AlreadyExists { .. } => ApplyError::Conflict(detail),
-        _ => ApplyError::Metadata(detail),
+        E::AlreadyExists { .. } => {
+            ApplyError::Refused(WriteRefusal::StateConflict(format!("{ctx}: {e}")))
+        }
+        E::InvalidIdentifier { .. } => ApplyError::InvalidRequest(format!("{ctx}: {e}")),
+        E::Storage(e) => ApplyError::storage(ctx, &e),
+        E::Table(e) => ApplyError::storage(ctx, &e),
     }
 }
 
-/// Classify a [`RelationOpError`] for the wire. A missing relation or a missing
-/// endpoint entity is the caller pointing at something that is not there, and a
-/// tombstoned, superseded, already-existing or cardinality-blocked target is the
-/// caller racing committed state — neither can succeed on a retry of the same
-/// request. Redb failures retain their retry classification. Everything else is
-/// the engine's own fault. An undeclared relation type, a malformed argument,
-/// and a supersede or endpoint whose type does not match are the caller's
-/// input to fix.
-///
-/// The classification per variant is the one the relation read path already
-/// publishes in `handlers::relation::map_relation_op_error`, so a client sees
-/// the same verdict whichever side of the write boundary produced it.
+/// Missing relations, missing or tombstoned entities, and missing hierarchy
+/// types are `NotFound` tagged "relation", "entity", and "relation_type".
+/// Merged entities and duplicate names are refused as `EntityMergeConflict`
+/// and `NameTaken`. Unknown relation types, invalid arguments or properties,
+/// endpoint and type mismatches, hierarchy cycle or tier violations, and
+/// entity type or name requirements are `InvalidRequest`. Duplicate or
+/// terminal relations and cardinality violations are `Conflict`. Key faults,
+/// redirect cycles, and oversized hierarchy searches are `Invariant`.
+/// Declaration failures use the relation type classifier. redb faults
+/// retain their retry classification as `Storage`.
 fn relation_op_err(ctx: &'static str, e: RelationOpError) -> ApplyError {
-    use brain_metadata::relation::ops::RelationOpError as E;
+    use brain_metadata::schema::hierarchy::HierarchyError as H;
+    use RelationOpError as E;
     let detail = format!("{ctx}: {e}");
     match e {
         E::NotFound(_) => ApplyError::NotFound {
             what: "relation",
             detail,
         },
-        E::UnknownEntity(_) => ApplyError::NotFound {
-            what: "entity",
+        E::UnknownEntity(_)
+        | E::EntityOp(EntityOpError::NotFound(_) | EntityOpError::Tombstoned(_)) => {
+            ApplyError::NotFound {
+                what: "entity",
+                detail,
+            }
+        }
+        E::Hierarchy(H::NotFound(_)) => ApplyError::NotFound {
+            what: "relation_type",
             detail,
         },
         E::AlreadyExists(_)
         | E::AlreadySuperseded(..)
         | E::AlreadyTombstoned(_)
         | E::CardinalityViolation { .. } => ApplyError::Conflict(detail),
-        E::Storage(ref se) => ApplyError::Storage {
-            fault: se.storage_fault(),
+        E::Storage(ref e)
+        | E::EdgeOp(EdgeOpError::Storage(ref e))
+        | E::Hierarchy(H::Storage(ref e))
+        | E::EntityOp(
+            EntityOpError::Storage(ref e)
+            | EntityOpError::TrigramOp(TrigramOpError::Storage(ref e)),
+        ) => ApplyError::Storage {
+            fault: e.storage_fault(),
+            detail,
+        },
+        E::Table(ref e)
+        | E::EdgeOp(EdgeOpError::Table(ref e))
+        | E::Hierarchy(H::Table(ref e))
+        | E::EntityOp(
+            EntityOpError::Table(ref e) | EntityOpError::TrigramOp(TrigramOpError::Table(ref e)),
+        ) => ApplyError::Storage {
+            fault: e.storage_fault(),
             detail,
         },
         E::UnknownRelationType(_)
         | E::InvalidArgument(_)
         | E::TypeMismatch { .. }
         | E::EndpointMismatch
-        | E::EndpointTypeViolation { .. } => ApplyError::InvalidRequest(detail),
+        | E::EndpointTypeViolation { .. }
+        | E::Properties(_)
+        | E::Hierarchy(
+            H::WouldCloseCycle { .. } | H::AlreadyCyclic { .. } | H::TierTooLow { .. },
+        )
+        | E::EntityOp(EntityOpError::UnknownEntityType(_) | EntityOpError::Unnamed(_)) => {
+            ApplyError::InvalidRequest(detail)
+        }
+        E::EntityOp(EntityOpError::Merged { .. }) => {
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(detail))
+        }
+        E::EntityOp(EntityOpError::DuplicateNameTag { .. }) => ApplyError::Refused(
+            WriteRefusal::NameTaken(format!("{ctx}: canonical name is taken")),
+        ),
         E::RelationTypeOp(inner) => relation_type_op_err(ctx, inner),
-        _ => ApplyError::Metadata(detail),
+        E::EdgeKey(_)
+        | E::EdgeOp(EdgeOpError::KeyDecode(_))
+        | E::Hierarchy(H::KeyDecode(_) | H::SearchTooLarge(_))
+        | E::EntityOp(EntityOpError::Key(_) | EntityOpError::MergeRedirectCycle(_)) => {
+            ApplyError::Invariant(detail)
+        }
     }
 }
 
@@ -739,6 +784,29 @@ mod missing_endpoint_tests {
     }
 
     #[test]
+    fn dispatch_refuses_invalid_relation_type_intern_hint() {
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let mut phase = upsert_phase(RelationTypeId::from(0), EntityId::new(), EntityId::new());
+        let Phase::UpsertRelation {
+            relation_type_intern_hint,
+            ..
+        } = &mut phase
+        else {
+            unreachable!("fixture builds UpsertRelation")
+        };
+        *relation_type_intern_hint = Some(("test".into(), String::new()));
+        let scope = scope();
+        let write = Write::single(WriteId::new(), scope.space(), phase.clone())
+            .with_namespace(scope.namespace());
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            crate::apply::dispatch(&wtxn, &db, &phase, &write),
+            Err(ApplyError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
     fn missing_from_entity_is_not_found() {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
@@ -791,6 +859,61 @@ mod missing_endpoint_tests {
 mod tests {
     use super::*;
     use brain_core::{EntityId, EntityTypeId, RelationTypeId};
+
+    #[test]
+    fn relation_entity_lifecycle_errors_are_classified() {
+        let id = EntityId::new();
+        assert!(matches!(
+            relation_op_err(
+                "relation_create",
+                RelationOpError::EntityOp(EntityOpError::Tombstoned(id))
+            ),
+            ApplyError::NotFound { what: "entity", .. }
+        ));
+        assert!(matches!(
+            relation_op_err(
+                "relation_create",
+                RelationOpError::EntityOp(EntityOpError::Merged {
+                    id,
+                    into: EntityId::new(),
+                })
+            ),
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(_))
+        ));
+    }
+
+    #[test]
+    fn relation_type_redeclaration_is_a_state_conflict() {
+        use brain_core::Cardinality;
+        use brain_metadata::relation::types::relation_type_intern;
+        use brain_metadata::MetadataDb;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let wtxn = db.write_txn().unwrap();
+        let declare = |symmetric| {
+            relation_type_intern(
+                &wtxn,
+                DeclScope::base("test"),
+                "knows",
+                None,
+                None,
+                Cardinality::ManyToMany,
+                symmetric,
+                1,
+                "",
+                1,
+            )
+        };
+
+        declare(false).unwrap();
+        let error = declare(true).unwrap_err();
+        assert!(matches!(
+            relation_type_op_err("relation_type_intern", error),
+            ApplyError::Refused(WriteRefusal::StateConflict(_))
+        ));
+    }
 
     /// Every relation refusal the caller can fix must leave the apply layer as
     /// an invalid request. Flattened into `Metadata` it becomes an engine
@@ -999,12 +1122,8 @@ mod subject_tests {
             .expect_err("properties with no subject key must be refused");
         drop(wtxn);
 
-        // The typed variant, `RelationOpError::Properties(Unattributed)`, is
-        // flattened to its text at this boundary; asserting the category and
-        // the refusal's own wording keeps this from passing on any other
-        // metadata failure.
         match err {
-            ApplyError::Metadata(detail) => assert!(
+            ApplyError::InvalidRequest(detail) => assert!(
                 detail.contains("need a contributing subject"),
                 "wrong refusal: {detail}"
             ),

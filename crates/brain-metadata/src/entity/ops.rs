@@ -81,6 +81,12 @@ pub enum EntityOpError {
     #[error("entity {0:?} not found")]
     NotFound(EntityId),
 
+    #[error("entity {0:?} is tombstoned")]
+    Tombstoned(EntityId),
+
+    #[error("entity was merged into {into:?}")]
+    Merged { id: EntityId, into: EntityId },
+
     /// A write was handed an entity that renders unnamed: there is no
     /// spelling to file as its mention.
     #[error("entity {0:?} is unnamed; there is no spelling to record")]
@@ -298,6 +304,7 @@ pub fn entity_mention_record(
 ) -> Result<(), EntityOpError> {
     let row =
         read_entity_inside_wtxn(wtxn, entity_id)?.ok_or(EntityOpError::NotFound(entity_id))?;
+    require_live(&row)?;
     let scope = row.scope();
     if mention.subject.is_some() == scope.is_knowledge_space() {
         return Err(EntityOpError::Key(MentionKeyError::SubjectScopeMismatch));
@@ -358,6 +365,19 @@ pub fn entity_mention_record(
     }
 
     index_spelling(wtxn, keys, &row, &mention.payload.spelling)?;
+    Ok(())
+}
+
+fn require_live(row: &EntityMetadata) -> Result<(), EntityOpError> {
+    if row.is_tombstoned() {
+        return Err(EntityOpError::Tombstoned(row.entity_id()));
+    }
+    if let Some(into) = row.merged_into() {
+        return Err(EntityOpError::Merged {
+            id: row.entity_id(),
+            into,
+        });
+    }
     Ok(())
 }
 
@@ -1682,6 +1702,7 @@ pub fn entity_retype(
     new_type: EntityTypeId,
 ) -> Result<(), EntityOpError> {
     let current = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
+    require_live(&current)?;
     require_entity_type_exists(wtxn, new_type)?;
     if current.entity_type_id == new_type.raw() {
         return Ok(());
@@ -1776,6 +1797,7 @@ pub fn entity_rename(
     mention: &MentionWrite,
 ) -> Result<(), EntityOpError> {
     let current = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
+    require_live(&current)?;
     let scope = current.scope();
     let entity_type = current.entity_type();
     let new_tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;

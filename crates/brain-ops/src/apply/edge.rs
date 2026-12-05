@@ -7,11 +7,11 @@
 //! `disambiguator` field of the phase.
 
 use brain_core::{MemoryId, NodeRef};
-use brain_metadata::tables::edge::{self, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
+use brain_metadata::tables::edge::{self, EdgeData, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use redb::{ReadableTable, WriteTransaction};
 
-use super::ApplyError;
+use super::{ApplyError, RedbFault};
 use crate::write::{Phase, PhaseAck, Write};
 
 /// Apply [`Phase::Link`].
@@ -87,7 +87,7 @@ pub fn apply_link(
         *disambiguator,
         &data,
     )
-    .map_err(|e| ApplyError::Metadata(format!("link: {e:?}")))?;
+    .map_err(|e| edge_op_err("link", e))?;
 
     // Drop the table borrows before bump_edge_count opens MEMORIES.
     drop(edges_t);
@@ -153,7 +153,7 @@ pub fn apply_unlink(
             *to,
             *disambiguator,
         )
-        .map_err(|e| ApplyError::Metadata(format!("unlink: {e:?}")))?
+        .map_err(|e| edge_op_err("unlink", e))?
         // Drop borrows on scope exit so bump_edge_count can open MEMORIES.
     };
 
@@ -166,6 +166,23 @@ pub fn apply_unlink(
     }
 
     Ok(PhaseAck::Unlinked)
+}
+
+/// Undecodable edge keys are `Invariant`. redb faults retain their retry
+/// classification as `Storage`.
+fn edge_op_err(ctx: &str, e: EdgeOpError) -> ApplyError {
+    let detail = format!("{ctx}: {e}");
+    match e {
+        EdgeOpError::Storage(e) => ApplyError::Storage {
+            fault: e.storage_fault(),
+            detail,
+        },
+        EdgeOpError::Table(e) => ApplyError::Storage {
+            fault: e.storage_fault(),
+            detail,
+        },
+        EdgeOpError::KeyDecode(_) => ApplyError::Invariant(detail),
+    }
 }
 
 /// `true` when `memory_id` exists and `caller` owns its row — the row's
@@ -248,6 +265,21 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::write::{Phase, Write, WriteId};
+
+    #[test]
+    fn edge_storage_error_preserves_fault_classification() {
+        let error = edge_op_err(
+            "link",
+            EdgeOpError::Storage(redb::StorageError::DatabaseClosed),
+        );
+        assert!(matches!(
+            error,
+            ApplyError::Storage {
+                fault: crate::apply::StorageFault::Transient,
+                ..
+            }
+        ));
+    }
 
     fn open_db() -> (TempDir, MetadataDb) {
         let dir = TempDir::new().unwrap();

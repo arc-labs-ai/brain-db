@@ -607,10 +607,13 @@ impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
     fn from(err: brain_metadata::entity::ops::EntityOpError) -> Self {
         use brain_metadata::entity::ops::EntityOpError as E;
         match err {
-            E::NotFound(id) => OpError::NotFound {
+            E::NotFound(id) | E::Tombstoned(id) => OpError::NotFound {
                 what: "entity",
                 detail: format!("{id:?}"),
             },
+            e @ E::Merged { .. } => {
+                OpError::Refused(WriteRefusal::EntityMergeConflict(e.to_string()))
+            }
             E::UnknownEntityType(t) => {
                 OpError::InvalidRequest(format!("unknown entity_type {t:?}"))
             }

@@ -5,12 +5,15 @@
 //! helper that runs inside the wtxn.
 
 use brain_core::{EvidenceRef, Statement, StatementId, TombstoneReason};
-use brain_metadata::schema::predicate::predicate_intern_or_get;
+use brain_metadata::entity::{ops::EntityOpError, trigram::TrigramOpError};
+use brain_metadata::schema::kind::KindOpError;
+use brain_metadata::schema::predicate::{predicate_intern_or_get, PredicateOpError};
 use brain_metadata::statement::{
     statement_create, statement_supersede, statement_tombstone, StatementOpError,
 };
 use brain_metadata::tables::statement::{statement_flags, StatementMetadata, STATEMENTS_TABLE};
 use brain_metadata::DeclScope;
+use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
 use smallvec::SmallVec;
 
@@ -54,7 +57,7 @@ pub fn apply_upsert_statement(
             /* first_seen_lsn */ 0,
             *extracted_at_unix_nanos,
         )
-        .map_err(|e| ApplyError::Metadata(format!("predicate_intern_or_get: {e}")))?,
+        .map_err(|e| predicate_op_err("predicate_intern_or_get", e))?,
     };
 
     let s = statement_from_upsert_phase(phase, resolved_predicate)
@@ -232,16 +235,35 @@ pub fn apply_tombstone_statement(
     })
 }
 
-/// Classify a [`StatementOpError`] for the wire. A missing predicate /
-/// subject / statement is the caller pointing at something that is not
-/// there, and a tombstoned, superseded or already-existing target is the
-/// caller racing committed state — neither can succeed on a retry of the
-/// same request. Redb failures retain their retry classification. Everything
-/// else is the engine's own fault. A declared subject or object type the write
-/// violated, a malformed argument, and a supersede whose kind, subject or
-/// predicate does not match its target are the caller's input to fix.
+/// Missing predicates are `NotFound("predicate")`, invalid identifiers are
+/// `InvalidRequest`, and redeclarations are `Conflict`. Dependency faults
+/// are `Invariant`. redb faults retain their retry classification as `Storage`.
+fn predicate_op_err(ctx: &'static str, e: PredicateOpError) -> ApplyError {
+    use PredicateOpError as E;
+    match e {
+        E::Storage(e) => ApplyError::storage(ctx, &e),
+        E::Table(e) => ApplyError::storage(ctx, &e),
+        E::InvalidIdentifier { .. } => ApplyError::InvalidRequest(format!("{ctx}: {e}")),
+        E::AlreadyExists { .. } => ApplyError::Conflict(format!("{ctx}: {e}")),
+        E::NotFound(_) => ApplyError::NotFound {
+            what: "predicate",
+            detail: format!("{ctx}: {e}"),
+        },
+        E::Dependency(_) => ApplyError::Invariant(format!("{ctx}: {e}")),
+    }
+}
+
+/// Missing rows are `NotFound` tagged "statement", "predicate", "subject entity",
+/// "evidence memory", or "entity". Tombstoned entities use "entity".
+/// Object type mismatches, merged entities, and duplicate names are refused
+/// as `StatementObjectTypeMismatch`, `EntityMergeConflict`, and `NameTaken`.
+/// Invalid shapes, subject types, kind constraints, and entity type or name
+/// requirements are `InvalidRequest`. Duplicate or terminal statement states
+/// and event supersession are `Conflict`. Decode, key, and redirect cycle
+/// faults are `Invariant`. Predicate failures use the predicate classifier.
+/// redb faults retain their retry classification as `Storage`.
 fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
-    use brain_metadata::statement::StatementOpError as E;
+    use StatementOpError as E;
     let detail = format!("{ctx}: {e}");
     match e {
         E::NotFound(_) => ApplyError::NotFound {
@@ -256,25 +278,65 @@ fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
             what: "subject entity",
             detail,
         },
-        E::UnknownObjectEntity(_) => ApplyError::NotFound {
-            what: "entity",
+        E::UnknownEvidenceMemory(_) => ApplyError::NotFound {
+            what: "evidence memory",
             detail,
         },
+        E::UnknownObjectEntity(_)
+        | E::EntityOp(EntityOpError::NotFound(_) | EntityOpError::Tombstoned(_)) => {
+            ApplyError::NotFound {
+                what: "entity",
+                detail,
+            }
+        }
         E::AlreadyExists(_)
         | E::AlreadySuperseded(..)
         | E::AlreadyTombstoned(_)
         | E::EventCannotSupersede => ApplyError::Conflict(detail),
-        E::Storage(ref se) => ApplyError::Storage {
-            fault: se.storage_fault(),
+        E::Storage(ref e)
+        | E::Kind(KindOpError::Storage(ref e))
+        | E::EntityOp(
+            EntityOpError::Storage(ref e)
+            | EntityOpError::TrigramOp(TrigramOpError::Storage(ref e)),
+        ) => ApplyError::Storage {
+            fault: e.storage_fault(),
             detail,
         },
-        E::ObjectEntityTypeMismatch { .. }
-        | E::SubjectEntityTypeMismatch { .. }
+        E::Table(ref e)
+        | E::Kind(KindOpError::Table(ref e))
+        | E::EntityOp(
+            EntityOpError::Table(ref e) | EntityOpError::TrigramOp(TrigramOpError::Table(ref e)),
+        ) => ApplyError::Storage {
+            fault: e.storage_fault(),
+            detail,
+        },
+        E::Kind(KindOpError::Commit(ref e)) => ApplyError::Storage {
+            fault: e.storage_fault(),
+            detail,
+        },
+        E::ObjectEntityTypeMismatch { .. } => {
+            ApplyError::Refused(WriteRefusal::StatementObjectTypeMismatch(detail))
+        }
+        E::SubjectEntityTypeMismatch { .. }
         | E::InvalidArgument(_)
         | E::KindMismatch { .. }
         | E::SubjectMismatch
-        | E::PredicateMismatch => ApplyError::InvalidRequest(detail),
-        _ => ApplyError::Metadata(detail),
+        | E::PredicateMismatch
+        | E::Kind(KindOpError::Capacity | KindOpError::Conflict(_))
+        | E::EntityOp(EntityOpError::UnknownEntityType(_) | EntityOpError::Unnamed(_)) => {
+            ApplyError::InvalidRequest(detail)
+        }
+        E::EntityOp(EntityOpError::Merged { .. }) => {
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(detail))
+        }
+        E::EntityOp(EntityOpError::DuplicateNameTag { .. }) => ApplyError::Refused(
+            WriteRefusal::NameTaken(format!("{ctx}: canonical name is taken")),
+        ),
+        E::PredicateOp(inner) => predicate_op_err(ctx, inner),
+        E::DecodeFailed
+        | E::EntityOp(EntityOpError::Key(_) | EntityOpError::MergeRedirectCycle(_)) => {
+            ApplyError::Invariant(detail)
+        }
     }
 }
 
@@ -353,10 +415,32 @@ fn build_evidence_ref(phase_ref: &EvidenceRefPhase) -> EvidenceRef {
 
 #[cfg(test)]
 mod classifier_tests {
-    use super::{statement_op_err, ApplyError};
+    use super::{statement_op_err, ApplyError, EntityOpError, WriteRefusal};
     use crate::apply::StorageFault;
-    use brain_core::{EntityId, EntityTypeId, StatementId, StatementKind};
+    use brain_core::{EntityId, EntityTypeId, MemoryId, StatementId, StatementKind};
     use brain_metadata::statement::StatementOpError;
+
+    #[test]
+    fn statement_entity_lifecycle_errors_are_classified() {
+        let id = EntityId::new();
+        assert!(matches!(
+            statement_op_err(
+                "statement_create",
+                StatementOpError::EntityOp(EntityOpError::Tombstoned(id))
+            ),
+            ApplyError::NotFound { what: "entity", .. }
+        ));
+        assert!(matches!(
+            statement_op_err(
+                "statement_create",
+                StatementOpError::EntityOp(EntityOpError::Merged {
+                    id,
+                    into: EntityId::new(),
+                })
+            ),
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(_))
+        ));
+    }
 
     #[test]
     fn statement_faults_the_caller_caused_are_classified_for_the_wire() {
@@ -371,6 +455,16 @@ mod classifier_tests {
             statement_op_err("create", StatementOpError::UnknownSubject(EntityId::new())),
             ApplyError::NotFound {
                 what: "subject entity",
+                ..
+            }
+        ));
+        assert!(matches!(
+            statement_op_err(
+                "create",
+                StatementOpError::UnknownEvidenceMemory(MemoryId::from_raw(41)),
+            ),
+            ApplyError::NotFound {
+                what: "evidence memory",
                 ..
             }
         ));
@@ -404,19 +498,11 @@ mod classifier_tests {
         ));
     }
 
-    /// Every statement refusal the caller can fix must leave the apply layer
-    /// as an invalid request. Flattened into `Metadata` it becomes an engine
-    /// fault on the wire, in a category clients retry — against a write that
-    /// is refused identically every time.
+    /// Shape and subject constraints refuse invalid requests.
     #[test]
     fn caller_fixable_statement_faults_are_invalid_requests() {
         let entity = EntityId::from_bytes([0; 16]);
         let cases = [
-            StatementOpError::ObjectEntityTypeMismatch {
-                entity,
-                expected: EntityTypeId::from(1),
-                actual: EntityTypeId::from(2),
-            },
             StatementOpError::SubjectEntityTypeMismatch {
                 entity,
                 expected: EntityTypeId::from(1),
@@ -744,6 +830,70 @@ mod content_dedup_tests {
             Phase::UpsertStatement { id, .. } => *id,
             _ => unreachable!("built as UpsertStatement"),
         }
+    }
+
+    #[test]
+    fn dispatch_refuses_statement_object_of_wrong_entity_type() {
+        use brain_metadata::schema::predicate::{predicate_intern_with_subject, ObjectConstraint};
+
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let scope = scope();
+        let entity = Entity::new_active(
+            EntityId::new(),
+            EntityType::PERSON_ID,
+            "ada".into(),
+            normalize_name("ada"),
+            NOW,
+        );
+        let predicate = {
+            let wtxn = db.write_txn().unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                scope,
+                &entity,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+                SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
+            let predicate = predicate_intern_with_subject(
+                &wtxn,
+                DeclScope::base("test"),
+                "worksFor",
+                Some(StatementKind::Fact),
+                ObjectConstraint::entity(brain_core::EntityTypeId::from(2).raw()),
+                0,
+                1,
+                "",
+                false,
+                NOW,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+            predicate
+        };
+
+        let mut phase = upsert_phase(entity.id, predicate);
+        let Phase::UpsertStatement { object, .. } = &mut phase else {
+            unreachable!("fixture builds UpsertStatement")
+        };
+        *object = StatementObject::Entity(entity.id);
+        let write = Write::single(WriteId::new(), scope.space(), phase.clone())
+            .with_namespace(scope.namespace());
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            crate::apply::dispatch(&wtxn, &db, &phase, &write),
+            Err(ApplyError::Refused(
+                WriteRefusal::StatementObjectTypeMismatch(_)
+            ))
+        ));
+        wtxn.abort().unwrap();
+        assert!(statement_get(&db.read_txn().unwrap(), minted_id(&phase))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

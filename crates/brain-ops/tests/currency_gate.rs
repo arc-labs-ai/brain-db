@@ -563,8 +563,8 @@ fn a_void_reverts_the_valid_to_it_caused_and_the_displaced_claim_reads_current()
         .expect_err("a second void must not re-run the revert");
         assert_eq!(
             err.error_code(),
-            brain_ops::error::ErrorCode::Conflict,
-            "a second void is a conflict, not silence: {err:?}"
+            brain_ops::error::ErrorCode::StateConflict,
+            "a second void is a state conflict, not silence: {err:?}"
         );
     });
 }

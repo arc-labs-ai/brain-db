@@ -153,6 +153,89 @@ fn entity_get_returns_updated_attributes_and_the_original_name() {
     assert_eq!(entity.attributes.as_bytes(), b"B");
 }
 
+#[test]
+fn tombstoned_mutations_leave_mentions_and_resolver_indexes_untouched() {
+    use brain_metadata::entity::ops::{
+        entity_lookup_by_alias, entity_retype, entity_tombstone, EntityOpError,
+    };
+    use brain_metadata::entity::trigram::candidates_for_query;
+
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    let original = mention(alice(), 1, NOW, "Priya Patel");
+    entity_put(&wtxn, keys.as_ref(), scope(), id, person(), &original).unwrap();
+    entity_tombstone(&wtxn, keys.as_ref(), id).unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let update = mention(alice(), 2, NOW + SEC, "Zelda Quartz");
+    assert!(matches!(
+        entity_mention_record(&wtxn, keys.as_ref(), id, &update),
+        Err(EntityOpError::Tombstoned(retired)) if retired == id
+    ));
+    assert!(matches!(
+        entity_retype(&wtxn, keys.as_ref(), id, person()),
+        Err(EntityOpError::Tombstoned(retired)) if retired == id
+    ));
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(entity_mentions(&rtxn, id).unwrap().len(), 1);
+    let aliases =
+        entity_lookup_by_alias(&rtxn, keys.as_ref(), scope(), person(), "Zelda Quartz").unwrap();
+    assert!(aliases.is_empty());
+    assert!(
+        candidates_for_query(&rtxn, scope(), person(), "zelda quartz")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn renaming_a_merged_entity_leaves_its_identity_tag_unchanged() {
+    use brain_metadata::entity::merge::{merge_entity, MergeActor};
+    use brain_metadata::entity::ops::{entity_rename, EntityOpError};
+
+    let (_dir, db, keys) = store(&[alice()]);
+    let source = EntityId::new();
+    let target = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    for (id, spelling) in [(source, "Priya Patel"), (target, "P. Patel")] {
+        let original = mention(alice(), 1, NOW, spelling);
+        entity_put(&wtxn, keys.as_ref(), scope(), id, person(), &original).unwrap();
+    }
+    merge_entity(
+        &wtxn,
+        target,
+        source,
+        0.95,
+        "test merge".into(),
+        MergeActor::Space(scope().space_id_bytes),
+        60,
+        NOW + SEC,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let rename = mention(alice(), 2, NOW + 2 * SEC, "Zelda Quartz");
+    assert!(matches!(
+        entity_rename(&wtxn, keys.as_ref(), source, &rename),
+        Err(EntityOpError::Merged { id, into }) if id == source && into == target
+    ));
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Zelda Quartz").unwrap(),
+        None
+    );
+    assert_eq!(entity_mentions(&rtxn, source).unwrap().len(), 1);
+    let row = entity_identity_get(&rtxn, source).unwrap().unwrap();
+    assert_eq!(row.merged_into(), Some(target));
+}
+
 // ---------------------------------------------------------------------------
 // §6b — the uniqueness constraint, over the tag.
 // ---------------------------------------------------------------------------

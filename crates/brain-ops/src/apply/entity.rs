@@ -32,18 +32,22 @@ use super::ApplyError;
 use crate::write::{Phase, PhaseAck, TombstoneTarget, Write};
 
 /// Classifies entity mutations: a taken name is `NameTaken`, an unknown type is
-/// `EntityTypeMismatch`, an unnamed entity is `StateConflict`, and a missing row
-/// is entity `NotFound`. Redb faults become `Storage` and remaining engine faults
-/// become `Metadata`. Refusal details include only caller-supplied IDs.
+/// `EntityTypeMismatch`, and an unnamed entity is `StateConflict`. Missing and
+/// tombstoned rows are entity `NotFound`. Merged rows report their redirect
+/// through `EntityMergeConflict`. Redb faults become `Storage` and remaining
+/// engine faults become `Metadata`.
 /// The exhaustive match requires classification of every new metadata variant.
 fn entity_op_err(ctx: &'static str, e: EntityOpError) -> ApplyError {
     use EntityOpError as E;
 
     match e {
-        E::NotFound(_) => ApplyError::NotFound {
+        E::NotFound(_) | E::Tombstoned(_) => ApplyError::NotFound {
             what: "entity",
             detail: format!("{ctx}: {e}"),
         },
+        E::Merged { .. } => {
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(format!("{ctx}: {e}")))
+        }
         E::DuplicateNameTag { .. } => ApplyError::Refused(WriteRefusal::NameTaken(format!(
             "{ctx}: canonical name is taken"
         ))),
@@ -906,6 +910,72 @@ mod tests {
             .unwrap();
         assert!(row.is_tombstoned());
         assert!(row.merged_into().is_none());
+    }
+
+    #[test]
+    fn dispatch_refuses_tombstoned_updates_and_merged_renames() {
+        let (_dir, db) = open_db();
+        let scope = scope_a();
+        let retired = seed_entity(&db, scope, "Retired");
+        let source = seed_entity(&db, scope, "Alice");
+        let target = seed_entity(&db, scope, "Alicia");
+        let wtxn = db.write_txn().unwrap();
+        for phase in [
+            Phase::Tombstone {
+                target: TombstoneTarget::Entity(retired),
+                reason: 1,
+                at_unix_nanos: NOW + 1,
+            },
+            Phase::MergeEntities {
+                source,
+                target,
+                retain_aliases: true,
+                retain_attributes: true,
+                at_unix_nanos: NOW + 2,
+                confidence: 0.95,
+                reason: "test merge".into(),
+                actor: MergeActor::Space(scope.space_id_bytes),
+                grace_seconds: 60,
+            },
+        ] {
+            dispatch(&wtxn, &db, &phase, &write_for(scope, phase.clone())).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let update = Phase::UpdateEntity {
+            id: retired,
+            subject: Some(FIXTURE_SUBJECT),
+            session: brain_core::SessionId::DEFAULT,
+            spelling: "Retired Update".into(),
+            attributes_blob: Vec::new(),
+            at_unix_nanos: NOW + 3,
+        };
+        let rename = Phase::RenameEntity {
+            id: source,
+            subject: Some(FIXTURE_SUBJECT),
+            session: brain_core::SessionId::DEFAULT,
+            new_spelling: "Merged Rename".into(),
+            at_unix_nanos: NOW + 4,
+        };
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            dispatch(&wtxn, &db, &update, &write_for(scope, update.clone())),
+            Err(ApplyError::NotFound { what: "entity", .. })
+        ));
+        assert!(matches!(
+            dispatch(&wtxn, &db, &rename, &write_for(scope, rename.clone())),
+            Err(ApplyError::Refused(WriteRefusal::EntityMergeConflict(detail)))
+                if detail.contains(&format!("{target:?}"))
+        ));
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            brain_metadata::entity::ops::entity_mentions(&rtxn, retired)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

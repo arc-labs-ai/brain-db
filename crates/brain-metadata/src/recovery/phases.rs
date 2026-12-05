@@ -1134,6 +1134,8 @@ fn merge_rejection_is_replayable(e: &EntityMergeOpError) -> bool {
 fn entity_rejection_is_replayable(e: &EntityOpError) -> bool {
     match e {
         EntityOpError::NotFound(_)
+        | EntityOpError::Tombstoned(_)
+        | EntityOpError::Merged { .. }
         | EntityOpError::UnknownEntityType(_)
         | EntityOpError::DuplicateNameTag { .. } => true,
         // A missing key is not a refused request: it says this space's
@@ -2228,6 +2230,11 @@ mod tests {
         }
         for refusal in [
             EntityOpError::NotFound(id),
+            EntityOpError::Tombstoned(id),
+            EntityOpError::Merged {
+                id,
+                into: EntityId::new(),
+            },
             EntityOpError::UnknownEntityType(brain_core::EntityTypeId::from(9_999)),
             EntityOpError::DuplicateNameTag {
                 type_id: EntityType::PERSON_ID,
@@ -2238,6 +2245,55 @@ mod tests {
                 entity_rejection_is_replayable(&refusal),
                 "{refusal} is a refusal the write path hands its caller",
             );
+        }
+    }
+
+    #[test]
+    fn earlier_mutations_replay_without_writes_after_tombstone_and_merge() {
+        use crate::entity::ops::entity_mentions;
+
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let retired = person_entity("Retired");
+        let source = person_entity("Merged");
+        let target = person_entity("Survivor");
+        let wtxn = db.write_txn().unwrap();
+        for entity in [&retired, &source, &target] {
+            entity_put_named(
+                &wtxn,
+                &keys(),
+                test_scope(),
+                entity,
+                Some(FIXTURE_SUBJECT),
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                NOW,
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
+        db.apply_entity_tombstone(20, &own_entity_tombstone(retired.id, NOW + 10))
+            .unwrap();
+        db.apply_entity_merge(
+            21,
+            &entity_merge_from(test_scope(), source.id, target.id, NOW + 11),
+        )
+        .unwrap();
+
+        db.apply_entity_update(
+            18,
+            &entity_update_from(test_scope(), retired.id, "Earlier Update", NOW + 1),
+        )
+        .unwrap();
+        db.apply_entity_rename(
+            19,
+            &entity_rename_from(test_scope(), source.id, "Earlier Rename", NOW + 2),
+        )
+        .unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        for id in [retired.id, source.id] {
+            assert_eq!(entity_mentions(&rtxn, id).unwrap().len(), 1);
         }
     }
 
