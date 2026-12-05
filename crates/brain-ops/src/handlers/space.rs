@@ -6,6 +6,7 @@
 //! CREATE/DELETE ride the single `submit(Write)` path (WAL-before-ack, CRC,
 //! idempotency-by-RequestId inherited); LIST is a read.
 
+use brain_metadata::registry::keys::keystore_names;
 use brain_planner::executor::writer::WriteRefusal;
 use brain_protocol::envelope::request::{SpaceCreateRequest, SpaceDeleteRequest, SpaceListRequest};
 use brain_protocol::envelope::response::{
@@ -30,6 +31,20 @@ pub async fn handle_space_create(
 
     let ns = ctx.executor.caller_namespace;
     let space = ctx.executor.caller_space;
+    let store = ctx.executor.tenant_store()?;
+    let (key_namespace, key_space) = keystore_names(ctx.executor.caller_scope());
+    if store
+        .space_keys()
+        .space_key_retired(&key_namespace, &key_space)
+        .map_err(|error| OpError::NamespaceStorageUnavailable {
+            detail: format!("space create key retirement check: {error}"),
+        })?
+    {
+        return Err(OpError::Refused(WriteRefusal::StateConflict(
+            "space name was deleted and cannot be re-created".into(),
+        )));
+    }
+
     let now = crate::clock::now_unix_nanos();
 
     let phase = Phase::SpaceCreate {
@@ -47,9 +62,7 @@ pub async fn handle_space_create(
     };
 
     // A create answers with the registry's own row, so callers read persisted timestamps and counts.
-    let rtxn = ctx
-        .executor
-        .tenant_store()?
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("space_create read: {e}")))?;
     let meta = brain_metadata::space_get(&rtxn, ns.raw(), space.into())

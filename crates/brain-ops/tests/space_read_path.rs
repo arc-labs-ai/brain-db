@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
     use std::sync::Arc;
 
     use brain_core::{SpaceId, SubjectId, VECTOR_DIM};
@@ -30,6 +31,7 @@ mod tests {
     };
     use brain_ops::writer::wal_sink::RecordingWalSink;
     use brain_ops::{ErrorCode, OpError, RealWriterHandle};
+    use brain_planner::executor::context::NamespaceStores;
     use brain_protocol::envelope::request::{
         SpaceCreateRequest, SpaceDeleteRequest, SpaceListRequest,
     };
@@ -62,22 +64,36 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn recreating_a_deleted_space_reports_state_conflict() {
-        let directory = tempfile::tempdir().unwrap();
-        let fixture = keyed_ops_context_for_tests(Arc::new(UnusedEmbedder), directory.path());
-        let wtxn = fixture.shard.write_txn().unwrap();
+    fn space_create_fixture(
+        directory: &Path,
+        name: &str,
+        stores_for: impl FnOnce(Arc<brain_metadata::MetadataDb>, &Path) -> NamespaceStores,
+    ) -> (brain_ops::OpsContext, Arc<RecordingWalSink>) {
+        let shard =
+            Arc::new(brain_metadata::MetadataDb::open(directory.join("metadata.redb")).unwrap());
+        let wtxn = shard.write_txn().unwrap();
         let namespace = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant", 1)
             .expect("intern namespace");
         wtxn.commit().unwrap();
 
-        let mut ctx = fixture.ctx;
-        let name = "deleted-space";
-        ctx.executor = ctx
-            .executor
+        let (index, hnsw_writer) =
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        let stores = stores_for(shard, directory);
+        let wal = Arc::new(RecordingWalSink::new());
+        let writer =
+            Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer).with_wal_sink(wal.clone()));
+        let executor = executor_sharing_stores(Arc::new(UnusedEmbedder), index, stores, writer)
             .with_caller_namespace(namespace)
             .with_caller_space(SpaceId::derive_from_string("tenant", name))
             .with_caller_space_string(name.into());
+        (ops_context_for_tests(executor, directory), wal)
+    }
+
+    #[tokio::test]
+    async fn recreating_a_deleted_space_reports_state_conflict() {
+        let directory = tempfile::tempdir().unwrap();
+        let (ctx, wal) =
+            space_create_fixture(directory.path(), "deleted-space", keyed_stores_for_tests);
         let create_request = || SpaceCreateRequest {
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
@@ -99,6 +115,8 @@ mod tests {
         .await
         .unwrap();
         assert!(deleted.existed);
+        let wal_len = wal.len();
+        assert!(wal_len > 0);
 
         let retry_error = handle_space_create(original_request, &ctx)
             .await
@@ -106,41 +124,55 @@ mod tests {
         assert_eq!(retry_error.error_code(), ErrorCode::StateConflict);
         assert_eq!(
             retry_error.to_string(),
-            "space was deleted after this request was first applied"
+            "space name was deleted and cannot be re-created"
         );
+        assert_eq!(wal.len(), wal_len);
 
         let error = handle_space_create(create_request(), &ctx)
             .await
             .expect_err("the deleted space name must be refused");
         assert_eq!(error.error_code(), ErrorCode::StateConflict);
-        let message = error.to_string();
-        assert!(message.contains("space name was deleted and cannot be re-created"));
-        assert!(!message.contains("key"), "{message}");
+        assert_eq!(
+            error.to_string(),
+            "space name was deleted and cannot be re-created"
+        );
+        assert_eq!(wal.len(), wal_len);
+    }
+
+    #[tokio::test]
+    async fn space_create_refuses_key_retirement_read_failure_before_wal_append() {
+        let directory = tempfile::tempdir().unwrap();
+        let (ctx, wal) = space_create_fixture(directory.path(), "no-key-source", |shard, root| {
+            NamespaceStores::new(shard, root.to_path_buf())
+        });
+        let error = handle_space_create(
+            SpaceCreateRequest {
+                request_id: *uuid::Uuid::now_v7().as_bytes(),
+                act_as: None,
+                metadata: None,
+            },
+            &ctx,
+        )
+        .await
+        .expect_err("the key retirement read must succeed before create");
+        assert_eq!(error.error_code(), ErrorCode::InternalError);
+        assert!(matches!(
+            error,
+            OpError::NamespaceStorageUnavailable { detail }
+                if detail.contains("space create key retirement check")
+                    && detail.contains("no key material")
+        ));
+        assert!(wal.is_empty());
     }
 
     #[tokio::test]
     async fn space_create_rejects_oversized_metadata_before_wal_append() {
         let directory = tempfile::tempdir().unwrap();
-        let shard = Arc::new(
-            brain_metadata::MetadataDb::open(directory.path().join("metadata.redb")).unwrap(),
+        let (ctx, wal) = space_create_fixture(
+            directory.path(),
+            "metadata-boundary",
+            keyed_stores_for_tests,
         );
-        let wtxn = shard.write_txn().unwrap();
-        let namespace =
-            brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant", 1).unwrap();
-        wtxn.commit().unwrap();
-
-        let (index, hnsw_writer) =
-            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
-        let stores = keyed_stores_for_tests(shard, directory.path());
-        let wal = Arc::new(RecordingWalSink::new());
-        let writer =
-            Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer).with_wal_sink(wal.clone()));
-        let name = "metadata-boundary";
-        let executor = executor_sharing_stores(Arc::new(UnusedEmbedder), index, stores, writer)
-            .with_caller_namespace(namespace)
-            .with_caller_space(SpaceId::derive_from_string("tenant", name))
-            .with_caller_space_string(name.into());
-        let ctx = ops_context_for_tests(executor, directory.path());
         let request = SpaceCreateRequest {
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
