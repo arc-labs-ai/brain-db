@@ -145,9 +145,12 @@ mod tests {
                 };
 
                 let prediction = predict();
-                glommio::timer::timeout(budget, async { Ok(running.recv_async().await.unwrap()) })
-                    .await
-                    .expect("the prediction must enter the blocking pool");
+                glommio::timer::timeout(budget, async {
+                    running.recv_async().await.unwrap();
+                    Ok(())
+                })
+                .await
+                .expect("the prediction must enter the blocking pool");
                 drop(prediction);
 
                 let mut drain = Box::pin(offload.drain());

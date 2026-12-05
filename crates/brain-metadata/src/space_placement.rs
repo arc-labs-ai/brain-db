@@ -598,7 +598,7 @@ fn decode(key: &Key, bytes: &[u8]) -> Result<SpacePlacement, PlacementCorruption
     }
     let expected_len = match tag {
         0 => INTENT_LEN,
-        1 | 2 | 3 => INTENT_LEN + EVIDENCE_LEN,
+        1..=3 => INTENT_LEN + EVIDENCE_LEN,
         _ => return Err(PlacementCorruption::State(tag)),
     };
     if bytes.len() != expected_len {

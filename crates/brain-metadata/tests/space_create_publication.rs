@@ -1216,7 +1216,6 @@ fn run_recovery_child_if_requested() {
     if mode == "no_receipt" {
         let records_db =
             MetadataDb::create_staged_space_records(&paths, records, snapshot, cache()).unwrap();
-        drop(repo);
         drop(control);
         drop(custody);
         assert_eq!(records_db.path(), paths.staged_records());
@@ -1245,7 +1244,6 @@ fn run_recovery_child_if_requested() {
         )
         .unwrap();
     assert_eq!(receipt.request_id(), [2; 16]);
-    drop(repo);
     drop(control);
     drop(custody);
     // The actual admitted initializer committed/closed. Reopen only this owned

@@ -80,6 +80,9 @@ pub struct ResidentSpaceDirectory {
 impl ResidentSpaceDirectory {
     /// Existing reservations cannot be adopted without their resource owners;
     /// refusal returns the incoming ledger unchanged.
+    // The refusal hands back the caller's own ledger: the `Err` is a returned
+    // resource, not a description of a failure.
+    #[allow(clippy::result_large_err)]
     pub fn new(budget: SpaceStoreBudget) -> Result<Self, SpaceStoreBudget> {
         if budget.reserved() != SpaceStoreCapacity::default() {
             return Err(budget);
