@@ -18,10 +18,11 @@ use brain_metadata::tables::edge::edge_get;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
+use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext, RequestCaller};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
-    EdgeKindWire, EncodeRequest, LinkRequest, RequestBody, UnlinkRequest,
+    EdgeKindWire, EncodeRequest, ForgetMode, ForgetRequest, LinkRequest, RequestBody,
+    TxnBeginRequest, TxnCommitRequest, UnlinkRequest,
 };
 use brain_protocol::envelope::response::{
     EncodeResponse, LinkResponse, ResponseBody, UnlinkResponse,
@@ -138,10 +139,13 @@ fn unlink_req(
 }
 
 async fn encode(fix: &Fixture, request_id: [u8; 16], text: &str) -> u128 {
-    let req = encode_req(request_id, text);
+    encode_as(fix, RequestCaller::for_tests(), request_id, text).await
+}
+
+async fn encode_as(fix: &Fixture, caller: RequestCaller, request_id: [u8; 16], text: &str) -> u128 {
     let outcome = dispatch(
-        RequestBody::Encode(req),
-        brain_ops::RequestCaller::for_tests(),
+        RequestBody::Encode(encode_req(request_id, text)),
+        caller,
         &fix.ctx,
     )
     .await
@@ -337,7 +341,160 @@ fn link_missing_target_returns_not_found() {
         .await
         .unwrap_err();
         assert!(matches!(err, OpError::NotFound { .. }));
-        assert_eq!(err.error_code(), ErrorCode::NotFound);
+        assert_eq!(err.error_code(), ErrorCode::MemoryNotFound);
+    })
+}
+
+async fn soft_forget(fix: &Fixture, memory_id: u128) {
+    let outcome = dispatch(
+        RequestBody::Forget(ForgetRequest {
+            memory_id,
+            mode: ForgetMode::Soft,
+            request_id: [3; 16],
+            txn_id: None,
+            act_as: None,
+        }),
+        RequestCaller::for_tests(),
+        &fix.ctx,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(single_body(outcome), ResponseBody::Forget(_)));
+    let rtxn = fix.metadata.read_txn().unwrap();
+    let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+    let row = memories
+        .get(MemoryId::from(memory_id).to_be_bytes())
+        .unwrap()
+        .unwrap()
+        .value();
+    assert!(row.is_tombstoned());
+}
+
+async fn begin_link_txn(fix: &Fixture, txn_id: [u8; 16]) {
+    let outcome = dispatch(
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 60,
+            act_as: None,
+        }),
+        RequestCaller::for_tests(),
+        &fix.ctx,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(single_body(outcome), ResponseBody::TxnBegin(_)));
+}
+
+fn assert_no_link(fix: &Fixture, source: u128, target: u128) {
+    assert!(!edge_exists(fix, source, CoreEdgeKind::Caused, target));
+    assert_eq!(edge_counts(fix, source), (0, 0));
+    assert_eq!(edge_counts(fix, target), (0, 0));
+}
+
+#[test]
+fn link_to_forgotten_memory_refused_direct() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let a = encode(&fix, [1; 16], "alpha").await;
+        let b = encode(&fix, [2; 16], "beta").await;
+        soft_forget(&fix, b).await;
+
+        let err = dispatch(
+            RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.5, [4; 16])),
+            RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+        assert!(err.to_string().contains("endpoint is forgotten"));
+        assert_no_link(&fix, a, b);
+    })
+}
+
+#[test]
+fn link_to_forgotten_memory_refused_in_txn() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let a = encode(&fix, [1; 16], "alpha").await;
+        let b = encode(&fix, [2; 16], "beta").await;
+        soft_forget(&fix, b).await;
+        let txn_id = [5; 16];
+        begin_link_txn(&fix, txn_id).await;
+
+        let mut req = link_req(a, b, EdgeKindWire::Caused, 0.5, [4; 16]);
+        req.txn_id = Some(txn_id);
+        let err = dispatch(RequestBody::Link(req), RequestCaller::for_tests(), &fix.ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+        assert!(err.to_string().contains("endpoint is forgotten"));
+        assert_no_link(&fix, a, b);
+    })
+}
+
+#[test]
+fn txn_link_commit_refused_when_endpoint_forgotten_after_push() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let a = encode(&fix, [1; 16], "alpha").await;
+        let b = encode(&fix, [2; 16], "beta").await;
+        let txn_id = [5; 16];
+        begin_link_txn(&fix, txn_id).await;
+
+        let mut req = link_req(a, b, EdgeKindWire::Caused, 0.5, [4; 16]);
+        req.txn_id = Some(txn_id);
+        unwrap_link(
+            dispatch(RequestBody::Link(req), RequestCaller::for_tests(), &fix.ctx)
+                .await
+                .unwrap(),
+        );
+        soft_forget(&fix, b).await;
+
+        let err = dispatch(
+            RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+            RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+        assert!(err.to_string().contains("endpoint is forgotten"));
+        assert_no_link(&fix, a, b);
+    })
+}
+
+#[test]
+fn link_to_other_tenants_memory_returns_not_found() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let space_id = brain_core::SpaceId::new();
+        let caller = RequestCaller {
+            space_id,
+            namespace: "link-owner".into(),
+            ..RequestCaller::for_tests()
+        };
+        let other_tenant = RequestCaller {
+            space_id,
+            namespace: "link-other".into(),
+            ..RequestCaller::for_tests()
+        };
+        let a = encode_as(&fix, caller.clone(), [1; 16], "alpha").await;
+        let b = encode_as(&fix, other_tenant, [2; 16], "beta").await;
+
+        let err = dispatch(
+            RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.5, [4; 16])),
+            caller,
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::MemoryNotFound);
+        assert!(matches!(
+            err,
+            OpError::NotFound { what: "memory", detail }
+                if detail == format!("LINK target memory {b} not found")
+        ));
     })
 }
 

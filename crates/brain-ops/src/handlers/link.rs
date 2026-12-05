@@ -8,6 +8,7 @@ use brain_planner::{LinkOp, UnlinkOp, WriterError};
 use brain_protocol::envelope::request::{EdgeKindWire, LinkRequest, UnlinkRequest};
 use brain_protocol::envelope::response::{LinkResponse, UnlinkResponse};
 
+use crate::apply::edge::{require_live_owned_endpoint, EndpointRefusal};
 use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::handlers::writer_handle::real_writer_handle;
@@ -69,19 +70,7 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
     // Validate endpoints + compute already_existed in one rtxn. The
     // wire response needs `already_existed` to distinguish a fresh
     // edge from an overwrite, and the submit ack doesn't surface it.
-    let (src_exists, tgt_exists, already_existed) = peek_link_state(ctx, source, target, kind)?;
-    if !src_exists {
-        return Err(OpError::NotFound {
-            what: "memory",
-            detail: format!("LINK source memory {} not found", source.raw()),
-        });
-    }
-    if !tgt_exists {
-        return Err(OpError::NotFound {
-            what: "memory",
-            detail: format!("LINK target memory {} not found", target.raw()),
-        });
-    }
+    let already_existed = peek_link_state(ctx, source, target, kind)?;
 
     let created_at = now_unix_nanos();
     let phase = Phase::Link {
@@ -111,16 +100,13 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
     })
 }
 
-/// Read MEMORIES_TABLE for source + target existence and EDGES_TABLE
-/// for the (source, kind, target) tuple. Returns
-/// `(src_exists, tgt_exists, already_existed)` in one rtxn. Failure
-/// of any of these reads becomes `OpError::ExecError(MetadataReadFailed)`.
+/// Validate both endpoints and check for an existing edge in one read transaction.
 fn peek_link_state(
     ctx: &OpsContext,
     source: MemoryId,
     target: MemoryId,
     kind: EdgeKind,
-) -> Result<(bool, bool, bool), OpError> {
+) -> Result<bool, OpError> {
     let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
@@ -129,24 +115,13 @@ fn peek_link_state(
         .map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
-    // Tenant wall — an endpoint owned by another `(namespace, space)` reads
-    // as absent to this caller, so a cross-tenant LINK produces the same
-    // NotFound-shaped leniency as a genuinely missing id (no create, no
-    // existence oracle over foreign ids). Mirrors the read paths; the apply
-    // layer re-checks inside the write txn as the authoritative guard.
     let caller =
         brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    let owned = |id: MemoryId| -> bool {
-        mem_t
-            .get(id.to_be_bytes())
-            .ok()
-            .flatten()
-            .map(|g| g.value())
-            .is_some_and(|m| caller.owns(m.namespace_id, m.space_id_bytes))
-    };
-    let src_exists = owned(source);
-    let tgt_exists = owned(target);
-    drop(mem_t);
+    for (role, id) in [("source", source), ("target", target)] {
+        require_live_owned_endpoint(&mem_t, caller, id)
+            .map_err(link_read_error)?
+            .map_err(|refusal| refusal.into_op_error(role, id))?;
+    }
 
     let edges_t = rtxn
         .open_table(brain_metadata::tables::edge::EDGES_TABLE)
@@ -160,9 +135,16 @@ fn peek_link_state(
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
     }
     .encode();
-    let already_existed = edges_t.get(key.as_slice()).ok().flatten().is_some();
+    Ok(edges_t
+        .get(key.as_slice())
+        .map_err(link_read_error)?
+        .is_some())
+}
 
-    Ok((src_exists, tgt_exists, already_existed))
+fn link_read_error(error: redb::StorageError) -> OpError {
+    OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(
+        error.to_string(),
+    ))
 }
 
 pub async fn handle_unlink(
@@ -372,42 +354,28 @@ async fn handle_link_in_txn(
             .map_err(|e| {
                 OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
             })?;
-        // Scope the existence probe: a foreign-tenant id must read as absent,
-        // not present, so this in-txn preview can't be used as a cross-tenant
-        // existence oracle. (The link mutation is already walled at apply time
-        // — apply/edge.rs checks both endpoints' space — this closes the probe.)
-        let in_scope = |id: MemoryId| {
-            table
-                .get(id.to_be_bytes())
-                .ok()
-                .flatten()
-                .map(|g| g.value())
-                .is_some_and(|row| {
-                    row.namespace_id == ctx.executor.caller_namespace.raw()
-                        && row.space_id_bytes == <[u8; 16]>::from(ctx.executor.caller_space)
-                })
-        };
-        (in_scope(source), in_scope(target))
+        let caller =
+            brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+        (
+            require_live_owned_endpoint(&table, caller, source).map_err(link_read_error)?,
+            require_live_owned_endpoint(&table, caller, target).map_err(link_read_error)?,
+        )
     };
-    let (src_pending, tgt_pending) =
-        ctx.txn_store
-            .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-                let ids: std::collections::HashSet<MemoryId> =
-                    buf.encodes.iter().map(|e| e.memory_id).collect();
-                Ok((ids.contains(&source), ids.contains(&target)))
-            })?;
-    if !(src_committed || src_pending) {
-        return Err(OpError::NotFound {
-            what: "memory",
-            detail: format!("LINK source memory {} not found", source.raw()),
-        });
-    }
-    if !(tgt_committed || tgt_pending) {
-        return Err(OpError::NotFound {
-            what: "memory",
-            detail: format!("LINK target memory {} not found", target.raw()),
-        });
-    }
+    ctx.txn_store
+        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
+            for (role, id, committed) in [
+                ("source", source, src_committed),
+                ("target", target, tgt_committed),
+            ] {
+                match committed {
+                    Ok(()) => {}
+                    Err(EndpointRefusal::NotFound)
+                        if buf.encodes.iter().any(|encode| encode.memory_id == id) => {}
+                    Err(refusal) => return Err(refusal.into_op_error(role, id)),
+                }
+            }
+            Ok(())
+        })?;
 
     // Detect already_existed against committed edges + earlier-in-txn links.
     let already_existed = {

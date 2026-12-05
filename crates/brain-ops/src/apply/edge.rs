@@ -10,9 +10,11 @@ use brain_core::edges::edge::EdgeWeight;
 use brain_core::{EdgeKindRef, MemoryId, NodeRef};
 use brain_metadata::tables::edge::{self, EdgeData, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use redb::{ReadableTable, WriteTransaction};
+use brain_metadata::RowScope;
+use redb::{ReadableTable, StorageError, WriteTransaction};
 
 use super::{ApplyError, RedbFault};
+use crate::error::OpError;
 use crate::write::{Phase, PhaseAck, Write};
 
 /// Apply [`Phase::Link`].
@@ -41,20 +43,23 @@ pub fn apply_link(
         EdgeKindRef::Mentions | EdgeKindRef::Typed(_) => *weight,
     };
 
-    // Tenant wall (authoritative, inside the write txn). Memory endpoints are
-    // enumerable packed u128s, so without this guard a caller could forge
-    // cross-tenant edges (or probe foreign-id existence) by id. Every memory
-    // endpoint must be owned by the write's own `(namespace, space)`; one
-    // endpoint owned by anyone else reads as absent, so the edge is silently
-    // not created — the same NotFound-shaped leniency LINK already applies to
-    // a missing endpoint, with no foreign-exists vs absent distinction.
-    // Entity / Statement endpoints are produced only by scoped extractor /
-    // typed-graph writes, so only Memory endpoints need the by-id wall here.
-    let caller = brain_metadata::RowScope::new(write.namespace, write.space_id);
+    // Missing and foreign memory endpoints both acknowledge without writing an edge.
+    let caller = RowScope::new(write.namespace, write.space_id);
     for endpoint in [from, to] {
         if let NodeRef::Memory(mem_id) = endpoint {
-            if !memory_owned_by(wtxn, *mem_id, caller)? {
-                return Ok(PhaseAck::Linked);
+            let memories = wtxn
+                .open_table(MEMORIES_TABLE)
+                .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
+            match require_live_owned_endpoint(&memories, caller, *mem_id)
+                .map_err(|e| ApplyError::storage("MEMORIES get", &e))?
+            {
+                Ok(()) => {}
+                Err(EndpointRefusal::NotFound) => return Ok(PhaseAck::Linked),
+                Err(EndpointRefusal::Forgotten) => {
+                    return Err(ApplyError::InvalidRequest(
+                        "LINK endpoint is forgotten".into(),
+                    ));
+                }
             }
         }
     }
@@ -128,7 +133,7 @@ pub fn apply_unlink(
         return Err(ApplyError::PhaseMisShape("expected Unlink"));
     };
 
-    // Tenant wall (authoritative, inside the write txn), the mirror of LINK's.
+    // Tenant wall (authoritative, inside the write txn), applies to every memory endpoint.
     // An edge key is built from enumerable memory ids, so without this guard a
     // caller could tear edges out of another tenant's graph by id. A write
     // removes an edge only when the write's own `(namespace, space)` owns
@@ -192,26 +197,61 @@ fn edge_op_err(ctx: &str, e: EdgeOpError) -> ApplyError {
     }
 }
 
-/// `true` when `memory_id` exists and `caller` owns its row — the row's
-/// namespace and its space both match. A missing row and a row owned by
-/// another tenant both return `false`, and the LINK and UNLINK guards treat
-/// them identically: no edge written, no edge removed, no existence oracle.
+pub enum EndpointRefusal {
+    NotFound,
+    Forgotten,
+}
+
+impl EndpointRefusal {
+    pub fn into_op_error(self, role: &str, id: MemoryId) -> OpError {
+        let id = id.raw();
+        match self {
+            Self::NotFound => OpError::NotFound {
+                what: "memory",
+                detail: format!("LINK {role} memory {id} not found"),
+            },
+            Self::Forgotten => {
+                OpError::InvalidRequest(format!("LINK {role} memory {id}: endpoint is forgotten"))
+            }
+        }
+    }
+}
+
+/// A foreign endpoint is indistinguishable from a missing endpoint.
+pub fn require_live_owned_endpoint(
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    caller: RowScope,
+    id: MemoryId,
+) -> Result<Result<(), EndpointRefusal>, StorageError> {
+    Ok(match owned_memory(memories, caller, id)? {
+        None => Err(EndpointRefusal::NotFound),
+        Some(row) if row.is_tombstoned() => Err(EndpointRefusal::Forgotten),
+        Some(_) => Ok(()),
+    })
+}
+
+fn owned_memory(
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    caller: RowScope,
+    id: MemoryId,
+) -> Result<Option<MemoryMetadata>, StorageError> {
+    Ok(memories
+        .get(id.to_be_bytes())?
+        .map(|guard| guard.value())
+        .filter(|row| caller.owns(row.namespace_id, row.space_id_bytes)))
+}
+
 fn memory_owned_by(
     wtxn: &WriteTransaction,
     memory_id: MemoryId,
-    caller: brain_metadata::RowScope,
+    caller: RowScope,
 ) -> Result<bool, ApplyError> {
-    let t = wtxn
+    let memories = wtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-    let Some(g) = t
-        .get(memory_id.to_be_bytes())
+    Ok(owned_memory(&memories, caller, memory_id)
         .map_err(|e| ApplyError::storage("MEMORIES get", &e))?
-    else {
-        return Ok(false);
-    };
-    let row = g.value();
-    Ok(caller.owns(row.namespace_id, row.space_id_bytes))
+        .is_some())
 }
 
 /// Adjust `edges_out_count` (`out=true`) or `edges_in_count` on
@@ -296,7 +336,7 @@ mod tests {
     }
 
     /// Insert an ACTIVE memory row owned by `(namespace, space)` so the LINK
-    /// and UNLINK apply tenant-wall (`memory_owned_by`) admits it as an
+    /// and UNLINK scope check admits it as an
     /// endpoint for a write in that same scope.
     fn seed_memory_in(
         db: &MetadataDb,
