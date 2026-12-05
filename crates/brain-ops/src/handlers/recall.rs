@@ -219,6 +219,7 @@ pub async fn handle_recall(
 pub struct ResidentRecall {
     request: RecallRequest,
     query_vector: Option<([u8; 16], [f32; brain_embed::VECTOR_DIM])>,
+    embed_ms: f64,
 }
 
 impl ResidentRecall {
@@ -242,10 +243,9 @@ impl ResidentRecall {
             || !req.subject_name.is_empty()
             || req.resolved_cell.is_some()
             || !req.claims_cursor.is_empty()
-            || req.trace
         {
             return Err(OpError::InvalidRequest(
-                "space passage recall requires a cue without graph, claim, or trace options".into(),
+                "space passage recall requires a cue without graph or claim options".into(),
             ));
         }
         let embedder = crate::handlers::embed_credential::embedder_for(
@@ -253,6 +253,7 @@ impl ResidentRecall {
             &caller.namespace,
             caller.space_id.into(),
         );
+        let embed_started = (req.trace && !req.cue_text.is_empty()).then(Instant::now);
         let query_vector = if !req.cue_text.is_empty() {
             embed_or_report(&embedder, &req.cue_text, EmbedStage::Query)
                 .await
@@ -263,6 +264,7 @@ impl ResidentRecall {
         Ok(Self {
             request: req,
             query_vector,
+            embed_ms: elapsed_ms(embed_started),
         })
     }
 
@@ -284,8 +286,8 @@ impl ResidentRecall {
             req.confidence_threshold,
             req.include_edges,
         );
-        let matches = resident
-            .search_memories(
+        let (matches, search_trace) = resident
+            .search_memories_with_trace(
                 query,
                 |row| {
                     row.salience >= req.salience_floor
@@ -307,6 +309,7 @@ impl ResidentRecall {
                         })
                 },
                 keys,
+                req.trace,
             )
             .map_err(|error| match error {
                 ResidentSpaceRecordsError::SearchBudget { .. } => {
@@ -376,7 +379,103 @@ impl ResidentRecall {
             crate::clock::now_unix_nanos(),
             &[],
         )?;
-        Ok(recall_frame(memories, &answer, None, None))
+        let trace = search_trace.map(|search| {
+            let lane = |retriever,
+                        active,
+                        (latency, count, candidates): (
+                std::time::Duration,
+                usize,
+                &[brain_index::RankedItem],
+            )| {
+                let candidates = candidates
+                    .iter()
+                    .map(|candidate| {
+                        let RankedItemId::Memory(id) = candidate.id else {
+                            unreachable!("space memory lane returned another item kind");
+                        };
+                        RecallTraceCandidate {
+                            item_id: id.raw(),
+                            kind: brain_protocol::ops::memory::RecallCandidateKind::Memory,
+                            text: String::new(),
+                            score: candidate.score,
+                        }
+                    })
+                    .collect();
+                RecallTraceRetriever {
+                    name: retriever_to_wire_name(retriever),
+                    status: if active {
+                        RecallTraceRetrieverStatus::Success
+                    } else {
+                        RecallTraceRetrieverStatus::Skipped
+                    },
+                    status_detail: if active {
+                        String::new()
+                    } else {
+                        "no query signal".into()
+                    },
+                    latency_ms: if active {
+                        latency.as_secs_f64() * 1000.0
+                    } else {
+                        0.0
+                    },
+                    candidate_count: count as u32,
+                    candidates,
+                }
+            };
+            let before = search.fused_count() as u32;
+            let after_limit = ids.len() as u32;
+            Box::new(RecallTrace {
+                retrievers: vec![
+                    lane(
+                        Retriever::Lexical,
+                        !req.cue_text.is_empty(),
+                        search.lexical(),
+                    ),
+                    lane(
+                        Retriever::Semantic,
+                        self.query_vector.is_some(),
+                        search.semantic(),
+                    ),
+                ],
+                space_reads: Vec::new(),
+                filter_chain: RecallTraceFilterChain {
+                    before,
+                    after_type: before,
+                    after_temporal: before,
+                    after_confidence: before,
+                    after_tombstone: before,
+                    after_supersession: before,
+                    after_as_of: before,
+                    after_limit,
+                    dropped_by_type: Vec::new(),
+                    dropped_by_temporal: Vec::new(),
+                    dropped_by_confidence: Vec::new(),
+                    dropped_by_tombstone: Vec::new(),
+                    dropped_by_supersession: Vec::new(),
+                    dropped_by_as_of: Vec::new(),
+                    dropped_by_limit: Vec::new(),
+                },
+                rerank: None,
+                total_latency_ms: search.elapsed().as_secs_f64() * 1000.0 + self.embed_ms,
+                fusion: None,
+                assembly: RecallTraceAssembly {
+                    graph_only_demoted: Vec::new(),
+                    statement_sourced: Vec::new(),
+                    projector_dropped: Vec::new(),
+                    order_into_resolution: memory_ids_wire(&ids),
+                },
+                resolution: RecallTraceResolution {
+                    outcome: resolution_outcome_wire(answer.reason.outcome),
+                    gaps: answer.gaps.iter().map(gap_wire).collect(),
+                },
+                embed: RecallTraceEmbed {
+                    cue_latency_ms: 0.0,
+                    query_latency_ms: self.embed_ms,
+                    query_reused_cue: false,
+                },
+            })
+        });
+        Ok(recall_frame(memories, &answer, None, trace))
     }
 }
 

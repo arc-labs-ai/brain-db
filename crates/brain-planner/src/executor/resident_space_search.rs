@@ -1,6 +1,7 @@
 //! Bounded exact search over the authoritative resident snapshot.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_index::{RankedItem, RankedItemId};
@@ -10,6 +11,9 @@ use crate::retrieval::fusion::{fuse_rrf, FusedItem, DEFAULT_K};
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
 use super::*;
+
+#[path = "resident_space_postings.rs"]
+mod postings;
 
 const MAX_SCAN_ROWS: u64 = 4096;
 const MAX_SCAN_TEXT_BYTES: u64 = 8 * 1024 * 1024;
@@ -54,6 +58,40 @@ impl ResidentMemoryHit {
     }
 }
 
+#[derive(Default)]
+pub struct SpaceSearchTrace {
+    lexical: Duration,
+    semantic: Duration,
+    elapsed: Duration,
+    lexical_candidates: Vec<RankedItem>,
+    semantic_candidates: Vec<RankedItem>,
+    lexical_count: usize,
+    semantic_count: usize,
+    fused_count: usize,
+}
+
+impl SpaceSearchTrace {
+    pub fn lexical(&self) -> (Duration, usize, &[RankedItem]) {
+        (self.lexical, self.lexical_count, &self.lexical_candidates)
+    }
+
+    pub fn semantic(&self) -> (Duration, usize, &[RankedItem]) {
+        (
+            self.semantic,
+            self.semantic_count,
+            &self.semantic_candidates,
+        )
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+
+    pub fn fused_count(&self) -> usize {
+        self.fused_count
+    }
+}
+
 impl ResidentSpaceUse {
     pub fn search_memories<K: SubjectDataKeys>(
         &self,
@@ -61,71 +99,67 @@ impl ResidentSpaceUse {
         accepts: impl Fn(&MemoryMetadata) -> bool,
         keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
     ) -> Result<Vec<ResidentMemoryHit>, ResidentSpaceRecordsError> {
+        self.search_memories_with_trace(query, accepts, keys, false)
+            .map(|(hits, _)| hits)
+    }
+
+    pub fn search_memories_with_trace<K: SubjectDataKeys>(
+        &self,
+        query: SpaceMemoryQuery<'_>,
+        accepts: impl Fn(&MemoryMetadata) -> bool,
+        keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+        capture_trace: bool,
+    ) -> Result<(Vec<ResidentMemoryHit>, Option<SpaceSearchTrace>), ResidentSpaceRecordsError> {
+        const MAX_TRACE_CANDIDATES: usize = 64;
+
+        let started = capture_trace.then(Instant::now);
+        let mut trace = capture_trace.then(SpaceSearchTrace::default);
         let mut keys = keys;
+        let lexical_started = capture_trace.then(Instant::now);
         let terms: HashSet<_> = lexical_terms(query.cue).into_iter().collect();
+        if let (Some(trace), Some(start)) = (&mut trace, lexical_started) {
+            trace.lexical += start.elapsed();
+        }
         if terms.is_empty() && query.vector.is_none() {
-            return Ok(Vec::new());
+            let trace = trace.zip(started).map(|(mut trace, started)| {
+                trace.elapsed = started.elapsed();
+                trace
+            });
+            return Ok((Vec::new(), trace));
         }
         let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
         let table = txn.open_table(MEMORIES_TABLE)?;
-        if table.len()? > MAX_SCAN_ROWS {
+        if query.vector.is_some() && table.len()? > MAX_SCAN_ROWS {
             return Err(ResidentSpaceRecordsError::SearchBudget {
                 resource: "row",
                 limit: MAX_SCAN_ROWS,
             });
         }
-        let mut text_bytes = 0;
+        let lexical_started = capture_trace.then(Instant::now);
+        let mut lexical = self.lexical_candidates(&txn, &table, &terms, &accepts, &mut keys)?;
+        if let (Some(trace), Some(start)) = (&mut trace, lexical_started) {
+            trace.lexical += start.elapsed();
+        }
         let mut last_key = None;
-        let mut hits = HashMap::new();
-        let mut lexical = Vec::new();
         let mut semantic = Vec::new();
-        let scope = RowScope::new(self.records.namespace, self.identity().space());
-
-        for entry in table.iter()? {
-            let (id, value) = entry?;
-            let row = value.value();
-            if row.memory_id_bytes != id.value() {
-                return Err(ResidentSpaceRecordsError::MemoryKeyMismatch);
-            }
-            if row.memory_id().namespace() != self.records.namespace
-                || row.namespace_id != scope.namespace_id
-                || row.space_id_bytes != scope.space_id_bytes
-            {
-                return Err(ResidentSpaceRecordsError::MemoryOwnerMismatch);
-            }
-            if !row.is_active() || !accepts(&row) {
-                continue;
-            }
-            text_bytes += u64::from(row.text_size);
-            if text_bytes > MAX_SCAN_TEXT_BYTES {
-                return Err(ResidentSpaceRecordsError::SearchBudget {
-                    resource: "text byte",
-                    limit: MAX_SCAN_TEXT_BYTES,
-                });
-            }
-            let id = row.memory_id();
-            let subject = row.subject();
-            if last_key
-                .as_ref()
-                .is_none_or(|(previous, _)| *previous != subject)
-            {
-                last_key = Some((subject, keys(subject)?));
-            }
-            let (_, row_keys) = last_key.as_ref().expect("payload key was acquired above");
-            let text = self.read_text(&txn, &row, row_keys)?.unwrap_or_default();
-            let term_matches: HashSet<_> = lexical_terms(&text)
-                .into_iter()
-                .filter(|term| terms.contains(term))
-                .collect();
-            let has_lexical = !term_matches.is_empty();
-            if has_lexical {
-                lexical.push(ranked(id, term_matches.len() as f32 / terms.len() as f32));
-            }
-            let mut has_semantic = false;
-            if let Some((_, vector)) = query
-                .vector
-                .filter(|(model, _)| *model == row.embedding_model_fp)
-            {
+        if let Some((model, vector)) = query.vector {
+            let semantic_started = capture_trace.then(Instant::now);
+            for entry in table.iter()? {
+                let (id, value) = entry?;
+                let id = MemoryId::from_be_bytes(id.value());
+                let row = value.value();
+                self.check_search_row(id, &row)?;
+                if !row.is_active() || row.embedding_model_fp != model || !accepts(&row) {
+                    continue;
+                }
+                let subject = row.subject();
+                if last_key
+                    .as_ref()
+                    .is_none_or(|(previous, _)| *previous != subject)
+                {
+                    last_key = Some((subject, keys(subject)?));
+                }
+                let (_, row_keys) = last_key.as_ref().expect("payload key was acquired above");
                 if let Some(candidate) =
                     brain_metadata::memory_frames::read_generation_memory_frame(
                         self.records.pin.generation(),
@@ -138,17 +172,26 @@ impl ResidentSpaceUse {
                     let score = crate::vsa::cosine(vector, &candidate);
                     if score.is_finite() && score > 0.0 && score >= query.threshold {
                         semantic.push(ranked(id, score.min(1.0)));
-                        has_semantic = true;
                     }
                 }
             }
-            if has_lexical || has_semantic {
-                hits.insert(id, (row, text));
+            if let (Some(trace), Some(start)) = (&mut trace, semantic_started) {
+                trace.semantic += start.elapsed();
             }
         }
 
         order_lane(&mut semantic);
         order_lane(&mut lexical);
+        if let Some(trace) = &mut trace {
+            trace.lexical_count = lexical.len();
+            trace.semantic_count = semantic.len();
+            trace.lexical_candidates = lexical.iter().take(MAX_TRACE_CANDIDATES).cloned().collect();
+            trace.semantic_candidates = semantic
+                .iter()
+                .take(MAX_TRACE_CANDIDATES)
+                .cloned()
+                .collect();
+        }
         let ranks = fuse_rrf(
             &[
                 (Retriever::Semantic, semantic),
@@ -158,14 +201,33 @@ impl ResidentSpaceUse {
             &PerRetrieverWeights::default(),
         );
         let mut results = Vec::with_capacity(query.limit.get().min(ranks.len()));
+        if let Some(trace) = &mut trace {
+            trace.fused_count = ranks.len();
+        }
         let mut edge_allowance = MAX_RETURNED_EDGES;
+        let mut text_allowance = MAX_SCAN_TEXT_BYTES;
         for ranking in ranks.into_iter().take(query.limit.get()) {
             let RankedItemId::Memory(id) = ranking.id else {
                 unreachable!("space memory search only ranks memory rows");
             };
-            let (row, text) = hits
-                .remove(&id)
+            let row = self
+                .read_memory_from(&table, id)?
                 .expect("ranked memory belongs to this snapshot");
+            text_allowance = text_allowance.checked_sub(u64::from(row.text_size)).ok_or(
+                ResidentSpaceRecordsError::SearchBudget {
+                    resource: "response text byte",
+                    limit: MAX_SCAN_TEXT_BYTES,
+                },
+            )?;
+            let subject = row.subject();
+            if last_key
+                .as_ref()
+                .is_none_or(|(previous, _)| *previous != subject)
+            {
+                last_key = Some((subject, keys(subject)?));
+            }
+            let (_, row_keys) = last_key.as_ref().expect("payload key was acquired above");
+            let text = self.read_text(&txn, &row, row_keys)?.unwrap_or_default();
             let edges = if query.include_edges {
                 let edges = list_memory_edges_from(&txn, id, None, edge_allowance.max(1) as usize)?;
                 edge_allowance = edge_allowance.checked_sub(edges.total).ok_or(
@@ -186,7 +248,27 @@ impl ResidentSpaceUse {
                 edges,
             });
         }
-        Ok(results)
+        let trace = trace.zip(started).map(|(mut trace, started)| {
+            trace.elapsed = started.elapsed();
+            trace
+        });
+        Ok((results, trace))
+    }
+    fn check_search_row(
+        &self,
+        id: MemoryId,
+        row: &MemoryMetadata,
+    ) -> Result<(), ResidentSpaceRecordsError> {
+        if row.memory_id() != id {
+            return Err(ResidentSpaceRecordsError::MemoryKeyMismatch);
+        }
+        if id.namespace() != self.records.namespace
+            || row.namespace() != self.records.namespace
+            || row.space_id() != self.identity().space()
+        {
+            return Err(ResidentSpaceRecordsError::MemoryOwnerMismatch);
+        }
+        Ok(())
     }
 }
 

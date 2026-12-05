@@ -60,6 +60,8 @@ pub enum ResidentSpaceRecordsError {
     Edges(#[from] EdgeOpError),
     #[error("space search exceeds its {resource} budget of {limit}")]
     SearchBudget { resource: &'static str, limit: u64 },
+    #[error("space search index: {0}")]
+    SearchIndex(String),
 }
 
 pub struct ResidentMemoryInspection<A> {

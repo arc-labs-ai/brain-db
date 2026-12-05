@@ -551,12 +551,10 @@ mod tests {
                 };
                 assert_eq!(inspect.text, expected);
                 assert_eq!(inspect.artifact.vector, vec![0.25; brain_core::VECTOR_DIM]);
+                let mut traced = cue("orchard");
+                traced.trace = true;
                 let recall = handle
-                    .dispatch_op(
-                        RequestBody::Recall(cue("orchard")),
-                        caller,
-                        tracing::Span::none(),
-                    )
+                    .dispatch_op(RequestBody::Recall(traced), caller, tracing::Span::none())
                     .await?;
                 let DispatchOutcome::Single(ResponseBody::Recall(recall)) = recall else {
                     panic!("expected recall response");
@@ -568,6 +566,12 @@ mod tests {
                 assert_eq!(hit.text, expected);
                 assert_eq!(hit.lsn, lsn);
                 assert_eq!(hit.contributing_retrievers.len(), 2);
+                let trace = recall.trace.expect("native trace should be present");
+                assert_eq!(trace.assembly.order_into_resolution, [memory_id]);
+                assert_eq!(trace.retrievers.len(), 2);
+                assert!(trace.retrievers.iter().all(|lane| {
+                    lane.candidate_count == 1 && lane.candidates[0].item_id == memory_id
+                }));
             }
             let caller = RequestCaller::from_scope(
                 SpaceId::from([3; 16]),
