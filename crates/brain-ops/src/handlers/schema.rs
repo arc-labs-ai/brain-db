@@ -434,11 +434,13 @@ pub async fn handle_schema_list(
     };
     let total = (space_rows.len() + base_rows.len()) as u32;
     let (space_start, base_start) = match resume_after {
-        Some((SPACE_BASE, version)) => (
+        Some((SchemaCursorSegment::Base, version)) => (
             space_rows.len(),
             base_rows.partition_point(|row| row.version >= version),
         ),
-        Some((_, version)) => (space_rows.partition_point(|row| row.version >= version), 0),
+        Some((SchemaCursorSegment::Overlay, version)) => {
+            (space_rows.partition_point(|row| row.version >= version), 0)
+        }
         None => (0, 0),
     };
     let space_remaining = &space_rows[space_start..];
@@ -453,10 +455,14 @@ pub async fn handle_schema_list(
     let next_cursor = if is_final {
         Vec::new()
     } else if page_len <= space_remaining.len() {
-        encode_schema_cursor(scope, space_remaining[page_len - 1].version)
+        encode_schema_cursor(
+            scope,
+            SchemaCursorSegment::Overlay,
+            space_remaining[page_len - 1].version,
+        )
     } else {
         let row = &base_remaining[page_len - space_remaining.len() - 1];
-        encode_schema_cursor(DeclScope::base(&req.namespace), row.version)
+        encode_schema_cursor(scope, SchemaCursorSegment::Base, row.version)
     };
     let items = space_remaining
         .iter()
@@ -478,13 +484,40 @@ pub async fn handle_schema_list(
     })
 }
 
-const SCHEMA_CURSOR_TAG: u8 = 1;
-const SCHEMA_CURSOR_HEADER_LEN: usize = 1 + 16 + 4;
+const SCHEMA_CURSOR_TAG: u8 = 2;
+const SCHEMA_CURSOR_HEADER_LEN: usize = 1 + 1 + 16 + 4;
 
-fn encode_schema_cursor(scope: DeclScope<'_>, version: u32) -> Vec<u8> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchemaCursorSegment {
+    Overlay = 0,
+    Base = 1,
+}
+
+impl SchemaCursorSegment {
+    fn to_byte(self) -> u8 {
+        self as u8
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        const OVERLAY: u8 = SchemaCursorSegment::Overlay as u8;
+        const BASE: u8 = SchemaCursorSegment::Base as u8;
+        match byte {
+            OVERLAY => Some(Self::Overlay),
+            BASE => Some(Self::Base),
+            _ => None,
+        }
+    }
+}
+
+fn encode_schema_cursor(
+    scope: DeclScope<'_>,
+    segment: SchemaCursorSegment,
+    version: u32,
+) -> Vec<u8> {
     let namespace = scope.namespace().as_bytes();
     let mut cursor = Vec::with_capacity(SCHEMA_CURSOR_HEADER_LEN + namespace.len());
     cursor.push(SCHEMA_CURSOR_TAG);
+    cursor.push(segment.to_byte());
     cursor.extend_from_slice(&scope.space_id());
     cursor.extend_from_slice(&version.to_le_bytes());
     cursor.extend_from_slice(namespace);
@@ -494,24 +527,25 @@ fn encode_schema_cursor(scope: DeclScope<'_>, version: u32) -> Vec<u8> {
 fn decode_schema_cursor(
     scope: DeclScope<'_>,
     cursor: &[u8],
-) -> Result<Option<([u8; 16], u32)>, OpError> {
+) -> Result<Option<(SchemaCursorSegment, u32)>, OpError> {
     if cursor.is_empty() {
         return Ok(None);
     }
-    match cursor.split_first_chunk::<SCHEMA_CURSOR_HEADER_LEN>() {
-        Some(([SCHEMA_CURSOR_TAG, space @ .., a, b, c, d], namespace))
-            if (*space == scope.space_id() || *space == SPACE_BASE)
-                && namespace == scope.namespace().as_bytes() =>
+    let resume_after = match cursor.split_first_chunk::<SCHEMA_CURSOR_HEADER_LEN>() {
+        Some(([SCHEMA_CURSOR_TAG, segment, space @ .., a, b, c, d], namespace))
+            if *space == scope.space_id() && namespace == scope.namespace().as_bytes() =>
         {
-            Ok(Some((*space, u32::from_le_bytes([*a, *b, *c, *d]))))
+            SchemaCursorSegment::from_byte(*segment)
+                .map(|segment| (segment, u32::from_le_bytes([*a, *b, *c, *d])))
         }
-        _ => Err(OpError::InvalidField {
-            field: "cursor".into(),
-            expected: None,
-            actual: None,
-            reason: "malformed cursor or cursor for another schema scope".into(),
-        }),
-    }
+        _ => None,
+    };
+    resume_after.map(Some).ok_or_else(|| OpError::InvalidField {
+        field: "cursor".into(),
+        expected: None,
+        actual: None,
+        reason: "malformed cursor or cursor for another schema scope".into(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1407,10 +1441,25 @@ mod tests {
             let caller_space: [u8; 16] = ctx.executor.caller_space.into();
             let mut foreign_space = caller_space;
             foreign_space[0] ^= 1;
+            let mut unknown_segment = encode_schema_cursor(
+                DeclScope::space("acme", caller_space),
+                SchemaCursorSegment::Base,
+                1,
+            );
+            unknown_segment[1] = u8::MAX;
             for cursor in [
                 vec![SCHEMA_CURSOR_TAG],
-                encode_schema_cursor(DeclScope::space("other", caller_space), 1),
-                encode_schema_cursor(DeclScope::space("acme", foreign_space), 1),
+                unknown_segment,
+                encode_schema_cursor(
+                    DeclScope::space("other", caller_space),
+                    SchemaCursorSegment::Base,
+                    1,
+                ),
+                encode_schema_cursor(
+                    DeclScope::space("acme", foreign_space),
+                    SchemaCursorSegment::Overlay,
+                    1,
+                ),
             ] {
                 let result = handle_schema_list(schema_page_request(cursor), &ctx).await;
                 assert!(
@@ -1423,8 +1472,8 @@ mod tests {
         async fn schema_list_cursor_at_last_version_returns_empty_final_page() {
             let (_dir, ctx, metadata) = build_ctx_for("acme");
             seed_schema(&metadata, ACME_V1);
-            let scope = DeclScope::base("acme");
-            let cursor = encode_schema_cursor(scope, 1);
+            let scope = DeclScope::space("acme", ctx.executor.caller_space.into());
+            let cursor = encode_schema_cursor(scope, SchemaCursorSegment::Base, 1);
             let page = handle_schema_list(schema_page_request(cursor), &ctx)
                 .await
                 .unwrap();

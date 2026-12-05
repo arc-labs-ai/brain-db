@@ -550,11 +550,11 @@ fn schema_reads_merge_active_scopes_and_page_their_histories() {
         assert_eq!(p1_descriptions, [Some("overlay")]);
 
         let mut cursor = Vec::new();
-        for (space, version, cursor_space, is_final) in [
-            (SPACE, 2, space_bytes(SPACE), false),
-            (SPACE, 1, space_bytes(SPACE), false),
-            (SIBLING, 2, SPACE_BASE, false),
-            (SIBLING, 1, SPACE_BASE, true),
+        for (space, version, is_final) in [
+            (SPACE, 2, false),
+            (SPACE, 1, false),
+            (SIBLING, 2, false),
+            (SIBLING, 1, true),
         ] {
             let stored = get_schema(&ctx, space, version).await;
             let page = list_schema(&ctx, SPACE, cursor).await.unwrap();
@@ -568,13 +568,13 @@ fn schema_reads_merge_active_scopes_and_page_their_histories() {
             assert_eq!(page.is_final, is_final);
             assert_eq!(page.next_cursor.is_empty(), is_final);
             if !is_final {
-                assert_eq!(&page.next_cursor[1..17], &cursor_space);
-            }
-            if space == SPACE && version == 1 {
-                assert!(matches!(
-                    list_schema(&ctx, SIBLING, page.next_cursor.clone()).await,
-                    Err(OpError::InvalidField { field, .. }) if field == "cursor"
-                ));
+                assert!(
+                    matches!(
+                        list_schema(&ctx, SIBLING, page.next_cursor.clone()).await,
+                        Err(OpError::InvalidField { field, .. }) if field == "cursor"
+                    ),
+                    "sibling must reject the cursor after {space} version {version}"
+                );
             }
             cursor = page.next_cursor;
         }
