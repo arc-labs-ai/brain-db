@@ -1,5 +1,4 @@
-//! Opaque continuation tokens for the multi-frame list read ops
-//! (`ENTITY_LIST` / `STATEMENT_LIST` / `RELATION_LIST_FROM` / `_TO`).
+//! Opaque continuation tokens and page limits for list reads in id order.
 //!
 //! A cursor names the row a page ended on: the next page resumes strictly
 //! after it in the same deterministic id order the single-frame path
@@ -8,13 +7,8 @@
 //! rejected if replayed against another, and a version tag so a future
 //! layout change fails closed rather than mis-decoding.
 //!
-//! The four handlers all follow the same shape: materialize the full
-//! scope-walled candidate set (up to the 1000-row list ceiling), sort it
-//! ascending by the row's 16-byte id, then hand it to [`paginate`] with
-//! the decoded cursor. Ordering by the immutable UUIDv7 id is stable
-//! across pages, so — as long as the underlying rows do not change
-//! between requests — every row is emitted on exactly one page with no
-//! overlap or gap.
+//! Callers supply candidates in ascending id order. Stable ids give
+//! gap-free pages when the candidate set is unchanged between requests.
 
 use brain_metadata::RowScope;
 
@@ -26,6 +20,33 @@ const CURSOR_VERSION: u8 = 1;
 
 /// Encoded length: `version(1) + namespace_id(4) + space_id(16) + last_id(16)`.
 const CURSOR_LEN: usize = 1 + 4 + 16 + 16;
+
+/// Payload headroom for the fixed fields of `MemoryListResponseFrame` and
+/// `EntityListResponseFrame` and for per-row CBOR framing (map headers, field
+/// names, and length prefixes) omitted from the caller's `size_of` estimate.
+const RESPONSE_ENVELOPE_RESERVE_BYTES: usize = brain_protocol::MAX_PAYLOAD_BYTES / 4;
+
+/// Estimated byte budget a list response page can fill before it stops.
+const RESPONSE_PAGE_MAX_BYTES: usize =
+    brain_protocol::MAX_PAYLOAD_BYTES - RESPONSE_ENVELOPE_RESERVE_BYTES;
+
+/// Row and estimated encoded-byte limits for one page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageBudget {
+    max_rows: usize,
+    max_bytes: usize,
+}
+
+impl PageBudget {
+    /// Use the given row limit and cap estimated bytes at `RESPONSE_PAGE_MAX_BYTES`.
+    #[must_use]
+    pub fn for_response(max_rows: usize) -> Self {
+        Self {
+            max_rows,
+            max_bytes: RESPONSE_PAGE_MAX_BYTES,
+        }
+    }
+}
 
 /// Encode an opaque continuation token: resume strictly after `last_id`
 /// within `scope`.
@@ -81,18 +102,53 @@ pub fn decode_opt(scope: RowScope, cursor: &[u8]) -> Result<Option<[u8; 16]>, Op
 /// empty when this page is the last.
 pub fn paginate<T>(
     scope: RowScope,
-    mut items: Vec<T>,
+    items: Vec<T>,
     resume_after: Option<[u8; 16]>,
     limit: usize,
     id_of: impl Fn(&T) -> [u8; 16],
 ) -> (Vec<T>, Vec<u8>) {
+    paginate_within(
+        scope,
+        items,
+        resume_after,
+        PageBudget {
+            max_rows: limit,
+            max_bytes: usize::MAX,
+        },
+        id_of,
+        |_| 0,
+    )
+}
+
+/// Keep a prefix of the sorted rows after `resume_after` within the budget.
+/// `size_of` supplies each row's estimated encoded size. With a positive row
+/// limit, an oversized first row is returned alone, with a cursor after it
+/// if more rows remain. The caller's encode-size guard still refuses a frame
+/// over `brain_protocol::MAX_PAYLOAD_BYTES`.
+pub fn paginate_within<T>(
+    scope: RowScope,
+    mut items: Vec<T>,
+    resume_after: Option<[u8; 16]>,
+    budget: PageBudget,
+    id_of: impl Fn(&T) -> [u8; 16],
+    size_of: impl Fn(&T) -> usize,
+) -> (Vec<T>, Vec<u8>) {
     if let Some(after) = resume_after {
         items.retain(|it| id_of(it) > after);
     }
-    let has_more = items.len() > limit;
-    items.truncate(limit);
+    let mut remaining_bytes = budget.max_bytes;
+    let mut rows = 0;
+    for item in items.iter().take(budget.max_rows) {
+        let Some(remaining) = remaining_bytes.checked_sub(size_of(item)) else {
+            break;
+        };
+        remaining_bytes = remaining;
+        rows += 1;
+    }
+    let rows = rows.max(1).min(budget.max_rows);
+    let has_more = items.len() > rows;
+    items.truncate(rows);
     let next = if has_more {
-        // `has_more` implies a non-empty page, so `last` is present.
         items
             .last()
             .map(|last| encode(scope, id_of(last)))
@@ -188,5 +244,89 @@ mod tests {
         let (p2, n2) = paginate(s, all, Some(after), 3, |x| *x);
         assert_eq!(p2.len(), 3);
         assert!(n2.is_empty());
+    }
+
+    #[test]
+    fn byte_budget_pages_resume_without_overlap_or_gap() {
+        const MIB: usize = 1024 * 1024;
+        for count in [20u8, 100] {
+            let all: Vec<_> = (1..=count).map(id).collect();
+            let mut seen = Vec::new();
+            let mut resume_after = None;
+            for expected in all.chunks(12) {
+                let sized = std::cell::Cell::new(0);
+                let (page, next) = paginate_within(
+                    scope(),
+                    all.clone(),
+                    resume_after,
+                    PageBudget {
+                        max_rows: 100,
+                        max_bytes: 12 * MIB,
+                    },
+                    |row| *row,
+                    |_| {
+                        sized.set(sized.get() + 1);
+                        MIB
+                    },
+                );
+                assert_eq!(page.as_slice(), expected);
+                seen.extend(page);
+                if seen.len() < all.len() {
+                    assert_eq!(sized.get(), 13);
+                    resume_after = Some(decode(scope(), &next).unwrap());
+                    assert_eq!(resume_after, expected.last().copied());
+                } else {
+                    assert_eq!(sized.get(), expected.len());
+                    assert!(next.is_empty());
+                }
+            }
+            assert_eq!(seen, all);
+        }
+    }
+
+    #[test]
+    fn oversized_first_row_is_returned_alone() {
+        let (page, next) = paginate_within(
+            scope(),
+            vec![id(1), id(2)],
+            None,
+            PageBudget::for_response(2),
+            |row| *row,
+            |row| usize::from(*row == id(1)) * brain_protocol::MAX_PAYLOAD_BYTES,
+        );
+        assert_eq!(page, vec![id(1)]);
+        assert_eq!(decode(scope(), &next).unwrap(), id(1));
+    }
+
+    #[test]
+    fn unlimited_byte_budget_matches_row_only_pagination() {
+        let all = vec![id(1), id(2), id(3), id(4)];
+        let after = Some(id(1));
+        for limit in [0, 2, 3, 4] {
+            let (expected_page, expected_cursor) = match limit {
+                0 => (vec![], vec![]),
+                2 => (vec![id(2), id(3)], encode(scope(), id(3))),
+                _ => (vec![id(2), id(3), id(4)], vec![]),
+            };
+            let expected = (expected_page, expected_cursor);
+            assert_eq!(
+                paginate(scope(), all.clone(), after, limit, |row| *row),
+                expected
+            );
+            assert_eq!(
+                paginate_within(
+                    scope(),
+                    all.clone(),
+                    after,
+                    PageBudget {
+                        max_rows: limit,
+                        max_bytes: usize::MAX,
+                    },
+                    |row| *row,
+                    |_| 1024,
+                ),
+                expected,
+            );
+        }
     }
 }
