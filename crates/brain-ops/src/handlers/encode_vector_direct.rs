@@ -400,12 +400,8 @@ fn validate_edge_targets<'a>(
     Ok(validated)
 }
 
-/// Idempotency hash for vector-direct encode. Mirrors the text-encode
-/// hash (so a request_id replay between the two paths surfaces a
-/// conflict rather than silently producing two memories). The supplied
-/// vector is not in the hash because the fingerprint already binds it
-/// — a different vector under the same fingerprint and text would be
-/// a pipeline-side bug we don't need to defend against at this layer.
+/// Binds the encode parameter digest and the supplied vector's
+/// little-endian f32 bytes to the idempotency key.
 fn encode_vector_direct_request_hash(
     req: &EncodeVectorDirectRequest,
     embedding_model_fp: [u8; 16],
@@ -436,7 +432,12 @@ fn encode_vector_direct_request_hash(
         },
         space_id: space,
     };
-    hash_encode_request(&op)
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&hash_encode_request(&op));
+    for value in &req.vector {
+        hasher.update(&value.to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// Hash a vector blob into the same `[u8; 32]` shape the dedup key

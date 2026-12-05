@@ -250,7 +250,7 @@ fn vector_direct_nan_element_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Idempotency replay returns the same memory id.
+// 6. Idempotency replay binds the supplied vector.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -281,6 +281,37 @@ fn vector_direct_replay_returns_same_response() {
             first.memory_id, second.memory_id,
             "retry returns the same MemoryId"
         );
+        assert_eq!(memory_count(&fix), 1);
+    })
+}
+
+#[test]
+fn vector_direct_replay_with_different_vector_conflicts() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let mut req = vector_direct_req([6; 16], 7);
+
+        unwrap_resp(
+            dispatch(
+                RequestBody::EncodeVectorDirect(req.clone()),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+
+        req.vector = unit_vector(8);
+        let err = dispatch(
+            RequestBody::EncodeVectorDirect(req),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, OpError::Conflict(_)), "got {err:?}");
+        assert_eq!(memory_count(&fix), 1);
     })
 }
 
