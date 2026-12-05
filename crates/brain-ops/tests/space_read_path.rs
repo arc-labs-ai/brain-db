@@ -74,7 +74,10 @@ mod tests {
             act_as: None,
             metadata: None,
         };
-        let created = handle_space_create(create_request(), &ctx).await.unwrap();
+        let original_request = create_request();
+        let created = handle_space_create(original_request.clone(), &ctx)
+            .await
+            .unwrap();
         assert!(created.created);
 
         let deleted = handle_space_delete(
@@ -87,6 +90,15 @@ mod tests {
         .await
         .unwrap();
         assert!(deleted.existed);
+
+        let retry_error = handle_space_create(original_request, &ctx)
+            .await
+            .expect_err("a cached create cannot return a deleted space");
+        assert_eq!(retry_error.error_code(), ErrorCode::StateConflict);
+        assert_eq!(
+            retry_error.to_string(),
+            "space was deleted after this request was first applied"
+        );
 
         let error = handle_space_create(create_request(), &ctx)
             .await

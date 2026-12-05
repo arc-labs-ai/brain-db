@@ -6,6 +6,7 @@
 //! CREATE/DELETE ride the single `submit(Write)` path (WAL-before-ack, CRC,
 //! idempotency-by-RequestId inherited); LIST is a read.
 
+use brain_planner::executor::writer::WriteRefusal;
 use brain_protocol::envelope::request::{SpaceCreateRequest, SpaceDeleteRequest, SpaceListRequest};
 use brain_protocol::envelope::response::{
     SpaceCreateResponse, SpaceDeleteResponse, SpaceListResponse, SpaceView,
@@ -34,7 +35,11 @@ pub async fn handle_space_create(
     let write = build_write(&req.request_id, ctx, phase, b"space_create");
     let writer = real_writer_handle(ctx)?;
     let ack = writer.submit(write).await.map_err(writer_err)?;
-    let created = matches!(ack.single_phase(), PhaseAck::SpaceCreated { created: true });
+    let PhaseAck::SpaceCreated { created } = ack.single_phase() else {
+        return Err(OpError::Internal(
+            "space create returned an unexpected acknowledgement".into(),
+        ));
+    };
 
     // A create answers with the registry's own row, so callers read persisted timestamps and counts.
     let rtxn = ctx
@@ -45,12 +50,14 @@ pub async fn handle_space_create(
     let meta = brain_metadata::space_get(&rtxn, ns.raw(), space.into())
         .map_err(|e| OpError::Internal(format!("space_get: {e}")))?
         .ok_or_else(|| {
-            OpError::Internal("space registry has no row for an acknowledged create".into())
+            OpError::Refused(WriteRefusal::StateConflict(
+                "space was deleted after this request was first applied".into(),
+            ))
         })?;
 
     Ok(SpaceCreateResponse {
         space: meta.space_string,
-        created,
+        created: *created,
         created_at_unix_nanos: meta.created_at_unix_nanos,
         last_active_unix_nanos: meta.last_active_unix_nanos,
         memory_count: meta.memory_count,
