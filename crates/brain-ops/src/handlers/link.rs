@@ -2,6 +2,7 @@
 //! unified writer; in-TXN ops buffer for later commit.
 
 use crate::clock::now_unix_nanos;
+use brain_core::edges::edge::EdgeWeight;
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef, RequestId};
 use brain_planner::{LinkOp, UnlinkOp, WriterError};
 use brain_protocol::envelope::request::{EdgeKindWire, LinkRequest, UnlinkRequest};
@@ -15,7 +16,10 @@ use crate::txn::{BufferedLink, BufferedReplay, BufferedUnlink};
 use crate::write::{Phase, PhaseAck, Write, WriteId};
 
 pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkResponse, OpError> {
-    validate_weight(req.weight, EdgeKind::from(req.kind))?;
+    let kind = EdgeKind::from(req.kind);
+    let weight = EdgeWeight::new(req.weight, kind)
+        .map_err(|err| OpError::InvalidRequest(format!("LINK {err}")))?
+        .get();
     validate_distinct_endpoints("LINK", req.source, req.target)?;
 
     if let Some(txn_id) = req.txn_id {
@@ -24,7 +28,6 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
 
     let source = MemoryId::from(req.source);
     let target = MemoryId::from(req.target);
-    let kind = EdgeKind::from(req.kind);
 
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
@@ -34,7 +37,7 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
         source,
         target,
         kind,
-        weight: req.weight,
+        weight,
         space_id: ctx.executor.caller_space,
     });
 
@@ -50,7 +53,7 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
                 source: source.into(),
                 target: target.into(),
                 kind: EdgeKindWire::from(kind),
-                weight: req.weight,
+                weight,
                 created_at_unix_nanos: 0,
                 already_existed: false,
             });
@@ -85,7 +88,7 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
         from: NodeRef::Memory(source),
         to: NodeRef::Memory(target),
         kind: EdgeKindRef::Builtin(kind),
-        weight: req.weight,
+        weight,
         origin: brain_metadata::tables::edge::origin::EXPLICIT,
         derived_by: brain_metadata::tables::edge::derived_by::CLIENT,
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
@@ -102,7 +105,7 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
         source: source.into(),
         target: target.into(),
         kind: EdgeKindWire::from(kind),
-        weight: req.weight,
+        weight,
         created_at_unix_nanos: created_at,
         already_existed,
     })
@@ -646,20 +649,6 @@ fn validate_distinct_endpoints(op: &str, source: u128, target: u128) -> Result<(
     if source == target {
         return Err(OpError::InvalidRequest(format!(
             "{op} source and target are the same memory ({source}); an edge joins two memories"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_weight(weight: f32, kind: EdgeKind) -> Result<(), OpError> {
-    let (lo, hi) = if matches!(kind, EdgeKind::Contradicts) {
-        (-1.0_f32, 1.0_f32)
-    } else {
-        (0.0_f32, 1.0_f32)
-    };
-    if !(lo..=hi).contains(&weight) || weight.is_nan() {
-        return Err(OpError::InvalidRequest(format!(
-            "LINK weight {weight} out of range [{lo}, {hi}] for kind {kind:?}"
         )));
     }
     Ok(())

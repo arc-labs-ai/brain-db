@@ -6,7 +6,8 @@
 //! symmetric kinds. Typed-relation disambiguation rides on the
 //! `disambiguator` field of the phase.
 
-use brain_core::{MemoryId, NodeRef};
+use brain_core::edges::edge::EdgeWeight;
+use brain_core::{EdgeKindRef, MemoryId, NodeRef};
 use brain_metadata::tables::edge::{self, EdgeData, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use redb::{ReadableTable, WriteTransaction};
@@ -33,6 +34,12 @@ pub fn apply_link(
     else {
         return Err(ApplyError::PhaseMisShape("expected Link"));
     };
+    let weight = match kind {
+        EdgeKindRef::Builtin(kind) => EdgeWeight::new(*weight, *kind)
+            .map_err(|err| ApplyError::InvalidRequest(format!("LINK {err}")))?
+            .get(),
+        EdgeKindRef::Mentions | EdgeKindRef::Typed(_) => *weight,
+    };
 
     // Tenant wall (authoritative, inside the write txn). Memory endpoints are
     // enumerable packed u128s, so without this guard a caller could forge
@@ -52,7 +59,7 @@ pub fn apply_link(
         }
     }
 
-    let data = EdgeData::new(*weight, *origin, *derived_by, *created_at_unix_nanos);
+    let data = EdgeData::new(weight, *origin, *derived_by, *created_at_unix_nanos);
 
     let mut edges_t = wtxn
         .open_table(EDGES_TABLE)
@@ -262,6 +269,7 @@ mod tests {
     use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef};
     use brain_metadata::tables::edge::zero_disambiguator;
     use brain_metadata::MetadataDb;
+    use redb::ReadableTableMetadata;
     use tempfile::TempDir;
 
     use crate::write::{Phase, Write, WriteId};
@@ -340,6 +348,44 @@ mod tests {
                 created_at_unix_nanos: 0,
             },
         )
+    }
+
+    #[test]
+    fn link_rejects_invalid_weight_before_writing() {
+        let (_dir, db) = open_db();
+        let write = empty_write();
+        let source = MemoryId::pack(0, 1, 0);
+        let target = MemoryId::pack(0, 2, 0);
+        seed_memory(&db, source, write.space_id);
+        seed_memory(&db, target, write.space_id);
+
+        let phase = Phase::Link {
+            from: NodeRef::Memory(source),
+            to: NodeRef::Memory(target),
+            kind: EdgeKindRef::Builtin(EdgeKind::SimilarTo),
+            weight: -0.5,
+            origin: 0,
+            derived_by: 0,
+            disambiguator: zero_disambiguator(),
+            created_at_unix_nanos: 0,
+        };
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            apply_link(&wtxn, &phase, &write),
+            Err(ApplyError::InvalidRequest(_))
+        ));
+        assert!(wtxn.open_table(EDGES_TABLE).unwrap().is_empty().unwrap());
+        assert!(wtxn
+            .open_table(EDGES_REVERSE_TABLE)
+            .unwrap()
+            .is_empty()
+            .unwrap());
+        let memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        for id in [source, target] {
+            let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+            assert_eq!(row.edges_out_count, 0);
+            assert_eq!(row.edges_in_count, 0);
+        }
     }
 
     #[test]
