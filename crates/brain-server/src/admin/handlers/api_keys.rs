@@ -5,8 +5,9 @@
 //! - `POST /v1/api-keys` — mint a key. Body is JSON with exactly one of
 //!   `space` / `space_id_hex`, plus `namespace`, `permissions` (string array
 //!   or `u32` bitfield), and
-//!   optional `user_id` / `org_id` (both reserved audit tags, default
-//!   all-zero). Minting binds the namespace name, the space and the
+//!   optional `user_id_hex` / `org_id_hex`. The user identity must be non-zero
+//!   and defaults to a random UUID v4. The org audit tag defaults to zero.
+//!   Minting binds the namespace name, the space and the
 //!   permissions onto the key row; it does NOT intern the namespace. The
 //!   interned `NamespaceId` is allocated on the key's first dispatched
 //!   operation — not at mint, and not at AUTH: a connection can hand back
@@ -32,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
-use crate::auth::hex32;
+use crate::auth::{hex32, AuthStore};
 
 const API_KEY_SPACE_MAX_BYTES: usize = 256;
 const API_KEY_MAY_ACT_MAX_ENTRIES: usize = 256;
@@ -44,7 +45,7 @@ struct MintBody {
     /// (the locked design dropped org_id as an identity dimension).
     #[serde(default)]
     org_id_hex: Option<String>,
-    /// 32 hex chars; optional. All-zero when omitted.
+    /// 32 hex chars; optional. Random UUID v4 when omitted. Zero is invalid.
     #[serde(default)]
     user_id_hex: Option<String>,
     /// Structured space string; mutually exclusive with `space_id_hex`.
@@ -205,7 +206,7 @@ pub async fn handle(
     state: Arc<AdminState>,
 ) -> brain_http::Result<Response<ResponseBody>> {
     match req.method().clone() {
-        Method::POST => mint(req, state).await,
+        Method::POST => mint(req.into_body(), &state.auth_store).await,
         Method::GET => list(req, state).await,
         Method::DELETE => revoke(req, state).await,
         _ => Ok(brain_http::problem::method_not_allowed("DELETE, GET, POST")),
@@ -215,13 +216,14 @@ pub async fn handle(
 /// Mint a key with a space of at most 256 bytes and at most 256
 /// may_act entries. Each entry must be a namespace name or "*", the
 /// wildcard reserved for internal service principals. Invalid values return 400.
-async fn mint(
-    req: Request<Incoming>,
-    state: Arc<AdminState>,
-) -> brain_http::Result<Response<ResponseBody>> {
+async fn mint<B>(body: B, auth_store: &AuthStore) -> brain_http::Result<Response<ResponseBody>>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<brain_http::Error>,
+{
     // Bounded read: an unbounded `collect()` here would let a malicious
     // multi-GB body OOM-kill the whole process (shards + admin share it).
-    let body = match read_bounded_body(req.into_body()).await {
+    let body = match read_bounded_body(body).await {
         Ok(b) => b,
         Err(e) => return Ok(map_body_error(e)),
     };
@@ -241,8 +243,14 @@ async fn mint(
             Ok(b) => b,
             Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &msg)),
         },
-        None => [0u8; 16],
+        None => *uuid::Uuid::new_v4().as_bytes(),
     };
+    if user_id == [0; 16] {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "user_id must not be all zero",
+        ));
+    }
     let space_id = match resolve_space_id(
         &parsed.namespace,
         parsed.space.as_deref(),
@@ -287,7 +295,7 @@ async fn mint(
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
 
-    let minted = match state.auth_store.mint(
+    let minted = match auth_store.mint(
         org_id,
         user_id,
         parsed.namespace,
@@ -480,6 +488,46 @@ mod tests {
     use std::task::{Context, Poll};
 
     use hyper::body::{Frame, SizeHint};
+
+    #[tokio::test]
+    async fn mint_without_user_id_stores_a_fresh_uuid_v4() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::open(dir.path().join("api_keys.redb")).unwrap();
+        let body = Bytes::from_static(
+            br#"{"namespace":"acme","permissions":["ENCODE"],"space_id_hex":"11111111111111111111111111111111"}"#,
+        );
+        for _ in 0..2 {
+            let response = mint(http_body_util::Full::new(body.clone()), &store)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+
+        let rows = store.list_for_space(&[0x11; 16]).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].user_id, rows[1].user_id);
+        for row in rows {
+            let id = uuid::Uuid::from_bytes(row.user_id);
+            assert_eq!(id.get_version_num(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn mint_with_zero_user_id_returns_400_without_storing_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::open(dir.path().join("api_keys.redb")).unwrap();
+        let body = Bytes::from_static(
+            br#"{"namespace":"acme","permissions":["ENCODE"],"space_id_hex":"11111111111111111111111111111111","user_id_hex":"00000000000000000000000000000000"}"#,
+        );
+        let response = mint(http_body_util::Full::new(body), &store).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = read_to_bytes(response.into_body(), MAX_BODY_BYTES)
+            .await
+            .unwrap();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem["detail"], "user_id must not be all zero");
+        assert!(store.list_for_space(&[0x11; 16]).unwrap().is_empty());
+    }
 
     #[test]
     fn mint_space_limit_is_measured_in_bytes() {

@@ -35,7 +35,8 @@ pub struct RequestCaller {
     pub space_id: SpaceId,
     /// Tenant identity (reserved audit tag; currently zeroed).
     pub org_id: [u8; 16],
-    /// User identity (optional human/service). Zero when not bound.
+    /// Credential user identity. Dispatch refuses entity mention writes from
+    /// keys carrying an all-zero user ID.
     pub user_id: [u8; 16],
     /// Schema namespace the caller may address, resolved from the key.
     pub namespace: String,
@@ -172,18 +173,16 @@ impl RequestCaller {
     /// subject derived from it — the identity whose data key its rows are
     /// sealed under and whose erasure destroys them. A delegated request that
     /// named no end user answers `None` and has nothing per-subject to erase.
-    /// The all-zero id answers `None` from either side: it is the reserved
-    /// knowledge-base subject, which has no contributing end user and which
-    /// no erasure reaches, so filing a space entity's mention under it would
-    /// put a spelling beyond the reach of every erasure.
+    /// Dispatch refuses entity mention writes from keys without a user
+    /// identity. Context stamping leaves their first-party subject absent.
     #[must_use]
     pub fn mention_subject(&self) -> Option<brain_metadata::tables::entity_mention::SubjectId> {
-        let subject = if self.delegated {
-            self.delegated_subject?
-        } else {
-            brain_metadata::tables::entity_mention::SubjectId::from_bytes(self.user_id)
-        };
-        (!subject.is_knowledge_base()).then_some(subject)
+        if self.delegated {
+            return self
+                .delegated_subject
+                .filter(|subject| !subject.is_knowledge_base());
+        }
+        (self.user_id != [0; 16]).then(|| brain_core::SubjectId::from_bytes(self.user_id))
     }
 
     /// The full writer identifies the credential and delegated end user, so
@@ -357,6 +356,18 @@ pub async fn dispatch(
     // checks for schema-touching ops happen inside the namespace-bound
     // handlers (SCHEMA_UPLOAD, etc.).
     enforce_namespace(&caller, &req)?;
+    if caller.user_id == [0; 16]
+        && (matches!(
+            &req,
+            RequestBody::EntityCreate(_)
+                | RequestBody::EntityUpdate(_)
+                | RequestBody::EntityRename(_)
+        ) || matches!(&req, RequestBody::EntityResolve(r) if r.allow_create))
+    {
+        return Err(OpError::InvalidRequest(
+            "api key has no user identity; re-mint it".into(),
+        ));
+    }
     // Reads are structurally isolated to the caller's own space: RECALL no
     // longer carries any client-supplied space filter, so the handlers scope
     // to `caller.space_id` unconditionally. There is no cross-space read path
@@ -1193,7 +1204,7 @@ fn enforce_namespace(caller: &RequestCaller, req: &RequestBody) -> Result<(), Op
 }
 
 // ---------------------------------------------------------------------------
-// Tests (pure permission / namespace checks).
+// Tests.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1234,6 +1245,45 @@ mod tests {
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
         })
+    }
+
+    #[test]
+    fn first_party_mention_subject_preserves_the_user_id() {
+        let caller =
+            RequestCaller::from_scope(space(1), [0; 16], [7; 16], "acme".into(), perm_bits::ENCODE);
+        assert_eq!(
+            caller.mention_subject(),
+            Some(brain_core::SubjectId::from_bytes([7; 16]))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn entity_create_refuses_a_key_without_a_user_identity() {
+        crate::test_support::run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = crate::handlers::entity::entity_handler_test_context(dir.path());
+            let caller = RequestCaller::from_scope(
+                space(1),
+                [0; 16],
+                [0; 16],
+                "acme".into(),
+                perm_bits::ENCODE,
+            );
+            let req = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+                entity_type_id: 1,
+                canonical_name: "Priya Patel".into(),
+                aliases: Vec::new(),
+                attributes_blob: Vec::new(),
+                session_id: 0,
+                request_id: [1; 16],
+                act_as: None,
+            });
+            assert!(matches!(
+                dispatch(req, caller, &ctx).await,
+                Err(OpError::InvalidRequest(reason)) if reason == "api key has no user identity; re-mint it"
+            ));
+        });
     }
 
     /// A delegated write names the end user it acts for, and its mentions are
