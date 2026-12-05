@@ -385,6 +385,8 @@ pub async fn handle_schema_list(
         },
         ..req
     };
+    let scope = DeclScope::space(&req.namespace, ctx.executor.caller_space.into());
+    let resume_after = decode_schema_cursor(scope, &req.cursor)?;
     if !caller_may_read_namespace(&caller_name, &req.namespace) {
         return Ok(SchemaListResponseFrame {
             namespace: req.namespace,
@@ -400,38 +402,72 @@ pub async fn handle_schema_list(
             .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let caller_space: [u8; 16] = ctx.executor.caller_space.into();
-        schema_list_resolved(&rtxn, DeclScope::space(&req.namespace, caller_space))
-            .map_err(schema_scope::map_schema_store_error)?
+        schema_list_resolved(&rtxn, scope).map_err(schema_scope::map_schema_store_error)?
     };
-    let items: Vec<SchemaListItemWire> = if req.limit == 0 {
-        rows.iter()
-            .map(|r| SchemaListItemWire {
-                schema_version: r.version,
-                uploaded_at_unix_nanos: r.uploaded_at_unix_nanos,
-                validator_version: r.validator_version,
-                has_source_text: r.source_text.is_some(),
-            })
-            .collect()
+    let total = rows.len() as u32;
+    let start = resume_after.map_or(0, |version| {
+        rows.partition_point(|row| row.version >= version)
+    });
+    let remaining = &rows[start..];
+    let page_len = if req.limit == 0 {
+        remaining.len()
     } else {
-        rows.iter()
-            .take(req.limit as usize)
-            .map(|r| SchemaListItemWire {
-                schema_version: r.version,
-                uploaded_at_unix_nanos: r.uploaded_at_unix_nanos,
-                validator_version: r.validator_version,
-                has_source_text: r.source_text.is_some(),
-            })
-            .collect()
+        remaining.len().min(req.limit as usize)
     };
-    let total = items.len() as u32;
+    let is_final = page_len == remaining.len();
+    let next_cursor = if is_final {
+        Vec::new()
+    } else {
+        encode_schema_cursor(scope, remaining[page_len - 1].version)
+    };
+    let items = remaining[..page_len]
+        .iter()
+        .map(|row| SchemaListItemWire {
+            schema_version: row.version,
+            uploaded_at_unix_nanos: row.uploaded_at_unix_nanos,
+            validator_version: row.validator_version,
+            has_source_text: row.source_text.is_some(),
+        })
+        .collect();
     Ok(SchemaListResponseFrame {
         namespace: req.namespace,
         items,
         total,
-        next_cursor: Vec::new(),
-        is_final: true,
+        next_cursor,
+        is_final,
     })
+}
+
+const SCHEMA_CURSOR_TAG: u8 = 1;
+const SCHEMA_CURSOR_HEADER_LEN: usize = 1 + 16 + 4;
+
+fn encode_schema_cursor(scope: DeclScope<'_>, version: u32) -> Vec<u8> {
+    let namespace = scope.namespace().as_bytes();
+    let mut cursor = Vec::with_capacity(SCHEMA_CURSOR_HEADER_LEN + namespace.len());
+    cursor.push(SCHEMA_CURSOR_TAG);
+    cursor.extend_from_slice(&scope.space_id());
+    cursor.extend_from_slice(&version.to_le_bytes());
+    cursor.extend_from_slice(namespace);
+    cursor
+}
+
+fn decode_schema_cursor(scope: DeclScope<'_>, cursor: &[u8]) -> Result<Option<u32>, OpError> {
+    if cursor.is_empty() {
+        return Ok(None);
+    }
+    match cursor.split_first_chunk::<SCHEMA_CURSOR_HEADER_LEN>() {
+        Some(([SCHEMA_CURSOR_TAG, space @ .., a, b, c, d], namespace))
+            if *space == scope.space_id() && namespace == scope.namespace().as_bytes() =>
+        {
+            Ok(Some(u32::from_le_bytes([*a, *b, *c, *d])))
+        }
+        _ => Err(OpError::InvalidField {
+            field: "cursor".into(),
+            expected: None,
+            actual: None,
+            reason: "malformed cursor or cursor for another schema scope".into(),
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1288,6 +1324,70 @@ mod tests {
             .await
             .expect("own-namespace list");
             assert!(listed.total >= 1, "own namespace lists its schema versions");
+        }
+
+        fn schema_page_request(cursor: Vec<u8>) -> SchemaListRequest {
+            SchemaListRequest {
+                namespace: String::new(),
+                limit: 2,
+                cursor,
+                act_as: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn schema_list_pages_newest_first_with_scope_total() {
+            let (_dir, ctx, metadata) = build_ctx_for("acme");
+            for _ in 0..5 {
+                seed_schema(&metadata, ACME_V1);
+            }
+            let mut cursor = Vec::new();
+            for (expected, is_final) in
+                [(&[5, 4][..], false), (&[3, 2][..], false), (&[1][..], true)]
+            {
+                let page = handle_schema_list(schema_page_request(cursor), &ctx)
+                    .await
+                    .unwrap();
+                let versions: Vec<_> = page.items.iter().map(|item| item.schema_version).collect();
+                assert_eq!(versions.as_slice(), expected);
+                assert_eq!(page.total, 5);
+                assert_eq!(page.is_final, is_final);
+                assert_eq!(page.next_cursor.is_empty(), is_final);
+                cursor = page.next_cursor;
+            }
+        }
+
+        #[tokio::test]
+        async fn schema_list_refuses_malformed_and_foreign_cursors() {
+            let (_dir, ctx, _metadata) = build_ctx_for("acme");
+            let caller_space: [u8; 16] = ctx.executor.caller_space.into();
+            let mut foreign_space = caller_space;
+            foreign_space[0] ^= 1;
+            for cursor in [
+                vec![SCHEMA_CURSOR_TAG],
+                encode_schema_cursor(DeclScope::space("other", caller_space), 1),
+                encode_schema_cursor(DeclScope::space("acme", foreign_space), 1),
+            ] {
+                let result = handle_schema_list(schema_page_request(cursor), &ctx).await;
+                assert!(
+                    matches!(result, Err(OpError::InvalidField { field, .. }) if field == "cursor")
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn schema_list_cursor_at_last_version_returns_empty_final_page() {
+            let (_dir, ctx, metadata) = build_ctx_for("acme");
+            seed_schema(&metadata, ACME_V1);
+            let scope = DeclScope::space("acme", ctx.executor.caller_space.into());
+            let cursor = encode_schema_cursor(scope, 1);
+            let page = handle_schema_list(schema_page_request(cursor), &ctx)
+                .await
+                .unwrap();
+            assert!(page.items.is_empty());
+            assert_eq!(page.total, 1);
+            assert!(page.is_final);
+            assert!(page.next_cursor.is_empty());
         }
 
         #[tokio::test]
