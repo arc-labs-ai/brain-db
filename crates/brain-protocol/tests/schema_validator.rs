@@ -67,6 +67,52 @@ fn declared_names_are_limited_to_64_characters() {
 }
 
 #[test]
+fn invalid_relation_type_names_fail_validation() {
+    for name in ["Person", "reports-To"] {
+        let schema = s_with_items(vec![
+            person_entity(),
+            SchemaItem::RelationType(RelationTypeDef {
+                name: name.into(),
+                from_type: "Person".into(),
+                to_type: "Person".into(),
+                cardinality: CardinalityAst::ManyToOne,
+                symmetric: false,
+                hierarchy: None,
+                properties: vec![],
+                description: None,
+            }),
+        ]);
+        assert_has_code(&schema, ValidationErrorCode::NameInvalidIdentifier);
+    }
+}
+
+#[test]
+fn predicate_name_validation_preserves_unicode_and_character_rules() {
+    let schema_with_predicate_name = |name: &str| {
+        s_with_items(vec![SchemaItem::Predicate(PredicateDef {
+            subject: None,
+            name: name.into(),
+            kind: StatementKindAst::Preference,
+            object: ObjectTypeDecl::Value {
+                value_type: AttrType::Text,
+            },
+            stateful: None,
+            volatile: false,
+            description: None,
+            retention: None,
+        })])
+    };
+
+    validate(&schema_with_predicate_name("作用于")).expect("accept a Unicode predicate name");
+    for name in ["作用:于", "作用 于", "作用\u{0000}于", "_作用于", "作用.于"] {
+        assert_has_code(
+            &schema_with_predicate_name(name),
+            ValidationErrorCode::NameInvalidIdentifier,
+        );
+    }
+}
+
+#[test]
 fn missing_namespace_fails() {
     let mut s = s_with_items(vec![person_entity()]);
     s.namespace.clear();

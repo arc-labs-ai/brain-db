@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use brain_core::PredicateId;
 use brain_core::{Predicate, StatementKind};
-use brain_protocol::schema::validator::validate_schema_name;
+use brain_protocol::schema::validator::validate_predicate_name;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
@@ -161,56 +161,10 @@ fn validate_namespace(s: &str) -> Result<(), PredicateOpError> {
 }
 
 /// Validate a name segment of a predicate qname.
-///
-/// Predicate names are an OPEN vocabulary coined from arbitrary-domain,
-/// arbitrary-language source text (`作用于`, `wirkt_gegen`, `5ht2a_agonist`,
-/// `inhibits`). The grammar is therefore **structural-safety only**, not an
-/// ASCII/English grammar: any-script letters and digits plus `_`/`-` are
-/// accepted; only characters that would break the qname or the store are
-/// rejected (the `:` qname separator, whitespace, control chars). This keeps
-/// the write path from rejecting — and thereby dropping — a genuine non-English
-/// or symbol-bearing relation. Length is bounded by code points, not bytes, so
-/// a multibyte name isn't unfairly clipped.
 fn validate_name(s: &str) -> Result<(), PredicateOpError> {
-    validate_schema_name(s).map_err(|err| PredicateOpError::InvalidIdentifier {
-        reason: err.to_string().into(),
-    })?;
-    let mut saw_alnum = false;
-    let mut first = true;
-    for c in s.chars() {
-        // Structural hazards: `:` splits the qname; whitespace/control break
-        // storage, logging, and embedding-phrase derivation.
-        if c == ':' || c.is_whitespace() || c.is_control() {
-            return Err(PredicateOpError::InvalidIdentifier {
-                reason: "name must not contain ':', whitespace, or control characters".into(),
-            });
-        }
-        let is_alnum = c.is_alphanumeric();
-        if is_alnum {
-            saw_alnum = true;
-        }
-        // A leading connector (`_`/`-`) reads as a malformed fragment, not a
-        // relation; require the name to start with an actual letter/digit.
-        if first && !is_alnum {
-            return Err(PredicateOpError::InvalidIdentifier {
-                reason: "name must start with a letter or digit".into(),
-            });
-        }
-        // Body: letters/digits of any script, plus the two connectors a
-        // coined relation legitimately uses.
-        if !is_alnum && c != '_' && c != '-' {
-            return Err(PredicateOpError::InvalidIdentifier {
-                reason: "name may contain only letters, digits, '_', or '-'".into(),
-            });
-        }
-        first = false;
-    }
-    if !saw_alnum {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: "name must contain at least one letter or digit".into(),
-        });
-    }
-    Ok(())
+    validate_predicate_name(s).map_err(|err| PredicateOpError::InvalidIdentifier {
+        reason: format!("name {err}").into(),
+    })
 }
 
 /// Canonical qname: `"namespace:name"`.

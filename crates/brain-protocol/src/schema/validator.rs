@@ -344,6 +344,16 @@ pub enum InvalidSchemaName {
     Empty,
     #[error("must contain at most {SCHEMA_NAME_MAX_LEN} characters")]
     TooLong,
+    #[error("must not contain ':', whitespace, or control characters")]
+    PredicateSeparator,
+    #[error("must start with a letter or digit")]
+    PredicateStart,
+    #[error("may contain only letters, digits, '_', or '-'")]
+    PredicateCharacter,
+    #[error("must start with [a-z]")]
+    RelationTypeStart,
+    #[error("must match [a-z][a-z0-9_]*")]
+    RelationTypeCharacter,
 }
 
 /// Require a non-empty schema name of at most [`SCHEMA_NAME_MAX_LEN`] Unicode code points.
@@ -357,11 +367,49 @@ pub fn validate_schema_name(name: &str) -> Result<(), InvalidSchemaName> {
     Ok(())
 }
 
-fn check_type_name(name: &str, item_label: &str, errors: &mut ValidationErrors) {
-    if let Err(err) = validate_schema_name(name) {
-        let code = match err {
-            InvalidSchemaName::Empty => ValidationErrorCode::NameInvalidIdentifier,
-            InvalidSchemaName::TooLong => ValidationErrorCode::NameTooLong,
+/// Require a predicate name to start with a Unicode alphanumeric character
+/// and continue with Unicode alphanumerics, underscores, or hyphens.
+pub fn validate_predicate_name(name: &str) -> Result<(), InvalidSchemaName> {
+    validate_schema_name(name)?;
+    for (index, c) in name.chars().enumerate() {
+        if c == ':' || c.is_whitespace() || c.is_control() {
+            return Err(InvalidSchemaName::PredicateSeparator);
+        }
+        if !c.is_alphanumeric() {
+            if index == 0 {
+                return Err(InvalidSchemaName::PredicateStart);
+            }
+            if c != '_' && c != '-' {
+                return Err(InvalidSchemaName::PredicateCharacter);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Require a relation type name to match `[a-z][a-z0-9_]*`.
+pub fn validate_relation_type_name(name: &str) -> Result<(), InvalidSchemaName> {
+    validate_schema_name(name)?;
+    if !name.as_bytes()[0].is_ascii_lowercase() {
+        return Err(InvalidSchemaName::RelationTypeStart);
+    }
+    if !is_lower_snake_ident(name) {
+        return Err(InvalidSchemaName::RelationTypeCharacter);
+    }
+    Ok(())
+}
+
+fn check_type_name(
+    name: &str,
+    item_label: &str,
+    validation: Result<(), InvalidSchemaName>,
+    errors: &mut ValidationErrors,
+) {
+    if let Err(err) = validation {
+        let code = if matches!(err, InvalidSchemaName::TooLong) {
+            ValidationErrorCode::NameTooLong
+        } else {
+            ValidationErrorCode::NameInvalidIdentifier
         };
         errors.push(ValidationError {
             code,
@@ -379,7 +427,12 @@ fn check_entity_attributes(
     entity: &crate::schema::ast::EntityTypeDef,
     errors: &mut ValidationErrors,
 ) {
-    check_type_name(&entity.name, "entity_type", errors);
+    check_type_name(
+        &entity.name,
+        "entity_type",
+        validate_schema_name(&entity.name),
+        errors,
+    );
     for attr in &entity.attributes {
         check_attribute_decl(attr, &entity.name, errors);
     }
@@ -456,7 +509,12 @@ fn default_matches_attr_type(default: &LiteralValue, attr: &AttrType) -> bool {
 // ---------------------------------------------------------------------------
 
 fn check_predicate(pred: &PredicateDef, entity_names: &[&str], errors: &mut ValidationErrors) {
-    check_type_name(&pred.name, "predicate", errors);
+    check_type_name(
+        &pred.name,
+        "predicate",
+        validate_predicate_name(&pred.name),
+        errors,
+    );
 
     // Type ref resolution for Entity<...>.
     if let ObjectTypeDecl::Entity { entity_type } = &pred.object {
@@ -563,7 +621,12 @@ fn check_kind(k: &KindDef, errors: &mut ValidationErrors) {
 // ---------------------------------------------------------------------------
 
 fn check_relation(rel: &RelationTypeDef, entity_names: &[&str], errors: &mut ValidationErrors) {
-    check_type_name(&rel.name, "relation_type", errors);
+    check_type_name(
+        &rel.name,
+        "relation_type",
+        validate_relation_type_name(&rel.name),
+        errors,
+    );
 
     if !resolves_to_entity(&rel.from_type, entity_names) {
         errors.push(ValidationError {
@@ -632,7 +695,12 @@ fn check_extractor(
     relation_names: &[&str],
     errors: &mut ValidationErrors,
 ) {
-    check_type_name(&ext.name, "extractor", errors);
+    check_type_name(
+        &ext.name,
+        "extractor",
+        validate_schema_name(&ext.name),
+        errors,
+    );
 
     // Target ref resolution.
     match &ext.target {

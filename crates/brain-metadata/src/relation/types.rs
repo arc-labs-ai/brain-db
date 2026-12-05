@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use brain_core::RelationType;
 use brain_core::{Cardinality, EdgeKindRef, EntityTypeId, NodeRef, RelationTypeId};
-use brain_protocol::schema::validator::validate_schema_name;
+use brain_protocol::schema::validator::validate_relation_type_name;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::edge::EDGES_TABLE;
@@ -91,25 +91,9 @@ fn validate_namespace(s: &str) -> Result<(), RelationTypeOpError> {
 }
 
 fn validate_name(s: &str) -> Result<(), RelationTypeOpError> {
-    validate_schema_name(s).map_err(|err| RelationTypeOpError::InvalidIdentifier {
-        reason: err.to_string().into(),
-    })?;
-    let mut chars = s.chars();
-    let first = chars.next().expect("non-empty checked above");
-    if !first.is_ascii_lowercase() {
-        return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: "name must start with [a-z]".into(),
-        });
-    }
-    for c in std::iter::once(first).chain(chars) {
-        let ok = c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
-        if !ok {
-            return Err(RelationTypeOpError::InvalidIdentifier {
-                reason: "name must match [a-z][a-z0-9_]*".into(),
-            });
-        }
-    }
-    Ok(())
+    validate_relation_type_name(s).map_err(|err| RelationTypeOpError::InvalidIdentifier {
+        reason: format!("name {err}").into(),
+    })
 }
 
 #[must_use]
