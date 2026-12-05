@@ -49,7 +49,10 @@ use crate::context::OpsContext;
 use crate::dispatch::RequestCaller;
 use crate::error::OpError;
 use crate::handlers::events::emit_graph_event;
-use crate::handlers::limits::{check_byte_len, ENTITY_NAME_MAX_BYTES, REASON_MESSAGE_MAX_BYTES};
+use crate::handlers::limits::{
+    check_byte_len, ENTITY_NAME_MAX_BYTES, NAME_PREFIX_MAX_BYTES, REASON_MESSAGE_MAX_BYTES,
+    RESOLUTION_CONTEXT_MAX_BYTES,
+};
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::write::{Phase, PhaseAck, TombstoneTarget, Write, WriteId};
 
@@ -60,6 +63,8 @@ const DEFAULT_MERGE_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
 /// nearest and resolve to a unique candidate whose cosine clears 0.78.
 const EMBEDDING_TOP_K: usize = 5;
 const EMBEDDING_THRESHOLD: f32 = 0.78;
+/// Maximum number of resolution context characters consumed by tier-3 embedding.
+const RESOLUTION_CONTEXT_EMBED_CHARS: usize = 100;
 
 /// Lexical corroboration floor for a tier-3 embedding hit. Raw name embeddings
 /// are noisy — two unrelated short names ("Zelda", "Alice") sit close enough in
@@ -936,6 +941,7 @@ pub async fn handle_entity_list(
     req: EntityListRequest,
     ctx: &OpsContext,
 ) -> Result<EntityListResponseFrame, OpError> {
+    check_byte_len("name_prefix", req.name_prefix.len(), NAME_PREFIX_MAX_BYTES)?;
     if req.limit == 0 || req.limit > 1000 {
         return Err(OpError::InvalidRequest("limit must be in 1..=1000".into()));
     }
@@ -1024,6 +1030,11 @@ pub async fn handle_entity_resolve(
     req: EntityResolveRequest,
     ctx: &OpsContext,
 ) -> Result<EntityResolveResponse, OpError> {
+    check_byte_len(
+        "resolution_context",
+        req.resolution_context.len(),
+        RESOLUTION_CONTEXT_MAX_BYTES,
+    )?;
     if req.candidate_name.trim().is_empty() {
         return Err(OpError::InvalidRequest(
             "candidate_name must be non-empty".into(),
@@ -1292,12 +1303,15 @@ async fn resolve_via_embedding(
     req: &EntityResolveRequest,
     index: &Arc<dyn EntityVectorIndex>,
 ) -> Result<Option<EntityResolveResponse>, OpError> {
-    // Spec: embed "candidate + first ~100 chars of context".
-    let ctx_snippet: String = req.resolution_context.chars().take(100).collect();
-    let to_embed = if ctx_snippet.is_empty() {
-        req.candidate_name.clone()
+    let to_embed = if req.resolution_context.is_empty() {
+        std::borrow::Cow::Borrowed(req.candidate_name.as_str())
     } else {
-        format!("{} {}", req.candidate_name, ctx_snippet)
+        let context = req.resolution_context.as_str();
+        let end = context
+            .char_indices()
+            .nth(RESOLUTION_CONTEXT_EMBED_CHARS)
+            .map_or(context.len(), |(offset, _)| offset);
+        std::borrow::Cow::Owned(format!("{} {}", req.candidate_name, &context[..end]))
     };
     let embedder = crate::handlers::embed_credential::embedder_for(
         ctx,
@@ -1495,6 +1509,69 @@ mod tests {
     use brain_metadata::{MetadataDb, RowScope};
 
     use crate::test_support::run_in_glommio;
+
+    #[test]
+    fn resolve_enforces_resolution_context_byte_cap() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = entity_handler_test_context(dir.path());
+            let at_cap = "é".repeat(RESOLUTION_CONTEXT_MAX_BYTES / 2);
+            let request = |resolution_context| EntityResolveRequest {
+                candidate_name: "Unknown candidate".into(),
+                resolution_context,
+                entity_type_hint: 0,
+                allow_create: false,
+                request_id: RequestId::new().into(),
+                act_as: None,
+            };
+
+            let response = handle_entity_resolve(request(at_cap.clone()), &ctx)
+                .await
+                .unwrap();
+            assert!(matches!(response.outcome, ResolutionOutcomeWire::NotFound));
+
+            let err = handle_entity_resolve(request(at_cap + "x"), &ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                OpError::InvalidField { field, .. } if field == "resolution_context"
+            ));
+            assert_no_submits(&ctx);
+        });
+    }
+
+    #[test]
+    fn list_enforces_name_prefix_byte_cap() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = entity_handler_test_context(dir.path());
+            let at_cap = "é".repeat(NAME_PREFIX_MAX_BYTES / 2);
+            let request = |name_prefix| EntityListRequest {
+                entity_type_id: EntityType::PERSON_ID.raw(),
+                name_prefix,
+                mention_count_min: 0,
+                include_tombstoned: false,
+                include_merged: false,
+                limit: 1,
+                cursor: Vec::new(),
+                act_as: None,
+            };
+
+            let response = handle_entity_list(request(at_cap.clone()), &ctx)
+                .await
+                .unwrap();
+            assert!(response.items.is_empty());
+
+            let err = handle_entity_list(request(at_cap + "x"), &ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                OpError::InvalidField { field, .. } if field == "name_prefix"
+            ));
+        });
+    }
 
     #[test]
     fn resolve_create_refuses_unknown_type_before_submit() {
