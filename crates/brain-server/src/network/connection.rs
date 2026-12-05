@@ -22,13 +22,15 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use brain_protocol::codec::opcode::Opcode;
+use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::{
     ErrorCategoryWire, ErrorCodeWire, ErrorResponse, ResponseBody,
 };
@@ -38,7 +40,7 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{watch, Semaphore};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn, Instrument as _};
@@ -751,10 +753,10 @@ where
     // and a slot in the shard queue) to the requests this process admits
     // across every shard; without it a client that pipelines requests without
     // reading responses grows tasks + memory without limit.
-    // `acquire`/release is the only state.
-    let op_limiter = Arc::new(Semaphore::new(
-        limits.max_concurrent_requests.max(1) as usize
-    ));
+    let request_limit = limits.max_concurrent_requests.max(1) as usize;
+    let op_limiter = Arc::new(Semaphore::new(request_limit));
+
+    let mut in_flight = HashMap::<u32, InFlightRequest>::new();
 
     // Dropping the setup task set aborts in-flight work on connection exit.
     let mut subscribe_setups = JoinSet::<()>::new();
@@ -879,17 +881,25 @@ where
                                 // (non-blocking) so a saturated connection gets a
                                 // clear error instead of head-of-line-blocking
                                 // unrelated control frames on the receiver loop.
-                                let permit = match op_limiter.clone().try_acquire_owned() {
+                                in_flight.retain(|_, request| !request.task.is_finished());
+                                let stream_limit = (
+                                    ErrorCode::StreamLimitExceeded,
+                                    "per-connection concurrent stream limit reached",
+                                );
+                                let admission = if in_flight.contains_key(&op.stream_id) {
+                                    Err((ErrorCode::InvalidArgument, "stream already has an in-flight request"))
+                                } else if in_flight.len() == request_limit {
+                                    Err(stream_limit)
+                                } else {
+                                    op_limiter.clone().try_acquire_owned().map_err(|_| stream_limit)
+                                };
+                                let permit = match admission {
                                     Ok(p) => p,
-                                    Err(_) => {
+                                    Err((code, message)) => {
                                         if let brain_protocol::envelope::request::RequestBody::TxnBegin(begin) = &op.req {
                                             state.txn_shards.reject_begin(&begin.txn_id);
                                         }
-                                        let frame = error_frame(
-                                            op.stream_id,
-                                            ErrorCode::StreamLimitExceeded,
-                                            "per-connection concurrent stream limit reached",
-                                        );
+                                        let frame = error_frame(op.stream_id, code, message);
                                         if frame_tx
                                             .send_async(OutgoingFrame {
                                                 bytes: frame.encode(),
@@ -935,7 +945,10 @@ where
                                     stream_id,
                                     target_shard,
                                 );
-                                tokio::spawn(
+                                let terminal_claimed = is_cancellable(&op.req)
+                                    .then(|| Arc::new(AtomicBool::new(false)));
+                                let task_terminal = terminal_claimed.clone();
+                                let task = tokio::spawn(
                                     async move {
                                         // Held until the task completes, then
                                         // dropped — releasing the stream slot.
@@ -948,6 +961,13 @@ where
                                         });
                                         let frames =
                                             run_op_dispatch(op, shards, txn_outcome_tx).await;
+                                        // Exactly one of the operation and CANCEL_STREAM publishes
+                                        // on this stream. A response already being sent owns its EOS.
+                                        if task_terminal
+                                            .is_some_and(|claimed| claimed.swap(true, Ordering::Relaxed))
+                                        {
+                                            return;
+                                        }
                                         if let (Some(timer), Some(last)) = (timer, frames.last()) {
                                             let status = response_status(last);
                                             timer.record(status);
@@ -967,6 +987,7 @@ where
                                     }
                                     .instrument(span),
                                 );
+                                in_flight.insert(stream_id, InFlightRequest { task, terminal_claimed });
                             }
                             Action::Subscribe(start) => {
                                 let stream_id = start.stream_id;
@@ -1017,6 +1038,14 @@ where
                                 }
                             }
                             Action::CancelSubscribe(c) => {
+                                if let CancelSubscribe::CancelStream { req, .. } = &c {
+                                    let target = req.target_stream_id;
+                                    if let Some(request) = in_flight.get_mut(&target) {
+                                        if request.cancel(target, &frame_tx).await.is_err() {
+                                            exit!(Ok(()));
+                                        }
+                                    }
+                                }
                                 handle_cancel_subscribe(
                                     c,
                                     &subscriptions,
@@ -1176,6 +1205,70 @@ async fn handle_subscribe_start(
         )
         .await
         .map_err(|error| error.to_error_frame(stream_id))
+}
+
+struct InFlightRequest {
+    task: JoinHandle<()>,
+    terminal_claimed: Option<Arc<AtomicBool>>,
+}
+
+impl InFlightRequest {
+    async fn cancel(
+        &mut self,
+        stream_id: u32,
+        frame_tx: &flume::Sender<OutgoingFrame>,
+    ) -> Result<(), flume::SendError<OutgoingFrame>> {
+        let Some(terminal_claimed) = &self.terminal_claimed else {
+            return Ok(());
+        };
+        if self.task.is_finished() || terminal_claimed.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        self.task.abort();
+        // The task drops its stream permit before cancellation is acknowledged.
+        let _ = (&mut self.task).await;
+        let frame = error_frame(stream_id, ErrorCode::Cancelled, "request cancelled");
+        frame_tx
+            .send_async(OutgoingFrame {
+                bytes: frame.encode(),
+                close_after: false,
+            })
+            .await
+    }
+}
+
+/// Only dispatched requests requiring RECALL alone may be aborted
+/// (brain-ops/src/dispatch.rs:1035, required_permission).
+fn is_cancellable(req: &RequestBody) -> bool {
+    match req {
+        RequestBody::EntityResolve(req) => !req.allow_create,
+        RequestBody::Recall(_)
+        | RequestBody::Plan(_)
+        | RequestBody::Reason(_)
+        | RequestBody::MemoryList(_)
+        | RequestBody::MemoryInspect(_)
+        | RequestBody::SchemaGet(_)
+        | RequestBody::SchemaList(_)
+        | RequestBody::SchemaValidate(_)
+        | RequestBody::EntityGet(_)
+        | RequestBody::EntityList(_)
+        | RequestBody::EntityTypeList(_)
+        | RequestBody::StatementGet(_)
+        | RequestBody::StatementHistory(_)
+        | RequestBody::StatementList(_)
+        | RequestBody::RelationGet(_)
+        | RequestBody::RelationListFrom(_)
+        | RequestBody::RelationListTo(_)
+        | RequestBody::RelationTraverse(_)
+        | RequestBody::QueryExplain(_)
+        | RequestBody::QueryTrace(_)
+        | RequestBody::GraphFetch(_)
+        | RequestBody::MaterializeProcedural(_)
+        | RequestBody::SpaceList(_)
+        | RequestBody::SessionList(_) => true,
+        _ => false,
+    }
 }
 
 async fn handle_cancel_subscribe(

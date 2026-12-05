@@ -10,16 +10,22 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload, ServerCapabilities,
 };
-use brain_protocol::envelope::request::RequestBody;
+use brain_protocol::envelope::request::{
+    CancelStreamRequest, CancellationReason, EncodeRequest, MemoryInspectRequest, RecallRequest,
+    RequestBody,
+};
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::error::{ErrorCode, ProtocolError};
 use brain_protocol::{Frame, Header, HEADER_SIZE, MAX_PAYLOAD_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{Notify, Semaphore};
+use tracing::Instrument as _;
 
 // shard.rs uses `crate::shard_adapters::…`. connection.rs uses
 // `crate::dispatch::…`. Pull every source file the connection layer
@@ -106,7 +112,7 @@ fn start_with_topology(
     );
     let bound = listener.bind().expect("bind");
     let addr = bound.local_addr();
-    let handle = tokio::spawn(async move { bound.serve().await });
+    let handle = tokio::spawn(async move { bound.serve().await }.in_current_span());
     Server {
         addr,
         trigger,
@@ -508,6 +514,282 @@ async fn auth_timeout_closes_unauthenticated_connection() {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+const FLAG_EOS: u8 = 1 << 7;
+const WRITE_TEXT: &str = "The fixture memory survives cancellation of its write.";
+const READ_CUE: &str = "Find the fixture memory.";
+
+struct EmbedGate {
+    entered: Notify,
+    release: Semaphore,
+}
+
+impl Default for EmbedGate {
+    fn default() -> Self {
+        Self {
+            entered: Notify::new(),
+            release: Semaphore::new(0),
+        }
+    }
+}
+
+#[derive(Default)]
+struct GatedDispatcher {
+    write: EmbedGate,
+    read: EmbedGate,
+}
+
+impl Dispatcher for GatedDispatcher {
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let gate = match text {
+                WRITE_TEXT => Some(&self.write),
+                READ_CUE => Some(&self.read),
+                _ => None,
+            };
+            if let Some(gate) = gate {
+                gate.entered.notify_one();
+                let _permit = gate.release.acquire().await.expect("embedding gate");
+            }
+            let mut vector = [0.0; VECTOR_DIM];
+            vector[0] = 1.0;
+            Ok(vector)
+        })
+    }
+
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut vectors = Vec::with_capacity(texts.len());
+            for text in texts {
+                vectors.push(self.embed(text).await?);
+            }
+            Ok(vectors)
+        })
+    }
+
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+
+    fn fingerprint(&self) -> [u8; 16] {
+        [1; 16]
+    }
+
+    fn occupies_calling_thread(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
+    let data_dir = tempfile::TempDir::new().expect("shard directory");
+    let dispatcher = Arc::new(GatedDispatcher::default());
+    let config = shard::ShardSpawnConfig::new(data_dir.path(), dispatcher.clone())
+        .with_fixture_key_sources()
+        .with_fixture_extractor_drain_disabled();
+    let (handle, joiner) = shard::spawn_shard(0, config).expect("start shard");
+    let mut topology = empty_topology();
+    let key = topology
+        .auth_store
+        .mint(
+            [1; 16],
+            [2; 16],
+            "test".to_owned(),
+            [3; 16],
+            brain_metadata::api_keys::bits::FULL,
+            Vec::new(),
+            1,
+        )
+        .expect("mint test key");
+    topology.shards = Arc::new(vec![handle]);
+    let server = start_with_topology(
+        None,
+        ConnectionLimits {
+            max_concurrent_requests: 1,
+            ..ConnectionLimits::default()
+        },
+        topology,
+    );
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    client.set_nodelay(true).expect("set TCP_NODELAY");
+    client
+        .write_all(&hello_frame("cancel-stream-test".into()).encode())
+        .await
+        .expect("send HELLO");
+    cancellation_reply(&mut client, 0, Opcode::Welcome).await;
+    send_request(
+        &mut client,
+        0,
+        RequestBody::Auth(AuthPayload {
+            method: AuthMethod::Token,
+            credentials: AuthCredentials::Token(key.secret_bytes.to_vec()),
+        }),
+    )
+    .await;
+    cancellation_reply(&mut client, 0, Opcode::AuthOk).await;
+
+    cancel_target(&mut client, 3, 1).await;
+    assert_cancel_ack(&mut client, 3, 1).await;
+
+    send_request(
+        &mut client,
+        1,
+        RequestBody::Encode(EncodeRequest {
+            text: WRITE_TEXT.into(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: false,
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), dispatcher.write.entered.notified())
+        .await
+        .expect("write reached the embedder");
+    cancel_target(&mut client, 5, 1).await;
+    assert_cancel_ack(&mut client, 5, 1).await;
+    send_request(
+        &mut client,
+        11,
+        RequestBody::MemoryInspect(MemoryInspectRequest {
+            memory_id: Default::default(),
+            act_as: None,
+        }),
+    )
+    .await;
+    let frame = cancellation_reply(&mut client, 11, Opcode::Error).await;
+    assert_wire_error(
+        &frame,
+        ErrorCodeWire::from(ErrorCode::StreamLimitExceeded) as u16,
+    );
+    dispatcher.write.release.add_permits(1);
+    let frame = cancellation_reply(&mut client, 1, Opcode::EncodeResp).await;
+    let ResponseBody::Encode(write) =
+        ResponseBody::decode(Opcode::EncodeResp, &frame.payload).expect("decode write response")
+    else {
+        panic!("expected write response");
+    };
+    assert!(write.lsn > 0);
+
+    send_request(
+        &mut client,
+        7,
+        RequestBody::Recall(RecallRequest {
+            scope: Default::default(),
+            trace: false,
+            cue_text: READ_CUE.into(),
+            subject_name: String::new(),
+            max_results: 5,
+            confidence_threshold: 0.0,
+            session_filter: None,
+            age_bound_unix_nanos: None,
+            as_of_record_time_unix_nanos: None,
+            kind_filter: None,
+            salience_floor: 0.0,
+            include_edges: false,
+            include_graph: false,
+            include_text: false,
+            request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
+            txn_id: None,
+            act_as: None,
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), dispatcher.read.entered.notified())
+        .await
+        .expect("read reached the embedder");
+    tokio::time::timeout(Duration::from_millis(100), async {
+        cancel_target(&mut client, 9, 7).await;
+        let frame = cancellation_reply(&mut client, 7, Opcode::Error).await;
+        assert_ne!(frame.header.flags_u8() & FLAG_EOS, 0);
+        assert_wire_error(&frame, 133);
+        assert_cancel_ack(&mut client, 9, 7).await;
+    })
+    .await
+    .expect("terminal cancellation and acknowledgement within 100 ms");
+
+    // The cancelled read is still held on the shard while the same stream
+    // takes the connection's only request permit and reads the committed row.
+    send_request(
+        &mut client,
+        7,
+        RequestBody::MemoryInspect(MemoryInspectRequest {
+            memory_id: write.memory_id,
+            act_as: None,
+        }),
+    )
+    .await;
+    cancellation_reply(&mut client, 7, Opcode::MemoryInspectResp).await;
+    dispatcher.read.release.add_permits(1);
+
+    drop(client);
+    server.stop().await;
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(|| joiner.join()))
+        .await
+        .expect("join worker")
+        .expect("join shard");
+}
+
+async fn send_request(client: &mut TcpStream, stream_id: u32, request: RequestBody) {
+    let frame = Frame::new(
+        request.opcode().as_u16(),
+        FLAG_EOS,
+        stream_id,
+        request.encode(),
+    );
+    client
+        .write_all(&frame.encode())
+        .await
+        .expect("send request");
+}
+
+async fn cancel_target(client: &mut TcpStream, stream_id: u32, target_stream_id: u32) {
+    send_request(
+        client,
+        stream_id,
+        RequestBody::CancelStream(CancelStreamRequest {
+            target_stream_id,
+            reason: CancellationReason::ClientUnneeded,
+        }),
+    )
+    .await;
+}
+
+async fn cancellation_reply(client: &mut TcpStream, stream_id: u32, opcode: Opcode) -> Frame {
+    let frame = tokio::time::timeout(Duration::from_secs(5), read_one_frame(client))
+        .await
+        .expect("reply within 5s")
+        .expect("read reply");
+    assert_eq!(frame.header.stream_id_u32(), stream_id);
+    assert_eq!(frame.header.opcode_u16(), opcode.as_u16());
+    frame
+}
+
+fn assert_wire_error(frame: &Frame, expected: u16) {
+    let ResponseBody::Error(error) =
+        ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode error")
+    else {
+        panic!("expected error response");
+    };
+    assert_eq!(error.code, expected);
+}
+
+async fn assert_cancel_ack(client: &mut TcpStream, stream_id: u32, target_stream_id: u32) {
+    let frame = cancellation_reply(client, stream_id, Opcode::CancelStreamAck).await;
+    let ResponseBody::CancelStreamAck(ack) =
+        ResponseBody::decode(Opcode::CancelStreamAck, &frame.payload).expect("decode cancel ACK")
+    else {
+        panic!("expected cancel ACK");
+    };
+    assert_eq!(ack.target_stream_id, target_stream_id);
+}
 
 fn hello_frame(client_id: String) -> Frame {
     let hello = RequestBody::Hello(HelloPayload {
