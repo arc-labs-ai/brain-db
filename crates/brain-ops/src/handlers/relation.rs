@@ -18,6 +18,7 @@
 //! stays on this shard: there is no cross-shard relation read.
 
 use crate::clock::now_unix_nanos;
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::Relation;
 use brain_core::{Cardinality, EntityId, RelationId, RelationTypeId, RequestId};
 use brain_metadata::relation::ops::{
@@ -103,7 +104,7 @@ pub async fn handle_relation_create(
     req: RelationCreateRequest,
     ctx: &OpsContext,
 ) -> Result<RelationCreateResponse, OpError> {
-    validate_relation_create_request(&req)?;
+    let interval = validate_relation_create_request(&req)?;
     let now = now_unix_nanos();
     let (namespace, name) = split_qname(&req.relation_type)?;
 
@@ -190,21 +191,7 @@ pub async fn handle_relation_create(
     // Mint id pre-submit (mirrors encode.rs MemoryId pre-allocation).
     let new_id = RelationId::new();
     let evidence_memories = evidence_memories_from_create(&req)?;
-    let valid_from_phase = if req.valid_from_unix_nanos != 0 {
-        Some(req.valid_from_unix_nanos)
-    } else {
-        None
-    };
-    let valid_to_phase = if req.valid_to_unix_nanos != 0 {
-        Some(req.valid_to_unix_nanos)
-    } else {
-        None
-    };
-    let extracted_at = if req.valid_from_unix_nanos != 0 {
-        req.valid_from_unix_nanos
-    } else {
-        now
-    };
+    let extracted_at = interval.from().unwrap_or(now);
 
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
@@ -226,8 +213,8 @@ pub async fn handle_relation_create(
         extractor: brain_core::ExtractorId::from(req.extractor_id),
         extracted_at_unix_nanos: extracted_at,
         properties_blob: req.properties_blob.clone(),
-        valid_from_unix_nanos: valid_from_phase,
-        valid_to_unix_nanos: valid_to_phase,
+        valid_from_unix_nanos: interval.from(),
+        valid_to_unix_nanos: interval.to(),
         relation_type_intern_hint: intern_hint,
     };
     let write = Write::single(write_id, ctx.executor.caller_space, phase)
@@ -319,7 +306,7 @@ pub async fn handle_relation_supersede(
     req: RelationSupersedeRequest,
     ctx: &OpsContext,
 ) -> Result<RelationSupersedeResponse, OpError> {
-    validate_relation_create_request(&req.new_relation)?;
+    let interval = validate_relation_create_request(&req.new_relation)?;
 
     let old_id = RelationId::from(req.old_relation_id);
     let now = now_unix_nanos();
@@ -415,7 +402,7 @@ pub async fn handle_relation_supersede(
         });
     }
 
-    let new_relation = build_relation_from_create(&req.new_relation, &rt, now)?;
+    let new_relation = build_relation_from_create(&req.new_relation, &rt, now, interval)?;
 
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
@@ -995,7 +982,9 @@ fn validate_qname(q: &str) -> Result<(), OpError> {
     Ok(())
 }
 
-fn validate_relation_create_request(req: &RelationCreateRequest) -> Result<(), OpError> {
+fn validate_relation_create_request(
+    req: &RelationCreateRequest,
+) -> Result<ValidityInterval, OpError> {
     validate_qname(&req.relation_type)?;
     if req.confidence.is_nan() || !(0.0..=1.0).contains(&req.confidence) {
         return Err(OpError::InvalidRequest(
@@ -1006,7 +995,17 @@ fn validate_relation_create_request(req: &RelationCreateRequest) -> Result<(), O
         "properties_blob",
         req.properties_blob.len(),
         RELATION_PROPERTIES_MAX_BYTES,
+    )?;
+    ValidityInterval::new(
+        (req.valid_from_unix_nanos != 0).then_some(req.valid_from_unix_nanos),
+        (req.valid_to_unix_nanos != 0).then_some(req.valid_to_unix_nanos),
     )
+    .map_err(|err| OpError::InvalidField {
+        field: "valid_to_unix_nanos".into(),
+        expected: Some(format!("at least {}", req.valid_from_unix_nanos)),
+        actual: Some(req.valid_to_unix_nanos.to_string()),
+        reason: err.to_string(),
+    })
 }
 
 fn split_qname(q: &str) -> Result<(&str, &str), OpError> {
@@ -1032,11 +1031,12 @@ fn build_relation_from_create(
     req: &RelationCreateRequest,
     rt: &brain_core::RelationType,
     now: u64,
+    interval: ValidityInterval,
 ) -> Result<Relation, OpError> {
     let memories = evidence_memories_from_create(req)?;
 
     let id = RelationId::new();
-    let mut r = Relation::new_root(
+    Ok(Relation::new_root(
         id,
         rt.id,
         EntityId::from(req.from_entity),
@@ -1044,21 +1044,10 @@ fn build_relation_from_create(
         req.confidence,
         memories,
         brain_core::ExtractorId::from(req.extractor_id),
-        if req.valid_from_unix_nanos != 0 {
-            req.valid_from_unix_nanos
-        } else {
-            now
-        },
+        interval.from().unwrap_or(now),
         rt.is_symmetric,
-    );
-    r.properties_blob = req.properties_blob.clone();
-    if req.valid_from_unix_nanos != 0 {
-        r.valid_from_unix_nanos = Some(req.valid_from_unix_nanos);
-    }
-    if req.valid_to_unix_nanos != 0 {
-        r.valid_to_unix_nanos = Some(req.valid_to_unix_nanos);
-    }
-    Ok(r)
+    )
+    .with_validity_and_properties(interval, req.properties_blob.clone()))
 }
 
 /// Project a brain-core `Relation` to a wire `RelationView` by

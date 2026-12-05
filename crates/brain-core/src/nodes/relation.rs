@@ -120,12 +120,47 @@ pub struct Relation {
     pub is_symmetric: bool,
 }
 
+/// Optional bounds of a relation's validity window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidityInterval {
+    from: Option<u64>,
+    to: Option<u64>,
+}
+
+/// Refusal of a validity window whose end precedes its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("valid_to_unix_nanos must be at least valid_from_unix_nanos")]
+pub struct InvalidInterval;
+
+impl ValidityInterval {
+    /// Treats `None` as an open bound, accepts `from == to`, and returns
+    /// `Err(InvalidInterval)` when both bounds are present and `from > to`.
+    pub fn new(from: Option<u64>, to: Option<u64>) -> Result<Self, InvalidInterval> {
+        if matches!((from, to), (Some(from), Some(to)) if from > to) {
+            return Err(InvalidInterval);
+        }
+        Ok(Self { from, to })
+    }
+
+    /// Returns the start in Unix nanoseconds, or `None` for an open start.
+    #[must_use]
+    pub fn from(&self) -> Option<u64> {
+        self.from
+    }
+
+    /// Returns the end in Unix nanoseconds, or `None` for an open end.
+    #[must_use]
+    pub fn to(&self) -> Option<u64> {
+        self.to
+    }
+}
+
 impl Relation {
     /// Build a fresh, never-superseded relation. Sets:
     /// - `chain_root = id`
     /// - `version = 1`
     /// - `superseded_by / supersedes / tombstone fields = None / false`
-    /// - `valid_from / valid_to = None` (caller may override)
+    /// - `valid_from / valid_to = None`
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new_root(
@@ -162,6 +197,19 @@ impl Relation {
             tombstoned_at_unix_nanos: None,
             is_symmetric,
         }
+    }
+
+    /// Set the validated interval and properties on a relation.
+    #[must_use]
+    pub fn with_validity_and_properties(
+        mut self,
+        interval: ValidityInterval,
+        properties_blob: Vec<u8>,
+    ) -> Self {
+        self.valid_from_unix_nanos = interval.from;
+        self.valid_to_unix_nanos = interval.to;
+        self.properties_blob = properties_blob;
+        self
     }
 
     /// `true` iff the relation is current at `now`: not superseded,
@@ -271,13 +319,34 @@ mod tests {
 
     #[test]
     fn is_current_respects_valid_window() {
-        let mut r = sample(false);
-        r.valid_from_unix_nanos = Some(100);
-        r.valid_to_unix_nanos = Some(200);
+        let interval = ValidityInterval::new(Some(100), Some(200)).unwrap();
+        let r = sample(false).with_validity_and_properties(interval, Vec::new());
         assert!(!r.is_current(50)); // before window
         assert!(r.is_current(150)); // inside
         assert!(!r.is_current(200)); // at end (exclusive)
         assert!(!r.is_current(250)); // after
+    }
+
+    #[test]
+    fn validity_interval_refuses_inverted_bounds() {
+        assert_eq!(
+            ValidityInterval::new(Some(2), Some(1)),
+            Err(InvalidInterval)
+        );
+    }
+
+    #[test]
+    fn validity_interval_accepts_ordered_equal_and_open_bounds() {
+        for (from, to) in [
+            (Some(1), Some(2)),
+            (Some(2), Some(2)),
+            (Some(2), None),
+            (None, Some(2)),
+            (None, None),
+        ] {
+            let interval = ValidityInterval::new(from, to).unwrap();
+            assert_eq!((interval.from(), interval.to()), (from, to));
+        }
     }
 
     #[test]

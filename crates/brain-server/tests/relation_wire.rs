@@ -13,7 +13,7 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::RequestBody;
-use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::EvidenceRefWire;
 use brain_protocol::Frame;
 use brain_protocol::{
@@ -209,6 +209,91 @@ async fn create_asymmetric_round_trips() {
     }
 
     server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn create_validates_interval_before_writing() {
+    let server = start(1).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+    let a = make_entity(&mut client, 1, "A-interval").await;
+    let b = make_entity(&mut client, 3, "B-interval").await;
+
+    let mut inverted = create_request("brain:related_to", a, b);
+    inverted.valid_from_unix_nanos = 200;
+    inverted.valid_to_unix_nanos = 100;
+    let (op, body) = round_trip(&mut client, 5, RequestBody::RelationCreate(inverted)).await;
+    assert_invalid_interval(op, body);
+
+    let (_, body) = round_trip(
+        &mut client,
+        7,
+        RequestBody::RelationListFrom(RelationListFromRequest {
+            from_entity: a,
+            relation_type_filter: String::new(),
+            time_range_start_unix_nanos: 0,
+            time_range_end_unix_nanos: 0,
+            include_superseded: true,
+            include_tombstoned: true,
+            limit: 100,
+            cursor: Vec::new(),
+            act_as: None,
+        }),
+    )
+    .await;
+    match body {
+        ResponseBody::RelationListFrom(r) => assert!(r.items.is_empty()),
+        other => panic!("{other:?}"),
+    }
+
+    let c = make_entity(&mut client, 9, "C-interval").await;
+    for (stream_id, target, from, to) in [(11, b, 100, 100), (15, c, 100, 200)] {
+        let mut request = create_request("brain:related_to", a, target);
+        request.valid_from_unix_nanos = from;
+        request.valid_to_unix_nanos = to;
+        let (op, body) =
+            round_trip(&mut client, stream_id, RequestBody::RelationCreate(request)).await;
+        assert_eq!(op, Opcode::RelationCreateResp.as_u16());
+        let relation_id = match body {
+            ResponseBody::RelationCreate(r) => r.relation_id,
+            other => panic!("{other:?}"),
+        };
+        let (_, body) = round_trip(
+            &mut client,
+            stream_id + 2,
+            RequestBody::RelationGet(RelationGetRequest {
+                relation_id,
+                follow_supersession: false,
+                act_as: None,
+            }),
+        )
+        .await;
+        match body {
+            ResponseBody::RelationGet(r) => {
+                assert_eq!(r.relation.valid_from_unix_nanos, from);
+                assert_eq!(r.relation.valid_to_unix_nanos, to);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    server.stop().await;
+}
+
+fn assert_invalid_interval(op: u16, body: ResponseBody) {
+    assert_eq!(op, Opcode::Error.as_u16());
+    match body {
+        ResponseBody::Error(e) => {
+            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16);
+            assert_eq!(
+                e.details.and_then(|details| details.field).as_deref(),
+                Some("valid_to_unix_nanos")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -410,9 +495,25 @@ async fn supersede_explicit_returns_new_id_and_version() {
         other => panic!("{other:?}"),
     };
 
+    let mut inverted = create_request("brain:related_to", a, b);
+    inverted.valid_from_unix_nanos = 200;
+    inverted.valid_to_unix_nanos = 100;
     let (op, body) = round_trip(
         &mut client,
         7,
+        RequestBody::RelationSupersede(RelationSupersedeRequest {
+            old_relation_id: old_id,
+            new_relation: inverted,
+            request_id: rid(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_invalid_interval(op, body);
+
+    let (op, body) = round_trip(
+        &mut client,
+        9,
         RequestBody::RelationSupersede(RelationSupersedeRequest {
             old_relation_id: old_id,
             new_relation: create_request("brain:related_to", a, b),
