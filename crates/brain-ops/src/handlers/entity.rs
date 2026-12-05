@@ -48,6 +48,7 @@ use brain_protocol::{
 use crate::context::OpsContext;
 use crate::dispatch::RequestCaller;
 use crate::error::OpError;
+use crate::handlers::cursor::{self, PageBudget};
 use crate::handlers::events::emit_graph_event;
 use crate::handlers::limits::{
     check_byte_len, ENTITY_NAME_MAX_BYTES, NAME_PREFIX_MAX_BYTES, REASON_MESSAGE_MAX_BYTES,
@@ -952,7 +953,8 @@ pub async fn handle_entity_list(
     }
     let scope =
         brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    let resume_after = crate::handlers::cursor::decode_opt(scope, &req.cursor)?;
+    let resume_after = cursor::decode_opt(scope, &req.cursor)?;
+    let limit = req.limit as usize;
     let type_id = EntityTypeId(req.entity_type_id);
     let filter = EntityListFilter {
         include_tombstoned: req.include_tombstoned,
@@ -977,28 +979,27 @@ pub async fn handle_entity_list(
         let rtxn = store
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        entity_list_by_type_page(
-            &rtxn,
-            keys,
-            scope,
-            type_id,
-            &filter,
-            resume_after,
-            req.limit as usize,
-        )
-        .map_err(OpError::from)?
+        entity_list_by_type_page(&rtxn, keys, scope, type_id, &filter, resume_after, limit)
+            .map_err(OpError::from)?
     };
 
-    let next_cursor = if page.has_more {
+    let (rows, byte_cursor) = cursor::paginate_within(
+        scope,
+        page.rows,
+        None,
+        PageBudget::for_response(limit),
+        |entity| entity.id.to_bytes(),
+        entity_list_item_size,
+    );
+    let next_cursor = if byte_cursor.is_empty() && page.has_more {
         page.last_id
-            .map(|id| crate::handlers::cursor::encode(scope, id))
+            .map(|id| cursor::encode(scope, id))
             .unwrap_or_default()
     } else {
-        Vec::new()
+        byte_cursor
     };
 
-    let items: Vec<EntityListItem> = page
-        .rows
+    let items: Vec<EntityListItem> = rows
         .iter()
         .map(|e| EntityListItem {
             entity: entity_to_view(e),
@@ -1012,6 +1013,21 @@ pub async fn handle_entity_list(
         is_final: true,
     };
     Ok(frame)
+}
+
+fn entity_list_item_size(entity: &Entity) -> usize {
+    const FIXED_BYTES: usize = 512;
+    const ALIAS_HEADER_BYTES: usize = 5;
+    // EntityView encodes the attribute blob as a CBOR array of integers, up to two bytes per byte.
+    FIXED_BYTES
+        + entity.canonical_name.as_ref().map_or(0, String::len)
+        + entity.normalized_name.as_ref().map_or(0, String::len)
+        + entity
+            .aliases
+            .iter()
+            .map(|alias| ALIAS_HEADER_BYTES + alias.len())
+            .sum::<usize>()
+        + 2 * entity.attributes.as_bytes().len()
 }
 
 // ---------------------------------------------------------------------------
@@ -1505,7 +1521,9 @@ mod tests {
     use super::*;
     use brain_core::{EntityType, MemoryId, NamespaceId, SessionId};
     use brain_metadata::entity::ops::{entity_mention_record, entity_put, MentionWrite};
-    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::tables::entity_mention::{
+        fixture_entity_keys, MentionPayload, FIXTURE_SUBJECT,
+    };
     use brain_metadata::{MetadataDb, RowScope};
 
     use crate::test_support::run_in_glommio;
@@ -1570,6 +1588,75 @@ mod tests {
                 err,
                 OpError::InvalidField { field, .. } if field == "name_prefix"
             ));
+        });
+    }
+
+    #[test]
+    fn list_cuts_large_attribute_pages_and_resumes_without_gaps() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = entity_handler_test_context(dir.path());
+            let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+            let entity_type = EntityType::PERSON_ID;
+            let mut expected = Vec::new();
+            {
+                let store = ctx.executor.tenant_store().unwrap();
+                let keys = store.entity_keys().unwrap();
+                let wtxn = store.write_txn().unwrap();
+                for n in 0..140 {
+                    let id = EntityId::new();
+                    let mention = MentionWrite {
+                        subject: Some(FIXTURE_SUBJECT),
+                        session: SessionId::DEFAULT,
+                        memory_id: MemoryId::from_raw(1),
+                        recorded_at_unix_nanos: 1,
+                        payload: MentionPayload {
+                            spelling: format!("Person {n}"),
+                            attributes: vec![u8::MAX; EntityAttributes::MAX_BYTES],
+                        },
+                    };
+                    entity_put(&wtxn, keys, scope, id, entity_type, &mention).unwrap();
+                    expected.push(id.to_bytes());
+                }
+                wtxn.commit().unwrap();
+            }
+            expected.sort_unstable();
+
+            let mut cursor = Vec::new();
+            let mut seen = Vec::new();
+            loop {
+                let request = EntityListRequest {
+                    entity_type_id: entity_type.raw(),
+                    name_prefix: String::new(),
+                    mention_count_min: 1,
+                    include_tombstoned: false,
+                    include_merged: false,
+                    limit: 1000,
+                    cursor,
+                    act_as: None,
+                };
+                let response = handle_entity_list(request, &ctx).await.unwrap();
+                if seen.is_empty() {
+                    assert!(!response.next_cursor.is_empty());
+                }
+                assert!(!response.items.is_empty());
+                assert_eq!(response.cumulative_count as usize, response.items.len());
+                for item in &response.items {
+                    assert_eq!(
+                        item.entity.attributes_blob.len(),
+                        EntityAttributes::MAX_BYTES
+                    );
+                    seen.push(item.entity.entity_id);
+                }
+                assert!(expected.starts_with(&seen));
+                cursor = response.next_cursor.clone();
+                let encoded = brain_protocol::ResponseBody::EntityList(response).encode();
+                assert!(encoded.len() <= brain_protocol::MAX_PAYLOAD_BYTES);
+                if cursor.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(seen, expected);
         });
     }
 
