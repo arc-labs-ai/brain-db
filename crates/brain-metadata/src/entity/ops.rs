@@ -336,10 +336,7 @@ fn record_mention(
     }
 
     let normalized = normalize_name(&mention.payload.spelling);
-    let subject_bytes = mention
-        .subject
-        .unwrap_or(SubjectId::KNOWLEDGE_BASE)
-        .to_bytes();
+    let subject = mention.subject.unwrap_or(SubjectId::KNOWLEDGE_BASE);
     let mut count = 0;
     let mut max_sequence = None;
     let mut matched = None;
@@ -352,11 +349,13 @@ fn record_mention(
             let existing = value.value();
             count += 1;
             max_sequence = max_sequence.max(Some(existing.sequence()));
-            if matched.is_some() || existing.subject_bytes != subject_bytes {
+            let existing_subject = existing.subject();
+            let same_subject = existing_subject.unwrap_or(SubjectId::KNOWLEDGE_BASE) == subject;
+            if matched.is_some() || !same_subject {
                 continue;
             }
             let aad = MentionAad::of_row(scope, &existing);
-            let plain = keys.open_mention(existing.subject(), &aad, &existing.sealed)?;
+            let plain = keys.open_mention(existing_subject, &aad, existing.sealed())?;
             let payload = MentionPayload::decode(&plain)?;
             if normalize_name(payload.spelling()) == normalized {
                 matched = Some((existing, payload));
@@ -632,7 +631,7 @@ pub fn rendered_name_from(
             continue;
         }
         let aad = MentionAad::of_row(scope, m);
-        let Ok(plain) = keys.open_mention(m.subject(), &aad, &m.sealed) else {
+        let Ok(plain) = keys.open_mention(m.subject(), &aad, m.sealed()) else {
             continue;
         };
         let Ok(payload) = MentionPayload::decode(&plain) else {
@@ -1923,7 +1922,7 @@ pub fn entity_retype(
     // Re-index every surviving spelling under the new type.
     for m in &mentions {
         let aad = MentionAad::of_row(scope, m);
-        if let Ok(plain) = keys.open_mention(m.subject(), &aad, &m.sealed) {
+        if let Ok(plain) = keys.open_mention(m.subject(), &aad, m.sealed()) {
             if let Ok(payload) = MentionPayload::decode(&plain) {
                 index_spelling(wtxn, keys, &next, &payload.spelling)?;
             }

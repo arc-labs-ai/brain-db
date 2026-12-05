@@ -75,7 +75,7 @@ fn render_entity(
     let mentions: Vec<_> = entity_mentions(rtxn, id)
         .ok()?
         .into_iter()
-        .filter(|mention| sessions.contains(mention.session_id.into()))
+        .filter(|mention| sessions.contains(mention.session()))
         .collect();
     rendered_name_from(identity.scope(), keys, &mentions, MentionResidency::Live)
         .map(|name| name.canonical_name)

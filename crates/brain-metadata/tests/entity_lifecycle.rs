@@ -850,10 +850,10 @@ fn mention_cap_is_checked_against_each_write_transaction() {
     assert_eq!(rows.len(), MAX_ENTITY_MENTIONS);
     assert!(rows
         .iter()
-        .all(|row| row.memory_id_bytes != 3u128.to_be_bytes()));
+        .all(|row| row.memory_id() != MemoryId::from_raw(3)));
     assert!(rows
         .iter()
-        .any(|row| row.memory_id_bytes == 4u128.to_be_bytes()));
+        .any(|row| row.memory_id() == MemoryId::from_raw(4)));
     let identity = entity_identity_get(&rtxn, id).unwrap().unwrap();
     assert_eq!(
         identity.name_tag,

@@ -199,7 +199,7 @@ impl<'a> EntityTagReindex<'a> {
             if resolving {
                 for m in &mentions {
                     let aad = MentionAad::of_row(self.scope, m);
-                    let Ok(plain) = under_new.open_mention(m.subject(), &aad, &m.sealed) else {
+                    let Ok(plain) = under_new.open_mention(m.subject(), &aad, m.sealed()) else {
                         continue;
                     };
                     let Ok(payload) = MentionPayload::decode(&plain) else {

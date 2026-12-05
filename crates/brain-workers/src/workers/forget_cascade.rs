@@ -1438,11 +1438,11 @@ mod tests {
         assert_eq!(rows.len(), 2);
         let forgotten_row = rows
             .iter()
-            .find(|r| r.memory_id_bytes == forgotten.to_be_bytes())
+            .find(|r| r.memory_id() == forgotten)
             .expect("the forgotten memory's mention");
         let surviving_row = rows
             .iter()
-            .find(|r| r.memory_id_bytes == surviving.to_be_bytes())
+            .find(|r| r.memory_id() == surviving)
             .expect("the surviving memory's mention");
         assert!(
             forgotten_row.is_archived(),

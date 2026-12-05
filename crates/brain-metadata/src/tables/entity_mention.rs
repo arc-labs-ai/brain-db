@@ -1316,7 +1316,7 @@ impl MentionCitation {
 /// it. Everything the writer supplied is in `sealed`.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EntityMentionRow {
-    pub entity_id_bytes: [u8; 16],
+    entity_id_bytes: [u8; 16],
     /// The subject whose memory supplied this spelling, and the one key
     /// that opens `sealed`.
     ///
@@ -1324,20 +1324,20 @@ pub struct EntityMentionRow {
     /// names no contributing end user and is sealed under the space-level
     /// payload key instead. Read it through [`Self::subject`], which
     /// reports those bytes as `None`.
-    pub subject_bytes: [u8; 16],
+    subject_bytes: [u8; 16],
     /// The citing memory's session.
-    pub session_id: u64,
+    session_id: u64,
     /// The memory currently citing this spelling. A `FORGET` of this memory
     /// archives this mention.
-    pub memory_id_bytes: [u8; 16],
+    memory_id_bytes: [u8; 16],
     /// The record-axis instant when this spelling was first sighted.
-    pub first_seen_at_unix_nanos: u64,
+    first_seen_at_unix_nanos: u64,
     /// Big-endian entity-local creation sequence.
-    pub sequence: [u8; 16],
+    sequence: [u8; 16],
     /// The spelling and attributes, sealed under the subject's key and bound
     /// to the space, entity, subject, citing memory and first-seen time.
-    pub sealed: MentionSeal,
-    pub flags: u32,
+    sealed: MentionSeal,
+    flags: u32,
 }
 
 impl EntityMentionRow {
@@ -1367,7 +1367,9 @@ impl EntityMentionRow {
         self.with_sealed(sealed).with_archived(false)
     }
 
-    /// Replace the sealed payload while retaining the citation and archive state.
+    /// Replace only the sealed payload, preserving sort identity, citation, and archive state.
+    /// The keys returned by [`Self::key`], [`Self::by_subject_key`], and [`Self::by_memory_key`]
+    /// are unchanged.
     #[must_use]
     pub fn with_sealed(mut self, sealed: MentionSeal) -> Self {
         self.sealed = sealed;
@@ -1423,6 +1425,12 @@ impl EntityMentionRow {
     #[must_use]
     pub fn session(&self) -> brain_core::SessionId {
         brain_core::SessionId::from(self.session_id)
+    }
+
+    /// The encrypted spelling and attributes for this mention.
+    #[must_use]
+    pub const fn sealed(&self) -> &MentionSeal {
+        &self.sealed
     }
 
     /// Whether this mention has moved to the archive segment.
