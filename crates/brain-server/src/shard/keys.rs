@@ -666,6 +666,14 @@ impl SpaceKeys for NamespaceSpaceKeys {
         self.keystore.read().holds_space_key(namespace, space)
     }
 
+    fn space_key_retired(&self, namespace: &str, space: &str) -> Result<bool, SpaceKeyError> {
+        Ok(self
+            .keystore
+            .read()
+            .tombstone(brain_crypto::KeyId::space_key(namespace, space))
+            .is_some())
+    }
+
     fn destroy_space_key(
         &self,
         namespace: &str,

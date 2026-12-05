@@ -104,6 +104,12 @@ pub trait SpaceKeys {
     /// predicate and not an attempt.
     fn holds_space_key(&self, namespace: &str, space: &str) -> bool;
 
+    /// Whether this space's key has been destroyed. This lookup creates no key.
+    ///
+    /// # Errors
+    /// Returns a typed error if the key source cannot answer for this scope.
+    fn space_key_retired(&self, namespace: &str, space: &str) -> Result<bool, SpaceKeyError>;
+
     /// Destroy this space's key — the first step of a space or namespace
     /// purge. Afterwards no tag in the space is computable and no
     /// subject data key in it unwraps.
@@ -137,6 +143,10 @@ impl SpaceKeys for RefuseSpaceKeys {
 
     fn holds_space_key(&self, _namespace: &str, _space: &str) -> bool {
         false
+    }
+
+    fn space_key_retired(&self, _namespace: &str, _space: &str) -> Result<bool, SpaceKeyError> {
+        Err(SpaceKeyError::NoKeyMaterial)
     }
 
     fn destroy_space_key(
@@ -201,6 +211,10 @@ impl SpaceKeys for InMemorySpaceKeys {
         self.live
             .lock()
             .contains(&(namespace.to_string(), space.to_string()))
+    }
+
+    fn space_key_retired(&self, namespace: &str, space: &str) -> Result<bool, SpaceKeyError> {
+        Ok(self.is_destroyed(namespace, space))
     }
 
     fn destroy_space_key(
@@ -280,6 +294,11 @@ impl<R: WriteOnceReplica> SpaceKeys for KeystoreSpaceKeys<R> {
 
     fn holds_space_key(&self, namespace: &str, space: &str) -> bool {
         self.require_scope(namespace, space).is_ok() && self.keys.holds_space_key()
+    }
+
+    fn space_key_retired(&self, namespace: &str, space: &str) -> Result<bool, SpaceKeyError> {
+        self.require_scope(namespace, space)?;
+        Ok(self.keys.space_key_retired())
     }
 
     fn destroy_space_key(
@@ -371,6 +390,37 @@ mod tests {
     }
 
     #[test]
+    fn retirement_distinguishes_never_minted_live_and_destroyed_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, space) = keystore_names(RowScope::from_bytes(7, [0xAB; 16]));
+        let keys = keystore_keys(&dir, &ns, &space);
+
+        assert!(!keys.space_key_retired(&ns, &space).unwrap());
+        assert!(!keys.holds_space_key(&ns, &space));
+        assert!(keys.mint_space_key(&ns, &space).unwrap());
+        assert!(!keys.space_key_retired(&ns, &space).unwrap());
+        assert!(keys.holds_space_key(&ns, &space));
+
+        keys.destroy_space_key(&ns, &space, 1_700_000_000_000)
+            .unwrap();
+        assert!(keys.space_key_retired(&ns, &space).unwrap());
+        assert!(!keys.holds_space_key(&ns, &space));
+    }
+
+    #[test]
+    fn in_memory_retirement_lookup_leaves_key_count_unchanged() {
+        let keys = InMemorySpaceKeys::new();
+        for live_count in [0, 2] {
+            for index in 0..live_count {
+                assert!(keys.mint_space_key("7", &index.to_string()).unwrap());
+            }
+            assert_eq!(keys.minted().len(), live_count);
+            assert!(!keys.space_key_retired("7", "missing").unwrap());
+            assert_eq!(keys.minted().len(), live_count);
+        }
+    }
+
+    #[test]
     fn a_keystore_handle_refuses_a_scope_it_does_not_key() {
         // A handle keys one space. Minting another space's key through
         // it would put that key in the wrong place and leave the space
@@ -390,6 +440,10 @@ mod tests {
         ));
         assert!(!keys.holds_space_key(&ns, &other));
         assert!(matches!(
+            keys.space_key_retired(&ns, &other),
+            Err(SpaceKeyError::WrongScope { .. })
+        ));
+        assert!(matches!(
             keys.destroy_space_key(&ns, &other, 1),
             Err(SpaceKeyError::WrongScope { .. })
         ));
@@ -403,6 +457,10 @@ mod tests {
             Err(SpaceKeyError::NoKeyMaterial)
         ));
         assert!(!k.holds_space_key("7", "ab"));
+        assert!(matches!(
+            k.space_key_retired("7", "ab"),
+            Err(SpaceKeyError::NoKeyMaterial)
+        ));
         assert!(matches!(
             k.destroy_space_key("7", "ab", 1),
             Err(SpaceKeyError::NoKeyMaterial)

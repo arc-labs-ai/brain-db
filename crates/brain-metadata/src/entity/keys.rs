@@ -125,6 +125,15 @@ impl<R: WriteOnceReplica> KeystoreEntityKeys<R> {
             .holds_space_key(&self.namespace, &self.space)
     }
 
+    /// Whether the bound space's key has been destroyed.
+    #[must_use]
+    pub fn space_key_retired(&self) -> bool {
+        self.keystore
+            .read()
+            .tombstone(KeyId::space_key(&self.namespace, &self.space))
+            .is_some()
+    }
+
     /// Which rotation of its key this space is on, or `None` if it has
     /// none.
     #[must_use]

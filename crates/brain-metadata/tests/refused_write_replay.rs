@@ -655,6 +655,13 @@ impl SpaceKeys for FaultySpaceKeys {
         !self.is_poisoned(namespace, space) && self.inner.holds_space_key(namespace, space)
     }
 
+    fn space_key_retired(&self, namespace: &str, space: &str) -> Result<bool, SpaceKeyError> {
+        if self.is_poisoned(namespace, space) {
+            return Err(self.refusal(namespace, space));
+        }
+        self.inner.space_key_retired(namespace, space)
+    }
+
     fn destroy_space_key(
         &self,
         namespace: &str,
