@@ -14,8 +14,8 @@ use redb::{Database, ReadableDatabase, TableDefinition};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-const PLACEMENTS: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("space_placements_v1");
-const PENDING: TableDefinition<&[u8; 32], &[u8; 16]> = TableDefinition::new("space_pending_v1");
+const PLACEMENTS: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("space_placements");
+const PENDING: TableDefinition<&[u8; 32], &[u8; 16]> = TableDefinition::new("space_pending");
 
 fn fixture() -> (TempDir, Database) {
     let directory = tempfile::tempdir().unwrap();

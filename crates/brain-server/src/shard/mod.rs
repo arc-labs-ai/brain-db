@@ -71,6 +71,8 @@ pub mod llm_setup;
 pub mod rebuild;
 pub mod restore;
 pub mod snapshot_manifest;
+mod space_reads;
+mod space_recovery;
 pub mod tantivy_recovery;
 pub mod tenant_embedder;
 pub mod worker_status;
@@ -647,6 +649,7 @@ pub struct ShardSpawnConfig {
     /// to land supplies
     /// [`FixtureKeySources`](brain_planner::executor::context::FixtureKeySources).
     key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
+    generation_custody: Option<Arc<keys::KeystoreKeySources>>,
 }
 
 /// Knobs ferried from `Config.llm` into the spawn path: the single
@@ -1084,6 +1087,7 @@ impl ShardSpawnConfig {
             // state a deployment with no `[keystore]` is in; a caller that
             // needs writes to land attaches a source explicitly.
             key_sources: None,
+            generation_custody: None,
         }
     }
 
@@ -1241,6 +1245,7 @@ impl ShardSpawnConfig {
             },
             embedding_identity: deps.embedding_identity,
             key_sources: deps.key_sources,
+            generation_custody: None,
         })
     }
 
@@ -1309,6 +1314,15 @@ impl ShardSpawnConfig {
         keys: Arc<dyn brain_planner::executor::context::NamespaceKeySources>,
     ) -> Self {
         self.key_sources = Some(keys);
+        self
+    }
+
+    #[must_use]
+    pub fn with_generation_custody(
+        mut self,
+        custody: Option<Arc<keys::KeystoreKeySources>>,
+    ) -> Self {
+        self.generation_custody = custody;
         self
     }
 
@@ -2452,6 +2466,7 @@ struct Shard {
     /// Per-shard OpsContext — embedder, index, metadata, writer.
     /// Constructed inside the executor.
     ops: Rc<OpsContext>,
+    space_reads: Arc<space_reads::SpaceReads>,
     /// Per-shard worker scheduler. `Option` so shutdown can `.take()`.
     scheduler: Option<WorkerScheduler>,
     classifier_offload: Arc<GlommioClassifierOffload>,
@@ -3625,6 +3640,7 @@ async fn open_namespace_backlog(stores: NamespaceStores, stop: Rc<Cell<bool>>) {
 /// batch would replay a namespace's records out of it.
 struct ShardRecoverySinks {
     stores: brain_planner::executor::context::NamespaceStores,
+    space: Option<space_recovery::SpaceRecovery>,
 }
 
 /// A namespace's replay store and the resolver for its spaces' frame paths.
@@ -3659,7 +3675,15 @@ impl MetadataSink for NamespaceRecoverySink {
 
 impl ShardRecoverySinks {
     fn new(stores: brain_planner::executor::context::NamespaceStores) -> Self {
-        Self { stores }
+        Self {
+            stores,
+            space: None,
+        }
+    }
+
+    fn with_space_custody(mut self, custody: Option<Arc<keys::KeystoreKeySources>>) -> Self {
+        self.space = custody.map(space_recovery::SpaceRecovery::new);
+        self
     }
 
     /// Whether this shard owns `namespace`.
@@ -3691,6 +3715,21 @@ impl ShardRecoverySinks {
 impl RecoverySinks for ShardRecoverySinks {
     fn durable_lsn(&self) -> u64 {
         MetadataSink::durable_lsn(self.stores.shared().as_ref())
+    }
+
+    fn apply_space_encode(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceEncodePayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply(&self.stores, lsn, record)
     }
 
     fn namespace_sink(
@@ -4136,13 +4175,10 @@ pub fn spawn_shard(
     // dangling-transaction prefix is dropped rather than appended past.
     let recovered_tail: Option<WalTail>;
     let allocator = if segments_present {
-        // Each record goes to the store that owns its namespace. A record
-        // naming a namespace this shard does not own refuses the spawn rather
-        // than landing in the shard store, where it would be present and
-        // unreadable: a tenant read resolving through the namespace store
-        // would find nothing, and a namespace with no rows yet looks exactly
-        // the same.
-        let sinks = ShardRecoverySinks::new(stores.clone());
+        // The replay report seals the resolved prefix. A failed owner lookup
+        // stops startup before the WAL and checkpoint worker can reopen.
+        let sinks = ShardRecoverySinks::new(stores.clone())
+            .with_space_custody(cfg.generation_custody.clone());
         let (report, alloc) = recover(&mut arena, &wal_dir, shard_uuid, &sinks)?;
         debug!(
             records_replayed = report.records_replayed,
@@ -4158,6 +4194,10 @@ pub fn spawn_shard(
         recovered_tail = report.tail;
         alloc
     } else {
+        let durable_lsn = MetadataSink::durable_lsn(metadata.as_ref());
+        if durable_lsn != 0 {
+            return Err(RecoveryError::MissingWalAfterCheckpoint { durable_lsn }.into());
+        }
         next_lsn_after_recovery = 1;
         summary.record_wal(None, next_lsn_after_recovery);
         recovered_tail = None;
@@ -4399,6 +4439,7 @@ pub fn spawn_shard(
     let lexical_indexes_for_shard = lexical_indexes.clone();
     let shard_root_for_closure = dir.clone();
     let stores_for_closure = stores.clone();
+    let generation_custody = cfg.generation_custody.clone();
     // The executor reports WAL open errors and signals success when the shard is ready.
     let (shard_ready_tx, shard_ready_rx) = flume::bounded::<Result<(), ShardError>>(1);
     let run_shard = move || {
@@ -4817,6 +4858,10 @@ pub fn spawn_shard(
             // here. Not rebuilt: a second resolver over the same shard root
             // would re-open files this one already holds, which redb refuses.
             let stores = stores_for_closure;
+            let space_reads = Arc::new(space_reads::SpaceReads::new(
+                stores.clone(),
+                generation_custody,
+            ));
 
             let mut real_writer = RealWriterHandle::new_with_hype_cleanup(
                 stores.clone(),
@@ -5719,6 +5764,7 @@ pub fn spawn_shard(
                 allocator,
                 wal: wal_cell,
                 ops,
+                space_reads,
                 scheduler: Some(scheduler),
                 classifier_offload,
                 snapshot_source,
@@ -6155,15 +6201,30 @@ async fn shard_main_loop(
                     _ => None,
                 };
                 let ops = shard.ops.clone();
+                let space_reads = shard.space_reads.clone();
                 let arena = shard.arena.clone();
                 // Parking this receive also parks Ping, AllocSlot, and the
                 // other cheap requests. In-order service of a saturated shard
                 // is preferable to a second scheduling lane with unreasoned
                 // starvation behavior.
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || async move {
-                    let out = brain_ops::dispatch::dispatch(*req, caller, &ops)
-                        .instrument(parent_span)
-                        .await;
+                    let out = async {
+                        match *req {
+                            RequestBody::MemoryInspect(request) => space_reads
+                                .inspect(caller, request)
+                                .await
+                                .map(|response| brain_ops::DispatchOutcome::single(
+                                    brain_protocol::envelope::response::ResponseBody::MemoryInspect(response),
+                                )),
+                            RequestBody::Recall(request) => space_reads
+                                .recall(caller, request, &ops)
+                                .await
+                                .map(|response| brain_ops::DispatchOutcome::single(
+                                    brain_protocol::envelope::response::ResponseBody::Recall(response),
+                                )),
+                            other => brain_ops::dispatch::dispatch(other, caller, &ops).await,
+                        }
+                    }.instrument(parent_span).await;
                     // Zero the arena slot only after this request's successful
                     // commit. Detachment permits another request to commit in
                     // between, but `hard_forget_slot` checks occupancy and
@@ -6277,6 +6338,7 @@ async fn shard_main_loop(
     for _ in 0..max_in_flight {
         let _ = permit_rx.recv_async().await;
     }
+    shard.space_reads.clone().close().await;
 
     // Clean shutdown: drain worker scheduler and classifier → final snapshot → WAL
     // committer → arena msync. Order matters:
@@ -7487,7 +7549,7 @@ mod tests {
         }
     }
 
-    fn stub_dispatcher() -> Arc<dyn Dispatcher> {
+    pub fn stub_dispatcher() -> Arc<dyn Dispatcher> {
         Arc::new(TestStubDispatcher {
             fingerprint: NO_MODEL,
         })

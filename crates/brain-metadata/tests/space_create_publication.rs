@@ -28,8 +28,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 const LOCAL: u32 = 7;
-const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> =
-    TableDefinition::new("__space_create_receipts_v1");
+const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_create_receipts");
 
 fn cache() -> NonZeroUsize {
     NonZeroUsize::new(1024 * 1024).unwrap()
@@ -352,7 +351,7 @@ fn overwrite_initializing_evidence(
     let mut key = [0u8; 32];
     key[..16].copy_from_slice(paths.identity().namespace().as_bytes());
     key[16..].copy_from_slice(paths.identity().space().0.as_bytes());
-    let table_def: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("space_placements_v1");
+    let table_def: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("space_placements");
     let txn = owners.control.write_txn().unwrap();
     {
         let mut table = txn.open_table(table_def).unwrap();
@@ -1551,9 +1550,9 @@ fn explicit_recovery_rejects_stale_missing_foreign_inode_and_binding_before_repa
                 key[..16].copy_from_slice(paths.identity().namespace().as_bytes());
                 key[16..].copy_from_slice(paths.identity().space().0.as_bytes());
                 let placements: TableDefinition<&[u8; 32], &[u8]> =
-                    TableDefinition::new("space_placements_v1");
+                    TableDefinition::new("space_placements");
                 let pending: TableDefinition<&[u8; 32], &[u8; 16]> =
-                    TableDefinition::new("space_pending_v1");
+                    TableDefinition::new("space_pending");
                 let txn = owners.control.write_txn().unwrap();
                 txn.open_table(placements).unwrap().remove(&key).unwrap();
                 txn.open_table(pending).unwrap().remove(&key).unwrap();

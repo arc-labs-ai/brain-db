@@ -1305,7 +1305,7 @@ mod linux_main {
             summarizer.clone(),
             Some(embedder.identity().clone()),
             Some(credentials.clone()),
-            key_sources.map(|sources| {
+            key_sources.clone().map(|sources| {
                 sources as Arc<dyn brain_planner::executor::context::NamespaceKeySources>
             }),
             classifier,
@@ -1315,7 +1315,8 @@ mod linux_main {
                 tracing::error!(error = %error, "invalid shard spawn configuration");
                 ExitCode::FAILURE
             })?
-            .with_live_worker_intervals(worker_intervals);
+            .with_live_worker_intervals(worker_intervals)
+            .with_generation_custody(key_sources);
         let configs = vec![spawn_cfg; shard_count];
 
         std::thread::scope(|scope| {

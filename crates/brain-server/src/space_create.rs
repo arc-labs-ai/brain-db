@@ -1,4 +1,4 @@
-//! Blocking V2 create producer for a future authenticated TCP dispatcher.
+//! Blocking space creation for the authenticated TCP dispatcher.
 //! The caller holds sole namespace/lifecycle/custody authority and a separately
 //! accounted bounded provisioning slot through the entire synchronous operation.
 

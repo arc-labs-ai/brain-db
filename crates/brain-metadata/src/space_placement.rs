@@ -19,8 +19,8 @@ type Key = [u8; 32];
 type PlacementTable = TableDefinition<'static, &'static Key, &'static [u8]>;
 type PendingTable = TableDefinition<'static, &'static Key, &'static [u8; 16]>;
 
-const PLACEMENTS: PlacementTable = TableDefinition::new("space_placements_v1");
-const PENDING: PendingTable = TableDefinition::new("space_pending_v1");
+const PLACEMENTS: PlacementTable = TableDefinition::new("space_placements");
+const PENDING: PendingTable = TableDefinition::new("space_pending");
 const ROW_VERSION: u8 = 2;
 const RECORDS_LAYOUT_EPOCH: u32 = 2;
 const INTENT_LEN: usize = 74;

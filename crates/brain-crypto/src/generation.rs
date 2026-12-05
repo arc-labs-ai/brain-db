@@ -131,6 +131,21 @@ impl<R: WriteOnceReplica> GenerationKeystore<R> {
     ) -> Result<GenerationProbe, KeystoreError> {
         self.owner.probe_generation_root(ring, names, Some(binding))
     }
+
+    /// Load one existing key using the admitted binding. The caller retains
+    /// exclusive custody from root authentication through payload use.
+    pub fn payload_ring(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+        subject: Option<&str>,
+    ) -> Result<KeyRing, KeystoreError> {
+        let material = self
+            .owner
+            .unwrap_generation_payload(ring, names, binding, subject)?;
+        Ok(KeyRing::new(0, &material)?)
+    }
     pub fn rotate_root(
         &mut self,
         ring: &KeyRing,

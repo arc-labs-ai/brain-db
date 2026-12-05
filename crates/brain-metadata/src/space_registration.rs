@@ -23,11 +23,10 @@ use crate::{
     RecordsEvidence, SpacePlacement, SpacePlacements, SpaceRecordsError,
 };
 
-const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> =
-    TableDefinition::new("__space_create_receipts_v1");
+const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_create_receipts");
 const RECEIPT_VERSION: u8 = 1;
 const RECEIPT_LENGTH: usize = 106;
-const DIGEST_DOMAIN: &[u8] = b"brain/space-registration/input/v1\0";
+const DIGEST_DOMAIN: &[u8] = b"brain/space-registration/input\0";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceRegistrationError {

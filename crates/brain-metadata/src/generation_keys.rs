@@ -2,12 +2,17 @@
 //! custody I/O, lifecycle authority and blocking execution; this facade opens
 //! no files and attaches no graph or payload source.
 
+use std::fmt::Write as _;
+
 use brain_crypto::{
     GenerationBindingId, GenerationInputError, GenerationKeyNames, GenerationKeystore,
-    GenerationProbe, GenerationRootProof, KeyId, KeyRing, KeystoreError, Tombstone,
+    GenerationProbe, GenerationRootProof, KeyId, KeyRing, KeystoreError, SealedSecret, Tombstone,
     WriteOnceReplica,
 };
 use brain_storage::SpaceIdentity;
+use zeroize::Zeroizing;
+
+use crate::tables::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys, SubjectId};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GenerationKeyError {
@@ -170,6 +175,28 @@ impl<'a, R: WriteOnceReplica> GenerationRootKeys<'a, R> {
         )
     }
 
+    /// Load only the existing payload key named by this admitted record.
+    pub fn replay_payload_key(
+        &self,
+        binding: GenerationBindingId,
+        subject: Option<SubjectId>,
+    ) -> Result<ReplayPayloadKey, GenerationKeyError> {
+        let subject_name = subject.map(|subject| {
+            let mut name = String::with_capacity(32);
+            for byte in subject.to_bytes() {
+                let _ = write!(name, "{byte:02x}");
+            }
+            name
+        });
+        let ring = self.custody.payload_ring(
+            self.ring,
+            self.scope.names(),
+            binding,
+            subject_name.as_deref(),
+        )?;
+        Ok(ReplayPayloadKey { subject, ring })
+    }
+
     fn project(&self, proof: GenerationProbe) -> Result<GenerationKeyState, GenerationKeyError> {
         Ok(match proof {
             GenerationProbe::Live(proof) => {
@@ -183,5 +210,67 @@ impl<'a, R: WriteOnceReplica> GenerationRootKeys<'a, R> {
                 })
             }
         })
+    }
+}
+
+/// The replay owner's key for a single admitted record.
+pub struct ReplayPayloadKey {
+    subject: Option<SubjectId>,
+    ring: KeyRing,
+}
+
+impl SubjectDataKeys for ReplayPayloadKey {
+    fn holds_subject(&self, subject: SubjectId) -> bool {
+        self.subject == Some(subject)
+    }
+
+    fn seal_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        if !self.holds_subject(subject) {
+            return Err(MentionKeyError::NoSubjectKey);
+        }
+        Ok(self.ring.seal(plaintext, aad.binding())?)
+    }
+
+    fn open_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        if !self.holds_subject(subject) {
+            return Err(MentionKeyError::NoSubjectKey);
+        }
+        Ok(self.ring.open(sealed, aad.binding())?)
+    }
+
+    fn holds_space_payload_key(&self) -> bool {
+        self.subject.is_none()
+    }
+
+    fn seal_space_payload(
+        &self,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        if !self.holds_space_payload_key() {
+            return Err(MentionKeyError::NoSpaceKey);
+        }
+        Ok(self.ring.seal(plaintext, aad.binding())?)
+    }
+
+    fn open_space_payload(
+        &self,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        if !self.holds_space_payload_key() {
+            return Err(MentionKeyError::NoSpaceKey);
+        }
+        Ok(self.ring.open(sealed, aad.binding())?)
     }
 }

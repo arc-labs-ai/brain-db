@@ -40,6 +40,7 @@ pub mod registry;
 pub mod relation;
 pub mod schema;
 pub mod space;
+mod space_encode_receipt;
 mod space_placement;
 pub mod statement;
 pub mod storage_version;
@@ -212,6 +213,10 @@ pub use schema::store::{
 };
 pub use space::purge::{space_purge, SpacePurgeError, SpacePurgeReport};
 pub use space::{space_set_activity, SpaceOpError};
+pub use space_encode_receipt::{
+    insert_space_encode_receipt, read_space_encode_receipt, SpaceEncodeReceipt,
+    SpaceEncodeReceiptError, SpaceEncodeReceiptInsert,
+};
 pub use space_placement::{
     CreatePlacement, PlacementCorruption, PlacementError, PlacementState, RecordsEvidence,
     ReservePlacement, SpacePlacement, SpacePlacementPage, SpacePlacements,

@@ -23,8 +23,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 const LOCAL: u32 = 7;
-const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> =
-    TableDefinition::new("__space_create_receipts_v1");
+const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_create_receipts");
 
 struct Fixture {
     root: TempDir,
@@ -552,7 +551,7 @@ fn canonical_digest_is_exact_domain_separated_and_uses_the_native_aggregate_byte
         Err(SpaceRegistrationError::WrongGeneration)
     ));
     let mut expected = blake3::Hasher::new();
-    expected.update(b"brain/space-registration/input/v1\0");
+    expected.update(b"brain/space-registration/input\0");
     expected.update(fixture.paths.identity().namespace().as_bytes());
     expected.update(fixture.paths.identity().space().0.as_bytes());
     expected.update(&2u64.to_le_bytes());
@@ -888,8 +887,8 @@ fn erase_current_placement(fixture: &Fixture) {
     let mut key = [0u8; 32];
     key[..16].copy_from_slice(fixture.paths.identity().namespace().as_bytes());
     key[16..].copy_from_slice(fixture.paths.identity().space().0.as_bytes());
-    let placements: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("space_placements_v1");
-    let pending: TableDefinition<&[u8; 32], &[u8; 16]> = TableDefinition::new("space_pending_v1");
+    let placements: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("space_placements");
+    let pending: TableDefinition<&[u8; 32], &[u8; 16]> = TableDefinition::new("space_pending");
     let txn = fixture.control.begin_write().unwrap();
     txn.open_table(placements).unwrap().remove(&key).unwrap();
     txn.open_table(pending).unwrap().remove(&key).unwrap();

@@ -4,18 +4,19 @@ use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use brain_core::{NamespaceId, SpaceId};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
 use brain_crypto::{
-    generate_kek, GenerationKeystore, KeyRing, KeystoreError, LogSigner, MemoryReplica,
+    generate_kek, GenerationKeystore, KeyRing, Keystore, KeystoreError, LogSigner, MemoryReplica,
 };
 use brain_metadata::{
     select_active_space,
+    tables::memory::{flags as memory_flags, MemoryMetadata, MEMORIES_TABLE},
     tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE},
     ActiveSpaceProvision, ActiveSpaceSelectionError, GenerationKeyError, GenerationKeyScope,
-    GenerationKeySnapshot, GenerationKeyState, GenerationRootKeys, MetadataDb,
+    GenerationKeySnapshot, GenerationKeyState, GenerationRootKeys, MemoryPayloadError, MetadataDb,
     PublishedSpaceRecords, RecordsEvidence, ReservePlacement, SelectedActiveSpace, SpacePlacement,
     SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
-    SpaceRegistrationError, StagedSpaceRegistration,
+    SpaceRegistrationError, StagedSpaceRegistration, SubjectDataKeys, SubjectId,
 };
 use brain_planner::executor::{
     FailedSpaceOpenCleanup, ResidentSpaceAdmission, ResidentSpaceClose, ResidentSpaceDirectory,
@@ -36,6 +37,10 @@ use brain_storage::{
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use tempfile::TempDir;
 use uuid::Uuid;
+
+use brain_metadata::entity::keys::KeystoreEntityKeys;
+use brain_metadata::memory_frames::{append_memory_frame_at, read_generation_memory_frame};
+use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
 
 const LOCAL_NAMESPACE: u32 = 7;
 const CACHE: usize = 1024 * 1024;
@@ -295,7 +300,7 @@ impl Fixture {
                 *published.paths.identity().space().0.as_bytes(),
             );
             let receipts: TableDefinition<&[u8; 16], &[u8]> =
-                TableDefinition::new("__space_create_receipts_v1");
+                TableDefinition::new("__space_create_receipts");
             match fault {
                 0 => {
                     txn.open_table(receipts).unwrap().remove(&[77; 16]).unwrap();
@@ -340,7 +345,7 @@ impl Fixture {
 
     fn fault_active(&self, published: &Published, fault: u8) {
         let placements: TableDefinition<&[u8; 32], &[u8]> =
-            TableDefinition::new("space_placements_v1");
+            TableDefinition::new("space_placements");
         let identity = published.paths.identity();
         let mut key = [0; 32];
         key[..16].copy_from_slice(identity.namespace().as_bytes());
@@ -457,6 +462,690 @@ fn close_directory(directory: &mut ResidentSpaceDirectory, identity: SpaceIdenti
         directory.poll_close(identity).unwrap(),
         ResidentSpaceClose::Closed(_)
     ));
+}
+
+fn resident_memory_row(published: &Published, id: MemoryId, marker: u8) -> MemoryMetadata {
+    MemoryMetadata::new_active(
+        id,
+        NamespaceId::from(LOCAL_NAMESPACE),
+        published.paths.identity().space(),
+        SessionId::DEFAULT,
+        id.slot(),
+        id.version(),
+        None,
+        TrustTier::Observed,
+        MemoryKind::Episodic,
+        [marker; 16],
+        0.5,
+        u32::from(marker),
+        1000 + u64::from(marker),
+    )
+}
+
+fn populate_resident_memories(
+    fixture: &Fixture,
+    published: &Published,
+    rows: &[(MemoryId, MemoryMetadata)],
+) {
+    let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    {
+        let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
+        for (id, row) in rows {
+            table.insert(id.to_be_bytes(), row).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    drop(db);
+}
+
+fn generation_payload_keys(
+    fixture: &Fixture,
+    published: &Published,
+    name: &str,
+    space_payload: bool,
+    subject: Option<SubjectId>,
+) -> KeystoreEntityKeys<Arc<MemoryReplica>> {
+    let store = Keystore::open(
+        &fixture.root.path().join(name),
+        Arc::new(MemoryReplica::new()),
+        fixture.signer.verifier(),
+    )
+    .unwrap();
+    let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+    let scope = GenerationKeyScope::new(published.paths.identity()).unwrap();
+    let keys = KeystoreEntityKeys::new(
+        store,
+        ring,
+        scope.names().namespace(),
+        scope.names().space(),
+    );
+    keys.mint_space_key().unwrap();
+    if space_payload {
+        keys.mint_space_payload_key().unwrap();
+    }
+    if let Some(subject) = subject {
+        keys.mint_subject(subject).unwrap();
+    }
+    keys
+}
+
+fn put_generation_content(
+    fixture: &Fixture,
+    published: &Published,
+    keys: &dyn SubjectDataKeys,
+    id: MemoryId,
+    subject: Option<SubjectId>,
+    text: Option<&str>,
+    vector: Option<[f32; brain_core::VECTOR_DIM]>,
+) {
+    let (db, pin) = fixture.pin(published).open_clean_pinned(cache()).unwrap();
+    let scope = brain_metadata::RowScope::new(
+        NamespaceId::from(LOCAL_NAMESPACE),
+        published.paths.identity().space(),
+    );
+    let mut row = resident_memory_row(published, id, 20);
+    row.text_size = text.map_or(0, |value| u32::try_from(value.len()).unwrap());
+    row.subject_bytes = subject.map(|value| value.to_bytes());
+    let txn = db.write_txn().unwrap();
+    txn.open_table(MEMORIES_TABLE)
+        .unwrap()
+        .insert(id.to_be_bytes(), &row)
+        .unwrap();
+    if let Some(text) = text {
+        let keying = MemoryKeying::of_row(scope, &row).unwrap();
+        put_text_keyed(&txn, Some(keys), &keying, id, text.as_bytes()).unwrap();
+    }
+    if let Some(vector) = vector {
+        append_memory_frame_at(
+            &txn,
+            &pin.generation().frame_paths().unwrap(),
+            scope,
+            keys,
+            id,
+            &vector,
+        )
+        .unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+    drop(pin);
+}
+
+#[test]
+fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
+    use brain_planner::executor::SpaceMemoryQuery;
+
+    let fixture = Fixture::new();
+    for (number, rows, text_size, resource) in [
+        (2, 4097, 0, "row"),
+        (4, 1, 8 * 1024 * 1024 + 1, "text byte"),
+    ] {
+        let published = fixture.publish(number);
+        let (db, pin) = fixture.pin(&published).open_clean_pinned(cache()).unwrap();
+        let txn = db.write_txn().unwrap();
+        {
+            let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
+            for slot in 1..=rows {
+                let id = MemoryId::pack(LOCAL_NAMESPACE, slot, 1);
+                let mut row = resident_memory_row(&published, id, 20);
+                row.text_size = text_size;
+                table.insert(id.to_be_bytes(), &row).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        drop(db);
+        drop(pin);
+
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(published.paths.identity()).unwrap();
+        let query = SpaceMemoryQuery::new("known term", None, NonZeroUsize::MIN, 0.0, false);
+        let result = operation.search_memories(
+            query,
+            |_| true,
+            |_| -> Result<brain_metadata::InMemoryEntityKeys, _> {
+                panic!("over-budget rows must never ask for payload keys")
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(ResidentSpaceRecordsError::SearchBudget { resource: actual, .. }) if actual == resource
+        ));
+    }
+}
+
+#[test]
+fn counted_generation_content_returns_independent_text_and_vectors_with_owned_lifetime() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let space_id = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let subject_id = MemoryId::pack(LOCAL_NAMESPACE, 2, 1);
+    let subject = SubjectId::from_bytes([9; 16]);
+    let first_keys =
+        generation_payload_keys(&fixture, &first, "first-payload-keys", true, Some(subject));
+    let sibling_keys = generation_payload_keys(
+        &fixture,
+        &sibling,
+        "sibling-payload-keys",
+        true,
+        Some(subject),
+    );
+    put_generation_content(
+        &fixture,
+        &first,
+        &first_keys,
+        space_id,
+        None,
+        Some("first text"),
+        Some([0.25; brain_core::VECTOR_DIM]),
+    );
+    put_generation_content(
+        &fixture,
+        &first,
+        &first_keys,
+        subject_id,
+        Some(subject),
+        Some("first subject text"),
+        Some([0.5; brain_core::VECTOR_DIM]),
+    );
+    put_generation_content(
+        &fixture,
+        &sibling,
+        &sibling_keys,
+        space_id,
+        None,
+        Some("sibling text"),
+        Some([0.75; brain_core::VECTOR_DIM]),
+    );
+    put_generation_content(
+        &fixture,
+        &sibling,
+        &sibling_keys,
+        subject_id,
+        Some(subject),
+        Some("sibling subject text"),
+        Some([1.0; brain_core::VECTOR_DIM]),
+    );
+    let resident = fixture.open(&first);
+    let bystander = fixture.open(&sibling);
+    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    let first_content = operation
+        .memory_content_get(space_id, &first_keys)
+        .unwrap()
+        .unwrap();
+    let sibling_content = sibling_use
+        .memory_content_get(space_id, &sibling_keys)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_content.0.memory_id(), sibling_content.0.memory_id());
+    assert_ne!(first_content.0.space_id(), sibling_content.0.space_id());
+    assert_eq!(first_content.1.as_deref(), Some("first text"));
+    assert_eq!(sibling_content.1.as_deref(), Some("sibling text"));
+    assert_eq!(first_content.2, Some([0.25; brain_core::VECTOR_DIM]));
+    assert_eq!(sibling_content.2, Some([0.75; brain_core::VECTOR_DIM]));
+    assert_eq!(
+        operation
+            .memory_content_get(subject_id, &first_keys)
+            .unwrap()
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("first subject text")
+    );
+    assert_eq!(
+        sibling_use
+            .memory_content_get(subject_id, &sibling_keys)
+            .unwrap()
+            .unwrap()
+            .2,
+        Some([1.0; brain_core::VECTOR_DIM])
+    );
+    assert!(matches!(
+        operation.memory_content_get(space_id, &sibling_keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::Unreadable
+        ))
+    ));
+    assert_eq!(
+        operation
+            .memory_content_get(MemoryId::pack(8, 1, 1), &first_keys)
+            .unwrap(),
+        None
+    );
+    let draining = resident.begin_close();
+    assert_eq!(draining.active(), 1);
+    let draining = match draining.try_close() {
+        Err(owner) => owner,
+        Ok(_) => panic!("content use owns file"),
+    };
+    assert_eq!(
+        operation
+            .memory_content_get(space_id, &first_keys)
+            .unwrap()
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("first text")
+    );
+    drop(operation);
+    assert!(draining.try_close().is_ok());
+    drop(sibling_use);
+    assert!(bystander.begin_close().try_close().is_ok());
+    assert_eq!(first_content.1.as_deref(), Some("first text"));
+    assert_eq!(sibling_content.2.unwrap()[0], 0.75);
+}
+
+#[test]
+fn generation_frame_read_refuses_missing_key_frame_text_and_substituted_directory() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let id = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let subject_id = MemoryId::pack(LOCAL_NAMESPACE, 2, 1);
+    let empty = MemoryId::pack(LOCAL_NAMESPACE, 3, 1);
+    let bad_text = MemoryId::pack(LOCAL_NAMESPACE, 4, 1);
+    let subject = SubjectId::from_bytes([9; 16]);
+    let keys = generation_payload_keys(&fixture, &first, "read-payload-keys", true, Some(subject));
+    let no_keys = generation_payload_keys(&fixture, &first, "empty-payload-keys", false, None);
+    let wrong_keys = generation_payload_keys(&fixture, &first, "wrong-payload-keys", true, None);
+    put_generation_content(
+        &fixture,
+        &first,
+        &keys,
+        id,
+        None,
+        None,
+        Some([0.25; brain_core::VECTOR_DIM]),
+    );
+    put_generation_content(
+        &fixture,
+        &first,
+        &keys,
+        subject_id,
+        Some(subject),
+        None,
+        Some([0.5; brain_core::VECTOR_DIM]),
+    );
+    put_generation_content(&fixture, &first, &keys, empty, None, None, None);
+    let mut bad = resident_memory_row(&first, bad_text, 10);
+    bad.text_size = 10;
+    populate_resident_memories(&fixture, &first, &[(bad_text, bad)]);
+    let (segment, frame_offset) = {
+        let db = fixture.pin(&first).open_clean(cache()).unwrap();
+        let txn = db.read_txn().unwrap();
+        let pointer = brain_metadata::memory_vector_pointer_get(&txn, id)
+            .unwrap()
+            .unwrap();
+        (pointer.segment, pointer.frame_offset)
+    };
+    let resident = fixture.open(&first);
+    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    assert!(matches!(
+        operation.memory_content_get(id, &no_keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::NoSpaceKey
+        ))
+    ));
+    assert!(matches!(
+        operation.memory_content_get(subject_id, &wrong_keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::NoSubjectKey
+        ))
+    ));
+    assert!(matches!(
+        operation.memory_content_get(id, &wrong_keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::Unreadable
+        ))
+    ));
+    let content = operation
+        .memory_content_get(empty, &no_keys)
+        .unwrap()
+        .unwrap();
+    assert!(content.1.is_none() && content.2.is_none());
+    assert!(matches!(
+        operation.memory_content_get(bad_text, &keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::Unreadable
+        ))
+    ));
+    // The standalone frame adapter also refuses a row paired with a sibling pin.
+    let sibling_pin = fixture.pin(&sibling);
+    let db = sibling_pin.open_clean(cache()).unwrap();
+    let txn = db.read_txn().unwrap();
+    let row = operation.memory_get(id).unwrap().unwrap();
+    let sibling_pin = fixture.pin(&sibling);
+    assert_eq!(
+        read_generation_memory_frame(
+            sibling_pin.generation(),
+            &txn,
+            NamespaceId::from(LOCAL_NAMESPACE),
+            &row,
+            &keys
+        ),
+        Err(MemoryPayloadError::NoRow)
+    );
+    drop(txn);
+    drop(db);
+    drop(sibling_pin);
+    let segment_path = brain_storage::layout::SpacePaths {
+        root: first.paths.root().to_path_buf(),
+    }
+    .vector_segment(segment);
+    let retained = fixture.root.path().join("retained-segment");
+    fs::rename(&segment_path, &retained).unwrap();
+    assert!(matches!(
+        operation.memory_content_get(id, &keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::AbsentVectorSegment { .. }
+        ))
+    ));
+    fs::rename(&retained, &segment_path).unwrap();
+    let original = fs::read(&segment_path).unwrap();
+    let mut bytes = original.clone();
+    let sealed_start = usize::try_from(frame_offset).unwrap()
+        + brain_storage::frames::FRAME_NONCE_BYTES
+        + brain_storage::frames::FRAME_LEN_BYTES;
+    bytes[sealed_start] ^= 1;
+    fs::write(&segment_path, &bytes).unwrap();
+    assert!(matches!(
+        operation.memory_content_get(id, &keys),
+        Err(ResidentSpaceRecordsError::Payload(
+            MemoryPayloadError::Unreadable
+        ))
+    ));
+    fs::write(&segment_path, original).unwrap();
+    assert_eq!(
+        operation.memory_content_get(id, &keys).unwrap().unwrap().2,
+        Some([0.25; brain_core::VECTOR_DIM])
+    );
+    let retained_vectors = fixture.root.path().join("retained-vectors");
+    fs::rename(first.paths.vectors(), &retained_vectors).unwrap();
+    std::os::unix::fs::symlink(sibling.paths.vectors(), first.paths.vectors()).unwrap();
+    assert!(operation.memory_content_get(id, &keys).is_err());
+    drop(operation);
+    assert!(resident.begin_close().try_close().is_ok());
+}
+
+#[test]
+fn generation_frame_paths_remain_at_the_held_root_after_pathname_substitution() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let id = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let keys = generation_payload_keys(&fixture, &first, "held-path-keys", true, None);
+    put_generation_content(
+        &fixture,
+        &first,
+        &keys,
+        id,
+        None,
+        Some("held first text"),
+        Some([0.25; brain_core::VECTOR_DIM]),
+    );
+    let resident = fixture.open(&first);
+    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    let retained = fixture.root.path().join("retained-generation");
+    fs::rename(first.paths.root(), &retained).unwrap();
+    std::os::unix::fs::symlink(sibling.paths.root(), first.paths.root()).unwrap();
+    let before = fs::read(sibling.paths.records()).unwrap();
+    let content = operation.memory_content_get(id, &keys).unwrap().unwrap();
+    assert_eq!(content.1.as_deref(), Some("held first text"));
+    assert_eq!(content.2, Some([0.25; brain_core::VECTOR_DIM]));
+    assert_eq!(fs::read(sibling.paths.records()).unwrap(), before);
+    assert!(brain_storage::PinnedSpaceGeneration::open_published(
+        &first.paths,
+        brain_storage::GenerationFileIdentity::new(1, 1).unwrap()
+    )
+    .is_err());
+    drop(operation);
+    assert!(resident.begin_close().try_close().is_ok());
+}
+
+#[test]
+fn counted_memory_reads_keep_identical_sibling_ids_separate_and_hydrate_in_input_order() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let live = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let other = MemoryId::pack(LOCAL_NAMESPACE, 2, 1);
+    let tombstone = MemoryId::pack(LOCAL_NAMESPACE, 3, 1);
+    let missing = MemoryId::pack(LOCAL_NAMESPACE, 4, 1);
+    let foreign = MemoryId::pack(8, 1, 1);
+    let mut expected = Vec::new();
+    for (published, marker) in [(&first, 20), (&sibling, 40)] {
+        let first_row = resident_memory_row(published, live, marker);
+        let second_row = resident_memory_row(published, other, marker + 1);
+        let mut tombstone_row = resident_memory_row(published, tombstone, marker + 2);
+        tombstone_row.set_flag(memory_flags::ACTIVE, false);
+        tombstone_row.tombstoned_at_unix_nanos = Some(1999);
+        // Reading this foreign key would encounter a mismatched stored ID.
+        // Namespace exclusion must happen before looking up that ID.
+        let foreign_row = resident_memory_row(published, live, marker + 3);
+        populate_resident_memories(
+            &fixture,
+            published,
+            &[
+                (live, first_row.clone()),
+                (other, second_row.clone()),
+                (tombstone, tombstone_row),
+                (foreign, foreign_row),
+            ],
+        );
+        expected.push((first_row, second_row));
+    }
+    let resident = fixture.open(&first);
+    let bystander = fixture.open(&sibling);
+    let first_use = resident.try_acquire(first.paths.identity()).unwrap();
+    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    let before = (
+        fs::read(first.paths.records()).unwrap(),
+        fs::read(sibling.paths.records()).unwrap(),
+    );
+    let candidates = [other, missing, live, tombstone, foreign, live];
+    let budget = NonZeroUsize::new(candidates.len()).unwrap();
+    let first_rows = first_use.memory_hydrate(&candidates, budget).unwrap();
+    let sibling_rows = sibling_use.memory_hydrate(&candidates, budget).unwrap();
+    for (operation, rows, own) in [
+        (&first_use, &first_rows, &expected[0]),
+        (&sibling_use, &sibling_rows, &expected[1]),
+    ] {
+        assert_eq!(
+            rows,
+            &vec![
+                Some(own.1.clone()),
+                None,
+                Some(own.0.clone()),
+                None,
+                None,
+                Some(own.0.clone())
+            ]
+        );
+        assert_eq!(operation.memory_get(live).unwrap(), Some(own.0.clone()));
+        for absent in [missing, tombstone, foreign] {
+            assert_eq!(operation.memory_get(absent).unwrap(), None);
+        }
+        assert_eq!(
+            operation
+                .memory_hydrate(&[], NonZeroUsize::new(1).unwrap())
+                .unwrap(),
+            Vec::new()
+        );
+    }
+    assert_eq!(
+        first_rows[2].as_ref().unwrap().memory_id(),
+        sibling_rows[2].as_ref().unwrap().memory_id()
+    );
+    assert_ne!(
+        first_rows[2].as_ref().unwrap().space_id(),
+        sibling_rows[2].as_ref().unwrap().space_id()
+    );
+    assert_eq!(first_rows[2].as_ref().unwrap().text_size, 20);
+    assert_eq!(sibling_rows[2].as_ref().unwrap().text_size, 40);
+    assert_eq!(
+        (
+            fs::read(first.paths.records()).unwrap(),
+            fs::read(sibling.paths.records()).unwrap()
+        ),
+        before
+    );
+    drop(first_use);
+    drop(sibling_use);
+    assert!(resident.begin_close().try_close().is_ok());
+    assert!(bystander.begin_close().try_close().is_ok());
+    assert_eq!(first_rows[0].as_ref().unwrap().text_size, 21); // fully owned after engine close
+    assert_eq!(sibling_rows[0].as_ref().unwrap().text_size, 41);
+}
+
+#[test]
+fn counted_memory_key_and_owner_faults_are_typed_and_budget_precedes_bad_rows() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let live = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let wrong_space = MemoryId::pack(LOCAL_NAMESPACE, 7, 1);
+    let wrong_key = MemoryId::pack(LOCAL_NAMESPACE, 8, 1);
+    let wrong_namespace = MemoryId::pack(LOCAL_NAMESPACE, 9, 1);
+    let dead_wrong_owner = MemoryId::pack(LOCAL_NAMESPACE, 10, 1);
+    let mut wrong_space_row = resident_memory_row(&first, wrong_space, 27);
+    wrong_space_row.space_id_bytes = *sibling.paths.identity().space().0.as_bytes();
+    let wrong_key_row = resident_memory_row(&first, MemoryId::pack(LOCAL_NAMESPACE, 88, 1), 28);
+    let mut wrong_namespace_row = resident_memory_row(&first, wrong_namespace, 29);
+    wrong_namespace_row.namespace_id = 8;
+    let mut dead_row = resident_memory_row(&first, dead_wrong_owner, 30);
+    dead_row.space_id_bytes = *sibling.paths.identity().space().0.as_bytes();
+    dead_row.set_flag(memory_flags::ACTIVE, false);
+    populate_resident_memories(
+        &fixture,
+        &first,
+        &[
+            (live, resident_memory_row(&first, live, 20)),
+            (wrong_space, wrong_space_row),
+            (wrong_key, wrong_key_row),
+            (wrong_namespace, wrong_namespace_row),
+            (dead_wrong_owner, dead_row),
+        ],
+    );
+    let faults = [wrong_space, wrong_key, wrong_namespace, dead_wrong_owner];
+    let sibling_rows: Vec<_> = faults
+        .iter()
+        .map(|id| (*id, resident_memory_row(&sibling, *id, 40)))
+        .collect();
+    populate_resident_memories(&fixture, &sibling, &sibling_rows);
+    let resident = fixture.open(&first);
+    let bystander = fixture.open(&sibling);
+    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    let before = (
+        fs::read(first.paths.records()).unwrap(),
+        fs::read(sibling.paths.records()).unwrap(),
+    );
+    for id in faults {
+        let single = operation.memory_get(id);
+        let batch = operation.memory_hydrate(&[id], NonZeroUsize::new(1).unwrap());
+        if id == wrong_key {
+            assert!(matches!(
+                single,
+                Err(ResidentSpaceRecordsError::MemoryKeyMismatch)
+            ));
+            assert!(matches!(
+                batch,
+                Err(ResidentSpaceRecordsError::MemoryKeyMismatch)
+            ));
+        } else {
+            assert!(matches!(
+                single,
+                Err(ResidentSpaceRecordsError::MemoryOwnerMismatch)
+            ));
+            assert!(matches!(
+                batch,
+                Err(ResidentSpaceRecordsError::MemoryOwnerMismatch)
+            ));
+        }
+        assert!(
+            matches!(operation.memory_hydrate(&[id, live], NonZeroUsize::new(1).unwrap()),
+            Err(ResidentSpaceRecordsError::MemoryBatchLimit { requested: 2, budget }) if budget.get() == 1)
+        );
+        assert_eq!(
+            sibling_use.memory_get(id).unwrap(),
+            Some(resident_memory_row(&sibling, id, 40))
+        );
+    }
+    assert!(matches!(
+        operation.memory_hydrate(&[live, wrong_space], NonZeroUsize::new(2).unwrap()),
+        Err(ResidentSpaceRecordsError::MemoryOwnerMismatch)
+    ));
+    assert_eq!(
+        (
+            fs::read(first.paths.records()).unwrap(),
+            fs::read(sibling.paths.records()).unwrap()
+        ),
+        before
+    );
+    drop(operation);
+    drop(sibling_use);
+    assert!(resident.begin_close().try_close().is_ok());
+    assert!(bystander.begin_close().try_close().is_ok());
+}
+
+#[test]
+fn foreign_memory_ids_skip_missing_table_and_failed_reads_keep_the_counted_owner() {
+    let fixture = Fixture::new();
+    let first = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let local = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let foreign = [MemoryId::pack(8, 1, 1), MemoryId::pack(9, 1, 1)];
+    populate_resident_memories(
+        &fixture,
+        &sibling,
+        &[(local, resident_memory_row(&sibling, local, 40))],
+    );
+    let db = fixture.pin(&first).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    assert!(txn.delete_table(MEMORIES_TABLE).unwrap());
+    txn.commit().unwrap();
+    drop(db);
+    let resident = fixture.open(&first);
+    let bystander = fixture.open(&sibling);
+    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    for id in foreign {
+        assert_eq!(operation.memory_get(id).unwrap(), None);
+    }
+    assert_eq!(
+        operation
+            .memory_hydrate(&foreign, NonZeroUsize::new(2).unwrap())
+            .unwrap(),
+        vec![None, None]
+    );
+    assert!(matches!(
+        operation.memory_get(local),
+        Err(ResidentSpaceRecordsError::MemoryTable(
+            redb::TableError::TableDoesNotExist(_)
+        ))
+    ));
+    assert!(matches!(
+        operation.memory_hydrate(&[local, foreign[0]], NonZeroUsize::new(1).unwrap()),
+        Err(ResidentSpaceRecordsError::MemoryBatchLimit { requested: 2, .. })
+    ));
+    let draining = resident.begin_close();
+    assert_eq!(draining.active(), 1);
+    let draining = match draining.try_close() {
+        Err(owner) => owner,
+        Ok(_) => panic!("read permit still owns file"),
+    };
+    assert!(fixture.pin(&first).open_clean(cache()).is_err());
+    assert_eq!(operation.memory_get(foreign[0]).unwrap(), None);
+    assert_eq!(
+        sibling_use.memory_get(local).unwrap(),
+        Some(resident_memory_row(&sibling, local, 40))
+    );
+    drop(operation);
+    assert!(draining.try_close().is_ok());
+    drop(sibling_use);
+    assert!(bystander.begin_close().try_close().is_ok());
 }
 
 fn queued_create(
@@ -1390,7 +2079,7 @@ fn native_create_owner_pin_and_clean_open_failures_release_only_failed_open_cred
         let reader = redb::Database::builder().open_read_only(&observed).unwrap();
         let txn = reader.begin_read().unwrap();
         let receipts: TableDefinition<&[u8; 16], &[u8]> =
-            TableDefinition::new("__space_create_receipts_v1");
+            TableDefinition::new("__space_create_receipts");
         let table = txn.open_table(receipts).unwrap();
         let receipt = table.get(&[77; 16]).unwrap().unwrap();
         assert_eq!(receipt.value().len(), 106);
@@ -1448,7 +2137,7 @@ fn publication_disposition_requires_full_exact_current_active_receipt_intent() {
         assert_eq!(active.placement().intent().identity(), receipt.identity());
         receipt
     };
-    let placements: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("space_placements_v1");
+    let placements: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("space_placements");
     let mut key = [0; 32];
     key[..16].copy_from_slice(namespace.uuid().as_bytes());
     key[16..].copy_from_slice(receipt.identity().space().0.as_bytes());
