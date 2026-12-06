@@ -32,7 +32,8 @@ pub use resident_space_directory::{
     ResidentSpaceDirectory, ResidentSpaceDirectoryError,
 };
 pub use resident_space_records::{
-    ClosedSpaceRecords, DrainingSpaceRecords, RecordsFrontier, RecordsPhaseSnapshot,
+    ClosedSpaceRecords, DrainingSpaceRecords, ExactRecallInputs, ExactRecallMetrics,
+    ExactRecallOutput, RecallLaneMetrics, RecordsFrontier, RecordsPhaseSnapshot,
     ResidentMemoryLifecycle, ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse,
     SpaceMemoryQuery,
 };

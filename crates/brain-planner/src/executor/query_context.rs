@@ -42,6 +42,10 @@ pub enum QueryInterrupted {
 pub enum QueryExecutionError {
     #[error("resident generation does not match the authorized query scope")]
     ScopeMismatch,
+    #[error("physical plan does not match exact recall inputs")]
+    InvalidRecallPlan,
+    #[error(transparent)]
+    Budget(#[from] crate::query::QueryBudgetError),
     #[error("records frontier changed between query phases")]
     StaleSnapshot {
         expected: RecordsFrontier,

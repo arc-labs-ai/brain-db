@@ -5,6 +5,12 @@
 mod search;
 pub use search::SpaceMemoryQuery;
 
+#[path = "resident_exact_recall.rs"]
+mod exact_recall;
+pub use exact_recall::{
+    ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, RecallLaneMetrics,
+};
+
 #[cfg(test)]
 #[path = "resident_space_records_tests.rs"]
 mod tests;
@@ -97,6 +103,8 @@ pub enum ResidentSpaceRecordsError {
     MemoryKeyMismatch,
     #[error("memory row owner differs from the resident generation scope")]
     MemoryOwnerMismatch,
+    #[error("ranked memory is missing from the resident snapshot")]
+    RankedMemoryMissing,
     #[error("memory metadata table: {0}")]
     MemoryTable(#[from] redb::TableError),
     #[error("memory metadata storage: {0}")]

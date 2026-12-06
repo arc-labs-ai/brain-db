@@ -15,6 +15,8 @@ use super::*;
 #[path = "resident_space_postings.rs"]
 mod postings;
 
+pub use postings::{LexicalCounters, LexicalTraversal};
+
 const MAX_SCAN_ROWS: u64 = 4096;
 const MAX_SCAN_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RETURNED_EDGES: u64 = 4096;
@@ -53,6 +55,20 @@ pub struct ResidentMemoryHit {
 }
 
 impl ResidentMemoryHit {
+    pub fn new(
+        row: MemoryMetadata,
+        text: String,
+        ranking: FusedItem,
+        edges: Option<MemoryEdgePage>,
+    ) -> Self {
+        Self {
+            row,
+            text,
+            ranking,
+            edges,
+        }
+    }
+
     pub fn into_parts(self) -> (MemoryMetadata, String, FusedItem, Option<MemoryEdgePage>) {
         (self.row, self.text, self.ranking, self.edges)
     }
@@ -241,12 +257,7 @@ impl ResidentSpaceUse {
             } else {
                 None
             };
-            results.push(ResidentMemoryHit {
-                row,
-                text,
-                ranking,
-                edges,
-            });
+            results.push(ResidentMemoryHit::new(row, text, ranking, edges));
         }
         let trace = trace.zip(started).map(|(mut trace, started)| {
             trace.elapsed = started.elapsed();
@@ -254,7 +265,7 @@ impl ResidentSpaceUse {
         });
         Ok((results, trace))
     }
-    fn check_search_row(
+    pub fn check_search_row(
         &self,
         id: MemoryId,
         row: &MemoryMetadata,
@@ -272,7 +283,7 @@ impl ResidentSpaceUse {
     }
 }
 
-fn ranked(id: MemoryId, score: f32) -> RankedItem {
+pub fn ranked(id: MemoryId, score: f32) -> RankedItem {
     RankedItem {
         id: RankedItemId::Memory(id),
         rank: 0,
@@ -281,7 +292,7 @@ fn ranked(id: MemoryId, score: f32) -> RankedItem {
     }
 }
 
-fn order_lane(items: &mut [RankedItem]) {
+pub fn order_lane(items: &mut [RankedItem]) {
     items.sort_unstable_by(|left, right| {
         right
             .score
