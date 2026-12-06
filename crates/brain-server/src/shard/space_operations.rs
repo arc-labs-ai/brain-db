@@ -1,6 +1,7 @@
 //! Shard-owned blocking access to an authenticated space generation.
 
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::ops::Bound;
 #[cfg(feature = "wal-crash-test-hooks")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,8 +29,8 @@ use brain_planner::executor::{ResidentSpaceRecords, ResidentSpaceRecordsError, R
 use brain_protocol::envelope::response::{TxnAbortResponse, TxnCommitResponse};
 use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
 use brain_protocol::{
-    EncodeRequest, EncodeResponse, MemoryInspectRequest, MemoryInspectResponse, SpaceCreateRequest,
-    SpaceCreateResponse, WaitMode,
+    EncodeRequest, EncodeResponse, MemoryInspectRequest, MemoryInspectResponse,
+    QueryExplainRequest, QueryExplainResponse, SpaceCreateRequest, SpaceCreateResponse, WaitMode,
 };
 use brain_protocol::{TxnBeginRequest, TxnBeginResponse};
 use brain_storage::wal::{
@@ -1269,6 +1270,68 @@ impl SpaceOperations {
             .await;
     }
 
+    pub async fn explain(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: QueryExplainRequest,
+        deadline_at: std::time::Instant,
+    ) -> Result<QueryExplainResponse, OpError> {
+        caller.require(brain_metadata::api_keys::bits::RECALL, "QUERY_EXPLAIN")?;
+        require_scope(&caller)?;
+        let cancellation = RecallCancellation::new();
+        let deadline =
+            brain_planner::executor::QueryDeadline::new(deadline_at, cancellation.token());
+        deadline.check().map_err(OpError::RecallInterrupted)?;
+        let span = tracing::Span::current();
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    deadline.check().map_err(OpError::RecallInterrupted)?;
+                    let namespace = self.resolve_authenticated_namespace(&caller)?;
+                    let identity = self.plan_scope(namespace, caller.space_id)?;
+                    deadline.check().map_err(OpError::RecallInterrupted)?;
+                    let result = brain_ops::handlers::query::handle_query_explain(
+                        request,
+                        identity,
+                        deadline_at,
+                    );
+                    deadline.check().map_err(OpError::RecallInterrupted)?;
+                    result
+                })
+            })
+            .await
+    }
+
+    fn plan_scope(&self, namespace: NamespaceId, space: SpaceId) -> Result<SpaceIdentity, OpError> {
+        let catalog = self.stores.catalog();
+        let paths = catalog
+            .lookup(namespace)
+            .ok_or_else(|| unavailable("namespace address is unavailable"))?;
+        let (_, control, _) = self
+            .stores
+            .next_open_namespace(Bound::Included(namespace), namespace)
+            .ok_or_else(|| unavailable("namespace control store is unavailable"))?;
+        if paths.metadata_db() != control.path() {
+            return Err(unavailable(
+                brain_metadata::ActiveSpaceSelectionError::ControlLocatorMismatch,
+            ));
+        }
+        let placements = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+            .map_err(unavailable)?;
+        let placement = placements
+            .lookup(space)
+            .map_err(unavailable)?
+            .ok_or_else(|| {
+                unavailable(brain_metadata::ActiveSpaceSelectionError::MissingPlacement)
+            })?;
+        if !matches!(placement.state(), PlacementState::Active(_)) {
+            return Err(unavailable(
+                brain_metadata::ActiveSpaceSelectionError::PendingPlacement,
+            ));
+        }
+        Ok(placement.intent().identity())
+    }
+
     pub async fn recall(
         self: Arc<Self>,
         caller: RequestCaller,
@@ -1540,6 +1603,13 @@ impl SpaceOperations {
             ResidentState::Faulted(_) | ResidentState::RepairFaulted => return Err(owner_faulted()),
             ResidentState::Empty | ResidentState::Ready(_) => {}
         }
+        self.resolve_authenticated_namespace(caller)
+    }
+
+    fn resolve_authenticated_namespace(
+        &self,
+        caller: &RequestCaller,
+    ) -> Result<NamespaceId, OpError> {
         let txn = self.stores.shared().read_txn().map_err(unavailable)?;
         brain_metadata::namespace::namespace_lookup_by_name(&txn, &caller.namespace)
             .map_err(unavailable)?

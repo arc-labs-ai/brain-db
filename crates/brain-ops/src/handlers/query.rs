@@ -6,16 +6,7 @@
 //! - `QueryTrace`    (0x0162 / 0x01E2) — plan + execute; return rendered
 //!   plan-with-execution text.
 //!
-//! Each handler does three things:
-//!
-//! 1. Translate the embedded wire query into the planner's
-//!    `brain_planner::retrieval::router::QueryRequest`.
-//! 2. Call `plan(&req)` and (for TRACE) `execute(...)`.
-//! 3. Render the plan / trace text back onto a wire response.
-//!
-//! The handler reuses the per-shard retriever slots already
-//! installed on [`OpsContext`] (semantic / lexical / graph) and
-//! the shared `MetadataDb`.
+//! EXPLAIN accepts an authorized generation. TRACE uses the shard retrievers.
 
 use brain_core::StatementKind;
 use brain_core::{EntityId, PredicateId};
@@ -24,7 +15,7 @@ use brain_metadata::schema::predicate::predicate_lookup_by_qname;
 use brain_metadata::schema::store::schema_active;
 use brain_metadata::DeclScope;
 use brain_planner::retrieval::executor::{execute, ExecutionError, RetrievalExecutorContext};
-use brain_planner::retrieval::explain::{render_plan, render_trace};
+use brain_planner::retrieval::explain::render_trace;
 use brain_planner::retrieval::filters::FilterError;
 use brain_planner::retrieval::planner::{plan, PlanError};
 use brain_planner::retrieval::router::{
@@ -33,7 +24,8 @@ use brain_planner::retrieval::router::{
 };
 use brain_protocol::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest as WireQueryRequest,
-    QueryTraceRequest, QueryTraceResponse, RetrieverSelectionWire, RetrieverWire, TimeRangeWire,
+    QueryTraceRequest, QueryTraceResponse, RecallRequest, RetrieverSelectionWire, RetrieverWire,
+    TimeRangeWire,
 };
 
 use crate::context::OpsContext;
@@ -78,25 +70,60 @@ enum PredicateResolution {
     EmptyResultSet,
 }
 
-/// EXPLAIN — plan only, return rendered plan text.
-pub async fn handle_query_explain(
+/// Lower the exact passage plan for the authorized generation.
+pub fn handle_query_explain(
     req: QueryExplainRequest,
-    ctx: &OpsContext,
+    identity: brain_storage::SpaceIdentity,
+    deadline: std::time::Instant,
 ) -> Result<QueryExplainResponse, OpError> {
-    validate_text_length(&req.query.text)?;
-    let predicate_ids = match resolve_predicate_filter(&req.query.predicate_filter, ctx)? {
-        PredicateResolution::Ok(v) => v,
-        // For EXPLAIN we still want to produce a plan even when the
-        // filter would zero out — explain the plan the planner would
-        // build with no predicate constraint applied.
-        PredicateResolution::EmptyResultSet => Vec::new(),
+    let query = req.query;
+    if let RetrieverSelectionWire::Explicit(lanes) = &query.retrievers {
+        if lanes.len() > MAX_EXPLICIT_RETRIEVERS {
+            return Err(OpError::InvalidRequest(format!(
+                "explicit retriever list exceeds {MAX_EXPLICIT_RETRIEVERS} entries",
+            )));
+        }
+        return Err(OpError::InvalidRequest(
+            "QUERY_EXPLAIN requires Auto retriever selection".into(),
+        ));
+    }
+    if !query.kind_filter.is_empty()
+        || !query.predicate_filter.is_empty()
+        || query.time_filter.is_some()
+        || query.as_of_record_time_unix_nanos.is_some()
+        || query.confidence_min.is_some()
+        || query.include_tombstoned
+        || query.include_superseded
+        || query.fusion_config.is_some()
+    {
+        return Err(OpError::InvalidRequest(
+            "QUERY_EXPLAIN requires exact passage options without statement filters or fusion overrides"
+                .into(),
+        ));
+    }
+    let recall = RecallRequest {
+        cue_text: query.text,
+        subject_name: String::new(),
+        max_results: query.limit,
+        confidence_threshold: 0.0,
+        session_filter: query.session_filter.filter(|sessions| !sessions.is_empty()),
+        age_bound_unix_nanos: None,
+        as_of_record_time_unix_nanos: None,
+        kind_filter: None,
+        salience_floor: 0.0,
+        include_edges: false,
+        include_graph: query.entity_anchor.is_some(),
+        include_text: true,
+        request_id: Some(query.request_id),
+        txn_id: None,
+        trace: false,
+        act_as: None,
+        scope: Default::default(),
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
-    let planner_req = wire_to_planner_request(req.query, predicate_ids, ctx)?;
-    let qp = plan(&planner_req).map_err(map_plan_error)?;
-    Ok(QueryExplainResponse {
-        plan_text: render_plan(&qp, &planner_req),
-        estimated_cost_ms: qp.estimated_cost_ms,
-    })
+    crate::handlers::recall::explain_resident_recall(recall, identity, deadline)
 }
 
 /// TRACE — plan + execute, return rendered plan-with-execution text.

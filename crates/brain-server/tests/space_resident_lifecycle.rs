@@ -1434,6 +1434,192 @@ fn assert_records_refusal(
     }
 }
 
+struct RecallObservationEmbedder;
+
+impl brain_embed::Dispatcher for RecallObservationEmbedder {
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            if text == "orchard fallback" {
+                return Err(brain_embed::EmbedError::ProviderTimeout {
+                    provider: "fixture",
+                });
+            }
+            Ok(recall_unit_vector())
+        })
+    }
+
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async { Ok(vec![recall_unit_vector(); texts.len()]) })
+    }
+
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+
+    fn occupies_calling_thread(&self) -> bool {
+        false
+    }
+
+    fn fingerprint(&self) -> [u8; 16] {
+        [20; 16]
+    }
+}
+
+#[test]
+fn exact_recall_analysis_preserves_results() {
+    use brain_ops::handlers::recall::ResidentRecall;
+    use brain_protocol::ops::memory::RecallRequest;
+    use brain_protocol::{Opcode, ResponseBody};
+
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let keys = recall_keys(None).unwrap();
+    for (slot, text) in [
+        (1, "orchard apple"),
+        (2, "orchard pear"),
+        (3, "orchard plum"),
+    ] {
+        put_generation_content(
+            &fixture,
+            &published,
+            &keys,
+            recall_id(slot),
+            None,
+            Some(text),
+            Some(recall_unit_vector()),
+        );
+    }
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let root = TempDir::new().unwrap();
+    let ctx = keyed_ops_context_for_tests(Arc::new(RecallObservationEmbedder), root.path()).ctx;
+    let caller = brain_ops::RequestCaller::from_scope(
+        identity.space(),
+        [0; 16],
+        [1; 16],
+        "recall-observations".into(),
+        u32::MAX,
+    );
+
+    for (cue, floor, expected_memories) in [
+        ("orchard", 0.25, 2),
+        ("orchard", 1.0, 0),
+        ("!!!", 0.25, 2),
+        ("orchard fallback", 0.25, 2),
+        ("", 0.25, 0),
+    ] {
+        let execute = |trace| {
+            let request = RecallRequest {
+                cue_text: cue.into(),
+                subject_name: String::new(),
+                max_results: 2,
+                confidence_threshold: 0.0,
+                session_filter: Some(vec![u64::from(SessionId::DEFAULT)]),
+                age_bound_unix_nanos: None,
+                as_of_record_time_unix_nanos: None,
+                kind_filter: None,
+                salience_floor: floor,
+                include_edges: false,
+                include_graph: false,
+                include_text: true,
+                request_id: None,
+                txn_id: None,
+                trace,
+                act_as: None,
+                scope: Default::default(),
+                want: None,
+                resolved_cell: None,
+                claims_cursor: Vec::new(),
+            };
+            let prepared =
+                futures_lite::future::block_on(ResidentRecall::prepare(request, &caller, &ctx))
+                    .unwrap();
+            let response = prepared
+                .execute(
+                    &operation,
+                    QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+                    recall_keys,
+                )
+                .unwrap();
+            let encoded = ResponseBody::Recall(response).encode();
+            let ResponseBody::Recall(decoded) =
+                ResponseBody::decode(Opcode::RecallResp, &encoded).unwrap()
+            else {
+                panic!("expected RECALL response");
+            };
+            decoded
+        };
+
+        let single_lane = cue == "orchard fallback";
+        let plain = execute(false);
+        let mut traced = execute(true);
+        assert!(plain.trace.is_none());
+        let trace = traced.trace.take().unwrap();
+        assert_eq!(plain, traced);
+        assert_eq!(traced.memories.len(), expected_memories);
+        for (index, hit) in traced.memories.iter().enumerate() {
+            assert_eq!(hit.memory_id, recall_id(index as u64 + 1).raw());
+            assert_eq!(hit.text, ["orchard apple", "orchard pear"][index]);
+            if single_lane {
+                assert_eq!(hit.similarity_score, 0.0);
+            } else {
+                assert!(hit.similarity_score > 0.99);
+            }
+            assert!(hit.fused_score > 0.0);
+        }
+
+        let (_, operators) = trace.retrievers[0].status_detail.split_once(" | ").unwrap();
+        let mut tokens = operators.split_ascii_whitespace();
+        assert_eq!(tokens.next(), Some("operators=v1"));
+        let observations: std::collections::HashMap<_, _> =
+            tokens.map(|token| token.split_once(':').unwrap()).collect();
+        if cue.is_empty() {
+            assert!(observations.is_empty());
+            continue;
+        }
+        let assert_measurement = |name: &str, rows, candidates, bytes| {
+            let (estimate, values) = observations[name].split_once(':').unwrap();
+            assert_eq!(estimate, "unknown");
+            let values: Vec<u64> = values
+                .split(',')
+                .map(|value| value.parse().unwrap())
+                .collect();
+            assert_eq!(values.len(), 5);
+            assert_eq!(
+                (values[0], values[1], values[3], values[4]),
+                (rows, candidates, bytes, 0)
+            );
+        };
+        let accepted = if floor == 1.0 { 0 } else { 3 };
+        let lexical = if cue == "!!!" { 0 } else { accepted };
+        if cue == "!!!" {
+            assert_measurement("lexical-access", 0, 0, 0);
+            assert_eq!(observations["lexical-filter"], "unknown:skipped");
+        } else {
+            assert_measurement("lexical-access", 3, lexical, 0);
+            assert_measurement("lexical-filter", accepted, 3, 0);
+        }
+        if single_lane {
+            assert!(!observations.contains_key("semantic-access"));
+            assert!(!observations.contains_key("semantic-filter"));
+            assert!(!observations.contains_key("fuse"));
+            assert_measurement("single-lane-rrf", accepted, lexical, 0);
+        } else {
+            assert_measurement("semantic-access", 3, accepted, 0);
+            assert_measurement("semantic-filter", accepted, 3, 0);
+            assert_measurement("fuse", accepted, accepted + lexical, 0);
+        }
+        assert_measurement("limit", expected_memories as u64, accepted, 0);
+        assert_measurement(
+            "hydrate",
+            expected_memories as u64,
+            expected_memories as u64,
+            25 * u64::from(expected_memories != 0),
+        );
+    }
+}
+
 #[test]
 fn exact_recall_trace_detail_covers_all_fused_items() {
     for unrelated_rows in [0, 128] {
@@ -1505,6 +1691,7 @@ fn assert_exact_recall_trace_detail(unrelated_rows: u64) {
         if let Some(metrics) = metrics {
             let lexical = metrics.lexical().unwrap();
             assert_eq!(lexical.predicate_rejections(), 1);
+            assert_eq!(lexical.posting_entries(), 81);
             assert_eq!(lexical.candidates().len(), 64);
             let semantic = metrics.semantic().unwrap();
             assert_eq!(semantic.predicate_rejections(), 1);
@@ -1622,9 +1809,20 @@ fn exact_recall_refuses_budget_overflows() {
             assert!(hits.is_empty());
             assert_eq!(metrics.unwrap().semantic().unwrap().rows_visited(), 4096);
         } else {
-            assert_recall_refusal(&operation, identity, semantic, no_keys, |error| {
-                assert_recall_budget(error, "row", 4096);
-            });
+            let plan = semantic.plan(identity);
+            for trace in [false, true] {
+                assert_records_refusal(
+                    operation.execute_exact_recall(
+                        &plan,
+                        QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+                        semantic.inputs(),
+                        |_| true,
+                        no_keys,
+                        trace,
+                    ),
+                    |error| assert_recall_budget(error, "row", 4096),
+                );
+            }
         }
     }
 
@@ -1653,18 +1851,25 @@ fn exact_recall_refuses_budget_overflows() {
             |_| panic!("document size must be checked before the key lookup"),
             |error| assert_recall_budget(error, "text byte", u64::from(TEXT_CAP)),
         );
-        let lookups = Cell::new(0);
-        assert_recall_refusal(
-            &operation,
-            identity,
-            semantic,
-            |owner| {
-                lookups.set(lookups.get() + 1);
-                recall_keys(owner)
-            },
-            |error| assert_recall_budget(error, "response text byte", u64::from(TEXT_CAP)),
-        );
-        assert_eq!(lookups.get(), 1);
+        let plan = semantic.plan(identity);
+        for trace in [false, true] {
+            let lookups = Cell::new(0);
+            assert_records_refusal(
+                operation.execute_exact_recall(
+                    &plan,
+                    QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+                    semantic.inputs(),
+                    |_| true,
+                    |owner| {
+                        lookups.set(lookups.get() + 1);
+                        recall_keys(owner)
+                    },
+                    trace,
+                ),
+                |error| assert_recall_budget(error, "response text byte", u64::from(TEXT_CAP)),
+            );
+            assert_eq!(lookups.get(), 1);
+        }
     }
 
     let published = fixture.publish(8);

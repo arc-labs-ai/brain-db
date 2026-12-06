@@ -1,8 +1,9 @@
 use std::fmt::{self, Write};
+use std::num::NonZeroUsize;
 
 use super::budget::Estimate;
 use super::logical::LogicalPlan;
-use super::physical::{AccessStrategy, PhysicalPlan, UnaryOperator};
+use super::physical::{AccessStrategy, ExactRecallPlan, PhysicalPlan, UnaryOperator};
 use super::scope::{QueryScope, RowPredicateSummary};
 
 impl LogicalPlan {
@@ -20,7 +21,27 @@ impl PhysicalPlan {
     #[must_use]
     pub fn explain(&self) -> String {
         let mut output = scope_header("PhysicalPlan", self.scope());
-        render_physical(&mut output, self, 1).expect("writing to a String cannot fail");
+        render_physical(&mut output, self, 1, false).expect("writing to a String cannot fail");
+        output
+    }
+}
+
+impl ExactRecallPlan {
+    /// Render the known plan and the physical outcome contingent on an embedding.
+    #[must_use]
+    pub fn explain(&self, limit: NonZeroUsize, if_embedded: Option<&Self>) -> String {
+        let mut output = scope_header("PhysicalPlan", self.scope());
+        writeln!(output, "  effective_limit={limit} cost=unknown")
+            .expect("writing to a String cannot fail");
+        match self {
+            Self::Empty(_) => output.push_str("  Empty estimate=exact(0)\n"),
+            Self::Pipeline(plan) => render_physical(&mut output, plan, 1, false)
+                .expect("writing to a String cannot fail"),
+        }
+        if let Some(Self::Pipeline(plan)) = if_embedded {
+            output.push_str("  If embedding is available choice=estimated/deferred\n");
+            render_physical(&mut output, plan, 2, true).expect("writing to a String cannot fail");
+        }
         output
     }
 }
@@ -115,7 +136,12 @@ fn render_logical(output: &mut String, plan: &LogicalPlan, level: usize) -> fmt:
     Ok(())
 }
 
-fn render_physical(output: &mut String, plan: &PhysicalPlan, level: usize) -> fmt::Result {
+fn render_physical(
+    output: &mut String,
+    plan: &PhysicalPlan,
+    level: usize,
+    embedding_deferred: bool,
+) -> fmt::Result {
     let indent = level * 2;
     write!(output, "{:indent$}", "")?;
     match plan {
@@ -133,6 +159,14 @@ fn render_physical(output: &mut String, plan: &PhysicalPlan, level: usize) -> fm
             }
         },
         PhysicalPlan::Fuse(node) => write!(output, "Fuse rrf_k={}", node.rrf_k())?,
+    }
+
+    if embedding_deferred
+        && (matches!(plan, PhysicalPlan::Fuse(_))
+            || matches!(plan, PhysicalPlan::Access(node)
+                if matches!(node.strategy(), AccessStrategy::ExactVectorScan { .. })))
+    {
+        write!(output, " choice=estimated/deferred")?;
     }
 
     let budget = plan.budget();
@@ -157,10 +191,12 @@ fn render_physical(output: &mut String, plan: &PhysicalPlan, level: usize) -> fm
 
     match plan {
         PhysicalPlan::Access(_) => {}
-        PhysicalPlan::Unary(node) => render_physical(output, node.input(), level + 1)?,
+        PhysicalPlan::Unary(node) => {
+            render_physical(output, node.input(), level + 1, embedding_deferred)?;
+        }
         PhysicalPlan::Fuse(node) => {
             for input in node.inputs() {
-                render_physical(output, input, level + 1)?;
+                render_physical(output, input, level + 1, embedding_deferred)?;
             }
         }
     }

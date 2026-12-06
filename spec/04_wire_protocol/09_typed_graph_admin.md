@@ -655,8 +655,8 @@ primary read; it returns the answer as a membership shape (Single / Many / None
 not a ranked candidate list. `QUERY_EXPLAIN` renders the planner's execution
 plan without running it; `QUERY_TRACE` executes and returns the per-retriever
 candidate breakdown for diagnosing "why did the engine rank it this way." Both
-accept the internal `QueryRequest` (retriever selection, fusion overrides,
-filters) precisely because they are diagnostic tools. Structured typed-graph
+carry `QueryRequest`. EXPLAIN supports the exact-space passage subset
+described under [QUERY_EXPLAIN](#query_explain-0x0161). Structured typed-graph
 lookup is served by the LIST ops (`STATEMENT_LIST`, `RELATION_LIST_FROM/TO`,
 `ENTITY_RESOLVE` / `ENTITY_LIST`), not a fused ranked list.
 
@@ -674,8 +674,8 @@ Cross-references:
 Responses live at `0x01E1–0x01E2`.
 
 `RECALL_REQ` (`0x0021`) runs the retrieval path by default in every deployment
-(see §"Schema-optional mode" §"RECALL routing"). The engine that
-`QUERY_EXPLAIN` / `QUERY_TRACE` introspect is the same one `RECALL` runs on.
+(see §"Schema-optional mode" §"RECALL routing"). `QUERY_EXPLAIN` uses the
+exact-space passage RECALL binding and physical lowering.
 
 ### Shared query types
 
@@ -727,12 +727,13 @@ pub struct QueryExplainRequest { pub query: QueryRequest, pub act_as: Option<Act
 pub struct QueryTraceRequest   { pub query: QueryRequest, pub act_as: Option<ActAs> }
 ```
 
-Semantics (this request is the introspection input to `QUERY_EXPLAIN` / `QUERY_TRACE`, never a client read):
+For the EXPLAIN subset and limit semantics, see [QUERY_EXPLAIN](#query_explain-0x0161).
+The following options describe QUERY_TRACE:
 
-- There is **no query DSL**. The input is the same structured filter set the read pipeline already takes — text cue plus entity / predicate / kind / time / confidence conditions — so EXPLAIN and TRACE describe the real planner rather than a parallel language.
+- There is **no query DSL**. The input is the same structured filter set the read pipeline already takes — text cue plus entity / predicate / kind / time / confidence conditions — so TRACE describes the planner through structured inputs.
 - `retrievers` is a sum type, not three booleans: `Auto` lets the planner choose the lanes, `Explicit` pins them. An empty `Explicit` list is `InvalidArgument` — disabling every lane is not a query.
 - `fusion_config` overrides the RRF constant and the per-lane weights, for isolating one lane's contribution to the ranking. `None` uses the deployment's configured fusion settings.
-- `limit` is the **final fused** cap. Per-retriever depth is derived from it by the planner; `QUERY_EXPLAIN` ignores it (no execution).
+- `limit` is the **final fused** cap. Per-retriever depth is derived from it by the planner.
 
 #### `QueryResult` — streamed per-frame item
 
@@ -790,50 +791,47 @@ A `QueryResultItem.contributing_retrievers = vec![0b011]` means semantic + lexic
 
 ### QUERY_EXPLAIN (0x0161)
 
-Returns the planner's execution plan **without running it**. Useful for debugging and cost-bounded clients.
+Returns a physical plan for exact-space passage RECALL in the effective
+caller's active space generation. The operation requires RECALL permission
+and applies the shared `act_as` rules. Planning uses authorized control
+metadata only. It makes no record, payload, key or embedding-provider calls.
 
 #### Request
 
-`QueryRequest`. `include_trace` and `top_k` are ignored.
+`QueryExplainRequest` wraps the shared `QueryRequest`. The supported passage
+options are the text cue, limit, session filter and `Auto` retriever selection.
+The cue uses RECALL validation and trimming. A zero limit selects 50 and a
+limit above 1000 is capped at 1000. An omitted or empty session list selects
+all sessions in the effective space. A nonempty list is limited to 1024
+entries. A blank cue requires a session filter.
 
 #### Response — `QueryExplainResponse`
 
 ```rust
 pub struct QueryExplainResponse {
-    pub plan: QueryPlan,
-    pub estimated_cost: PlanCost,
-    pub estimated_wall_time_ms: u32,
-    pub warnings: Vec<String>,              // planner notes, cost surprises, etc.
-}
-
-pub struct QueryPlan {
-    pub steps: Vec<QueryPlanStep>,
-}
-
-pub struct QueryPlanStep {
-    pub step_index: u32,
-    pub operation: String,                  // e.g. "SemanticRetrieve(entity_hnsw, k=40)"
-    pub input_cardinality_estimate: u32,
-    pub output_cardinality_estimate: u32,
-    pub cost: f32,                          // matched §07 cost model
-}
-
-pub struct PlanCost {
-    pub vector_search_ms: u32,
-    pub tantivy_query_ms: u32,
-    pub graph_walk_ms: u32,
-    pub fusion_ms: u32,
-    pub total_ms: u32,
+    pub plan_text: String,
+    pub estimated_cost_ms: f32,
 }
 ```
 
+`plan_text` shows the physical operators, access strategies, operator budgets,
+effective limit and estimates labelled `exact`, `estimated` or `unknown`.
+The text omits cue and memory content and secrets. For a cue, the plan shows
+the lexical fallback and marks the conditional exact-vector access and
+fusion as `estimated/deferred` pending embedding availability.
+`estimated_cost_ms` is zero as a placeholder for unknown time cost, indicated
+by `cost=unknown` in the plan text.
+
 #### Errors
 
-Same as `QUERY` minus the timeout / over-budget set (no execution happens).
+Unsupported options return typed InvalidRequest (`0x0040`). This includes
+explicit retriever selection, a fusion override, graph anchoring and
+statement-only filters or flags. Existing scope, permission and input
+validation errors apply.
 
 ### QUERY_TRACE (0x0162)
 
-Executes the plan `QUERY_EXPLAIN` would render and returns the results **plus
+Executes the diagnostic retrieval query and returns the results **plus
 per-retriever debug info**. Treats `include_trace = true` internally regardless
 of the request's setting. Operator diagnostic only — not a client read.
 

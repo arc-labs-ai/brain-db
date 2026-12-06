@@ -109,6 +109,38 @@ also counts confidence rejections. Each lane reports its full candidate count
 and samples up to 64 candidates in lane rank order, with IDs and scores and
 empty text. Semantic space reads report the measured frame and row counts.
 
+The lexical retriever's `status_detail` carries the whole plan even when the
+lexical retriever is skipped. The lane detail comes first, followed by
+` | operators=v1` and one space-separated record for each planned operator.
+An executed record has the form
+`name:estimate:rows,candidates,elapsed_us,bytes,fanout`. A planned operator
+that did not run uses `name:estimate:skipped`. An empty plan has no records.
+The estimate is the physical plan's row estimate, written as `exact(N)`,
+`estimated(N)` or `unknown`.
+
+Records appear in lexical access, lexical filter, semantic access, semantic
+filter, rank, limit and hydrate order, omitting operators absent from the plan.
+Their names are `lexical-access`, `lexical-filter`, `semantic-access`,
+`semantic-filter`, `single-lane-rrf` or `fuse`, `limit` and `hydrate`.
+Access reports inspected work and emitted candidates. Lexical access rows
+combine the source rows inspected for postings rebuild and the posting
+entries visited during lookup, also listed individually as `source_rows`
+and `posting_entries` in the lane detail when the lane runs. Filter candidates
+are predicate calls and rows are accepted calls, including repeated postings
+for the same memory. Rank, Limit and Hydrate report input candidates and
+output rows. Hydrate also reports payload bytes and returned edges in the
+fanout count.
+
+Elapsed time is in whole microseconds. A measured stage may have zero rows,
+zero candidates or an elapsed value that rounds to zero. Fused predicate time
+is measured at the callback and excluded from its access record. Rank time
+includes lane ordering and RRF. Total latency is independently measured wall
+time plus embedding, including diagnostic overhead. The carrier adds no
+timings to that total. Diagnostic integers saturate at the unsigned 64-bit
+ceiling, with the existing 32-bit structured counts saturating to their
+own width. The retriever statuses, candidate samples, and structured fields
+keep their existing meanings.
+
 The filter chain starts with the fused population. Exact-space execution
 applies no post-fusion predicates, so the six filter stages report the fused
 count and empty drop lists. Limit reports its measured survivor count and
@@ -156,16 +188,21 @@ plan and lowering failures use `Internal` (`0x0080`).
 `crates/brain-protocol/src/shared/enums.rs:534–544`,
 `../brain-edge/src/error/mod.rs:142`)
 
-The resident RECALL execution deadline is 30 seconds from the start of query
-binding, after cue preparation. The executor checks the deadline and cancellation
-cooperatively at traversal checkpoints. Expiry sends one terminal native
-ERROR frame with `QueryTimeout` (`0x0160`, `Unavailable`). Cancellation uses
-`Cancelled` (`0x0085`). Both errors end the stream with zero result hits.
-(`crates/brain-ops/src/handlers/recall.rs:229,367–392`,
-`crates/brain-planner/src/executor/resident_space_postings.rs:117–222`,
-`crates/brain-planner/src/executor/resident_exact_recall.rs:607–648`,
-`crates/brain-server/src/network/dispatch.rs:1398–1400`,
-`crates/brain-protocol/src/shared/enums.rs:544,567`)
+The shard dispatcher sets a single 30-second deadline for resident RECALL at
+dispatch, before queueing the request on the shard. Cue preparation and worker
+entry share that budget. Binding and execution receive the same expiry instant.
+(`crates/brain-server/src/shard/mod.rs:2265–2278,6381–6388`,
+`crates/brain-server/src/shard/space_operations.rs:1344–1368`,
+`crates/brain-planner/src/executor/query_context.rs:18–33`,
+`crates/brain-ops/src/handlers/recall.rs:425–455`)
+
+During execution, expiry or cancellation stops work at the next checkpoint.
+Expiry ends the stream with one terminal native ERROR frame carrying
+`QueryTimeout` (`0x0160`, `Unavailable`) and zero result hits. Cancellation
+ends the stream with `Cancelled` (`0x0085`) and zero result hits.
+(`crates/brain-planner/src/executor/resident_exact_recall.rs:781–842`,
+`crates/brain-server/src/network/dispatch.rs:1398–1399`,
+`crates/brain-server/src/network/dispatch.rs:3404–3436`)
 
 When brain-edge receives the native timeout, `POST /v1/recall` returns HTTP
 503 with error code `engine.unavailable` and omits `engine_code`
