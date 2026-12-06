@@ -31,6 +31,7 @@ pub mod executor;
 pub mod explain;
 pub mod plan;
 pub mod planner;
+pub mod query;
 pub mod resolution;
 pub mod retrieval;
 pub mod stats;

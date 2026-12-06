@@ -1,0 +1,176 @@
+use std::fmt::{self, Write};
+
+use super::budget::Estimate;
+use super::logical::LogicalPlan;
+use super::physical::{AccessStrategy, PhysicalPlan, UnaryOperator};
+use super::scope::{QueryScope, RowPredicateSummary};
+
+impl LogicalPlan {
+    /// Render the scoped operator tree using only plan metadata.
+    #[must_use]
+    pub fn explain(&self) -> String {
+        let mut output = scope_header("LogicalPlan", self.scope());
+        render_logical(&mut output, self, 1).expect("writing to a String cannot fail");
+        output
+    }
+}
+
+impl PhysicalPlan {
+    /// Render the scoped operator tree with access strategies, budgets and estimates.
+    #[must_use]
+    pub fn explain(&self) -> String {
+        let mut output = scope_header("PhysicalPlan", self.scope());
+        render_physical(&mut output, self, 1).expect("writing to a String cannot fail");
+        output
+    }
+}
+
+fn scope_header(kind: &str, scope: QueryScope) -> String {
+    let identity = scope.identity();
+    format!(
+        "{kind} namespace={} space={} generation={}\n",
+        identity.namespace(),
+        identity.space().0,
+        identity.generation(),
+    )
+}
+
+fn predicate_name(predicate: RowPredicateSummary) -> &'static str {
+    match predicate {
+        RowPredicateSummary::Unfiltered => "unfiltered",
+        RowPredicateSummary::Filtered => "filtered",
+        RowPredicateSummary::Contradictory => "contradictory",
+    }
+}
+
+fn render_logical(output: &mut String, plan: &LogicalPlan, level: usize) -> fmt::Result {
+    let indent = level * 2;
+    write!(output, "{:indent$}", "")?;
+    let inputs: &[LogicalPlan] = match plan {
+        LogicalPlan::Empty(_) => {
+            return writeln!(output, "Empty estimate=exact(0)");
+        }
+        LogicalPlan::ScopeScan(_) => {
+            write!(output, "ScopeScan")?;
+            &[]
+        }
+        LogicalPlan::Filter(node) => {
+            write!(
+                output,
+                "Filter predicate={}",
+                predicate_name(node.predicate())
+            )?;
+            std::slice::from_ref(node.input())
+        }
+        LogicalPlan::AnnTopK(node) => {
+            write!(
+                output,
+                "AnnTopK k={} vector_dimension={}",
+                node.k(),
+                node.vector_dimension(),
+            )?;
+            &[]
+        }
+        LogicalPlan::LexicalTopK(node) => {
+            write!(output, "LexicalTopK k={}", node.k())?;
+            &[]
+        }
+        LogicalPlan::GraphExpand(_) => {
+            write!(output, "GraphExpand")?;
+            &[]
+        }
+        LogicalPlan::ClaimLookup(_) => {
+            write!(output, "ClaimLookup")?;
+            &[]
+        }
+        LogicalPlan::Fuse(node) => {
+            write!(output, "Fuse")?;
+            node.inputs()
+        }
+        LogicalPlan::TxnOverlay(_) => {
+            write!(output, "TxnOverlay")?;
+            &[]
+        }
+        LogicalPlan::Rerank(_) => {
+            write!(output, "Rerank")?;
+            &[]
+        }
+        LogicalPlan::Diversify(_) => {
+            write!(output, "Diversify")?;
+            &[]
+        }
+        LogicalPlan::Hydrate(node) => {
+            write!(output, "Hydrate include_edges={}", node.include_edges())?;
+            std::slice::from_ref(node.input())
+        }
+        LogicalPlan::Limit(node) => {
+            write!(output, "Limit limit={}", node.limit())?;
+            std::slice::from_ref(node.input())
+        }
+    };
+    writeln!(output, " estimate=unknown")?;
+    for input in inputs {
+        render_logical(output, input, level + 1)?;
+    }
+    Ok(())
+}
+
+fn render_physical(output: &mut String, plan: &PhysicalPlan, level: usize) -> fmt::Result {
+    let indent = level * 2;
+    write!(output, "{:indent$}", "")?;
+    match plan {
+        PhysicalPlan::Access(node) => render_access(output, node.strategy())?,
+        PhysicalPlan::Unary(node) => match node.operator() {
+            UnaryOperator::Filter(predicate) => {
+                write!(output, "Filter predicate={}", predicate_name(predicate))?;
+            }
+            UnaryOperator::Limit(limit) => write!(output, "Limit limit={limit}")?,
+            UnaryOperator::Hydrate { include_edges } => {
+                write!(output, "Hydrate include_edges={include_edges}")?;
+            }
+        },
+        PhysicalPlan::Fuse(node) => write!(output, "Fuse rrf_k={}", node.rrf_k())?,
+    }
+
+    let budget = plan.budget();
+    write!(
+        output,
+        " budget(rows={}, candidates={}, bytes={}, fanout={}) estimate=",
+        budget.rows(),
+        budget.candidates(),
+        budget.bytes(),
+        budget.fanout(),
+    )?;
+    match plan.estimate() {
+        Estimate::Exact(value) => writeln!(output, "exact({value})")?,
+        Estimate::Estimated(value) => writeln!(output, "estimated({value})")?,
+        Estimate::Unknown => writeln!(output, "unknown")?,
+    }
+
+    match plan {
+        PhysicalPlan::Access(_) => {}
+        PhysicalPlan::Unary(node) => render_physical(output, node.input(), level + 1)?,
+        PhysicalPlan::Fuse(node) => {
+            for input in node.inputs() {
+                render_physical(output, input, level + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_access(output: &mut String, strategy: AccessStrategy) -> fmt::Result {
+    match strategy {
+        AccessStrategy::ExactVectorScan { row_cap } => {
+            write!(output, "Access strategy=ExactVectorScan row_cap={row_cap}")
+        }
+        AccessStrategy::GenerationPostings => write!(output, "Access strategy=GenerationPostings"),
+        AccessStrategy::Ann => write!(output, "Access strategy=Ann"),
+        AccessStrategy::Graph => write!(output, "Access strategy=Graph"),
+        AccessStrategy::Claim => write!(output, "Access strategy=Claim"),
+    }
+}
+
+#[cfg(test)]
+#[path = "explain_tests.rs"]
+mod tests;
