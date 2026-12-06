@@ -41,13 +41,17 @@
 
 use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use brain_core::{EntityId, MemoryId, SessionId};
 use brain_index::RankedItemId;
 use brain_index::SemanticQuery;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::TextReader;
+use brain_planner::query::{
+    AnnTopK, BoundQuery, Filter, Fuse, Hydrate, LexicalTopK, Limit, LogicalPlan, LogicalPlanError,
+    QueryScope, RowPredicateSummary, ScopeScan,
+};
 use brain_planner::retrieval::executor::{
     execute as retrieval_execute, ExecutionError, QueryMetadata, QueryResult, RerankOutcome,
     RetrievalExecutorContext, RetrieverStatus,
@@ -216,6 +220,97 @@ pub async fn handle_recall(
     resolve_gathered(gathered, &req, ctx, recall_started)
 }
 
+// Resident recall plans carry a deadline 30 seconds after binding starts.
+const RESIDENT_RECALL_DEADLINE: Duration = Duration::from_secs(30);
+
+fn refuse_unsupported_resident_recall(req: &mut RecallRequest) -> Result<(), OpError> {
+    if req.scope != RecallScopeWire::Space {
+        return Err(OpError::InvalidRequest(
+            "recall requires exactly one space".into(),
+        ));
+    }
+    normalize_recall_request(req)?;
+    if req.txn_id.is_some() {
+        return Err(OpError::InvalidRequest(
+            "space recall requires committed records".into(),
+        ));
+    }
+    if req.include_graph
+        || !req.subject_name.is_empty()
+        || req.resolved_cell.is_some()
+        || !req.claims_cursor.is_empty()
+    {
+        return Err(OpError::InvalidRequest(
+            "space passage recall requires a cue without graph or claim options".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn bind_resident_recall(
+    req: &RecallRequest,
+    vector_dimension: Option<usize>,
+    identity: brain_storage::SpaceIdentity,
+    deadline: Instant,
+) -> Result<(BoundQuery, LogicalPlan), OpError> {
+    let row_predicate = if req.salience_floor > 0.0
+        || req.age_bound_unix_nanos.is_some()
+        || req.as_of_record_time_unix_nanos.is_some()
+        || req.session_filter.is_some()
+        || req.kind_filter.is_some()
+    {
+        RowPredicateSummary::Filtered
+    } else {
+        RowPredicateSummary::Unfiltered
+    };
+    let bound = BoundQuery::new(
+        QueryScope::from_authorized(identity),
+        (!req.cue_text.is_empty()).then_some(req.cue_text.as_str()),
+        vector_dimension,
+        row_predicate,
+        req.max_results as usize,
+        deadline,
+    )
+    .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
+
+    let plan = resident_recall_plan(&bound, req.include_edges)
+        .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
+    Ok((bound, plan))
+}
+
+fn resident_recall_plan(
+    bound: &BoundQuery,
+    include_edges: bool,
+) -> Result<LogicalPlan, LogicalPlanError> {
+    let limit = bound.limit().get();
+    let filter_lane = |lane| {
+        if bound.row_predicate() == RowPredicateSummary::Filtered {
+            Filter::new(lane, bound.row_predicate()).map(LogicalPlan::Filter)
+        } else {
+            Ok(lane)
+        }
+    };
+    let mut lanes = Vec::new();
+    if let Some(dimension) = bound.vector_dimension() {
+        let ann = AnnTopK::new(bound, dimension, limit)?;
+        lanes.push(filter_lane(LogicalPlan::AnnTopK(ann))?);
+    }
+    if bound.has_cue() {
+        let lexical = LexicalTopK::new(bound, limit)?;
+        lanes.push(filter_lane(LogicalPlan::LexicalTopK(lexical))?);
+    }
+    if lanes.is_empty() {
+        // Without a retrieval lane, no row can enter the candidate set.
+        let scan = LogicalPlan::ScopeScan(ScopeScan::new(bound)?);
+        let empty = Filter::new(scan, RowPredicateSummary::Contradictory)?;
+        return Ok(LogicalPlan::Filter(empty).rewrite(std::num::NonZeroUsize::MIN));
+    }
+
+    let fused = LogicalPlan::Fuse(Fuse::new(lanes)?);
+    let limited = LogicalPlan::Limit(Limit::new(fused, limit)?);
+    Ok(LogicalPlan::Hydrate(Hydrate::new(limited, include_edges)?))
+}
+
 /// A passage query normalized for the exact space read owner.
 pub struct ResidentRecall {
     request: RecallRequest,
@@ -229,26 +324,7 @@ impl ResidentRecall {
         caller: &crate::RequestCaller,
         ctx: &OpsContext,
     ) -> Result<Self, OpError> {
-        if req.scope != RecallScopeWire::Space {
-            return Err(OpError::InvalidRequest(
-                "recall requires exactly one space".into(),
-            ));
-        }
-        normalize_recall_request(&mut req)?;
-        if req.txn_id.is_some() {
-            return Err(OpError::InvalidRequest(
-                "space recall requires committed records".into(),
-            ));
-        }
-        if req.include_graph
-            || !req.subject_name.is_empty()
-            || req.resolved_cell.is_some()
-            || !req.claims_cursor.is_empty()
-        {
-            return Err(OpError::InvalidRequest(
-                "space passage recall requires a cue without graph or claim options".into(),
-            ));
-        }
+        refuse_unsupported_resident_recall(&mut req)?;
         let embedder = crate::handlers::embed_credential::embedder_for(
             ctx,
             &caller.namespace,
@@ -276,6 +352,12 @@ impl ResidentRecall {
     ) -> Result<RecallResponseFrame, OpError> {
         use brain_planner::executor::{ResidentSpaceRecordsError, SpaceMemoryQuery};
 
+        let _plan = bind_resident_recall(
+            &self.request,
+            self.query_vector.as_ref().map(|(_, vector)| vector.len()),
+            resident.identity(),
+            Instant::now() + RESIDENT_RECALL_DEADLINE,
+        )?;
         let req = self.request;
         let limit = std::num::NonZeroUsize::new(req.max_results as usize).unwrap();
         let query = SpaceMemoryQuery::new(
@@ -3630,6 +3712,85 @@ mod tests {
             resolved_cell: None,
             claims_cursor: Vec::new(),
         }
+    }
+
+    #[test]
+    fn recall_binds_bound_query_for_supported_shape() {
+        let identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::allocate(),
+            brain_core::SpaceId(uuid::Uuid::from_u128(1)),
+            uuid::Uuid::from_u128(2),
+        )
+        .expect("valid test identity");
+        let mut req = req_with_max(0);
+        refuse_unsupported_resident_recall(&mut req).expect("supported recall");
+        let deadline = Instant::now() + RESIDENT_RECALL_DEADLINE;
+        let (bound, plan) =
+            bind_resident_recall(&req, Some(brain_embed::VECTOR_DIM), identity, deadline)
+                .expect("valid recall plan");
+
+        assert_eq!(bound.scope().identity(), identity);
+        assert_eq!(plan.scope().identity(), identity);
+        assert_eq!(bound.limit().get(), DEFAULT_RECALL_RESULTS as usize);
+        assert_eq!(bound.deadline(), deadline);
+        assert!(bound.has_cue());
+        brain_planner::query::PhysicalPlan::lower_exact_recall(&bound, &plan)
+            .expect("ranked plan lowers to exact recall");
+
+        req.cue_text.clear();
+        req.age_bound_unix_nanos = Some(1);
+        refuse_unsupported_resident_recall(&mut req).expect("supported filter-only recall");
+        let (bound, plan) =
+            bind_resident_recall(&req, None, identity, deadline).expect("valid empty plan");
+        assert_eq!(bound.row_predicate(), RowPredicateSummary::Filtered);
+        assert!(matches!(plan, LogicalPlan::Empty(_)));
+    }
+
+    #[test]
+    fn recall_unsupported_shapes_keep_their_refusal() {
+        fn assert_refusal(mut req: RecallRequest, expected: &str) {
+            let error = refuse_unsupported_resident_recall(&mut req).expect_err("must refuse");
+            match error {
+                OpError::InvalidRequest(message) => assert_eq!(message, expected),
+                other => panic!("expected invalid request, got {other:?}"),
+            }
+        }
+
+        let mut req = req_with_max(10);
+        req.scope = RecallScopeWire::Namespace;
+        assert_refusal(req, "recall requires exactly one space");
+
+        let mut req = req_with_max(10);
+        req.txn_id = Some([1; 16]);
+        assert_refusal(req, "space recall requires committed records");
+
+        let graph_or_claim = "space passage recall requires a cue without graph or claim options";
+        let mut req = req_with_max(10);
+        req.include_graph = true;
+        assert_refusal(req, graph_or_claim);
+
+        let mut req = req_with_max(10);
+        req.subject_name = "subject".into();
+        assert_refusal(req, graph_or_claim);
+
+        let mut req = req_with_max(10);
+        req.resolved_cell = Some(brain_protocol::ResolvedCell {
+            subject: [1; 16],
+            predicate: "test:predicate".into(),
+        });
+        assert_refusal(req, graph_or_claim);
+
+        let mut req = req_with_max(10);
+        req.claims_cursor = vec![1];
+        assert_refusal(req, graph_or_claim);
+
+        let mut req = req_with_max(10);
+        req.want = Some(brain_protocol::WantWire::Singular);
+        assert_refusal(
+            req,
+            "recall: want Singular needs a cell resolution this build does not run; \
+             omit want (or ask Passages) for bounded memories",
+        );
     }
 
     #[test]

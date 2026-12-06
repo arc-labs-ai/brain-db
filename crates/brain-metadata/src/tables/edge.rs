@@ -597,12 +597,40 @@ fn memory_edge_page(
     kind_filter: Option<EdgeKindRef>,
     limit: usize,
 ) -> Result<MemoryEdgePage, EdgeOpError> {
+    memory_edge_page_checked(
+        table,
+        anchor,
+        kind_filter,
+        limit,
+        std::convert::identity,
+        || Ok(()),
+    )
+}
+
+fn memory_edge_page_checked<E>(
+    table: &ReadOnlyTable<&'static [u8], EdgeData>,
+    anchor: NodeRef,
+    kind_filter: Option<EdgeKindRef>,
+    limit: usize,
+    map_error: impl Fn(EdgeOpError) -> E,
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<MemoryEdgePage, E> {
+    const CHECKPOINT_INTERVAL: usize = 64;
+
     let (lo, hi) = range_bounds(anchor, kind_filter);
     let mut rows = Vec::new();
     let mut total = 0u64;
-    for entry in table.range(lo.as_slice()..=hi.as_slice())? {
-        let (k, v) = entry?;
-        let key = EdgeKey::decode(k.value())?;
+    let storage_error = |error| map_error(EdgeOpError::from(error));
+    checkpoint()?;
+    let range = table
+        .range(lo.as_slice()..=hi.as_slice())
+        .map_err(storage_error)?;
+    for (index, entry) in range.enumerate() {
+        let (k, v) = entry.map_err(storage_error)?;
+        if index != 0 && index % CHECKPOINT_INTERVAL == 0 {
+            checkpoint()?;
+        }
+        let key = EdgeKey::decode(k.value()).map_err(|error| map_error(error.into()))?;
         // Defensive: range bounds should already exclude this.
         if key.from != anchor {
             continue;
@@ -623,6 +651,7 @@ fn memory_edge_page(
             rows.push((ek, m, v.value()));
         }
     }
+    checkpoint()?;
     Ok(MemoryEdgePage { rows, total })
 }
 
@@ -680,6 +709,29 @@ pub fn list_memory_edges_from(
     let filter = kind.map(EdgeKindRef::Builtin);
     let table = rtxn.open_table(EDGES_TABLE)?;
     memory_edge_page(&table, NodeRef::Memory(from), filter, limit)
+}
+
+/// Outgoing memory-edge page with interruption checks throughout the scan.
+pub fn list_memory_edges_from_checked<E>(
+    rtxn: &ReadTransaction,
+    from: MemoryId,
+    kind: Option<EdgeKind>,
+    limit: usize,
+    map_error: impl Fn(EdgeOpError) -> E,
+    checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<MemoryEdgePage, E> {
+    let filter = kind.map(EdgeKindRef::Builtin);
+    let table = rtxn
+        .open_table(EDGES_TABLE)
+        .map_err(|error| map_error(error.into()))?;
+    memory_edge_page_checked(
+        &table,
+        NodeRef::Memory(from),
+        filter,
+        limit,
+        map_error,
+        checkpoint,
+    )
 }
 
 /// Substrate-only incoming walk; mirror of [`list_memory_edges_from`].
@@ -1332,6 +1384,50 @@ mod tests {
         let uncapped = list_memory_edges_from(&rtxn, a, None, 0).unwrap();
         assert_eq!(uncapped.rows.len(), 3);
         assert_eq!(uncapped.total, 3);
+    }
+
+    #[test]
+    fn checked_outgoing_page_observes_checkpoint_after_retention_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let d = data(1.0);
+        let anchor = mid(1);
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut et = wtxn.open_table(EDGES_TABLE).unwrap();
+            let mut rt = wtxn.open_table(EDGES_REVERSE_TABLE).unwrap();
+            for slot in 2..=131 {
+                link(
+                    &mut et,
+                    &mut rt,
+                    NodeRef::Memory(anchor),
+                    EdgeKindRef::Builtin(EdgeKind::Caused),
+                    NodeRef::Memory(mid(slot)),
+                    zero_disambiguator(),
+                    &d,
+                )
+                .unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let mut checks = 0;
+        let result = list_memory_edges_from_checked(
+            &rtxn,
+            anchor,
+            Some(EdgeKind::Caused),
+            1,
+            |_| "edge error",
+            || {
+                checks += 1;
+                if checks == 3 {
+                    return Err("interrupted");
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err("interrupted")));
     }
 
     #[test]

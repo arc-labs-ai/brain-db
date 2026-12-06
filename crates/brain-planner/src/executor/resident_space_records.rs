@@ -5,6 +5,10 @@
 mod search;
 pub use search::SpaceMemoryQuery;
 
+#[cfg(test)]
+#[path = "resident_space_records_tests.rs"]
+mod tests;
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -275,6 +279,55 @@ pub struct ResidentSpaceUse {
     permit: Arc<SpaceUsePermit>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordsFrontier {
+    next_lsn: u64,
+    memory_rows: u64,
+}
+
+impl RecordsFrontier {
+    #[must_use]
+    pub fn next_lsn(&self) -> u64 {
+        self.next_lsn
+    }
+
+    #[must_use]
+    pub fn memory_rows(&self) -> u64 {
+        self.memory_rows
+    }
+}
+
+/// Records read view scoped to one synchronous phase.
+pub struct RecordsPhaseSnapshot<'a> {
+    txn: &'a redb::ReadTransaction,
+}
+
+impl RecordsPhaseSnapshot<'_> {
+    pub fn frontier(&self) -> Result<RecordsFrontier, ResidentSpaceRecordsError> {
+        let next_lsn = self
+            .txn
+            .open_table(NEXT_LSN_TABLE)?
+            .get(())?
+            .map_or(0, |value| value.value());
+        let memory_rows = self.txn.open_table(MEMORIES_TABLE)?.len()?;
+        Ok(RecordsFrontier {
+            next_lsn,
+            memory_rows,
+        })
+    }
+
+    fn read<T, E>(
+        db: &MetadataDb,
+        map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
+        read: impl FnOnce(&RecordsPhaseSnapshot<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let txn = db
+            .read_txn()
+            .map_err(|error| map_error(MetadataDbError::from(error).into()))?;
+        read(&RecordsPhaseSnapshot { txn: &txn })
+    }
+}
+
 /// One exact-generation snapshot for memory lifecycle and incident edge reads.
 pub struct ResidentMemorySnapshot<'a> {
     owner: &'a ResidentSpaceUse,
@@ -333,6 +386,15 @@ impl ResidentSpaceUse {
             records: Arc::clone(&self.records),
             permit: Arc::clone(&self.permit),
         }
+    }
+
+    /// Hold one read transaction on the admitted generation for the phase.
+    pub fn with_phase_snapshot<T, E>(
+        &self,
+        map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
+        read: impl FnOnce(&RecordsPhaseSnapshot<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        RecordsPhaseSnapshot::read(&self.records.db, map_error, read)
     }
 
     pub fn with_memory_snapshot<T, E>(

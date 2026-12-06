@@ -10,6 +10,7 @@ pub mod context;
 pub mod error;
 mod evidence;
 mod path;
+mod query_context;
 pub mod reason;
 mod resident_space_directory;
 mod resident_space_records;
@@ -24,14 +25,16 @@ pub use context::{
 };
 pub use error::ExecError;
 pub use path::{execute_path, execute_path_stream};
+pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, QueryInterrupted};
 pub use reason::{execute_reason, execute_reason_stream};
 pub use resident_space_directory::{
     FailedSpaceOpenCleanup, RefusedSpaceOpen, ResidentSpaceAdmission, ResidentSpaceClose,
     ResidentSpaceDirectory, ResidentSpaceDirectoryError,
 };
 pub use resident_space_records::{
-    ClosedSpaceRecords, DrainingSpaceRecords, ResidentMemoryLifecycle, ResidentSpaceRecords,
-    ResidentSpaceRecordsError, ResidentSpaceUse, SpaceMemoryQuery,
+    ClosedSpaceRecords, DrainingSpaceRecords, RecordsFrontier, RecordsPhaseSnapshot,
+    ResidentMemoryLifecycle, ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse,
+    SpaceMemoryQuery,
 };
 pub use result::{
     DerivedInference, EncodeResult, EvidenceItem, ForgetResult, InferenceKind, InferenceStep,

@@ -191,4 +191,4 @@ mod tests;
 
 #[path = "lower.rs"]
 mod lower;
-pub use lower::ExactRecallLoweringError;
+pub use lower::{ExactRecallLoweringError, ExactRecallPlan};

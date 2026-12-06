@@ -5,14 +5,41 @@ use crate::retrieval::fusion::DEFAULT_K;
 use super::super::logical::LogicalPlan;
 use super::{
     AccessStrategy, BoundQuery, Estimate, OperatorBudget, PhysicalPlan, PhysicalPlanError,
-    UnaryOperator,
+    QueryScope, UnaryOperator,
 };
 
 const SCAN_ROWS: u64 = 4096;
-// Resident ceilings: executor/resident_space_search.rs:18-20.
-const RESIDENT_BUDGET: OperatorBudget =
-    OperatorBudget::new(SCAN_ROWS, SCAN_ROWS, 8 * 1024 * 1024, 4096);
+const LEXICAL_CANDIDATES: u64 = 65_536;
+const HYDRATE_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+const HYDRATE_EDGES: u64 = 4096;
 const RRF_K: NonZeroU32 = NonZeroU32::new(DEFAULT_K).expect("positive default RRF constant");
+
+/// Result of lowering exact recall for one authorized generation.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ExactRecallPlan {
+    /// The query selects no rows and requires no access leaf.
+    Empty(QueryScope),
+    /// All access leaves read the same authorized generation.
+    Pipeline(PhysicalPlan),
+}
+
+impl ExactRecallPlan {
+    #[must_use]
+    pub fn scope(&self) -> QueryScope {
+        match self {
+            Self::Empty(scope) => *scope,
+            Self::Pipeline(plan) => plan.scope(),
+        }
+    }
+
+    #[must_use]
+    pub fn pipeline(&self) -> Option<&PhysicalPlan> {
+        match self {
+            Self::Empty(_) => None,
+            Self::Pipeline(plan) => Some(plan),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ExactRecallLoweringError {
@@ -24,6 +51,8 @@ pub enum ExactRecallLoweringError {
     ClaimLookup,
     #[error("exact recall cannot lower a transaction overlay")]
     TxnOverlay,
+    #[error("empty exact recall is only supported at the root or as a fusion lane")]
+    UnexpectedEmpty,
     #[error("exact recall cannot lower {0}")]
     UnsupportedOperator(&'static str),
     #[error("vector lane dimension differs from the bound query")]
@@ -39,19 +68,56 @@ impl PhysicalPlan {
     pub fn lower_exact_recall(
         bound: &BoundQuery,
         logical: &LogicalPlan,
-    ) -> Result<Self, super::ExactRecallLoweringError> {
+    ) -> Result<ExactRecallPlan, ExactRecallLoweringError> {
         if logical.scope() != bound.scope() {
             return Err(PhysicalPlanError::ScopeMismatch.into());
         }
-        lower(bound, logical)
+        let pipeline = match logical {
+            LogicalPlan::Empty(_) => None,
+            LogicalPlan::Fuse(node) => lower_fusion(bound, node.inputs())?,
+            _ => Some(lower(bound, logical)?),
+        };
+        Ok(match pipeline {
+            Some(plan) => ExactRecallPlan::Pipeline(plan),
+            None => ExactRecallPlan::Empty(bound.scope()),
+        })
     }
+}
+
+fn lower_fusion(
+    bound: &BoundQuery,
+    inputs: &[LogicalPlan],
+) -> Result<Option<PhysicalPlan>, ExactRecallLoweringError> {
+    let mut lanes = inputs
+        .iter()
+        .filter(|input| !matches!(input, LogicalPlan::Empty(_)));
+    let first = lanes.next();
+    let second = lanes.next();
+    if lanes.next().is_some() {
+        return Err(ExactRecallLoweringError::InvalidFusionInputs);
+    }
+
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let first = lower(bound, first)?;
+    let Some(second) = second else {
+        return Ok(Some(first));
+    };
+    Ok(Some(PhysicalPlan::fuse(
+        first,
+        lower(bound, second)?,
+        RRF_K,
+        OperatorBudget::new(0, SCAN_ROWS + LEXICAL_CANDIDATES, 0, 0),
+        Estimate::Unknown,
+    )?))
 }
 
 fn lower(
     bound: &BoundQuery,
     logical: &LogicalPlan,
 ) -> Result<PhysicalPlan, ExactRecallLoweringError> {
-    let operator = match logical {
+    let (input, operator) = match logical {
         LogicalPlan::AnnTopK(node) => {
             if bound.vector_dimension() != Some(node.vector_dimension().get()) {
                 return Err(ExactRecallLoweringError::VectorDimensionMismatch);
@@ -60,7 +126,7 @@ fn lower(
                 bound,
                 logical.scope(),
                 AccessStrategy::ExactVectorScan { row_cap: SCAN_ROWS },
-                RESIDENT_BUDGET,
+                OperatorBudget::new(SCAN_ROWS, SCAN_ROWS, 0, 0),
                 Estimate::Unknown,
             )?);
         }
@@ -72,22 +138,13 @@ fn lower(
                 bound,
                 logical.scope(),
                 AccessStrategy::GenerationPostings,
-                RESIDENT_BUDGET,
+                OperatorBudget::new(u64::MAX, LEXICAL_CANDIDATES, 0, 0),
                 Estimate::Unknown,
             )?);
         }
         LogicalPlan::Fuse(node) => {
-            return match node.inputs() {
-                [only] => lower(bound, only),
-                [first, second] => Ok(PhysicalPlan::fuse(
-                    lower(bound, first)?,
-                    lower(bound, second)?,
-                    RRF_K,
-                    RESIDENT_BUDGET,
-                    Estimate::Unknown,
-                )?),
-                _ => Err(ExactRecallLoweringError::InvalidFusionInputs),
-            };
+            return lower_fusion(bound, node.inputs())?
+                .ok_or(ExactRecallLoweringError::UnexpectedEmpty);
         }
         LogicalPlan::Filter(node) => (node.input(), UnaryOperator::Filter(node.predicate())),
         LogicalPlan::Limit(node) => (node.input(), UnaryOperator::Limit(node.limit())),
@@ -100,9 +157,7 @@ fn lower(
         LogicalPlan::GraphExpand(_) => return Err(ExactRecallLoweringError::GraphExpand),
         LogicalPlan::ClaimLookup(_) => return Err(ExactRecallLoweringError::ClaimLookup),
         LogicalPlan::TxnOverlay(_) => return Err(ExactRecallLoweringError::TxnOverlay),
-        LogicalPlan::Empty(_) => {
-            return Err(ExactRecallLoweringError::UnsupportedOperator("Empty"))
-        }
+        LogicalPlan::Empty(_) => return Err(ExactRecallLoweringError::UnexpectedEmpty),
         LogicalPlan::ScopeScan(_) => {
             return Err(ExactRecallLoweringError::UnsupportedOperator("ScopeScan"));
         }
@@ -114,11 +169,19 @@ fn lower(
         }
     };
 
-    let (input, operator) = operator;
+    let input = lower(bound, input)?;
+    let budget = match operator {
+        UnaryOperator::Filter(_) => input.budget(),
+        UnaryOperator::Limit(limit) => OperatorBudget::new(0, limit.get() as u64, 0, 0),
+        UnaryOperator::Hydrate { .. } => {
+            let candidates = input.budget().candidates();
+            OperatorBudget::new(candidates, candidates, HYDRATE_TEXT_BYTES, HYDRATE_EDGES)
+        }
+    };
     Ok(PhysicalPlan::unary(
-        lower(bound, input)?,
+        input,
         operator,
-        RESIDENT_BUDGET,
+        budget,
         Estimate::Unknown,
     ))
 }

@@ -4,13 +4,14 @@
 
 use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use brain_core::{
-    MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId, TrustTier, MAX_SLOT_INDEX,
+    EdgeKind, EdgeKindRef, EdgeOrigin, MemoryId, MemoryKind, NamespaceId, NodeRef, RequestId,
+    SessionId, SpaceId, TrustTier, MAX_SLOT_INDEX,
 };
 use brain_crypto::{
     generate_kek, GenerationKeystore, KeyRing, Keystore, KeystoreError, LogSigner, MemoryReplica,
@@ -32,12 +33,14 @@ use brain_ops::test_support::{keyed_ops_context_for_tests, run_in_glommio};
 use brain_ops::txn::TxnAuthority;
 use brain_ops::{OpError, TxnId, TxnStore};
 use brain_planner::executor::{
-    FailedSpaceOpenCleanup, ResidentMemoryLifecycle, ResidentSpaceAdmission, ResidentSpaceClose,
-    ResidentSpaceDirectory, ResidentSpaceDirectoryError, ResidentSpaceRecords,
-    ResidentSpaceRecordsError, SpaceStoreAdmission, SpaceStoreAdmissionClass, SpaceStoreBudget,
-    SpaceStoreBudgetError, SpaceStoreCapacity, SpaceStoreCharge, SpaceStoreOpenAttempt,
-    SpaceStoreResource, SpaceUsePermitError,
+    ExecutionContext, FailedSpaceOpenCleanup, QueryDeadline, QueryExecutionError,
+    ResidentMemoryLifecycle, ResidentSpaceAdmission, ResidentSpaceClose, ResidentSpaceDirectory,
+    ResidentSpaceDirectoryError, ResidentSpaceRecords, ResidentSpaceRecordsError,
+    SpaceStoreAdmission, SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError,
+    SpaceStoreCapacity, SpaceStoreCharge, SpaceStoreOpenAttempt, SpaceStoreResource,
+    SpaceUsePermitError,
 };
+use brain_planner::query::{OperatorBudget, QueryBudget, QueryScope};
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
 use brain_protocol::{SpaceCreateRequest, SpaceCreateResponse};
 use brain_server::{
@@ -46,7 +49,10 @@ use brain_server::{
 };
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::{
-    payload::{EncodePayload, SpaceEncodePayload},
+    payload::{
+        EncodePayload, LinkPayload, SpaceEncodePayload, SpaceTransactionOperation,
+        SpaceTransactionPayload,
+    },
     Lsn,
 };
 use brain_storage::{
@@ -523,6 +529,107 @@ fn populate_resident_memories(
     }
     txn.commit().unwrap();
     drop(db);
+}
+
+#[test]
+fn query_context_refuses_foreign_generation() {
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let identity = published.paths.identity();
+    let foreign = SpaceIdentity::new(
+        identity.namespace(),
+        identity.space(),
+        Uuid::from_bytes([51; 16]),
+    )
+    .unwrap();
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+
+    assert!(matches!(
+        ExecutionContext::new(
+            QueryScope::from_authorized(foreign),
+            &operation,
+            QueryDeadline::new(
+                Instant::now() + Duration::from_secs(60),
+                Arc::new(AtomicBool::new(false)),
+            ),
+            QueryBudget::new(OperatorBudget::default()),
+        ),
+        Err(QueryExecutionError::ScopeMismatch)
+    ));
+}
+
+#[test]
+fn query_context_second_snapshot_detects_frontier_change() {
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let identity = published.paths.identity();
+    let source = MemoryId::pack(LOCAL_NAMESPACE, 41, 1);
+    let target = MemoryId::pack(LOCAL_NAMESPACE, 42, 1);
+    populate_resident_memories(
+        &fixture,
+        &published,
+        &[
+            (source, resident_memory_row(&published, source, 1)),
+            (target, resident_memory_row(&published, target, 2)),
+        ],
+    );
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let context = ExecutionContext::new(
+        QueryScope::from_authorized(identity),
+        &operation,
+        QueryDeadline::new(
+            Instant::now() + Duration::from_secs(60),
+            Arc::new(AtomicBool::new(false)),
+        ),
+        QueryBudget::new(OperatorBudget::default()),
+    )
+    .unwrap();
+    let before = context
+        .with_snapshot(|snapshot| Ok(snapshot.frontier()?))
+        .unwrap();
+    assert_eq!(before.memory_rows(), 2);
+
+    let kind = EdgeKind::References;
+    assert!(!operation.memory_edge_exists(source, kind, target).unwrap());
+    let link = SpaceTransactionOperation::link(
+        LinkPayload {
+            source: NodeRef::Memory(source),
+            target: NodeRef::Memory(target),
+            edge_kind: EdgeKindRef::Builtin(kind),
+            weight: 0.5,
+            origin: EdgeOrigin::Explicit,
+            space_id: identity.space(),
+            namespace_id: NamespaceId::from(LOCAL_NAMESPACE),
+        },
+        RequestId::from([81; 16]),
+        [82; 32],
+        1,
+    )
+    .unwrap();
+    let transaction = SpaceTransactionPayload::new_group(
+        identity,
+        brain_core::TxnId(Uuid::from_bytes([83; 16])),
+        1,
+        vec![link],
+    )
+    .unwrap();
+    let write_lsn = before.next_lsn().max(1);
+    operation
+        .commit_transaction(published.active, Lsn(write_lsn), &transaction, None)
+        .unwrap();
+    assert!(operation.memory_edge_exists(source, kind, target).unwrap());
+
+    let result = context.with_snapshot::<()>(|_| panic!("stale snapshot ran the read callback"));
+    match result {
+        Err(QueryExecutionError::StaleSnapshot { expected, observed }) => {
+            assert_eq!(expected, before);
+            assert_eq!(observed.next_lsn(), write_lsn + 1);
+            assert_eq!(observed.memory_rows(), before.memory_rows());
+        }
+        other => panic!("expected stale snapshot refusal, got {other:?}"),
+    }
 }
 
 #[test]

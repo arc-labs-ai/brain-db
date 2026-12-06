@@ -11,7 +11,7 @@ pub use budget::{
 };
 pub use logical::*;
 pub use physical::{
-    AccessStrategy, PhysicalAccess, PhysicalFuse, PhysicalPlan, PhysicalPlanError, PhysicalUnary,
-    UnaryOperator,
+    AccessStrategy, ExactRecallLoweringError, ExactRecallPlan, PhysicalAccess, PhysicalFuse,
+    PhysicalPlan, PhysicalPlanError, PhysicalUnary, UnaryOperator,
 };
 pub use scope::*;

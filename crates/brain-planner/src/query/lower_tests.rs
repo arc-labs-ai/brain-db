@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use brain_core::SpaceId;
@@ -8,7 +9,7 @@ use super::super::super::logical::{
     AnnTopK, ClaimLookup, Filter, Fuse, GraphExpand, Hydrate, LexicalTopK, Limit, LogicalPlanError,
     TxnOverlay,
 };
-use super::super::{QueryScope, RowPredicateSummary};
+use super::super::RowPredicateSummary;
 use super::*;
 
 fn bound(generation: u128, dimension: Option<usize>) -> BoundQuery {
@@ -81,9 +82,10 @@ fn visit(plan: &PhysicalPlan, check: &mut impl FnMut(&PhysicalPlan)) {
 #[test]
 fn exact_recall_lowers_to_current_pipeline() {
     let bound = bound(3, Some(384));
-    let physical = PhysicalPlan::lower_exact_recall(&bound, &recall(&bound, true)).unwrap();
+    let outcome = PhysicalPlan::lower_exact_recall(&bound, &recall(&bound, true)).unwrap();
+    let physical = outcome.pipeline().unwrap();
     let limited = unary(
-        &physical,
+        physical,
         UnaryOperator::Hydrate {
             include_edges: true,
         },
@@ -106,10 +108,11 @@ fn lowering_preserves_scope_on_every_leaf() {
     let authorized = bound(3, Some(384));
     let other_generation = bound(4, Some(384));
     let logical = recall(&authorized, true);
-    let physical = PhysicalPlan::lower_exact_recall(&authorized, &logical).unwrap();
+    let outcome = PhysicalPlan::lower_exact_recall(&authorized, &logical).unwrap();
+    let physical = outcome.pipeline().unwrap();
 
     let mut leaves = 0;
-    visit(&physical, &mut |node| {
+    visit(physical, &mut |node| {
         if let PhysicalPlan::Access(_) = node {
             assert_eq!(node.scope(), authorized.scope());
             leaves += 1;
@@ -148,30 +151,52 @@ fn lowering_refuses_graph_claim_txn() {
 #[test]
 fn lowered_budget_matches_resident_limits() {
     let bound = bound(3, Some(384));
-    let physical = PhysicalPlan::lower_exact_recall(&bound, &recall(&bound, true)).unwrap();
-    let expected = OperatorBudget::new(4096, 4096, 8 * 1024 * 1024, 4096);
-    visit(&physical, &mut |node| assert_eq!(node.budget(), expected));
-
-    let resident = include_str!("../executor/resident_space_search.rs");
-    for (name, value) in [
-        ("MAX_SCAN_ROWS", "4096"),
-        ("MAX_SCAN_TEXT_BYTES", "8 * 1024 * 1024"),
-        ("MAX_RETURNED_EDGES", "4096"),
+    let outcome = PhysicalPlan::lower_exact_recall(&bound, &recall(&bound, true)).unwrap();
+    let physical = outcome.pipeline().unwrap();
+    assert_eq!(
+        physical.budget(),
+        OperatorBudget::new(3, 3, 8 * 1024 * 1024, 4096)
+    );
+    let limited = unary(
+        physical,
+        UnaryOperator::Hydrate {
+            include_edges: true,
+        },
+    );
+    assert_eq!(limited.budget(), OperatorBudget::new(0, 3, 0, 0));
+    let fused = unary(limited, UnaryOperator::Limit(bound.limit()));
+    assert_eq!(fused.budget(), OperatorBudget::new(0, 69_632, 0, 0));
+    let PhysicalPlan::Fuse(fuse) = fused else {
+        panic!("expected two-lane fusion");
+    };
+    let [vector, lexical] = fuse.inputs();
+    let filter = UnaryOperator::Filter(bound.row_predicate());
+    for (filtered, strategy, budget) in [
+        (
+            vector,
+            AccessStrategy::ExactVectorScan { row_cap: 4096 },
+            OperatorBudget::new(4096, 4096, 0, 0),
+        ),
+        (
+            lexical,
+            AccessStrategy::GenerationPostings,
+            OperatorBudget::new(u64::MAX, 65_536, 0, 0),
+        ),
     ] {
-        let declaration = format!("const {name}: u64 = {value};");
-        assert!(
-            resident.lines().any(|line| line == declaration),
-            "{name} drifted"
-        );
+        assert_eq!(filtered.budget(), budget);
+        let leaf = unary(filtered, filter);
+        assert_eq!(leaf.budget(), budget);
+        access(leaf, strategy);
     }
 }
 
 #[test]
 fn cue_only_recall_omits_vector_lane() {
     let bound = bound(3, None);
-    let physical = PhysicalPlan::lower_exact_recall(&bound, &recall(&bound, false)).unwrap();
+    let outcome = PhysicalPlan::lower_exact_recall(&bound, &recall(&bound, false)).unwrap();
+    let physical = outcome.pipeline().unwrap();
     let limited = unary(
-        &physical,
+        physical,
         UnaryOperator::Hydrate {
             include_edges: false,
         },
@@ -194,5 +219,69 @@ fn cue_only_recall_omits_vector_lane() {
     assert_eq!(
         PhysicalPlan::lower_exact_recall(&no_cue, &recall(&bound, false)),
         Err(ExactRecallLoweringError::MissingCue)
+    );
+}
+
+#[test]
+fn rewritten_k_preserves_complete_exact_recall_lanes() {
+    let bound = bound(3, Some(384));
+    let logical = recall(&bound, true);
+    let original = PhysicalPlan::lower_exact_recall(&bound, &logical).unwrap();
+    let rewritten = logical.rewrite(NonZeroUsize::new(2).unwrap());
+    let lowered = PhysicalPlan::lower_exact_recall(&bound, &rewritten).unwrap();
+    assert_eq!(lowered, original);
+}
+
+#[test]
+fn rewritten_empty_plan_lowers_to_empty() {
+    let authorized = bound(3, Some(384));
+    let contradictory = RowPredicateSummary::Contradictory;
+    let rewritten_recall = |lexical_predicate| {
+        let vector = LogicalPlan::AnnTopK(AnnTopK::new(&authorized, 384, 12).unwrap());
+        let lanes = vec![
+            LogicalPlan::Filter(Filter::new(vector, contradictory).unwrap()),
+            LogicalPlan::Filter(Filter::new(lexical(&authorized), lexical_predicate).unwrap()),
+        ];
+        let fused = LogicalPlan::Fuse(Fuse::new(lanes).unwrap());
+        let limited = LogicalPlan::Limit(Limit::new(fused, authorized.limit().get()).unwrap());
+        LogicalPlan::Hydrate(Hydrate::new(limited, true).unwrap())
+            .rewrite(NonZeroUsize::new(2).unwrap())
+    };
+
+    let empty = rewritten_recall(contradictory);
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&authorized, &empty),
+        Ok(ExactRecallPlan::Empty(authorized.scope()))
+    );
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&bound(4, Some(384)), &empty),
+        Err(ExactRecallLoweringError::Physical(
+            PhysicalPlanError::ScopeMismatch
+        ))
+    );
+    let fused_empty = LogicalPlan::Fuse(Fuse::new(vec![rewritten_recall(contradictory)]).unwrap());
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&authorized, &fused_empty),
+        Ok(ExactRecallPlan::Empty(authorized.scope()))
+    );
+    let nested_empty = LogicalPlan::Limit(Limit::new(empty, authorized.limit().get()).unwrap());
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&authorized, &nested_empty),
+        Err(ExactRecallLoweringError::UnexpectedEmpty)
+    );
+
+    let partial = rewritten_recall(authorized.row_predicate());
+    let outcome = PhysicalPlan::lower_exact_recall(&authorized, &partial).unwrap();
+    assert_eq!(outcome.scope(), authorized.scope());
+    let limited = unary(
+        outcome.pipeline().unwrap(),
+        UnaryOperator::Hydrate {
+            include_edges: true,
+        },
+    );
+    let filtered = unary(limited, UnaryOperator::Limit(authorized.limit()));
+    access(
+        unary(filtered, UnaryOperator::Filter(authorized.row_predicate())),
+        AccessStrategy::GenerationPostings,
     );
 }
