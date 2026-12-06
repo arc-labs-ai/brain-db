@@ -48,17 +48,25 @@ pub enum Feature {
     /// caller's own validation is then the only thing holding the reply to
     /// its shape.
     SchemaEnforcement,
+    /// An explicit reasoning effort. When refused, the provider uses its own
+    /// default effort.
+    ReasoningEffort,
 }
 
 impl Feature {
     /// Every negotiable feature. Its length also bounds how many refusals one
     /// call will absorb before the next `400` is reported as it stands.
-    pub const ALL: [Self; 2] = [Self::ExplicitTemperature, Self::SchemaEnforcement];
+    pub const ALL: [Self; 3] = [
+        Self::ExplicitTemperature,
+        Self::SchemaEnforcement,
+        Self::ReasoningEffort,
+    ];
 
     const fn bit(self) -> u8 {
         match self {
             Self::ExplicitTemperature => 1,
             Self::SchemaEnforcement => 2,
+            Self::ReasoningEffort => 4,
         }
     }
 
@@ -68,6 +76,7 @@ impl Feature {
         match self {
             Self::ExplicitTemperature => "explicit_temperature",
             Self::SchemaEnforcement => "schema_enforcement",
+            Self::ReasoningEffort => "reasoning_effort",
         }
     }
 }
@@ -438,8 +447,9 @@ mod tests {
         assert_eq!(
             Features::of(Feature::ExplicitTemperature)
                 .with(Feature::SchemaEnforcement)
+                .with(Feature::ReasoningEffort)
                 .to_string(),
-            "explicit_temperature+schema_enforcement"
+            "explicit_temperature+schema_enforcement+reasoning_effort"
         );
     }
 

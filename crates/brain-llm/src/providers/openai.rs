@@ -294,6 +294,14 @@ fn refused_features(body: &str) -> Features {
     if error["param"] == "temperature" && error["code"] == "unsupported_value" {
         features = features.with(Feature::ExplicitTemperature);
     }
+    if error["param"] == "reasoning_effort"
+        && matches!(
+            error["code"].as_str(),
+            Some("unsupported_parameter" | "unsupported_value")
+        )
+    {
+        features = features.with(Feature::ReasoningEffort);
+    }
     // A refusal arrives with no code; a schema the model was shown and found
     // malformed arrives under `invalid_json_schema`. The first says the model
     // cannot enforce schemas, the second says this schema is bad, and only the
@@ -358,6 +366,9 @@ impl Negotiable for OpenAIRequestBody {
         if self.response_format.is_some() {
             features = features.with(Feature::SchemaEnforcement);
         }
+        if self.reasoning_effort.is_some() {
+            features = features.with(Feature::ReasoningEffort);
+        }
         features
     }
 
@@ -370,6 +381,9 @@ impl Negotiable for OpenAIRequestBody {
             // The reply is no longer constrained to the schema at all, so the
             // caller's own validation is what holds it to one.
             self.response_format = None;
+        }
+        if features.contains(Feature::ReasoningEffort) {
+            self.reasoning_effort = None;
         }
     }
 }
@@ -602,6 +616,18 @@ pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+    use std::time::Duration;
+
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use parking_lot::Mutex;
+    use serde_json::{json, Value};
+    use tracing::Instrument;
+
     use super::*;
     use crate::types::{LlmMessage, LlmRole};
 
@@ -700,6 +726,136 @@ mod tests {
             assert_eq!(json["response_format"]["type"], "json_schema");
             assert_eq!(json["response_format"]["json_schema"]["strict"], true);
             assert_eq!(json["response_format"]["json_schema"]["schema"], schema);
+        }
+    }
+
+    async fn reasoning_refusal_endpoint(
+        case: &str,
+        refusal: String,
+    ) -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+        const ANSWER: &str = r#"{"model":"gpt-6-luna","choices":[{"message":{"content":"{\"entities\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server_seen = Arc::clone(&seen);
+        let refusal = Bytes::from(refusal);
+        let server = tokio::spawn(
+            async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let seen = Arc::clone(&server_seen);
+                    let refusal = refusal.clone();
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let seen = Arc::clone(&seen);
+                        let refusal = refusal.clone();
+                        async move {
+                            let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                            let body: Value = serde_json::from_slice(&bytes).unwrap();
+                            let mut seen = seen.lock();
+                            seen.push(body);
+                            let (status, body) = if seen.len() == 1 {
+                                (400, refusal)
+                            } else {
+                                (200, Bytes::from_static(ANSWER.as_bytes()))
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(body))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                        .unwrap();
+                }
+            }
+            .in_current_span(),
+        );
+        (format!("http://{addr}/{case}"), seen, server)
+    }
+
+    fn reasoning_error(code: &str) -> String {
+        json!({"error": {
+            "message": "Rejected reasoning effort",
+            "param": "reasoning_effort",
+            "code": code,
+        }})
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn explicit_reasoning_refusals_relax_only_effort_and_are_memoized() {
+        for (code, schema) in [
+            ("unsupported_parameter", None),
+            (
+                "unsupported_value",
+                Some(json!({
+                    "type": "object",
+                    "properties": {"entities": {"type": "array", "items": {"type": "string"}}},
+                    "required": ["entities"],
+                    "additionalProperties": false,
+                })),
+            ),
+        ] {
+            let (base, seen, server) =
+                reasoning_refusal_endpoint(code, reasoning_error(code)).await;
+            let model = "gpt-6-luna";
+            let client = OpenAIClient::with_endpoint(model, "sk-test", base);
+            let mut request = LlmRequest::new(model, "extract this");
+            request.response_schema = schema;
+            request.temperature = 0.3;
+            request.max_tokens = 128;
+            request.timeout = Duration::from_secs(5);
+
+            let expected = serde_json::from_slice::<Value>(
+                &serde_json::to_vec(&OpenAIRequestBody::from(&request)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(expected["reasoning_effort"], "none");
+            let mut relaxed = expected.clone();
+            relaxed.as_object_mut().unwrap().remove("reasoning_effort");
+
+            let reply = client.complete(request.clone()).await.unwrap();
+            assert_eq!(reply.content, r#"{"entities":[]}"#);
+            assert_eq!(&*seen.lock(), &[expected, relaxed.clone()]);
+
+            let reply = client.complete(request).await.unwrap();
+            assert_eq!(reply.content, r#"{"entities":[]}"#);
+            let seen = seen.lock();
+            assert_eq!(seen.len(), 3);
+            assert_eq!(seen[2], relaxed);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_or_unrequested_reasoning_effort_is_terminal() {
+        for (model, code, expected_effort) in [
+            ("gpt-6-luna", "invalid_type", Some(json!("none"))),
+            ("gpt-6.2-sol", "unsupported_value", None),
+        ] {
+            let refusal = reasoning_error(code);
+            let case = format!("terminal-{model}-{code}");
+            let (base, seen, server) = reasoning_refusal_endpoint(&case, refusal.clone()).await;
+            let client = OpenAIClient::with_endpoint(model, "sk-test", base);
+            let mut request = LlmRequest::new(model, "extract this");
+            request.timeout = Duration::from_secs(5);
+
+            let error = client.complete(request).await.unwrap_err();
+            assert!(
+                matches!(&error, LlmError::ProviderError { status: 400, message } if message == &refusal),
+                "{error:?}",
+            );
+            let seen = seen.lock();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0]["model"], model);
+            assert_eq!(seen[0].get("reasoning_effort"), expected_effort.as_ref());
+            server.abort();
         }
     }
 

@@ -416,6 +416,25 @@ mod tests {
             |f| matches!(f, brain_protocol::schema::ExtractorField::Patterns(p) if p.len() == 1),
         );
         assert!(has_patterns);
+
+        let row = crate::extractor::ops::extractor_lookup_by_qname(
+            &rtxn,
+            DeclScope::base("brain"),
+            "llm_predicate",
+        )
+        .unwrap()
+        .expect("brain:llm_predicate registered");
+        let ast: brain_protocol::schema::ExtractorDef =
+            serde_json::from_slice(&row.definition_blob).expect("decode brain:llm_predicate AST");
+        let model = ast.fields.iter().find_map(|field| match field {
+            brain_protocol::schema::ExtractorField::Model(model) => Some(model.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            model,
+            Some("gpt-6-luna"),
+            "brain:llm_predicate stored model"
+        );
     }
 
     #[test]

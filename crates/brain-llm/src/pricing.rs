@@ -267,10 +267,14 @@ impl ModelPricing {
     /// zero cost rather than guessing — see the module docs.
     #[must_use]
     pub fn for_model(model: &str) -> Option<Self> {
+        Self::matched_rate(model).map(|(_, pricing)| pricing)
+    }
+
+    fn matched_rate(model: &str) -> Option<(&'static str, Self)> {
         RATES
             .iter()
             .find(|(prefix, _)| model.starts_with(prefix))
-            .map(|(_, pricing)| *pricing)
+            .copied()
     }
 
     /// Micro-USD cost of one billed call.
@@ -301,17 +305,21 @@ impl ModelPricing {
     /// The response does not exist yet, so the figure comes from the request
     /// itself: [`LlmRequest::approx_input_tokens`] for the input side and
     /// `max_tokens` for the output, which is the most the provider can bill for
-    /// generation. The estimate uses the live input rate. The billed cost uses
-    /// the actual input, cache-read, and cache-write counts.
-    ///
-    /// Distinct from [`ModelPricing::cost_micro_usd`], which prices the usage a
-    /// provider reported after the fact. Both read the same rate row, so an
-    /// estimate and the recorded cost of one call cannot disagree about the rate.
+    /// generation. For Luna and Sol, the higher of the live and default
+    /// cache-write input rates bounds the billed cost at the modeled Standard
+    /// rates when billed input stays within the estimate and output stays within
+    /// the ceiling. Other models use the live input rate for estimates.
     #[must_use]
     pub fn estimate_request_micro_usd(&self, request: &LlmRequest) -> u64 {
+        let input_rate = match Self::matched_rate(&request.model) {
+            Some(("gpt-6-luna" | "gpt-6.2-sol", _)) => self
+                .input_nano_usd_per_token
+                .max(self.cache_write_nano_usd_per_token),
+            _ => self.input_nano_usd_per_token,
+        };
         let nano = request
             .approx_input_tokens()
-            .saturating_mul(self.input_nano_usd_per_token)
+            .saturating_mul(input_rate)
             .saturating_add(
                 u64::from(request.max_tokens).saturating_mul(self.output_nano_usd_per_token),
             );
@@ -336,10 +344,8 @@ mod tests {
         assert_eq!(pricing.estimate_request_micro_usd(&request), 502);
     }
 
-    /// The estimate prices every input token live, so the billed figure for the
-    /// same call can only come in at or under it.
     #[test]
-    fn an_estimate_is_an_upper_bound_on_the_billed_figure() {
+    fn a_live_input_estimate_covers_cache_reads_under_the_output_ceiling() {
         let mut request = LlmRequest::new("claude-haiku-4-5", "a".repeat(4_000));
         request.max_tokens = 500;
         let pricing = ModelPricing::for_model("claude-haiku-4-5").unwrap();
@@ -368,9 +374,9 @@ mod tests {
 
     #[test]
     fn gpt_6_standard_rates_cover_all_four_token_classes() {
-        for (model, rates, estimate) in [
-            ("gpt-6-luna", [100, 10, 125, 500], 150),
-            ("gpt-6.2-sol", [2_000, 100, 2_500, 10_000], 3_000),
+        for (model, rates) in [
+            ("gpt-6-luna", [100, 10, 125, 500]),
+            ("gpt-6.2-sol", [2_000, 100, 2_500, 10_000]),
         ] {
             let pricing = ModelPricing::for_model(model).unwrap();
             assert_eq!(
@@ -383,9 +389,22 @@ mod tests {
                 rates,
                 "{model}",
             );
+        }
+    }
+
+    #[test]
+    fn gpt_6_standard_estimates_cover_full_cache_writes_at_the_output_ceiling() {
+        for (model, expected) in [("gpt-6-luna", 175), ("gpt-6.2-sol", 3_500)] {
+            let pricing = ModelPricing::for_model(model).unwrap();
             let mut request = LlmRequest::new(model, "x".repeat(4_000));
             request.max_tokens = 100;
-            assert_eq!(pricing.estimate_request_micro_usd(&request), estimate);
+            let estimate = pricing.estimate_request_micro_usd(&request);
+            assert_eq!(estimate, expected, "{model}");
+            assert_eq!(
+                pricing.cost_micro_usd(0, 100, 1_000, 0),
+                estimate,
+                "{model}"
+            );
         }
     }
 
