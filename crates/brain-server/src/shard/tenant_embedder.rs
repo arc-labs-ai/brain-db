@@ -9,26 +9,20 @@
 //! # A tenant's dispatcher reports the shard's own fingerprint
 //!
 //! A tenant's dispatcher reports the fingerprint the shard's own embedder
-//! reports. The write path stamps every row with the shard embedder's
-//! fingerprint while embedding through the resolved tenant dispatcher; a
-//! dispatcher answering anything else would label a tenant's vectors with a
-//! provenance they do not have. Registration is what makes the shared
-//! fingerprint true: a credential is refused unless the vector space
-//! measured from its endpoint's own rows is the one this shard's index holds.
-//! This resolver does not re-probe.
+//! reports. A write stamps the fingerprint from its selected dispatcher.
+//! Registration verifies this shared fingerprint by measuring the vector
+//! space from the endpoint's rows against this shard's index.
 //!
 //! Each per-shard batch carries requests for one resolved dispatcher. A
 //! tenant's text is sent only to the endpoint and credential held by that
 //! tenant's own dispatcher; requests for another dispatcher cannot join the
 //! batch, even when their model fingerprints match.
 //!
-//! # Every failure is the operator's embedder
+//! # Absence and faults remain distinct
 //!
-//! Every failure resolves to `None`, which is how
-//! `brain_ops::handlers::embed_credential::embedder_for` lands on the
-//! operator's embedder: an unreadable store, a row that will not open, an
-//! endpoint no client can be built for. A tenant's write and a tenant's read
-//! are never refused because this tier could not answer.
+//! The resolver returns absence only when there is no credential for the
+//! requested scope. Callers choose their own absence policy and decide how
+//! to handle lookup or construction faults.
 //!
 //! # Rotation needs no invalidation protocol
 //!
@@ -43,17 +37,17 @@ use brain_embed::{Dispatcher, EmbedBatchFuture, EmbedFuture, VECTOR_DIM};
 use brain_llm::embedding::{
     ApiDispatcher, EmbedTransport, OpenAiEmbeddings, ReqwestTransport, VectorSpaceIdentity,
 };
-use brain_llm::EmbedEndpoint;
+use brain_llm::{EmbedEndpoint, EndpointError};
 use brain_metadata::llm_credential::{CredentialStatus, LlmCredentialAccess};
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
-use brain_ops::embed_credential::TenantEmbedderResolver;
+use brain_ops::embed_credential::{TenantEmbedderResolutionError, TenantEmbedderResolver};
 use parking_lot::Mutex;
 
 /// The seam to the process's shared HTTP client pool.
 ///
 /// `transport_for` answers `None` when the pool will not serve that dialect or
-/// endpoint and the caller then embeds on the operator's key. The client is
-/// shared per `(kind, base_url)`, so a thousand tenants on one endpoint hold
+/// endpoint. The client is shared per `(kind, base_url)`, so a thousand tenants
+/// on one endpoint hold
 /// one connection pool between them. `namespace` is carried so a pool can
 /// meter one tenant's in-flight requests and bytes against the rest.
 pub trait EmbedTransportPool: Send + Sync + std::fmt::Debug {
@@ -190,146 +184,73 @@ impl StoreTenantEmbedderResolver {
     }
 
     /// Builds a dispatcher according to the credential's provider dialect.
-    fn build(&self, namespace: &str, status: &CredentialStatus) -> Option<Arc<dyn Dispatcher>> {
-        match status.kind {
-            ProviderKind::OpenAi => self.build_openai(namespace, status),
-            ProviderKind::Anthropic => {
-                tracing::warn!(
-                    target: "brain_server::tenant_embedder",
-                    namespace,
-                    provider = %status.provider,
-                    model = %status.model,
-                    base_url = %status.base_url,
-                    "embedding credential uses a provider dialect with no framed embeddings shape",
-                );
-                None
-            }
-        }
-    }
-
-    /// Builds the OpenAI-shaped dispatcher for an opened embedding credential.
-    fn build_openai(
+    fn build(
         &self,
         namespace: &str,
+        space: [u8; 16],
         status: &CredentialStatus,
-    ) -> Option<Arc<dyn Dispatcher>> {
-        let transport = match self.transports.transport_for(
-            namespace,
-            status.kind,
-            &status.base_url,
-        ) {
-            Some(transport) => transport,
-            None => {
-                tracing::warn!(
-                    target: "brain_server::tenant_embedder",
-                    namespace,
-                    provider = %status.provider,
-                    model = %status.model,
-                    base_url = %status.base_url,
-                    "no shared transport serves the tenant's embedding endpoint; embedding on the operator's key",
-                );
-                return None;
-            }
-        };
+    ) -> Result<Arc<dyn Dispatcher>, TenantEmbedderResolutionError> {
+        use TenantEmbedderResolutionError as Error;
 
-        let api_key = match self.credentials.open(
-            namespace,
-            status.space,
-            CredentialPurpose::Embedding,
-        ) {
-            Ok(Some((_, key))) => match String::from_utf8(key.to_vec()) {
-                Ok(key) => key,
-                Err(e) => {
-                    tracing::error!(
-                        target: "brain_server::tenant_embedder",
-                        namespace,
-                        provider = %status.provider,
-                        model = %status.model,
-                        base_url = %status.base_url,
-                        error = %e,
-                        "stored embedding credential is not a provider key",
-                    );
-                    return None;
-                }
-            },
-            Ok(None) => return None,
-            Err(e) => {
-                tracing::error!(
-                    target: "brain_server::tenant_embedder",
-                    namespace,
-                    provider = %status.provider,
-                    model = %status.model,
-                    base_url = %status.base_url,
-                    error = %e,
-                    "could not open this namespace's embedding credential; embedding on the operator's key",
-                );
-                return None;
-            }
-        };
-
-        let endpoint = match EmbedEndpoint::new(
+        if status.kind != ProviderKind::OpenAi {
+            return Err(Error::UnsupportedProvider);
+        }
+        let endpoint = EmbedEndpoint::new(
             &status.provider,
             &status.base_url,
             &status.model,
             u32::try_from(VECTOR_DIM).expect("the stored width fits a u32"),
-        ) {
-            Ok(endpoint) => endpoint,
-            Err(e) => {
-                tracing::warn!(
-                    target: "brain_server::tenant_embedder",
-                    namespace,
-                    provider = %status.provider,
-                    model = %status.model,
-                    base_url = %status.base_url,
-                    error = %e,
-                    "could not build the tenant's embedding endpoint; embedding on the operator's key",
-                );
-                return None;
-            }
-        };
-        let provider = match OpenAiEmbeddings::new(endpoint, api_key) {
-            Some(provider) => provider,
-            None => {
-                tracing::warn!(
-                    target: "brain_server::tenant_embedder",
-                    namespace,
-                    provider = %status.provider,
-                    model = %status.model,
-                    base_url = %status.base_url,
-                    "could not build the tenant's embedding client; embedding on the operator's key",
-                );
-                return None;
-            }
-        };
-        Some(Arc::new(ShardBoundEmbedder {
+        )
+        .map_err(redacted_endpoint_error)?;
+        let transport = self
+            .transports
+            .transport_for(namespace, status.kind, &status.base_url)
+            .ok_or(Error::TransportUnavailable)?;
+
+        let (opened_status, key) = self
+            .credentials
+            .open(namespace, space, CredentialPurpose::Embedding)
+            .map_err(Error::CredentialOpen)?
+            .ok_or(Error::CredentialChanged)?;
+        if opened_status != *status {
+            return Err(Error::CredentialChanged);
+        }
+        let api_key = std::str::from_utf8(&key).map_err(Error::InvalidCredential)?;
+        let provider = OpenAiEmbeddings::new(endpoint, api_key).ok_or(Error::DispatcherBuild)?;
+        Ok(Arc::new(ShardBoundEmbedder {
             inner: ApiDispatcher::with_transport(provider, transport, &self.bound_identity),
             fingerprint: self.shard_embedding_model_fp,
         }))
     }
 }
 
+fn redacted_endpoint_error(error: EndpointError) -> TenantEmbedderResolutionError {
+    let reason = match error {
+        EndpointError::MalformedUrl { .. } => "malformed URL",
+        EndpointError::UnsupportedScheme { .. } => "unsupported URL scheme",
+        EndpointError::NoHost { .. } => "missing URL host",
+        EndpointError::CleartextCredential { .. } => "cleartext credential transport",
+        EndpointError::MissingApiVersion { .. } => "missing API version",
+        EndpointError::Blank { .. } => "blank required field",
+        EndpointError::UnsupportedDimensions { .. } => "unsupported embedding dimensions",
+    };
+    TenantEmbedderResolutionError::InvalidEndpoint(reason)
+}
+
 impl TenantEmbedderResolver for StoreTenantEmbedderResolver {
-    /// Returns the embedder for this tenant at this scope, or `None` when
-    /// there is nothing to serve them with.
-    ///
-    /// The row is resolved before it is opened, so a resolution that hits the
-    /// cache costs one point read and no unseal.
-    fn embedder_for(&self, namespace: &str, space: [u8; 16]) -> Option<Arc<dyn Dispatcher>> {
-        let status = match self
+    /// Returns the embedder for this tenant at this scope. A cache hit costs
+    /// one point read and avoids opening the sealed key.
+    fn embedder_for(
+        &self,
+        namespace: &str,
+        space: [u8; 16],
+    ) -> Result<Option<Arc<dyn Dispatcher>>, TenantEmbedderResolutionError> {
+        let Some(status) = self
             .credentials
             .resolve(namespace, space, CredentialPurpose::Embedding)
-        {
-            Ok(Some(status)) => status,
-            Ok(None) => return None,
-            Err(e) => {
-                tracing::error!(
-                    target: "brain_server::tenant_embedder",
-                    namespace,
-                    error = %e,
-                    "could not read this namespace's embedding credential; embedding on the operator's key",
-                );
-                return None;
-            }
+            .map_err(TenantEmbedderResolutionError::CredentialLookup)?
+        else {
+            return Ok(None);
         };
         let key = (
             namespace.to_string(),
@@ -340,11 +261,11 @@ impl TenantEmbedderResolver for StoreTenantEmbedderResolver {
             status.created_at_unix_nanos,
         );
         if let Some(dispatcher) = self.dispatchers.lock().get(&key) {
-            return Some(dispatcher.clone());
+            return Ok(Some(dispatcher.clone()));
         }
-        let dispatcher = self.build(namespace, &status)?;
+        let dispatcher = self.build(namespace, space, &status)?;
         self.dispatchers.lock().insert(key, dispatcher.clone());
-        Some(dispatcher)
+        Ok(Some(dispatcher))
     }
 }
 
@@ -620,6 +541,7 @@ mod tests {
         let resolver = resolver(tenant_access, &transport);
         let dispatcher = resolver
             .embedder_for(NS, SPACE_BASE)
+            .expect("tenant resolution")
             .expect("the tenant embedder");
         embed_once(&dispatcher);
         assert_eq!(transport.keys(), vec!["sk-tenant-embedding"]);
@@ -657,11 +579,13 @@ mod tests {
         embed_once(
             &resolver
                 .embedder_for(NS, SPACE_BASE)
+                .expect("tenant resolution")
                 .expect("the first tenant's embedder"),
         );
         embed_once(
             &resolver
                 .embedder_for(OTHER_NS, SPACE_BASE)
+                .expect("tenant resolution")
                 .expect("the second tenant's embedder"),
         );
         assert_eq!(transport.keys(), vec!["sk-acme", "sk-globex"]);
@@ -674,9 +598,9 @@ mod tests {
         );
     }
 
-    /// A namespace without a credential falls back to the operator's embedder.
+    /// A known namespace with no embedding credential resolves to absence.
     #[test]
-    fn a_namespace_with_no_credential_resolves_to_the_operator() {
+    fn a_namespace_with_no_credential_resolves_to_absence() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let tenant_access = access(&dir, ring());
         register(
@@ -689,11 +613,11 @@ mod tests {
         );
         let transport = ScriptedTransport::new();
         let tenant = resolver(tenant_access, &transport);
-        assert!(tenant.embedder_for(OTHER_NS, SPACE_BASE).is_none());
+        assert!(tenant.embedder_for(OTHER_NS, SPACE_BASE).unwrap().is_none());
 
         let empty_dir = tempfile::tempdir().expect("an empty temp dir");
         let empty = resolver(access(&empty_dir, ring()), &transport);
-        assert!(empty.embedder_for(NS, SPACE_BASE).is_none());
+        assert!(empty.embedder_for(NS, SPACE_BASE).unwrap().is_none());
         assert!(transport.keys().is_empty());
     }
 
@@ -723,11 +647,13 @@ mod tests {
         embed_once(
             &resolver
                 .embedder_for(NS, TENANT_SPACE)
+                .expect("tenant resolution")
                 .expect("the space embedder"),
         );
         embed_once(
             &resolver
                 .embedder_for(NS, ANOTHER_SPACE)
+                .expect("tenant resolution")
                 .expect("the namespace embedder"),
         );
         assert_eq!(
@@ -752,13 +678,14 @@ mod tests {
         let transport = ScriptedTransport::new();
         assert!(resolver(access, &transport)
             .embedder_for(NS, SPACE_BASE)
+            .unwrap()
             .is_none());
         assert!(transport.keys().is_empty());
     }
 
-    /// A credential sealed by an unrelated key ring falls back instead of failing the caller.
+    /// A credential sealed by an unrelated key ring produces an open failure.
     #[test]
-    fn an_unsealable_row_falls_back_rather_than_failing() {
+    fn an_unsealable_row_has_a_typed_open_failure() {
         let dir = tempfile::tempdir().expect("a temp dir");
         {
             let first = access(&dir, ring());
@@ -773,9 +700,10 @@ mod tests {
         }
         let second = access(&dir, ring());
         let transport = ScriptedTransport::new();
-        assert!(resolver(second, &transport)
-            .embedder_for(NS, SPACE_BASE)
-            .is_none());
+        assert!(matches!(
+            resolver(second, &transport).embedder_for(NS, SPACE_BASE),
+            Err(TenantEmbedderResolutionError::CredentialOpen(_))
+        ));
         assert!(transport.keys().is_empty());
     }
 
@@ -796,6 +724,7 @@ mod tests {
         let resolver = resolver(access, &transport);
         let dispatcher = resolver
             .embedder_for(NS, SPACE_BASE)
+            .expect("tenant resolution")
             .expect("the tenant embedder");
         let identity_fp = brain_embed::compute_api_fingerprint(
             bound_identity().as_str(),
@@ -806,9 +735,9 @@ mod tests {
         assert_eq!(dispatcher.fingerprint(), SHARD_FP);
     }
 
-    /// A transport pool that declines the endpoint causes the operator fallback.
+    /// A transport pool that declines the endpoint returns a resolution fault.
     #[test]
-    fn a_pool_that_serves_no_transport_falls_back() {
+    fn a_pool_that_serves_no_transport_is_unavailable() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let access = access(&dir, ring());
         register(
@@ -821,12 +750,15 @@ mod tests {
         );
         let resolver =
             StoreTenantEmbedderResolver::new(access, Arc::new(NoPool), bound_identity(), SHARD_FP);
-        assert!(resolver.embedder_for(NS, SPACE_BASE).is_none());
+        assert!(matches!(
+            resolver.embedder_for(NS, SPACE_BASE),
+            Err(TenantEmbedderResolutionError::TransportUnavailable)
+        ));
     }
 
     /// A cleartext public endpoint is not an endpoint a client may be built for.
     #[test]
-    fn an_endpoint_no_credential_may_be_sent_to_falls_back() {
+    fn an_endpoint_no_credential_may_be_sent_to_is_invalid() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let access = access(&dir, ring());
         register(
@@ -838,9 +770,12 @@ mod tests {
             NOW,
         );
         let transport = ScriptedTransport::new();
-        assert!(resolver(access, &transport)
-            .embedder_for(NS, SPACE_BASE)
-            .is_none());
+        assert!(matches!(
+            resolver(access, &transport).embedder_for(NS, SPACE_BASE),
+            Err(TenantEmbedderResolutionError::InvalidEndpoint(
+                "cleartext credential transport"
+            ))
+        ));
         assert!(transport.keys().is_empty());
     }
 
@@ -862,6 +797,7 @@ mod tests {
         embed_once(
             &resolver
                 .embedder_for(NS, SPACE_BASE)
+                .expect("tenant resolution")
                 .expect("the first tenant embedder"),
         );
         register(
@@ -875,6 +811,7 @@ mod tests {
         embed_once(
             &resolver
                 .embedder_for(NS, SPACE_BASE)
+                .expect("tenant resolution")
                 .expect("the rotated tenant embedder"),
         );
         assert_eq!(transport.keys(), vec!["sk-first-key", "sk-second-key"]);
@@ -895,8 +832,8 @@ mod tests {
         );
         let transport = ScriptedTransport::new();
         let resolver = resolver(access, &transport);
-        assert!(resolver.embedder_for(NS, TENANT_SPACE).is_some());
-        assert!(resolver.embedder_for(NS, ANOTHER_SPACE).is_some());
+        assert!(resolver.embedder_for(NS, TENANT_SPACE).unwrap().is_some());
+        assert!(resolver.embedder_for(NS, ANOTHER_SPACE).unwrap().is_some());
         assert!(format!("{resolver:?}").contains("cached_dispatchers: 1"));
     }
 }

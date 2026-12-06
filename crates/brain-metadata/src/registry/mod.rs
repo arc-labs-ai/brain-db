@@ -211,39 +211,32 @@ fn touch_session_row(
     let key = session_key(namespace_id, space_id, session_id);
     let mut sessions = wtxn.open_table(SESSIONS_TABLE)?;
     let mut scope = wtxn.open_table(SESSION_BY_SCOPE_TABLE)?;
-    let existing = {
-        let g = sessions.get(&key)?;
-        g.map(|v| v.value())
-    };
-    match existing {
-        Some(mut m) => {
-            if at > m.last_active_unix_nanos {
-                let old =
-                    session_scope_key(namespace_id, space_id, m.last_active_unix_nanos, session_id);
-                scope.remove(&old)?;
-                m.last_active_unix_nanos = at;
-                scope.insert(
-                    &session_scope_key(namespace_id, space_id, at, session_id),
-                    &(),
-                )?;
-            }
-            if memory_is_new {
-                m.memory_count = m.memory_count.saturating_add(1);
-            }
-            sessions.insert(&key, &m)?;
-            Ok(false)
-        }
-        None => {
-            let mut m = SessionMetadata::new(at, None);
-            m.memory_count = u32::from(memory_is_new);
-            sessions.insert(&key, &m)?;
+    if let Some(mut row) = sessions.get_mut(&key)? {
+        let mut m = row.value();
+        if at > m.last_active_unix_nanos {
+            let old =
+                session_scope_key(namespace_id, space_id, m.last_active_unix_nanos, session_id);
+            scope.remove(&old)?;
+            m.last_active_unix_nanos = at;
             scope.insert(
                 &session_scope_key(namespace_id, space_id, at, session_id),
                 &(),
             )?;
-            Ok(true)
         }
+        if memory_is_new {
+            m.memory_count = m.memory_count.saturating_add(1);
+        }
+        row.insert(&m)?;
+        return Ok(false);
     }
+    let mut m = SessionMetadata::new(at, None);
+    m.memory_count = u32::from(memory_is_new);
+    sessions.insert(&key, &m)?;
+    scope.insert(
+        &session_scope_key(namespace_id, space_id, at, session_id),
+        &(),
+    )?;
+    Ok(true)
 }
 
 /// Bring the owning space's registry row into being, or advance it, BEFORE
@@ -264,30 +257,23 @@ fn ensure_space_row(
 ) -> Result<(), RegistryError> {
     let key = space_key(namespace_id, space_id);
     let mut spaces = wtxn.open_table(SPACES_TABLE)?;
-    let existing = {
-        let g = spaces.get(&key)?;
-        g.map(|v| v.value())
-    };
-    match existing {
-        Some(mut m) => {
-            m.last_active_unix_nanos = m.last_active_unix_nanos.max(at);
-            // Back-fill the human string on a row first created without one
-            // (e.g. an implicit touch that preceded any string-bearing write).
-            if m.space_string.is_empty() && !space_string.is_empty() {
-                m.space_string = space_string.to_string();
-            }
-            spaces.insert(&key, &m)?;
+    if let Some(mut row) = spaces.get_mut(&key)? {
+        let mut m = row.value();
+        m.last_active_unix_nanos = m.last_active_unix_nanos.max(at);
+        // Back-fill the human string on a row first created without one
+        // (e.g. an implicit touch that preceded any string-bearing write).
+        if m.space_string.is_empty() && !space_string.is_empty() {
+            m.space_string = space_string.to_string();
         }
-        None => {
-            // The implicit space: this write is what brings it into
-            // being, so this is where its key is minted. Minted before
-            // the row is written, so a refusal leaves no registry row
-            // for a space with no key.
-            mint_space_key(space_keys, namespace_id, space_id)?;
-            let m = SpaceMetadata::new(at, space_string.to_string(), None);
-            spaces.insert(&key, &m)?;
-        }
+        row.insert(&m)?;
+        return Ok(());
     }
+    // The implicit space: this write is what brings it into being, so this
+    // is where its key is minted. Minted before the row is written, so a
+    // refusal leaves no registry row for a space with no key.
+    mint_space_key(space_keys, namespace_id, space_id)?;
+    let m = SpaceMetadata::new(at, space_string.to_string(), None);
+    spaces.insert(&key, &m)?;
     Ok(())
 }
 
@@ -310,20 +296,17 @@ fn bump_space_counts(
     }
     let key = space_key(namespace_id, space_id);
     let mut spaces = wtxn.open_table(SPACES_TABLE)?;
-    let existing = {
-        let g = spaces.get(&key)?;
-        g.map(|v| v.value())
-    };
-    let Some(mut m) = existing else {
+    let Some(mut row) = spaces.get_mut(&key)? else {
         return Ok(());
     };
+    let mut m = row.value();
     if memory_is_new {
         m.memory_count = m.memory_count.saturating_add(1);
     }
     if session_created {
         m.session_count = m.session_count.saturating_add(1);
     }
-    spaces.insert(&key, &m)?;
+    row.insert(&m)?;
     Ok(())
 }
 
@@ -336,12 +319,12 @@ pub fn tombstone_session_memory(
 ) -> Result<(), RegistryError> {
     let key = session_key(namespace_id, space_id, session_id);
     let mut sessions = wtxn.open_table(SESSIONS_TABLE)?;
-    let existing = sessions.get(&key)?.map(|row| row.value());
-    if let Some(mut row) = existing {
+    if let Some(mut guard) = sessions.get_mut(&key)? {
+        let mut row = guard.value();
         // A saturated count stays saturated until a complete recount.
         if row.memory_count != u32::MAX {
             row.memory_count = row.memory_count.saturating_sub(1);
-            sessions.insert(&key, &row)?;
+            guard.insert(&row)?;
         }
     }
     Ok(())
@@ -391,16 +374,13 @@ pub fn tombstone_space_memory(
 ) -> Result<(), RegistryError> {
     let key = space_key(namespace_id, space_id);
     let mut spaces = wtxn.open_table(SPACES_TABLE)?;
-    let existing = {
-        let g = spaces.get(&key)?;
-        g.map(|v| v.value())
-    };
-    let Some(mut m) = existing else {
+    let Some(mut row) = spaces.get_mut(&key)? else {
         return Ok(());
     };
+    let mut m = row.value();
     m.memory_count = m.memory_count.saturating_sub(1);
     m.tombstone_count = m.tombstone_count.saturating_add(1);
-    spaces.insert(&key, &m)?;
+    row.insert(&m)?;
     Ok(())
 }
 
@@ -414,16 +394,13 @@ pub fn restore_space_memory(
 ) -> Result<(), RegistryError> {
     let key = space_key(namespace_id, space_id);
     let mut spaces = wtxn.open_table(SPACES_TABLE)?;
-    let existing = {
-        let g = spaces.get(&key)?;
-        g.map(|v| v.value())
-    };
-    let Some(mut m) = existing else {
+    let Some(mut row) = spaces.get_mut(&key)? else {
         return Ok(());
     };
+    let mut m = row.value();
     m.memory_count = m.memory_count.saturating_add(1);
     m.tombstone_count = m.tombstone_count.saturating_sub(1);
-    spaces.insert(&key, &m)?;
+    row.insert(&m)?;
     Ok(())
 }
 
@@ -437,19 +414,16 @@ pub(crate) fn drop_space_memory(
 ) -> Result<(), RegistryError> {
     let key = space_key(namespace_id, space_id);
     let mut spaces = wtxn.open_table(SPACES_TABLE)?;
-    let existing = {
-        let g = spaces.get(&key)?;
-        g.map(|v| v.value())
-    };
-    let Some(mut m) = existing else {
+    let Some(mut row) = spaces.get_mut(&key)? else {
         return Ok(());
     };
+    let mut m = row.value();
     if was_active {
         m.memory_count = m.memory_count.saturating_sub(1);
     } else {
         m.tombstone_count = m.tombstone_count.saturating_sub(1);
     }
-    spaces.insert(&key, &m)?;
+    row.insert(&m)?;
     Ok(())
 }
 
@@ -495,8 +469,10 @@ pub fn space_get(
     space_id: [u8; 16],
 ) -> Result<Option<SpaceMetadata>, RegistryError> {
     let t = rtxn.open_table(SPACES_TABLE)?;
-    Ok(t.get(&space_key(namespace_id, space_id))?
-        .map(|g| g.value()))
+    let row = t
+        .get(&space_key(namespace_id, space_id))?
+        .map(|g| g.value());
+    Ok(row)
 }
 
 /// List a namespace's spaces via a single range scan over the namespace
@@ -650,8 +626,10 @@ pub fn session_get(
     session_id: u64,
 ) -> Result<Option<SessionMetadata>, RegistryError> {
     let t = rtxn.open_table(SESSIONS_TABLE)?;
-    Ok(t.get(&session_key(namespace_id, space_id, session_id))?
-        .map(|g| g.value()))
+    let row = t
+        .get(&session_key(namespace_id, space_id, session_id))?
+        .map(|g| g.value());
+    Ok(row)
 }
 
 /// List one `(namespace, space)`'s sessions newest-first via a reverse range
@@ -720,13 +698,10 @@ pub fn session_delete_registry(
     }
     let mut spaces = wtxn.open_table(SPACES_TABLE)?;
     let skey = space_key(namespace_id, space_id);
-    let cur = {
-        let g = spaces.get(&skey)?;
-        g.map(|v| v.value())
-    };
-    if let Some(mut sm) = cur {
+    if let Some(mut row) = spaces.get_mut(&skey)? {
+        let mut sm = row.value();
         sm.session_count = sm.session_count.saturating_sub(1);
-        spaces.insert(&skey, &sm)?;
+        row.insert(&sm)?;
     }
     Ok(true)
 }

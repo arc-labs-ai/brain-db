@@ -20,8 +20,9 @@ pub use payload::{
     CheckpointBeginPayload, CheckpointEndPayload, ConsolidatePayload, EdgePayload,
     EmbeddingModelFp, EncodePayload, ForgetMode, ForgetPayload, ForgetReason, LinkPayload,
     MigrateEmbeddingPayload, ReclaimPayload, RelationLinkPayload, RelationSupersedePayload,
-    RelationTombstonePayload, TxnAbortPayload, TxnBeginPayload, TxnCommitPayload, UnlinkPayload,
-    UpdateKindPayload, UpdateSessionPayload, WalPayload, WalPayloadError, VECTOR_DIMS_MAX,
+    RelationTombstonePayload, SpaceEncodePayload, SpaceEncodePayloadError, TxnAbortPayload,
+    TxnBeginPayload, TxnCommitPayload, UnlinkPayload, UpdateKindPayload, UpdateSessionPayload,
+    WalPayload, WalPayloadError, VECTOR_DIMS_MAX,
 };
 pub use reader::{DecodeFailure, SegmentInfo, SurvivorScan, WalReadError, WalReader};
 pub use record::{

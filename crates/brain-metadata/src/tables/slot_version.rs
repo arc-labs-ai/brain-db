@@ -171,7 +171,8 @@ pub fn version_for_next_occupant(
         });
     }
     let table = rtxn.open_table(SLOT_VERSIONS_TABLE)?;
-    Ok(table.get(&slot)?.map_or(1u32, |access| access.value()))
+    let version = table.get(&slot)?.map_or(1u32, |access| access.value());
+    Ok(version)
 }
 
 /// The key of a memory row still occupying `(namespace, slot)`, if there is
@@ -193,10 +194,11 @@ fn occupant_at(
     )
     .to_be_bytes();
     let table = rtxn.open_table(crate::tables::memory::MEMORIES_TABLE)?;
-    match table.range(first..=last)?.next() {
-        Some(row) => Ok(Some(row?.0.value())),
-        None => Ok(None),
-    }
+    let occupant = match table.range(first..=last)?.next() {
+        Some(row) => Some(row?.0.value()),
+        None => None,
+    };
+    Ok(occupant)
 }
 
 #[cfg(all(test, not(miri)))]

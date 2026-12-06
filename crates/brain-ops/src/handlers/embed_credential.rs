@@ -331,17 +331,11 @@ pub fn resolve_embed_credential(
         .map_err(storage_error)
 }
 
-/// Which key this write's embed will be billed to, or a refusal.
+/// Estimate embedding billing from credential status.
 ///
-/// One point read on the write path, and only when a credential store is
-/// wired. Under [`NoEmbedCredentialPolicy::RefuseWrite`] a tenant with no
-/// credential is refused with the same terminal, actionable shape the chat
-/// tier uses for a missing key; under the default the operator's key serves
-/// the write.
-///
-/// A storage fault always falls back to the operator's key rather than
-/// refusing: the fault says nothing about whether the tenant has a key, and
-/// the alternative is a local storage problem taking a tenant's writes down.
+/// This advisory lookup retains its operator estimate if storage is
+/// unavailable. ENCODE uses [`embedder_for_reactor_safe`] to make the actual
+/// dispatcher and write-admission decision.
 ///
 /// # Errors
 /// `LlmCredentialMissing` when the policy refuses writes and the tenant owns
@@ -358,33 +352,23 @@ pub fn embed_billing_for_write(
         }),
         Ok(None) => match ctx.no_embed_credential_policy {
             NoEmbedCredentialPolicy::FallbackToOperator => Ok(EmbedBilling::Operator),
-            NoEmbedCredentialPolicy::RefuseWrite => Err(OpError::LlmCredentialMissing {
-                namespace: namespace.to_string(),
-                detail: format!(
-                    "namespace {namespace} has registered no embedding credential and this \
-                     deployment does not embed on the operator's key; register one with \
-                     EMBED_CREDENTIAL_PUT"
-                ),
-            }),
+            NoEmbedCredentialPolicy::RefuseWrite => Err(missing_embed_credential(namespace)),
         },
-        Err(e) => {
-            tracing::error!(
+        Err(_) => {
+            tracing::warn!(
                 target: "brain_ops::embed_credential",
                 namespace,
-                error = %e,
-                "could not read this namespace's embedding credential; embedding on the \
-                 operator's key for this write",
+                "could not estimate tenant embedding billing from credential status",
             );
             Ok(EmbedBilling::Operator)
         }
     }
 }
 
-/// The embedder work on behalf of `(namespace, space)` should run through.
+/// Select the embedder for a read on behalf of `(namespace, space)`.
 ///
-/// Falls back to the shard's own embedder when no tenant resolver is wired or
-/// the tenant has registered nothing, which is what makes this safe to call
-/// unconditionally.
+/// Reads can use the shard embedder when tenant resolution is absent or
+/// unavailable. The write credential policy applies to write selection.
 #[must_use]
 pub fn embedder_for<'a>(
     ctx: &'a OpsContext,
@@ -392,12 +376,62 @@ pub fn embedder_for<'a>(
     space: [u8; 16],
 ) -> std::borrow::Cow<'a, std::sync::Arc<dyn brain_embed::Dispatcher>> {
     use std::borrow::Cow;
-    match ctx.tenant_embedder_resolver.as_ref() {
-        Some(r) => match r.embedder_for(namespace, space) {
-            Some(d) => Cow::Owned(d),
-            None => Cow::Borrowed(&ctx.executor.embedder),
-        },
-        None => Cow::Borrowed(&ctx.executor.embedder),
+    if let Some(resolver) = ctx.tenant_embedder_resolver.as_deref() {
+        match resolver.embedder_for(namespace, space) {
+            Ok(Some(dispatcher)) => return Cow::Owned(dispatcher),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                target: "brain_ops::embed_credential",
+                namespace,
+                %error,
+                "tenant embedding unavailable for read; using shard embedder"
+            ),
+        }
+    }
+    Cow::Borrowed(&ctx.executor.embedder)
+}
+
+/// Resolve the write dispatcher outside the shard reactor and retain its identity.
+/// Only an absent credential may use the configured operator fallback.
+pub async fn embedder_for_reactor_safe(
+    ctx: &OpsContext,
+    namespace: &str,
+    space: [u8; 16],
+) -> Result<std::sync::Arc<dyn brain_embed::Dispatcher>, OpError> {
+    let resolved = if let Some(resolver) = ctx.tenant_embedder_resolver.clone() {
+        let scope_namespace = namespace.to_owned();
+        glommio::executor()
+            .spawn_blocking(move || resolver.embedder_for(&scope_namespace, space))
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    target: "brain_ops::embed_credential",
+                    namespace,
+                    %error,
+                    "tenant embedding unavailable for write"
+                );
+                OpError::NamespaceStorageUnavailable {
+                    detail: error.to_string(),
+                }
+            })?
+    } else {
+        None
+    };
+    match (resolved, ctx.no_embed_credential_policy) {
+        (Some(dispatcher), _) => Ok(dispatcher),
+        (None, NoEmbedCredentialPolicy::FallbackToOperator) => Ok(ctx.executor.embedder.clone()),
+        (None, NoEmbedCredentialPolicy::RefuseWrite) => Err(missing_embed_credential(namespace)),
+    }
+}
+
+fn missing_embed_credential(namespace: &str) -> OpError {
+    OpError::LlmCredentialMissing {
+        namespace: namespace.to_owned(),
+        detail: format!(
+            "namespace {namespace} has registered no embedding credential and this \
+             deployment does not embed on the operator's key; register one with \
+             EMBED_CREDENTIAL_PUT"
+        ),
     }
 }
 
@@ -424,22 +458,6 @@ pub fn caller_namespace_name(ctx: &OpsContext) -> String {
                 .flatten()
         })
         .unwrap_or_else(|| brain_extractors::SYSTEM_NAMESPACE.to_string())
-}
-
-/// Refuse a write whose tenant has no embedding credential, when the operator
-/// has said to.
-///
-/// # Errors
-/// `LlmCredentialMissing` under [`NoEmbedCredentialPolicy::RefuseWrite`].
-pub fn reject_if_no_embed_credential(ctx: &OpsContext) -> Result<(), OpError> {
-    if ctx.no_embed_credential_policy == NoEmbedCredentialPolicy::FallbackToOperator {
-        // Nothing to establish: every outcome admits the write, so the point
-        // read is not taken at all.
-        return Ok(());
-    }
-    let namespace = caller_namespace_name(ctx);
-    let space: [u8; 16] = ctx.executor.caller_space.into();
-    embed_billing_for_write(ctx, &namespace, space).map(|_| ())
 }
 
 /// Whether a resolved credential came from the namespace base rather than the

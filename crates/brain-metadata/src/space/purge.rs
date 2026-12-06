@@ -64,7 +64,9 @@ use crate::tables::entity::{
     ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
 };
 use crate::tables::entity_mention::{
-    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, RELATIONS_BY_SUBJECT_TABLE,
+    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
+    ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
+    RELATIONS_BY_SUBJECT_TABLE,
 };
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
@@ -951,15 +953,41 @@ fn purge_scoped_indexes(
         (ns, sp, 0u32, [0u8; 32], [0u8; 16]),
         (ns, sp, u32::MAX, [0xFFu8; 32], [0xFFu8; 16])
     );
-    // The mention enumeration indexes and the relation-by-subject index
-    // are scope-prefixed, so the space's rows go with the space. The
-    // mentions themselves are keyed by entity id and are removed with
-    // their entity rows, which this purge already enumerated.
+    // Stable spellings, independent citations, and all three mention
+    // enumeration indexes carry an exact `(namespace, space)` prefix.
+    // Remove every tier of that scoped data together so no stale citation
+    // can keep a sibling spelling renderable after the owning space is gone.
+    purge_range!(
+        wtxn,
+        ENTITY_MENTIONS_TABLE,
+        (ns, sp, [0u8; 16], 0u64, [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], u64::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        ENTITY_MENTION_CITATIONS_TABLE,
+        (ns, sp, [0u8; 16], 0u64, [0u8; 16], [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], u64::MAX, [0xFFu8; 16], [0xFFu8; 16])
+    );
     purge_range!(
         wtxn,
         ENTITY_MENTIONS_BY_SUBJECT_TABLE,
         (ns, sp, [0u8; 16], [0u8; 16], 0u64, [0u8; 16]),
         (ns, sp, [0xFFu8; 16], [0xFFu8; 16], u64::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE,
+        (ns, sp, 0u64, [0u8; 16], 0u64, [0u8; 16], [0u8; 16]),
+        (
+            ns,
+            sp,
+            u64::MAX,
+            [0xFFu8; 16],
+            u64::MAX,
+            [0xFFu8; 16],
+            [0xFFu8; 16]
+        )
     );
     purge_range!(
         wtxn,
@@ -2138,6 +2166,106 @@ mod tests {
         }
     }
 
+    #[test]
+    fn purge_removes_only_the_exact_spaces_stable_mentions_and_citations() {
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "mentions-doomed");
+        let sibling = seed(&db, "acme", "mentions-sibling");
+
+        let count_scope = |namespace_id: u32, space: [u8; 16]| {
+            let rtxn = db.read_txn().expect("read txn");
+            let stable = rtxn
+                .open_table(ENTITY_MENTIONS_TABLE)
+                .expect("stable mentions")
+                .range(
+                    (namespace_id, space, [0; 16], 0, [0; 16])
+                        ..=(namespace_id, space, [0xFF; 16], u64::MAX, [0xFF; 16]),
+                )
+                .expect("stable mention range")
+                .count();
+            let citations = rtxn
+                .open_table(ENTITY_MENTION_CITATIONS_TABLE)
+                .expect("mention citations")
+                .range(
+                    (namespace_id, space, [0; 16], 0, [0; 16], [0; 16])
+                        ..=(
+                            namespace_id,
+                            space,
+                            [0xFF; 16],
+                            u64::MAX,
+                            [0xFF; 16],
+                            [0xFF; 16],
+                        ),
+                )
+                .expect("citation range")
+                .count();
+            let by_subject = rtxn
+                .open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)
+                .expect("mention subject index")
+                .range(
+                    (namespace_id, space, [0; 16], [0; 16], 0, [0; 16])
+                        ..=(
+                            namespace_id,
+                            space,
+                            [0xFF; 16],
+                            [0xFF; 16],
+                            u64::MAX,
+                            [0xFF; 16],
+                        ),
+                )
+                .expect("subject mention range")
+                .count();
+            let by_memory = rtxn
+                .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)
+                .expect("mention memory index")
+                .range(
+                    (namespace_id, space, [0; 16], [0; 16], 0, [0; 16])
+                        ..=(
+                            namespace_id,
+                            space,
+                            [0xFF; 16],
+                            [0xFF; 16],
+                            u64::MAX,
+                            [0xFF; 16],
+                        ),
+                )
+                .expect("memory mention range")
+                .count();
+            let by_session = rtxn
+                .open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)
+                .expect("mention session index")
+                .range(
+                    (namespace_id, space, 0, [0; 16], 0, [0; 16], [0; 16])
+                        ..=(
+                            namespace_id,
+                            space,
+                            u64::MAX,
+                            [0xFF; 16],
+                            u64::MAX,
+                            [0xFF; 16],
+                            [0xFF; 16],
+                        ),
+                )
+                .expect("session mention range")
+                .count();
+            [stable, citations, by_subject, by_memory, by_session]
+        };
+
+        assert!(count_scope(doomed.namespace_id, doomed.space)
+            .iter()
+            .all(|count| *count > 0));
+        assert!(count_scope(sibling.namespace_id, sibling.space)
+            .iter()
+            .all(|count| *count > 0));
+
+        purge(&db, doomed.namespace_id, doomed.space);
+
+        assert_eq!(count_scope(doomed.namespace_id, doomed.space), [0; 5]);
+        assert!(count_scope(sibling.namespace_id, sibling.space)
+            .iter()
+            .all(|count| *count > 0));
+    }
+
     fn purge(db: &MetadataDb, namespace_id: u32, space: [u8; 16]) -> SpacePurgeReport {
         let directory = tempfile::tempdir().expect("credential directory");
         let mut credentials = LlmCredentialDb::open(directory.path().join("llm_credentials.redb"))
@@ -2603,6 +2731,12 @@ mod tests {
             count!("entity_vectors", ENTITY_VECTORS_TABLE),
             count!("entity_by_name_tag", ENTITY_BY_NAME_TAG_TABLE),
             count!("entity_alias_tags", ENTITY_ALIAS_TAGS_TABLE),
+            count!("entity_mentions", ENTITY_MENTIONS_TABLE),
+            count!("entity_mention_citations", ENTITY_MENTION_CITATIONS_TABLE),
+            count!(
+                "entity_mention_citations_by_session",
+                ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE
+            ),
             count!(
                 "entity_mentions_by_subject",
                 crate::tables::entity_mention::ENTITY_MENTIONS_BY_SUBJECT_TABLE

@@ -12,6 +12,8 @@
 )]
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod active_space_selection;
 pub mod aids;
 pub mod api_keys;
 pub mod attribution;
@@ -25,6 +27,7 @@ pub mod extraction;
 pub mod extractor;
 pub mod frame_crypto;
 pub mod frames;
+mod generation_keys;
 pub mod legal_hold;
 pub mod llm_cache;
 pub mod llm_credential;
@@ -37,6 +40,10 @@ pub mod registry;
 pub mod relation;
 pub mod schema;
 pub mod space;
+mod space_encode_receipt;
+mod space_placement;
+mod space_repair_journal;
+mod space_txn_receipt;
 pub mod statement;
 pub mod storage_version;
 pub mod system_schema;
@@ -47,6 +54,10 @@ pub mod test_support;
 // Item-level re-exports surface frequently-used functions and types at the
 // crate root so callers can import them directly instead of walking the
 // per-domain directories on every import.
+#[cfg(target_os = "linux")]
+pub use active_space_selection::{
+    select_active_space, ActiveSpaceSelectionError, SelectedActiveSpace,
+};
 pub use aids::hype::{
     hype_generation_get, hype_generation_is_current, hype_generation_put, hype_has_vectors,
     hype_iter_all_vectors, hype_vector_put, hype_vectors_delete_memory, HypeGeneration,
@@ -65,7 +76,19 @@ pub use audit::ops::{
     audit_by_extractor, audit_by_memory, audit_get, audit_recent, audit_recent_failures,
     audit_write, resolution_audit_write, AuditOpError,
 };
+#[cfg(target_os = "linux")]
+pub use db::{
+    verify_staged_registration, SpaceCreateReceipt, SpaceRegistrationError, StagedGeneration,
+    StagedSpaceRegistration, VerifiedStagedRegistration,
+};
+#[cfg(target_os = "linux")]
+pub use db::{
+    ActiveSpaceProvision, ActiveSpaceRequest, SpaceProvisionOutcome, SpacePublicationContinuation,
+    SpacePublicationError,
+};
 pub use db::{MetadataDb, MetadataDbError};
+#[cfg(target_os = "linux")]
+pub use db::{PublishedSpaceRecords, SpaceRecordsError};
 pub use entity::erasure::{
     subject_erase_phase1, subject_erase_phase1_live_store, LiveStoreReport, Phase1Error,
     Phase1Report,
@@ -113,6 +136,11 @@ pub use extractor::ops::{
 };
 pub use frame_crypto::{FrameCrypto, FrameCryptoError, FRAME_PAYLOAD_PURPOSE};
 pub use frames::{reclaim_memory_frames, FrameRefusal, ReclaimError, ReclaimReport};
+pub use generation_keys::{
+    GenerationCredentialKey, GenerationCredentialRoute, GenerationKeyDestruction,
+    GenerationKeyError, GenerationKeyScope, GenerationKeySnapshot, GenerationKeyState,
+    GenerationPayloadKey, GenerationRootKeys,
+};
 pub use llm_cache::scoped::{
     drop_row as llm_cache_drop_row, drop_space as llm_cache_drop_space,
     drop_subject as llm_cache_drop_subject, scoped_get as llm_cache_get,
@@ -188,6 +216,21 @@ pub use schema::store::{
 };
 pub use space::purge::{space_purge, SpacePurgeError, SpacePurgeReport};
 pub use space::{space_set_activity, SpaceOpError};
+pub use space_encode_receipt::{
+    insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
+    SpaceEncodeReceiptError, SpaceEncodeReceiptInsert,
+};
+pub use space_placement::{
+    CreatePlacement, PlacementCorruption, PlacementError, PlacementState, RecordsEvidence,
+    ReservePlacement, SpacePlacement, SpacePlacementPage, SpacePlacements,
+};
+pub use space_repair_journal::{
+    SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget,
+};
+pub use space_txn_receipt::{
+    insert_space_txn_receipt, read_space_txn_receipt, SpaceTxnReceipt, SpaceTxnReceiptError,
+    SpaceTxnReceiptInsert, MAX_SPACE_TXN_RECEIPTS,
+};
 pub use statement::{
     allocate_evidence_overflow, evidence_overflow_load, evidence_overflow_put,
     pack_evidence_entries, pack_evidence_ids, read_evidence_entries_w, read_evidence_ids,

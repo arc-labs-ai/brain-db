@@ -31,6 +31,7 @@ use brain_metadata::tables::contradiction::{
     STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
 use brain_metadata::{DeclScope, MetadataDb, RowScope};
+use redb::ReadableTable;
 
 const T0: u64 = 1_700_000_000_000_000_000;
 const GRACE_SECONDS: u64 = 7 * 24 * 60 * 60;

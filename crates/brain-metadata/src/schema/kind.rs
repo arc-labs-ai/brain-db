@@ -135,7 +135,8 @@ pub fn kind_behavior(
     };
     let qn: Option<String> = {
         let idx = rtxn.open_table(KINDS_BY_BYTE_TABLE)?;
-        idx.get(byte)?.map(|g| g.value().to_string())
+        let hit = idx.get(byte)?;
+        hit.map(|g| g.value().to_string())
     };
     let Some(qn) = qn else {
         return Ok(KindBehavior::new(
@@ -146,7 +147,8 @@ pub fn kind_behavior(
     };
     let row: Option<KindDefinition> = {
         let t = rtxn.open_table(KINDS_TABLE)?;
-        t.get(qn.as_str())?.map(|g| g.value())
+        let hit = t.get(qn.as_str())?;
+        hit.map(|g| g.value())
     };
     Ok(row.map(|r| behavior_of(&r)).unwrap_or_else(|| {
         KindBehavior::new(KindCardinality::Set, TemporalModel::Atemporal, false)

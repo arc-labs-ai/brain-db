@@ -19,6 +19,7 @@
 //!   dangling, and that statement does not become `Unsupported`.
 
 use brain_metadata::RelationAttribution;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use brain_core::{
@@ -37,7 +38,10 @@ use brain_metadata::recovery::phase_bodies::{
     EntityRenameBody, EntityUpdateBody, MentionBody,
 };
 use brain_metadata::tables::entity::EntityMetadata;
-use brain_metadata::tables::entity_mention::{AttributeIntent, MentionPayload};
+use brain_metadata::tables::entity_mention::{
+    citations_for_mention_bounds, AttributeIntent, MentionCitationRow, MentionPayload,
+    ENTITY_MENTION_CITATIONS_TABLE,
+};
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{
     entity_get, entity_identity_get, entity_lookup_by_name_tag, entity_mention_record,
@@ -55,6 +59,7 @@ use brain_storage::wal::payload::{
 };
 use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::wal::Wal;
+use redb::ReadableTable;
 use smallvec::SmallVec;
 
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -62,6 +67,19 @@ const SEC: u64 = 1_000_000_000;
 
 fn scope() -> RowScope {
     RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+}
+
+fn citation_rows(rtxn: &redb::ReadTransaction, entity_id: EntityId) -> Vec<MentionCitationRow> {
+    let mut out = Vec::new();
+    let citations = rtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE).unwrap();
+    for spelling in entity_mentions(rtxn, entity_id).unwrap() {
+        let (lo, hi) = citations_for_mention_bounds(spelling.key());
+        for entry in citations.range(lo..=hi).unwrap() {
+            let (_, row) = entry.unwrap();
+            out.push(row.value());
+        }
+    }
+    out
 }
 
 /// A fresh store plus a key source holding `subjects`' data keys.
@@ -407,7 +425,11 @@ fn repeated_subject_spelling_keeps_first_seen_order_and_latest_memory() {
     let rows = entity_mentions(&rtxn, id).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].first_seen_at(), NOW);
-    assert_eq!(rows[0].memory_id(), MemoryId::from_raw(301));
+    let citations = citation_rows(&rtxn, id);
+    assert_eq!(citations.len(), 301);
+    assert!(citations
+        .iter()
+        .any(|citation| citation.memory_id() == MemoryId::from_raw(301)));
     assert_eq!(
         entity_rendered_name(&rtxn, keys.as_ref(), id)
             .unwrap()
@@ -419,11 +441,14 @@ fn repeated_subject_spelling_keeps_first_seen_order_and_latest_memory() {
 
     let wtxn = db.write_txn().unwrap();
     let old = entity_forget_memory(&wtxn, keys.as_ref(), scope(), MemoryId::from_raw(1)).unwrap();
-    assert_eq!(old.archived_mentions, 0);
+    assert_eq!(old.archived_mentions, 1);
     let latest =
         entity_forget_memory(&wtxn, keys.as_ref(), scope(), MemoryId::from_raw(301)).unwrap();
     assert_eq!(latest.archived_mentions, 1);
-    assert_eq!(latest.unnamed, vec![id]);
+    assert!(
+        latest.unnamed.is_empty(),
+        "older citations still name the entity"
+    );
     wtxn.commit().unwrap();
 }
 
@@ -492,8 +517,12 @@ fn repeated_spelling_after_an_alias_keeps_canonical_name_live_and_on_wal_replay(
         assert_eq!(entity.mention_count, 2);
         let rows = entity_mentions(&rtxn, id).unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].memory_id(), MemoryId::from_raw(3));
-        assert_eq!(rows[1].memory_id(), MemoryId::from_raw(2));
+        let citations = citation_rows(&rtxn, id);
+        let memories: Vec<_> = citations.iter().map(|row| row.memory_id()).collect();
+        assert_eq!(citations.len(), 3);
+        assert!(memories.contains(&MemoryId::from_raw(1)));
+        assert!(memories.contains(&MemoryId::from_raw(2)));
+        assert!(memories.contains(&MemoryId::from_raw(3)));
     };
     assert_entity(&db);
     let recovered = replay_entity_update_phases(dir.path(), keys.clone(), phases);
@@ -533,9 +562,11 @@ fn late_attribute_write_keeps_newer_mention_provenance() {
     assert_eq!(entity.attributes.as_bytes(), b"T2");
     let rows = entity_mentions(&rtxn, id).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].key().1, NOW);
-    assert_eq!(rows[0].memory_id(), MemoryId::from_raw(3));
-    assert_eq!(rows[0].session(), SessionId::from(3));
+    assert_eq!(rows[0].first_seen_at(), NOW);
+    let citations = citation_rows(&rtxn, id);
+    assert!(citations.iter().any(|row| {
+        row.memory_id() == MemoryId::from_raw(3) && row.session() == SessionId::from(3)
+    }));
 }
 
 struct MentionHistory {
@@ -630,11 +661,11 @@ impl MentionHistory {
         }));
     }
 
-    fn restore(&mut self, memory: u128) {
+    fn restore(&mut self, memory: u128, restored: usize) {
         let memory_id = MemoryId::from_raw(memory);
         let txn = self.db.write_txn().unwrap();
         let report = entity_forget_revert(&txn, scope(), memory_id).unwrap();
-        assert_eq!(report.archived_mentions, 0);
+        assert_eq!(report.archived_mentions, restored);
         txn.commit().unwrap();
         self.records.push(WalPayload::RestoreMemory(RestorePayload {
             memory_id,
@@ -679,15 +710,23 @@ impl MentionHistory {
         assert_eq!(entity.attributes.as_bytes(), expected.attributes);
         assert_eq!(
             entity.mention_count as usize,
-            rows.iter().filter(|row| !row.3).count()
+            rows.iter()
+                .filter(|row| !row.3)
+                .map(|row| row.1)
+                .collect::<BTreeSet<_>>()
+                .len()
         );
-        let actual: Vec<_> = entity_mentions(&txn, self.id)
-            .unwrap()
+        let spellings = entity_mentions(&txn, self.id).unwrap();
+        let actual: Vec<_> = citation_rows(&txn, self.id)
             .into_iter()
             .map(|row| {
+                let spelling = spellings
+                    .iter()
+                    .find(|spelling| spelling.key() == row.stable_key())
+                    .expect("citation has its stable spelling row");
                 (
-                    row.first_seen_at() - NOW,
-                    u128::from_be_bytes(row.sequence().to_key_bytes()),
+                    spelling.first_seen_at() - NOW,
+                    u128::from_be_bytes(spelling.sequence().to_key_bytes()),
                     u128::from_be_bytes(row.memory_id().to_be_bytes()),
                     row.is_archived(),
                 )
@@ -714,13 +753,13 @@ fn equal_first_seen_time_repeat_keeps_canonical_live_and_replayed() {
     history.sight(3, 1, "ALICE", b"");
     history.assert_live_and_replayed(
         MentionView {
-            canonical: Some("Alice"),
-            aliases: &["A."],
+            canonical: Some("A."),
+            aliases: &["Alice"],
             created: Some(0),
             updated: Some(1),
             attributes: b"",
         },
-        &[(0, 0, 3, false), (0, 1, 2, false)],
+        &[(0, 0, 1, false), (0, 0, 3, false), (0, 1, 2, false)],
     );
 }
 
@@ -732,22 +771,28 @@ fn collision_citation_follows_newest_memory_live_and_replayed() {
         history.sight(2, 0, "A.", b"");
         history.sight(2, 1, "ALICE", b"from-memory-2");
         if forgotten == 1 {
-            history.forget(1, 0);
+            history.forget(1, 1);
             history.assert_live_and_replayed(
                 MentionView {
-                    canonical: Some("Alice"),
-                    aliases: &["A."],
+                    canonical: Some("A."),
+                    aliases: &["Alice"],
                     created: Some(0),
                     updated: Some(1),
                     attributes: b"from-memory-2",
                 },
-                &[(0, 0, 2, false), (0, 1, 2, false)],
+                &[(0, 0, 1, true), (0, 0, 2, false), (0, 1, 2, false)],
             );
         } else {
             history.forget(2, 2);
             history.assert_live_and_replayed(
-                MentionView::default(),
-                &[(0, 0, 2, true), (0, 1, 2, true)],
+                MentionView {
+                    canonical: Some("Alice"),
+                    aliases: &[],
+                    created: Some(0),
+                    updated: Some(0),
+                    attributes: b"",
+                },
+                &[(0, 0, 1, false), (0, 0, 2, true), (0, 1, 2, true)],
             );
         }
     }
@@ -759,8 +804,8 @@ fn one_memory_two_spellings_same_instant_keeps_both_live_and_replayed() {
     history.sightings(&[(1, 0, "Alice", b""), (1, 0, "A.", b"")]);
     history.assert_live_and_replayed(
         MentionView {
-            canonical: Some("Alice"),
-            aliases: &["A."],
+            canonical: Some("A."),
+            aliases: &["Alice"],
             created: Some(0),
             updated: Some(0),
             attributes: b"",
@@ -778,7 +823,12 @@ fn one_memory_two_spellings_same_instant_keeps_both_live_and_replayed() {
             updated: Some(1),
             attributes: b"",
         },
-        &[(0, 0, 2, false), (0, 1, 1, true), (1, 2, 2, false)],
+        &[
+            (0, 0, 1, true),
+            (0, 0, 2, false),
+            (0, 1, 1, true),
+            (1, 2, 2, false),
+        ],
     );
 }
 
@@ -788,7 +838,7 @@ fn archived_first_citation_resighted_by_live_memory_live_and_replayed() {
     history.sight(1, 2, "Alice", b"");
     history.forget(1, 1);
     history.sight(2, 1, "alice", b"");
-    history.restore(1);
+    history.restore(1, 1);
     history.assert_live_and_replayed(
         MentionView {
             canonical: Some("Alice"),
@@ -797,10 +847,19 @@ fn archived_first_citation_resighted_by_live_memory_live_and_replayed() {
             updated: Some(2),
             attributes: b"",
         },
-        &[(2, 0, 2, false)],
+        &[(2, 0, 1, false), (2, 0, 2, false)],
     );
     history.forget(2, 1);
-    history.assert_live_and_replayed(MentionView::default(), &[(2, 0, 2, true)]);
+    history.assert_live_and_replayed(
+        MentionView {
+            canonical: Some("Alice"),
+            aliases: &[],
+            created: Some(2),
+            updated: Some(2),
+            attributes: b"",
+        },
+        &[(2, 0, 1, false), (2, 0, 2, true)],
+    );
 }
 
 #[test]
@@ -848,10 +907,11 @@ fn mention_cap_is_checked_against_each_write_transaction() {
     let rtxn = db.read_txn().unwrap();
     let rows = entity_mentions(&rtxn, id).unwrap();
     assert_eq!(rows.len(), MAX_ENTITY_MENTIONS);
-    assert!(rows
+    let citations = citation_rows(&rtxn, id);
+    assert!(citations
         .iter()
         .all(|row| row.memory_id() != MemoryId::from_raw(3)));
-    assert!(rows
+    assert!(citations
         .iter()
         .any(|row| row.memory_id() == MemoryId::from_raw(4)));
     let identity = entity_identity_get(&rtxn, id).unwrap().unwrap();
@@ -1340,7 +1400,7 @@ fn an_entity_whose_mentions_are_all_archived_is_still_named_and_is_not_collected
             "Priya Patel",
             "but the name is still THERE, restorable, under a live key"
         );
-        assert!(entity_mentions(&rtxn, id).unwrap()[0].is_archived());
+        assert!(citation_rows(&rtxn, id)[0].is_archived());
     }
 
     // Collection must decline. This is the rule, asserted on the

@@ -100,14 +100,23 @@ pub async fn handle_space_list(
     };
     let rows = brain_metadata::space_list(&rtxn, ns.raw(), limit)
         .map_err(|e| OpError::Internal(format!("space_list: {e}")))?;
+    let bound_space_id: [u8; 16] = ctx.executor.caller_space.into();
+    let bound_space_name = ctx.executor.caller_space_string.clone();
     let spaces = rows
         .into_iter()
-        .map(|e| SpaceView {
-            space: e.meta.space_string,
-            created_at_unix_nanos: e.meta.created_at_unix_nanos,
-            last_active_unix_nanos: e.meta.last_active_unix_nanos,
-            memory_count: e.meta.memory_count,
-            session_count: e.meta.session_count,
+        .map(|e| {
+            let space = if e.meta.space_string.is_empty() && e.space_id == bound_space_id {
+                bound_space_name.clone()
+            } else {
+                e.meta.space_string
+            };
+            SpaceView {
+                space,
+                created_at_unix_nanos: e.meta.created_at_unix_nanos,
+                last_active_unix_nanos: e.meta.last_active_unix_nanos,
+                memory_count: e.meta.memory_count,
+                session_count: e.meta.session_count,
+            }
         })
         .collect();
     Ok(SpaceListResponse {
@@ -212,6 +221,7 @@ mod tests {
     use brain_metadata::MetadataDb;
     use brain_planner::SharedMetadataDb;
     use futures_lite::future::poll_once;
+    use redb::ReadableTable;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -329,10 +339,10 @@ mod tests {
             Err(redb::TableError::TableDoesNotExist(_)) => return false,
             Err(error) => panic!("open spaces table: {error}"),
         };
-        table
+        let hit = table
             .get(&space_key(namespace, space))
-            .expect("get space row")
-            .is_some()
+            .expect("get space row");
+        hit.is_some()
     }
 
     /// Whether `space` still holds live key material in `namespace`'s own
@@ -453,6 +463,40 @@ mod tests {
             ["alpha"]
         );
         assert_eq!(second, ["beta-one", "beta-two"]);
+    }
+
+    #[tokio::test]
+    async fn key_bound_space_name_fills_only_its_blank_registry_label() {
+        let (_dir, ctx, _metadata) = build_ctx();
+        let caller = as_caller(&ctx, 1, "known-key-space");
+        handle_space_create(create_req(), &caller)
+            .await
+            .expect("create key-bound space");
+        handle_space_create(create_req(), &as_caller(&ctx, 1, "named-sibling"))
+            .await
+            .expect("create sibling space");
+
+        let store = tenant_store_of(&ctx, 1);
+        let wtxn = store.write_txn().expect("space metadata txn");
+        let mut spaces = wtxn.open_table(SPACES_TABLE).expect("spaces table");
+        let mut row = spaces
+            .get_mut(&space_key(1, space_id(1, "known-key-space")))
+            .expect("key-bound row")
+            .expect("key-bound space exists");
+        let mut metadata = row.value();
+        metadata.space_string.clear();
+        row.insert(&metadata).expect("clear stored display label");
+        drop(row);
+        drop(spaces);
+        wtxn.commit().expect("commit blank display label");
+
+        let listed = handle_space_list(list_req(0), &caller)
+            .await
+            .expect("list caller spaces");
+        let labels: Vec<_> = listed.spaces.into_iter().map(|space| space.space).collect();
+        assert!(labels.iter().any(|label| label == "known-key-space"));
+        assert!(labels.iter().any(|label| label == "named-sibling"));
+        assert_eq!(labels.len(), 2);
     }
 
     /// A smaller explicit limit caps the page, while zero uses the default cap.

@@ -49,17 +49,18 @@ use brain_core::{EntityId, EntityTypeId};
 
 use super::lifecycle::mark_orphaned;
 use super::ops::{
-    entity_mentions_inside_wtxn, normalize_name, read_entity_inside_wtxn, rendered_name_from,
-    EntityOpError, MentionResidency,
+    entity_mention_views_inside_wtxn, entity_mentions_inside_wtxn, normalize_name,
+    read_entity_inside_wtxn, rendered_name_from, EntityOpError, MentionResidency,
 };
 use crate::db::MetadataDb;
 use crate::tables::entity::{
-    flags, AliasTagKey, ByNameTagKey, EntityMetadata, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE,
+    flags, ByNameTagKey, EntityMetadata, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE,
     ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
 };
 use crate::tables::entity_mention::{
-    name_tag_with, MentionAad, MentionKeyError, MentionPayload, NameTag, NameTagKey, RowAad,
-    SubjectDataKeys, SubjectId, ENTITY_MENTIONS_BY_SUBJECT_TABLE,
+    citations_for_mention_bounds, name_tag_with, MentionKeyError, MentionPayload, NameTag,
+    NameTagKey, RowAad, SubjectDataKeys, SubjectId, ENTITY_MENTIONS_BY_SUBJECT_TABLE,
+    ENTITY_MENTION_CITATIONS_TABLE,
 };
 use crate::tables::scope::RowScope;
 use zeroize::Zeroizing;
@@ -162,10 +163,21 @@ impl<'a> EntityTagReindex<'a> {
             }
 
             let mentions = entity_mentions_inside_wtxn(wtxn, id)?;
+            for mention in &mentions {
+                let stable_plain =
+                    under_new.open_mention(mention.subject(), &mention.aad(), mention.sealed())?;
+                let stable_payload = MentionPayload::decode(&stable_plain)
+                    .map_err(|_| EntityOpError::MentionIndexCorrupt)?;
+                if stable_payload.spelling().is_empty() {
+                    return Err(EntityOpError::MentionIndexCorrupt);
+                }
+                verify_citation_payloads(wtxn, &under_new, mention)?;
+            }
+            let views = entity_mention_views_inside_wtxn(wtxn, &under_new, id)?;
             let Some(name) = rendered_name_from(
                 self.scope,
                 &under_new,
-                &mentions,
+                &views,
                 MentionResidency::LiveOrArchived,
             ) else {
                 mark_orphaned(wtxn, &under_new, id)?;
@@ -198,13 +210,9 @@ impl<'a> EntityTagReindex<'a> {
 
             if resolving {
                 for m in &mentions {
-                    let aad = MentionAad::of_row(self.scope, m);
-                    let Ok(plain) = under_new.open_mention(m.subject(), &aad, m.sealed()) else {
-                        continue;
-                    };
-                    let Ok(payload) = MentionPayload::decode(&plain) else {
-                        continue;
-                    };
+                    let plain = under_new.open_mention(m.subject(), &m.aad(), m.sealed())?;
+                    let payload = MentionPayload::decode(&plain)
+                        .map_err(|_| EntityOpError::MentionIndexCorrupt)?;
                     let alias =
                         under_new.name_tag(entity_type, &normalize_name(&payload.spelling))?;
                     if alias != new_tag {
@@ -228,6 +236,35 @@ impl<'a> EntityTagReindex<'a> {
 
         Ok(rewritten)
     }
+}
+
+/// Validate every citation's authenticated attributes before the reindex
+/// changes any resolver rows for this entity.
+fn verify_citation_payloads(
+    wtxn: &WriteTransaction,
+    keys: &dyn crate::tables::entity_mention::EntityKeys,
+    stable: &crate::tables::entity_mention::EntityMentionRow,
+) -> Result<(), EntityOpError> {
+    let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    let (lo, hi) = citations_for_mention_bounds(stable.key());
+    for entry in citations.range(lo..=hi)? {
+        let (key, value) = entry?;
+        let citation = value.value();
+        if citation.key() != key.value()
+            || citation.scope() != stable.scope()
+            || citation.stable_key() != stable.key()
+        {
+            return Err(EntityOpError::MentionIndexCorrupt);
+        }
+        let aad = citation.aad(stable)?;
+        let plain = keys.open_mention(stable.subject(), &aad, citation.sealed_attributes())?;
+        let payload =
+            MentionPayload::decode(&plain).map_err(|_| EntityOpError::MentionIndexCorrupt)?;
+        if !payload.spelling().is_empty() {
+            return Err(EntityOpError::MentionIndexCorrupt);
+        }
+    }
+    Ok(())
 }
 
 impl TagReindex for EntityTagReindex<'_> {
@@ -363,16 +400,8 @@ fn drop_tags_of(wtxn: &WriteTransaction, row: &EntityMetadata) -> Result<(), Ent
         [0xFFu8; 32],
         [0xFFu8; 16],
     );
-    let mut victims: Vec<AliasTagKey> = Vec::new();
-    for entry in t.range(lo..=hi)? {
-        let (k, _) = entry?;
-        let key = k.value();
-        if key.4 == row.entity_id_bytes {
-            victims.push(key);
-        }
-    }
-    for v in victims {
-        t.remove(&v)?;
+    for entry in t.extract_if(lo..=hi, |key, _| key.4 == row.entity_id_bytes)? {
+        entry?;
     }
     Ok(())
 }

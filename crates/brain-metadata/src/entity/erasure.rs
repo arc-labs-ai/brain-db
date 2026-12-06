@@ -180,7 +180,7 @@ use redb::WriteTransaction;
 
 use super::keys::{KeystoreEntityKeys, SubjectDestruction};
 use super::lifecycle::{entity_erase_subject_phase1, relations_asserted_by, ErasureReport};
-use super::ops::{memory_mention_keys, subject_mention_keys, EntityOpError};
+use super::ops::{memory_mention_keys, subject_mention_key_page, EntityOpError};
 use crate::db::MetadataDb;
 use crate::legal_hold::{LegalHold, LegalHoldError};
 use crate::tables::entity_mention::{SubjectId, SubjectKeyState};
@@ -546,10 +546,19 @@ fn subject_memories(
     subject: SubjectId,
 ) -> Result<Vec<MemoryId>, EntityOpError> {
     let mut out: Vec<MemoryId> = Vec::new();
-    for (_, _, memory) in subject_mention_keys(wtxn, scope, subject)? {
-        if !out.contains(&memory) {
-            out.push(memory);
+    let mut after = None;
+    loop {
+        let (page, next) = subject_mention_key_page(wtxn, scope, subject, after)?;
+        if page.is_empty() {
+            break;
         }
+        for (_, _, memory) in page {
+            if !out.contains(&memory) {
+                out.push(memory);
+            }
+        }
+        let Some(cursor) = next else { break };
+        after = Some(cursor);
     }
     Ok(out)
 }

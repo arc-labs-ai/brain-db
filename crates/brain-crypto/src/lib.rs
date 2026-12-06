@@ -32,6 +32,7 @@
 #![forbid(unsafe_code)]
 
 pub mod destruction_log;
+mod generation;
 pub mod kek_file;
 pub mod keystore;
 pub mod sealed;
@@ -42,11 +43,15 @@ pub use destruction_log::{
     verify_chain, ChainHash, DestructionRecord, LogError, LogSigner, LogVerifier, SignedRecord,
     GENESIS, RECORD_LEN, SIGNATURE_LEN, SIGNED_RECORD_LEN, SIGNING_SEED_LEN,
 };
+pub use generation::{
+    GenerationBindingId, GenerationInputError, GenerationKeyNames, GenerationKeystore,
+    GenerationProbe,
+};
 pub use kek_file::{from_supplied, from_supplied_hex, load_or_create, KekFileError, KEK_FILE_NAME};
 pub use keystore::{
-    generate_data_key, replay_destructions, Collected, Destroyed, KeyId, Keystore, KeystoreError,
-    PurgeIncomplete, PurgeReleased, Purged, RefuseCollection, Replayed, Rotated,
-    SpaceStorageReleased, Tombstone, DATA_KEY_LEN,
+    generate_data_key, replay_destructions, Collected, Destroyed, GenerationRootProof, KeyId,
+    KeyPersistenceError, Keystore, KeystoreError, PurgeIncomplete, PurgeReleased, Purged,
+    RefuseCollection, Replayed, Rotated, SpaceStorageReleased, Tombstone, DATA_KEY_LEN,
 };
 pub use sealed::{
     fingerprint, generate_kek, Binding, CryptoError, KekId, KeyRing, SealedSecret, BINDING_FORMAT,

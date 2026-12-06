@@ -73,7 +73,7 @@ use std::collections::BTreeMap;
 
 use brain_core::{EntityId, EntityTypeId, MemoryId};
 use brain_crypto::{generate_kek, Binding, CryptoError, KeyRing, SealedSecret};
-use redb::TableDefinition;
+use redb::{ReadableTable, TableDefinition, WriteTransaction};
 use zeroize::Zeroizing;
 
 use crate::impl_redb_rkyv_value;
@@ -1066,21 +1066,22 @@ impl RowAad {
 /// under neither key.
 pub(crate) const SPACE_KEYED: &str = "space";
 
-/// The associated data a mention's seal authenticates: the
-/// mention's entity, subject, citing memory, first-seen time and scope.
+/// Associated data for stable mention spelling or per-memory citation payloads.
 pub struct MentionAad(RowAad);
 
+/// The citation AAD uses the same key-routing rules as stable mention data,
+/// but has its own constructor and row-class domain.
+pub type MentionCitationAad = MentionAad;
+
 impl MentionAad {
-    /// `subject` is the row's subject column: `None` for a
-    /// knowledge-space row, which renders as a literal that is not 32
-    /// hex digits and so cannot collide with any subject's own binding.
+    /// Bind stable spelling data to the exact scope and spelling-row identity.
     #[must_use]
-    pub fn new(
+    pub fn stable(
         scope: RowScope,
         entity_id: EntityId,
         subject: Option<SubjectId>,
-        memory_id: MemoryId,
         recorded_at_unix_nanos: u64,
+        sequence: MentionSequence,
     ) -> Self {
         let mut row = String::with_capacity(112);
         push_hex(&mut row, &scope.space_id_bytes);
@@ -1092,25 +1093,54 @@ impl MentionAad {
             None => row.push_str(SPACE_KEYED),
         }
         row.push(':');
-        push_hex(&mut row, &memory_id.to_be_bytes());
-        row.push(':');
         row.push_str(&recorded_at_unix_nanos.to_string());
+        row.push(':');
+        push_hex(&mut row, &sequence.to_key_bytes());
         Self(RowAad::new(
             scope.namespace_id.to_string(),
             row,
-            "brain:entity-mention:v1",
+            "brain:entity-mention-spelling",
+        ))
+    }
+
+    /// Bind a citation payload to its stable spelling and exact memory/session.
+    #[must_use]
+    pub fn citation(identity: MentionIdentity, citation: MentionCitation) -> Self {
+        let mut row = String::with_capacity(160);
+        push_hex(&mut row, &identity.scope.space_id_bytes);
+        row.push(':');
+        push_hex(&mut row, &identity.entity_id.to_bytes());
+        row.push(':');
+        match identity.subject {
+            Some(subject) => push_hex(&mut row, &subject.to_bytes()),
+            None => row.push_str(SPACE_KEYED),
+        }
+        row.push(':');
+        row.push_str(&identity.first_seen_at.to_string());
+        row.push(':');
+        push_hex(&mut row, &identity.sequence.to_key_bytes());
+        row.push(':');
+        push_hex(&mut row, &citation.memory_id.to_be_bytes());
+        row.push(':');
+        row.push_str(&citation.session.raw().to_string());
+        row.push(':');
+        row.push_str(&citation.recorded_at_unix_nanos.to_string());
+        Self(RowAad::new(
+            identity.scope.namespace_id.to_string(),
+            row,
+            "brain:entity-mention-citation",
         ))
     }
 
     /// The associated data for the row's identity and current citation.
     #[must_use]
     pub fn of_row(scope: RowScope, m: &EntityMentionRow) -> Self {
-        Self::new(
+        Self::stable(
             scope,
             m.entity_id(),
             m.subject(),
-            m.memory_id(),
             m.first_seen_at(),
+            m.sequence(),
         )
     }
 
@@ -1132,14 +1162,23 @@ pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) {
 // Tables.
 // ---------------------------------------------------------------------------
 
-/// `(entity_id, first_seen_at_unix_nanos, sequence)` → [`EntityMentionRow`].
+/// `(namespace, space, entity_id, first_seen_at_unix_nanos, sequence)` → stable spelling.
 ///
 /// A range scan over one entity yields mentions in first-seen order, with
 /// equal times ordered by creation sequence.
-pub type MentionKey = ([u8; 16], u64, [u8; 16]);
+pub type MentionKey = (u32, [u8; 16], [u8; 16], u64, [u8; 16]);
 
 pub const ENTITY_MENTIONS_TABLE: TableDefinition<'static, MentionKey, EntityMentionRow> =
     TableDefinition::new("entity_mentions");
+
+/// `(namespace, space, entity, first_seen, sequence, citing_memory)` → independent citation.
+pub type MentionCitationKey = (u32, [u8; 16], [u8; 16], u64, [u8; 16], [u8; 16]);
+
+pub const ENTITY_MENTION_CITATIONS_TABLE: TableDefinition<
+    'static,
+    MentionCitationKey,
+    MentionCitationRow,
+> = TableDefinition::new("entity_mention_citations");
 
 /// Whether this store already holds a sealed mention payload.
 ///
@@ -1168,11 +1207,17 @@ pub fn holds_sealed_mentions(
     use redb::{ReadableDatabase, ReadableTableMetadata};
 
     let rtxn = db.begin_read()?;
-    match rtxn.open_table(ENTITY_MENTIONS_TABLE) {
-        Ok(table) => Ok(!table.is_empty()?),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    let spelling_rows = match rtxn.open_table(ENTITY_MENTIONS_TABLE) {
+        Ok(table) => !table.is_empty()?,
+        Err(redb::TableError::TableDoesNotExist(_)) => false,
+        Err(e) => return Err(e.into()),
+    };
+    let citation_rows = match rtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE) {
+        Ok(table) => !table.is_empty()?,
+        Err(redb::TableError::TableDoesNotExist(_)) => false,
+        Err(e) => return Err(e.into()),
+    };
+    Ok(spelling_rows || citation_rows)
 }
 
 /// `(namespace_id, space_id_bytes, subject, entity_id, first_seen_at,
@@ -1196,16 +1241,332 @@ pub type MentionByMemoryKey = (u32, [u8; 16], [u8; 16], [u8; 16], u64, [u8; 16])
 pub const ENTITY_MENTIONS_BY_MEMORY_TABLE: TableDefinition<'static, MentionByMemoryKey, ()> =
     TableDefinition::new("entity_mentions_by_memory");
 
+/// `(namespace, space, session, entity, first_seen, sequence, memory)` → `()`.
+pub type MentionBySessionKey = (u32, [u8; 16], u64, [u8; 16], u64, [u8; 16], [u8; 16]);
+
+pub const ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE: TableDefinition<
+    'static,
+    MentionBySessionKey,
+    (),
+> = TableDefinition::new("entity_mention_citations_by_session");
+
 /// The mention row key referenced by a by-memory index entry.
 #[must_use]
 pub fn mention_key_of_by_memory(k: MentionByMemoryKey) -> MentionKey {
-    (k.3, k.4, k.5)
+    (k.0, k.1, k.3, k.4, k.5)
+}
+
+/// The citation row referenced by a by-memory index entry.
+#[must_use]
+pub fn citation_key_of_by_memory(k: MentionByMemoryKey) -> MentionCitationKey {
+    (k.0, k.1, k.3, k.4, k.5, k.2)
+}
+
+/// The citation row referenced by a by-session index entry.
+#[must_use]
+pub fn citation_key_of_by_session(k: MentionBySessionKey) -> MentionCitationKey {
+    (k.0, k.1, k.3, k.4, k.5, k.6)
+}
+
+/// Upsert a stable spelling and one citation, maintaining all scope-qualified
+/// indexes in the caller's redb transaction. Existing stable spelling payloads
+/// are immutable; a citation identity is `(stable key, memory id)`.
+///
+/// A failure aborts the caller's transaction, so neither row nor any index is
+/// externally visible without the rest of the write.
+pub fn put_mention_and_citation(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    spelling: &EntityMentionRow,
+    citation: &MentionCitationRow,
+) -> Result<(), MentionStorageError> {
+    if spelling.scope() != scope || citation.scope() != scope {
+        return Err(MentionStorageError::ScopeMismatch);
+    }
+    let stable_key = spelling.key();
+    if citation.stable_key() != stable_key {
+        return Err(MentionStorageError::CitationIdentityMismatch);
+    }
+
+    let mut mentions = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+    let existing = mentions.get(&stable_key)?.map(|guard| guard.value());
+    let stable_was_new = existing.is_none();
+    if let Some(existing) = existing {
+        if !existing.same_identity(spelling) {
+            return Err(MentionStorageError::StableIdentityMismatch);
+        }
+        if wtxn
+            .open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?
+            .get(&existing.by_subject_key())?
+            .is_none()
+        {
+            return Err(MentionStorageError::MissingIndex(
+                "entity_mentions_by_subject",
+            ));
+        }
+    } else {
+        mentions.insert(&stable_key, spelling)?;
+        wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?
+            .insert(&spelling.by_subject_key(), &())?;
+    }
+    drop(mentions);
+
+    let citation_key = citation.key();
+    let mut citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    if let Some(previous) = citations.get(&citation_key)?.map(|guard| guard.value()) {
+        if stable_was_new {
+            return Err(MentionStorageError::OrphanCitation);
+        }
+        if previous.key() != citation_key || previous.scope() != scope {
+            return Err(MentionStorageError::RowKeyMismatch);
+        }
+        if wtxn
+            .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
+            .get(&previous.by_memory_key())?
+            .is_none()
+        {
+            return Err(MentionStorageError::MissingIndex(
+                "entity_mentions_by_memory",
+            ));
+        }
+        if wtxn
+            .open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
+            .get(&previous.by_session_key())?
+            .is_none()
+        {
+            return Err(MentionStorageError::MissingIndex(
+                "entity_mention_citations_by_session",
+            ));
+        }
+        if previous.by_session_key() != citation.by_session_key() {
+            wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
+                .remove(&previous.by_session_key())?;
+        }
+    }
+    citations.insert(&citation_key, citation)?;
+    drop(citations);
+    wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
+        .insert(&citation.by_memory_key(), &())?;
+    wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
+        .insert(&citation.by_session_key(), &())?;
+    Ok(())
+}
+
+/// Whether one citation exists and is archived.
+pub fn citation_archived(
+    rtxn: &redb::ReadTransaction,
+    key: MentionCitationKey,
+) -> Result<Option<bool>, MentionStorageError> {
+    let table = rtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    let Some(row) = table.get(&key)?.map(|guard| guard.value()) else {
+        return Ok(None);
+    };
+    if row.key() != key {
+        return Err(MentionStorageError::RowKeyMismatch);
+    }
+    Ok(Some(row.is_archived()))
+}
+
+/// Set the residency of one exact citation.
+pub fn set_citation_archived(
+    wtxn: &WriteTransaction,
+    key: MentionCitationKey,
+    archived: bool,
+) -> Result<bool, MentionStorageError> {
+    let mut table = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    let Some(row) = table.get(&key)?.map(|guard| guard.value()) else {
+        return Ok(false);
+    };
+    if row.key() != key {
+        return Err(MentionStorageError::RowKeyMismatch);
+    }
+    validate_citation_indexes(wtxn, row.scope(), &row)?;
+    table.insert(&key, &row.with_archived(archived))?;
+    Ok(true)
+}
+
+/// Remove one citation and its indexes. Remove its stable spelling and
+/// subject index only when it was the last citation for that spelling.
+pub fn remove_citation(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    key: MentionCitationKey,
+) -> Result<MentionRemoval, MentionStorageError> {
+    if key.0 != scope.namespace_id || key.1 != scope.space_id_bytes {
+        return Err(MentionStorageError::ScopeMismatch);
+    }
+    let mut citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    let Some(citation) = citations.get(&key)?.map(|guard| guard.value()) else {
+        return Ok(MentionRemoval::default());
+    };
+    if citation.key() != key {
+        return Err(MentionStorageError::RowKeyMismatch);
+    }
+    let spelling = wtxn
+        .open_table(ENTITY_MENTIONS_TABLE)?
+        .get(&citation.stable_key())?
+        .map(|guard| guard.value())
+        .ok_or(MentionStorageError::MissingStableSpelling)?;
+    if citation.scope() != scope || spelling.scope() != scope {
+        return Err(MentionStorageError::ScopeMismatch);
+    }
+    validate_stable_subject_index(wtxn, scope, &spelling)?;
+    if wtxn
+        .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
+        .get(&citation.by_memory_key())?
+        .is_none()
+    {
+        return Err(MentionStorageError::MissingIndex(
+            "entity_mentions_by_memory",
+        ));
+    }
+    if wtxn
+        .open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
+        .get(&citation.by_session_key())?
+        .is_none()
+    {
+        return Err(MentionStorageError::MissingIndex(
+            "entity_mention_citations_by_session",
+        ));
+    }
+    citations.remove(&key)?;
+    drop(citations);
+    wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
+        .remove(&citation.by_memory_key())?;
+    wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
+        .remove(&citation.by_session_key())?;
+
+    let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    let (lo, hi) = citations_for_mention_bounds(citation.stable_key());
+    let has_more = match citations.range(lo..=hi)?.next() {
+        None => false,
+        Some(Ok(_)) => true,
+        Some(Err(error)) => return Err(error.into()),
+    };
+    drop(citations);
+    let spelling_removed = if has_more {
+        false
+    } else {
+        let mut mentions = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+        if wtxn
+            .open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?
+            .get(&spelling.by_subject_key())?
+            .is_none()
+        {
+            return Err(MentionStorageError::MissingIndex(
+                "entity_mentions_by_subject",
+            ));
+        }
+        mentions.remove(&citation.stable_key())?;
+        wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?
+            .remove(&spelling.by_subject_key())?;
+        true
+    };
+    Ok(MentionRemoval {
+        citation_removed: true,
+        spelling_removed,
+    })
+}
+
+/// Outcome of removing one citation from the graph.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MentionRemoval {
+    /// Whether the requested citation row existed and was removed.
+    pub citation_removed: bool,
+    /// Whether that was the stable spelling's final citation.
+    pub spelling_removed: bool,
+}
+
+fn validate_citation_indexes(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    citation: &MentionCitationRow,
+) -> Result<(), MentionStorageError> {
+    if citation.scope() != scope {
+        return Err(MentionStorageError::ScopeMismatch);
+    }
+    if wtxn
+        .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
+        .get(&citation.by_memory_key())?
+        .is_none()
+    {
+        return Err(MentionStorageError::MissingIndex(
+            "entity_mentions_by_memory",
+        ));
+    }
+    if wtxn
+        .open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
+        .get(&citation.by_session_key())?
+        .is_none()
+    {
+        return Err(MentionStorageError::MissingIndex(
+            "entity_mention_citations_by_session",
+        ));
+    }
+    let stable = wtxn
+        .open_table(ENTITY_MENTIONS_TABLE)?
+        .get(&citation.stable_key())?
+        .map(|guard| guard.value())
+        .ok_or(MentionStorageError::MissingStableSpelling)?;
+    validate_stable_subject_index(wtxn, scope, &stable)
+}
+
+fn validate_stable_subject_index(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    spelling: &EntityMentionRow,
+) -> Result<(), MentionStorageError> {
+    if spelling.scope() != scope {
+        return Err(MentionStorageError::ScopeMismatch);
+    }
+    if wtxn
+        .open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?
+        .get(&spelling.by_subject_key())?
+        .is_none()
+    {
+        return Err(MentionStorageError::MissingIndex(
+            "entity_mentions_by_subject",
+        ));
+    }
+    Ok(())
+}
+
+/// Storage primitive errors; callers abort the enclosing transaction on error.
+#[derive(Debug, thiserror::Error)]
+pub enum MentionStorageError {
+    #[error("citation identity does not match the stable spelling row")]
+    CitationIdentityMismatch,
+    #[error("row scope does not match the requested namespace and space")]
+    ScopeMismatch,
+    #[error("stored row key disagrees with its exact scoped identity")]
+    RowKeyMismatch,
+    #[error("stored spelling identity disagrees with the requested row")]
+    StableIdentityMismatch,
+    #[error("citation points to a missing stable spelling")]
+    MissingStableSpelling,
+    #[error("citation exists without its stable spelling row")]
+    OrphanCitation,
+    #[error("citation metadata index is missing its {0} row")]
+    MissingIndex(&'static str),
+    #[error(transparent)]
+    Storage(#[from] redb::StorageError),
+    #[error(transparent)]
+    Table(#[from] redb::TableError),
+}
+
+/// Citation rows for one stable spelling in key order.
+#[must_use]
+pub fn citations_for_mention_bounds(key: MentionKey) -> (MentionCitationKey, MentionCitationKey) {
+    (
+        (key.0, key.1, key.2, key.3, key.4, [0; 16]),
+        (key.0, key.1, key.2, key.3, key.4, [0xFF; 16]),
+    )
 }
 
 /// The mention row key referenced by a by-subject index entry.
 #[must_use]
 pub fn mention_key_of_by_subject(k: MentionBySubjectKey) -> MentionKey {
-    (k.3, k.4, k.5)
+    (k.0, k.1, k.3, k.4, k.5)
 }
 
 /// `(namespace_id, space_id_bytes, subject, relation_id)` → `()`.
@@ -1225,7 +1586,7 @@ pub const RELATIONS_BY_SUBJECT_TABLE: TableDefinition<'static, RelationBySubject
 // Status flags.
 // ---------------------------------------------------------------------------
 
-/// Bits in [`EntityMentionRow::flags`].
+/// Bits in [`MentionCitationRow::flags`].
 pub mod mention_flags {
     /// Bit 0: the mention has moved to the archive segment with its
     /// memory's text. Still ciphertext under the same live data key, so
@@ -1271,6 +1632,7 @@ impl MentionSequence {
 
 /// The immutable identity of one subject's spelling of an entity.
 pub struct MentionIdentity {
+    scope: RowScope,
     entity_id: EntityId,
     first_seen_at: u64,
     sequence: MentionSequence,
@@ -1281,12 +1643,14 @@ impl MentionIdentity {
     /// Fix the entity, first-seen time, creation sequence and subject of a mention.
     #[must_use]
     pub fn new(
+        scope: RowScope,
         entity_id: EntityId,
         first_seen_at: u64,
         sequence: MentionSequence,
         subject: Option<SubjectId>,
     ) -> Self {
         Self {
+            scope,
             entity_id,
             first_seen_at,
             sequence,
@@ -1295,27 +1659,50 @@ impl MentionIdentity {
     }
 }
 
-/// The memory and session currently citing a spelling.
+/// The identity of one memory's citation of a stable spelling.
 pub struct MentionCitation {
     memory_id: MemoryId,
     session: brain_core::SessionId,
+    recorded_at_unix_nanos: u64,
 }
 
 impl MentionCitation {
-    /// Identify the citing memory and its session.
+    /// Identify the citing memory, session and record-axis instant.
     #[must_use]
-    pub fn new(memory_id: MemoryId, session: brain_core::SessionId) -> Self {
-        Self { memory_id, session }
+    pub fn new(
+        memory_id: MemoryId,
+        session: brain_core::SessionId,
+        recorded_at_unix_nanos: u64,
+    ) -> Self {
+        Self {
+            memory_id,
+            session,
+            recorded_at_unix_nanos,
+        }
+    }
+
+    #[must_use]
+    pub fn memory_id(&self) -> MemoryId {
+        self.memory_id
+    }
+
+    #[must_use]
+    pub const fn session(&self) -> brain_core::SessionId {
+        self.session
+    }
+
+    #[must_use]
+    pub const fn recorded_at_unix_nanos(&self) -> u64 {
+        self.recorded_at_unix_nanos
     }
 }
 
-/// One spelling of one entity, cited by one memory.
-///
-/// Everything identifying on this row is scope and plaintext by
-/// necessity — the indexes an erasure and a `FORGET` walk are keyed on
-/// it. Everything the writer supplied is in `sealed`.
+/// One stable spelling of one entity. Citation provenance and attribute
+/// writes live in [`MentionCitationRow`] and never accumulate on this row.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EntityMentionRow {
+    namespace_id: u32,
+    space_id_bytes: [u8; 16],
     entity_id_bytes: [u8; 16],
     /// The subject whose memory supplied this spelling, and the one key
     /// that opens `sealed`.
@@ -1325,65 +1712,37 @@ pub struct EntityMentionRow {
     /// payload key instead. Read it through [`Self::subject`], which
     /// reports those bytes as `None`.
     subject_bytes: [u8; 16],
-    /// The citing memory's session.
-    session_id: u64,
-    /// The memory currently citing this spelling. A `FORGET` of this memory
-    /// archives this mention.
-    memory_id_bytes: [u8; 16],
     /// The record-axis instant when this spelling was first sighted.
     first_seen_at_unix_nanos: u64,
     /// Big-endian entity-local creation sequence.
     sequence: [u8; 16],
-    /// The spelling and attributes, sealed under the subject's key and bound
-    /// to the space, entity, subject, citing memory and first-seen time.
+    /// The spelling, sealed under the subject's key and bound to the stable
+    /// scope, entity, subject, first-seen time and sequence.
     sealed: MentionSeal,
-    flags: u32,
 }
 
 impl EntityMentionRow {
-    /// Create a live mention row with its sort identity, citation and sealed payload.
+    /// Create a stable spelling row with its identity and sealed payload.
     #[must_use]
-    pub fn new(identity: MentionIdentity, citation: MentionCitation, sealed: MentionSeal) -> Self {
+    pub fn new(identity: MentionIdentity, sealed: MentionSeal) -> Self {
         Self {
+            namespace_id: identity.scope.namespace_id,
+            space_id_bytes: identity.scope.space_id_bytes,
             entity_id_bytes: identity.entity_id.to_bytes(),
             subject_bytes: identity
                 .subject
                 .unwrap_or(SubjectId::KNOWLEDGE_BASE)
                 .to_bytes(),
-            session_id: citation.session.raw(),
-            memory_id_bytes: citation.memory_id.to_be_bytes(),
             first_seen_at_unix_nanos: identity.first_seen_at,
             sequence: identity.sequence.to_key_bytes(),
             sealed,
-            flags: 0,
         }
     }
 
-    /// Replace the citation and its seal, making the mention live.
-    #[must_use]
-    pub fn cited_by(mut self, citation: MentionCitation, sealed: MentionSeal) -> Self {
-        self.memory_id_bytes = citation.memory_id.to_be_bytes();
-        self.session_id = citation.session.raw();
-        self.with_sealed(sealed).with_archived(false)
-    }
-
-    /// Replace only the sealed payload, preserving sort identity, citation, and archive state.
-    /// The keys returned by [`Self::key`], [`Self::by_subject_key`], and [`Self::by_memory_key`]
-    /// are unchanged.
+    /// Replace the sealed spelling payload without changing its identity.
     #[must_use]
     pub fn with_sealed(mut self, sealed: MentionSeal) -> Self {
         self.sealed = sealed;
-        self
-    }
-
-    /// Set whether the mention is archived.
-    #[must_use]
-    pub fn with_archived(mut self, archived: bool) -> Self {
-        if archived {
-            self.flags |= mention_flags::ARCHIVED;
-        } else {
-            self.flags &= !mention_flags::ARCHIVED;
-        }
         self
     }
 
@@ -1417,6 +1776,159 @@ impl EntityMentionRow {
         Some(SubjectId::from_bytes(self.subject_bytes)).filter(|s| !s.is_knowledge_base())
     }
 
+    /// Associated data for this stable spelling payload.
+    #[must_use]
+    pub fn aad(&self) -> MentionAad {
+        MentionAad::stable(
+            self.scope(),
+            self.entity_id(),
+            self.subject(),
+            self.first_seen_at(),
+            self.sequence(),
+        )
+    }
+
+    /// Whether two stable rows name the same sealed-payload identity.
+    #[must_use]
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.namespace_id == other.namespace_id
+            && self.space_id_bytes == other.space_id_bytes
+            && self.entity_id_bytes == other.entity_id_bytes
+            && self.subject_bytes == other.subject_bytes
+            && self.first_seen_at_unix_nanos == other.first_seen_at_unix_nanos
+            && self.sequence == other.sequence
+    }
+
+    /// The encrypted stable spelling payload.
+    #[must_use]
+    pub const fn sealed(&self) -> &MentionSeal {
+        &self.sealed
+    }
+
+    /// This stable spelling's key in [`ENTITY_MENTIONS_TABLE`].
+    #[must_use]
+    pub const fn key(&self) -> MentionKey {
+        (
+            self.namespace_id,
+            self.space_id_bytes,
+            self.entity_id_bytes,
+            self.first_seen_at(),
+            self.sequence,
+        )
+    }
+
+    #[must_use]
+    pub fn scope(&self) -> RowScope {
+        RowScope::from_bytes(self.namespace_id, self.space_id_bytes)
+    }
+
+    /// The index key that enumerates this row under its contributing subject.
+    #[must_use]
+    pub fn by_subject_key(&self) -> MentionBySubjectKey {
+        (
+            self.namespace_id,
+            self.space_id_bytes,
+            self.subject_bytes,
+            self.entity_id_bytes,
+            self.first_seen_at(),
+            self.sequence,
+        )
+    }
+}
+
+/// One independently indexed memory/session citation of a stable spelling.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct MentionCitationRow {
+    namespace_id: u32,
+    space_id_bytes: [u8; 16],
+    entity_id_bytes: [u8; 16],
+    first_seen_at_unix_nanos: u64,
+    sequence: [u8; 16],
+    memory_id_bytes: [u8; 16],
+    session_id: u64,
+    recorded_at_unix_nanos: u64,
+    sealed_attributes: MentionSeal,
+    flags: u32,
+}
+
+impl MentionCitationRow {
+    /// Create one citation row. The sealed payload contains this citation's
+    /// attribute intent, never the stable spelling.
+    #[must_use]
+    pub fn new(
+        stable: &EntityMentionRow,
+        citation: MentionCitation,
+        sealed_attributes: MentionSeal,
+    ) -> Self {
+        Self {
+            namespace_id: stable.namespace_id,
+            space_id_bytes: stable.space_id_bytes,
+            entity_id_bytes: stable.entity_id_bytes,
+            first_seen_at_unix_nanos: stable.first_seen_at_unix_nanos,
+            sequence: stable.sequence,
+            memory_id_bytes: citation.memory_id.to_be_bytes(),
+            session_id: citation.session.raw(),
+            recorded_at_unix_nanos: citation.recorded_at_unix_nanos,
+            sealed_attributes,
+            flags: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn key(&self) -> MentionCitationKey {
+        (
+            self.namespace_id,
+            self.space_id_bytes,
+            self.entity_id_bytes,
+            self.first_seen_at_unix_nanos,
+            self.sequence,
+            self.memory_id_bytes,
+        )
+    }
+
+    /// Associated data for this citation payload, refusing a mismatched
+    /// stable row instead of authenticating it under another spelling.
+    pub fn aad(&self, stable: &EntityMentionRow) -> Result<MentionAad, MentionStorageError> {
+        if self.stable_key() != stable.key() || self.scope() != stable.scope() {
+            return Err(MentionStorageError::CitationIdentityMismatch);
+        }
+        Ok(MentionAad::citation(
+            MentionIdentity::new(
+                self.scope(),
+                stable.entity_id(),
+                stable.first_seen_at(),
+                stable.sequence(),
+                stable.subject(),
+            ),
+            MentionCitation::new(
+                self.memory_id(),
+                self.session(),
+                self.recorded_at_unix_nanos(),
+            ),
+        ))
+    }
+
+    #[must_use]
+    pub fn stable_key(&self) -> MentionKey {
+        (
+            self.namespace_id,
+            self.space_id_bytes,
+            self.entity_id_bytes,
+            self.first_seen_at_unix_nanos,
+            self.sequence,
+        )
+    }
+
+    #[must_use]
+    pub fn scope(&self) -> RowScope {
+        RowScope::from_bytes(self.namespace_id, self.space_id_bytes)
+    }
+
+    #[must_use]
+    pub fn entity_id(&self) -> EntityId {
+        EntityId::from(self.entity_id_bytes)
+    }
+
     #[must_use]
     pub fn memory_id(&self) -> MemoryId {
         MemoryId::from_be_bytes(self.memory_id_bytes)
@@ -1427,50 +1939,58 @@ impl EntityMentionRow {
         brain_core::SessionId::from(self.session_id)
     }
 
-    /// The encrypted spelling and attributes for this mention.
     #[must_use]
-    pub const fn sealed(&self) -> &MentionSeal {
-        &self.sealed
+    pub const fn recorded_at_unix_nanos(&self) -> u64 {
+        self.recorded_at_unix_nanos
     }
 
-    /// Whether this mention has moved to the archive segment.
+    #[must_use]
+    pub const fn sealed_attributes(&self) -> &MentionSeal {
+        &self.sealed_attributes
+    }
+
     #[must_use]
     pub const fn is_archived(&self) -> bool {
         self.flags & mention_flags::ARCHIVED != 0
     }
 
-    /// This mention's own key in [`ENTITY_MENTIONS_TABLE`].
     #[must_use]
-    pub const fn key(&self) -> MentionKey {
-        (self.entity_id_bytes, self.first_seen_at(), self.sequence)
+    pub fn with_archived(mut self, archived: bool) -> Self {
+        if archived {
+            self.flags |= mention_flags::ARCHIVED;
+        } else {
+            self.flags &= !mention_flags::ARCHIVED;
+        }
+        self
     }
 
-    /// The index key that enumerates this row under its contributing subject.
     #[must_use]
-    pub fn by_subject_key(&self, scope: RowScope) -> MentionBySubjectKey {
+    pub fn by_memory_key(&self) -> MentionByMemoryKey {
         (
-            scope.namespace_id,
-            scope.space_id_bytes,
-            self.subject_bytes,
+            self.namespace_id,
+            self.space_id_bytes,
+            self.memory_id_bytes,
             self.entity_id_bytes,
-            self.first_seen_at(),
+            self.first_seen_at_unix_nanos,
             self.sequence,
         )
     }
 
-    /// The index key that enumerates this row under its current citing memory.
     #[must_use]
-    pub fn by_memory_key(&self, scope: RowScope) -> MentionByMemoryKey {
+    pub fn by_session_key(&self) -> MentionBySessionKey {
         (
-            scope.namespace_id,
-            scope.space_id_bytes,
-            self.memory_id_bytes,
+            self.namespace_id,
+            self.space_id_bytes,
+            self.session_id,
             self.entity_id_bytes,
-            self.first_seen_at(),
+            self.first_seen_at_unix_nanos,
             self.sequence,
+            self.memory_id_bytes,
         )
     }
 }
+
+impl_redb_rkyv_value!(MentionCitationRow, "brain_metadata::MentionCitationRow");
 
 impl_redb_rkyv_value!(EntityMentionRow, "brain_metadata::EntityMentionRow");
 
@@ -1663,12 +2183,21 @@ impl MentionPayload {
 // Range bounds.
 // ---------------------------------------------------------------------------
 
-/// Inclusive key bounds over every mention of one entity, in
-/// first-seen order, with creation sequence breaking ties.
+/// Inclusive key bounds over every mention of one entity in one exact
+/// namespace-space generation, in first-seen order.
 #[must_use]
-pub fn mentions_of_entity_bounds(entity_id: EntityId) -> (MentionKey, MentionKey) {
+pub fn mentions_of_entity_bounds(scope: RowScope, entity_id: EntityId) -> (MentionKey, MentionKey) {
     let e = entity_id.to_bytes();
-    ((e, 0, [0x00; 16]), (e, u64::MAX, [0xFF; 16]))
+    (
+        (scope.namespace_id, scope.space_id_bytes, e, 0, [0x00; 16]),
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            e,
+            u64::MAX,
+            [0xFF; 16],
+        ),
+    )
 }
 
 /// Inclusive key bounds over every mention one subject contributed in
@@ -1734,6 +2263,34 @@ pub fn mentions_of_memory_bounds(
     )
 }
 
+/// Inclusive key bounds over every citation in one exact session and scope.
+#[must_use]
+pub fn mentions_of_session_bounds(
+    scope: RowScope,
+    session: brain_core::SessionId,
+) -> (MentionBySessionKey, MentionBySessionKey) {
+    (
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            session.raw(),
+            [0; 16],
+            0,
+            [0; 16],
+            [0; 16],
+        ),
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            session.raw(),
+            [0xFF; 16],
+            u64::MAX,
+            [0xFF; 16],
+            [0xFF; 16],
+        ),
+    )
+}
+
 /// Inclusive key bounds over every relation row one subject asserted in
 /// one scope.
 #[must_use]
@@ -1756,6 +2313,7 @@ pub fn relations_of_subject_bounds(
 mod tests {
     use super::*;
     use brain_core::NamespaceId;
+    use redb::ReadableTable;
 
     fn scope() -> RowScope {
         RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16])
@@ -1819,7 +2377,7 @@ mod tests {
         k.mint_subject(s2).unwrap();
 
         let eid = EntityId::new();
-        let aad = MentionAad::new(scope(), eid, Some(s1), MemoryId::from_raw(9), 100);
+        let aad = MentionAad::stable(scope(), eid, Some(s1), 100, MentionSequence::FIRST);
         let sealed = k
             .seal_mention(Some(s1), &aad, &MentionPayload::named("Acme Corp").encode())
             .unwrap();
@@ -1837,34 +2395,42 @@ mod tests {
 
     #[test]
     fn a_mention_does_not_open_against_another_rows_associated_data() {
-        // The seal is bound to the scope-qualified mention key, so a
-        // ciphertext relocated to another entity, memory or instant
-        // fails to open rather than yielding a usable name.
+        // The seal is bound to the stable spelling identity, so a
+        // ciphertext relocated to another entity, subject, sequence,
+        // instant, or space fails to open rather than yielding a name.
         let mut k = ring();
         let s = SubjectId::from_bytes([1; 16]);
         k.mint_subject(s).unwrap();
         let eid = EntityId::new();
-        let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(9), 100);
+        let sequence = MentionSequence::FIRST;
+        let aad = MentionAad::stable(scope(), eid, Some(s), 100, sequence);
         let sealed = k
             .seal_mention(Some(s), &aad, &MentionPayload::named("Acme Corp").encode())
             .unwrap();
 
         for other in [
-            MentionAad::new(
+            MentionAad::stable(scope(), EntityId::new(), Some(s), 100, sequence),
+            MentionAad::stable(
                 scope(),
-                EntityId::new(),
-                Some(s),
-                MemoryId::from_raw(9),
+                eid,
+                Some(SubjectId::from_bytes([2; 16])),
                 100,
+                sequence,
             ),
-            MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(10), 100),
-            MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(9), 101),
-            MentionAad::new(
+            MentionAad::stable(
+                scope(),
+                eid,
+                Some(s),
+                100,
+                MentionSequence::from_key_bytes([1; 16]),
+            ),
+            MentionAad::stable(scope(), eid, Some(s), 101, sequence),
+            MentionAad::stable(
                 RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]),
                 eid,
                 Some(s),
-                MemoryId::from_raw(9),
                 100,
+                sequence,
             ),
         ] {
             assert_eq!(
@@ -1883,7 +2449,7 @@ mod tests {
         let s = SubjectId::from_bytes([3; 16]);
         k.mint_subject(s).unwrap();
         let eid = EntityId::new();
-        let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(1), 5);
+        let aad = MentionAad::stable(scope(), eid, Some(s), 5, MentionSequence::FIRST);
         let sealed = k
             .seal_mention(Some(s), &aad, &MentionPayload::named("Priya").encode())
             .unwrap();
@@ -1972,10 +2538,9 @@ mod tests {
         let s = SubjectId::from_bytes([4; 16]);
         k.mint_subject(s).unwrap();
         let eid = EntityId::new();
-        let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(2), 42);
+        let aad = MentionAad::stable(scope(), eid, Some(s), 42, MentionSequence::FIRST);
         let row = EntityMentionRow::new(
-            MentionIdentity::new(eid, 42, MentionSequence::FIRST, Some(s)),
-            MentionCitation::new(MemoryId::from_raw(2), brain_core::SessionId::from(7)),
+            MentionIdentity::new(scope(), eid, 42, MentionSequence::FIRST, Some(s)),
             k.seal_mention(Some(s), &aad, &MentionPayload::named("Acme").encode())
                 .unwrap(),
         );
@@ -1989,10 +2554,9 @@ mod tests {
 
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
-        let (lo, hi) = mentions_of_entity_bounds(eid);
+        let (lo, hi) = mentions_of_entity_bounds(scope(), eid);
         let got = t.range(lo..=hi).unwrap().next().unwrap().unwrap().1.value();
         assert_eq!(got, row);
-        assert!(!got.is_archived());
         let opened = k
             .open_mention(
                 got.subject(),
@@ -2001,6 +2565,61 @@ mod tests {
             )
             .unwrap();
         assert_eq!(MentionPayload::decode(&opened).unwrap().spelling, "Acme");
+    }
+
+    #[test]
+    fn stable_and_citation_aad_bind_distinct_identities() {
+        let mut keys = ring();
+        let subject = SubjectId::from_bytes([0x22; 16]);
+        keys.mint_subject(subject).unwrap();
+        let entity = EntityId::new();
+        let sequence = MentionSequence::FIRST;
+        let stable = MentionAad::stable(scope(), entity, Some(subject), 71, sequence);
+        let citation = MentionAad::citation(
+            MentionIdentity::new(scope(), entity, 71, sequence, Some(subject)),
+            MentionCitation::new(MemoryId::from_raw(9), brain_core::SessionId::from(3), 72),
+        );
+        let stable_seal = keys
+            .seal_mention(
+                Some(subject),
+                &stable,
+                &MentionPayload::named("Acme").encode(),
+            )
+            .unwrap();
+        let citation_seal = keys
+            .seal_mention(Some(subject), &citation, b"set:owner=team")
+            .unwrap();
+        assert!(keys
+            .open_mention(Some(subject), &stable, &stable_seal)
+            .is_ok());
+        assert_eq!(
+            keys.open_mention(Some(subject), &citation, &stable_seal),
+            Err(MentionKeyError::Unreadable)
+        );
+        assert_eq!(
+            keys.open_mention(Some(subject), &stable, &citation_seal),
+            Err(MentionKeyError::Unreadable)
+        );
+
+        for changed in [
+            MentionAad::citation(
+                MentionIdentity::new(scope(), entity, 71, sequence, Some(subject)),
+                MentionCitation::new(MemoryId::from_raw(10), brain_core::SessionId::from(3), 72),
+            ),
+            MentionAad::citation(
+                MentionIdentity::new(scope(), entity, 71, sequence, Some(subject)),
+                MentionCitation::new(MemoryId::from_raw(9), brain_core::SessionId::from(4), 72),
+            ),
+            MentionAad::citation(
+                MentionIdentity::new(scope(), entity, 71, sequence, Some(subject)),
+                MentionCitation::new(MemoryId::from_raw(9), brain_core::SessionId::from(3), 73),
+            ),
+        ] {
+            assert_eq!(
+                keys.open_mention(Some(subject), &changed, &citation_seal),
+                Err(MentionKeyError::Unreadable)
+            );
+        }
     }
 
     #[test]
@@ -2020,15 +2639,11 @@ mod tests {
             for (i, at) in [300u64, 100, 200].into_iter().enumerate() {
                 let s = SubjectId::from_bytes([u8::try_from(i).unwrap() + 1; 16]);
                 k.mint_subject(s).unwrap();
-                let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(1), at);
+                let sequence =
+                    MentionSequence::from_key_bytes(u128::try_from(i).unwrap().to_be_bytes());
+                let aad = MentionAad::stable(scope(), eid, Some(s), at, sequence);
                 let row = EntityMentionRow::new(
-                    MentionIdentity::new(
-                        eid,
-                        at,
-                        MentionSequence::from_key_bytes(u128::try_from(i).unwrap().to_be_bytes()),
-                        Some(s),
-                    ),
-                    MentionCitation::new(MemoryId::from_raw(1), brain_core::SessionId::from(0)),
+                    MentionIdentity::new(scope(), eid, at, sequence, Some(s)),
                     k.seal_mention(Some(s), &aad, &MentionPayload::named("x").encode())
                         .unwrap(),
                 );
@@ -2039,7 +2654,7 @@ mod tests {
 
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
-        let (lo, hi) = mentions_of_entity_bounds(eid);
+        let (lo, hi) = mentions_of_entity_bounds(scope(), eid);
         let order: Vec<u64> = t
             .range(lo..=hi)
             .unwrap()

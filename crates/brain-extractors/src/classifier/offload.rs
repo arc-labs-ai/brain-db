@@ -5,7 +5,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use super::model::{ClassifiedSpan, ClassifierModel, ClassifyBudget, ClassifyOutcome};
+use super::model::{
+    ClassifiedSpan, ClassifierModel, ClassifyBudget, ClassifyOutcome, ClassifyProgress,
+};
 use crate::framework::extractor::ExtractorError;
 
 /// One batched classification: one span vector per input text, in input
@@ -72,4 +74,15 @@ pub trait ClassifierOffload: Send + Sync {
                 .map(|spans| ClassifyOutcome::from_rows(spans.into_iter().map(|s| (s, true)), 0))
         })
     }
+
+    /// Run resumable row work off the caller. Progress remains paired with its
+    /// input row through the owned blocking task.
+    fn predict_batch_resumable_within(
+        &self,
+        model: Arc<dyn ClassifierModel>,
+        texts: Vec<String>,
+        labels: Vec<String>,
+        progress: Vec<Option<ClassifyProgress>>,
+        budget: ClassifyBudget,
+    ) -> ClassifiedOutcomeFuture;
 }

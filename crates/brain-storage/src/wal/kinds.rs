@@ -11,8 +11,7 @@
 //!   `0x23..=0x25` are the three currency-moving statement operations
 //!   (§6c): resolve-conflict, retroactive invalidation and re-tier.
 //! - **0x60..=0x63** — registry kinds (space / session), also opaque-bodied.
-//! - **0x64** — memory-lifecycle kinds, which carry a first-class typed
-//!   payload rather than an opaque body.
+//! - **0x64..=0x66** — typed memory lifecycle and space generation records.
 //! - **128..** — reserved for v2+ (incompatible format).
 //!
 //! opaque-body bodies are treated as opaque `Vec<u8>` payloads by
@@ -106,6 +105,10 @@ pub enum WalRecordKind {
     /// clears `tombstoned_at`, re-inserts the timeline entry, and restores
     /// the dedup fingerprint — idempotently.
     RestoreMemory = 0x64,
+    /// A sealed ENCODE scoped to a physical space generation.
+    SpaceEncode = 0x65,
+    /// A bounded transaction group scoped to a physical generation.
+    SpaceTransaction = 0x66,
 }
 
 impl WalRecordKind {
@@ -153,6 +156,8 @@ impl WalRecordKind {
             0x62 => Self::SessionCreate,
             0x63 => Self::SessionDelete,
             0x64 => Self::RestoreMemory,
+            0x65 => Self::SpaceEncode,
+            0x66 => Self::SpaceTransaction,
             _ => return None,
         })
     }
@@ -216,6 +221,8 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::SessionDelete,
     // Memory-lifecycle extension.
     WalRecordKind::RestoreMemory,
+    WalRecordKind::SpaceEncode,
+    WalRecordKind::SpaceTransaction,
 ];
 
 #[cfg(test)]
@@ -266,6 +273,8 @@ mod tests {
         assert_eq!(WalRecordKind::SessionCreate.as_u8(), 0x62);
         assert_eq!(WalRecordKind::SessionDelete.as_u8(), 0x63);
         assert_eq!(WalRecordKind::RestoreMemory.as_u8(), 0x64);
+        assert_eq!(WalRecordKind::SpaceEncode.as_u8(), 0x65);
+        assert_eq!(WalRecordKind::SpaceTransaction.as_u8(), 0x66);
     }
 
     #[test]
@@ -284,7 +293,7 @@ mod tests {
         assert_eq!(WalRecordKind::from_u8(0x26), None);
         assert_eq!(WalRecordKind::from_u8(0x41), None); // extractor toggle removed
         assert_eq!(WalRecordKind::from_u8(0x52), None); // beyond 0x51 stage-completed
-        assert_eq!(WalRecordKind::from_u8(0x65), None); // beyond RestoreMemory (0x64)
+        assert_eq!(WalRecordKind::from_u8(0x66), None);
         assert_eq!(WalRecordKind::from_u8(128), None); // reserved for v2+
         assert_eq!(WalRecordKind::from_u8(255), None);
     }
@@ -296,8 +305,8 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            37,
-            "14 substrate + 18 opaque-body + 4 registry + 1 memory-lifecycle = 37 kinds"
+            38,
+            "14 substrate + 18 graph + 4 registry + 2 typed memory kinds"
         );
         for v in [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             assert!(
@@ -307,7 +316,7 @@ mod tests {
         }
         for v in [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31,
-            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x64,
+            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65,
         ] {
             assert!(
                 seen.contains(&v),

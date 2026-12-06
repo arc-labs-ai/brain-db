@@ -17,6 +17,7 @@
 //! `From<EntityOpError>` impl.
 
 use crate::clock::now_unix_nanos;
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

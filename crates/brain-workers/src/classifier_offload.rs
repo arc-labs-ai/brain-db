@@ -24,7 +24,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use brain_extractors::classifier::model::ClassifyBudget;
+use brain_extractors::classifier::model::{ClassifyBudget, ClassifyProgress};
 use brain_extractors::classifier::offload::ClassifiedOutcomeFuture;
 
 use brain_extractors::{ClassifiedBatchFuture, ClassifierModel, ClassifierOffload, ExtractorError};
@@ -126,6 +126,19 @@ impl ClassifierOffload for GlommioClassifierOffload {
             model.predict_batch_within(inputs, &budget)
         })
     }
+
+    fn predict_batch_resumable_within(
+        &self,
+        model: Arc<dyn ClassifierModel>,
+        texts: Vec<String>,
+        labels: Vec<String>,
+        progress: Vec<Option<ClassifyProgress>>,
+        budget: ClassifyBudget,
+    ) -> ClassifiedOutcomeFuture {
+        self.offload(texts, labels, move |inputs| {
+            model.predict_batch_resumable_within(inputs, &progress, &budget)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +168,44 @@ mod tests {
 
         fn version(&self) -> &str {
             "blocked-test-classifier"
+        }
+    }
+
+    struct ProgressEchoClassifier;
+
+    impl ClassifierModel for ProgressEchoClassifier {
+        fn predict(
+            &self,
+            _text: &str,
+            _labels: &[&str],
+        ) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
+            unreachable!("the resumable test calls the progress port")
+        }
+
+        fn predict_batch_resumable_within(
+            &self,
+            inputs: &[(&str, &[&str])],
+            progress: &[Option<ClassifyProgress>],
+            _budget: &ClassifyBudget,
+        ) -> Result<brain_extractors::classifier::model::ClassifyOutcome, ExtractorError> {
+            if inputs.len() != progress.len() {
+                return Err(ExtractorError::InferenceFailed {
+                    reason: "classifier progress row count does not match inputs".into(),
+                });
+            }
+            Ok(
+                brain_extractors::classifier::model::ClassifyOutcome::from_progress_rows(
+                    inputs.iter().enumerate().map(|(index, _)| {
+                        let state = progress[index].clone().expect("fixture progress row");
+                        (state.spans().to_vec(), Some(state))
+                    }),
+                    0,
+                ),
+            )
+        }
+
+        fn version(&self) -> &str {
+            "progress-echo"
         }
     }
 
@@ -206,6 +257,54 @@ mod tests {
                         reason: "classifier offload is draining".into(),
                     })),
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn classifier_offload_progress_round_trips_through_blocking_pool() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let offload = GlommioClassifierOffload::default();
+                let model: Arc<dyn ClassifierModel> = Arc::new(ProgressEchoClassifier);
+                let labels = vec!["Person".to_owned()];
+                let span = ClassifiedSpan {
+                    label: "Person".into(),
+                    text: "Alice".into(),
+                    char_start: 0,
+                    char_end: 5,
+                    confidence: 0.9,
+                };
+                let progress = ClassifyProgress::new(
+                    "Alice met Bob",
+                    &["Person"],
+                    "progress-echo",
+                    1,
+                    2,
+                    vec![span.clone()],
+                    false,
+                );
+                let budget = ClassifyBudget::new(
+                    std::time::Instant::now() + Duration::from_secs(5),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
+                let result = offload
+                    .predict_batch_resumable_within(
+                        model,
+                        vec!["Alice met Bob".into()],
+                        labels,
+                        vec![Some(progress)],
+                        budget,
+                    )
+                    .await
+                    .expect("the offloaded result carries its input progress");
+                let returned = result.progress(0).expect("partial row progress");
+                assert_eq!(returned.next_label_group(), 1);
+                assert_eq!(returned.next_window(), 2);
+                assert_eq!(returned.spans(), &[span]);
+                assert!(returned.matches("Alice met Bob", &["Person"], "progress-echo"));
             })
             .unwrap()
             .join()

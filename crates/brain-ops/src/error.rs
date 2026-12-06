@@ -602,6 +602,18 @@ impl From<brain_metadata::statement::StatementOpError> for OpError {
             E::Table(e) => storage_op_error(&e, format!("redb table: {e}")),
             E::Kind(e) => OpError::Internal(format!("kind registry: {e}")),
             E::PredicateOp(e) => OpError::from(e),
+            E::EntityOp(brain_metadata::entity::ops::EntityOpError::MentionStorage(
+                brain_metadata::tables::entity_mention::MentionStorageError::Storage(e),
+            )) => storage_op_error(&e, format!("entity mention storage: {e}")),
+            E::EntityOp(brain_metadata::entity::ops::EntityOpError::MentionStorage(
+                brain_metadata::tables::entity_mention::MentionStorageError::Table(e),
+            )) => storage_op_error(&e, format!("entity mention table: {e}")),
+            E::EntityOp(brain_metadata::entity::ops::EntityOpError::MentionStorage(e)) => {
+                OpError::PermanentFault(format!("entity mention invariant: {e}"))
+            }
+            E::EntityOp(brain_metadata::entity::ops::EntityOpError::MentionIndexCorrupt) => {
+                OpError::PermanentFault("entity mention citation index is corrupt".into())
+            }
             E::EntityOp(e) => {
                 OpError::Internal(format!("entity op forwarded from statement_ops: {e}"))
             }
@@ -640,6 +652,18 @@ impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
                 actual: None,
                 reason: mention_cap_reason(max),
             },
+            E::MentionStorage(
+                brain_metadata::tables::entity_mention::MentionStorageError::Storage(e),
+            ) => storage_op_error(&e, format!("entity mention storage: {e}")),
+            E::MentionStorage(
+                brain_metadata::tables::entity_mention::MentionStorageError::Table(e),
+            ) => storage_op_error(&e, format!("entity mention table: {e}")),
+            E::MentionStorage(e) => {
+                OpError::PermanentFault(format!("entity mention invariant: {e}"))
+            }
+            E::MentionIndexCorrupt => {
+                OpError::PermanentFault("entity mention citation index is corrupt".into())
+            }
             E::Key(e) => OpError::Internal(format!("entity key: {e}")),
             E::Storage(e) => storage_op_error(&e, format!("redb storage: {e}")),
             E::Table(e) => storage_op_error(&e, format!("redb table: {e}")),

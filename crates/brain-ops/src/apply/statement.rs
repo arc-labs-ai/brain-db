@@ -11,6 +11,7 @@ use brain_metadata::schema::predicate::{predicate_intern_or_get, PredicateOpErro
 use brain_metadata::statement::{
     statement_create, statement_supersede, statement_tombstone, StatementOpError,
 };
+use brain_metadata::tables::entity_mention::MentionStorageError;
 use brain_metadata::tables::statement::{statement_flags, StatementMetadata, STATEMENTS_TABLE};
 use brain_metadata::DeclScope;
 use brain_planner::executor::writer::WriteRefusal;
@@ -298,7 +299,8 @@ fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
         | E::Kind(KindOpError::Storage(ref e))
         | E::EntityOp(
             EntityOpError::Storage(ref e)
-            | EntityOpError::TrigramOp(TrigramOpError::Storage(ref e)),
+            | EntityOpError::TrigramOp(TrigramOpError::Storage(ref e))
+            | EntityOpError::MentionStorage(MentionStorageError::Storage(ref e)),
         ) => ApplyError::Storage {
             fault: e.storage_fault(),
             detail,
@@ -306,7 +308,9 @@ fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
         E::Table(ref e)
         | E::Kind(KindOpError::Table(ref e))
         | E::EntityOp(
-            EntityOpError::Table(ref e) | EntityOpError::TrigramOp(TrigramOpError::Table(ref e)),
+            EntityOpError::Table(ref e)
+            | EntityOpError::TrigramOp(TrigramOpError::Table(ref e))
+            | EntityOpError::MentionStorage(MentionStorageError::Table(ref e)),
         ) => ApplyError::Storage {
             fault: e.storage_fault(),
             detail,
@@ -338,9 +342,12 @@ fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
         ),
         E::PredicateOp(inner) => predicate_op_err(ctx, inner),
         E::DecodeFailed
-        | E::EntityOp(EntityOpError::Key(_) | EntityOpError::MergeRedirectCycle(_)) => {
-            ApplyError::Invariant(detail)
-        }
+        | E::EntityOp(
+            EntityOpError::Key(_)
+            | EntityOpError::MergeRedirectCycle(_)
+            | EntityOpError::MentionStorage(_)
+            | EntityOpError::MentionIndexCorrupt,
+        ) => ApplyError::Invariant(detail),
     }
 }
 

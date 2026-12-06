@@ -10,6 +10,7 @@ use brain_metadata::relation::ops::{
 };
 use brain_metadata::relation::types::{relation_type_intern_or_get, RelationTypeOpError};
 use brain_metadata::tables::edge::EdgeOpError;
+use brain_metadata::tables::entity_mention::MentionStorageError;
 use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use brain_metadata::tables::relation_type::{RelationTypeDefinition, RELATION_TYPES_TABLE};
 use brain_metadata::DeclScope;
@@ -107,7 +108,8 @@ fn relation_op_err(ctx: &'static str, e: RelationOpError) -> ApplyError {
         | E::Hierarchy(H::Storage(ref e))
         | E::EntityOp(
             EntityOpError::Storage(ref e)
-            | EntityOpError::TrigramOp(TrigramOpError::Storage(ref e)),
+            | EntityOpError::TrigramOp(TrigramOpError::Storage(ref e))
+            | EntityOpError::MentionStorage(MentionStorageError::Storage(ref e)),
         ) => ApplyError::Storage {
             fault: e.storage_fault(),
             detail,
@@ -116,7 +118,9 @@ fn relation_op_err(ctx: &'static str, e: RelationOpError) -> ApplyError {
         | E::EdgeOp(EdgeOpError::Table(ref e))
         | E::Hierarchy(H::Table(ref e))
         | E::EntityOp(
-            EntityOpError::Table(ref e) | EntityOpError::TrigramOp(TrigramOpError::Table(ref e)),
+            EntityOpError::Table(ref e)
+            | EntityOpError::TrigramOp(TrigramOpError::Table(ref e))
+            | EntityOpError::MentionStorage(MentionStorageError::Table(ref e)),
         ) => ApplyError::Storage {
             fault: e.storage_fault(),
             detail,
@@ -146,9 +150,12 @@ fn relation_op_err(ctx: &'static str, e: RelationOpError) -> ApplyError {
         E::EdgeKey(_)
         | E::EdgeOp(EdgeOpError::KeyDecode(_))
         | E::Hierarchy(H::KeyDecode(_) | H::SearchTooLarge(_))
-        | E::EntityOp(EntityOpError::Key(_) | EntityOpError::MergeRedirectCycle(_)) => {
-            ApplyError::Invariant(detail)
-        }
+        | E::EntityOp(
+            EntityOpError::Key(_)
+            | EntityOpError::MergeRedirectCycle(_)
+            | EntityOpError::MentionStorage(_)
+            | EntityOpError::MentionIndexCorrupt,
+        ) => ApplyError::Invariant(detail),
     }
 }
 

@@ -14,11 +14,12 @@
 //! an hour of total unavailability from one malformed request. The boot that
 //! completes is the acceptance criterion.
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_core::{
     Cardinality, EdgeKind, EdgeKindRef, Entity, EntityId, EntityType, ExtractorId, MemoryId,
-    NamespaceId, NodeRef, RelationId, SessionId, SpaceId,
+    MemoryKind, NamespaceId, NodeRef, RelationId, SessionId, SpaceId,
 };
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::entity::merge::MergeActor;
@@ -111,6 +112,25 @@ fn replay_into_fresh_store(
         .expect("a refused record must not fail the boot");
     let replayed_count = report.records_replayed;
     (replayed, replayed_count)
+}
+
+fn memory_upsert_phase(id: MemoryId, arena_slot: u64) -> Phase {
+    Phase::UpsertMemory {
+        id,
+        text: format!("memory {arena_slot}"),
+        vector: Box::new([0.0; brain_embed::VECTOR_DIM]),
+        kind: MemoryKind::Episodic,
+        salience: brain_core::Salience::default(),
+        session_id: SessionId::DEFAULT,
+        subject: None,
+        tier: brain_core::TrustTier::Observed,
+        created_at_unix_nanos: NOW + arena_slot,
+        occurred_at_unix_nanos: None,
+        arena_slot,
+        embedding_model_fp: [0; 16],
+        content_hash: None,
+        deduplicate: false,
+    }
 }
 
 /// One store, reached by routing.
@@ -357,6 +377,113 @@ fn a_relation_create_refused_at_write_time_leaves_no_row_after_replay() {
     assert!(
         sidecar.get(&relation_id.to_bytes()).unwrap().is_none(),
         "replay must not create the relation the write path refused",
+    );
+}
+
+#[test]
+fn direct_link_after_tombstone_stays_absent_after_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let sink = Arc::new(RecordingWalSink::new());
+    let writer = RealWriterHandle::new(
+        brain_ops::test_support::keyed_stores_for_tests(db.clone(), dir.path()),
+        hnsw_writer,
+    )
+    .with_wal_sink(sink.clone());
+
+    let source = MemoryId::pack(0, 11, 0);
+    let target = MemoryId::pack(0, 12, 0);
+    for (id, slot) in [(source, 11), (target, 12)] {
+        let write = Write::single(
+            WriteId::new(),
+            SpaceId::from(SPACE),
+            memory_upsert_phase(id, slot),
+        )
+        .with_namespace(NamespaceId::SYSTEM);
+        futures_lite::future::block_on(writer.submit(write))
+            .expect("memory fixture write is accepted");
+    }
+
+    futures_lite::future::block_on(
+        writer.submit(
+            Write::single(
+                WriteId::new(),
+                SpaceId::from(SPACE),
+                Phase::Tombstone {
+                    target: TombstoneTarget::Memory {
+                        id: target,
+                        mode: brain_ops::write::phase::TombstoneMode::Soft,
+                    },
+                    reason: 0,
+                    at_unix_nanos: NOW + 20,
+                },
+            )
+            .with_namespace(NamespaceId::SYSTEM),
+        ),
+    )
+    .expect("the target memory is tombstoned");
+
+    let link = Phase::Link {
+        from: NodeRef::Memory(source),
+        to: NodeRef::Memory(target),
+        kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+        weight: 0.5,
+        origin: 0,
+        derived_by: 0,
+        disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
+        created_at_unix_nanos: NOW + 30,
+    };
+    futures_lite::future::block_on(
+        writer.submit(
+            Write::single(WriteId::new(), SpaceId::from(SPACE), link)
+                .with_namespace(NamespaceId::SYSTEM),
+        ),
+    )
+    .expect("a stale LINK record is accepted as a replay-safe no-op");
+
+    let records = sink.appended();
+    assert_eq!(
+        records.iter().map(|record| record.kind).collect::<Vec<_>>(),
+        vec![
+            WalRecordKind::Encode,
+            WalRecordKind::Encode,
+            WalRecordKind::Forget,
+            WalRecordKind::Link,
+        ],
+        "the captured WAL contains memory creation, tombstone, then direct LINK",
+    );
+
+    let (replayed, replayed_count) = replay_into_fresh_store(dir.path(), records);
+    assert_eq!(replayed_count, 4);
+    let rtxn = replayed.read_txn().unwrap();
+    let forward = brain_metadata::tables::edge::EdgeKey {
+        from: NodeRef::Memory(source),
+        kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+        to: NodeRef::Memory(target),
+        disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
+    }
+    .encode();
+    let reverse = brain_metadata::tables::edge::EdgeKey {
+        from: NodeRef::Memory(target),
+        kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+        to: NodeRef::Memory(source),
+        disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
+    }
+    .encode();
+    let edges = rtxn
+        .open_table(brain_metadata::tables::edge::EDGES_TABLE)
+        .unwrap();
+    let reverse_edges = rtxn
+        .open_table(brain_metadata::tables::edge::EDGES_REVERSE_TABLE)
+        .unwrap();
+    assert!(
+        edges.get(forward.as_slice()).unwrap().is_none(),
+        "replay must not recreate the forward edge to a tombstoned memory",
+    );
+    assert!(
+        reverse_edges.get(reverse.as_slice()).unwrap().is_none(),
+        "replay must not recreate the reverse edge to a tombstoned memory",
     );
 }
 

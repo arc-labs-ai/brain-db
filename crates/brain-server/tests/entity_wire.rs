@@ -725,8 +725,8 @@ async fn assert_equal_time_mentions_over_tcp(alias_memory: u128, resight: bool) 
     let ResponseBody::EntityGet(response) = body else {
         panic!("expected EntityGetResp, got {body:?}");
     };
-    assert_eq!(response.entity.canonical_name.as_deref(), Some("Alice"));
-    assert_eq!(response.entity.aliases, ["A."]);
+    assert_eq!(response.entity.canonical_name.as_deref(), Some("A."));
+    assert_eq!(response.entity.aliases, ["Alice"]);
     assert_eq!(response.entity.created_at_unix_nanos, Some(FIRST_SEEN));
     assert_eq!(response.entity.mention_count, 2);
     drop(client);

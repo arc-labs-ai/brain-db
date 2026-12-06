@@ -1,0 +1,1945 @@
+//! Shard-owned blocking access to an authenticated space generation.
+
+use std::num::{NonZeroU64, NonZeroUsize};
+#[cfg(feature = "wal-crash-test-hooks")]
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use brain_core::{
+    MemoryId, NamespaceId, RequestId, SessionId, SpaceId, SubjectId, TrustTier, VECTOR_DIM,
+};
+use brain_crypto::{FileReplica, GenerationBindingId, KeyPersistenceError, KeystoreError};
+use brain_metadata::{
+    select_active_space, tables::memory::MemorySubject, GenerationKeyError, GenerationPayloadKey,
+    GenerationRootKeys, PlacementState, PublishedSpaceRecords, SpaceEncodeReceipt, SpacePlacement,
+    SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
+    SpaceRepairJournalError, SpaceRepairTarget, StagedSpaceRegistration,
+};
+use brain_ops::handlers::encode::{encode_ack, PreparedNativeEncode, ValidatedNativeEncode};
+use brain_ops::handlers::txn::TxnAuthority;
+use brain_ops::write::{Phase, SpaceEncodeIntent, SpaceEncodeRequestKey, Write, WriteId};
+use brain_ops::writer::{
+    wal_map::space_encode_to_wal_payload, ChannelWalSink, WalSink, WalSinkError,
+};
+use brain_ops::{OpError, OpsContext, RealWriterHandle, RedbCommittedWatermark, RequestCaller};
+use brain_planner::executor::context::NamespaceStores;
+use brain_planner::executor::{ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse};
+use brain_protocol::envelope::response::{TxnAbortResponse, TxnCommitResponse};
+use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
+use brain_protocol::{
+    EncodeRequest, EncodeResponse, MemoryInspectRequest, MemoryInspectResponse, SpaceCreateRequest,
+    SpaceCreateResponse, WaitMode,
+};
+use brain_protocol::{TxnBeginRequest, TxnBeginResponse};
+use brain_storage::wal::{
+    payload::{
+        ForgetPayload, ForgetReason, LinkPayload, SpaceEncodeEffects, SpaceEncodePayload,
+        SpaceTransactionOperation, SpaceTransactionPayload, UnlinkPayload,
+    },
+    Lsn, WalRecord,
+};
+use brain_storage::SpaceIdentity;
+use parking_lot::Mutex;
+
+use super::keys::{KeystoreKeySources, NamespaceGenerationCustody};
+use super::space_recovery::ReconciledSpaceWal;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub use tests::published_encode_fixture;
+
+/// One resident engine and its namespace custody per shard.
+pub struct SpaceOperations {
+    stores: NamespaceStores,
+    custody: Option<Arc<KeystoreKeySources>>,
+    wal: Arc<ChannelWalSink>,
+    watermark: RedbCommittedWatermark,
+    reconciled_wal: Option<ReconciledSpaceWal>,
+    owner: Mutex<SpaceOwner>,
+    #[cfg(feature = "wal-crash-test-hooks")]
+    wal_sync_marker: Option<PathBuf>,
+}
+
+struct SpaceOwner {
+    state: ResidentState,
+    last_admission: u64,
+}
+
+enum ResidentState {
+    Empty,
+    Ready(ReadySpace),
+    Pending(PendingEncode),
+    PendingTransaction(PendingSpaceTransaction),
+    Faulted(FaultedSpace),
+    RepairFaulted,
+}
+
+struct ReadySpace {
+    resident: ResidentSpaceRecords,
+    custody: NamespaceGenerationCustody,
+    namespace: NamespaceId,
+    placement: SpacePlacement,
+    binding: GenerationBindingId,
+}
+
+// Release the counted use before the resident engine and custody.
+struct PendingEncode {
+    operation: ResidentSpaceUse,
+    keys: GenerationPayloadKey,
+    payload: SpaceEncodePayload,
+    ready: ReadySpace,
+    admission: EncodeAdmission,
+}
+
+struct PendingSpaceTransaction {
+    operation: ResidentSpaceUse,
+    keys: Option<GenerationPayloadKey>,
+    payload: brain_storage::wal::payload::SpaceTransactionPayload,
+    ready: ReadySpace,
+    admission: u64,
+    transaction_id: [u8; 16],
+    authority: TxnAuthority,
+    store: Arc<brain_ops::TxnStore>,
+    operations_applied: u32,
+    committed_at_unix_nanos: u64,
+}
+
+enum PreparedSpaceTransaction {
+    Replay(TxnCommitResponse),
+    Append { record: WalRecord, admission: u64 },
+}
+
+struct FaultedSpace {
+    ready: ReadySpace,
+    request_id: RequestId,
+    lsn: Option<Lsn>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EncodeAdmission {
+    sequence: u64,
+    request: SpaceEncodeRequestKey,
+}
+
+struct EncodeTicket(EncodeAdmission);
+
+enum PreparedEncode {
+    Repeat(SpaceEncodeReceipt),
+    Append {
+        ticket: EncodeTicket,
+        record: WalRecord,
+    },
+}
+
+enum NativeEncodeCheck {
+    Receipt(SpaceEncodeReceipt),
+    NeedsInsert {
+        operation: ResidentSpaceUse,
+        has_active_schema: bool,
+    },
+}
+
+/// Content facts prepared before embedding or memory identifier allocation.
+#[derive(Clone, Copy)]
+pub struct ContentHitQuery {
+    identity: brain_storage::SpaceIdentity,
+    namespace: NamespaceId,
+    request_id: RequestId,
+    request_digest: [u8; 32],
+    content_hash: [u8; 32],
+    session_id: SessionId,
+    subject: Option<MemorySubject>,
+    tier: TrustTier,
+    has_active_schema: bool,
+}
+
+impl ContentHitQuery {
+    #[cfg(test)]
+    pub fn new(input: ContentHitQueryInput) -> Result<Self, OpError> {
+        let ContentHitQueryInput {
+            identity,
+            namespace,
+            request_id,
+            request_digest,
+            content_hash,
+            session_id,
+            subject,
+            tier,
+            has_active_schema,
+        } = input;
+        if namespace.is_system() {
+            return Err(OpError::InvalidRequest(
+                "ENCODE requires a user namespace".into(),
+            ));
+        }
+        if request_digest == [0; 32] {
+            return Err(OpError::InvalidRequest(
+                "ENCODE requires its canonical request digest".into(),
+            ));
+        }
+        Ok(Self {
+            identity,
+            namespace,
+            request_id,
+            request_digest,
+            content_hash,
+            session_id,
+            subject,
+            tier,
+            has_active_schema,
+        })
+    }
+
+    fn from_prepared(prepared: &PreparedNativeEncode) -> Option<Self> {
+        Some(Self {
+            identity: prepared.identity(),
+            namespace: prepared.namespace(),
+            request_id: prepared.request_id(),
+            request_digest: *prepared.request_digest(),
+            content_hash: prepared.content_hash()?,
+            session_id: prepared.session_id(),
+            subject: prepared.subject(),
+            tier: prepared.tier(),
+            has_active_schema: false,
+        })
+    }
+
+    fn with_schema(mut self, has_active_schema: bool) -> Self {
+        self.has_active_schema = has_active_schema;
+        self
+    }
+
+    fn authorize_actor(
+        &self,
+        caller: &RequestCaller,
+        namespace: NamespaceId,
+    ) -> Result<(), OpError> {
+        require_encode_actor(caller, namespace, self.namespace, self.subject, self.tier)
+    }
+}
+
+#[cfg(test)]
+pub struct ContentHitQueryInput {
+    pub identity: brain_storage::SpaceIdentity,
+    pub namespace: NamespaceId,
+    pub request_id: RequestId,
+    pub request_digest: [u8; 32],
+    pub content_hash: [u8; 32],
+    pub session_id: SessionId,
+    pub subject: Option<MemorySubject>,
+    pub tier: TrustTier,
+    pub has_active_schema: bool,
+}
+
+impl SpaceOperations {
+    pub fn new(
+        stores: NamespaceStores,
+        custody: Option<Arc<KeystoreKeySources>>,
+        wal: Arc<ChannelWalSink>,
+        watermark: RedbCommittedWatermark,
+    ) -> Self {
+        Self {
+            stores,
+            custody,
+            wal,
+            watermark,
+            reconciled_wal: None,
+            owner: Mutex::new(SpaceOwner {
+                state: ResidentState::Empty,
+                last_admission: 0,
+            }),
+            #[cfg(feature = "wal-crash-test-hooks")]
+            wal_sync_marker: None,
+        }
+    }
+
+    #[cfg(feature = "wal-crash-test-hooks")]
+    pub fn with_wal_sync_marker(mut self, marker: Option<PathBuf>) -> Self {
+        self.wal_sync_marker = marker;
+        self
+    }
+
+    pub fn with_reconciled_wal(mut self, proof: ReconciledSpaceWal) -> Self {
+        self.reconciled_wal = Some(proof);
+        self
+    }
+
+    /// Pin a transaction to the authenticated caller's current Active exact
+    /// generation, then admit it into the bounded transaction state machine.
+    /// Begin-time authority comes from the active exact generation owner.
+    pub async fn begin_transaction(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: TxnBeginRequest,
+        store: &brain_ops::TxnStore,
+    ) -> Result<TxnBeginResponse, OpError> {
+        caller.require(brain_metadata::api_keys::bits::ENCODE, "TXN")?;
+        require_scope(&caller)?;
+        let authority = glommio::executor()
+            .spawn_blocking(move || {
+                let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
+                let namespace = self.authenticated_namespace(&owner, &caller)?;
+                let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
+                let identity = ready.resident.identity();
+                TxnAuthority::new(
+                    identity,
+                    namespace,
+                    caller.space_id,
+                    caller.space_string.clone(),
+                    caller.mention_subject(),
+                    caller.trust_tier(),
+                    caller.connection_id,
+                )
+            })
+            .await?;
+        brain_ops::handlers::txn::begin_scoped(request, authority, store)
+    }
+
+    /// Revalidate a transaction request against its authenticated caller and
+    /// the still-active physical generation pinned when it began.
+    pub async fn authorize_transaction_request(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        txn_id: [u8; 16],
+        store: Arc<brain_ops::TxnStore>,
+    ) -> Result<TxnAuthority, OpError> {
+        require_scope(&caller)?;
+        glommio::executor()
+            .spawn_blocking(move || {
+                let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
+                let namespace = self.authenticated_namespace(&owner, &caller)?;
+                let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
+                let request = brain_ops::handlers::txn::TxnRequestScope::new(
+                    namespace,
+                    caller.space_id,
+                    caller.space_string.clone(),
+                    caller.mention_subject(),
+                    caller.trust_tier(),
+                    caller.connection_id,
+                )?;
+                let authority = store.scoped_authority_for_request(txn_id, &request)?;
+                if authority.identity() != ready.resident.identity() {
+                    return Err(OpError::TxnNotFound);
+                }
+                Ok(authority)
+            })
+            .await
+    }
+
+    /// Commit the ordered scoped transaction through its pinned generation WAL
+    /// and exact records database. A synced record remains replay-required if
+    /// its outcome becomes ambiguous.
+    pub async fn commit_transaction(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        transaction_id: [u8; 16],
+        store: Arc<brain_ops::TxnStore>,
+    ) -> Result<TxnCommitResponse, OpError> {
+        require_scope(&caller)?;
+        let owner = self.clone();
+        let staged = glommio::executor()
+            .spawn_blocking(move || {
+                let mut owner_state = owner.owner.try_lock().ok_or_else(owner_busy)?;
+                let namespace = owner.authenticated_namespace(&owner_state, &caller)?;
+                let ready = owner.ready_for(&mut owner_state, namespace, caller.space_id)?;
+                let identity = ready.resident.identity();
+                let authority = transaction_authority(
+                    identity,
+                    namespace,
+                    caller.mention_subject(),
+                    caller.trust_tier(),
+                    &caller,
+                )?;
+                let claim = store.claim_scoped_for_commit(transaction_id, &authority)?;
+                match claim {
+                    brain_ops::handlers::txn::ScopedCommitClaim::Replay(response) => {
+                        Ok(PreparedSpaceTransaction::Replay(response))
+                    }
+                    brain_ops::handlers::txn::ScopedCommitClaim::Claimed { buffer, authority } => {
+                        let operations_applied = buffer.ops_count();
+                        if operations_applied == 0 {
+                            let committed_at_unix_nanos = now_unix_nanos()?;
+                            store.mark_scoped_committed(
+                                transaction_id,
+                                &authority,
+                                brain_ops::handlers::txn::TxnFinalCommit {
+                                    committed_at_unix_nanos,
+                                    operations_applied: 0,
+                                },
+                            )?;
+                            return Ok(PreparedSpaceTransaction::Replay(TxnCommitResponse {
+                                txn_id: transaction_id,
+                                committed_at_unix_nanos,
+                                operations_applied: 0,
+                            }));
+                        }
+
+                        let namespace = authority.namespace();
+                        let identity = authority.identity();
+                        let admission = match owner_state.last_admission.checked_add(1) {
+                            Some(admission) => admission,
+                            None => {
+                                store.restore_scoped_commit(transaction_id, &authority, buffer)?;
+                                return Err(OpError::PermanentFault(
+                                    "space admission sequence exhausted".into(),
+                                ));
+                            }
+                        };
+                        let committed_at_unix_nanos = match now_unix_nanos() {
+                            Ok(timestamp) => timestamp,
+                            Err(error) => {
+                                store.restore_scoped_commit(transaction_id, &authority, buffer)?;
+                                return Err(error);
+                            }
+                        };
+                        let payload = match (|| {
+                            let ready =
+                                owner.ready_for(&mut owner_state, namespace, authority.space())?;
+                            if ready.resident.identity() != identity {
+                                return Err(OpError::TxnNotFound);
+                            }
+                            let operation =
+                                ready.resident.try_acquire(identity).map_err(unavailable)?;
+                            let subject = authority.subject();
+                            if buffer.encodes.iter().any(|entry| {
+                                entry.subject.map(|subject| subject.subject()) != subject
+                                    || entry.tier != authority.tier()
+                            }) {
+                                return Err(OpError::InvalidRequest(
+                                    "transaction ENCODE actors do not match begin authority".into(),
+                                ));
+                            }
+                            let binding = ready.binding;
+                            let keys = if buffer.encodes.is_empty() {
+                                None
+                            } else {
+                                let (keystore, ring) = ready.custody.parts_mut();
+                                Some(
+                                    GenerationRootKeys::new(identity, keystore, ring)
+                                        .and_then(|mut source| {
+                                            source.admit_payload_key(binding, subject)
+                                        })
+                                        .map_err(unavailable)?,
+                                )
+                            };
+                            let payload = space_transaction_payload(
+                                identity,
+                                namespace,
+                                brain_core::TxnId(uuid::Uuid::from_bytes(transaction_id)),
+                                committed_at_unix_nanos,
+                                &buffer,
+                                owner.stores.catalog(),
+                                keys.as_ref(),
+                            )?;
+                            Ok::<_, OpError>((operation, keys, payload))
+                        })() {
+                            Ok(payload) => {
+                                let ready = take_ready(&mut owner_state.state);
+                                let (operation, keys, payload) = payload;
+                                (operation, keys, payload, ready)
+                            }
+                            Err(error) => {
+                                store.restore_scoped_commit(transaction_id, &authority, buffer)?;
+                                return Err(error);
+                            }
+                        };
+                        let (operation, keys, payload, ready) = payload;
+                        owner_state.last_admission = admission;
+                        let record = payload.wal_record();
+                        owner_state.state =
+                            ResidentState::PendingTransaction(PendingSpaceTransaction {
+                                operation,
+                                keys,
+                                payload,
+                                ready,
+                                admission,
+                                transaction_id,
+                                authority,
+                                store,
+                                operations_applied,
+                                committed_at_unix_nanos,
+                            });
+                        Ok(PreparedSpaceTransaction::Append { record, admission })
+                    }
+                }
+            })
+            .await?;
+
+        let (record, admission) = match staged {
+            PreparedSpaceTransaction::Replay(response) => return Ok(response),
+            PreparedSpaceTransaction::Append { record, admission } => (record, admission),
+        };
+        let outcome = self.wal.append(record).await;
+        #[cfg(feature = "wal-crash-test-hooks")]
+        if let (Some(marker), Ok(lsn)) = (&self.wal_sync_marker, &outcome) {
+            std::fs::write(marker, lsn.raw().to_string())
+                .expect("write post-sync transaction crash-test marker");
+            loop {
+                glommio::timer::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        }
+        glommio::executor()
+            .spawn_blocking(move || self.finish_space_transaction(admission, outcome))
+            .await
+    }
+
+    fn finish_space_transaction(
+        &self,
+        admission: u64,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> Result<TxnCommitResponse, OpError> {
+        let mut owner = self.owner.lock();
+        if !matches!(&owner.state, ResidentState::PendingTransaction(pending) if pending.admission == admission)
+        {
+            return Err(OpError::Internal(
+                "transaction completion does not match pending admission".into(),
+            ));
+        }
+        let ResidentState::PendingTransaction(pending) =
+            std::mem::replace(&mut owner.state, ResidentState::Empty)
+        else {
+            unreachable!("verified pending transaction while holding its lock");
+        };
+        let PendingSpaceTransaction {
+            operation,
+            keys,
+            payload,
+            ready,
+            transaction_id,
+            authority,
+            store,
+            operations_applied,
+            committed_at_unix_nanos,
+            ..
+        } = pending;
+        let lsn = match outcome {
+            Ok(lsn) => lsn,
+            Err(error) => {
+                let detail = error.to_string();
+                owner.state = ResidentState::Faulted(FaultedSpace {
+                    ready,
+                    request_id: RequestId(uuid::Uuid::from_bytes(transaction_id)),
+                    lsn: None,
+                });
+                tracing::error!(error = %detail, "space transaction WAL disposition is unresolved");
+                return Err(match error {
+                    WalSinkError::StorageFaulted { detail } => {
+                        OpError::ShardStorageFaulted { detail }
+                    }
+                    _ => owner_faulted(),
+                });
+            }
+        };
+        let apply = operation.commit_transaction(
+            ready.placement,
+            lsn,
+            &payload,
+            keys.as_ref()
+                .map(|key| key as &dyn brain_metadata::SubjectDataKeys),
+        );
+        drop(operation);
+        drop(keys);
+        match apply {
+            Ok(_) => {
+                self.watermark.commit(lsn.raw(), lsn.raw());
+                if store
+                    .mark_scoped_committed(
+                        transaction_id,
+                        &authority,
+                        brain_ops::handlers::txn::TxnFinalCommit {
+                            committed_at_unix_nanos,
+                            operations_applied,
+                        },
+                    )
+                    .is_err()
+                {
+                    owner.state = ResidentState::Faulted(FaultedSpace {
+                        ready,
+                        request_id: RequestId(uuid::Uuid::from_bytes(transaction_id)),
+                        lsn: Some(lsn),
+                    });
+                    return Err(owner_faulted());
+                }
+                owner.state = ResidentState::Ready(ready);
+                Ok(TxnCommitResponse {
+                    txn_id: transaction_id,
+                    committed_at_unix_nanos,
+                    operations_applied,
+                })
+            }
+            Err(error) => {
+                owner.state = ResidentState::Faulted(FaultedSpace {
+                    ready,
+                    request_id: RequestId(uuid::Uuid::from_bytes(transaction_id)),
+                    lsn: Some(lsn),
+                });
+                tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space transaction needs replay reconciliation");
+                Err(owner_faulted())
+            }
+        }
+    }
+
+    pub async fn abort_transaction(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        transaction_id: [u8; 16],
+        store: Arc<brain_ops::TxnStore>,
+    ) -> Result<TxnAbortResponse, OpError> {
+        let authority = self
+            .clone()
+            .authorize_transaction_request(caller, transaction_id, Arc::clone(&store))
+            .await?;
+        store.abort_scoped(transaction_id, &authority)
+    }
+
+    /// Publish and admit a space through the same blocking owner that serves
+    /// its exact generation. Scope is validated before any control or custody
+    /// file is opened or initialized.
+    pub async fn create(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: SpaceCreateRequest,
+    ) -> Result<SpaceCreateResponse, OpError> {
+        let prepared = brain_ops::dispatch::prepare_native_space_create(caller.clone(), request)?;
+        let (namespace_name, space, label, request) = prepared.into_parts();
+        let now_unix_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(unavailable)?
+            .as_nanos();
+        let now_unix_nanos = u64::try_from(now_unix_nanos)
+            .map_err(|_| OpError::PermanentFault("space creation clock exceeds u64".into()))?;
+        glommio::executor()
+            .spawn_blocking(move || {
+                self.create_blocking(
+                    caller,
+                    namespace_name,
+                    space,
+                    label,
+                    request,
+                    now_unix_nanos,
+                )
+            })
+            .await
+    }
+
+    fn create_blocking(
+        &self,
+        caller: RequestCaller,
+        namespace_name: String,
+        space: SpaceId,
+        label: String,
+        request: SpaceCreateRequest,
+        now_unix_nanos: u64,
+    ) -> Result<SpaceCreateResponse, OpError> {
+        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
+        let namespace = self.authenticated_namespace(&owner, &caller)?;
+        if caller.namespace != namespace_name || caller.space_id != space {
+            return Err(OpError::Unauthorized(
+                "SPACE_CREATE effective scope changed after validation".into(),
+            ));
+        }
+        let sources = self
+            .custody
+            .as_ref()
+            .ok_or_else(|| unavailable("generation custody is unavailable"))?;
+        let catalog = self.stores.catalog();
+        let paths = catalog
+            .lookup(namespace)
+            .ok_or_else(|| unavailable("namespace address is unavailable"))?;
+        let control = self.stores.get(namespace).map_err(unavailable)?;
+
+        // This is the explicit namespace-space creation boundary. A partial
+        // pair is corruption and remains a refusal in SpacePlacements.
+        SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+            .and_then(|placements| placements.initialize())
+            .map_err(unavailable)?;
+
+        let previous = std::mem::replace(&mut owner.state, ResidentState::Empty);
+        let mut custody = match previous {
+            ResidentState::Ready(ready) if ready.namespace == namespace => {
+                // The generation engine closes before publication can open a
+                // new generation; the exact namespace custody stays owned.
+                drop(ready.resident);
+                ready.custody
+            }
+            other => {
+                drop(other);
+                open_or_initialize_generation_custody(sources, &paths).map_err(unavailable)?
+            }
+        };
+
+        let registration = StagedSpaceRegistration::new(
+            paths.uuid(),
+            space,
+            request.request_id,
+            now_unix_nanos,
+            label,
+            request.metadata,
+        )
+        .map_err(unavailable)?;
+        let active = {
+            let (keystore, ring) = custody.parts_mut();
+            let mut publication = SpacePublicationContinuation::new(
+                &control,
+                catalog,
+                namespace,
+                keystore,
+                ring,
+                NonZeroUsize::new(brain_metadata::page_cache::metadata_bytes())
+                    .unwrap_or(NonZeroUsize::MIN),
+                NonZeroU64::MIN,
+            )
+            .map_err(unavailable)?;
+            match publication
+                .provision_first(registration)
+                .map_err(unavailable)?
+            {
+                SpaceProvisionOutcome::Published(receipt) => publication
+                    .active_after_publication(receipt)
+                    .map_err(unavailable)?,
+                SpaceProvisionOutcome::Active(active) => active,
+                SpaceProvisionOutcome::Pending(_) => {
+                    return Err(OpError::Overloaded(
+                        "space publication is pending for this exact scope".into(),
+                    ));
+                }
+            }
+        };
+        // `ready_for` strictly reopens existing custody and validates the
+        // current Active placement against this boot's WAL reconciliation.
+        drop(custody);
+        let ready = self.ready_for(&mut owner, namespace, space)?;
+        if ready.placement != active.placement()
+            || ready.resident.identity() != active.placement().intent().identity()
+        {
+            return Err(OpError::Conflict(
+                "space placement changed during native creation".into(),
+            ));
+        }
+        let operation = ready
+            .resident
+            .try_acquire(ready.resident.identity())
+            .map_err(unavailable)?;
+        let (created, row) = operation
+            .read_active_creation(active)
+            .map_err(unavailable)?;
+        Ok(SpaceCreateResponse {
+            space: row.space_string,
+            created,
+            created_at_unix_nanos: row.created_at_unix_nanos,
+            last_active_unix_nanos: row.last_active_unix_nanos,
+            memory_count: row.memory_count,
+            session_count: row.session_count,
+        })
+    }
+
+    /// Serve standalone ACK through the selected generation and its writer.
+    /// The shard dispatch task holds this future through terminal disposition.
+    pub async fn encode(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: EncodeRequest,
+        ctx: &OpsContext,
+        writer: Arc<RealWriterHandle>,
+    ) -> Result<EncodeResponse, OpError> {
+        let (txn_id, wait) = (request.txn_id, request.wait);
+        let validated = ValidatedNativeEncode::new(request, &caller, &ctx.planner_ctx)?;
+        if wait != WaitMode::Ack {
+            return Err(OpError::InvalidRequest(
+                "Derived ENCODE is unavailable on exact space storage".into(),
+            ));
+        }
+        let owner = self.clone();
+        let prepared_caller = caller.clone();
+        let (namespace, identity) = glommio::executor()
+            .spawn_blocking(move || {
+                let mut state = owner.owner.try_lock().ok_or_else(owner_busy)?;
+                let namespace = owner.authenticated_namespace(&state, &prepared_caller)?;
+                let ready = owner.ready_for(&mut state, namespace, prepared_caller.space_id)?;
+                Ok::<_, OpError>((namespace, ready.resident.identity()))
+            })
+            .await?;
+        let prepared = validated.select(ctx, namespace, identity).await?;
+        if let Some(txn_id) = txn_id {
+            return self
+                .encode_in_transaction(caller, txn_id, prepared, ctx, writer)
+                .await;
+        }
+        let owner = self.clone();
+        let prepared_caller = caller.clone();
+        let (prepared, receipt) = glommio::executor()
+            .spawn_blocking(move || {
+                let mut state = owner.owner.try_lock().ok_or_else(owner_busy)?;
+                let receipt =
+                    match owner.check_native_encode(&mut state, &prepared_caller, &prepared)? {
+                        NativeEncodeCheck::Receipt(receipt) => Some(receipt),
+                        NativeEncodeCheck::NeedsInsert { .. } => None,
+                    };
+                Ok::<_, OpError>((prepared, receipt))
+            })
+            .await?;
+        if let Some(receipt) = receipt {
+            return Ok(encode_ack(&receipt));
+        }
+        if writer
+            .embedding_model_fp_active()
+            .is_some_and(|active| active != prepared.embedding_model_fp())
+        {
+            return Err(OpError::InvalidRequest(
+                "selected ENCODE embedding model does not match the shard's active model".into(),
+            ));
+        }
+        let vector = prepared.embed().await?;
+        let owner = self.clone();
+        let staged = glommio::executor()
+            .spawn_blocking(move || owner.stage_native_encode(&caller, prepared, vector, &writer))
+            .await?;
+        let receipt = self.finish_staged_encode(staged).await?;
+        Ok(encode_ack(&receipt))
+    }
+
+    async fn encode_in_transaction(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        txn_id: [u8; 16],
+        prepared: PreparedNativeEncode,
+        ctx: &OpsContext,
+        writer: Arc<RealWriterHandle>,
+    ) -> Result<EncodeResponse, OpError> {
+        let authority = transaction_authority(
+            prepared.identity(),
+            prepared.namespace(),
+            prepared.subject().map(MemorySubject::subject),
+            prepared.tier(),
+            &caller,
+        )?;
+        let request_id: [u8; 16] = prepared.request_id().into();
+        let request_hash = *prepared.request_digest();
+        let identity = prepared.identity();
+        let namespace = prepared.namespace();
+        let subject = prepared.subject();
+        let tier = prepared.tier();
+        let schema_name = caller.namespace.clone();
+        let caller_for_preflight = caller.clone();
+        let authority_for_preflight = authority.clone();
+        let store = Arc::clone(&ctx.txn_store);
+        let preflight_owner = self.clone();
+        let (replay, has_active_schema) = glommio::executor()
+            .spawn_blocking(move || {
+                let mut owner = preflight_owner.owner.try_lock().ok_or_else(owner_busy)?;
+                let authenticated_namespace =
+                    preflight_owner.authenticated_namespace(&owner, &caller_for_preflight)?;
+                require_encode_actor(
+                    &caller_for_preflight,
+                    authenticated_namespace,
+                    namespace,
+                    subject,
+                    tier,
+                )?;
+                let operation = preflight_owner.acquire_encode(
+                    &mut owner,
+                    &caller_for_preflight,
+                    authenticated_namespace,
+                    identity,
+                )?;
+                let has_active_schema = preflight_owner.schema_presence(
+                    &operation,
+                    authenticated_namespace,
+                    &schema_name,
+                );
+                let replay = store.scoped_encode_replay(
+                    txn_id,
+                    &authority_for_preflight,
+                    request_id,
+                    request_hash,
+                )?;
+                Ok::<_, OpError>((replay, has_active_schema))
+            })
+            .await?;
+        if let Some(memory_id) = replay {
+            return Ok(buffered_encode_ack(
+                memory_id,
+                identity.space(),
+                prepared.session_id().raw(),
+                prepared.embedding_model_fp(),
+                has_active_schema,
+            ));
+        }
+
+        let vector = prepared.embed().await?;
+        let owner = self.clone();
+        let caller_for_admission = caller.clone();
+        let authority_for_admission = authority.clone();
+        let store = Arc::clone(&ctx.txn_store);
+        let schema_name = caller.namespace.clone();
+        let session_id = prepared.session_id().raw();
+        let embedding_model_fp = prepared.embedding_model_fp();
+        let (memory_id, has_active_schema) = glommio::executor()
+            .spawn_blocking(move || {
+                let mut owner_state = owner.owner.try_lock().ok_or_else(owner_busy)?;
+                let authenticated_namespace =
+                    owner.authenticated_namespace(&owner_state, &caller_for_admission)?;
+                require_encode_actor(
+                    &caller_for_admission,
+                    authenticated_namespace,
+                    namespace,
+                    subject,
+                    tier,
+                )?;
+                let operation = owner.acquire_encode(
+                    &mut owner_state,
+                    &caller_for_admission,
+                    authenticated_namespace,
+                    identity,
+                )?;
+                let has_active_schema =
+                    owner.schema_presence(&operation, authenticated_namespace, &schema_name);
+                let slot = writer.reserve_memory_slot().map_err(|error| {
+                    OpError::ExecError(brain_planner::ExecError::WriterFailed(error))
+                })?;
+                let memory_id = operation.memory_id_for_slot(slot).map_err(unavailable)?;
+                let buffered = prepared.into_buffered_encode(
+                    memory_id,
+                    vector,
+                    brain_ops::clock::now_unix_nanos(),
+                )?;
+                let memory_id =
+                    store.admit_scoped_encode(txn_id, &authority_for_admission, buffered)?;
+                Ok::<_, OpError>((memory_id, has_active_schema))
+            })
+            .await?;
+
+        Ok(buffered_encode_ack(
+            memory_id,
+            identity.space(),
+            session_id,
+            embedding_model_fp,
+            has_active_schema,
+        ))
+    }
+
+    /// Resolve a content hit through the same checked owner used by ENCODE.
+    #[cfg(test)]
+    pub async fn content_hit(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        query: ContentHitQuery,
+    ) -> Result<Option<SpaceEncodeReceipt>, OpError> {
+        caller.require(brain_metadata::api_keys::bits::ENCODE, "ENCODE")?;
+        require_scope(&caller)?;
+        caller.require_space(query.identity.space(), "ENCODE")?;
+        glommio::executor()
+            .spawn_blocking(move || self.bind_content_hit(&caller, &query))
+            .await
+    }
+
+    #[cfg(test)]
+    fn bind_content_hit(
+        &self,
+        caller: &RequestCaller,
+        query: &ContentHitQuery,
+    ) -> Result<Option<SpaceEncodeReceipt>, OpError> {
+        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
+        let namespace = self.authenticated_namespace(&owner, caller)?;
+        query.authorize_actor(caller, namespace)?;
+        let operation = self.acquire_encode(&mut owner, caller, namespace, query.identity)?;
+        if let Some(receipt) = repeated_encode(&operation, query.request_id, &query.request_digest)?
+        {
+            return Ok(Some(receipt));
+        }
+        self.bind_content_at(&mut owner, &operation, query)
+    }
+
+    fn bind_content_at(
+        &self,
+        owner: &mut SpaceOwner,
+        operation: &ResidentSpaceUse,
+        query: &ContentHitQuery,
+    ) -> Result<Option<SpaceEncodeReceipt>, OpError> {
+        let result = {
+            let ready = ready_state(&mut owner.state);
+            let request = brain_metadata::ContentHitRequest::new(
+                query.identity,
+                query.namespace,
+                query.request_id,
+                query.request_digest,
+                query.content_hash,
+                query.session_id,
+                query.subject,
+            )
+            .map_err(unavailable)?;
+            let subject = query.subject.map(MemorySubject::subject);
+            let payload_key = if operation
+                .content_hit_mac_present(subject)
+                .map_err(unavailable)?
+            {
+                let (keystore, ring) = ready.custody.parts_mut();
+                Some(
+                    GenerationRootKeys::new(query.identity, keystore, ring)
+                        .and_then(|keys| keys.replay_payload_key(ready.binding, subject))
+                        .map_err(unavailable)?,
+                )
+            } else {
+                None
+            };
+            operation.commit_content_hit(
+                ready.placement,
+                &request,
+                query.has_active_schema,
+                payload_key
+                    .as_ref()
+                    .map(|keys| keys as &dyn brain_metadata::SubjectDataKeys),
+            )
+        };
+        self.finish_content_hit(owner, query.request_id, result)
+    }
+
+    fn acquire_encode(
+        &self,
+        owner: &mut SpaceOwner,
+        caller: &RequestCaller,
+        namespace: NamespaceId,
+        identity: brain_storage::SpaceIdentity,
+    ) -> Result<ResidentSpaceUse, OpError> {
+        let ready = self.ready_for(owner, namespace, caller.space_id)?;
+        if ready.resident.identity() != identity {
+            return Err(OpError::Unauthorized(
+                "ENCODE requires the prepared space generation".into(),
+            ));
+        }
+        ready.resident.try_acquire(identity).map_err(unavailable)
+    }
+
+    fn check_native_encode(
+        &self,
+        owner: &mut SpaceOwner,
+        caller: &RequestCaller,
+        prepared: &PreparedNativeEncode,
+    ) -> Result<NativeEncodeCheck, OpError> {
+        let namespace = self.authenticated_namespace(owner, caller)?;
+        let query = ContentHitQuery::from_prepared(prepared);
+        if let Some(query) = &query {
+            query.authorize_actor(caller, namespace)?;
+        } else {
+            require_encode_actor(
+                caller,
+                namespace,
+                prepared.namespace(),
+                prepared.subject(),
+                prepared.tier(),
+            )?;
+        }
+        let operation = self.acquire_encode(owner, caller, namespace, prepared.identity())?;
+        if let Some(receipt) =
+            repeated_encode(&operation, prepared.request_id(), prepared.request_digest())?
+        {
+            return Ok(NativeEncodeCheck::Receipt(receipt));
+        }
+        let has_active_schema = self.schema_presence(&operation, namespace, &caller.namespace);
+        if let Some(query) = query {
+            if let Some(receipt) =
+                self.bind_content_at(owner, &operation, &query.with_schema(has_active_schema))?
+            {
+                return Ok(NativeEncodeCheck::Receipt(receipt));
+            }
+        }
+        Ok(NativeEncodeCheck::NeedsInsert {
+            operation,
+            has_active_schema,
+        })
+    }
+
+    fn schema_presence(
+        &self,
+        operation: &ResidentSpaceUse,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> bool {
+        let lookup = || -> Result<bool, String> {
+            if let Some(present) = operation
+                .declared_schema(name)
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(present);
+            }
+            let control = self
+                .stores
+                .get(namespace)
+                .map_err(|error| error.to_string())?;
+            let txn = control.read_txn().map_err(|error| error.to_string())?;
+            Ok(brain_metadata::schema::declared::declared_vocabulary_exact(
+                &txn,
+                brain_metadata::DeclScope::base(name),
+            )
+            .map_err(|error| error.to_string())?
+            .is_some_and(|schema| !schema.is_empty()))
+        };
+        match lookup() {
+            Ok(present) => present,
+            Err(error) => {
+                tracing::warn!(namespace_id = namespace.raw(), error = %error, "schema presence unresolved for space ENCODE");
+                false
+            }
+        }
+    }
+
+    fn stage_native_encode(
+        &self,
+        caller: &RequestCaller,
+        prepared: PreparedNativeEncode,
+        vector: [f32; VECTOR_DIM],
+        writer: &RealWriterHandle,
+    ) -> Result<PreparedEncode, OpError> {
+        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
+        let (operation, has_active_schema) =
+            match self.check_native_encode(&mut owner, caller, &prepared)? {
+                NativeEncodeCheck::Receipt(receipt) => return Ok(PreparedEncode::Repeat(receipt)),
+                NativeEncodeCheck::NeedsInsert {
+                    operation,
+                    has_active_schema,
+                } => (operation, has_active_schema),
+            };
+        let slot = writer
+            .reserve_memory_slot()
+            .map_err(|error| OpError::ExecError(brain_planner::ExecError::WriterFailed(error)))?;
+        let memory_id = operation.memory_id_for_slot(slot).map_err(unavailable)?;
+        let request_id = prepared.request_id();
+        let identity = prepared.identity();
+        let subject = prepared.subject().map(MemorySubject::subject);
+        let write = prepared.into_write(memory_id, vector, brain_ops::clock::now_unix_nanos())?;
+        let intent = SpaceEncodeIntent::new(identity, self.stores.catalog(), request_id, write)
+            .map_err(unavailable)?;
+        self.stage_exact_encode(&mut owner, operation, &intent, subject, has_active_schema)
+    }
+
+    fn finish_content_hit(
+        &self,
+        owner: &mut SpaceOwner,
+        request_id: RequestId,
+        result: Result<
+            Option<SpaceEncodeReceipt>,
+            brain_planner::executor::ResidentSpaceRecordsError,
+        >,
+    ) -> Result<Option<SpaceEncodeReceipt>, OpError> {
+        match result {
+            Ok(receipt) => Ok(receipt),
+            Err(brain_planner::executor::ResidentSpaceRecordsError::EncodeReceipt(
+                brain_metadata::SpaceEncodeReceiptError::Conflict,
+            )) => Err(OpError::Conflict(
+                "ENCODE request_id was used with different inputs".into(),
+            )),
+            Err(
+                error @ brain_planner::executor::ResidentSpaceRecordsError::EncodeReceipt(
+                    brain_metadata::SpaceEncodeReceiptError::Commit(_),
+                ),
+            ) => {
+                let ready = take_ready(&mut owner.state);
+                owner.state = ResidentState::Faulted(FaultedSpace {
+                    ready,
+                    request_id,
+                    lsn: None,
+                });
+                tracing::error!(error = %error, "content-hit receipt commit requires reconciliation");
+                Err(owner_faulted())
+            }
+            Err(error) => Err(unavailable(error)),
+        }
+    }
+
+    pub async fn inspect(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: MemoryInspectRequest,
+    ) -> Result<MemoryInspectResponse, OpError> {
+        caller.require(brain_metadata::api_keys::bits::RECALL, "MEMORY_INSPECT")?;
+        require_scope(&caller)?;
+        glommio::executor()
+            .spawn_blocking(move || {
+                self.with_resident(&caller, |resident, scope, binding| {
+                    brain_ops::handlers::memory_inspect::inspect_resident(
+                        MemoryId::from_raw(request.memory_id),
+                        resident,
+                        |subject| scope.replay_payload_key(binding, subject),
+                    )
+                })
+            })
+            .await
+    }
+
+    /// Close resources on the blocking owner after dispatch admission drains.
+    pub async fn close(self: Arc<Self>) {
+        glommio::executor()
+            .spawn_blocking(move || {
+                let state = std::mem::replace(&mut self.owner.lock().state, ResidentState::Empty);
+                match state {
+                    ResidentState::Pending(pending) => {
+                        tracing::error!(
+                            space = %pending.admission.request.identity().space().0,
+                            "space owner closed with an unresolved ENCODE"
+                        );
+                    }
+                    ResidentState::PendingTransaction(pending) => {
+                        tracing::error!(
+                            space = %pending.authority.space().0,
+                            transaction_id = %uuid::Uuid::from_bytes(pending.transaction_id),
+                            "space owner closed with an unresolved transaction"
+                        );
+                    }
+                    ResidentState::Faulted(faulted) => {
+                        tracing::debug!(
+                            namespace = faulted.ready.namespace.raw(),
+                            space = %faulted.ready.resident.identity().space().0,
+                            request_id = %faulted.request_id.0,
+                            wal_lsn = faulted.lsn.map(Lsn::raw),
+                            "closing faulted space owner for startup reconciliation"
+                        );
+                    }
+                    ResidentState::Empty
+                    | ResidentState::Ready(_)
+                    | ResidentState::RepairFaulted => {}
+                }
+            })
+            .await;
+    }
+
+    pub async fn recall(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: RecallRequest,
+        ctx: &OpsContext,
+    ) -> Result<RecallResponseFrame, OpError> {
+        caller.require(brain_metadata::api_keys::bits::RECALL, "RECALL")?;
+        require_scope(&caller)?;
+        let query =
+            brain_ops::handlers::recall::ResidentRecall::prepare(request, &caller, ctx).await?;
+        glommio::executor()
+            .spawn_blocking(move || {
+                self.with_resident(&caller, |resident, scope, binding| {
+                    query.execute(resident, |subject| {
+                        scope.replay_payload_key(binding, subject)
+                    })
+                })
+            })
+            .await
+    }
+
+    /// The detached shard dispatch owns this future through terminal storage
+    /// disposition. A client can stop observing its reply independently.
+    #[cfg(test)]
+    pub async fn persist_encode(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        intent: SpaceEncodeIntent,
+    ) -> Result<SpaceEncodeReceipt, OpError> {
+        let owner = Arc::clone(&self);
+        let prepared = glommio::executor()
+            .spawn_blocking(move || owner.prepare_encode(&caller, &intent))
+            .await?;
+        self.finish_staged_encode(prepared).await
+    }
+
+    async fn finish_staged_encode(
+        self: Arc<Self>,
+        prepared: PreparedEncode,
+    ) -> Result<SpaceEncodeReceipt, OpError> {
+        let (ticket, record) = match prepared {
+            PreparedEncode::Repeat(receipt) => return Ok(receipt),
+            PreparedEncode::Append { ticket, record } => (ticket, record),
+        };
+        let outcome = self.wal.append(record).await;
+        #[cfg(feature = "wal-crash-test-hooks")]
+        if let (Some(marker), Ok(lsn)) = (&self.wal_sync_marker, &outcome) {
+            std::fs::write(marker, lsn.raw().to_string())
+                .expect("write post-sync crash-test marker");
+            loop {
+                glommio::timer::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        }
+        glommio::executor()
+            .spawn_blocking(move || self.finish_encode(ticket, outcome))
+            .await
+    }
+
+    #[cfg(test)]
+    fn prepare_encode(
+        &self,
+        caller: &RequestCaller,
+        intent: &SpaceEncodeIntent,
+    ) -> Result<PreparedEncode, OpError> {
+        caller.require(brain_metadata::api_keys::bits::ENCODE, "ENCODE")?;
+        require_scope(caller)?;
+        let request = intent.request_key();
+        let identity = request.identity();
+        caller.require_space(identity.space(), "ENCODE")?;
+        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
+        let namespace = self.authenticated_namespace(&owner, caller)?;
+        let subject = authorize_encode(caller, namespace, intent)?;
+        let operation = self.acquire_encode(&mut owner, caller, namespace, identity)?;
+        if let Some(receipt) =
+            repeated_encode(&operation, request.request_id(), intent.request_hash())?
+        {
+            return Ok(PreparedEncode::Repeat(receipt));
+        }
+        let candidate = operation
+            .memory_id_for_slot(intent.memory_id().slot())
+            .map_err(unavailable)?;
+        if candidate != intent.memory_id() {
+            return Err(OpError::Conflict(
+                "ENCODE memory slot version has changed".into(),
+            ));
+        }
+        self.stage_exact_encode(&mut owner, operation, intent, subject, false)
+    }
+
+    fn stage_exact_encode(
+        &self,
+        owner: &mut SpaceOwner,
+        operation: ResidentSpaceUse,
+        intent: &SpaceEncodeIntent,
+        subject: Option<SubjectId>,
+        has_active_schema: bool,
+    ) -> Result<PreparedEncode, OpError> {
+        let request = intent.request_key();
+        let identity = request.identity();
+        let sequence = owner
+            .last_admission
+            .checked_add(1)
+            .ok_or_else(|| OpError::PermanentFault("space admission sequence exhausted".into()))?;
+        let ready = ready_state(&mut owner.state);
+        let (keystore, ring) = ready.custody.parts_mut();
+        let keys = GenerationRootKeys::new(identity, keystore, ring)
+            .and_then(|mut source| source.admit_payload_key(ready.binding, subject));
+        let keys = match keys {
+            Ok(keys) => keys,
+            Err(error) if custody_uncertain(&error) => {
+                drop(operation);
+                let ready = take_ready(&mut owner.state);
+                owner.state = ResidentState::Faulted(FaultedSpace {
+                    ready,
+                    request_id: request.request_id(),
+                    lsn: None,
+                });
+                tracing::error!(error = %error, "space payload custody publication needs reconciliation");
+                return Err(owner_faulted());
+            }
+            Err(error) => return Err(unavailable(error)),
+        };
+        let payload = space_encode_to_wal_payload(intent, &keys)
+            .map_err(unavailable)?
+            .with_effects(SpaceEncodeEffects::extraction(has_active_schema));
+        let record = payload.wal_record();
+        let ready = take_ready(&mut owner.state);
+        let admission = EncodeAdmission { sequence, request };
+        owner.last_admission = sequence;
+        owner.state = ResidentState::Pending(PendingEncode {
+            operation,
+            keys,
+            payload,
+            ready,
+            admission,
+        });
+        Ok(PreparedEncode::Append {
+            ticket: EncodeTicket(admission),
+            record,
+        })
+    }
+
+    fn finish_encode(
+        &self,
+        ticket: EncodeTicket,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> Result<SpaceEncodeReceipt, OpError> {
+        let mut owner = self.owner.lock();
+        if !matches!(&owner.state, ResidentState::Pending(pending) if pending.admission == ticket.0)
+        {
+            return Err(OpError::Internal(
+                "ENCODE completion does not match the pending admission".into(),
+            ));
+        }
+        let ResidentState::Pending(pending) =
+            std::mem::replace(&mut owner.state, ResidentState::Empty)
+        else {
+            unreachable!("verified pending admission while holding its lock");
+        };
+        let PendingEncode {
+            operation,
+            keys,
+            payload,
+            ready,
+            admission,
+        } = pending;
+        let (lsn, result) = match outcome {
+            Ok(lsn) => {
+                let result = operation.commit_encode(ready.placement, lsn, &payload, &keys);
+                (Some(lsn), result.map_err(|error| {
+                    tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space ENCODE needs replay reconciliation");
+                    owner_faulted()
+                }))
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "space ENCODE WAL disposition is unresolved");
+                let refusal = match error {
+                    WalSinkError::StorageFaulted { detail } => {
+                        OpError::ShardStorageFaulted { detail }
+                    }
+                    _ => owner_faulted(),
+                };
+                (None, Err(refusal))
+            }
+        };
+        drop(operation);
+        drop(keys);
+        match result {
+            Ok(receipt) => {
+                self.watermark
+                    .commit(receipt.lsn().raw(), receipt.lsn().raw());
+                owner.state = ResidentState::Ready(ready);
+                Ok(receipt)
+            }
+            Err(error) => {
+                owner.state = ResidentState::Faulted(FaultedSpace {
+                    ready,
+                    request_id: admission.request.request_id(),
+                    lsn,
+                });
+                Err(error)
+            }
+        }
+    }
+
+    fn with_resident<T>(
+        &self,
+        caller: &RequestCaller,
+        read: impl FnOnce(
+            &ResidentSpaceUse,
+            &GenerationRootKeys<'_, Arc<FileReplica>>,
+            GenerationBindingId,
+        ) -> Result<T, OpError>,
+    ) -> Result<T, OpError> {
+        require_scope(caller)?;
+        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
+        let namespace = self.authenticated_namespace(&owner, caller)?;
+        let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
+        let identity = ready.resident.identity();
+        let operation = ready.resident.try_acquire(identity).map_err(unavailable)?;
+        let (keystore, ring) = ready.custody.parts_mut();
+        let keys = GenerationRootKeys::new(identity, keystore, ring).map_err(unavailable)?;
+        read(&operation, &keys, ready.binding)
+    }
+
+    fn authenticated_namespace(
+        &self,
+        owner: &SpaceOwner,
+        caller: &RequestCaller,
+    ) -> Result<NamespaceId, OpError> {
+        match &owner.state {
+            ResidentState::Pending(_) | ResidentState::PendingTransaction(_) => {
+                return Err(owner_busy())
+            }
+            ResidentState::Faulted(_) | ResidentState::RepairFaulted => return Err(owner_faulted()),
+            ResidentState::Empty | ResidentState::Ready(_) => {}
+        }
+        let txn = self.stores.shared().read_txn().map_err(unavailable)?;
+        brain_metadata::namespace::namespace_lookup_by_name(&txn, &caller.namespace)
+            .map_err(unavailable)?
+            .filter(|id| !id.is_system())
+            .ok_or_else(|| OpError::NotFound {
+                what: "space",
+                detail: "no active space for this authenticated scope".into(),
+            })
+    }
+
+    fn ready_for<'a>(
+        &self,
+        owner: &'a mut SpaceOwner,
+        namespace: NamespaceId,
+        space: SpaceId,
+    ) -> Result<&'a mut ReadySpace, OpError> {
+        let sources = self
+            .custody
+            .as_ref()
+            .ok_or_else(|| unavailable("generation custody is unavailable"))?;
+
+        let catalog = self.stores.catalog();
+        let paths = catalog
+            .lookup(namespace)
+            .ok_or_else(|| unavailable("namespace address is unavailable"))?;
+        if !std::fs::symlink_metadata(paths.metadata_db())
+            .map_err(unavailable)?
+            .is_file()
+        {
+            return Err(unavailable("namespace has no existing control store"));
+        }
+        let control = self.stores.get(namespace).map_err(unavailable)?;
+        let previous = std::mem::replace(&mut owner.state, ResidentState::Empty);
+        let (mut custody, cached) = match previous {
+            ResidentState::Ready(ready) if ready.namespace == namespace => (
+                ready.custody,
+                Some((ready.resident, ready.placement, ready.binding)),
+            ),
+            other => {
+                drop(other);
+                let custody = sources
+                    .open_generation_custody_existing(&paths)
+                    .map_err(unavailable)?;
+                (custody, None)
+            }
+        };
+        let mut select = || {
+            let (keystore, ring) = custody.parts_mut();
+            let selected = select_active_space(
+                &control,
+                catalog,
+                namespace,
+                space,
+                keystore,
+                ring,
+                NonZeroU64::MIN,
+            )
+            .map_err(unavailable)?;
+            let placement = selected.placement();
+            let PlacementState::Active(evidence) = placement.state() else {
+                return Err(unavailable("space placement is no longer active"));
+            };
+            let binding =
+                GenerationBindingId::from_bytes(evidence.key_binding()).map_err(unavailable)?;
+            Ok((placement, binding, selected.pin().map_err(unavailable)?))
+        };
+        let selection = select();
+        let (placement, binding, pin) = match selection {
+            Ok(selection) => selection,
+            Err(error) => {
+                if let Some((resident, placement, binding)) = cached {
+                    // Failure to select a different space does not revoke this resident.
+                    if resident.identity().space() != space {
+                        owner.state = ResidentState::Ready(ReadySpace {
+                            resident,
+                            custody,
+                            namespace,
+                            placement,
+                            binding,
+                        });
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let resident = match cached {
+            Some((resident, previous, _)) if previous == placement => resident,
+            other => {
+                drop(other);
+                self.open_cold_space(owner, namespace, placement, pin, || {
+                    let (reselected, _, pin) = select()?;
+                    if reselected != placement {
+                        return Err(unavailable("space placement changed before repair"));
+                    }
+                    Ok(pin)
+                })?
+            }
+        };
+        owner.state = ResidentState::Ready(ReadySpace {
+            resident,
+            custody,
+            namespace,
+            placement,
+            binding,
+        });
+        Ok(ready_state(&mut owner.state))
+    }
+
+    fn open_cold_space(
+        &self,
+        owner: &mut SpaceOwner,
+        namespace: NamespaceId,
+        placement: SpacePlacement,
+        pin: PublishedSpaceRecords,
+        repin: impl FnOnce() -> Result<PublishedSpaceRecords, OpError>,
+    ) -> Result<ResidentSpaceRecords, OpError> {
+        let cache = NonZeroUsize::new(brain_metadata::page_cache::metadata_bytes())
+            .unwrap_or(NonZeroUsize::MIN);
+        let catalog = self.stores.catalog();
+        let Some(proof) = &self.reconciled_wal else {
+            return ResidentSpaceRecords::open(pin, namespace, catalog, cache, 1)
+                .map_err(unavailable);
+        };
+        let journal = proof
+            .journal(&self.stores)
+            .map_err(|error| repair_fault(owner, error))?;
+        let pending = journal
+            .pending()
+            .map_err(|error| repair_fault(owner, error))?;
+        let target = SpaceRepairTarget::from_active(namespace, placement).map_err(unavailable)?;
+        let mut intent = pending.filter(|intent| {
+            let original = intent.target();
+            original.namespace() == namespace
+                && original.identity().space() == target.identity().space()
+        });
+        if let Some(existing) = intent {
+            if existing.target() != target
+                || existing.resolved_through().raw() > proof.through().raw()
+            {
+                return Err(repair_fault(
+                    owner,
+                    "pending repair does not match the current owner or WAL prefix",
+                ));
+            }
+        }
+        let resident = match ResidentSpaceRecords::open(pin, namespace, catalog, cache, 1) {
+            Ok(resident) => resident,
+            Err(ResidentSpaceRecordsError::Records(SpaceRecordsError::RepairRequired)) => {
+                if pending.is_some() && intent.is_none() {
+                    return Err(unavailable(SpaceRepairJournalError::Occupied));
+                }
+                let persisted = journal
+                    .begin(target, proof.through())
+                    .map_err(|error| repair_fault(owner, error))?;
+                intent = Some(persisted);
+                let pin = repin().map_err(|error| repair_fault(owner, error))?;
+                ResidentSpaceRecords::open_after_wal_reconciliation(
+                    pin, namespace, catalog, cache, 1,
+                )
+                .map_err(|error| repair_fault(owner, error))?
+            }
+            Err(error) => return Err(unavailable(error)),
+        };
+        let through = intent.map_or_else(
+            || Lsn(self.watermark.load()),
+            |intent| intent.resolved_through(),
+        );
+        resident
+            .require_resolved_through(through)
+            .map_err(|error| repair_fault(owner, error))?;
+        if let Some(verified) = intent {
+            journal
+                .complete(verified)
+                .map_err(|error| repair_fault(owner, error))?;
+            tracing::info!(namespace_id = namespace.raw(), space_id = %target.identity().space().0,
+                resolved_lsn = through.raw(), "space records repair reconciled");
+        }
+        Ok(resident)
+    }
+}
+
+fn open_or_initialize_generation_custody(
+    sources: &KeystoreKeySources,
+    paths: &brain_storage::NamespacePaths,
+) -> Result<NamespaceGenerationCustody, OpError> {
+    let custody_path = paths.spaces_keystore();
+    match std::fs::symlink_metadata(&custody_path) {
+        Ok(_) => sources
+            .open_generation_custody_existing(paths)
+            .map_err(unavailable),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => sources
+            .initialize_generation_custody(paths)
+            .map_err(unavailable),
+        Err(error) => Err(unavailable(format!(
+            "inspect generation custody at {}: {error}",
+            custody_path.display()
+        ))),
+    }
+}
+
+fn repair_fault(owner: &mut SpaceOwner, error: impl std::fmt::Display) -> OpError {
+    owner.state = ResidentState::RepairFaulted;
+    tracing::error!(error = %error, "space records repair admission failed");
+    unavailable(error)
+}
+
+fn ready_state(state: &mut ResidentState) -> &mut ReadySpace {
+    let ResidentState::Ready(ready) = state else {
+        unreachable!("admission holds the ready space");
+    };
+    ready
+}
+
+fn take_ready(state: &mut ResidentState) -> ReadySpace {
+    let ResidentState::Ready(ready) = std::mem::replace(state, ResidentState::Empty) else {
+        unreachable!("admission holds the ready space");
+    };
+    ready
+}
+
+fn repeated_encode(
+    operation: &ResidentSpaceUse,
+    request_id: RequestId,
+    digest: &[u8; 32],
+) -> Result<Option<SpaceEncodeReceipt>, OpError> {
+    let receipt = operation.encode_receipt(request_id).map_err(unavailable)?;
+    if receipt
+        .as_ref()
+        .is_some_and(|receipt| receipt.request_digest() != digest)
+    {
+        return Err(OpError::Conflict(
+            "ENCODE request_id was used with different inputs".into(),
+        ));
+    }
+    Ok(receipt)
+}
+
+fn require_encode_actor(
+    caller: &RequestCaller,
+    namespace: NamespaceId,
+    expected_namespace: NamespaceId,
+    expected_subject: Option<MemorySubject>,
+    expected_tier: TrustTier,
+) -> Result<(), OpError> {
+    if namespace != expected_namespace {
+        return Err(OpError::Unauthorized(
+            "ENCODE requires the prepared namespace".into(),
+        ));
+    }
+    let subject = MemorySubject::for_scope(namespace, caller.space_id, caller.mention_subject())
+        .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
+    if subject != expected_subject || caller.trust_tier() != expected_tier {
+        return Err(OpError::Unauthorized(
+            "ENCODE requires the prepared actor".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn authorize_encode(
+    caller: &RequestCaller,
+    namespace: NamespaceId,
+    intent: &SpaceEncodeIntent,
+) -> Result<Option<SubjectId>, OpError> {
+    if intent.namespace() != namespace {
+        return Err(OpError::Unauthorized(
+            "ENCODE requires the authenticated namespace".into(),
+        ));
+    }
+    let [Phase::UpsertMemory { subject, tier, .. }] = intent.write().phases.as_slice() else {
+        return Err(OpError::InvalidRequest("expected one ENCODE memory".into()));
+    };
+    let expected = MemorySubject::for_scope(namespace, caller.space_id, caller.mention_subject())
+        .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
+    if *subject != expected || *tier != caller.trust_tier() {
+        return Err(OpError::Unauthorized(
+            "ENCODE subject and trust tier must match the effective caller".into(),
+        ));
+    }
+    Ok(expected.map(MemorySubject::subject))
+}
+
+fn require_scope(caller: &RequestCaller) -> Result<(), OpError> {
+    if caller.space_id == SpaceId::NIL || caller.namespace.is_empty() {
+        return Err(OpError::Unauthorized(
+            "operation requires an authenticated namespace and space".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn custody_uncertain(error: &GenerationKeyError) -> bool {
+    matches!(
+        error,
+        GenerationKeyError::Custody(
+            KeystoreError::GenerationUnreconciled
+                | KeystoreError::GenerationStateChanged
+                | KeystoreError::Persistence(
+                    KeyPersistenceError::PublishedUncertain(_)
+                        | KeyPersistenceError::ReopenRequired
+                ),
+        ),
+    )
+}
+
+fn buffered_encode_ack(
+    memory_id: MemoryId,
+    space_id: SpaceId,
+    session_id: u64,
+    embedding_model_fp: [u8; 16],
+    has_active_schema: bool,
+) -> EncodeResponse {
+    EncodeResponse {
+        memory_id: memory_id.into(),
+        was_deduplicated: false,
+        salience: 0.5,
+        auto_edges_added: 0,
+        lsn: 0,
+        space_id: space_id.into(),
+        session_id,
+        kind: brain_core::MemoryKind::Episodic.into(),
+        created_at_unix_nanos: 0,
+        edges_out_count: 0,
+        embedding_model_fp,
+        pending_stages: Vec::new(),
+        has_active_schema,
+        trace: None,
+    }
+}
+
+fn transaction_authority(
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    subject: Option<SubjectId>,
+    tier: TrustTier,
+    caller: &RequestCaller,
+) -> Result<TxnAuthority, OpError> {
+    TxnAuthority::new(
+        identity,
+        namespace,
+        caller.space_id,
+        caller.space_string.clone(),
+        subject,
+        tier,
+        caller.connection_id,
+    )
+}
+
+/// Convert the ordered transaction operation shape into one exact-space WAL frame.
+fn space_transaction_payload(
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    transaction_id: brain_core::TxnId,
+    committed_at_unix_nanos: u64,
+    buffer: &brain_ops::handlers::txn::TxnBuffer,
+    catalog: &brain_storage::NamespaceCatalog,
+    keys: Option<&GenerationPayloadKey>,
+) -> Result<brain_storage::wal::payload::SpaceTransactionPayload, OpError> {
+    let mut members = Vec::with_capacity(buffer.ops_count() as usize);
+    for operation in buffer.ordered_operations()? {
+        let member = match operation {
+            brain_ops::handlers::txn::TxnBufferOperation::Encode(encode) => {
+                if encode.space_id != identity.space() || !encode.edges.is_empty() {
+                    return Err(OpError::InvalidRequest(
+                        "transaction ENCODE contains a foreign space or unsupported inline edges"
+                            .into(),
+                    ));
+                }
+                let request_id = RequestId(uuid::Uuid::from_bytes(encode.request_id));
+                let write = Write::single(
+                    WriteId::from_request(request_id, identity.space()),
+                    identity.space(),
+                    Phase::UpsertMemory {
+                        id: encode.memory_id,
+                        text: encode.text.clone(),
+                        vector: Box::new(encode.vector),
+                        kind: encode.kind,
+                        salience: brain_core::Salience::new(encode.salience_initial),
+                        session_id: encode.session_id,
+                        subject: encode.subject,
+                        tier: encode.tier,
+                        created_at_unix_nanos: encode.created_at_unix_nanos,
+                        occurred_at_unix_nanos: encode.occurred_at_unix_nanos,
+                        arena_slot: encode.memory_id.slot(),
+                        embedding_model_fp: encode.fingerprint,
+                        content_hash: None,
+                        deduplicate: false,
+                    },
+                )
+                .with_namespace(namespace)
+                .with_request_hash(encode.request_hash);
+                let intent = SpaceEncodeIntent::new(identity, catalog, request_id, write)
+                    .map_err(unavailable)?;
+                let keys = keys.ok_or_else(|| {
+                    OpError::InvalidRequest(
+                        "transaction ENCODE is missing its generation payload key".into(),
+                    )
+                })?;
+                let payload = space_encode_to_wal_payload(&intent, keys).map_err(unavailable)?;
+                SpaceTransactionOperation::encode(payload).map_err(unavailable)?
+            }
+            brain_ops::handlers::txn::TxnBufferOperation::Forget(forget) => {
+                if forget.space_id != identity.space() {
+                    return Err(OpError::InvalidRequest(
+                        "transaction FORGET belongs to another space".into(),
+                    ));
+                }
+                let mode = match forget.mode {
+                    brain_protocol::envelope::request::ForgetMode::Soft => {
+                        brain_storage::wal::payload::ForgetMode::Soft
+                    }
+                    brain_protocol::envelope::request::ForgetMode::Hard => {
+                        brain_storage::wal::payload::ForgetMode::Hard
+                    }
+                };
+                SpaceTransactionOperation::forget(
+                    ForgetPayload {
+                        memory_id: forget.memory_id,
+                        request_id: RequestId(uuid::Uuid::from_bytes(forget.request_id)),
+                        space_id: forget.space_id,
+                        namespace_id: namespace,
+                        mode,
+                        reason: ForgetReason::ClientRequest,
+                    },
+                    forget.request_hash,
+                    forget.created_at_unix_nanos,
+                )
+                .map_err(unavailable)?
+            }
+            brain_ops::handlers::txn::TxnBufferOperation::Link(link) => {
+                if link.space_id != identity.space() {
+                    return Err(OpError::InvalidRequest(
+                        "transaction LINK belongs to another space".into(),
+                    ));
+                }
+                SpaceTransactionOperation::link(
+                    LinkPayload {
+                        source: brain_core::NodeRef::Memory(link.source),
+                        target: brain_core::NodeRef::Memory(link.target),
+                        edge_kind: brain_core::EdgeKindRef::Builtin(link.kind),
+                        weight: link.weight,
+                        origin: brain_core::EdgeOrigin::Explicit,
+                        space_id: link.space_id,
+                        namespace_id: namespace,
+                    },
+                    RequestId(uuid::Uuid::from_bytes(link.request_id)),
+                    link.request_hash,
+                    link.created_at_unix_nanos,
+                )
+                .map_err(unavailable)?
+            }
+            brain_ops::handlers::txn::TxnBufferOperation::Unlink(unlink) => {
+                if unlink.space_id != identity.space() {
+                    return Err(OpError::InvalidRequest(
+                        "transaction UNLINK belongs to another space".into(),
+                    ));
+                }
+                SpaceTransactionOperation::unlink(
+                    UnlinkPayload {
+                        source: brain_core::NodeRef::Memory(unlink.source),
+                        target: brain_core::NodeRef::Memory(unlink.target),
+                        edge_kind: brain_core::EdgeKindRef::Builtin(unlink.kind),
+                        edge_seq: 0,
+                        space_id: unlink.space_id,
+                        namespace_id: namespace,
+                    },
+                    RequestId(uuid::Uuid::from_bytes(unlink.request_id)),
+                    unlink.request_hash,
+                    unlink.created_at_unix_nanos,
+                )
+                .map_err(unavailable)?
+            }
+        };
+        members.push(member);
+    }
+
+    SpaceTransactionPayload::new_group(identity, transaction_id, committed_at_unix_nanos, members)
+        .map_err(unavailable)
+}
+
+fn owner_busy() -> OpError {
+    OpError::Overloaded("space owner is busy".into())
+}
+
+fn now_unix_nanos() -> Result<u64, OpError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(unavailable)?
+        .as_nanos();
+    u64::try_from(nanos)
+        .map_err(|_| OpError::PermanentFault("transaction clock exceeds u64".into()))
+}
+
+fn owner_faulted() -> OpError {
+    OpError::PermanentFault("space owner requires replay reconciliation".into())
+}
+
+fn unavailable(error: impl std::fmt::Display) -> OpError {
+    OpError::NamespaceStorageUnavailable {
+        detail: error.to_string(),
+    }
+}

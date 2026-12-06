@@ -23,7 +23,9 @@ use brain_metadata::entity::ops::{
 use brain_metadata::entity::review::{proposal_get_inside_wtxn, update_proposal_status};
 use brain_metadata::entity::trigram::TrigramOpError;
 use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
-use brain_metadata::tables::entity_mention::{AttributeIntent, EntityKeys, MentionPayload};
+use brain_metadata::tables::entity_mention::{
+    AttributeIntent, EntityKeys, MentionPayload, MentionStorageError,
+};
 use brain_metadata::tables::merge_review_queue::proposal_status;
 use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
@@ -60,8 +62,13 @@ fn entity_op_err(ctx: &'static str, e: EntityOpError) -> ApplyError {
         E::Storage(error) | E::TrigramOp(TrigramOpError::Storage(error)) => {
             ApplyError::storage(ctx, &error)
         }
+        E::MentionStorage(MentionStorageError::Storage(error)) => ApplyError::storage(ctx, &error),
         E::Table(error) | E::TrigramOp(TrigramOpError::Table(error)) => {
             ApplyError::storage(ctx, &error)
+        }
+        E::MentionStorage(MentionStorageError::Table(error)) => ApplyError::storage(ctx, &error),
+        E::MentionStorage(_) | E::MentionIndexCorrupt => {
+            ApplyError::Invariant(format!("{ctx}: {e}"))
         }
         E::Key(_) | E::MergeRedirectCycle(_) => ApplyError::Metadata(format!("{ctx}: {e}")),
     }

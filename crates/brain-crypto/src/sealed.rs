@@ -76,8 +76,7 @@ pub enum CryptoError {
 /// that test, and the fix is to bump this constant and re-pin the goldens.
 pub const BINDING_FORMAT: u32 = 1;
 
-/// Which of the two things a ciphertext is: a stored provider credential, or
-/// a payload on a row.
+/// The authenticated domain of a ciphertext.
 ///
 /// A structural tag, authenticated with the ciphertext. Without it the two
 /// uses are separated only by the shape of the strings a caller happens to
@@ -89,57 +88,57 @@ pub const BINDING_FORMAT: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 
 enum BindingKind {
-    /// A stored provider credential.
+    /// A namespace-default provider credential.
     Credential,
     /// A payload on a row, beneath a data key.
     Row,
+    /// A provider credential owned by an exact space generation.
+    SpaceCredential,
 }
 
 impl BindingKind {
-    /// The byte that opens the authenticated encoding. Neither value is NUL,
+    /// The byte that opens the authenticated encoding. No value is NUL,
     /// so the tag can never be read as an empty leading field.
     const fn tag(self) -> u8 {
         match self {
             Self::Credential => 1,
             Self::Row => 2,
+            Self::SpaceCredential => 3,
         }
     }
 }
 
-/// What a ciphertext is bound to: its kind and three strings, all four
-/// authenticated with the ciphertext, so a sealed value only ever opens in
-/// the place it was sealed for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindingScope<'a> {
+    NamespaceCredential {
+        namespace: &'a str,
+        provider: &'a str,
+    },
+    Row {
+        namespace: &'a str,
+        row_id: &'a str,
+    },
+    SpaceCredential {
+        namespace: &'a [u8; 16],
+        space: &'a [u8; 16],
+        generation: &'a [u8; 16],
+        provider_route: &'a [u8; 32],
+    },
+}
+
+/// Authenticated scope and purpose of a sealed value.
 ///
-/// The fields are private and the kind is a value, not a convention: a
-/// `Binding` exists only as one of the two things a constructor builds, and
-/// a credential binding and a row binding are different values even when
-/// their strings coincide.
-///
-/// - [`Binding::credential`] — a stored provider key, bound to the namespace,
-///   the tenant's credential label and what the key may be spent on.
+/// - [`Binding::credential`] — a namespace-default provider key, bound to
+///   the namespace, the credential label and its purpose.
+/// - [`Binding::space_credential`] — a provider key bound to its physical
+///   generation, provider route and purpose.
 /// - [`Binding::row`] — a payload on a row, bound to the **scope-qualified
 ///   row id**, so a ciphertext cannot be relocated to another row, subject,
 ///   space or instant and still open. This is the associated data the key
 ///   tree requires of every payload beneath a data key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binding<'a> {
-    /// Which of the two uses this is. Authenticated, so the two are not
-    /// interchangeable.
-    kind: BindingKind,
-    /// The tenant namespace that owns the ciphertext.
-    namespace: &'a str,
-    /// What the ciphertext belongs to: a credential label for
-    /// [`Binding::credential`], the scope-qualified row id for
-    /// [`Binding::row`]. A ciphertext cannot be moved to another and still
-    /// open, so re-registering a credential under a new label makes the old
-    /// row dead, and a row id is the whole of a payload's relocation
-    /// defence.
-    target: &'a str,
-    /// What the ciphertext is for — chat completion or embedding for a
-    /// credential, the row class for a row. A key registered for one purpose
-    /// must not be sendable to another's endpoint, so the purpose is
-    /// authenticated rather than merely recorded beside the row: a chat row
-    /// read as an embedding credential fails to open.
+    scope: BindingScope<'a>,
     purpose: &'a str,
 }
 
@@ -149,9 +148,30 @@ impl<'a> Binding<'a> {
     #[must_use]
     pub const fn credential(namespace: &'a str, provider: &'a str, purpose: &'a str) -> Self {
         Self {
-            kind: BindingKind::Credential,
-            namespace,
-            target: provider,
+            scope: BindingScope::NamespaceCredential {
+                namespace,
+                provider,
+            },
+            purpose,
+        }
+    }
+
+    /// A credential bound to the checked owner and canonical provider route.
+    #[must_use]
+    pub const fn space_credential(
+        namespace: &'a [u8; 16],
+        space: &'a [u8; 16],
+        generation: &'a [u8; 16],
+        provider_route: &'a [u8; 32],
+        purpose: &'a str,
+    ) -> Self {
+        Self {
+            scope: BindingScope::SpaceCredential {
+                namespace,
+                space,
+                generation,
+                provider_route,
+            },
             purpose,
         }
     }
@@ -175,27 +195,55 @@ impl<'a> Binding<'a> {
         purpose: &'a str,
     ) -> Self {
         Self {
-            kind: BindingKind::Row,
-            namespace,
-            target: scope_qualified_row_id,
+            scope: BindingScope::Row {
+                namespace,
+                row_id: scope_qualified_row_id,
+            },
             purpose,
         }
     }
 }
 
 impl Binding<'_> {
-    /// The authenticated byte string: the kind's tag, then the namespace, the
-    /// target and the purpose, each separated by a NUL. No valid namespace,
-    /// target or purpose name contains a NUL, and the tag is a fixed leading
-    /// byte, so two different bindings can never produce the same bytes.
+    const fn kind(self) -> BindingKind {
+        match self.scope {
+            BindingScope::NamespaceCredential { .. } => BindingKind::Credential,
+            BindingScope::Row { .. } => BindingKind::Row,
+            BindingScope::SpaceCredential { .. } => BindingKind::SpaceCredential,
+        }
+    }
+
+    /// The leading domain tag selects the encoding. Space credentials
+    /// authenticate fixed-width owner and provider-route bytes before purpose.
     fn as_bytes(&self) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(self.namespace.len() + self.target.len() + self.purpose.len() + 4);
-        out.push(self.kind.tag());
+        let (namespace, target) = match self.scope {
+            BindingScope::NamespaceCredential {
+                namespace,
+                provider,
+            } => (namespace, provider),
+            BindingScope::Row { namespace, row_id } => (namespace, row_id),
+            BindingScope::SpaceCredential {
+                namespace,
+                space,
+                generation,
+                provider_route,
+            } => {
+                let mut out = Vec::with_capacity(1 + 3 * 16 + 32 + self.purpose.len());
+                out.push(self.kind().tag());
+                out.extend_from_slice(namespace);
+                out.extend_from_slice(space);
+                out.extend_from_slice(generation);
+                out.extend_from_slice(provider_route);
+                out.extend_from_slice(self.purpose.as_bytes());
+                return out;
+            }
+        };
+        let mut out = Vec::with_capacity(namespace.len() + target.len() + self.purpose.len() + 4);
+        out.push(self.kind().tag());
         out.push(0);
-        out.extend_from_slice(self.namespace.as_bytes());
+        out.extend_from_slice(namespace.as_bytes());
         out.push(0);
-        out.extend_from_slice(self.target.as_bytes());
+        out.extend_from_slice(target.as_bytes());
         out.push(0);
         out.extend_from_slice(self.purpose.as_bytes());
         out
@@ -665,22 +713,18 @@ mod tests {
     }
 
     #[test]
-    fn a_binding_is_only_ever_one_of_the_two_things_a_constructor_builds() {
-        // `Binding`'s fields — the kind included — are private to this
-        // module, so no caller anywhere, inside this crate or outside it, can
-        // write a `Binding { .. }` literal: privacy is enforced by the module
-        // boundary and there is no compile-fail harness in this crate's
-        // dependencies to restate it with. What that leaves reachable is the
-        // two constructors, and the property worth asserting is that they are
-        // total: every `Binding` that exists carries one of the two tags, and
-        // the purpose string cannot smuggle a third.
+    fn binding_constructors_select_distinct_authenticated_domains() {
         assert_eq!(BindingKind::Credential.tag(), 1);
         assert_eq!(BindingKind::Row.tag(), 2);
+        assert_eq!(BindingKind::SpaceCredential.tag(), 3);
         assert_eq!(
-            Binding::credential(NS, "openai", "chat").kind,
+            Binding::credential(NS, "openai", "chat").kind(),
             BindingKind::Credential
         );
-        assert_eq!(Binding::row(NS, "row-1", "mention").kind, BindingKind::Row);
+        assert_eq!(
+            Binding::row(NS, "row-1", "mention").kind(),
+            BindingKind::Row
+        );
         assert_eq!(
             Binding::credential(NS, "openai", "chat").as_bytes()[0],
             BindingKind::Credential.tag(),
@@ -690,6 +734,37 @@ mod tests {
             Binding::row(NS, "row-1", "mention").as_bytes()[0],
             BindingKind::Row.tag()
         );
+    }
+
+    #[test]
+    fn space_credential_binding_authenticates_physical_owner_route_and_purpose() {
+        let owner = [1; 16];
+        let space = [2; 16];
+        let generation = [3; 16];
+        let route = [4; 32];
+        let binding = Binding::space_credential(&owner, &space, &generation, &route, "chat");
+        assert_eq!(
+            binding.as_bytes(),
+            [&[3][..], &owner, &space, &generation, &route, b"chat"].concat(),
+        );
+
+        let ring = ring();
+        let sealed = ring.seal(b"synthetic-provider-key", binding).unwrap();
+        assert_eq!(
+            &*ring.open(&sealed, binding).unwrap(),
+            b"synthetic-provider-key"
+        );
+        for foreign in [
+            Binding::space_credential(&[9; 16], &space, &generation, &route, "chat"),
+            Binding::space_credential(&owner, &[9; 16], &generation, &route, "chat"),
+            Binding::space_credential(&owner, &space, &[9; 16], &route, "chat"),
+            Binding::space_credential(&owner, &space, &generation, &[9; 32], "chat"),
+            Binding::space_credential(&owner, &space, &generation, &route, "embedding"),
+            Binding::credential(NS, "openai", "chat"),
+            Binding::row(NS, "openai", "chat"),
+        ] {
+            assert_eq!(ring.open(&sealed, foreign), Err(CryptoError::OpenFailed));
+        }
     }
 
     #[test]

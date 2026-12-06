@@ -1155,6 +1155,10 @@ fn entity_rejection_is_replayable(e: &EntityOpError) -> bool {
         // Replay files the spelling its WAL body carried; it never hands
         // an unnamed entity to a write. Meeting one says the record is wrong.
         | EntityOpError::Unnamed(_)
+        // Citation rows and their secondary indexes are storage invariants,
+        // not request-level refusals. Never advance replay past damage here.
+        | EntityOpError::MentionStorage(_)
+        | EntityOpError::MentionIndexCorrupt
         | EntityOpError::Storage(_)
         | EntityOpError::Table(_)
         | EntityOpError::TrigramOp(_)
@@ -1422,6 +1426,7 @@ impl MetadataDb {
 mod tests {
     use crate::tables::scope::DeclScope;
     use brain_core::{Entity, EntityId, EntityType};
+    use redb::ReadableTable;
     use tempfile::TempDir;
 
     use super::{entity_rejection_is_replayable, EntityOpError, MetadataSinkError};
@@ -2260,6 +2265,27 @@ mod tests {
                 "{refusal} is a refusal the write path hands its caller",
             );
         }
+    }
+
+    #[test]
+    fn entity_op_storage_faults() {
+        let id = EntityId::new();
+        for corruption in [
+            EntityOpError::MentionStorage(
+                crate::tables::entity_mention::MentionStorageError::OrphanCitation,
+            ),
+            EntityOpError::MentionIndexCorrupt,
+        ] {
+            assert!(
+                !entity_rejection_is_replayable(&corruption),
+                "{corruption} is citation storage damage, not a refused request",
+            );
+        }
+
+        assert!(entity_rejection_is_replayable(&EntityOpError::MentionCap {
+            entity: id,
+            max: MAX_ENTITY_MENTIONS,
+        }));
     }
 
     #[test]

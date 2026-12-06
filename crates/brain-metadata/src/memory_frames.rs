@@ -4,18 +4,95 @@
 //! There is no backward compatibility; local stores must be rebuilt. Destroying a
 //! subject key makes that subject's vectors unreadable. Frame bytes remain until compaction.
 
-use brain_core::{MemoryId, VECTOR_DIM};
+use brain_core::{MemoryId, NamespaceId, VECTOR_DIM};
 use brain_storage::frames::pipeline::{
     open_frame, open_frame_with_context, FrameAppender, PipelineError,
 };
 use brain_storage::frames::segment::{SegmentError, SegmentReadContext, VectorSegment};
 use brain_storage::frames::writer::FrameKey;
 use brain_storage::layout::SpacePaths;
+use brain_storage::PinnedSpaceGeneration;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::memory_payload::MemoryPayloadError;
 use crate::{FrameCrypto, FrameCryptoError, MetadataDb, RowScope, SealedUnder, VectorPointer};
+
+/// Open a referenced frame from the held exact-generation directory. The
+/// caller owns the matching transaction and live scoped key source. No row,
+/// database path or missing frame can select another physical store.
+pub fn read_generation_memory_frame(
+    generation: &PinnedSpaceGeneration,
+    rtxn: &ReadTransaction,
+    namespace: NamespaceId,
+    row: &MemoryMetadata,
+    keys: &dyn crate::SubjectDataKeys,
+) -> Result<Option<[f32; VECTOR_DIM]>, MemoryPayloadError> {
+    let scope = RowScope::new(namespace, generation.identity().space());
+    if row.namespace_id != scope.namespace_id
+        || row.space_id_bytes != scope.space_id_bytes
+        || row.memory_id().namespace() != namespace
+    {
+        return Err(MemoryPayloadError::NoRow);
+    }
+    let Some(pointer) = crate::memory_vector_pointer_get(rtxn, row.memory_id()).map_err(storage)?
+    else {
+        return Ok(None);
+    };
+    match (pointer.sealed_under, row.subject()) {
+        (SealedUnder::Subject, None) => return Err(MemoryPayloadError::SubjectUnnamed),
+        (SealedUnder::Space, Some(_)) => return Err(MemoryPayloadError::VariantMismatch),
+        _ => {}
+    }
+    if !key_held(keys, row.subject()) {
+        return Err(if row.subject().is_some() {
+            MemoryPayloadError::NoSubjectKey
+        } else {
+            MemoryPayloadError::NoSpaceKey
+        });
+    }
+    let paths = generation.frame_paths().map_err(storage)?;
+    let segment =
+        VectorSegment::open_read_only(&paths, scope.space(), pointer.segment).map_err(|error| {
+            match error {
+                SegmentError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
+                    MemoryPayloadError::AbsentVectorSegment {
+                        memory_id: row.memory_id(),
+                        segment: pointer.segment,
+                    }
+                }
+                error => storage(error),
+            }
+        })?;
+    let crypto = FrameCrypto::new(scope, keys);
+    let key = FrameKey {
+        space: scope.space(),
+        subject: row.subject(),
+    };
+    let body = open_frame(
+        &segment,
+        &crypto,
+        key,
+        pointer.frame_offset,
+        "memory_embedding",
+    )
+    .map_err(|error| match &error {
+        PipelineError::Open { source, .. } => match source.downcast_ref::<FrameCryptoError>() {
+            Some(FrameCryptoError::NoSubjectKey) => MemoryPayloadError::NoSubjectKey,
+            Some(FrameCryptoError::NoSpaceKey) => MemoryPayloadError::NoSpaceKey,
+            _ => MemoryPayloadError::Unreadable,
+        },
+        _ => MemoryPayloadError::Unreadable,
+    })?;
+    let rows = brain_storage::frames::decode_body(&body).map_err(storage)?;
+    let Some(&(id, vector)) = rows.get(usize::from(pointer.row_index())) else {
+        return Err(MemoryPayloadError::Unreadable);
+    };
+    if id != row.memory_id().raw() {
+        return Err(MemoryPayloadError::Unreadable);
+    }
+    Ok(Some(vector))
+}
 
 /// Resolve one memory's frame using its owning row, for internal maintenance.
 pub fn read_memory_frame(
@@ -336,6 +413,37 @@ pub fn append_memory_frame(
     id: MemoryId,
     vector: &[f32; VECTOR_DIM],
 ) -> Result<(), MemoryPayloadError> {
+    let row = frame_row_in_write(wtxn, id)?;
+    let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+    let keys = db.subject_keys();
+    append_memory_frame_row(wtxn, paths(db, scope), scope, keys, &row, id, vector)
+}
+
+/// Append through an already held physical location and explicit scoped keys.
+/// The transaction owner publishes the pointer together with its scoped row.
+pub fn append_memory_frame_at(
+    wtxn: &WriteTransaction,
+    paths: &SpacePaths,
+    scope: RowScope,
+    keys: &dyn crate::SubjectDataKeys,
+    id: MemoryId,
+    vector: &[f32; VECTOR_DIM],
+) -> Result<(), MemoryPayloadError> {
+    let row = frame_row_in_write(wtxn, id)?;
+    if row.memory_id() != id
+        || id.namespace().raw() != scope.namespace_id
+        || row.namespace_id != scope.namespace_id
+        || row.space_id_bytes != scope.space_id_bytes
+    {
+        return Err(MemoryPayloadError::NoRow);
+    }
+    append_memory_frame_row(wtxn, paths.clone(), scope, Some(keys), &row, id, vector)
+}
+
+fn frame_row_in_write(
+    wtxn: &WriteTransaction,
+    id: MemoryId,
+) -> Result<MemoryMetadata, MemoryPayloadError> {
     let row = {
         let memories = wtxn.open_table(MEMORIES_TABLE).map_err(storage)?;
         let row = memories
@@ -345,7 +453,18 @@ pub fn append_memory_frame(
             .value();
         row
     };
-    let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+    Ok(row)
+}
+
+fn append_memory_frame_row(
+    wtxn: &WriteTransaction,
+    paths: SpacePaths,
+    scope: RowScope,
+    keys: Option<&dyn crate::SubjectDataKeys>,
+    row: &MemoryMetadata,
+    id: MemoryId,
+    vector: &[f32; VECTOR_DIM],
+) -> Result<(), MemoryPayloadError> {
     // An erased row cannot be re-sealed under the space key.
     if let Some(pointer) = wtxn
         .open_table(crate::MEMORY_VECTOR_POINTERS_TABLE)
@@ -358,14 +477,14 @@ pub fn append_memory_frame(
             return Err(MemoryPayloadError::SubjectUnnamed);
         }
     }
-    let keys = db.subject_keys().ok_or(MemoryPayloadError::Unreadable)?;
+    let keys = keys.ok_or(MemoryPayloadError::Unreadable)?;
     let crypto = FrameCrypto::new(scope, keys);
     let key = FrameKey {
         space: scope.space(),
         subject: row.subject(),
     };
-    let mut appender = FrameAppender::open(paths(db, scope), scope.space(), "memory_embedding")
-        .map_err(storage)?;
+    let mut appender =
+        FrameAppender::open(paths, scope.space(), "memory_embedding").map_err(storage)?;
     let mut placements = appender
         .push(&crypto, key, id.raw(), *vector)
         .map_err(append_error)?;

@@ -1020,3 +1020,186 @@ impl SpacePaths {
         Ok(())
     }
 }
+
+const SPACE_PUBLICATION_FILE: &str = "space.json";
+const SPACE_RECORDS_FILE: &str = "records.redb";
+
+/// Exact physical owner of one space incarnation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SpaceIdentity {
+    namespace: NamespaceUuid,
+    space: brain_core::SpaceId,
+    generation: uuid::Uuid,
+}
+
+impl SpaceIdentity {
+    /// Anonymous identities and a nil incarnation cannot own stored data.
+    pub fn new(
+        namespace: NamespaceUuid,
+        space: brain_core::SpaceId,
+        generation: uuid::Uuid,
+    ) -> Result<Self, SpaceLayoutError> {
+        if namespace.as_bytes() == &[0; 16] {
+            return Err(SpaceLayoutError::NilIdentity("namespace"));
+        }
+        if space.0.is_nil() {
+            return Err(SpaceLayoutError::NilIdentity("space"));
+        }
+        if generation.is_nil() {
+            return Err(SpaceLayoutError::NilIdentity("generation"));
+        }
+        Ok(Self {
+            namespace,
+            space,
+            generation,
+        })
+    }
+
+    #[must_use]
+    pub fn namespace(self) -> NamespaceUuid {
+        self.namespace
+    }
+
+    #[must_use]
+    pub fn space(self) -> brain_core::SpaceId {
+        self.space
+    }
+
+    #[must_use]
+    pub fn generation(self) -> uuid::Uuid {
+        self.generation
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpaceLayoutError {
+    #[error("nil physical space {0}")]
+    NilIdentity(&'static str),
+    #[error("physical space namespace does not match its namespace path")]
+    NamespaceMismatch,
+    #[error("space layout requires an absolute bounded shard root without parent components")]
+    InvalidAnchor,
+    #[error("namespace path does not match its authenticated shard root")]
+    NamespacePathMismatch,
+}
+
+/// Paths for one exact generation under a caller-authenticated shard root.
+///
+/// Construction computes paths without creating or admitting any filesystem
+/// object. The shard root and namespace mapping come from the routing owner.
+#[derive(Clone, Debug)]
+pub struct SpaceGenerationPaths {
+    namespace_root: PathBuf,
+    identity: SpaceIdentity,
+    root: PathBuf,
+    staged_root: PathBuf,
+}
+
+impl SpaceGenerationPaths {
+    pub fn new(
+        shard_root: &Path,
+        namespace: &NamespacePaths,
+        identity: SpaceIdentity,
+    ) -> Result<Self, SpaceLayoutError> {
+        if !shard_root.is_absolute()
+            || shard_root.as_os_str().len() > 2048
+            || shard_root.components().count() > 64
+            || shard_root.components().any(|component| {
+                !matches!(
+                    component,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )
+            })
+        {
+            return Err(SpaceLayoutError::InvalidAnchor);
+        }
+        if namespace.uuid() != identity.namespace() {
+            return Err(SpaceLayoutError::NamespaceMismatch);
+        }
+        let expected = NamespacePaths::at(shard_root, identity.namespace());
+        if namespace.root() != expected.root() {
+            return Err(SpaceLayoutError::NamespacePathMismatch);
+        }
+        let space_root = expected
+            .root()
+            .join(SPACES_DIR)
+            .join(identity.space().0.to_string());
+        let generation = identity.generation().to_string();
+        Ok(Self {
+            namespace_root: expected.root().to_path_buf(),
+            identity,
+            root: space_root.join("generations").join(&generation),
+            staged_root: space_root.join(".staging").join(generation),
+        })
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+
+    #[must_use]
+    pub fn namespace_root(&self) -> &Path {
+        &self.namespace_root
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    #[must_use]
+    pub fn staged_root(&self) -> &Path {
+        &self.staged_root
+    }
+
+    #[must_use]
+    pub fn publication_record(&self) -> PathBuf {
+        self.root.join(SPACE_PUBLICATION_FILE)
+    }
+
+    #[must_use]
+    pub fn staged_publication_record(&self) -> PathBuf {
+        self.staged_root.join(SPACE_PUBLICATION_FILE)
+    }
+
+    #[must_use]
+    pub fn records(&self) -> PathBuf {
+        self.root.join(SPACE_RECORDS_FILE)
+    }
+
+    #[must_use]
+    pub fn staged_records(&self) -> PathBuf {
+        self.staged_root.join(SPACE_RECORDS_FILE)
+    }
+
+    #[must_use]
+    pub fn staged_tip(&self) -> PathBuf {
+        self.staged_root.join(SPACE_TIP_FILE)
+    }
+
+    #[must_use]
+    pub fn staged_vectors(&self) -> PathBuf {
+        self.staged_root.join(SPACE_VECTORS_DIR)
+    }
+
+    #[must_use]
+    pub fn staged_derived(&self) -> PathBuf {
+        self.staged_root.join(SPACE_DERIVED_DIR)
+    }
+
+    #[must_use]
+    pub fn tip(&self) -> PathBuf {
+        self.root.join(SPACE_TIP_FILE)
+    }
+
+    #[must_use]
+    pub fn vectors(&self) -> PathBuf {
+        self.root.join(SPACE_VECTORS_DIR)
+    }
+
+    #[must_use]
+    pub fn derived(&self) -> PathBuf {
+        self.root.join(SPACE_DERIVED_DIR)
+    }
+}

@@ -149,8 +149,10 @@ pub enum StorageFault {
     /// The code asked redb for something it refuses on every attempt against
     /// this database: a table opened at the wrong key/value types, a table
     /// opened twice in one write transaction, a changed type definition, a
-    /// table that does or does not exist, an invalid savepoint, or a file
-    /// format needing a manual upgrade. An engine or migration defect.
+    /// table that does or does not exist, an invalid savepoint, a file format
+    /// needing a manual upgrade, a transaction poisoned by a leaked table, a
+    /// key type whose ordering is not total, or an operation the storage
+    /// backend does not implement. An engine or migration defect.
     Misuse,
     /// I/O, a closed database, a poisoned lock, or a transaction still held by
     /// a live reader. A later attempt may succeed.
@@ -198,9 +200,12 @@ impl RedbFault for redb::StorageError {
         match self {
             Self::Corrupted(_) => StorageFault::Corrupted,
             Self::ValueTooLarge(_) => StorageFault::ValueTooLarge,
-            Self::Io(_) | Self::PreviousIo | Self::DatabaseClosed | Self::LockPoisoned(_) => {
-                StorageFault::Transient
-            }
+            Self::Io(_)
+            | Self::Backend(_)
+            | Self::PreviousIo
+            | Self::DatabaseClosed
+            | Self::LockPoisoned(_) => StorageFault::Transient,
+            Self::Unsupported => StorageFault::Misuse,
             // redb marks this enum `#[non_exhaustive]`, so a wildcard is
             // required. An unrecognised failure is treated as retryable: a
             // misclassification then costs retries rather than abandoning
@@ -214,10 +219,10 @@ impl RedbFault for redb::TableError {
     fn storage_fault(&self) -> StorageFault {
         match self {
             Self::Storage(e) => e.storage_fault(),
-            Self::TableTypeMismatch { .. }
+            Self::TableTypeMismatch(_)
             | Self::TableIsMultimap(_)
             | Self::TableIsNotMultimap(_)
-            | Self::TypeDefinitionChanged { .. }
+            | Self::TypeDefinitionChanged(_)
             | Self::TableDoesNotExist(_)
             | Self::TableExists(_)
             | Self::TableAlreadyOpen(..) => StorageFault::Misuse,
@@ -244,6 +249,7 @@ impl RedbFault for redb::CommitError {
     fn storage_fault(&self) -> StorageFault {
         match self {
             Self::Storage(e) => e.storage_fault(),
+            Self::TransactionPoisoned => StorageFault::Misuse,
             // Required by `#[non_exhaustive]`; unknown failures stay retryable.
             _ => StorageFault::Transient,
         }
@@ -255,15 +261,18 @@ impl RedbFault for redb::Error {
         match self {
             Self::Corrupted(_) => StorageFault::Corrupted,
             Self::ValueTooLarge(_) => StorageFault::ValueTooLarge,
-            Self::TableTypeMismatch { .. }
+            Self::TableTypeMismatch(_)
             | Self::TableIsMultimap(_)
             | Self::TableIsNotMultimap(_)
-            | Self::TypeDefinitionChanged { .. }
+            | Self::TypeDefinitionChanged(_)
             | Self::TableDoesNotExist(_)
             | Self::TableExists(_)
             | Self::TableAlreadyOpen(..)
             | Self::InvalidSavepoint
-            | Self::UpgradeRequired(_) => StorageFault::Misuse,
+            | Self::UpgradeRequired(_)
+            | Self::TransactionPoisoned
+            | Self::Unsupported
+            | Self::UnorderedKey => StorageFault::Misuse,
             // `redb::Error` is `#[non_exhaustive]`, and its remaining known
             // variants are lock, durability and savepoint-lifecycle states a
             // later attempt can clear. Anything redb adds lands here too,

@@ -40,6 +40,7 @@
 //! HNSW is dropped from the queue with no re-embed. A crash between
 //! HNSW insert and queue delete just costs an idempotent re-embed on
 //! restart.
+use redb::ReadableTable;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -1056,11 +1057,19 @@ mod tests {
     }
 
     impl brain_ops::embed_credential::TenantEmbedderResolver for CredentialResolver {
-        fn embedder_for(&self, namespace: &str, space: [u8; 16]) -> Option<Arc<dyn Dispatcher>> {
-            self.credentials
+        fn embedder_for(
+            &self,
+            namespace: &str,
+            space: [u8; 16],
+        ) -> Result<
+            Option<Arc<dyn Dispatcher>>,
+            brain_ops::embed_credential::TenantEmbedderResolutionError,
+        > {
+            Ok(self
+                .credentials
                 .get(&(namespace.to_string(), space))
                 .or_else(|| self.credentials.get(&(namespace.to_string(), [0; 16])))
-                .map(|dispatcher| dispatcher.clone() as Arc<dyn Dispatcher>)
+                .map(|dispatcher| dispatcher.clone() as Arc<dyn Dispatcher>))
         }
     }
 

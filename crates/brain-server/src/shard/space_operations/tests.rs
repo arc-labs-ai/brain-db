@@ -1,0 +1,2033 @@
+use std::future::Future;
+use std::time::Duration;
+
+use brain_core::{MemoryKind, RequestId, Salience, SessionId};
+use brain_metadata::{
+    tables::memory::{MemoryMetadata, MemorySubject},
+    MetadataDb, SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation,
+    StagedSpaceRegistration,
+};
+use brain_ops::write::{Write, WriteId};
+use brain_ops::writer::{channel_wal_sink, WalAppendMessage};
+use brain_storage::wal::kinds::WalRecordKind;
+use brain_storage::{NamespacePaths, ShardPaths, SpaceGenerationPaths, SpaceIdentity};
+
+use super::super::{admit_and_spawn, dispatch_permit_channel, WalReplyDisposition};
+use super::*;
+
+const CACHE: NonZeroUsize = NonZeroUsize::new(4 * 1024 * 1024).unwrap();
+const LIMIT: NonZeroU64 = NonZeroU64::new(2).unwrap();
+const NAMESPACE: &str = "resident_fixture";
+const FOREIGN_NAMESPACE: &str = "foreign-fixture";
+const TEXT: &str = "Exact generation retained this café memory.";
+const VECTOR: [f32; brain_core::VECTOR_DIM] = [0.25; brain_core::VECTOR_DIM];
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    stores: NamespaceStores,
+    keys: Arc<KeystoreKeySources>,
+    namespace: NamespaceId,
+    foreign_namespace: NamespaceId,
+    paths: NamespacePaths,
+    first: SpaceIdentity,
+    sibling: SpaceIdentity,
+    knowledge: SpaceIdentity,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let shard_root = root.path().join("0");
+        brain_storage::ensure_dirs(&shard_root).unwrap();
+        let config = crate::config::KeystoreConfig {
+            dir: Some(root.path().join("keys")),
+            replica_dir: Some(root.path().join("replica")),
+            signing_seed: None,
+        };
+        let keys = Arc::new(super::super::keys::open(&config, root.path(), None).unwrap());
+        let layout = ShardPaths::at(&shard_root);
+        let shared = Arc::new(MetadataDb::open(layout.metadata_db()).unwrap());
+        let txn = shared.write_txn().unwrap();
+        let namespace =
+            brain_metadata::namespace::namespace_intern_or_get(&txn, NAMESPACE, 1).unwrap();
+        let foreign_namespace =
+            brain_metadata::namespace::namespace_intern_or_get(&txn, FOREIGN_NAMESPACE, 1).unwrap();
+        txn.commit().unwrap();
+        let stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+        let paths = stores.catalog().lookup(namespace).unwrap();
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let control = stores.get(namespace).unwrap();
+        SpacePlacements::new(control.db(), paths.uuid(), LIMIT)
+            .unwrap()
+            .initialize()
+            .unwrap();
+        let mut custody = keys.initialize_generation_custody(&paths).unwrap();
+        let (keystore, ring) = custody.parts_mut();
+        let mut publish = SpacePublicationContinuation::new(
+            &control,
+            stores.catalog(),
+            namespace,
+            keystore,
+            ring,
+            CACHE,
+            LIMIT,
+        )
+        .unwrap();
+        let mut publish_space = |number: u8, space: SpaceId| {
+            let registration = StagedSpaceRegistration::new(
+                paths.uuid(),
+                space,
+                [number; 16],
+                10,
+                format!("space-{number}"),
+                None,
+            )
+            .unwrap();
+            let SpaceProvisionOutcome::Published(receipt) =
+                publish.provision_first(registration).unwrap()
+            else {
+                panic!("fresh fixture must publish a generation");
+            };
+            receipt.identity()
+        };
+        let first = publish_space(5, SpaceId::from([5; 16]));
+        let sibling = publish_space(6, SpaceId::from([6; 16]));
+        let knowledge = publish_space(
+            7,
+            SpaceId::from(brain_metadata::knowledge_space(namespace.raw())),
+        );
+        Self {
+            _root: root,
+            stores,
+            keys,
+            namespace,
+            foreign_namespace,
+            paths,
+            first,
+            sibling,
+            knowledge,
+        }
+    }
+
+    fn owner(&self) -> (Arc<SpaceOperations>, flume::Receiver<WalAppendMessage>) {
+        let (wal, drain) = channel_wal_sink();
+        let owner = Arc::new(SpaceOperations::new(
+            self.stores.clone(),
+            Some(Arc::clone(&self.keys)),
+            wal,
+            RedbCommittedWatermark::new(),
+        ));
+        (owner, drain)
+    }
+
+    fn first_party_caller(&self, identity: SpaceIdentity) -> RequestCaller {
+        RequestCaller::from_scope(
+            identity.space(),
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE | brain_metadata::api_keys::bits::RECALL,
+        )
+    }
+
+    fn caller(&self, identity: SpaceIdentity, subject: Option<SubjectId>) -> RequestCaller {
+        self.first_party_caller(identity).delegated(subject)
+    }
+
+    fn memory(&self, slot: u64) -> MemoryId {
+        MemoryId::pack(self.namespace.raw(), slot, 1)
+    }
+
+    fn intent(
+        &self,
+        identity: SpaceIdentity,
+        caller: &RequestCaller,
+        slot: u64,
+        request: RequestId,
+        digest: u8,
+    ) -> SpaceEncodeIntent {
+        self.intent_policy(identity, caller, slot, request, digest, false)
+    }
+
+    fn intent_policy(
+        &self,
+        identity: SpaceIdentity,
+        caller: &RequestCaller,
+        slot: u64,
+        request: RequestId,
+        digest: u8,
+        deduplicate: bool,
+    ) -> SpaceEncodeIntent {
+        let memory_id = self.memory(slot);
+        let write = Write::single(
+            WriteId::from_request(request, identity.space()),
+            identity.space(),
+            Phase::UpsertMemory {
+                id: memory_id,
+                text: TEXT.into(),
+                vector: Box::new(VECTOR),
+                kind: MemoryKind::Episodic,
+                salience: Salience::default(),
+                session_id: SessionId::DEFAULT,
+                subject: MemorySubject::for_scope(
+                    self.namespace,
+                    identity.space(),
+                    caller.mention_subject(),
+                )
+                .unwrap(),
+                tier: caller.trust_tier(),
+                created_at_unix_nanos: 100,
+                occurred_at_unix_nanos: None,
+                arena_slot: slot,
+                embedding_model_fp: [1; 16],
+                content_hash: deduplicate.then(|| *blake3::hash(TEXT.as_bytes()).as_bytes()),
+                deduplicate,
+            },
+        )
+        .with_namespace(self.namespace)
+        .with_request_hash([digest; 32]);
+        SpaceEncodeIntent::new(identity, self.stores.catalog(), request, write).unwrap()
+    }
+
+    fn frame_paths(&self, identity: SpaceIdentity) -> SpaceGenerationPaths {
+        SpaceGenerationPaths::new(self.stores.catalog().shard_root(), &self.paths, identity)
+            .unwrap()
+    }
+}
+
+pub fn published_encode_fixture() -> (tempfile::TempDir, Arc<KeystoreKeySources>, RequestCaller) {
+    let fixture = Fixture::new();
+    let caller = fixture.caller(fixture.first, None);
+    let Fixture { _root, keys, .. } = fixture;
+    (_root, keys, caller)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_space_create_dispatch_publishes_distinct_sibling_generations() {
+    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use brain_ops::DispatchOutcome;
+    use brain_protocol::{RequestBody, ResponseBody, SpaceCreateRequest};
+
+    let fixture = Fixture::new();
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        namespace,
+        paths,
+        first,
+        sibling,
+        ..
+    } = fixture;
+    let control = stores.get(namespace).unwrap();
+    drop(control);
+    drop(stores);
+
+    let embedder = Arc::new(NativeFixtureEmbedder::default());
+    let mut config = ShardSpawnConfig::new(root.path(), embedder)
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys));
+    config.rerank.enabled = false;
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let create = |space: SpaceId, label: &'static str, request_id: [u8; 16]| {
+        let handle = handle.clone();
+        let caller = RequestCaller::from_scope(
+            space,
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        );
+        async move {
+            handle
+                .dispatch_op(
+                    RequestBody::SpaceCreate(SpaceCreateRequest {
+                        metadata: None,
+                        request_id,
+                        act_as: None,
+                    }),
+                    caller.with_space_string(label.into()),
+                    tracing::Span::none(),
+                )
+                .await
+        }
+    };
+
+    let first_new = SpaceId::from([44; 16]);
+    let second_new = SpaceId::from([45; 16]);
+    let denied_space = SpaceId::from([43; 16]);
+    let denied_caller = RequestCaller::from_scope(
+        denied_space,
+        [7; 16],
+        [8; 16],
+        NAMESPACE.into(),
+        brain_metadata::api_keys::bits::RECALL,
+    )
+    .with_space_string("native-create-denied".into());
+    assert!(matches!(
+        handle
+            .dispatch_op(
+                RequestBody::SpaceCreate(SpaceCreateRequest {
+                    metadata: None,
+                    request_id: [43; 16],
+                    act_as: None,
+                }),
+                denied_caller,
+                tracing::Span::none(),
+            )
+            .await,
+        Err(DispatchError::Op(OpError::Unauthorized(_)))
+    ));
+
+    let first_response = create(first_new, "native-create-a", [44; 16])
+        .await
+        .unwrap();
+    let replay = create(first_new, "native-create-a", [44; 16])
+        .await
+        .unwrap();
+    let second_response = create(second_new, "native-create-b", [45; 16])
+        .await
+        .unwrap();
+    let response = |outcome: DispatchOutcome| match outcome {
+        DispatchOutcome::Single(body) => match body {
+            ResponseBody::SpaceCreate(response) => response,
+            other => panic!("SPACE_CREATE returned {other:?}"),
+        },
+        DispatchOutcome::Stream(_) => panic!("SPACE_CREATE must return one frame"),
+    };
+    let first_response = response(first_response);
+    let replay = response(replay);
+    let second_response = response(second_response);
+    assert!(first_response.created);
+    assert!(!replay.created);
+    assert!(second_response.created);
+    assert_eq!(first_response.space, "native-create-a");
+    assert_eq!(second_response.space, "native-create-b");
+
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let control = brain_metadata::MetadataDb::open(paths.metadata_db()).unwrap();
+    let placements = SpacePlacements::new(control.db(), paths.uuid(), LIMIT).unwrap();
+    let first_placement = placements.lookup(first_new).unwrap().unwrap();
+    let second_placement = placements.lookup(second_new).unwrap().unwrap();
+    let old_first = placements.lookup(first.space()).unwrap().unwrap();
+    let old_sibling = placements.lookup(sibling.space()).unwrap().unwrap();
+    assert_ne!(
+        first_placement.intent().identity(),
+        second_placement.intent().identity()
+    );
+    assert_eq!(first_placement.intent().identity().space(), first_new);
+    assert_eq!(second_placement.intent().identity().space(), second_new);
+    assert!(placements.lookup(denied_space).unwrap().is_none());
+    assert_eq!(
+        first_placement.intent().identity().namespace(),
+        paths.uuid()
+    );
+    assert_eq!(
+        second_placement.intent().identity().namespace(),
+        paths.uuid()
+    );
+    assert_eq!(old_first.intent().identity(), first);
+    assert_eq!(old_sibling.intent().identity(), sibling);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_space_create_refuses_damaged_custody_without_replacing_it() {
+    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use brain_protocol::{RequestBody, SpaceCreateRequest};
+
+    let fixture = Fixture::new();
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        namespace,
+        paths,
+        ..
+    } = fixture;
+    let control = stores.get(namespace).unwrap();
+    drop(control);
+    drop(stores);
+    let damaged = b"unrecognized generation custody bytes";
+    std::fs::write(paths.spaces_keystore(), damaged).unwrap();
+
+    let embedder = Arc::new(NativeFixtureEmbedder::default());
+    let mut config = ShardSpawnConfig::new(root.path(), embedder)
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys));
+    config.rerank.enabled = false;
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let caller = RequestCaller::from_scope(
+        SpaceId::from([46; 16]),
+        [7; 16],
+        [8; 16],
+        NAMESPACE.into(),
+        brain_metadata::api_keys::bits::ENCODE,
+    )
+    .with_space_string("native-create-damaged".into());
+    assert!(matches!(
+        handle
+            .dispatch_op(
+                RequestBody::SpaceCreate(SpaceCreateRequest {
+                    metadata: None,
+                    request_id: [46; 16],
+                    act_as: None,
+                }),
+                caller,
+                tracing::Span::none(),
+            )
+            .await,
+        Err(DispatchError::Op(_))
+    ));
+    assert_eq!(
+        std::fs::read(paths.spaces_keystore()).unwrap().as_slice(),
+        damaged
+    );
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_space_create_initializes_custody_for_the_first_space() {
+    use super::super::{spawn_shard, ShardSpawnConfig};
+    use brain_ops::DispatchOutcome;
+    use brain_protocol::{RequestBody, ResponseBody, SpaceCreateRequest};
+
+    const NAMESPACE_NAME: &str = "native_first_space";
+    let root = tempfile::tempdir().unwrap();
+    let shard_root = root.path().join("0");
+    brain_storage::ensure_dirs(&shard_root).unwrap();
+    let layout = ShardPaths::at(&shard_root);
+    let shared = Arc::new(MetadataDb::open(layout.metadata_db()).unwrap());
+    let txn = shared.write_txn().unwrap();
+    let namespace =
+        brain_metadata::namespace::namespace_intern_or_get(&txn, NAMESPACE_NAME, 1).unwrap();
+    txn.commit().unwrap();
+    let catalog = brain_storage::NamespaceCatalog::reconcile(
+        &shard_root,
+        &[(namespace.raw(), NAMESPACE_NAME.to_owned())],
+    )
+    .unwrap();
+    let paths = catalog.lookup(namespace).unwrap();
+    assert!(!paths.spaces_keystore().exists());
+    drop(catalog);
+    drop(shared);
+
+    let key_config = crate::config::KeystoreConfig {
+        dir: Some(root.path().join("keys")),
+        replica_dir: Some(root.path().join("replica")),
+        signing_seed: None,
+    };
+    let keys = Arc::new(super::super::keys::open(&key_config, root.path(), None).unwrap());
+    let embedder = Arc::new(NativeFixtureEmbedder::default());
+    let mut config = ShardSpawnConfig::new(root.path(), embedder)
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys));
+    config.rerank.enabled = false;
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let space = SpaceId::from([47; 16]);
+    let caller = RequestCaller::from_scope(
+        space,
+        [7; 16],
+        [8; 16],
+        NAMESPACE_NAME.into(),
+        brain_metadata::api_keys::bits::ENCODE,
+    )
+    .with_space_string("native-first-space".into());
+    let outcome = handle
+        .dispatch_op(
+            RequestBody::SpaceCreate(SpaceCreateRequest {
+                metadata: None,
+                request_id: [47; 16],
+                act_as: None,
+            }),
+            caller,
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap();
+    let DispatchOutcome::Single(ResponseBody::SpaceCreate(response)) = outcome else {
+        panic!("SPACE_CREATE must return one create response")
+    };
+    assert!(response.created);
+    assert_eq!(response.space, "native-first-space");
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(paths.spaces_keystore().is_file());
+    let control = MetadataDb::open(paths.metadata_db()).unwrap();
+    let placements = SpacePlacements::new(control.db(), paths.uuid(), LIMIT).unwrap();
+    assert!(placements.lookup(space).unwrap().is_some());
+}
+
+fn run_on_shard<F: Future<Output = ()> + 'static>(make: impl FnOnce() -> F + Send + 'static) {
+    glommio::LocalExecutorBuilder::default()
+        .spawn(move || async move {
+            glommio::timer::timeout(Duration::from_secs(10), async move {
+                make().await;
+                Ok(())
+            })
+            .await
+            .expect("shared resident fixture barrier timed out");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn txn_owner_authority_pins_active_generation_before_admission() {
+    use brain_ops::{handlers::txn::TxnAuthority, TxnStore};
+    use brain_protocol::TxnBeginRequest;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let store = TxnStore::new();
+        let connection_id = [0x91; 16];
+        let caller = fixture
+            .first_party_caller(fixture.first)
+            .with_session_id(connection_id);
+        let txn_id = [0x92; 16];
+        let response = owner
+            .clone()
+            .begin_transaction(
+                caller.clone(),
+                TxnBeginRequest {
+                    txn_id,
+                    timeout_seconds: 30,
+                    act_as: None,
+                },
+                &store,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.txn_id, txn_id);
+
+        let authority = TxnAuthority::new(
+            fixture.first,
+            fixture.namespace,
+            fixture.first.space(),
+            caller.space_string.clone(),
+            caller.mention_subject(),
+            caller.trust_tier(),
+            connection_id,
+        )
+        .unwrap();
+        store
+            .with_scoped_buffer(txn_id, &authority, |_| Ok(()))
+            .expect("begin stores the owner-selected generation and actor");
+
+        let missing_space = SpaceId::from([0x93; 16]);
+        let missing_txn = [0x94; 16];
+        let missing_caller = RequestCaller::from_scope(
+            missing_space,
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        )
+        .with_session_id(connection_id);
+        assert!(owner
+            .clone()
+            .begin_transaction(
+                missing_caller,
+                TxnBeginRequest {
+                    txn_id: missing_txn,
+                    timeout_seconds: 30,
+                    act_as: None,
+                },
+                &store,
+            )
+            .await
+            .is_err());
+        assert!(matches!(
+            store.validate_active(missing_txn, connection_id),
+            Err(brain_ops::OpError::TxnNotFound)
+        ));
+
+        let no_encode = RequestCaller::from_scope(
+            fixture.first.space(),
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::RECALL,
+        )
+        .with_session_id(connection_id);
+        let denied_txn = [0x95; 16];
+        assert!(matches!(
+            owner
+                .clone()
+                .begin_transaction(
+                    no_encode,
+                    TxnBeginRequest {
+                        txn_id: denied_txn,
+                        timeout_seconds: 30,
+                        act_as: None,
+                    },
+                    &store,
+                )
+                .await,
+            Err(brain_ops::OpError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            store.validate_active(denied_txn, connection_id),
+            Err(brain_ops::OpError::TxnNotFound)
+        ));
+        owner.close().await;
+    });
+}
+
+#[test]
+fn txn_owner_request_validation() {
+    use brain_ops::{handlers::txn::TxnAuthority, TxnStore};
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let store = Arc::new(TxnStore::new());
+        let connection_id = [0x97; 16];
+        let caller = fixture
+            .first_party_caller(fixture.first)
+            .with_session_id(connection_id);
+        let txn_id = [0x98; 16];
+        owner
+            .clone()
+            .begin_transaction(
+                caller.clone(),
+                brain_protocol::TxnBeginRequest {
+                    txn_id,
+                    timeout_seconds: 30,
+                    act_as: None,
+                },
+                &store,
+            )
+            .await
+            .unwrap();
+        let expected = TxnAuthority::new(
+            fixture.first,
+            fixture.namespace,
+            fixture.first.space(),
+            caller.space_string.clone(),
+            caller.mention_subject(),
+            caller.trust_tier(),
+            connection_id,
+        )
+        .unwrap();
+
+        assert_eq!(
+            owner
+                .clone()
+                .authorize_transaction_request(caller.clone(), txn_id, Arc::clone(&store))
+                .await
+                .unwrap(),
+            expected
+        );
+        let sibling = fixture
+            .first_party_caller(fixture.sibling)
+            .with_session_id(connection_id);
+        assert!(matches!(
+            owner
+                .clone()
+                .authorize_transaction_request(sibling, txn_id, Arc::clone(&store))
+                .await,
+            Err(brain_ops::OpError::TxnNotFound)
+        ));
+        store
+            .with_scoped_buffer(txn_id, &expected, |_| Ok(()))
+            .expect("a sibling attempt must leave the frozen buffer available");
+        owner.close().await;
+    });
+}
+
+#[test]
+fn native_txn_encode_admission() {
+    use brain_ops::handlers::txn::BufferedEncode;
+    use brain_ops::TxnStore;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let store = TxnStore::new();
+        let connection_id = [0xD1; 16];
+        let caller = fixture
+            .first_party_caller(fixture.first)
+            .with_session_id(connection_id);
+        let txn_id = [0xD2; 16];
+        owner
+            .clone()
+            .begin_transaction(
+                caller.clone(),
+                brain_protocol::TxnBeginRequest {
+                    txn_id,
+                    timeout_seconds: 30,
+                    act_as: None,
+                },
+                &store,
+            )
+            .await
+            .unwrap();
+        let subject = MemorySubject::for_scope(
+            fixture.namespace,
+            fixture.first.space(),
+            caller.mention_subject(),
+        )
+        .unwrap();
+        let authority = transaction_authority(
+            fixture.first,
+            fixture.namespace,
+            subject.map(MemorySubject::subject),
+            caller.trust_tier(),
+            &caller,
+        )
+        .unwrap();
+        let memory_id = fixture.memory(31);
+        let session_id = SessionId::from(32);
+        let request_id = [0xD3; 16];
+        let request_hash = [0xD4; 32];
+        let metadata = MemoryMetadata::new_active(
+            memory_id,
+            fixture.namespace,
+            fixture.first.space(),
+            session_id,
+            memory_id.slot(),
+            memory_id.version(),
+            subject,
+            caller.trust_tier(),
+            MemoryKind::Episodic,
+            [0xD5; 16],
+            0.5,
+            5,
+            100,
+        );
+        let buffered = BufferedEncode {
+            memory_id,
+            metadata,
+            text: "scoped native encode".into(),
+            vector: VECTOR,
+            edges: Vec::new(),
+            kind: MemoryKind::Episodic,
+            session_id,
+            salience_initial: 0.5,
+            fingerprint: [0xD5; 16],
+            request_id,
+            request_hash,
+            created_at_unix_nanos: 100,
+            occurred_at_unix_nanos: None,
+            space_id: fixture.first.space(),
+            subject,
+            tier: caller.trust_tier(),
+        };
+        assert_eq!(
+            store
+                .admit_scoped_encode(txn_id, &authority, buffered.clone())
+                .unwrap(),
+            memory_id
+        );
+        assert_eq!(
+            store
+                .scoped_encode_replay(txn_id, &authority, request_id, request_hash)
+                .unwrap(),
+            Some(memory_id)
+        );
+
+        let sibling_caller = fixture
+            .first_party_caller(fixture.sibling)
+            .with_session_id(connection_id);
+        let sibling_authority = transaction_authority(
+            fixture.sibling,
+            fixture.namespace,
+            subject.map(MemorySubject::subject),
+            sibling_caller.trust_tier(),
+            &sibling_caller,
+        )
+        .unwrap();
+        assert!(matches!(
+            store.admit_scoped_encode(txn_id, &sibling_authority, buffered),
+            Err(OpError::TxnNotFound)
+        ));
+        assert_eq!(
+            store
+                .with_scoped_buffer(txn_id, &authority, |buffer| Ok(buffer.ops_count()))
+                .unwrap(),
+            1,
+            "sibling authority cannot append to the target transaction"
+        );
+    });
+}
+
+#[test]
+fn space_transaction_commit_refuses_foreign_operation_and_restores_buffer() {
+    use brain_ops::handlers::txn::{BufferedForget, TxnAuthority};
+    use brain_ops::TxnStore;
+    use brain_protocol::envelope::request::ForgetMode;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let store = Arc::new(TxnStore::new());
+        let caller = fixture
+            .first_party_caller(fixture.first)
+            .with_session_id([0xE1; 16]);
+        let transaction_id = [0xE2; 16];
+        owner
+            .clone()
+            .begin_transaction(
+                caller.clone(),
+                brain_protocol::TxnBeginRequest {
+                    txn_id: transaction_id,
+                    timeout_seconds: 30,
+                    act_as: None,
+                },
+                &store,
+            )
+            .await
+            .unwrap();
+        let authority = TxnAuthority::new(
+            fixture.first,
+            fixture.namespace,
+            fixture.first.space(),
+            caller.space_string.clone(),
+            caller.mention_subject(),
+            caller.trust_tier(),
+            caller.connection_id,
+        )
+        .unwrap();
+        store
+            .with_scoped_buffer(transaction_id, &authority, |buffer| {
+                buffer
+                    .push_forget(BufferedForget {
+                        memory_id: fixture.memory(71),
+                        mode: ForgetMode::Soft,
+                        request_id: [0xE3; 16],
+                        request_hash: [0xE4; 32],
+                        created_at_unix_nanos: 100,
+                        space_id: fixture.sibling.space(),
+                    })
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(matches!(
+            owner
+                .clone()
+                .commit_transaction(caller, transaction_id, Arc::clone(&store))
+                .await,
+            Err(OpError::InvalidRequest(_))
+        ));
+        assert!(drain.try_recv().is_err(), "refusal must precede WAL append");
+        assert_eq!(
+            store
+                .with_scoped_buffer(transaction_id, &authority, |buffer| Ok(buffer.ops_count()))
+                .unwrap(),
+            1,
+            "unsupported commit must restore the original transaction buffer"
+        );
+        owner.close().await;
+    });
+}
+
+#[test]
+fn space_transaction_commit_writes_exact_group_and_replays_response() {
+    use brain_ops::handlers::txn::{
+        BufferedEncode, BufferedForget, BufferedLink, BufferedUnlink, TxnAuthority,
+    };
+    use brain_ops::TxnStore;
+    use brain_protocol::envelope::request::ForgetMode;
+    use brain_storage::wal::payload::SpaceTransactionOperationPayload;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let store = Arc::new(TxnStore::new());
+        let caller = fixture
+            .first_party_caller(fixture.first)
+            .with_session_id([0xE5; 16]);
+        let transaction_id = [0xE6; 16];
+        owner
+            .clone()
+            .begin_transaction(
+                caller.clone(),
+                brain_protocol::TxnBeginRequest {
+                    txn_id: transaction_id,
+                    timeout_seconds: 30,
+                    act_as: None,
+                },
+                &store,
+            )
+            .await
+            .unwrap();
+        let subject = MemorySubject::for_scope(
+            fixture.namespace,
+            fixture.first.space(),
+            caller.mention_subject(),
+        )
+        .unwrap();
+        let authority = TxnAuthority::new(
+            fixture.first,
+            fixture.namespace,
+            fixture.first.space(),
+            caller.space_string.clone(),
+            subject.map(MemorySubject::subject),
+            caller.trust_tier(),
+            caller.connection_id,
+        )
+        .unwrap();
+        let make_encode = |slot, request_id, request_hash, created_at_unix_nanos| {
+            let memory_id = fixture.memory(slot);
+            BufferedEncode {
+                memory_id,
+                metadata: MemoryMetadata::new_active(
+                    memory_id,
+                    fixture.namespace,
+                    fixture.first.space(),
+                    SessionId::from(73),
+                    memory_id.slot(),
+                    memory_id.version(),
+                    subject,
+                    caller.trust_tier(),
+                    MemoryKind::Episodic,
+                    [0xE7; 16],
+                    0.5,
+                    u32::try_from(TEXT.len()).unwrap(),
+                    created_at_unix_nanos,
+                ),
+                text: TEXT.into(),
+                vector: VECTOR,
+                edges: Vec::new(),
+                kind: MemoryKind::Episodic,
+                session_id: SessionId::from(73),
+                salience_initial: 0.5,
+                fingerprint: [0xE7; 16],
+                request_id,
+                request_hash,
+                created_at_unix_nanos,
+                occurred_at_unix_nanos: None,
+                space_id: fixture.first.space(),
+                subject,
+                tier: caller.trust_tier(),
+            }
+        };
+        let first_memory = fixture.memory(72);
+        let second_memory = fixture.memory(74);
+        store
+            .admit_scoped_encode(
+                transaction_id,
+                &authority,
+                make_encode(72, [0xE8; 16], [0xE9; 32], 100),
+            )
+            .unwrap();
+        store
+            .admit_scoped_encode(
+                transaction_id,
+                &authority,
+                make_encode(74, [0xEA; 16], [0xEB; 32], 101),
+            )
+            .unwrap();
+        store
+            .with_scoped_buffer(transaction_id, &authority, |buffer| {
+                buffer.push_link(BufferedLink {
+                    source: first_memory,
+                    target: second_memory,
+                    kind: brain_core::EdgeKind::Caused,
+                    weight: 0.7,
+                    request_id: [0xEC; 16],
+                    request_hash: [0xED; 32],
+                    created_at_unix_nanos: 102,
+                    space_id: fixture.first.space(),
+                })?;
+                buffer.push_unlink(BufferedUnlink {
+                    source: second_memory,
+                    target: first_memory,
+                    kind: brain_core::EdgeKind::Supports,
+                    request_id: [0xEE; 16],
+                    request_hash: [0xEF; 32],
+                    created_at_unix_nanos: 103,
+                    space_id: fixture.first.space(),
+                })?;
+                buffer.push_forget(BufferedForget {
+                    memory_id: first_memory,
+                    mode: ForgetMode::Soft,
+                    request_id: [0xF0; 16],
+                    request_hash: [0xF1; 32],
+                    created_at_unix_nanos: 104,
+                    space_id: fixture.first.space(),
+                })?;
+                Ok(())
+            })
+            .unwrap();
+
+        let committing = glommio::spawn_local(owner.clone().commit_transaction(
+            caller.clone(),
+            transaction_id,
+            Arc::clone(&store),
+        ));
+        let message = drain.recv_async().await.unwrap();
+        let [record] = message.records.as_slice() else {
+            panic!("transaction must append one WAL group");
+        };
+        assert_eq!(
+            record.kind,
+            brain_storage::wal::kinds::WalRecordKind::SpaceTransaction
+        );
+        let payload =
+            brain_storage::wal::payload::SpaceTransactionPayload::decode(&record.payload).unwrap();
+        assert_eq!(payload.identity(), fixture.first);
+        assert_eq!(payload.operations().len(), 2);
+        assert_eq!(payload.members().len(), 5);
+        assert!(matches!(
+            payload.members()[0].payload(),
+            SpaceTransactionOperationPayload::Encode(_)
+        ));
+        assert!(matches!(
+            payload.members()[1].payload(),
+            SpaceTransactionOperationPayload::Encode(_)
+        ));
+        assert!(matches!(
+            payload.members()[2].payload(),
+            SpaceTransactionOperationPayload::Link(_)
+        ));
+        assert!(matches!(
+            payload.members()[3].payload(),
+            SpaceTransactionOperationPayload::Unlink(_)
+        ));
+        assert!(matches!(
+            payload.members()[4].payload(),
+            SpaceTransactionOperationPayload::Forget(_)
+        ));
+        assert_eq!(payload.members()[2].created_at_unix_nanos(), 102);
+        assert_eq!(payload.members()[3].created_at_unix_nanos(), 103);
+        assert_eq!(payload.members()[4].created_at_unix_nanos(), 104);
+        deliver(message, &owner, Lsn(1));
+        let committed = committing.await.unwrap();
+        assert_eq!(committed.txn_id, transaction_id);
+        assert_eq!(committed.operations_applied, 5);
+
+        let visible = owner
+            .clone()
+            .inspect(
+                caller.clone(),
+                MemoryInspectRequest {
+                    memory_id: second_memory.raw(),
+                    act_as: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(visible.text, TEXT);
+        assert_eq!(
+            owner
+                .clone()
+                .commit_transaction(caller, transaction_id, store)
+                .await
+                .unwrap(),
+            committed,
+            "repeated commit must replay the cached terminal response"
+        );
+        owner.close().await;
+    });
+}
+
+fn deliver(message: WalAppendMessage, owner: &SpaceOperations, lsn: Lsn) {
+    WalReplyDisposition::for_records(&message.records).complete(
+        &owner.watermark,
+        message.reply,
+        Ok(vec![lsn]),
+    );
+}
+
+fn expect_payload(message: &WalAppendMessage, identity: SpaceIdentity) {
+    let [record] = message.records.as_slice() else {
+        panic!("a native ENCODE must issue one WAL record");
+    };
+    assert_eq!(record.kind, WalRecordKind::SpaceEncode);
+    assert_eq!(record.flags, 0);
+    assert_eq!(record.lsn, Lsn::ZERO);
+    assert_eq!(
+        SpaceEncodePayload::decode(&record.payload)
+            .unwrap()
+            .identity(),
+        identity
+    );
+}
+
+fn content_query(
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request: u8,
+    digest: u8,
+    schema: bool,
+) -> ContentHitQuery {
+    ContentHitQuery::new(ContentHitQueryInput {
+        identity,
+        namespace,
+        request_id: RequestId::from([request; 16]),
+        request_digest: [digest; 32],
+        content_hash: *blake3::hash(TEXT.as_bytes()).as_bytes(),
+        session_id: SessionId::DEFAULT,
+        subject: None,
+        tier: TrustTier::Observed,
+        has_active_schema: schema,
+    })
+    .unwrap()
+}
+
+#[test]
+fn counted_content_hit_uses_true_sibling_generations_without_wal_or_new_keys() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let first = fixture.caller(fixture.first, None);
+        assert_eq!(fixture.first.namespace(), fixture.sibling.namespace());
+        assert!(owner
+            .clone()
+            .content_hit(
+                first.clone(),
+                content_query(fixture.first, fixture.namespace, 40, 41, true)
+            )
+            .await
+            .unwrap()
+            .is_none());
+        let reader = owner.clone();
+        let caller = first.clone();
+        glommio::executor()
+            .spawn_blocking(move || {
+                reader
+                    .with_resident(&caller, |operation, keys, binding| {
+                        assert!(!operation.content_hit_mac_present(None).unwrap());
+                        assert!(keys.replay_payload_key(binding, None).is_err());
+                        Ok(())
+                    })
+                    .unwrap();
+            })
+            .await;
+        assert!(drain.try_recv().is_err());
+        assert_eq!(owner.watermark.load(), 0);
+        for (identity, lsn) in [(fixture.first, 1), (fixture.sibling, 2)] {
+            let caller = fixture.caller(identity, None);
+            let intent = fixture.intent_policy(
+                identity,
+                &caller,
+                1,
+                RequestId::from([lsn as u8; 16]),
+                lsn as u8,
+                true,
+            );
+            let task = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
+            let message = drain.recv_async().await.unwrap();
+            expect_payload(&message, identity);
+            deliver(message, &owner, Lsn(lsn));
+            task.await.unwrap();
+        }
+        let before = owner.watermark.load();
+        let first_receipt = owner
+            .clone()
+            .content_hit(
+                first.clone(),
+                content_query(fixture.first, fixture.namespace, 40, 41, true),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let sibling = fixture.caller(fixture.sibling, None);
+        let second_receipt = owner
+            .clone()
+            .content_hit(
+                sibling.clone(),
+                content_query(fixture.sibling, fixture.namespace, 40, 42, false),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first_receipt.was_deduplicated());
+        assert!(second_receipt.was_deduplicated());
+        assert_eq!(first_receipt.identity(), fixture.first);
+        assert_eq!(second_receipt.identity(), fixture.sibling);
+        assert_eq!(first_receipt.memory_id(), second_receipt.memory_id());
+        assert_eq!(first_receipt.source_lsn(), Lsn(1));
+        assert_eq!(second_receipt.source_lsn(), Lsn(2));
+        assert_eq!(first_receipt.lsn(), Lsn::ZERO);
+        assert_eq!(second_receipt.lsn(), Lsn::ZERO);
+        let changed_actor = fixture.caller(fixture.first, Some(SubjectId::from_bytes([9; 16])));
+        let changed_tier = RequestCaller::from_scope(
+            fixture.first.space(),
+            [7; 16],
+            [0; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        );
+        for caller in [changed_actor, changed_tier] {
+            assert!(matches!(
+                owner
+                    .clone()
+                    .content_hit(
+                        caller,
+                        content_query(fixture.first, fixture.namespace, 40, 41, true),
+                    )
+                    .await,
+                Err(OpError::Unauthorized(_))
+            ));
+        }
+        assert_eq!(
+            owner
+                .clone()
+                .content_hit(
+                    first.clone(),
+                    content_query(fixture.first, fixture.namespace, 40, 41, false)
+                )
+                .await
+                .unwrap(),
+            Some(first_receipt)
+        );
+        assert!(matches!(
+            owner
+                .clone()
+                .content_hit(
+                    first,
+                    content_query(fixture.first, fixture.namespace, 40, 43, false)
+                )
+                .await,
+            Err(OpError::Conflict(_))
+        ));
+        let other_subject = fixture.first_party_caller(fixture.sibling);
+        let mut other_query = content_query(fixture.sibling, fixture.namespace, 44, 45, false);
+        other_query.subject = MemorySubject::for_scope(
+            fixture.namespace,
+            other_subject.space_id,
+            other_subject.mention_subject(),
+        )
+        .unwrap();
+        other_query.tier = other_subject.trust_tier();
+        assert!(owner
+            .clone()
+            .content_hit(other_subject, other_query)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(drain.try_recv().is_err());
+        assert_eq!(owner.watermark.load(), before);
+        owner.close().await;
+        let (reopened, reopen_drain) = fixture.owner();
+        assert_eq!(
+            reopened
+                .clone()
+                .content_hit(
+                    sibling,
+                    content_query(fixture.sibling, fixture.namespace, 40, 42, true)
+                )
+                .await
+                .unwrap(),
+            Some(second_receipt)
+        );
+        assert!(reopen_drain.try_recv().is_err());
+        reopened.close().await;
+    });
+}
+
+#[test]
+fn counted_content_hit_checks_authority_and_faults_uncertain_commit() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let no_write = RequestCaller::from_scope(
+            fixture.first.space(),
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::RECALL,
+        );
+        assert!(matches!(
+            owner
+                .clone()
+                .content_hit(
+                    no_write,
+                    content_query(fixture.first, fixture.namespace, 40, 41, false)
+                )
+                .await,
+            Err(OpError::Unauthorized(_))
+        ));
+        assert!(matches!(owner.owner.lock().state, ResidentState::Empty));
+        let foreign = RequestCaller::from_scope(
+            fixture.first.space(),
+            [7; 16],
+            [8; 16],
+            FOREIGN_NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        );
+        assert!(owner
+            .clone()
+            .content_hit(
+                foreign,
+                content_query(fixture.first, fixture.namespace, 40, 41, false)
+            )
+            .await
+            .is_err());
+        let caller = fixture.caller(fixture.first, None);
+        assert!(owner
+            .clone()
+            .content_hit(
+                caller.clone(),
+                content_query(fixture.first, fixture.namespace, 40, 41, false)
+            )
+            .await
+            .unwrap()
+            .is_none());
+        let stale = SpaceIdentity::new(
+            fixture.first.namespace(),
+            fixture.first.space(),
+            uuid::Uuid::from_bytes([99; 16]),
+        )
+        .unwrap();
+        assert!(matches!(
+            owner
+                .clone()
+                .content_hit(
+                    caller.clone(),
+                    content_query(stale, fixture.namespace, 42, 43, false)
+                )
+                .await,
+            Err(OpError::Unauthorized(_))
+        ));
+        let faulted = owner.clone();
+        glommio::executor()
+            .spawn_blocking(move || {
+                let mut state = faulted.owner.lock();
+                let uncertain = brain_metadata::SpaceEncodeReceiptError::Commit(
+                    redb::CommitError::Storage(redb::StorageError::Io(std::io::Error::other(
+                        "fixture uncertain content binding commit",
+                    ))),
+                );
+                let result = Err(
+                    brain_planner::executor::ResidentSpaceRecordsError::EncodeReceipt(uncertain),
+                );
+                assert!(matches!(
+                    faulted.finish_content_hit(&mut state, RequestId::from([40; 16]), result),
+                    Err(OpError::PermanentFault(_))
+                ));
+            })
+            .await;
+        assert!(matches!(
+            owner
+                .clone()
+                .content_hit(
+                    caller,
+                    content_query(fixture.first, fixture.namespace, 40, 41, false)
+                )
+                .await,
+            Err(OpError::PermanentFault(_))
+        ));
+        assert!(drain.try_recv().is_err());
+        assert_eq!(owner.watermark.load(), 0);
+        owner.close().await;
+    });
+}
+
+#[derive(Default)]
+struct NativeFixtureEmbedder {
+    calls: std::sync::atomic::AtomicUsize,
+    race_started: std::sync::atomic::AtomicBool,
+    embedding_paused: tokio::sync::Notify,
+    resume_embedding: tokio::sync::Notify,
+}
+
+const RACE_TEXT: &str = "Both dispatches miss preflight for this new content.";
+
+impl brain_embed::Dispatcher for NativeFixtureEmbedder {
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        use std::sync::atomic::Ordering;
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            if text == "fixture provider refusal" {
+                return Err(brain_embed::EmbedError::ProviderAuth {
+                    provider: "fixture",
+                });
+            }
+            if text == RACE_TEXT && !self.race_started.swap(true, Ordering::Relaxed) {
+                self.embedding_paused.notify_one();
+                self.resume_embedding.notified().await;
+            }
+            Ok(VECTOR)
+        })
+    }
+
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut vectors = Vec::with_capacity(texts.len());
+            for text in texts {
+                vectors.push(self.embed(text).await?);
+            }
+            Ok(vectors)
+        })
+    }
+
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+
+    fn fingerprint(&self) -> [u8; 16] {
+        [0x62; 16]
+    }
+
+    fn max_concurrent_passes(&self) -> usize {
+        2
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wal() {
+    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use brain_embed::Dispatcher;
+    use brain_ops::DispatchOutcome;
+    use brain_protocol::{RequestBody, ResponseBody, StageKind};
+    use redb::{ReadableDatabase, ReadableTableMetadata};
+    use std::sync::atomic::Ordering;
+
+    let fixture = Fixture::new();
+    let caller = fixture.caller(fixture.first, None);
+    let sibling_caller = fixture.caller(fixture.sibling, None);
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        namespace,
+        paths,
+        first,
+        sibling,
+        ..
+    } = fixture;
+    let control = stores.get(namespace).unwrap();
+    let document =
+        format!("namespace {NAMESPACE}\ndefine entity_type LogbookEntry {{ attributes {{}} }}\n");
+    let schema = brain_protocol::schema::parse_schema(&document).unwrap();
+    let schema = brain_protocol::schema::validate(&schema).unwrap();
+    let txn = control.write_txn().unwrap();
+    brain_metadata::schema::store::schema_upload(&txn, &schema, [0; 16], 1).unwrap();
+    txn.commit().unwrap();
+    drop(control);
+    drop(stores);
+
+    let embedder = Arc::new(NativeFixtureEmbedder::default());
+    let mut config = ShardSpawnConfig::new(root.path(), embedder.clone())
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys))
+        .with_fixture_extractor_drain_disabled();
+    config.rerank.enabled = false;
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let embeds_at_boot = embedder.calls.load(Ordering::Relaxed);
+    let request = EncodeRequest {
+        text: TEXT.into(),
+        session_id: 9,
+        request_id: [40; 16],
+        txn_id: None,
+        occurred_at_unix_nanos: Some(81),
+        act_as: None,
+        wait: WaitMode::Ack,
+        allow_duplicates: false,
+    };
+    let dispatch = |request: EncodeRequest, caller: RequestCaller| {
+        let handle = handle.clone();
+        async move {
+            handle
+                .dispatch_op(RequestBody::Encode(request), caller, tracing::Span::none())
+                .await
+        }
+    };
+    let mut forbidden = caller.clone();
+    forbidden.namespace = FOREIGN_NAMESPACE.into();
+    assert!(dispatch(request.clone(), forbidden).await.is_err());
+    let mut txn = request.clone();
+    txn.txn_id = Some([11; 16]);
+    assert!(matches!(
+        dispatch(txn, caller.clone()).await,
+        Err(DispatchError::Op(OpError::InvalidRequest(_)))
+    ));
+    let mut derived = request.clone();
+    derived.wait = WaitMode::Derived;
+    assert!(matches!(
+        dispatch(derived, caller.clone()).await,
+        Err(DispatchError::Op(OpError::InvalidRequest(_)))
+    ));
+    assert_eq!(embedder.calls.load(Ordering::Relaxed), embeds_at_boot);
+
+    let mut failed = request.clone();
+    failed.request_id = [41; 16];
+    failed.text = "fixture provider refusal".into();
+    let refusal = dispatch(failed, caller.clone()).await;
+    assert!(
+        matches!(
+            refusal,
+            Err(DispatchError::Op(OpError::ExecError(
+                brain_planner::ExecError::EmbedFailed(brain_embed::EmbedError::BatchFailed(ref detail))
+            ))) if detail.contains("embedding provider fixture rejected the credential")
+        ),
+        "{refusal:?}"
+    );
+
+    let DispatchOutcome::Single(ResponseBody::Encode(inserted)) =
+        dispatch(request.clone(), caller.clone()).await.unwrap()
+    else {
+        panic!("expected exact ENCODE acknowledgment");
+    };
+    assert!(inserted.lsn > 0);
+    assert_eq!(inserted.space_id, <[u8; 16]>::from(first.space()));
+    assert_eq!(inserted.session_id, request.session_id);
+    assert_eq!(inserted.embedding_model_fp, embedder.fingerprint());
+    assert!(inserted.has_active_schema);
+    assert_eq!(
+        inserted.pending_stages,
+        [StageKind::Extractor, StageKind::Hype]
+    );
+    assert!(!inserted.was_deduplicated);
+    assert!(inserted.trace.is_none());
+    let DispatchOutcome::Single(ResponseBody::Encode(repeated)) =
+        dispatch(request.clone(), caller.clone()).await.unwrap()
+    else {
+        panic!("expected original ENCODE acknowledgment");
+    };
+    assert_eq!(repeated, inserted);
+    let mut conflict = request.clone();
+    conflict.occurred_at_unix_nanos = Some(82);
+    assert!(matches!(
+        dispatch(conflict, caller.clone()).await,
+        Err(DispatchError::Op(OpError::Conflict(_)))
+    ));
+    let mut duplicate = request.clone();
+    duplicate.request_id = [42; 16];
+    let DispatchOutcome::Single(ResponseBody::Encode(hit)) =
+        dispatch(duplicate, caller.clone()).await.unwrap()
+    else {
+        panic!("expected content-hit acknowledgment");
+    };
+    assert_eq!(hit.memory_id, inserted.memory_id);
+    assert!(hit.was_deduplicated);
+    assert_eq!(hit.lsn, 0);
+    assert!(hit.pending_stages.is_empty());
+    assert!(hit.has_active_schema);
+    assert_eq!(embedder.calls.load(Ordering::Relaxed), embeds_at_boot + 2);
+
+    let mut slow_request = request.clone();
+    slow_request.text = RACE_TEXT.into();
+    slow_request.request_id = [43; 16];
+    let mut fast_request = slow_request.clone();
+    fast_request.request_id = [44; 16];
+    let slower = dispatch(slow_request, caller.clone());
+    let faster = async {
+        embedder.embedding_paused.notified().await;
+        let result = dispatch(fast_request, caller.clone()).await;
+        embedder.resume_embedding.notify_one();
+        result
+    };
+    let outcomes = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(slower, faster)
+    })
+    .await;
+    if outcomes.is_err() {
+        embedder.resume_embedding.notify_one();
+    }
+    let (slower, faster) = outcomes.expect("both ENCODE requests must settle");
+    let DispatchOutcome::Single(ResponseBody::Encode(race_hit)) = slower.unwrap() else {
+        panic!("expected acknowledgment for the paused request");
+    };
+    let DispatchOutcome::Single(ResponseBody::Encode(race_insert)) = faster.unwrap() else {
+        panic!("expected acknowledgment for the concurrent insert");
+    };
+    assert!(race_insert.lsn > inserted.lsn);
+    assert!(!race_insert.was_deduplicated);
+    assert_eq!(race_hit.lsn, 0);
+    assert!(race_hit.was_deduplicated);
+    assert_eq!(race_hit.memory_id, race_insert.memory_id);
+    assert_eq!(embedder.calls.load(Ordering::Relaxed), embeds_at_boot + 4);
+
+    let inspect = RequestBody::MemoryInspect(MemoryInspectRequest {
+        memory_id: inserted.memory_id,
+        act_as: None,
+    });
+    let DispatchOutcome::Single(ResponseBody::MemoryInspect(visible)) = handle
+        .dispatch_op(inspect.clone(), caller, tracing::Span::none())
+        .await
+        .unwrap()
+    else {
+        panic!("expected exact memory read");
+    };
+    assert_eq!(visible.text, TEXT);
+    assert!(matches!(
+        handle
+            .dispatch_op(inspect, sibling_caller, tracing::Span::none())
+            .await,
+        Err(DispatchError::Op(OpError::NotFound { what: "memory", .. }))
+    ));
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let shard_root = root.path().join("0");
+    for (identity, count) in [(first, 2), (sibling, 0)] {
+        let records = SpaceGenerationPaths::new(&shard_root, &paths, identity).unwrap();
+        let db = redb::Database::open(records.records()).unwrap();
+        let txn = db.begin_read().unwrap();
+        assert_eq!(
+            txn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                .unwrap()
+                .len()
+                .unwrap(),
+            count
+        );
+        for (request_id, expected) in [
+            ([40; 16], Some((inserted.lsn, inserted.memory_id))),
+            ([42; 16], Some((0, inserted.memory_id))),
+            ([41; 16], None),
+            ([43; 16], Some((0, race_insert.memory_id))),
+            ([44; 16], Some((race_insert.lsn, race_insert.memory_id))),
+        ] {
+            let receipt = brain_metadata::read_space_encode_receipt(
+                &txn,
+                identity,
+                namespace,
+                RequestId::from(request_id),
+            )
+            .unwrap();
+            if let Some((expected_lsn, expected_memory)) = expected.filter(|_| identity == first) {
+                let receipt = receipt.unwrap();
+                assert_eq!(receipt.lsn().raw(), expected_lsn);
+                assert_eq!(receipt.memory_id().raw(), expected_memory);
+                assert!(receipt.has_active_schema());
+            } else {
+                assert!(receipt.is_none());
+            }
+        }
+    }
+    let control = MetadataDb::open(paths.metadata_db()).unwrap();
+    let txn = control.read_txn().unwrap();
+    assert_eq!(
+        txn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+            .unwrap()
+            .len()
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn effective_memory_subject_commits_knowledge_writes_with_only_a_space_key() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let first = fixture.first_party_caller(fixture.knowledge);
+        let delegated = fixture.caller(fixture.knowledge, Some(SubjectId::from_bytes([9; 16])));
+        let callers = [(1, first), (2, delegated)];
+        for (slot, caller) in &callers {
+            let request = RequestId::from([*slot as u8; 16]);
+            let intent = fixture.intent(fixture.knowledge, caller, *slot, request, 15);
+            let task = glommio::spawn_local(owner.clone().persist_encode(caller.clone(), intent));
+            let message = drain.recv_async().await.unwrap();
+            expect_payload(&message, fixture.knowledge);
+            let payload = SpaceEncodePayload::decode(&message.records[0].payload).unwrap();
+            let body = payload
+                .body_for(fixture.knowledge, fixture.namespace)
+                .unwrap();
+            assert_eq!(body.subject, None);
+            assert_eq!(body.tier, caller.trust_tier() as u8);
+            deliver(message, &owner, Lsn(*slot));
+            assert_eq!(task.await.unwrap().memory_id(), fixture.memory(*slot));
+        }
+        owner.close().await;
+
+        let (reopened, _) = fixture.owner();
+        let reader = reopened.clone();
+        let candidates = callers.map(|(slot, caller)| {
+            (
+                fixture.memory(slot),
+                caller.mention_subject().unwrap(),
+                caller.trust_tier(),
+            )
+        });
+        let reader_scope = fixture.first_party_caller(fixture.knowledge);
+        glommio::executor()
+            .spawn_blocking(move || {
+                reader
+                    .with_resident(&reader_scope, |operation, keys, binding| {
+                        let payload_key = keys.replay_payload_key(binding, None).unwrap();
+                        for (id, actor, tier) in candidates {
+                            assert!(keys.replay_payload_key(binding, Some(actor)).is_err());
+                            let (row, text, vector) = operation
+                                .memory_content_get(id, &payload_key)
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(row.subject(), None);
+                            assert_eq!(row.tier().unwrap(), tier);
+                            assert_eq!(text.as_deref(), Some(TEXT));
+                            assert_eq!(vector, Some(VECTOR));
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            })
+            .await;
+        reopened.close().await;
+    });
+}
+
+#[test]
+fn effective_memory_subject_refuses_registered_foreign_namespace_before_keys_or_wal() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let valid = fixture.first_party_caller(fixture.knowledge);
+        let caller = valid.clone();
+        let reader = owner.clone();
+        glommio::executor()
+            .spawn_blocking(move || reader.with_resident(&caller, |_, _, _| Ok(())))
+            .await
+            .unwrap();
+        let request = RequestId::from([1; 16]);
+        let intent = fixture.intent(fixture.knowledge, &valid, 1, request, 15);
+        let foreign = RequestCaller::from_scope(
+            fixture.knowledge.space(),
+            [7; 16],
+            [8; 16],
+            FOREIGN_NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        );
+        assert!(matches!(
+            owner.clone().persist_encode(foreign, intent).await,
+            Err(OpError::Unauthorized(detail)) if detail.contains("authenticated namespace")
+        ));
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        {
+            let admission = owner.owner.lock();
+            let ResidentState::Ready(ready) = &admission.state else {
+                panic!("foreign caller must leave the cached owner ready");
+            };
+            assert_eq!(ready.resident.identity(), fixture.knowledge);
+        }
+        let reader = owner.clone();
+        glommio::executor()
+            .spawn_blocking(move || {
+                let foreign_path = fixture
+                    .stores
+                    .catalog()
+                    .lookup(fixture.foreign_namespace)
+                    .unwrap();
+                assert!(!foreign_path.metadata_db().exists());
+                reader
+                    .with_resident(&valid, |operation, keys, binding| {
+                        assert!(keys.replay_payload_key(binding, None).is_err());
+                        assert!(operation.encode_receipt(request).unwrap().is_none());
+                        Ok(())
+                    })
+                    .unwrap();
+            })
+            .await;
+        owner.close().await;
+    });
+}
+
+#[test]
+fn shared_resident_admission_commits_both_payload_keys_and_reopens_receipts() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let subject = SubjectId::from_bytes([9; 16]);
+        for (slot, subject) in [(1, None), (2, Some(subject))] {
+            let caller = fixture.caller(fixture.first, subject);
+            let request = RequestId::from([slot as u8; 16]);
+            let intent = fixture.intent(fixture.first, &caller, slot, request, 11);
+            let write = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
+            let message = drain.recv_async().await.unwrap();
+            expect_payload(&message, fixture.first);
+            let lsn = Lsn(slot);
+            deliver(message, &owner, lsn);
+            let receipt = write.await.unwrap();
+            assert_eq!(receipt.lsn(), lsn);
+            assert_eq!(receipt.request_id(), request);
+            assert_eq!(receipt.memory_id(), fixture.memory(slot));
+            assert_eq!(receipt.operation_time_unix_nanos(), 100);
+            assert_eq!(owner.watermark.load(), lsn.raw());
+        }
+        owner.close().await;
+
+        // A fresh owner can read the exact keys and data using existing-only custody.
+        let (reopened, drain) = fixture.owner();
+        for (slot, subject) in [(1, None), (2, Some(subject))] {
+            let caller = fixture.caller(fixture.first, subject);
+            let request = RequestId::from([slot as u8; 16]);
+            let reader = reopened.clone();
+            let scope_caller = caller.clone();
+            let memory = fixture.memory(slot);
+            glommio::executor()
+                .spawn_blocking(move || {
+                    reader
+                        .with_resident(&scope_caller, |operation, source, binding| {
+                            let keys = source.replay_payload_key(binding, subject).unwrap();
+                            let (row, text, vector) = operation
+                                .memory_content_get(memory, &keys)
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(row.encoded_at_lsn, slot);
+                            assert_eq!(row.subject(), subject);
+                            assert_eq!(text.as_deref(), Some(TEXT));
+                            assert_eq!(vector, Some(VECTOR));
+                            Ok(())
+                        })
+                        .unwrap();
+                })
+                .await;
+            let repeat = fixture.intent(fixture.first, &caller, slot, request, 11);
+            let receipt = reopened
+                .clone()
+                .persist_encode(caller.clone(), repeat)
+                .await
+                .unwrap();
+            assert_eq!(receipt.lsn(), Lsn(slot));
+            let conflict = fixture.intent(fixture.first, &caller, slot, request, 12);
+            assert!(matches!(
+                reopened.clone().persist_encode(caller, conflict).await,
+                Err(OpError::Conflict(_)),
+            ));
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        }
+        reopened.close().await;
+    });
+}
+
+#[test]
+fn shared_resident_admission_refuses_wrong_scope_and_actor_before_wal() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let caller = fixture.caller(fixture.first, None);
+        let subject = fixture.caller(fixture.first, Some(SubjectId::from_bytes([9; 16])));
+        let wrong_tier = RequestCaller::from_scope(
+            fixture.first.space(),
+            [7; 16],
+            [0; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        );
+        let older = SpaceIdentity::new(
+            fixture.first.namespace(),
+            fixture.first.space(),
+            uuid::Uuid::from_bytes([51; 16]),
+        )
+        .unwrap();
+        let request = RequestId::from([1; 16]);
+        for (identity, source, authority) in [
+            (older, &caller, &caller),
+            (fixture.first, &caller, &subject),
+            (fixture.first, &caller, &wrong_tier),
+        ] {
+            assert!(matches!(
+                owner
+                    .clone()
+                    .persist_encode(
+                        authority.clone(),
+                        fixture.intent(identity, source, 1, request, 11),
+                    )
+                    .await,
+                Err(OpError::Unauthorized(_))
+            ));
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        }
+        let probe = owner.clone();
+        glommio::executor()
+            .spawn_blocking(move || {
+                probe
+                    .with_resident(&caller, |operation, keys, binding| {
+                        assert!(operation.encode_receipt(request).unwrap().is_none());
+                        assert!(keys.replay_payload_key(binding, None).is_err());
+                        assert!(keys
+                            .replay_payload_key(binding, subject.mention_subject())
+                            .is_err());
+                        Ok(())
+                    })
+                    .unwrap();
+            })
+            .await;
+        owner.close().await;
+    });
+}
+
+#[test]
+fn shared_resident_admission_pending_blocks_sibling_and_survives_observer_drop() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let caller = fixture.caller(fixture.first, None);
+        let sibling = fixture.caller(fixture.sibling, None);
+        let request = RequestId::from([1; 16]);
+        let intent = fixture.intent(fixture.first, &caller, 1, request, 11);
+        let (permit_tx, permit_rx) = dispatch_permit_channel(1);
+        let (reply, observer) = flume::bounded(1);
+        let worker = owner.clone();
+        admit_and_spawn(permit_rx.clone(), permit_tx, move || async move {
+            let result = worker.persist_encode(caller, intent).await;
+            let _ = reply.send(result);
+        })
+        .await;
+
+        let message = drain.recv_async().await.unwrap();
+        expect_payload(&message, fixture.first);
+        drop(observer);
+        assert!(matches!(
+            permit_rx.try_recv(),
+            Err(flume::TryRecvError::Empty)
+        ));
+        let contender = fixture.intent(fixture.sibling, &sibling, 2, request, 12);
+        assert!(matches!(
+            owner.clone().persist_encode(sibling, contender).await,
+            Err(OpError::Overloaded(_))
+        ));
+        let stale_owner = owner.clone();
+        glommio::executor()
+            .spawn_blocking(move || {
+                let stale = {
+                    let state = stale_owner.owner.lock();
+                    let ResidentState::Pending(pending) = &state.state else {
+                        panic!("generation must stay pending until WAL completion");
+                    };
+                    let mut impostor = pending.admission;
+                    impostor.sequence += 1;
+                    EncodeTicket(impostor)
+                };
+                assert!(matches!(
+                    stale_owner.finish_encode(stale, Ok(Lsn(99))),
+                    Err(OpError::Internal(_))
+                ));
+            })
+            .await;
+
+        deliver(message, &owner, Lsn(1));
+        permit_rx.recv_async().await.unwrap();
+        assert_eq!(owner.watermark.load(), 1);
+        let caller = fixture.caller(fixture.first, None);
+        let repeat = fixture.intent(fixture.first, &caller, 1, request, 11);
+        let receipt = owner.clone().persist_encode(caller, repeat).await.unwrap();
+        assert_eq!(receipt.memory_id(), fixture.memory(1));
+        assert_eq!(receipt.lsn(), Lsn(1));
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        owner.close().await;
+    });
+}
+
+#[test]
+fn shared_resident_admission_commit_failure_retains_checkpoint_gap_and_owner() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let caller = fixture.caller(fixture.first, None);
+        let request = RequestId::from([1; 16]);
+        let intent = fixture.intent(fixture.first, &caller, 1, request, 11);
+        let write = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
+        let message = drain.recv_async().await.unwrap();
+        expect_payload(&message, fixture.first);
+        let paths = fixture.frame_paths(fixture.first);
+        let vectors = paths.vectors();
+        let moved = paths.root().join("detached-vectors");
+        glommio::executor()
+            .spawn_blocking(move || {
+                std::fs::rename(&vectors, moved).unwrap();
+                std::fs::create_dir(vectors).unwrap();
+            })
+            .await;
+        deliver(message, &owner, Lsn(1));
+        assert!(matches!(write.await, Err(OpError::PermanentFault(_))));
+
+        // The drain has reserved the unresolved exact LSN. A later successful
+        // range can complete without advancing a checkpoint through it.
+        owner.watermark.reserve(2, 2);
+        owner.watermark.commit(2, 2);
+        assert_eq!(owner.watermark.load(), 0);
+        {
+            let state = owner.owner.lock();
+            let ResidentState::Faulted(faulted) = &state.state else {
+                panic!("accepted failed record must retain its exact owner");
+            };
+            assert_eq!(faulted.request_id, request);
+            assert_eq!(faulted.ready.resident.identity(), fixture.first);
+            assert_eq!(faulted.lsn, Some(Lsn(1)));
+        }
+        let sibling = fixture.caller(fixture.sibling, None);
+        let contender = fixture.intent(fixture.sibling, &sibling, 2, request, 12);
+        assert!(matches!(
+            owner.clone().persist_encode(sibling, contender).await,
+            Err(OpError::PermanentFault(_))
+        ));
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        owner.clone().close().await;
+        assert_eq!(owner.watermark.load(), 0);
+    });
+}
+
+#[test]
+fn shared_resident_admission_ambiguous_append_faults_without_claiming_a_commit() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let caller = fixture.caller(fixture.first, None);
+        let request = RequestId::from([1; 16]);
+        let intent = fixture.intent(fixture.first, &caller, 1, request, 11);
+        let write = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
+        let message = drain.recv_async().await.unwrap();
+        expect_payload(&message, fixture.first);
+        // Losing the reply yields no trustworthy LSN at the submitting owner.
+        drop(message.reply);
+        assert!(matches!(write.await, Err(OpError::PermanentFault(_))));
+        {
+            let state = owner.owner.lock();
+            let ResidentState::Faulted(faulted) = &state.state else {
+                panic!("lost append result must fault the exact resident");
+            };
+            assert_eq!(faulted.request_id, request);
+            assert_eq!(faulted.lsn, None);
+        }
+        assert_eq!(owner.watermark.load(), 0);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn shared_resident_admission_canceled_pending_future_keeps_replay_obligation() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let caller = fixture.caller(fixture.first, None);
+        let request = RequestId::from([1; 16]);
+        let intent = fixture.intent(fixture.first, &caller, 1, request, 11);
+        let task = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
+        let message = drain.recv_async().await.unwrap();
+        expect_payload(&message, fixture.first);
+        assert!(task.cancel().await.is_none());
+        deliver(message, &owner, Lsn(1));
+
+        owner.watermark.reserve(2, 2);
+        owner.watermark.commit(2, 2);
+        assert_eq!(owner.watermark.load(), 0);
+        let probe = owner.clone();
+        let expected = fixture.first;
+        glommio::executor()
+            .spawn_blocking(move || {
+                let state = probe.owner.lock();
+                let ResidentState::Pending(pending) = &state.state else {
+                    panic!("cancellation must retain the admitted owner and use");
+                };
+                assert_eq!(pending.operation.identity(), expected);
+                assert!(pending.operation.encode_receipt(request).unwrap().is_none());
+            })
+            .await;
+        owner.clone().close().await;
+        assert_eq!(owner.watermark.load(), 0);
+    });
+}

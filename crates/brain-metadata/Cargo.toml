@@ -36,6 +36,7 @@ parking_lot.workspace = true
 # composed vs decomposed spellings of the same name ("São Paulo") share one
 # canonical key instead of splitting into duplicate entities.
 unicode-normalization = { workspace = true }
+uuid.workspace = true
 
 [dev-dependencies]
 # The page-cache test reads redb's eviction counters to prove the size this
@@ -46,8 +47,6 @@ redb = { workspace = true, features = ["cache_metrics"] }
 criterion.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
-# Used by fingerprint dedup tests to fabricate SpaceIds.
-uuid.workspace = true
 # Hosts the async WAL writer in integration tests.
 glommio.workspace = true
 # block_on for tiered supersession decider tests (judge is async).

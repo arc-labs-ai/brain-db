@@ -37,6 +37,7 @@
 //! - Backfilling existing memories. Migration is for the timeline
 //!   index itself; this worker only writes from live enqueues.
 
+use redb::ReadableTable;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -629,7 +630,8 @@ fn lookup_predecessor_in_store(
             Ok(t) => t,
             Err(_) => return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev),
         };
-        match memories_t.get(&new_memory_id.to_be_bytes()) {
+        let row = memories_t.get(&new_memory_id.to_be_bytes());
+        match row {
             Ok(Some(g)) => g.value().namespace_id,
             _ => brain_core::NamespaceId::SYSTEM.raw(),
         }
@@ -646,7 +648,7 @@ fn lookup_predecessor_in_store(
 
     let lower_slice = lower.as_slice();
     let upper_slice = upper_24.as_slice();
-    let iter = match timeline_t.range::<&[u8]>(lower_slice..upper_slice) {
+    let iter = match timeline_t.range(lower_slice..upper_slice) {
         Ok(it) => it,
         Err(_) => return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev),
     };

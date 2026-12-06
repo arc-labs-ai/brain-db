@@ -51,8 +51,8 @@
 //! 4. Maintains a TXN buffer: records between
 //!    `TXN_BEGIN` and the matching `TXN_COMMIT` are queued; `COMMIT`
 //!    flushes them; `ABORT` or end-of-WAL with no commit discards them.
-//! 5. For each applied record, writes the slot's METADATA to the arena — no
-//!    payload, see below — and calls `sink.apply`.
+//! 5. Resolves each applied record's destination, writes the slot's METADATA
+//!    to the arena, and calls `sink.apply`.
 //! 6. Rebuilds the slot allocator from the post-replay arena.
 //!
 //! ## The arena holds no payload
@@ -154,6 +154,29 @@ pub trait RecoverySinks {
     /// its `durable_lsn` is the writer's redb-committed watermark across every
     /// store, so a record at or below it is committed wherever it belongs.
     fn durable_lsn(&self) -> u64;
+
+    /// Commit a standalone space ENCODE through its exact generation owner.
+    fn apply_space_encode(
+        &self,
+        _lsn: crate::wal::record::Lsn,
+        _record: &crate::wal::payload::SpaceEncodePayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "exact space recovery owner is unavailable".into(),
+        ))
+    }
+
+    /// Commit one atomic exact-generation transaction frame. Generic
+    /// namespace sinks must never receive this payload.
+    fn apply_space_transaction(
+        &self,
+        _lsn: crate::wal::record::Lsn,
+        _record: &crate::wal::payload::SpaceTransactionPayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "exact space transaction recovery owner is unavailable".into(),
+        ))
+    }
 
     /// The store that owns `namespace`'s rows — the one a tenant read of that
     /// namespace resolves through.
@@ -472,6 +495,38 @@ pub enum RecoveryError {
     #[error("WAL read error: {0}")]
     WalRead(#[from] WalReadError),
 
+    #[error("space ENCODE at LSN {lsn} has an invalid WAL envelope")]
+    InvalidSpaceEncodeEnvelope { lsn: u64 },
+
+    #[error("space ENCODE decode error at LSN {lsn}: {source}")]
+    SpaceEncodeDecode {
+        lsn: u64,
+        #[source]
+        source: crate::wal::payload::SpaceEncodePayloadError,
+    },
+
+    #[error("space transaction at LSN {lsn} has an invalid WAL envelope")]
+    InvalidSpaceTransactionEnvelope { lsn: u64 },
+
+    #[error("space transaction decode error at LSN {lsn}: {source}")]
+    SpaceTransactionDecode {
+        lsn: u64,
+        #[source]
+        source: crate::wal::payload::SpaceTransactionPayloadError,
+    },
+
+    #[error("WAL starts at LSN {found}, past the first unresolved LSN {expected}")]
+    MissingReplayPrefix { expected: u64, found: u64 },
+
+    #[error("no WAL segments exist for the shard checkpoint at LSN {durable_lsn}")]
+    MissingWalAfterCheckpoint { durable_lsn: u64 },
+
+    #[error("WAL resolves through LSN {found}, below the durable checkpoint {durable_lsn}")]
+    MissingReplayTail { found: u64, durable_lsn: u64 },
+
+    #[error("checkpoint at LSN {lsn} claims an unresolved prefix through {durable_lsn}")]
+    InvalidCheckpointPrefix { lsn: u64, durable_lsn: u64 },
+
     #[error("payload decode error at LSN {lsn}: {source}")]
     PayloadDecodeError {
         lsn: u64,
@@ -610,6 +665,18 @@ pub fn recover(
 ) -> Result<(RecoveryReport, SlotAllocator), RecoveryError> {
     let durable_lsn = sinks.durable_lsn();
     let mut reader = WalReader::open(wal_dir, shard_uuid)?;
+    if reader.segments().is_empty() && durable_lsn != 0 {
+        return Err(RecoveryError::MissingWalAfterCheckpoint { durable_lsn });
+    }
+    if let Some(first) = reader.segments().first() {
+        let expected = durable_lsn.saturating_add(1);
+        if first.starting_lsn > expected {
+            return Err(RecoveryError::MissingReplayPrefix {
+                expected,
+                found: first.starting_lsn,
+            });
+        }
+    }
 
     let mut records_replayed: u64 = 0;
     let mut records_skipped: u64 = 0;
@@ -621,9 +688,11 @@ pub fn recover(
     // committed and applied. Advances only at a clean boundary — never
     // while a transaction is open — so a dangling `TxnBegin` (+ members)
     // at the end of the WAL leaves the tail pointing *before* the begin.
-    // `last_good_lsn` seeds at `durable_lsn` so an all-skipped or empty WAL
-    // resumes at `durable_lsn + 1`.
-    let mut last_good_lsn: u64 = durable_lsn;
+    // An empty retained segment resumes at its header's starting LSN.
+    let mut last_good_lsn = reader
+        .segments()
+        .first()
+        .map_or(0, |segment| segment.starting_lsn.saturating_sub(1));
     let mut good_tail_offset: Option<usize> = None;
     let mut good_tail_segment_seq: Option<u64> = None;
 
@@ -704,6 +773,56 @@ pub fn recover(
             continue;
         }
 
+        if record.kind == crate::wal::kinds::WalRecordKind::SpaceEncode {
+            use crate::wal::payload::SpaceEncodePayload;
+
+            if active_txn.is_some() || record.flags != 0 {
+                return Err(RecoveryError::InvalidSpaceEncodeEnvelope { lsn });
+            }
+            let payload = SpaceEncodePayload::decode(&record.payload)
+                .map_err(|source| RecoveryError::SpaceEncodeDecode { lsn, source })?;
+            if payload.space_id_lo64() != record.space_id_lo64 {
+                return Err(RecoveryError::InvalidSpaceEncodeEnvelope { lsn });
+            }
+            sinks
+                .apply_space_encode(record.lsn, &payload)
+                .map_err(|source| RecoveryError::SinkError { lsn, source })?;
+            records_replayed += 1;
+            advance_tail(
+                &reader,
+                lsn,
+                &mut last_good_lsn,
+                &mut good_tail_offset,
+                &mut good_tail_segment_seq,
+            );
+            continue;
+        }
+
+        if record.kind == crate::wal::kinds::WalRecordKind::SpaceTransaction {
+            use crate::wal::payload::SpaceTransactionPayload;
+
+            if active_txn.is_some() || record.flags != 0 {
+                return Err(RecoveryError::InvalidSpaceTransactionEnvelope { lsn });
+            }
+            let payload = SpaceTransactionPayload::decode(&record.payload)
+                .map_err(|source| RecoveryError::SpaceTransactionDecode { lsn, source })?;
+            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64 {
+                return Err(RecoveryError::InvalidSpaceTransactionEnvelope { lsn });
+            }
+            sinks
+                .apply_space_transaction(record.lsn, &payload)
+                .map_err(|source| RecoveryError::SinkError { lsn, source })?;
+            records_replayed += 1;
+            advance_tail(
+                &reader,
+                lsn,
+                &mut last_good_lsn,
+                &mut good_tail_offset,
+                &mut good_tail_segment_seq,
+            );
+            continue;
+        }
+
         // Subscribe-replay change-feed events ride the WAL under the same
         // record kinds as the durable write records, distinguished only by
         // this flag. They are not state mutations — the durable record
@@ -728,6 +847,14 @@ pub fn recover(
         let payload = record
             .typed_payload()
             .map_err(|source| RecoveryError::PayloadDecodeError { lsn, source })?;
+        if let WalPayload::CheckpointEnd(checkpoint) = &payload {
+            if active_txn.is_some() || checkpoint.durable_lsn >= lsn {
+                return Err(RecoveryError::InvalidCheckpointPrefix {
+                    lsn,
+                    durable_lsn: checkpoint.durable_lsn,
+                });
+            }
+        }
 
         if let Some(current_txn) = active_txn {
             // Inside a transaction.
@@ -838,6 +965,12 @@ pub fn recover(
             offset: WAL_SEGMENT_HEADER_LEN as u64,
         }),
     };
+    if last_good_lsn < durable_lsn {
+        return Err(RecoveryError::MissingReplayTail {
+            found: last_good_lsn,
+            durable_lsn,
+        });
+    }
     let next_lsn = last_good_lsn + 1;
     let hole_discard = hole_discard.map(
         |(
@@ -907,11 +1040,10 @@ fn apply(
     record: &WalRecord,
     payload: &WalPayload,
 ) -> Result<(), RecoveryError> {
-    apply_to_arena(arena, record, payload)?;
     let lsn = record.lsn.raw();
-    // The store is chosen before the apply, and a record that names no store
-    // this shard owns stops the boot here rather than landing anywhere.
+    // A record can change the arena only after its destination is acquired.
     let sink = resolve_sink(sinks, lsn, payload)?;
+    apply_to_arena(arena, record, payload)?;
     sink.apply(lsn, record.timestamp_ns, payload)
         .map_err(|source| RecoveryError::SinkError { lsn, source })?;
     Ok(())
@@ -1262,13 +1394,31 @@ mod tests {
     struct Sinks {
         inner: RoutedInMemorySinks,
         tenant: Arc<InMemoryMetadataSink>,
+        unavailable_tenant: bool,
+        exact: std::cell::RefCell<Vec<u64>>,
+        exact_transactions: std::cell::RefCell<Vec<(u64, usize)>>,
+        unresolved: Option<u64>,
     }
 
     impl Sinks {
         fn new() -> Self {
             let inner = RoutedInMemorySinks::new();
             let tenant = inner.with_namespace(FIXTURE_NAMESPACE);
-            Self { inner, tenant }
+            Self {
+                inner,
+                tenant,
+                unavailable_tenant: false,
+                exact: std::cell::RefCell::new(Vec::new()),
+                exact_transactions: std::cell::RefCell::new(Vec::new()),
+                unresolved: None,
+            }
+        }
+
+        fn with_unavailable_tenant(self) -> Self {
+            Self {
+                unavailable_tenant: true,
+                ..self
+            }
         }
 
         fn with_durable_lsn(lsn: u64) -> Self {
@@ -1310,10 +1460,44 @@ mod tests {
             self.inner.durable_lsn()
         }
 
+        fn apply_space_encode(
+            &self,
+            lsn: Lsn,
+            _record: &crate::wal::payload::SpaceEncodePayload,
+        ) -> Result<(), MetadataSinkError> {
+            if self.unresolved == Some(lsn.raw()) {
+                return Err(MetadataSinkError::ScopeMismatch("unresolved space".into()));
+            }
+            self.exact.borrow_mut().push(lsn.raw());
+            Ok(())
+        }
+
+        fn apply_space_transaction(
+            &self,
+            lsn: Lsn,
+            record: &crate::wal::payload::SpaceTransactionPayload,
+        ) -> Result<(), MetadataSinkError> {
+            if self.unresolved == Some(lsn.raw()) {
+                return Err(MetadataSinkError::ScopeMismatch(
+                    "unresolved space transaction".into(),
+                ));
+            }
+            self.exact_transactions
+                .borrow_mut()
+                .push((lsn.raw(), record.operations().len()));
+            Ok(())
+        }
+
         fn namespace_sink(
             &self,
             namespace: NamespaceId,
         ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+            if self.unavailable_tenant && namespace.raw() == FIXTURE_NAMESPACE {
+                return Err(SinkRouteError::StoreUnavailable {
+                    namespace: FIXTURE_NAMESPACE,
+                    reason: "fixture store unavailable".into(),
+                });
+            }
             self.inner.namespace_sink(namespace)
         }
 
@@ -1363,6 +1547,183 @@ mod tests {
             0xCAFE,
             &WalPayload::Encode(p),
         )
+    }
+
+    fn exact_encode_record() -> WalRecord {
+        let WalPayload::Encode(mut body) = encode_record(9).typed_payload().unwrap() else {
+            unreachable!();
+        };
+        body.space_id = aid(2);
+        body.request_hash = [7; 32];
+        let identity = crate::SpaceIdentity::new(
+            crate::NamespaceUuid::from_bytes(uuid(1)),
+            body.space_id,
+            uuid::Uuid::from_bytes(uuid(2)),
+        )
+        .unwrap();
+        crate::wal::payload::SpaceEncodePayload::new(identity, rid(8), body)
+            .unwrap()
+            .wal_record()
+    }
+
+    fn exact_transaction_record() -> WalRecord {
+        use crate::wal::payload::{SpaceEncodePayload, SpaceTransactionPayload};
+
+        let first_record = exact_encode_record();
+        let first = SpaceEncodePayload::decode(&first_record.payload).unwrap();
+        let mut second_body = encode_record(10).typed_payload().unwrap();
+        let WalPayload::Encode(ref mut body) = second_body else {
+            unreachable!();
+        };
+        body.space_id = aid(2);
+        body.request_hash = [9; 32];
+        let second = SpaceEncodePayload::new(first.identity(), rid(10), body.clone()).unwrap();
+        SpaceTransactionPayload::new(first.identity(), tid(9), vec![first, second])
+            .unwrap()
+            .wal_record()
+    }
+
+    #[test]
+    fn space_transaction_recovery_dispatches_only_to_exact_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        write_via_wal(&wal, vec![exact_transaction_record()]);
+        let sinks = Sinks::new();
+
+        let (report, _) = recover(&mut arena, &wal, uuid(1), &sinks).unwrap();
+
+        assert_eq!(*sinks.exact_transactions.borrow(), [(1, 2)]);
+        assert!(sinks.exact.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
+        assert_eq!(report.records_replayed, 1);
+    }
+
+    #[test]
+    fn space_transaction_recovery_refuses_bad_envelopes_without_fallback() {
+        for bad_record in [
+            {
+                let mut record = exact_transaction_record();
+                record.flags = FLAG_SUBSCRIBE_EVENT;
+                record
+            },
+            {
+                let mut record = exact_transaction_record();
+                record.space_id_lo64 ^= 1;
+                record
+            },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = fresh_wal_dir(&dir);
+            let mut arena = fresh_arena(&dir, 2);
+            write_via_wal(&wal, vec![bad_record]);
+            let sinks = Sinks::new();
+            assert!(matches!(
+                recover(&mut arena, &wal, uuid(1), &sinks),
+                Err(RecoveryError::InvalidSpaceTransactionEnvelope { lsn: 1 })
+            ));
+            assert!(sinks.exact_transactions.borrow().is_empty());
+            assert!(sinks.applied().is_empty());
+        }
+    }
+
+    #[test]
+    fn exact_space_recovery_stops_at_the_unresolved_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        write_via_wal(&wal, vec![exact_encode_record(); 3]);
+        let refusing = Sinks {
+            unresolved: Some(2),
+            ..Sinks::new()
+        };
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &refusing),
+            Err(RecoveryError::SinkError { lsn: 2, .. })
+        ));
+        assert_eq!(*refusing.exact.borrow(), [1]);
+        assert_eq!(refusing.durable_lsn(), 0);
+        assert_eq!(arena.capacity_slots(), 2);
+
+        let accepting = Sinks::with_durable_lsn(1);
+        let (report, _) = recover(&mut arena, &wal, uuid(1), &accepting).unwrap();
+        assert_eq!(*accepting.exact.borrow(), [2, 3]);
+        assert_eq!(report.next_lsn, 4);
+        assert_eq!(report.records_replayed, 2);
+        assert_eq!(report.records_skipped, 1);
+        assert!(accepting.applied().is_empty());
+    }
+
+    #[test]
+    fn exact_space_recovery_refuses_a_flagged_or_malformed_record() {
+        for flagged in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = fresh_wal_dir(&dir);
+            let mut arena = fresh_arena(&dir, 2);
+            let mut record = exact_encode_record();
+            if flagged {
+                record.flags = FLAG_SUBSCRIBE_EVENT;
+            } else {
+                record.payload.clear();
+            }
+            write_via_wal(&wal, vec![record, exact_encode_record()]);
+            let sinks = Sinks::new();
+            let failure = recover(&mut arena, &wal, uuid(1), &sinks).unwrap_err();
+            assert!(matches!(
+                failure,
+                RecoveryError::InvalidSpaceEncodeEnvelope { lsn: 1 }
+                    | RecoveryError::SpaceEncodeDecode { lsn: 1, .. }
+            ));
+            assert!(sinks.exact.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn exact_space_recovery_rejects_a_checkpoint_claiming_future_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        write_via_wal(
+            &wal,
+            vec![
+                exact_encode_record(),
+                checkpoint_end_record(7, 3),
+                exact_encode_record(),
+            ],
+        );
+        let sinks = Sinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::InvalidCheckpointPrefix {
+                lsn: 2,
+                durable_lsn: 3
+            })
+        ));
+        assert_eq!(*sinks.exact.borrow(), [1]);
+        assert_eq!(sinks.durable_lsn(), 0);
+    }
+
+    #[test]
+    fn exact_space_recovery_refuses_a_missing_wal_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let sinks = Sinks::with_durable_lsn(1);
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::MissingWalAfterCheckpoint { durable_lsn: 1 })
+        ));
+        let mut record = exact_encode_record();
+        record.lsn = Lsn(3);
+        write_segment(&wal, 0, 3, &[record]);
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::MissingReplayPrefix {
+                expected: 2,
+                found: 3
+            })
+        ));
+        assert!(sinks.exact.borrow().is_empty());
     }
 
     fn forget_record(slot: u64, version: u32) -> WalRecord {
@@ -1526,11 +1887,20 @@ mod tests {
         write_via_wal(&wal_dir, records);
 
         let mut arena = fresh_arena(&dir, 16);
-        let sink = Sinks::with_durable_lsn(100);
+        let sink = Sinks::with_durable_lsn(10);
         let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 0);
         assert_eq!(report.records_skipped, 10);
+        assert_eq!(report.next_lsn, 11);
         assert!(sink.applied().is_empty());
+        let ahead = Sinks::with_durable_lsn(11);
+        assert!(matches!(
+            recover(&mut arena, &wal_dir, uuid(1), &ahead),
+            Err(RecoveryError::MissingReplayTail {
+                found: 10,
+                durable_lsn: 11
+            })
+        ));
     }
 
     /// Clean-shutdown guard: after a graceful close (no torn tail), the
@@ -2570,38 +2940,43 @@ mod tests {
 
     /// A record naming an unknown namespace is refused, not defaulted.
     ///
-    /// The refusal is the whole point. Falling back to the shard store would
-    /// rebuild the row where nothing reads it and report success, and skipping
-    /// would drop an acknowledged write. Both read as a clean boot.
+    /// A refused destination leaves existing slots, capacity and both
+    /// stores as they were before replay.
     #[test]
     fn a_record_naming_an_unknown_namespace_is_refused_not_defaulted() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_dir = fresh_wal_dir(&dir);
-        write_via_wal(&wal_dir, vec![encode_record_in_namespace(0, 404)]);
+        const INITIAL_CAPACITY: u64 = 16;
+        let cases = [
+            (0, 404, Sinks::new(), SinkRouteError::UnknownNamespace(404)),
+            (
+                INITIAL_CAPACITY,
+                FIXTURE_NAMESPACE,
+                Sinks::new().with_unavailable_tenant(),
+                SinkRouteError::StoreUnavailable {
+                    namespace: FIXTURE_NAMESPACE,
+                    reason: "fixture store unavailable".into(),
+                },
+            ),
+        ];
+        for (slot, namespace, sinks, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let wal_dir = fresh_wal_dir(&dir);
+            write_via_wal(&wal_dir, vec![encode_record_in_namespace(slot, namespace)]);
 
-        let mut arena = fresh_arena(&dir, 16);
-        // Namespace 404 is never registered: `Sinks::new` registers only the
-        // fixture namespace.
-        let sink = Sinks::new();
-        match recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap_err() {
-            RecoveryError::Routing {
-                lsn,
-                source: SinkRouteError::UnknownNamespace(namespace),
-            } => {
-                assert_eq!(lsn, 1);
-                assert_eq!(namespace, 404);
+            let mut arena = fresh_arena(&dir, INITIAL_CAPACITY);
+            let arena_path = dir.path().join("arena.bin");
+            let original = std::fs::read(&arena_path).unwrap();
+            match recover(&mut arena, &wal_dir, uuid(1), &sinks).unwrap_err() {
+                RecoveryError::Routing { lsn, source } => {
+                    assert_eq!(lsn, 1);
+                    assert_eq!(source, expected);
+                }
+                other => panic!("expected a routing refusal, got {other:?}"),
             }
-            other => panic!("expected a routing refusal, got {other:?}"),
+            assert_eq!(arena.capacity_slots(), INITIAL_CAPACITY);
+            assert_eq!(std::fs::read(arena_path).unwrap(), original);
+            assert!(sinks.shard().applied().is_empty());
+            assert!(sinks.tenant().applied().is_empty());
         }
-
-        assert!(
-            sink.shard().applied().is_empty(),
-            "nothing is written to the shard store on the way to the refusal",
-        );
-        assert!(
-            sink.tenant().applied().is_empty(),
-            "and nothing is written to the one tenant store that does exist",
-        );
     }
 
     /// A record naming another tenant's row routes by its ISSUER and replays.

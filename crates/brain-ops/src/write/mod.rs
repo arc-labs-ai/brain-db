@@ -16,6 +16,7 @@
 
 pub mod id;
 pub mod phase;
+mod space_encode;
 pub mod transaction;
 
 pub use id::{AllocatedId, IdKind, WriteId};
@@ -23,4 +24,5 @@ pub use phase::{
     EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, SupersedeReplacementId,
     SupersedeTarget, TombstoneTarget,
 };
+pub use space_encode::{SpaceEncodeIntent, SpaceEncodeIntentError, SpaceEncodeRequestKey};
 pub use transaction::{PendingStage, Write, WriteAck};

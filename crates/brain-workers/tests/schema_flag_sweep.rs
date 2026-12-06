@@ -12,6 +12,7 @@
 //! worker drains the post-commit enqueue.
 
 use brain_metadata::DeclScope;
+use redb::ReadableTable;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;

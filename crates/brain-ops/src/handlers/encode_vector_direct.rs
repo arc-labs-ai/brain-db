@@ -31,6 +31,7 @@ use brain_embed::VECTOR_DIM;
 use brain_planner::{EncodeOp, EncodeOpEdge};
 use brain_protocol::envelope::request::{EdgeRequest, EncodeVectorDirectRequest};
 use brain_protocol::envelope::response::EncodeResponse;
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;

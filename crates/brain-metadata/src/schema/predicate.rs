@@ -217,9 +217,11 @@ pub fn predicate_retention_seconds(
     id: PredicateId,
 ) -> Result<u64, PredicateOpError> {
     let t = rtxn.open_table(PREDICATES_TABLE)?;
-    Ok(t.get(&id.raw())?
+    let seconds = t
+        .get(&id.raw())?
         .map(|g| g.value().retention_seconds)
-        .unwrap_or(0))
+        .unwrap_or(0);
+    Ok(seconds)
 }
 
 /// Declare whether a predicate's value legitimately changes over time.
@@ -345,20 +347,9 @@ fn scope_remove_entry(
     qname: &str,
     id: u32,
 ) -> Result<(), PredicateOpError> {
-    let owned: Vec<[u8; 16]> = {
-        let idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-        let mut out = Vec::new();
-        for entry in idx.iter()? {
-            let (k, v) = entry?;
-            if k.value().1 == qname && v.value() == id {
-                out.push(k.value().0);
-            }
-        }
-        out
-    };
     let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-    for sp in owned {
-        idx.remove(&(sp, qname))?;
+    for entry in idx.extract_if(.., |key, value| key.1 == qname && value == id)? {
+        entry?;
     }
     Ok(())
 }
@@ -3374,9 +3365,10 @@ mod predicate_gc_tests {
     fn exists(db: &redb::Database, name: &str) -> bool {
         let rtxn = db.begin_read().unwrap();
         let idx = rtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
-        idx.get(&(SPACE_BASE, qname("brain", name).as_str()))
-            .unwrap()
-            .is_some()
+        let hit = idx
+            .get(&(SPACE_BASE, qname("brain", name).as_str()))
+            .unwrap();
+        hit.is_some()
     }
 
     fn reclaim(db: &redb::Database, now: u64, limit: usize) -> PredicateReclaimSummary {

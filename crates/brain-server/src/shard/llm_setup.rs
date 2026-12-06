@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use brain_extractors::{ClassifierModel, EntityDisambiguator, MaterializeDeps};
 use brain_llm::LlmCredentialResolver;
-use brain_metadata::LlmCacheDb;
+use brain_metadata::{LlmCacheDb, LlmCacheError};
 use brain_workers::GlommioClassifierOffload;
 use parking_lot::Mutex;
 
@@ -127,43 +127,7 @@ fn open_cache(shard_dir: &Path) -> Option<Arc<Mutex<LlmCacheDb>>> {
     match LlmCacheDb::open(&path) {
         Ok(db) => Some(Arc::new(Mutex::new(db))),
         Err(e) => {
-            // redb uses POSIX flock; the most common cause of a failed
-            // open at server startup is another brain-server process
-            // already holding it. Spell that out so operators know what
-            // to do — the warn alone left users grep-ing.
-            let text = e.to_string();
-            let hint =
-                if text.contains("Database already open") || text.contains("Cannot acquire lock") {
-                    Some(format!(
-                        "another process holds the redb lock — check `fuser {p}` or \
-                     `pgrep -fl brain-server`",
-                        p = path.display()
-                    ))
-                } else if text.contains("type mismatch") || text.contains("TableTypeMismatch") {
-                    // A cache written before BYOK. The key gained a credential
-                    // scope, so redb's signature check refuses the old table —
-                    // deliberately, rather than serving one tenant's paid
-                    // completion to another.
-                    //
-                    // Worth naming, because this one is fatal and looks like a
-                    // crash: the shard spawn path treats a `None` cache as
-                    // unrecoverable (HyPE is mandatory and needs it), so the whole
-                    // server fails to start. Without this line an operator sees
-                    // "failed to spawn shard" and a redb type error, and nothing
-                    // connecting either to an upgrade they just performed.
-                    //
-                    // The file is a cache. Deleting it costs re-paying for
-                    // completions, not data.
-                    Some(format!(
-                        "this cache predates BYOK and cannot be upgraded in place — \
-                     the cache key gained a credential scope. Delete it and \
-                     restart: `rm {p}`. It is a cache; the only cost is \
-                     re-requesting completions that were cached.",
-                        p = path.display()
-                    ))
-                } else {
-                    None
-                };
+            let hint = open_hint(&e, &path);
             tracing::warn!(
                 target: "brain_server::shard::llm_setup",
                 path = %path.display(),
@@ -176,6 +140,41 @@ fn open_cache(shard_dir: &Path) -> Option<Arc<Mutex<LlmCacheDb>>> {
     }
 }
 
+/// The operator-facing cause of a failed cache open, for the two causes an
+/// operator can act on.
+///
+/// A held lock means another process has the file: redb uses POSIX flock, and
+/// a second brain-server is the usual reason.
+///
+/// A table whose stored types do not match the ones this build opens means a
+/// cache written before BYOK. The cache key gained a credential scope, so the
+/// old table is refused rather than serving one tenant's paid completion to
+/// another. This one is fatal — the shard spawn path treats a `None` cache as
+/// unrecoverable, because HyPE is mandatory and needs it — so the whole server
+/// fails to start, and the file is a cache whose only replacement cost is
+/// re-requesting the completions it held.
+fn open_hint(e: &LlmCacheError, path: &Path) -> Option<String> {
+    match e {
+        LlmCacheError::Open {
+            source: redb::DatabaseError::DatabaseAlreadyOpen,
+            ..
+        } => Some(format!(
+            "another process holds the redb lock — check `fuser {p}` or \
+             `pgrep -fl brain-server`",
+            p = path.display()
+        )),
+        LlmCacheError::Table(
+            redb::TableError::TableTypeMismatch(_) | redb::TableError::TypeDefinitionChanged(_),
+        ) => Some(format!(
+            "this cache predates BYOK and cannot be upgraded in place — the cache \
+             key gained a credential scope. Delete it and restart: `rm {p}`. It is \
+             a cache; the only cost is re-requesting completions that were cached.",
+            p = path.display()
+        )),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -183,6 +182,47 @@ fn open_cache(shard_dir: &Path) -> Option<Arc<Mutex<LlmCacheDb>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cache the operator can unblock by killing the other process.
+    #[test]
+    fn a_held_lock_names_the_other_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llm_cache.redb");
+        let _held = LlmCacheDb::open(&path).unwrap();
+        let Err(err) = LlmCacheDb::open(&path) else {
+            panic!("the lock is held");
+        };
+        let hint = open_hint(&err, &path).expect("a held lock is hinted");
+        assert!(
+            hint.contains("another process holds the redb lock"),
+            "{hint}"
+        );
+    }
+
+    /// A cache written before BYOK: the same table name, different key type.
+    /// Deleting the file is the only way forward, so the hint has to say so.
+    #[test]
+    fn a_pre_byok_cache_is_told_to_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llm_cache.redb");
+        {
+            let db = redb::Database::create(&path).unwrap();
+            let w = db.begin_write().unwrap();
+            {
+                const UNSCOPED: redb::TableDefinition<'static, u32, &'static [u8]> =
+                    redb::TableDefinition::new("llm_responses_sealed");
+                let mut t = w.open_table(UNSCOPED).unwrap();
+                t.insert(&1u32, &[0u8; 4].as_slice()).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let Err(err) = LlmCacheDb::open(&path) else {
+            panic!("the stored key type differs");
+        };
+        let hint = open_hint(&err, &path).expect("a type mismatch is hinted");
+        assert!(hint.contains("predates BYOK"), "{hint}");
+        assert!(hint.contains("Delete it and restart"), "{hint}");
+    }
 
     #[test]
     fn a_shard_without_a_credential_store_resolves_nothing() {

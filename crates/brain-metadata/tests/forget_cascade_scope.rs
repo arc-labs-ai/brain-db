@@ -193,15 +193,15 @@ mod tests {
     ) -> bool {
         let rtxn = db.read_txn().unwrap();
         let table = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).unwrap();
-        table
+        let hit = table
             .get(&(
                 scope.namespace_id,
                 scope.space_id_bytes,
                 memory.to_be_bytes(),
                 statement.to_bytes(),
             ))
-            .unwrap()
-            .is_some()
+            .unwrap();
+        hit.is_some()
     }
 
     fn snapshot(f: &Fixture, id: StatementId) -> (StatementMetadata, bool, bool) {

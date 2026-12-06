@@ -25,6 +25,7 @@
 
 #![cfg(target_os = "linux")]
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_core::{EntityId, MemoryId, SessionId, SpaceId, SubjectId};

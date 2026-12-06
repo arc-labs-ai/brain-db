@@ -86,8 +86,8 @@ use std::sync::Arc;
 
 use brain_core::EntityTypeId;
 use brain_crypto::{
-    generate_data_key, FileReplica, KeyRing, Keystore, KeystoreError, LogError, LogSigner,
-    LogVerifier, ReplicaError, SealedSecret, WriteOnceReplica as _, SIGNING_SEED_LEN,
+    generate_data_key, FileReplica, GenerationKeystore, KeyRing, Keystore, KeystoreError, LogError,
+    LogSigner, LogVerifier, ReplicaError, SealedSecret, WriteOnceReplica as _, SIGNING_SEED_LEN,
 };
 use brain_metadata::entity::keys::KeystoreEntityKeys;
 use brain_metadata::registry::keys::{SpaceKeyError, SpaceKeys};
@@ -275,10 +275,34 @@ pub struct KeystoreKeySources {
     /// each namespace's two files are inside that namespace's own directory.
     seed_dir: PathBuf,
     kek: KekSource,
+    /// Immutable deployment-acquisition ring for explicit generation owners.
+    generation_ring: Arc<KeyRing>,
     seed: Zeroizing<[u8; SIGNING_SEED_LEN]>,
     verifier: LogVerifier,
     replica_root: PathBuf,
     opened: Mutex<BTreeMap<NamespaceUuid, OpenNamespace>>,
+}
+
+/// One namespace's generation custody and deployment ring. The admitted
+/// namespace owner must ensure sole acquisition and keep this pair alive
+/// through its operations; this adapter provides no ownership lease or cache.
+pub struct NamespaceGenerationCustody {
+    namespace: NamespaceUuid,
+    keystore: GenerationKeystore<Arc<FileReplica>>,
+    ring: Arc<KeyRing>,
+}
+
+impl NamespaceGenerationCustody {
+    #[must_use]
+    pub fn namespace(&self) -> NamespaceUuid {
+        self.namespace
+    }
+
+    /// Borrow the coupled owner without copying key material or opening a
+    /// second writer. The ring is the deployment-acquisition snapshot.
+    pub fn parts_mut(&mut self) -> (&mut GenerationKeystore<Arc<FileReplica>>, &KeyRing) {
+        (&mut self.keystore, &self.ring)
+    }
 }
 
 /// One namespace's two key sources, kept so a second resolution hands back
@@ -362,11 +386,12 @@ pub fn open(
     // Fails here rather than per namespace: a ring that cannot be built
     // unwraps no space key anywhere, and §13a puts "KEK or key material
     // unavailable" at the refusal-to-activate level.
-    let _ = kek.ring()?;
+    let generation_ring = Arc::new(kek.ring()?);
 
     Ok(KeystoreKeySources {
         seed_dir: dir,
         kek,
+        generation_ring,
         seed,
         verifier,
         replica_root: replica_dir,
@@ -447,6 +472,74 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl KeystoreKeySources {
+    /// Explicitly provision generation custody for an admitted namespace.
+    /// The first durable root mint persists its initially empty state file.
+    /// Never use this operation to recover or reopen existing custody.
+    pub fn initialize_generation_custody(
+        &self,
+        namespace: &NamespacePaths,
+    ) -> Result<NamespaceGenerationCustody, NamespaceKeystoreError> {
+        let path = namespace.spaces_keystore();
+        // Refuse an occupied target before creating any directory or replica.
+        // The keystore constructor independently checks admission again.
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Err(NamespaceKeystoreError::Unopenable {
+                    path,
+                    source: KeystoreError::GenerationStateExists,
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(NamespaceKeystoreError::Unopenable {
+                    path: path.clone(),
+                    source: KeystoreError::State { path, source },
+                })
+            }
+        }
+        let dir = namespace.keystore_dir();
+        std::fs::create_dir_all(&dir)
+            .map_err(|source| NamespaceKeystoreError::Directory { path: dir, source })?;
+        let keystore = GenerationKeystore::create(
+            &path,
+            self.replica_for(namespace.uuid(), SPACES_REPLICA_DIR)?,
+            self.verifier(),
+        )
+        .map_err(|source| NamespaceKeystoreError::Unopenable { path, source })?;
+        Ok(NamespaceGenerationCustody {
+            namespace: namespace.uuid(),
+            keystore,
+            ring: Arc::clone(&self.generation_ring),
+        })
+    }
+
+    /// Reopen only existing generation custody and its existing addressed log.
+    /// No namespace, replica, keystore, KEK or signing seed is created here.
+    /// The caller holds sole namespace acquisition and lifetime authority.
+    pub fn open_generation_custody_existing(
+        &self,
+        namespace: &NamespacePaths,
+    ) -> Result<NamespaceGenerationCustody, NamespaceKeystoreError> {
+        let replica_path = self
+            .replica_root
+            .join(namespace.uuid().to_string())
+            .join(SPACES_REPLICA_DIR);
+        let replica = FileReplica::open_existing(&replica_path)
+            .map(Arc::new)
+            .map_err(|source| NamespaceKeystoreError::Replica {
+                path: replica_path,
+                source,
+            })?;
+        let path = namespace.spaces_keystore();
+        let keystore = GenerationKeystore::open_existing(&path, replica, self.verifier())
+            .map_err(|source| NamespaceKeystoreError::Unopenable { path, source })?;
+        Ok(NamespaceGenerationCustody {
+            namespace: namespace.uuid(),
+            keystore,
+            ring: Arc::clone(&self.generation_ring),
+        })
+    }
+
     /// The same entity key tree used by the row store in `namespace`'s own
     /// directory.
     pub(crate) fn erasure_keys(
@@ -881,7 +974,7 @@ mod tests {
     use super::*;
     use brain_core::{EntityId, EntityType, MemoryId, NamespaceId, SessionId};
     use brain_metadata::entity::ops::MentionWrite;
-    use brain_metadata::tables::entity_mention::{MentionAad, MentionSeal};
+    use brain_metadata::tables::entity_mention::{MentionAad, MentionSeal, MentionSequence};
     use brain_metadata::{entity_get, entity_put, entity_rendered_name, RowScope};
     use brain_planner::executor::context::NamespaceStores;
 
@@ -986,6 +1079,325 @@ mod tests {
                 .get(id)
                 .expect("namespace store");
             (id, store)
+        }
+    }
+
+    fn generation_custody_identity(namespace: &NamespacePaths) -> brain_storage::SpaceIdentity {
+        brain_storage::SpaceIdentity::new(
+            namespace.uuid(),
+            brain_core::SpaceId::from([2; 16]),
+            brain_core::SpaceId::from([3; 16]).0,
+        )
+        .unwrap()
+    }
+
+    fn generation_custody_mint(
+        owner: &mut NamespaceGenerationCustody,
+        identity: brain_storage::SpaceIdentity,
+    ) -> brain_metadata::GenerationKeySnapshot {
+        let (custody, ring) = owner.parts_mut();
+        brain_metadata::GenerationRootKeys::new(identity, custody, ring)
+            .unwrap()
+            .mint_root()
+            .unwrap()
+    }
+
+    fn generation_custody_live(
+        owner: &mut NamespaceGenerationCustody,
+        expected: &brain_metadata::GenerationKeySnapshot,
+    ) {
+        let (custody, ring) = owner.parts_mut();
+        let state = brain_metadata::GenerationRootKeys::new(expected.identity(), custody, ring)
+            .unwrap()
+            .probe_exact(expected.binding())
+            .unwrap();
+        let brain_metadata::GenerationKeyState::Live(actual) = state else {
+            panic!("exact synthetic root is live")
+        };
+        assert_eq!(actual.binding(), expected.binding());
+        assert_eq!(actual.key_id(), expected.key_id());
+        assert_eq!(actual.rotation(), expected.rotation());
+    }
+
+    fn generation_custody_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn visit(path: &Path, root: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            let metadata = std::fs::symlink_metadata(path).unwrap();
+            if metadata.is_dir() {
+                out.insert(path.strip_prefix(root).unwrap().to_path_buf(), None);
+                for entry in std::fs::read_dir(path).unwrap() {
+                    visit(&entry.unwrap().path(), root, out);
+                }
+            } else if metadata.file_type().is_symlink() {
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    Some(
+                        std::fs::read_link(path)
+                            .unwrap()
+                            .as_os_str()
+                            .as_encoded_bytes()
+                            .to_vec(),
+                    ),
+                );
+            } else {
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    Some(std::fs::read(path).unwrap()),
+                );
+            }
+        }
+        let mut out = BTreeMap::new();
+        visit(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn generation_custody_explicit_create_mint_and_reopen_preserves_exact_binding_and_siblings() {
+        let d = Deployment::new();
+        let sources = d.sources();
+        let first = d.namespace("first-shard", NamespaceId::from(1));
+        let sibling = d.namespace("sibling-shard", NamespaceId::from(1));
+        assert_ne!(first.uuid(), sibling.uuid());
+        let mut first_owner = sources.initialize_generation_custody(&first).unwrap();
+        let mut sibling_owner = sources.initialize_generation_custody(&sibling).unwrap();
+        assert_eq!(first_owner.namespace(), first.uuid());
+        assert_eq!(sibling_owner.namespace(), sibling.uuid());
+        assert!(!first.spaces_keystore().exists()); // durable state begins at first root mint
+        let first_root =
+            generation_custody_mint(&mut first_owner, generation_custody_identity(&first));
+        let sibling_root =
+            generation_custody_mint(&mut sibling_owner, generation_custody_identity(&sibling));
+        assert_ne!(first_root.binding(), sibling_root.binding());
+        assert_ne!(first_root.key_id(), sibling_root.key_id());
+        drop(first_owner);
+        drop(sibling_owner);
+        let reopened = d.sources();
+        let mut first_owner = reopened.open_generation_custody_existing(&first).unwrap();
+        let mut sibling_owner = reopened.open_generation_custody_existing(&sibling).unwrap();
+        generation_custody_live(&mut first_owner, &first_root);
+        generation_custody_live(&mut sibling_owner, &sibling_root);
+        let (custody, ring) = first_owner.parts_mut();
+        assert!(matches!(
+            brain_metadata::GenerationRootKeys::new(sibling_root.identity(), custody, ring)
+                .unwrap()
+                .lookup_existing()
+                .unwrap(),
+            brain_metadata::GenerationKeyState::Absent
+        ));
+        let scope = brain_metadata::GenerationKeyScope::new(first_root.identity()).unwrap();
+        custody
+            .destroy_root(&reopened.signer().unwrap(), scope.names(), NOW)
+            .unwrap();
+        drop(first_owner);
+        drop(sibling_owner);
+        let first_replica = reopened
+            .replica_root
+            .join(first.uuid().to_string())
+            .join(SPACES_REPLICA_DIR);
+        let sibling_replica = reopened
+            .replica_root
+            .join(sibling.uuid().to_string())
+            .join(SPACES_REPLICA_DIR);
+        assert_eq!(
+            FileReplica::open_existing(&first_replica)
+                .unwrap()
+                .head_seq()
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            FileReplica::open_existing(&sibling_replica)
+                .unwrap()
+                .head_seq()
+                .unwrap(),
+            0
+        );
+        assert!(!first_replica.starts_with(first.root()));
+        let sibling_bytes = std::fs::read(sibling.spaces_keystore()).unwrap();
+        let mut first_owner = reopened.open_generation_custody_existing(&first).unwrap();
+        let (custody, ring) = first_owner.parts_mut();
+        assert!(matches!(
+            brain_metadata::GenerationRootKeys::new(first_root.identity(), custody, ring)
+                .unwrap()
+                .probe_exact(first_root.binding())
+                .unwrap(),
+            brain_metadata::GenerationKeyState::Destroyed(_)
+        ));
+        let mut sibling_owner = reopened.open_generation_custody_existing(&sibling).unwrap();
+        generation_custody_live(&mut sibling_owner, &sibling_root);
+        assert_eq!(
+            std::fs::read(sibling.spaces_keystore()).unwrap(),
+            sibling_bytes
+        );
+    }
+
+    #[test]
+    fn generation_custody_reopen_missing_namespace_or_state_never_initializes() {
+        let d = Deployment::new();
+        let sources = d.sources();
+        let missing = NamespacePaths::at(
+            d.dir.path().join("uncreated-shard"),
+            NamespaceUuid::from_bytes([9; 16]),
+        );
+        let before = generation_custody_tree(d.dir.path());
+        assert!(matches!(
+            sources.open_generation_custody_existing(&missing),
+            Err(NamespaceKeystoreError::Replica {
+                source: ReplicaError::Unavailable { .. },
+                ..
+            })
+        ));
+        assert_eq!(generation_custody_tree(d.dir.path()), before);
+        let namespace = d.namespace("shard", NamespaceId::from(1));
+        drop(sources.initialize_generation_custody(&namespace).unwrap());
+        let before = generation_custody_tree(d.dir.path());
+        assert!(matches!(
+            sources.open_generation_custody_existing(&namespace),
+            Err(NamespaceKeystoreError::Unopenable {
+                source: KeystoreError::GenerationStateMissing,
+                ..
+            })
+        ));
+        assert_eq!(generation_custody_tree(d.dir.path()), before);
+        let mut owner = sources.initialize_generation_custody(&namespace).unwrap();
+        let root = generation_custody_mint(&mut owner, generation_custody_identity(&namespace));
+        drop(owner);
+        let retained = d.dir.path().join("retained-owned-custody");
+        std::fs::rename(namespace.spaces_keystore(), &retained).unwrap();
+        let before = generation_custody_tree(d.dir.path());
+        assert!(matches!(
+            sources.open_generation_custody_existing(&namespace),
+            Err(NamespaceKeystoreError::Unopenable {
+                source: KeystoreError::GenerationStateMissing,
+                ..
+            })
+        ));
+        assert_eq!(generation_custody_tree(d.dir.path()), before);
+        assert!(!namespace.spaces_keystore().exists());
+        assert_eq!(root.identity(), generation_custody_identity(&namespace));
+    }
+
+    #[test]
+    fn generation_custody_missing_replica_and_existing_init_target_do_not_restore_it() {
+        let d = Deployment::new();
+        let sources = d.sources();
+        let namespace = d.namespace("shard", NamespaceId::from(1));
+        let mut owner = sources.initialize_generation_custody(&namespace).unwrap();
+        generation_custody_mint(&mut owner, generation_custody_identity(&namespace));
+        drop(owner);
+        let before = generation_custody_tree(d.dir.path());
+        assert!(matches!(
+            sources.initialize_generation_custody(&namespace),
+            Err(NamespaceKeystoreError::Unopenable {
+                source: KeystoreError::GenerationStateExists,
+                ..
+            })
+        ));
+        assert_eq!(generation_custody_tree(d.dir.path()), before);
+        let replica = sources
+            .replica_root
+            .join(namespace.uuid().to_string())
+            .join(SPACES_REPLICA_DIR);
+        std::fs::rename(&replica, d.dir.path().join("retained-owned-replica")).unwrap();
+        let before = generation_custody_tree(d.dir.path());
+        assert!(matches!(
+            sources.open_generation_custody_existing(&namespace),
+            Err(NamespaceKeystoreError::Replica {
+                source: ReplicaError::Unavailable { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            sources.initialize_generation_custody(&namespace),
+            Err(NamespaceKeystoreError::Unopenable {
+                source: KeystoreError::GenerationStateExists,
+                ..
+            })
+        ));
+        assert!(!replica.exists());
+        assert_eq!(generation_custody_tree(d.dir.path()), before);
+    }
+
+    #[test]
+    fn generation_custody_tampered_store_refuses_without_overwrite_or_creation() {
+        let d = Deployment::new();
+        let sources = d.sources();
+        let namespace = d.namespace("shard", NamespaceId::from(1));
+        let mut owner = sources.initialize_generation_custody(&namespace).unwrap();
+        generation_custody_mint(&mut owner, generation_custody_identity(&namespace));
+        drop(owner);
+        let mut bytes = std::fs::read(namespace.spaces_keystore()).unwrap();
+        bytes.truncate(1); // malformed archive, not an assumed field offset
+        std::fs::write(namespace.spaces_keystore(), &bytes).unwrap();
+        let before = generation_custody_tree(d.dir.path());
+        assert!(matches!(
+            sources.open_generation_custody_existing(&namespace),
+            Err(NamespaceKeystoreError::Unopenable { .. })
+        ));
+        assert!(matches!(
+            sources.initialize_generation_custody(&namespace),
+            Err(NamespaceKeystoreError::Unopenable {
+                source: KeystoreError::GenerationStateExists,
+                ..
+            })
+        ));
+        assert_eq!(generation_custody_tree(d.dir.path()), before);
+    }
+
+    #[test]
+    fn generation_custody_reopen_uses_acquired_ring_without_recreating_kek_or_seed() {
+        let d = Deployment::new();
+        let sources = d.sources();
+        let namespace = d.namespace("shard", NamespaceId::from(1));
+        let mut owner = sources.initialize_generation_custody(&namespace).unwrap();
+        let root = generation_custody_mint(&mut owner, generation_custody_identity(&namespace));
+        drop(owner);
+        let kek_path = d.data_dir().join(brain_crypto::KEK_FILE_NAME);
+        let seed_path = sources.seed_dir.join(SIGNING_SEED_FILE);
+        std::fs::rename(&kek_path, d.dir.path().join("retained-owned-kek")).unwrap();
+        std::fs::rename(&seed_path, d.dir.path().join("retained-owned-seed")).unwrap();
+        let before = generation_custody_tree(d.dir.path());
+        let mut reopened = sources
+            .open_generation_custody_existing(&namespace)
+            .unwrap();
+        generation_custody_live(&mut reopened, &root);
+        assert!(!kek_path.exists());
+        assert!(!seed_path.exists());
+        assert_eq!(generation_custody_tree(d.dir.path()), before);
+    }
+
+    #[test]
+    fn generation_custody_file_replica_existing_opener_validates_without_mkdir() {
+        let d = Deployment::new();
+        let directory = d.dir.path().join("existing-log");
+        FileReplica::new(&directory).unwrap();
+        let regular = d.dir.path().join("regular-file");
+        std::fs::write(&regular, b"owned fixture").unwrap();
+        let missing = d.dir.path().join("missing-parent").join("log");
+        let before = generation_custody_tree(d.dir.path());
+        assert_eq!(
+            FileReplica::open_existing(&directory)
+                .unwrap()
+                .head_seq()
+                .unwrap(),
+            0
+        );
+        for path in [&regular, &missing] {
+            assert!(matches!(
+                FileReplica::open_existing(path),
+                Err(ReplicaError::Unavailable { .. })
+            ));
+        }
+        assert_eq!(generation_custody_tree(d.dir.path()), before);
+        #[cfg(unix)]
+        {
+            let link = d.dir.path().join("linked-log");
+            std::os::unix::fs::symlink(&directory, &link).unwrap();
+            let before = generation_custody_tree(d.dir.path());
+            assert!(matches!(
+                FileReplica::open_existing(&link),
+                Err(ReplicaError::Unavailable { .. })
+            ));
+            assert_eq!(generation_custody_tree(d.dir.path()), before);
         }
     }
 
@@ -1246,12 +1658,12 @@ mod tests {
             !keys.holds_subject(subject()),
             "an unseen subject has no key, and asking must not give it one"
         );
-        let aad = MentionAad::new(
+        let aad = MentionAad::stable(
             scope(),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             NOW,
+            MentionSequence::FIRST,
         );
         let sealed = keys
             .seal_mention(Some(subject()), &aad, b"payload")
@@ -1404,12 +1816,12 @@ mod tests {
             .key_sources(&other.namespace("shard", NamespaceId::from(1)))
             .expect("theirs")
             .entity;
-        let aad = MentionAad::new(
+        let aad = MentionAad::stable(
             scope(),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             NOW,
+            MentionSequence::FIRST,
         );
         let sealed = mine
             .seal_mention(Some(subject()), &aad, b"Priya")
@@ -1581,12 +1993,12 @@ mod tests {
         // The subject data key. A `SubjectId` is application-supplied, so two
         // tenants keying on one external identifier name the same subject;
         // what must not be the same is the key their mentions seal under.
-        let acme_aad = MentionAad::new(
+        let acme_aad = MentionAad::stable(
             RowScope::from_bytes(acme_id.raw(), [0xAB; 16]),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             NOW,
+            MentionSequence::FIRST,
         );
         let sealed = acme
             .seal_mention(Some(subject()), &acme_aad, b"Priya Raman")
@@ -1605,12 +2017,12 @@ mod tests {
         // that tenant's subject key and records it in that tenant's own
         // chain; the other tenant's rows stay readable and its keystore still
         // opens from disk, which a shared chain would refuse.
-        let globex_aad = MentionAad::new(
+        let globex_aad = MentionAad::stable(
             RowScope::from_bytes(globex_id.raw(), [0xCD; 16]),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             NOW,
+            MentionSequence::FIRST,
         );
         let globex_sealed = globex
             .seal_mention(Some(subject()), &globex_aad, b"Priya Raman")
@@ -1667,12 +2079,12 @@ mod tests {
             brain_storage::NamespaceCatalog::reconcile(&shard_root, &[(1, "acme".to_owned())])
                 .expect("first catalog");
         let before = catalog.resolve(NamespaceId::from(1)).expect("address");
-        let aad = MentionAad::new(
+        let aad = MentionAad::stable(
             RowScope::from_bytes(1, [0xAB; 16]),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             NOW,
+            MentionSequence::FIRST,
         );
         let sealed = sources
             .key_sources(&before)

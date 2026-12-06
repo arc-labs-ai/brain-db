@@ -55,6 +55,7 @@
 //!   limitation; edge_scrub can be extended later.
 
 use brain_metadata::DeclScope;
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;

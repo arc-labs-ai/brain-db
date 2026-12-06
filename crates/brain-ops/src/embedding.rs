@@ -513,7 +513,7 @@ mod tests {
     /// the helper refuses loudly instead of quietly blocking the calling
     /// thread for the duration of a forward pass.
     #[test]
-    #[should_panic(expected = "scoped thread local")]
+    #[should_panic(expected = "executor")]
     fn an_occupying_embed_without_an_executor_panics() {
         let embedder: Arc<dyn Dispatcher> = Arc::new(LengthMarker);
         let _ = futures_lite::future::block_on(embed_reactor_safe(&embedder, "cue"));

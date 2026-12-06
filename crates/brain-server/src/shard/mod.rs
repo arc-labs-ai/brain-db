@@ -62,6 +62,7 @@
 // rejects the per-shard refactor en masse.
 #![allow(clippy::await_holding_refcell_ref)]
 
+use redb::ReadableTable;
 pub mod adapters;
 mod cpu_profile;
 pub mod credential_resolver;
@@ -71,6 +72,8 @@ pub mod llm_setup;
 pub mod rebuild;
 pub mod restore;
 pub mod snapshot_manifest;
+mod space_operations;
+mod space_recovery;
 pub mod tantivy_recovery;
 pub mod tenant_embedder;
 pub mod worker_status;
@@ -96,17 +99,20 @@ use brain_metadata::tables::shard_model::{
 use brain_metadata::MetadataDb;
 use brain_ops::error::OpError;
 use brain_ops::subscribe::EventEnvelope;
-use brain_ops::{OpsContext, RealWriterHandle};
+use brain_ops::writer::WalSinkError;
+use brain_ops::{OpsContext, RealWriterHandle, RedbCommittedWatermark};
 use brain_planner::executor::context::{NamespaceStores, NamespaceStoresError};
 use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 use brain_protocol::envelope::request::{ForgetMode, RequestBody};
 use brain_storage::arena::{
     AllocError, ArenaFile, ArenaOpenError, SlotAllocator, DEFAULT_INITIAL_CAPACITY_SLOTS,
 };
-use brain_storage::recovery::{
-    recover, MetadataSink, RecoveryError, RecoverySinks, SinkRouteError, WalTail,
-};
-use brain_storage::wal::{Wal, WalConfig, WalError, WalRecord};
+#[cfg(test)]
+use brain_storage::recovery::recover;
+use brain_storage::recovery::{MetadataSink, RecoveryError, RecoverySinks, SinkRouteError};
+use brain_storage::wal::kinds::WalRecordKind;
+use brain_storage::wal::record::FLAG_SUBSCRIBE_EVENT;
+use brain_storage::wal::{Lsn, Wal, WalConfig, WalError, WalRecord};
 use brain_storage::ShardPaths;
 use brain_workers::cache_evict::CacheEvictionSource;
 use brain_workers::snapshot::SnapshotSource;
@@ -642,6 +648,9 @@ pub struct ShardSpawnConfig {
     /// to land supplies
     /// [`FixtureKeySources`](brain_planner::executor::context::FixtureKeySources).
     key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
+    generation_custody: Option<Arc<keys::KeystoreKeySources>>,
+    #[cfg(feature = "wal-crash-test-hooks")]
+    wal_sync_marker: Option<PathBuf>,
 }
 
 /// Knobs ferried from `Config.llm` into the spawn path: the single
@@ -1079,6 +1088,9 @@ impl ShardSpawnConfig {
             // state a deployment with no `[keystore]` is in; a caller that
             // needs writes to land attaches a source explicitly.
             key_sources: None,
+            generation_custody: None,
+            #[cfg(feature = "wal-crash-test-hooks")]
+            wal_sync_marker: None,
         }
     }
 
@@ -1236,6 +1248,9 @@ impl ShardSpawnConfig {
             },
             embedding_identity: deps.embedding_identity,
             key_sources: deps.key_sources,
+            generation_custody: None,
+            #[cfg(feature = "wal-crash-test-hooks")]
+            wal_sync_marker: None,
         })
     }
 
@@ -1304,6 +1319,22 @@ impl ShardSpawnConfig {
         keys: Arc<dyn brain_planner::executor::context::NamespaceKeySources>,
     ) -> Self {
         self.key_sources = Some(keys);
+        self
+    }
+
+    #[must_use]
+    pub fn with_generation_custody(
+        mut self,
+        custody: Option<Arc<keys::KeystoreKeySources>>,
+    ) -> Self {
+        self.generation_custody = custody;
+        self
+    }
+
+    #[cfg(feature = "wal-crash-test-hooks")]
+    #[must_use]
+    pub fn with_wal_sync_marker(mut self, marker: PathBuf) -> Self {
+        self.wal_sync_marker = Some(marker);
         self
     }
 
@@ -1423,6 +1454,12 @@ pub enum ShardError {
 
     #[error("WAL recovery failed: {0}")]
     Recovery(#[from] RecoveryError),
+
+    #[error("space repair journal: {0}")]
+    SpaceRepairJournal(#[from] brain_metadata::SpaceRepairJournalError),
+
+    #[error("pending space repair requires WAL through {required}, found through {found}")]
+    SpaceRepairPrefix { required: u64, found: u64 },
 
     #[error("WAL init failed: {0}")]
     WalInit(#[from] WalError),
@@ -2442,6 +2479,8 @@ struct Shard {
     /// Per-shard OpsContext — embedder, index, metadata, writer.
     /// Constructed inside the executor.
     ops: Rc<OpsContext>,
+    space_operations: Arc<space_operations::SpaceOperations>,
+    writer: Arc<RealWriterHandle>,
     /// Per-shard worker scheduler. `Option` so shutdown can `.take()`.
     scheduler: Option<WorkerScheduler>,
     classifier_offload: Arc<GlommioClassifierOffload>,
@@ -3595,6 +3634,7 @@ async fn open_namespace_backlog(stores: NamespaceStores, stop: Rc<Cell<bool>>) {
 /// batch would replay a namespace's records out of it.
 struct ShardRecoverySinks {
     stores: brain_planner::executor::context::NamespaceStores,
+    space: Option<space_recovery::SpaceRecovery>,
 }
 
 /// A namespace's replay store and the resolver for its spaces' frame paths.
@@ -3629,7 +3669,19 @@ impl MetadataSink for NamespaceRecoverySink {
 
 impl ShardRecoverySinks {
     fn new(stores: brain_planner::executor::context::NamespaceStores) -> Self {
-        Self { stores }
+        Self {
+            stores,
+            space: None,
+        }
+    }
+
+    fn with_space_custody(
+        mut self,
+        custody: Option<Arc<keys::KeystoreKeySources>>,
+        pending: Option<brain_metadata::SpaceRepairIntent>,
+    ) -> Self {
+        self.space = custody.map(|custody| space_recovery::SpaceRecovery::new(custody, pending));
+        self
     }
 
     /// Whether this shard owns `namespace`.
@@ -3661,6 +3713,36 @@ impl ShardRecoverySinks {
 impl RecoverySinks for ShardRecoverySinks {
     fn durable_lsn(&self) -> u64 {
         MetadataSink::durable_lsn(self.stores.shared().as_ref())
+    }
+
+    fn apply_space_encode(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceEncodePayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply(&self.stores, lsn, record)
+    }
+
+    fn apply_space_transaction(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceTransactionPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_transaction(&self.stores, lsn, record)
     }
 
     fn namespace_sink(
@@ -3952,6 +4034,73 @@ impl ShardBootSummary {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalReplyDisposition {
+    OutsideMetadata,
+    MayAbandon,
+    MustReplay,
+}
+
+fn native_transaction_id(request: &RequestBody) -> Option<[u8; 16]> {
+    match request {
+        RequestBody::Forget(request) => request.txn_id,
+        RequestBody::Link(request) => request.txn_id,
+        RequestBody::Unlink(request) => request.txn_id,
+        RequestBody::Recall(request) => request.txn_id,
+        RequestBody::Plan(request) => request.txn_id,
+        RequestBody::Reason(request) => request.txn_id,
+        // ENCODE resolves its prepared exact generation inside
+        // SpaceOperations; direct-vector ENCODE is refused while it carries
+        // a transaction ID.
+        RequestBody::Encode(_) | RequestBody::EncodeVectorDirect(_) => None,
+        _ => None,
+    }
+}
+
+impl WalReplyDisposition {
+    fn for_records(records: &[WalRecord]) -> Self {
+        if records.is_empty() {
+            return Self::OutsideMetadata;
+        }
+        let mut disposition = Self::MayAbandon;
+        for record in records {
+            if record.flags & FLAG_SUBSCRIBE_EVENT != 0 {
+                return Self::OutsideMetadata;
+            }
+            if matches!(
+                record.kind,
+                WalRecordKind::Reclaim
+                    | WalRecordKind::SpaceEncode
+                    | WalRecordKind::SpaceTransaction
+            ) {
+                disposition = Self::MustReplay;
+            }
+        }
+        disposition
+    }
+
+    fn complete(
+        self,
+        watermark: &RedbCommittedWatermark,
+        reply: flume::Sender<Result<Vec<Lsn>, WalSinkError>>,
+        outcome: Result<Vec<Lsn>, WalSinkError>,
+    ) {
+        if self != Self::OutsideMetadata {
+            if let Ok(lsns) = &outcome {
+                if let Some((first, last)) = lsns.first().zip(lsns.last()) {
+                    let (first, last) = (first.raw(), last.raw());
+                    watermark.reserve(first, last);
+                    if reply.send(outcome).is_err() && self == Self::MayAbandon {
+                        watermark.abandon(first, last);
+                    }
+                    return;
+                }
+            }
+        }
+        let _ = reply.send(outcome);
+    }
+}
+
 /// Open the shard's data directory + arena, then launch its `LocalExecutor`
 /// on a dedicated OS thread.
 pub fn spawn_shard(
@@ -4098,22 +4247,21 @@ pub fn spawn_shard(
     // `ensure_dirs` above already created wal_dir; this assertion documents
     // the precondition for the segment scan below.
     debug_assert!(wal_dir.is_dir(), "ensure_dirs must have created wal/");
-    let segments_present = wal_segments_present(&wal_dir)?;
-    let next_lsn_after_recovery: u64;
+    let (report, allocator, reconciled_wal) = space_recovery::ReconciledSpaceWal::reconcile(
+        &mut arena,
+        paths.clone(),
+        shard_uuid,
+        &stores,
+        cfg.generation_custody.clone(),
+    )?;
+    let segments_present = report.is_some();
+    let next_lsn_after_recovery = report.as_ref().map_or(1, |report| report.next_lsn);
     // Physical tail the WAL segment must be truncated to before reopening
     // for append — recovery validated it. Passed to
     // `Wal::open_existing` so a crash-left torn tail or never-committed
     // dangling-transaction prefix is dropped rather than appended past.
-    let recovered_tail: Option<WalTail>;
-    let allocator = if segments_present {
-        // Each record goes to the store that owns its namespace. A record
-        // naming a namespace this shard does not own refuses the spawn rather
-        // than landing in the shard store, where it would be present and
-        // unreadable: a tenant read resolving through the namespace store
-        // would find nothing, and a namespace with no rows yet looks exactly
-        // the same.
-        let sinks = ShardRecoverySinks::new(stores.clone());
-        let (report, alloc) = recover(&mut arena, &wal_dir, shard_uuid, &sinks)?;
+    let recovered_tail = report.as_ref().and_then(|report| report.tail);
+    if let Some(report) = &report {
         debug!(
             records_replayed = report.records_replayed,
             records_skipped = report.records_skipped,
@@ -4123,16 +4271,8 @@ pub fn spawn_shard(
             tail_offset = report.tail.map(|tail| tail.offset),
             "WAL recovery complete"
         );
-        next_lsn_after_recovery = report.next_lsn;
-        summary.record_wal(Some(&report), next_lsn_after_recovery);
-        recovered_tail = report.tail;
-        alloc
-    } else {
-        next_lsn_after_recovery = 1;
-        summary.record_wal(None, next_lsn_after_recovery);
-        recovered_tail = None;
-        SlotAllocator::rebuild_from_arena(&arena)
-    };
+    }
+    summary.record_wal(report.as_ref(), next_lsn_after_recovery);
     summary.record_arena(&arena, &allocator);
 
     // ---- 4b. Lexical registry + recovery (must succeed at spawn) ---------
@@ -4369,6 +4509,7 @@ pub fn spawn_shard(
     let lexical_indexes_for_shard = lexical_indexes.clone();
     let shard_root_for_closure = dir.clone();
     let stores_for_closure = stores.clone();
+    let generation_custody = cfg.generation_custody.clone();
     // The executor reports WAL open errors and signals success when the shard is ready.
     let (shard_ready_tx, shard_ready_rx) = flume::bounded::<Result<(), ShardError>>(1);
     let run_shard = move || {
@@ -4477,12 +4618,8 @@ pub fn spawn_shard(
             // without this link, SUBSCRIBE clients silently see
             // zero events.
             let event_bus = Arc::new(brain_ops::subscribe::EventBus::default());
-            // Wire the WAL sink. The sender lives on the writer
-            // (Send + Sync), the receiver is drained by a Glommio-
-            // local task spawned after the Wal is open (see "WAL
-            // drain task" below). Without this link the writer
-            // silently falls back to the bus-stamped-LSN path and
-            // subscribe --start-lsn finds an empty log.
+            // The writer and the resident owner share one WAL sink. The
+            // receiver stays on the shard executor with the open WAL.
             let (wal_sink, wal_drain_rx) = brain_ops::writer::channel_wal_sink();
             let wal_sink_for_ops: Arc<dyn brain_ops::writer::WalSink> = wal_sink.clone();
 
@@ -4787,6 +4924,16 @@ pub fn spawn_shard(
             // here. Not rebuilt: a second resolver over the same shard root
             // would re-open files this one already holds, which redb refuses.
             let stores = stores_for_closure;
+            let space_operations = space_operations::SpaceOperations::new(
+                stores.clone(),
+                generation_custody,
+                wal_sink.clone(),
+                redb_committed_watermark.clone(),
+            );
+            #[cfg(feature = "wal-crash-test-hooks")]
+            let space_operations =
+                space_operations.with_wal_sync_marker(cfg.wal_sync_marker.clone());
+            let space_operations = Arc::new(space_operations.with_reconciled_wal(reconciled_wal));
 
             let mut real_writer = RealWriterHandle::new_with_hype_cleanup(
                 stores.clone(),
@@ -5016,23 +5163,13 @@ pub fn spawn_shard(
             // `.await` inside the drain task doesn't conflict with
             // the main loop's borrow.
             //
-            // The task ends when the sender (held inside the
-            // writer's `Arc<dyn WalSink>`) is dropped — which happens
-            // at shard shutdown when the `OpsContext` Arc count
-            // hits zero.
+            // Closing the channel requires both the writer and the resident
+            // owner's sink handles to be released.
             let wal_cell_for_drain = wal_cell.clone();
             let redb_committed_watermark_for_drain = redb_committed_watermark.clone();
             let wal_drain = async move {
                 while let Ok(msg) = wal_drain_rx.recv_async().await {
-                    // Reclaim is an irreversible decision: losing its submitting
-                    // future must not let a checkpoint skip unapplied teardown.
-                    let contains_reclaim = msg.records.iter().any(|record| {
-                        record.kind == brain_storage::wal::kinds::WalRecordKind::Reclaim
-                    });
-                    let writer_batch = !msg.records.is_empty()
-                        && msg.records.iter().all(|record| {
-                            record.flags & brain_storage::wal::record::FLAG_SUBSCRIBE_EVENT == 0
-                        });
+                    let disposition = WalReplyDisposition::for_records(&msg.records);
                     let outcome = {
                         let guard = wal_cell_for_drain.borrow();
                         match guard.as_ref() {
@@ -5042,10 +5179,8 @@ pub fn spawn_shard(
                             // non-retryable. The detail is logged here because
                             // the client-facing message carries none of it.
                             Some(wal) => wal.append_many(msg.records).await.map_err(|e| {
-                                let mapped = brain_ops::writer::WalSinkError::from(e);
-                                if let brain_ops::writer::WalSinkError::StorageFaulted { detail } =
-                                    &mapped
-                                {
+                                let mapped = WalSinkError::from(e);
+                                if let WalSinkError::StorageFaulted { detail } = &mapped {
                                     tracing::error!(
                                         detail = %detail,
                                         "shard write-ahead log is terminally faulted; writes fail \
@@ -5054,27 +5189,10 @@ pub fn spawn_shard(
                                 }
                                 mapped
                             }),
-                            None => Err(brain_ops::writer::WalSinkError::Disconnected),
+                            None => Err(WalSinkError::Disconnected),
                         }
                     };
-                    let reservation = match &outcome {
-                        Ok(lsns) if writer_batch => lsns
-                            .first()
-                            .zip(lsns.last())
-                            .map(|(first, last)| (first.raw(), last.raw())),
-                        _ => None,
-                    };
-                    if let Some((first, last)) = reservation {
-                        redb_committed_watermark_for_drain.reserve(first, last);
-                        if msg.reply.send(outcome).is_err() && !contains_reclaim {
-                            // The submitting task is gone, so nothing will ever commit
-                            // or abandon this range; leaving it reserved would hold the
-                            // contiguous frontier below it for the life of the shard.
-                            redb_committed_watermark_for_drain.abandon(first, last);
-                        }
-                    } else {
-                        let _ = msg.reply.send(outcome);
-                    }
+                    disposition.complete(&redb_committed_watermark_for_drain, msg.reply, outcome);
                 }
             };
             let __wal_drain_task = glommio::spawn_local(wal_drain.in_current_span());
@@ -5689,6 +5807,8 @@ pub fn spawn_shard(
                 allocator,
                 wal: wal_cell,
                 ops,
+                space_operations,
+                writer: real_writer,
                 scheduler: Some(scheduler),
                 classifier_offload,
                 snapshot_source,
@@ -6206,6 +6326,8 @@ async fn shard_main_loop(
                     _ => None,
                 };
                 let ops = shard.ops.clone();
+                let space_operations = shard.space_operations.clone();
+                let writer = shard.writer.clone();
                 let arena = shard.arena.clone();
                 // Parking this receive also parks Ping, AllocSlot, and the
                 // other cheap requests. In-order service of a saturated shard
@@ -6214,25 +6336,99 @@ async fn shard_main_loop(
                 let cancellable = is_cancellable_read(&req);
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
                     dispatch_reply(reply_tx, cancellable, "DispatchOp", async move {
-                        let out = brain_ops::dispatch::dispatch(*req, caller, &ops).await;
-                        // Zero the arena slot only after this request's successful
-                        // commit. Detachment permits another request to commit in
-                        // between, but `hard_forget_slot` checks occupancy and
-                        // slot version: if an ENCODE reclaimed the slot, the
-                        // version check leaves the new memory's vector alone. The
-                        // plaintext is already gone from redb; the arena is its
-                        // at-rest copy and is either zeroed or provably belongs to
-                        // someone else.
+                        let authorized_ops = if let Some(txn_id) = native_transaction_id(&req) {
+                            let authority = space_operations
+                                .clone()
+                                .authorize_transaction_request(
+                                    caller.clone(),
+                                    txn_id,
+                                    Arc::clone(&ops.txn_store),
+                                )
+                                .await?;
+                            (*ops).clone().with_transaction_authority(authority)
+                        } else {
+                            (*ops).clone()
+                        };
+                        let out = match *req {
+                            RequestBody::Encode(request) => space_operations
+                                .encode(caller, request, &ops, writer)
+                                .await
+                                .map(|response| brain_ops::DispatchOutcome::single(
+                                    brain_protocol::envelope::response::ResponseBody::Encode(response),
+                                )),
+                            RequestBody::MemoryInspect(request) => space_operations
+                                .inspect(caller, request)
+                                .await
+                                .map(|response| brain_ops::DispatchOutcome::single(
+                                    brain_protocol::envelope::response::ResponseBody::MemoryInspect(response),
+                                )),
+                            RequestBody::Recall(request) => space_operations
+                                .recall(caller, request, &authorized_ops)
+                                .await
+                                .map(|response| brain_ops::DispatchOutcome::single(
+                                    brain_protocol::envelope::response::ResponseBody::Recall(response),
+                                )),
+                            RequestBody::SpaceCreate(request) => space_operations
+                                .create(caller, request)
+                                .await
+                                .map(|response| brain_ops::DispatchOutcome::single(
+                                    brain_protocol::envelope::response::ResponseBody::SpaceCreate(response),
+                                )),
+                            RequestBody::TxnBegin(request) => space_operations
+                                .begin_transaction(caller, request, &ops.txn_store)
+                                .await
+                                .map(|response| brain_ops::DispatchOutcome::single(
+                                    brain_protocol::envelope::response::ResponseBody::TxnBegin(response),
+                                )),
+                            RequestBody::TxnCommit(request) => space_operations
+                                .commit_transaction(
+                                    caller,
+                                    request.txn_id,
+                                    Arc::clone(&ops.txn_store),
+                                )
+                                .await
+                                .map(|response| brain_ops::DispatchOutcome::single(
+                                    brain_protocol::envelope::response::ResponseBody::TxnCommit(response),
+                                )),
+                            RequestBody::TxnAbort(request) => space_operations
+                                .abort_transaction(
+                                    caller,
+                                    request.txn_id,
+                                    Arc::clone(&ops.txn_store),
+                                )
+                                .await
+                                .map(|response| brain_ops::DispatchOutcome::single(
+                                    brain_protocol::envelope::response::ResponseBody::TxnAbort(response),
+                                )),
+                            other => {
+                                let buffered_transaction_operation = matches!(
+                                    &other,
+                                    RequestBody::Forget(_)
+                                        | RequestBody::Link(_)
+                                        | RequestBody::Unlink(_)
+                                );
+                                if native_transaction_id(&other).is_some()
+                                    && !buffered_transaction_operation
+                                {
+                                    Err(OpError::InvalidRequest(
+                                        "this transaction operation has no exact-generation WAL representation".into(),
+                                    ))
+                                } else {
+                                    brain_ops::dispatch::dispatch(other, caller, &authorized_ops).await
+                                }
+                            }
+                        };
+                        // Zero the arena slot only after a direct hard FORGET
+                        // commits. The slot/version check prevents erasing a
+                        // newer memory that reused this slot while the request
+                        // was detached from the receive loop.
                         if let (Some(id), Ok(_)) = (hard_forget_id, &out) {
                             let zeroed = {
                                 let mut arena = arena.borrow_mut();
                                 arena.hard_forget_slot(id.slot(), id.version())
                             };
                             if zeroed {
-                                tracing::debug!(
-                                    memory_id = ?id,
-                                    "hard forget: zeroed arena slot at rest"
-                                );
+                                tracing::debug!(memory_id = ?id, "hard forget: zeroed arena slot at rest");
                             }
                         }
                         out
@@ -6326,6 +6522,7 @@ async fn shard_main_loop(
     for _ in 0..max_in_flight {
         let _ = permit_rx.recv_async().await;
     }
+    shard.space_operations.clone().close().await;
 
     // Clean shutdown: drain worker scheduler and classifier → final snapshot → WAL
     // committer → arena msync. Order matters:
@@ -6958,6 +7155,87 @@ mod tests {
     use redb::ReadableTable;
     use tempfile::TempDir;
 
+    fn wal_reply_record(kind: WalRecordKind, flags: u8) -> WalRecord {
+        WalRecord {
+            lsn: Lsn::ZERO,
+            kind,
+            flags,
+            timestamp_ns: 0,
+            space_id_lo64: 0,
+            payload: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn wal_reply_disposition_keeps_synced_mutation_until_exact_commit() {
+        for kind in [
+            WalRecordKind::Reclaim,
+            WalRecordKind::SpaceEncode,
+            WalRecordKind::SpaceTransaction,
+        ] {
+            let watermark = RedbCommittedWatermark::sealed_through(10);
+            let (reply, receiver) = flume::bounded(1);
+            drop(receiver);
+            WalReplyDisposition::for_records(&[wal_reply_record(kind, 0)]).complete(
+                &watermark,
+                reply,
+                Ok(vec![Lsn(11)]),
+            );
+
+            let (reply, receiver) = flume::bounded(1);
+            WalReplyDisposition::for_records(&[wal_reply_record(WalRecordKind::Encode, 0)])
+                .complete(&watermark, reply, Ok(vec![Lsn(12)]));
+            assert_eq!(receiver.try_recv().unwrap().unwrap(), [Lsn(12)]);
+            watermark.commit(12, 12);
+            assert_eq!(watermark.load(), 10, "{kind:?} must survive lost reply");
+            watermark.commit(11, 11);
+            assert_eq!(watermark.load(), 12);
+        }
+    }
+
+    #[test]
+    fn wal_reply_disposition_abandons_ordinary_writes_with_lost_replies() {
+        let watermark = RedbCommittedWatermark::sealed_through(10);
+        let (reply, receiver) = flume::bounded(1);
+        drop(receiver);
+        WalReplyDisposition::for_records(&[wal_reply_record(WalRecordKind::Encode, 0)]).complete(
+            &watermark,
+            reply,
+            Ok(vec![Lsn(11)]),
+        );
+        watermark.reserve(12, 12);
+        watermark.commit(12, 12);
+        assert_eq!(watermark.load(), 12);
+    }
+
+    #[test]
+    fn wal_reply_disposition_keeps_empty_failed_and_subscriber_results_outside_metadata() {
+        let watermark = RedbCommittedWatermark::sealed_through(10);
+
+        let (reply, receiver) = flume::bounded(1);
+        WalReplyDisposition::for_records(&[]).complete(&watermark, reply, Ok(Vec::new()));
+        assert!(receiver.try_recv().unwrap().unwrap().is_empty());
+
+        let (reply, receiver) = flume::bounded(1);
+        WalReplyDisposition::for_records(&[wal_reply_record(WalRecordKind::SpaceEncode, 0)])
+            .complete(&watermark, reply, Err(WalSinkError::Disconnected));
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Err(WalSinkError::Disconnected)
+        ));
+
+        let (reply, receiver) = flume::bounded(1);
+        WalReplyDisposition::for_records(&[wal_reply_record(
+            WalRecordKind::Encode,
+            FLAG_SUBSCRIBE_EVENT,
+        )])
+        .complete(&watermark, reply, Ok(vec![Lsn(11)]));
+        assert_eq!(receiver.try_recv().unwrap().unwrap(), [Lsn(11)]);
+        watermark.reserve(12, 12);
+        watermark.commit(12, 12);
+        assert_eq!(watermark.load(), 12);
+    }
+
     struct WorkerSnapshotFixture {
         handle: Option<ShardHandle>,
         joiner: Option<ShardJoiner>,
@@ -7536,7 +7814,7 @@ mod tests {
         }
     }
 
-    fn stub_dispatcher() -> Arc<dyn Dispatcher> {
+    pub fn stub_dispatcher() -> Arc<dyn Dispatcher> {
         Arc::new(TestStubDispatcher {
             fingerprint: NO_MODEL,
         })
@@ -7598,32 +7876,20 @@ mod tests {
         assert!(ShardSpawnConfig::validate_pending_capacity(PendingCapacity::default()).is_ok());
     }
 
-    async fn encode_with_model_and_stop(dir: &Path, fingerprint: [u8; 16], text: &str) {
+    async fn encode_with_model_and_stop(
+        dir: &Path,
+        keys: Arc<keys::KeystoreKeySources>,
+        caller: brain_ops::RequestCaller,
+        fingerprint: [u8; 16],
+        text: &str,
+    ) {
         use brain_ops::DispatchOutcome;
-        use brain_protocol::envelope::request::{EncodeRequest, SpaceCreateRequest};
+        use brain_protocol::envelope::request::EncodeRequest;
         use brain_protocol::envelope::response::ResponseBody;
 
-        let mut cfg = stub_spawn_config(dir);
+        let mut cfg = stub_spawn_config(dir).with_generation_custody(Some(keys));
         cfg.dispatcher = Arc::new(TestStubDispatcher { fingerprint });
         let (handle, joiner) = spawn_shard(0, cfg).expect("spawn with offered model");
-        let mut caller = brain_ops::RequestCaller::for_tests();
-        caller.namespace = "shard-model-tests".into();
-        let created = handle
-            .dispatch_op(
-                RequestBody::SpaceCreate(SpaceCreateRequest {
-                    metadata: None,
-                    request_id: *uuid::Uuid::now_v7().as_bytes(),
-                    act_as: None,
-                }),
-                caller.clone(),
-                tracing::Span::none(),
-            )
-            .await
-            .expect("provision space");
-        assert!(matches!(
-            created,
-            DispatchOutcome::Single(ResponseBody::SpaceCreate(_)),
-        ));
         let encoded = handle
             .dispatch_op(
                 RequestBody::Encode(EncodeRequest {
@@ -7665,17 +7931,25 @@ mod tests {
 
         const MODEL_A: [u8; 16] = [0xA1; 16];
         const MODEL_B: [u8; 16] = [0xB2; 16];
-        let dir = TempDir::new().unwrap();
+        let (dir, keys, caller) = space_operations::published_encode_fixture();
         let arena_path = dir.path().join("0/arena.bin");
 
-        encode_with_model_and_stop(dir.path(), MODEL_A, "first memory").await;
+        encode_with_model_and_stop(
+            dir.path(),
+            keys.clone(),
+            caller.clone(),
+            MODEL_A,
+            "first memory",
+        )
+        .await;
         assert_eq!(stored_model(dir.path()), BoundModel::Bound(MODEL_A));
         std::fs::remove_file(&arena_path).unwrap();
-        encode_with_model_and_stop(dir.path(), MODEL_A, "second memory").await;
+        encode_with_model_and_stop(dir.path(), keys.clone(), caller, MODEL_A, "second memory")
+            .await;
         assert_eq!(stored_model(dir.path()), BoundModel::Bound(MODEL_A));
 
         std::fs::remove_file(&arena_path).unwrap();
-        let mut cfg = stub_spawn_config(dir.path());
+        let mut cfg = stub_spawn_config(dir.path()).with_generation_custody(Some(keys.clone()));
         cfg.dispatcher = Arc::new(TestStubDispatcher {
             fingerprint: MODEL_B,
         });
@@ -7696,7 +7970,7 @@ mod tests {
         drop(arena);
 
         std::fs::write(&arena_path, []).unwrap();
-        let mut cfg = stub_spawn_config(dir.path());
+        let mut cfg = stub_spawn_config(dir.path()).with_generation_custody(Some(keys));
         cfg.dispatcher = Arc::new(TestStubDispatcher {
             fingerprint: MODEL_B,
         });
@@ -7713,11 +7987,19 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zero_fingerprint_keeps_encoding_without_binding_a_model() {
-        let dir = TempDir::new().unwrap();
-        encode_with_model_and_stop(dir.path(), NO_MODEL, "unbound first memory").await;
+        let (dir, keys, caller) = space_operations::published_encode_fixture();
+        encode_with_model_and_stop(
+            dir.path(),
+            keys.clone(),
+            caller.clone(),
+            NO_MODEL,
+            "unbound first memory",
+        )
+        .await;
         assert_eq!(stored_model(dir.path()), BoundModel::Unbound);
         std::fs::remove_file(dir.path().join("0/arena.bin")).unwrap();
-        encode_with_model_and_stop(dir.path(), NO_MODEL, "unbound second memory").await;
+        encode_with_model_and_stop(dir.path(), keys, caller, NO_MODEL, "unbound second memory")
+            .await;
         assert_eq!(stored_model(dir.path()), BoundModel::Unbound);
         let paths = ShardPaths::at(dir.path().join("0"));
         let uuid = read_or_generate_uuid(&paths.shard_uuid()).unwrap();
@@ -9639,10 +9921,8 @@ mod tests {
         let Ok(table) = rtxn.open_table(MEMORIES_TABLE) else {
             return false;
         };
-        table
-            .get(&memory_id.to_be_bytes())
-            .expect("memory lookup")
-            .is_some()
+        let hit = table.get(&memory_id.to_be_bytes()).expect("memory lookup");
+        hit.is_some()
     }
 
     fn replay_vector_encode(

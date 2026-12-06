@@ -27,6 +27,7 @@
 //!   no-op-skips it on re-drain. That gate is the forced-re-extraction
 //!   knob — backfill itself never deletes prior derivations.
 
+use redb::ReadableTable;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -296,7 +297,7 @@ impl BackfillWorker {
                 if next.is_none_or(|current| candidate < current) {
                     next = Some(candidate);
                 }
-            }
+            };
         }
         Ok(next)
     }

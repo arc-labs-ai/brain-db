@@ -7,6 +7,7 @@
 //! - Validation + replay error paths
 
 use brain_ops::clock::TxnClock;
+use redb::ReadableTable;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -548,7 +549,8 @@ fn txn_pending_capacity_refusal_can_retry_same_id() {
             let table = rtxn
                 .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
                 .unwrap();
-            table.get(mid.to_be_bytes()).unwrap().is_some()
+            let hit = table.get(mid.to_be_bytes()).unwrap();
+            hit.is_some()
         };
 
         let err = dispatch(
@@ -772,6 +774,120 @@ fn plan_in_txn_traverses_pending_link() {
         assert_eq!(outside.plan_status, Some(WirePlanStatus::NoPathFound));
 
         let _ = abort(&fix, txn).await;
+    })
+}
+
+#[test]
+fn scoped_txn_lens_reads_the_frozen_authority_buffer() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let space = brain_core::SpaceId::from([0xA2; 16]);
+        let caller = brain_ops::RequestCaller::from_scope(
+            space,
+            [0xA3; 16],
+            [0xA4; 16],
+            "scoped-tenant".into(),
+            brain_metadata::api_keys::bits::FULL,
+        )
+        .with_space_string("scoped-lens".into())
+        .with_confidential_transport();
+        let a = match single_body(
+            dispatch(
+                RequestBody::Encode(encode_req([0xA6; 16], "scoped plan source", None)),
+                caller.clone(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        ) {
+            ResponseBody::Encode(response) => response.memory_id,
+            other => panic!("expected scoped ENCODE, got {other:?}"),
+        };
+        let b = match single_body(
+            dispatch(
+                RequestBody::Encode(encode_req([0xA7; 16], "scoped plan target", None)),
+                caller.clone(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        ) {
+            ResponseBody::Encode(response) => response.memory_id,
+            other => panic!("expected scoped ENCODE, got {other:?}"),
+        };
+        let namespace = {
+            let shared = fix.ctx.executor.stores.shared();
+            let rtxn = shared.read_txn().unwrap();
+            brain_metadata::namespace::namespace_lookup_by_name(&rtxn, "scoped-tenant")
+                .unwrap()
+                .unwrap()
+        };
+        let identity = brain_storage::SpaceIdentity::new(
+            fix.ctx
+                .executor
+                .stores
+                .namespace_paths(namespace)
+                .unwrap()
+                .uuid(),
+            space,
+            uuid::Uuid::from_bytes([0xA3; 16]),
+        )
+        .unwrap();
+        let authority = brain_ops::handlers::txn::TxnAuthority::new(
+            identity,
+            namespace,
+            space,
+            "scoped-lens".into(),
+            None,
+            brain_core::TrustTier::Asserted,
+            [0; 16],
+        )
+        .unwrap();
+        let txn_id = [0xA5; 16];
+        fix.ctx
+            .txn_store
+            .begin_scoped(txn_id, 60, authority.clone())
+            .unwrap();
+        let scoped_ctx = fix.ctx.clone().with_transaction_authority(authority);
+        for (kind, request_id) in [
+            (EdgeKindWire::Caused, [0xA8; 16]),
+            (EdgeKindWire::Supports, [0xA9; 16]),
+        ] {
+            let _ = unwrap_link(
+                dispatch(
+                    RequestBody::Link(link_req(a, b, kind, 1.0, request_id, Some(txn_id))),
+                    caller.clone(),
+                    &scoped_ctx,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+
+        let plan = unwrap_plan(
+            dispatch(
+                RequestBody::Plan(plan_req(a, b, 3, Some(txn_id))),
+                caller.clone(),
+                &scoped_ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(plan.plan_status, Some(WirePlanStatus::GoalReached));
+
+        let reason = unwrap_reason(
+            dispatch(
+                RequestBody::Reason(reason_req(a, 2, Some(txn_id))),
+                caller,
+                &scoped_ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(reason
+            .inferences
+            .iter()
+            .any(|inference| inference.supporting_memories.contains(&b)));
     })
 }
 

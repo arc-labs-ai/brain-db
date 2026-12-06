@@ -5,6 +5,7 @@
 //! by the namespace a space purge names, so a memory's lexical document is
 //! only ever written to its own tenant's index.
 
+use redb::ReadableTable;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

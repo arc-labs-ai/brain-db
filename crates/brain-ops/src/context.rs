@@ -145,6 +145,9 @@ pub struct OpsContext {
     /// end user's mentions under the delegating key would put one identity
     /// on all of them and take them all out of reach of any one erasure.
     pub caller_subject: Option<brain_metadata::tables::entity_mention::SubjectId>,
+    /// The transaction's begin-time generation and actor scope, installed
+    /// only after the server validates it against the authenticated request.
+    transaction_authority: Option<crate::handlers::txn::TxnAuthority>,
     /// Planner-side config + budgets. Defaults are fine for v1; the
     /// builder is here so the server can override budgets at startup.
     pub planner_ctx: PlannerContext,
@@ -308,6 +311,47 @@ pub struct OpsContext {
 }
 
 impl OpsContext {
+    /// Add the exact authority resolved and validated by the space owner for
+    /// this request. Ordinary request contexts leave it absent.
+    #[must_use]
+    pub fn with_transaction_authority(
+        mut self,
+        authority: crate::handlers::txn::TxnAuthority,
+    ) -> Self {
+        self.transaction_authority = Some(authority);
+        self
+    }
+
+    /// The verified transaction authority, if this request was scoped by the
+    /// native space owner.
+    #[must_use]
+    pub fn transaction_authority(&self) -> Option<&crate::handlers::txn::TxnAuthority> {
+        self.transaction_authority.as_ref()
+    }
+
+    /// Validate and access the active transaction through its frozen exact
+    /// authority when the native space owner has authenticated this request.
+    /// The connection-scoped API remains for in-process and non-space callers.
+    pub fn with_transaction_buffer<R>(
+        &self,
+        txn_id: [u8; 16],
+        f: impl FnOnce(&mut crate::handlers::txn::TxnBuffer) -> Result<R, crate::OpError>,
+    ) -> Result<R, crate::OpError> {
+        match self.transaction_authority() {
+            Some(authority) => self.txn_store.with_scoped_buffer(txn_id, authority, f),
+            None => self
+                .txn_store
+                .with_buffer(txn_id, self.caller_connection_id, f),
+        }
+    }
+
+    /// Validate the active transaction with the same authority rules used by
+    /// buffer access. Scoped entries are intentionally invisible to legacy
+    /// connection-only APIs.
+    pub fn validate_transaction_active(&self, txn_id: [u8; 16]) -> Result<(), crate::OpError> {
+        self.with_transaction_buffer(txn_id, |_| Ok(()))
+    }
+
     /// Returns the shard's cleanup worker, shared by all clones of this context.
     pub fn hype_cleanup(&self) -> &HypeCleanup {
         &self.hype_cleanup
@@ -321,8 +365,8 @@ impl OpsContext {
     /// it, and never by accident.
     #[must_use]
     pub fn writes_to_knowledge_space(&self) -> bool {
-        <[u8; 16]>::from(self.executor.caller_space)
-            == brain_metadata::knowledge_space(self.executor.caller_namespace.raw())
+        brain_metadata::RowScope::new(self.executor.caller_namespace, self.executor.caller_space)
+            .is_knowledge_space()
     }
 
     /// The subject a memory this request writes is filed under (§3c).
@@ -351,15 +395,12 @@ impl OpsContext {
     pub fn memory_subject(
         &self,
     ) -> Result<Option<brain_metadata::tables::memory::MemorySubject>, crate::error::OpError> {
-        if self.writes_to_knowledge_space() {
-            return Ok(None);
-        }
-        match self.caller_subject {
-            None => Ok(None),
-            Some(s) => brain_metadata::tables::memory::MemorySubject::new(s)
-                .map(Some)
-                .map_err(|e| crate::error::OpError::InvalidRequest(e.to_string())),
-        }
+        brain_metadata::tables::memory::MemorySubject::for_scope(
+            self.executor.caller_namespace,
+            self.executor.caller_space,
+            self.caller_subject,
+        )
+        .map_err(|error| crate::error::OpError::InvalidRequest(error.to_string()))
     }
 
     /// Build an `OpsContext` with all three retrievers wired up. Every
@@ -399,6 +440,7 @@ impl OpsContext {
             caller_trust_tier: brain_core::TrustTier::Observed,
             caller_writer_channel: brain_core::WriterChannel::first_party(0),
             caller_subject: None,
+            transaction_authority: None,
             planner_ctx: PlannerContext::default(),
             shard_count: 1,
             txn_store: Arc::new(TxnStore::new()),

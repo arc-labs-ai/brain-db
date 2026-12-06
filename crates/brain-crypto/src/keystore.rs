@@ -106,7 +106,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest::{digest, SHA256};
@@ -117,9 +116,14 @@ use crate::destruction_log::{
     hex, verify_chain, ChainHash, DestructionRecord, LogError, LogSigner, LogVerifier,
     SignedRecord, GENESIS, SIGNED_RECORD_LEN,
 };
+use crate::generation::{GenerationBindingId, GenerationKeyNames, GenerationProbe};
 use crate::sealed::{Binding, CryptoError, KeyRing, SealedSecret};
 use crate::space_key::{wrapping_ring, NameTagMacKey, ReindexRefused, SpaceKey, TagReindex};
 use crate::write_once::{ReplicaError, WriteOnceReplica};
+
+mod persistence;
+pub use persistence::KeyPersistenceError;
+use persistence::Persistence;
 
 /// Bytes in a data key. A data key is 256 bits of stored randomness and is
 /// never derived from the space key or the subject id: a derived key is
@@ -135,6 +139,29 @@ pub const DATA_KEY_LEN: usize = 32;
 /// nothing to migrate to, because the key material in it cannot be read in
 /// order to be re-sealed.
 const STATE_FORMAT: u32 = 1;
+const GENERATION_STATE_FORMAT: u32 = 2;
+const GENERATION_ROOT_PURPOSE: &str = "brain/keystore/generation-root/v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CustodyFormat {
+    Current,
+    Generation,
+}
+
+#[derive(Clone, Copy)]
+enum GenerationAdmission {
+    Fresh,
+    Existing,
+}
+
+impl CustodyFormat {
+    fn version(self) -> u32 {
+        match self {
+            Self::Current => STATE_FORMAT,
+            Self::Generation => GENERATION_STATE_FORMAT,
+        }
+    }
+}
 
 /// The payload class of a space key's own slot, sealed under the deployment
 /// key ring.
@@ -442,6 +469,20 @@ pub struct Replayed {
 /// What can go wrong opening or using a keystore.
 #[derive(Debug, thiserror::Error)]
 pub enum KeystoreError {
+    #[error("existing generation custody state is missing")]
+    GenerationStateMissing,
+    #[error("fresh generation custody already has state")]
+    GenerationStateExists,
+    #[error("generation custody owner or persisted state is unreconciled")]
+    GenerationUnreconciled,
+    #[error("generation custody state changed; reopen required")]
+    GenerationStateChanged,
+    #[error("generation root binding does not match")]
+    GenerationBindingMismatch,
+    #[error("generation root has an invalid binding envelope")]
+    InvalidGenerationEnvelope,
+    #[error("keystore persistence: {0}")]
+    Persistence(#[from] KeyPersistenceError),
     /// The keystore is behind the anchored destruction log: it carries wrapped
     /// keys that have been destroyed. It does not open until the missing
     /// records are replayed into it.
@@ -703,16 +744,41 @@ enum Behind {
 /// An open keystore: at or ahead of the anchored destruction log, and able to
 /// unwrap.
 pub struct Keystore<R: WriteOnceReplica> {
-    path: PathBuf,
+    persistence: Persistence,
+    format: CustodyFormat,
     state: State,
     replica: R,
     verifier: LogVerifier,
 }
 
+/// Authenticated observation, not a revocable lifecycle or plaintext-key lease.
+#[derive(Debug)]
+pub struct GenerationRootProof {
+    names: GenerationKeyNames,
+    binding: GenerationBindingId,
+    key_id: KeyId,
+    rotation: u32,
+}
+
+impl GenerationRootProof {
+    pub fn names(&self) -> &GenerationKeyNames {
+        &self.names
+    }
+    pub fn binding(&self) -> GenerationBindingId {
+        self.binding
+    }
+    pub fn key_id(&self) -> KeyId {
+        self.key_id
+    }
+    pub fn rotation(&self) -> u32 {
+        self.rotation
+    }
+}
+
 impl<R: WriteOnceReplica> fmt::Debug for Keystore<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Keystore")
-            .field("path", &self.path)
+            .field("path", &self.persistence.path())
             .field("space_keys", &self.state.space_keys.len())
             .field("wrapped", &self.state.wrapped.len())
             .field("destroyed", &self.state.tombstones.len())
@@ -722,6 +788,35 @@ impl<R: WriteOnceReplica> fmt::Debug for Keystore<R> {
 }
 
 impl<R: WriteOnceReplica> Keystore<R> {
+    #[cfg(test)]
+    fn inject_persistence_fault(&mut self, point: Option<persistence::FaultPoint>) {
+        self.persistence.inject(point);
+    }
+
+    #[cfg(test)]
+    pub fn generation_sync_fault(&mut self, fail: bool) {
+        self.inject_persistence_fault(if fail {
+            Some(persistence::FaultPoint::DirectorySync)
+        } else {
+            None
+        });
+    }
+
+    #[cfg(test)]
+    pub fn rewrite_generation_binding_fixture(
+        path: &Path,
+        key_id: KeyId,
+        binding: [u8; 16],
+    ) -> Result<(), KeystoreError> {
+        let mut state = load_format(path, CustodyFormat::Generation)?;
+        let entry = state
+            .space_keys
+            .get_mut(&key_id)
+            .ok_or(KeystoreError::UnknownSpaceKey { key_id })?;
+        entry.sealed.ciphertext[..16].copy_from_slice(&binding);
+        save_format(path, &state, CustodyFormat::Generation)
+    }
+
     /// Open the keystore at `path` against its destruction log.
     ///
     /// An absent file is a keystore with no keys, which is how a deployment
@@ -737,14 +832,81 @@ impl<R: WriteOnceReplica> Keystore<R> {
     /// [`KeystoreError::ReplicaUnavailable`] when the replica cannot be
     /// reached, [`KeystoreError::State`] when the file cannot be read.
     pub fn open(path: &Path, replica: R, verifier: LogVerifier) -> Result<Self, KeystoreError> {
-        let mut state = load(path)?;
-        reconcile(path, &mut state, &replica, &verifier, Behind::Refuse)?;
+        Self::open_format(path, replica, verifier, CustodyFormat::Current)
+    }
+
+    fn open_format(
+        path: &Path,
+        replica: R,
+        verifier: LogVerifier,
+        format: CustodyFormat,
+    ) -> Result<Self, KeystoreError> {
+        let persistence = Persistence::open(path)?;
+        let mut state = load_format(path, format)?;
+        reconcile(
+            path,
+            &mut state,
+            &replica,
+            &verifier,
+            Behind::Refuse,
+            format,
+        )?;
         Ok(Self {
-            path: path.to_path_buf(),
+            persistence,
+            format,
             state,
             replica,
             verifier,
         })
+    }
+
+    /// Explicit format2 admission. A new owner cannot adopt an existing file;
+    /// an existing owner cannot turn absence into a fresh keystore.
+    pub fn create_generation(
+        path: &Path,
+        replica: R,
+        verifier: LogVerifier,
+    ) -> Result<Self, KeystoreError> {
+        Self::admit_generation(path, replica, verifier, GenerationAdmission::Fresh)
+    }
+
+    pub fn open_existing_generation(
+        path: &Path,
+        replica: R,
+        verifier: LogVerifier,
+    ) -> Result<Self, KeystoreError> {
+        Self::admit_generation(path, replica, verifier, GenerationAdmission::Existing)
+    }
+
+    fn admit_generation(
+        path: &Path,
+        replica: R,
+        verifier: LogVerifier,
+        admission: GenerationAdmission,
+    ) -> Result<Self, KeystoreError> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(KeystoreError::GenerationUnreconciled)
+            }
+            Ok(_) if matches!(admission, GenerationAdmission::Fresh) => {
+                return Err(KeystoreError::GenerationStateExists)
+            }
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && matches!(admission, GenerationAdmission::Existing) =>
+            {
+                return Err(KeystoreError::GenerationStateMissing)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(KeystoreError::State {
+                    path: path.to_owned(),
+                    source,
+                })
+            }
+        }
+        Self::open_format(path, replica, verifier, CustodyFormat::Generation)
     }
 
     /// Mint the space key for `(namespace, space)`, wrapped under the
@@ -765,6 +927,20 @@ impl<R: WriteOnceReplica> Keystore<R> {
         namespace: &str,
         space: &str,
     ) -> Result<KeyId, KeystoreError> {
+        self.mint_root(ring, namespace, space, None)
+    }
+
+    fn mint_root(
+        &mut self,
+        ring: &KeyRing,
+        namespace: &str,
+        space: &str,
+        binding: Option<GenerationBindingId>,
+    ) -> Result<KeyId, KeystoreError> {
+        self.persistence.require_ready()?;
+        if (self.format == CustodyFormat::Generation) != binding.is_some() {
+            return Err(KeystoreError::InvalidGenerationEnvelope);
+        }
         let key_id = KeyId::space_key(namespace, space);
         if let Some(t) = self.state.tombstones.get(&key_id) {
             return Err(KeystoreError::SpaceKeyDestroyed { key_id, seq: t.seq });
@@ -773,10 +949,9 @@ impl<R: WriteOnceReplica> Keystore<R> {
             return Err(KeystoreError::SpaceKeyExists { key_id });
         }
         let space_key = SpaceKey::generate()?;
-        let sealed = ring.seal(
-            space_key.expose(),
-            space_key_binding(namespace, &space_slot(key_id, FIRST_GENERATION)),
-        )?;
+        let slot = root_slot(key_id, FIRST_GENERATION, binding);
+        let sealed = ring.seal(space_key.expose(), root_binding(namespace, &slot, binding))?;
+        let sealed = with_binding_prefix(sealed, binding);
         self.state.space_keys.insert(
             key_id,
             SpaceKeyEntry {
@@ -784,20 +959,125 @@ impl<R: WriteOnceReplica> Keystore<R> {
                 sealed,
             },
         );
-        save(&self.path, &self.state)?;
+        // The exclusive mutable borrow hides this insertion until commit returns.
+        // A failed commit removes exactly this new slot, including on uncertainty.
+        if let Err(error) = save_owned(&mut self.persistence, &self.state, self.format) {
+            self.state.space_keys.remove(&key_id);
+            return Err(error);
+        }
         Ok(key_id)
+    }
+
+    pub fn mint_generation_root(
+        &mut self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+    ) -> Result<GenerationRootProof, KeystoreError> {
+        let binding = GenerationBindingId::generate()?;
+        self.mint_root(ring, names.namespace(), names.space(), Some(binding))?;
+        match self.probe_generation_root(ring, names, Some(binding))? {
+            GenerationProbe::Live(proof) => Ok(proof),
+            _ => Err(KeystoreError::GenerationUnreconciled),
+        }
+    }
+
+    /// Prove only this exact format2 root after custody and anchored-log checks.
+    pub fn probe_generation_root(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        expected: Option<GenerationBindingId>,
+    ) -> Result<GenerationProbe, KeystoreError> {
+        self.persistence.require_ready()?;
+        if self.format != CustodyFormat::Generation {
+            return Err(KeystoreError::InvalidGenerationEnvelope);
+        }
+        if !self.state.pending.is_empty() {
+            return Err(KeystoreError::GenerationUnreconciled);
+        }
+        match fs::symlink_metadata(self.persistence.path().with_extension("tmp")) {
+            Ok(_) => return Err(KeystoreError::GenerationUnreconciled),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(KeystoreError::State {
+                    path: self.persistence.path().to_owned(),
+                    source,
+                })
+            }
+        }
+        match fs::symlink_metadata(self.persistence.path()) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(KeystoreError::GenerationUnreconciled),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(KeystoreError::GenerationStateMissing)
+            }
+            Err(source) => {
+                return Err(KeystoreError::State {
+                    path: self.persistence.path().to_owned(),
+                    source,
+                })
+            }
+        }
+        let disk = load_format(self.persistence.path(), self.format)?;
+        let key_id = KeyId::space_key(names.namespace(), names.space());
+        if !same_root(
+            self.state.space_keys.get(&key_id),
+            disk.space_keys.get(&key_id),
+        ) || self
+            .state
+            .tombstones
+            .get(&key_id)
+            .map(|t| (t.seq, t.record_hash))
+            != disk.tombstones.get(&key_id).map(|t| (t.seq, t.record_hash))
+            || self.state.applied_through != disk.applied_through
+            || self.state.applied_head != disk.applied_head
+            || !disk.pending.is_empty()
+        {
+            return Err(KeystoreError::GenerationStateChanged);
+        }
+        let records = self.replica.read_from(1)?;
+        verify_chain(&records, 1, GENESIS, &self.verifier)?;
+        if records.last().map_or(0, |record| record.record.seq) != self.replica.head_seq()?
+            || records.last().map_or(0, |record| record.record.seq) != self.state.applied_through
+            || records.last().map_or(GENESIS, |record| record.hash()) != self.state.applied_head
+        {
+            return Err(KeystoreError::GenerationUnreconciled);
+        }
+        if let Some(tombstone) = self.state.tombstones.get(&key_id) {
+            return Ok(GenerationProbe::Destroyed(*tombstone));
+        }
+        let Some(entry) = self.state.space_keys.get(&key_id) else {
+            return Ok(GenerationProbe::Absent);
+        };
+        let binding = generation_binding(&entry.sealed)?;
+        let material = self.space_key_material(ring, names.namespace(), key_id)?;
+        SpaceKey::from_bytes(&material)?;
+        if expected.is_some_and(|expected| expected != binding) {
+            return Err(KeystoreError::GenerationBindingMismatch);
+        }
+        Ok(GenerationProbe::Live(GenerationRootProof {
+            names: names.clone(),
+            binding,
+            key_id,
+            rotation: entry.generation,
+        }))
     }
 
     /// Whether `(namespace, space)` has a live space key.
     #[must_use]
     pub fn holds_space_key(&self, namespace: &str, space: &str) -> bool {
         let id = KeyId::space_key(namespace, space);
-        !self.state.tombstones.contains_key(&id) && self.state.space_keys.contains_key(&id)
+        self.persistence.ready()
+            && !self.state.tombstones.contains_key(&id)
+            && self.state.space_keys.contains_key(&id)
     }
 
     /// Which rotation of its key a space is on, or `None` if it has none.
     #[must_use]
     pub fn space_key_generation(&self, namespace: &str, space: &str) -> Option<u32> {
+        if !self.persistence.ready() {
+            return None;
+        }
         self.state
             .space_keys
             .get(&KeyId::space_key(namespace, space))
@@ -903,6 +1183,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         namespace: &str,
         key_id: KeyId,
     ) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
+        self.persistence.require_ready()?;
         if let Some(t) = self.state.tombstones.get(&key_id) {
             return Err(KeystoreError::KeyDestroyed { key_id, seq: t.seq });
         }
@@ -910,6 +1191,78 @@ impl<R: WriteOnceReplica> Keystore<R> {
             return Err(KeystoreError::UnknownDataKey { key_id });
         }
         self.wrapped_material(ring, namespace, key_id)
+    }
+
+    /// Admit one stored random payload key beneath the authenticated live root.
+    pub fn admit_generation_payload(
+        &mut self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+        subject: Option<&str>,
+    ) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
+        match self.probe_generation_root(ring, names, Some(binding))? {
+            GenerationProbe::Live(_) => {}
+            GenerationProbe::Absent => {
+                return Err(KeystoreError::UnknownSpaceKey {
+                    key_id: KeyId::space_key(names.namespace(), names.space()),
+                })
+            }
+            GenerationProbe::Destroyed(tombstone) => {
+                return Err(KeystoreError::KeyDestroyed {
+                    key_id: KeyId::space_key(names.namespace(), names.space()),
+                    seq: tombstone.seq,
+                })
+            }
+        }
+        match self.unwrap_generation_payload(ring, names, binding, subject) {
+            Ok(material) => Ok(material),
+            Err(KeystoreError::UnknownDataKey { key_id }) => {
+                let material = generate_data_key()?;
+                self.wrap_data_key(
+                    ring,
+                    names.namespace(),
+                    names.space(),
+                    key_id,
+                    material.as_ref(),
+                )?;
+                self.unwrap_generation_payload(ring, names, binding, subject)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Open a directly wrapped payload key under the admitted generation root.
+    pub fn unwrap_generation_payload(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+        subject: Option<&str>,
+    ) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
+        let key_id = match subject {
+            Some(subject) => KeyId::subject_data_key(names.namespace(), names.space(), subject),
+            None => KeyId::space_payload_key(names.namespace(), names.space()),
+        };
+        let root = KeyId::space_key(names.namespace(), names.space());
+        let entry = self
+            .state
+            .space_keys
+            .get(&root)
+            .ok_or(KeystoreError::UnknownSpaceKey { key_id: root })?;
+        if self.format != CustodyFormat::Generation || generation_binding(&entry.sealed)? != binding
+        {
+            return Err(KeystoreError::GenerationBindingMismatch);
+        }
+        if self
+            .state
+            .wrapped
+            .get(&key_id)
+            .is_some_and(|entry| entry.parent != root)
+        {
+            return Err(KeystoreError::GenerationBindingMismatch);
+        }
+        self.unwrap_data_key(ring, names.namespace(), key_id)
     }
 
     /// Every key wrapped directly beneath `parent`, in id order.
@@ -967,6 +1320,9 @@ impl<R: WriteOnceReplica> Keystore<R> {
     /// it asks. No crypto, so it is a predicate and not an attempt.
     #[must_use]
     pub fn holds_data_key(&self, key_id: KeyId) -> bool {
+        if !self.persistence.ready() {
+            return false;
+        }
         if self.state.tombstones.contains_key(&key_id) || !self.state.wrapped.contains_key(&key_id)
         {
             return false;
@@ -1007,6 +1363,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         space: &str,
         reindex: &mut impl TagReindex,
     ) -> Result<Rotated, KeystoreError> {
+        self.persistence.require_ready()?;
         let key_id = KeyId::space_key(namespace, space);
         let from_generation = self
             .state
@@ -1021,15 +1378,34 @@ impl<R: WriteOnceReplica> Keystore<R> {
 
         let children = self.wrappings_beneath(key_id);
 
+        let binding = if self.format == CustodyFormat::Generation {
+            Some(generation_binding(
+                &self
+                    .state
+                    .space_keys
+                    .get(&key_id)
+                    .ok_or(KeystoreError::UnknownSpaceKey { key_id })?
+                    .sealed,
+            )?)
+        } else {
+            None
+        };
         let mut next = self.state.clone();
         next.space_keys.insert(
             key_id,
             SpaceKeyEntry {
                 generation: to_generation,
-                sealed: ring.seal(
-                    new.expose(),
-                    space_key_binding(namespace, &space_slot(key_id, to_generation)),
-                )?,
+                sealed: with_binding_prefix(
+                    ring.seal(
+                        new.expose(),
+                        root_binding(
+                            namespace,
+                            &root_slot(key_id, to_generation, binding),
+                            binding,
+                        ),
+                    )?,
+                    binding,
+                ),
             },
         );
         let new_ring = wrapping_ring(new.expose(), to_generation)?;
@@ -1062,10 +1438,12 @@ impl<R: WriteOnceReplica> Keystore<R> {
             )
             .map_err(|source| KeystoreError::RotationRefused { key_id, source })?;
 
-        save(&self.path, &next).map_err(|source| KeystoreError::RotationNotDurable {
-            key_id,
-            tags_reindexed,
-            source: Box::new(source),
+        save_owned(&mut self.persistence, &next, self.format).map_err(|source| {
+            KeystoreError::RotationNotDurable {
+                key_id,
+                tags_reindexed,
+                source: Box::new(source),
+            }
         })?;
         self.state = next;
 
@@ -1151,6 +1529,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         space: &str,
         released: &impl PurgeReleased,
     ) -> Result<Collected, KeystoreError> {
+        self.persistence.require_ready()?;
         let key_id = KeyId::space_key(namespace, space);
         if self.state.space_keys.contains_key(&key_id) {
             return Err(KeystoreError::SpaceKeyLive { key_id });
@@ -1169,7 +1548,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         for slot in &dead {
             self.state.wrapped.remove(slot);
         }
-        save(&self.path, &self.state)?;
+        save_owned(&mut self.persistence, &self.state, self.format)?;
 
         Ok(Collected {
             space_key: key_id,
@@ -1188,6 +1567,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         key_id: KeyId,
         key: &[u8],
     ) -> Result<(), KeystoreError> {
+        self.persistence.require_ready()?;
         if key.len() != DATA_KEY_LEN {
             return Err(KeystoreError::InvalidDataKey);
         }
@@ -1226,7 +1606,11 @@ impl<R: WriteOnceReplica> Keystore<R> {
                 sealed,
             },
         );
-        save(&self.path, &self.state)
+        if let Err(error) = save_owned(&mut self.persistence, &self.state, self.format) {
+            self.state.wrapped.remove(&key_id);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// The key material in a wrapped slot, resolved up its chain to the space
@@ -1293,6 +1677,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         namespace: &str,
         key_id: KeyId,
     ) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
+        self.persistence.require_ready()?;
         if let Some(t) = self.state.tombstones.get(&key_id) {
             return Err(KeystoreError::SpaceKeyDestroyed { key_id, seq: t.seq });
         }
@@ -1301,10 +1686,16 @@ impl<R: WriteOnceReplica> Keystore<R> {
             .space_keys
             .get(&key_id)
             .ok_or(KeystoreError::UnknownSpaceKey { key_id })?;
-        Ok(ring.open(
-            &entry.sealed,
-            space_key_binding(namespace, &space_slot(key_id, entry.generation)),
-        )?)
+        if self.format == CustodyFormat::Generation {
+            let (binding, sealed) = generation_envelope(&entry.sealed)?;
+            let slot = root_slot(key_id, entry.generation, Some(binding));
+            Ok(ring.open(&sealed, root_binding(namespace, &slot, Some(binding)))?)
+        } else {
+            Ok(ring.open(
+                &entry.sealed,
+                space_key_binding(namespace, &space_slot(key_id, entry.generation)),
+            )?)
+        }
     }
 
     /// The space key a wrapped slot's chain roots at, for the enumerations a
@@ -1345,12 +1736,14 @@ impl<R: WriteOnceReplica> Keystore<R> {
         key_id: KeyId,
         now_unix_ms: u64,
     ) -> Result<Destroyed, KeystoreError> {
+        self.persistence.require_ready()?;
         reconcile(
-            &self.path,
+            self.persistence.path(),
             &mut self.state,
             &self.replica,
             &self.verifier,
             Behind::Refuse,
+            self.format,
         )?;
 
         if let Some(tombstone) = self.state.tombstones.get(&key_id).copied() {
@@ -1374,7 +1767,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         // on leaves a pending destruction, never a tombstone for a key that
         // still exists.
         self.state.pending.insert(record.seq, signed);
-        save(&self.path, &self.state)?;
+        save_owned(&mut self.persistence, &self.state, self.format)?;
 
         self.replica
             .append(&signed)
@@ -1384,7 +1777,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
             })?;
 
         let key_was_live = apply(&mut self.state, &signed);
-        save(&self.path, &self.state)?;
+        save_owned(&mut self.persistence, &self.state, self.format)?;
 
         Ok(Destroyed {
             key_id,
@@ -1461,7 +1854,14 @@ pub fn replay_destructions(
 ) -> Result<Replayed, KeystoreError> {
     let mut state = load(path)?;
     let from_seq = state.applied_through;
-    let destroyed = reconcile(path, &mut state, replica, verifier, Behind::Replay)?;
+    let destroyed = reconcile(
+        path,
+        &mut state,
+        replica,
+        verifier,
+        Behind::Replay,
+        CustodyFormat::Current,
+    )?;
     Ok(Replayed {
         from_seq,
         through_seq: state.applied_through,
@@ -1477,6 +1877,7 @@ fn reconcile(
     replica: &impl WriteOnceReplica,
     verifier: &LogVerifier,
     behind: Behind,
+    format: CustodyFormat,
 ) -> Result<usize, KeystoreError> {
     let mut records = replica.read_from(1)?;
     // From genesis: a record rewritten anywhere in the chain is what this
@@ -1530,7 +1931,7 @@ fn reconcile(
                 destroyed += 1;
             }
         }
-        save(path, state)?;
+        save_format(path, state, format)?;
         records = replica.read_from(1)?;
     }
 
@@ -1555,7 +1956,7 @@ fn reconcile(
                         destroyed += 1;
                     }
                 }
-                save(path, state)?;
+                save_format(path, state, format)?;
             }
         }
     }
@@ -1612,11 +2013,90 @@ fn space_key_binding<'a>(namespace: &'a str, slot: &'a str) -> Binding<'a> {
     Binding::row(namespace, slot, SPACE_KEY_PURPOSE)
 }
 
+fn root_slot(key_id: KeyId, rotation: u32, binding: Option<GenerationBindingId>) -> String {
+    match binding {
+        Some(binding) => format!("{key_id}#{rotation}@{}", hex(binding.as_bytes())),
+        None => space_slot(key_id, rotation),
+    }
+}
+
+fn root_binding<'a>(
+    namespace: &'a str,
+    slot: &'a str,
+    binding: Option<GenerationBindingId>,
+) -> Binding<'a> {
+    if binding.is_some() {
+        Binding::row(namespace, slot, GENERATION_ROOT_PURPOSE)
+    } else {
+        space_key_binding(namespace, slot)
+    }
+}
+
+fn with_binding_prefix(
+    mut sealed: SealedSecret,
+    binding: Option<GenerationBindingId>,
+) -> SealedSecret {
+    if let Some(binding) = binding {
+        let mut envelope = Vec::with_capacity(16 + sealed.ciphertext.len());
+        envelope.extend_from_slice(binding.as_bytes());
+        envelope.extend_from_slice(&sealed.ciphertext);
+        sealed.ciphertext = envelope;
+    }
+    sealed
+}
+
+fn generation_envelope(
+    sealed: &SealedSecret,
+) -> Result<(GenerationBindingId, SealedSecret), KeystoreError> {
+    let binding = generation_binding(sealed)?;
+    Ok((
+        binding,
+        SealedSecret {
+            kek_id: sealed.kek_id,
+            nonce: sealed.nonce,
+            ciphertext: sealed.ciphertext[16..].to_vec(),
+        },
+    ))
+}
+
+fn generation_binding(sealed: &SealedSecret) -> Result<GenerationBindingId, KeystoreError> {
+    let (id, ciphertext) = sealed
+        .ciphertext
+        .split_at_checked(16)
+        .ok_or(KeystoreError::InvalidGenerationEnvelope)?;
+    let binding = GenerationBindingId::from_bytes(
+        id.try_into()
+            .map_err(|_| KeystoreError::InvalidGenerationEnvelope)?,
+    )
+    .map_err(|_| KeystoreError::InvalidGenerationEnvelope)?;
+    if ciphertext.is_empty() {
+        return Err(KeystoreError::InvalidGenerationEnvelope);
+    }
+    Ok(binding)
+}
+
+fn same_root(first: Option<&SpaceKeyEntry>, second: Option<&SpaceKeyEntry>) -> bool {
+    match (first, second) {
+        (None, None) => true,
+        (Some(first), Some(second)) => {
+            first.generation == second.generation
+                && first.sealed.kek_id == second.sealed.kek_id
+                && first.sealed.nonce == second.sealed.nonce
+                && first.sealed.ciphertext == second.sealed.ciphertext
+        }
+        _ => false,
+    }
+}
+
 fn wrapped_key_binding<'a>(namespace: &'a str, slot: &'a str) -> Binding<'a> {
     Binding::row(namespace, slot, DATA_KEY_PURPOSE)
 }
 
 fn load(path: &Path) -> Result<State, KeystoreError> {
+    load_format(path, CustodyFormat::Current)
+}
+
+fn load_format(path: &Path, format: CustodyFormat) -> Result<State, KeystoreError> {
     if !path.exists() {
         return Ok(State::default());
     }
@@ -1630,7 +2110,7 @@ fn load(path: &Path) -> Result<State, KeystoreError> {
             reason: e.to_string(),
         }
     })?;
-    if persisted.format != STATE_FORMAT {
+    if persisted.format != format.version() {
         return Err(KeystoreError::StateMalformed {
             path: path.to_path_buf(),
             reason: format!("format {} is not readable by this build", persisted.format),
@@ -1643,6 +2123,9 @@ fn load(path: &Path) -> Result<State, KeystoreError> {
         ..State::default()
     };
     for entry in persisted.space_keys {
+        if format == CustodyFormat::Generation {
+            generation_binding(&entry.sealed)?;
+        }
         state.space_keys.insert(
             KeyId::from_bytes(entry.key_id),
             SpaceKeyEntry {
@@ -1681,9 +2164,24 @@ fn load(path: &Path) -> Result<State, KeystoreError> {
     Ok(state)
 }
 
+#[cfg(test)]
 fn save(path: &Path, state: &State) -> Result<(), KeystoreError> {
+    save_format(path, state, CustodyFormat::Current)
+}
+
+fn save_format(path: &Path, state: &State, format: CustodyFormat) -> Result<(), KeystoreError> {
+    let mut persistence = Persistence::open(path)?;
+    save_owned(&mut persistence, state, format)
+}
+
+fn save_owned(
+    persistence: &mut Persistence,
+    state: &State,
+    format: CustodyFormat,
+) -> Result<(), KeystoreError> {
+    let path = persistence.path();
     let persisted = Persisted {
-        format: STATE_FORMAT,
+        format: format.version(),
         applied_through: state.applied_through,
         applied_head: state.applied_head,
         space_keys: state
@@ -1728,29 +2226,7 @@ fn save(path: &Path, state: &State) -> Result<(), KeystoreError> {
         }
     })?;
 
-    let tmp = path.with_extension("tmp");
-    let io = |source| KeystoreError::State {
-        path: path.to_path_buf(),
-        source,
-    };
-
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp).map_err(io)?;
-    f.write_all(&bytes).map_err(io)?;
-    f.sync_all().map_err(io)?;
-    drop(f);
-    fs::rename(&tmp, path).map_err(io)?;
-    if let Some(dir) = path.parent() {
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
+    persistence.commit(&bytes)?;
     Ok(())
 }
 
@@ -1888,6 +2364,358 @@ mod tests {
             fs::copy(self.path(), &to).unwrap();
             to
         }
+    }
+
+    fn mint_faults_before_publish() -> [persistence::FaultPoint; 5] {
+        use persistence::FaultPoint;
+        [
+            FaultPoint::DirectoryOpen,
+            FaultPoint::Create,
+            FaultPoint::Write,
+            FaultPoint::FileSync,
+            FaultPoint::Rename,
+        ]
+    }
+
+    #[test]
+    fn mint_durability_root_prepublication_faults_never_expose_the_candidate() {
+        for point in mint_faults_before_publish() {
+            let f = Fixture::new();
+            let (mut ks, sibling, material) = f.with_one_key();
+            let before = f.state_bytes();
+            ks.inject_persistence_fault(Some(point));
+            assert!(matches!(
+                ks.mint_space_key(&f.ring, NS, "new-space"),
+                Err(KeystoreError::Persistence(
+                    KeyPersistenceError::BeforePublication(_)
+                ))
+            ));
+            assert!(!ks.holds_space_key(NS, "new-space"));
+            assert!(matches!(
+                ks.name_tag_mac_key(&f.ring, NS, "new-space"),
+                Err(KeystoreError::UnknownSpaceKey { .. })
+            ));
+            assert_eq!(
+                ks.unwrap_data_key(&f.ring, NS, sibling).unwrap().as_slice(),
+                material
+            );
+            assert_eq!(f.state_bytes(), before);
+            let stage = f.path().with_extension("tmp");
+            if stage.exists() {
+                let retained = fs::read(&stage).unwrap();
+                ks.inject_persistence_fault(None);
+                assert!(matches!(
+                    ks.mint_space_key(&f.ring, NS, "new-space"),
+                    Err(KeystoreError::Persistence(
+                        KeyPersistenceError::BeforePublication(_)
+                    ))
+                ));
+                assert_eq!(fs::read(&stage).unwrap(), retained);
+                assert!(!ks.holds_space_key(NS, "new-space"));
+                assert!(f.open().is_err());
+                // Only this fixture removes its known interrupted stage.
+                fs::remove_file(stage).unwrap();
+            }
+            drop(ks);
+            let reopened = f.open().unwrap();
+            assert!(!reopened.holds_space_key(NS, "new-space"));
+            assert_eq!(
+                reopened
+                    .unwrap_data_key(&f.ring, NS, sibling)
+                    .unwrap()
+                    .as_slice(),
+                material
+            );
+            assert_eq!(f.state_bytes(), before);
+        }
+    }
+
+    #[test]
+    fn mint_durability_child_prepublication_faults_cannot_supply_sealing_material() {
+        for point in mint_faults_before_publish() {
+            let f = Fixture::new();
+            let (mut ks, sibling, sibling_material) = f.with_one_key();
+            let before = f.state_bytes();
+            let child = KeyId::subject_data_key(NS, SPACE, "new-subject");
+            let material = generate_data_key().unwrap();
+            ks.inject_persistence_fault(Some(point));
+            assert!(matches!(
+                ks.wrap_data_key(&f.ring, NS, SPACE, child, material.as_ref()),
+                Err(KeystoreError::Persistence(
+                    KeyPersistenceError::BeforePublication(_)
+                ))
+            ));
+            assert!(!ks.holds_data_key(child));
+            assert!(matches!(
+                ks.unwrap_data_key(&f.ring, NS, child),
+                Err(KeystoreError::UnknownDataKey { .. })
+            ));
+            assert_eq!(
+                ks.unwrap_data_key(&f.ring, NS, sibling).unwrap().as_slice(),
+                sibling_material
+            );
+            assert_eq!(f.state_bytes(), before);
+            let stage = f.path().with_extension("tmp");
+            if stage.exists() {
+                fs::remove_file(stage).unwrap();
+            }
+            drop(ks);
+            let reopened = f.open().unwrap();
+            assert!(!reopened.holds_data_key(child));
+            assert_eq!(
+                reopened
+                    .unwrap_data_key(&f.ring, NS, sibling)
+                    .unwrap()
+                    .as_slice(),
+                sibling_material
+            );
+        }
+    }
+
+    #[test]
+    fn mint_durability_root_unknown_commit_quarantines_until_fresh_reopen() {
+        let f = Fixture::new();
+        let (mut ks, sibling, sibling_material) = f.with_one_key();
+        ks.inject_persistence_fault(Some(persistence::FaultPoint::DirectorySync));
+        assert!(matches!(
+            ks.mint_space_key(&f.ring, NS, "new-space"),
+            Err(KeystoreError::Persistence(
+                KeyPersistenceError::PublishedUncertain(_)
+            ))
+        ));
+        let published = f.state_bytes();
+        assert!(!ks.holds_space_key(NS, "new-space"));
+        assert!(!ks.holds_space_key(NS, SPACE));
+        assert_eq!(ks.space_key_generation(NS, SPACE), None);
+        assert!(!ks.holds_data_key(sibling));
+        ks.inject_persistence_fault(None);
+        assert!(matches!(
+            ks.mint_space_key(&f.ring, NS, "new-space"),
+            Err(KeystoreError::Persistence(
+                KeyPersistenceError::ReopenRequired
+            ))
+        ));
+        assert!(matches!(
+            ks.name_tag_mac_key(&f.ring, NS, SPACE),
+            Err(KeystoreError::Persistence(
+                KeyPersistenceError::ReopenRequired
+            ))
+        ));
+        assert!(matches!(
+            ks.unwrap_data_key(&f.ring, NS, sibling),
+            Err(KeystoreError::Persistence(
+                KeyPersistenceError::ReopenRequired
+            ))
+        ));
+        assert!(matches!(
+            ks.destroy_data_key(&f.signer, sibling, T0),
+            Err(KeystoreError::Persistence(
+                KeyPersistenceError::ReopenRequired
+            ))
+        ));
+        assert_eq!(f.state_bytes(), published);
+        drop(ks);
+        let mut reopened = f.open().unwrap();
+        assert!(reopened.holds_space_key(NS, "new-space"));
+        assert!(reopened.name_tag_mac_key(&f.ring, NS, "new-space").is_ok());
+        assert!(matches!(
+            reopened.mint_space_key(&f.ring, NS, "new-space"),
+            Err(KeystoreError::SpaceKeyExists { .. })
+        ));
+        assert_eq!(
+            reopened
+                .unwrap_data_key(&f.ring, NS, sibling)
+                .unwrap()
+                .as_slice(),
+            sibling_material
+        );
+        assert_eq!(f.state_bytes(), published);
+    }
+
+    #[test]
+    fn mint_durability_child_unknown_commit_reopens_exact_original_material() {
+        let f = Fixture::new();
+        let (mut ks, sibling, sibling_material) = f.with_one_key();
+        let child = KeyId::space_payload_key(NS, SPACE);
+        let material = generate_data_key().unwrap();
+        ks.inject_persistence_fault(Some(persistence::FaultPoint::DirectorySync));
+        assert!(matches!(
+            ks.wrap_data_key(&f.ring, NS, SPACE, child, material.as_ref()),
+            Err(KeystoreError::Persistence(
+                KeyPersistenceError::PublishedUncertain(_)
+            ))
+        ));
+        let published = f.state_bytes();
+        assert!(!ks.holds_data_key(child));
+        ks.inject_persistence_fault(None);
+        assert!(matches!(
+            ks.wrap_data_key(&f.ring, NS, SPACE, child, material.as_ref()),
+            Err(KeystoreError::Persistence(
+                KeyPersistenceError::ReopenRequired
+            ))
+        ));
+        assert!(matches!(
+            ks.unwrap_data_key(&f.ring, NS, child),
+            Err(KeystoreError::Persistence(
+                KeyPersistenceError::ReopenRequired
+            ))
+        ));
+        drop(ks);
+        let mut reopened = f.open().unwrap();
+        assert_eq!(
+            reopened
+                .unwrap_data_key(&f.ring, NS, child)
+                .unwrap()
+                .as_slice(),
+            material.as_ref()
+        );
+        assert_eq!(
+            reopened
+                .unwrap_data_key(&f.ring, NS, sibling)
+                .unwrap()
+                .as_slice(),
+            sibling_material
+        );
+        assert!(matches!(
+            reopened.wrap_data_key(&f.ring, NS, SPACE, child, material.as_ref()),
+            Err(KeystoreError::AlreadyWrapped { .. })
+        ));
+        assert_eq!(f.state_bytes(), published);
+    }
+
+    #[test]
+    fn mint_durability_row_wrapping_uses_the_same_strict_commit_boundary() {
+        for point in [
+            persistence::FaultPoint::FileSync,
+            persistence::FaultPoint::DirectorySync,
+        ] {
+            let f = Fixture::new();
+            let (mut ks, parent, parent_material) = f.with_one_key();
+            let row = KeyId::row_key_wrapping(NS, SPACE, "subject-7", "row-1");
+            let material = generate_data_key().unwrap();
+            let before = f.state_bytes();
+            ks.inject_persistence_fault(Some(point));
+            assert!(ks
+                .wrap_row_key(&f.ring, NS, parent, row, material.as_ref())
+                .is_err());
+            assert!(!ks.holds_data_key(row));
+            let stage = f.path().with_extension("tmp");
+            if stage.exists() {
+                fs::remove_file(stage).unwrap();
+            }
+            drop(ks);
+            let reopened = f.open().unwrap();
+            assert_eq!(
+                reopened
+                    .unwrap_data_key(&f.ring, NS, parent)
+                    .unwrap()
+                    .as_slice(),
+                parent_material
+            );
+            if point == persistence::FaultPoint::DirectorySync {
+                assert_eq!(
+                    reopened
+                        .unwrap_data_key(&f.ring, NS, row)
+                        .unwrap()
+                        .as_slice(),
+                    material.as_ref()
+                );
+            } else {
+                assert!(!reopened.holds_data_key(row));
+                assert_eq!(f.state_bytes(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn mint_durability_foreign_staging_artifacts_are_never_truncated_or_adopted() {
+        for directory in [false, true] {
+            let f = Fixture::new();
+            let (mut ks, sibling, material) = f.with_one_key();
+            let before = f.state_bytes();
+            let stage = f.path().with_extension("tmp");
+            if directory {
+                fs::create_dir(&stage).unwrap();
+                fs::write(stage.join("retained"), b"foreign bytes").unwrap();
+            } else {
+                fs::write(&stage, b"foreign bytes").unwrap();
+            }
+            assert!(matches!(
+                ks.mint_space_key(&f.ring, NS, "new-space"),
+                Err(KeystoreError::Persistence(
+                    KeyPersistenceError::BeforePublication(_)
+                ))
+            ));
+            assert!(f.open().is_err());
+            assert!(!ks.holds_space_key(NS, "new-space"));
+            assert_eq!(
+                ks.unwrap_data_key(&f.ring, NS, sibling).unwrap().as_slice(),
+                material
+            );
+            assert_eq!(
+                fs::read(if directory {
+                    stage.join("retained")
+                } else {
+                    stage
+                })
+                .unwrap(),
+                b"foreign bytes"
+            );
+            assert_eq!(f.state_bytes(), before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mint_durability_staging_symlink_and_unusable_parent_refuse_real_io() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        let mut ks = f.open().unwrap();
+        let foreign = f.dir.path().join("foreign");
+        fs::write(&foreign, b"retained bytes").unwrap();
+        let stage = f.path().with_extension("tmp");
+        symlink(&foreign, &stage).unwrap();
+        assert!(ks.mint_space_key(&f.ring, NS, SPACE).is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), b"retained bytes");
+        assert_eq!(fs::read_link(&stage).unwrap(), foreign);
+        assert!(!ks.holds_space_key(NS, SPACE));
+        let parent = f.dir.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("keystore");
+        let mut other = Keystore::open(&path, Arc::clone(&f.replica), f.verifier()).unwrap();
+        fs::rename(&parent, f.dir.path().join("retained-parent")).unwrap();
+        fs::write(&parent, b"unusable parent").unwrap();
+        assert!(matches!(
+            other.mint_space_key(&f.ring, NS, SPACE),
+            Err(KeystoreError::Persistence(
+                KeyPersistenceError::BeforePublication(_)
+            ))
+        ));
+        assert_eq!(fs::read(parent).unwrap(), b"unusable parent");
+        assert!(!other.holds_space_key(NS, SPACE));
+    }
+
+    #[test]
+    fn mint_durability_preserves_existing_encoding_and_successful_api() {
+        let f = Fixture::new();
+        let (ks, key, material) = f.with_one_key();
+        let bytes = f.state_bytes();
+        let stored = rkyv::from_bytes::<Persisted, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(stored.format, 1);
+        assert_eq!(stored.space_keys.len(), 1);
+        assert_eq!(stored.wrapped.len(), 1);
+        assert!(!f.path().with_extension("tmp").exists());
+        drop(ks);
+        let reopened = f.open().unwrap();
+        assert_eq!(reopened.space_key_generation(NS, SPACE), Some(1));
+        assert_eq!(
+            reopened
+                .unwrap_data_key(&f.ring, NS, key)
+                .unwrap()
+                .as_slice(),
+            material
+        );
+        assert_eq!(f.state_bytes(), bytes);
     }
 
     #[test]

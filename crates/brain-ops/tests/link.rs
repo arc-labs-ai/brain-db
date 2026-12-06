@@ -9,6 +9,7 @@
 //! versions of the writer reported `EdgeOutcome::Inserted` but never
 //! opened the edge tables — this file verifies the new behaviour.
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_core::{EdgeKind as CoreEdgeKind, MemoryId};

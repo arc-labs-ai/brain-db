@@ -27,6 +27,7 @@ use brain_protocol::{
     MemoryListDirWire, MemoryListItem, MemoryListRequest, MemoryListResponseFrame,
     MemoryListSortWire, MemoryListTimeAxisWire,
 };
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;

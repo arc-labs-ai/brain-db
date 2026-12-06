@@ -173,8 +173,15 @@ impl std::fmt::Debug for OneTenantEmbedder {
 }
 
 impl TenantEmbedderResolver for OneTenantEmbedder {
-    fn embedder_for(&self, namespace: &str, _space: [u8; 16]) -> Option<Arc<dyn Dispatcher>> {
-        (namespace == self.namespace).then(|| self.embedder.clone())
+    fn embedder_for(
+        &self,
+        namespace: &str,
+        _space: [u8; 16],
+    ) -> Result<
+        Option<Arc<dyn Dispatcher>>,
+        brain_ops::embed_credential::TenantEmbedderResolutionError,
+    > {
+        Ok((namespace == self.namespace).then(|| self.embedder.clone()))
     }
 }
 
@@ -194,13 +201,47 @@ impl std::fmt::Debug for StoreBackedTenantEmbedder {
 }
 
 impl TenantEmbedderResolver for StoreBackedTenantEmbedder {
-    fn embedder_for(&self, namespace: &str, space: [u8; 16]) -> Option<Arc<dyn Dispatcher>> {
-        self.credentials
+    fn embedder_for(
+        &self,
+        namespace: &str,
+        space: [u8; 16],
+    ) -> Result<
+        Option<Arc<dyn Dispatcher>>,
+        brain_ops::embed_credential::TenantEmbedderResolutionError,
+    > {
+        let status = self
+            .credentials
             .resolve(namespace, space, CredentialPurpose::Embedding)
-            .ok()
-            .flatten()
-            .map(|_| self.embedder.clone())
+            .map_err(
+                brain_ops::embed_credential::TenantEmbedderResolutionError::CredentialLookup,
+            )?;
+        Ok(status.map(|_| self.embedder.clone()))
     }
+}
+
+#[test]
+fn store_backed_resolver_propagates_a_namespace_lookup_failure() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let fixture = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
+        let tenant_calls = Arc::new(AtomicUsize::new(0));
+        let resolver = StoreBackedTenantEmbedder {
+            credentials: fixture.credentials.clone(),
+            embedder: Arc::new(TaggedDispatcher {
+                tag: 1.0,
+                calls: tenant_calls.clone(),
+            }),
+        };
+        assert!(matches!(
+            resolver.embedder_for("not-registered", fixture.ctx.executor.caller_space.into()),
+            Err(
+                brain_ops::embed_credential::TenantEmbedderResolutionError::CredentialLookup(
+                    brain_metadata::llm_credential::LlmCredentialError::UnknownNamespace(_)
+                )
+            )
+        ));
+        assert_eq!(tenant_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.operator_embeds.load(Ordering::SeqCst), 0);
+    });
 }
 
 // ---------------------------------------------------------------------------

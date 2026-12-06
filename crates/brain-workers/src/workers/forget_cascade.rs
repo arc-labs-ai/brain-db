@@ -37,17 +37,18 @@
 //!
 //! ## The entity half
 //!
-//! A forgotten memory's entity **mentions** move with its text, in the
+//! A forgotten memory's entity **citations** move with its text, in the
 //! same transaction as the statement and edge cascade. Until they do,
 //! the entity goes on rendering a name derived from a memory the tenant
 //! believes is forgotten, and the row can never reach the state the
 //! entity lifecycle collects on.
 //!
-//! The archive is a state and not a removal: the mention rows and their
+//! The archive is a state and not a removal: citation rows and their
 //! indexes stay, so the forward pass is reversible and the memory's
-//! mention index still names every row it archived. That index is what
+//! citation index still names every row it archived. That index is what
 //! the revert replays — the undo journal carries only the values the
 //! forward pass destroyed, and an archive destroys none.
+use redb::ReadableTable;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -251,9 +252,9 @@ impl ForgetCascadeWorker {
                     .and_then(|rtxn| {
                         rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
                             .ok()
-                            .and_then(|t| t.get(&job.memory_id.to_be_bytes()).ok().flatten())
+                            .map(|t| t.get(&job.memory_id.to_be_bytes()).ok().flatten().is_some())
                     })
-                    .is_some()
+                    .unwrap_or(false)
             })
             .ok_or_else(|| {
                 WorkerError::Internal(format!("cascade memory {:?} not found", job.memory_id))
@@ -368,9 +369,9 @@ impl ForgetCascadeWorker {
                     .and_then(|rtxn| {
                         rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
                             .ok()
-                            .and_then(|t| t.get(&job.memory_id.to_be_bytes()).ok().flatten())
+                            .map(|t| t.get(&job.memory_id.to_be_bytes()).ok().flatten().is_some())
                     })
-                    .is_some()
+                    .unwrap_or(false)
             })
             .ok_or_else(|| {
                 WorkerError::Internal(format!("revert memory {:?} not found", job.memory_id))
@@ -457,6 +458,7 @@ impl Worker for ForgetCascadeWorker {
 
 #[cfg(test)]
 mod tests {
+    use redb::ReadableTable;
     fn __ts() -> brain_metadata::RowScope {
         brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
     }
@@ -633,7 +635,8 @@ mod tests {
         let Ok(t) = rtxn.open_table(STATEMENTS_TABLE) else {
             return false;
         };
-        match t.get(&stmt_id.to_bytes()) {
+        let row = t.get(&stmt_id.to_bytes());
+        match row {
             Ok(Some(g)) => g.value().is_tombstoned(),
             _ => false,
         }
@@ -731,6 +734,17 @@ mod tests {
 
     /// A second memory's spelling of an entity that already exists.
     fn mention_from(db: &mut MetadataDb, id: EntityId, memory: MemoryId, at: u64, spelling: &str) {
+        mention_from_session(db, id, memory, at, SessionId::DEFAULT, spelling);
+    }
+
+    fn mention_from_session(
+        db: &mut MetadataDb,
+        id: EntityId,
+        memory: MemoryId,
+        at: u64,
+        session: SessionId,
+        spelling: &str,
+    ) {
         let wtxn = db.write_txn().unwrap();
         brain_metadata::entity_mention_record(
             &wtxn,
@@ -738,7 +752,7 @@ mod tests {
             id,
             &brain_metadata::MentionWrite::named(
                 brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
-                SessionId::DEFAULT,
+                session,
                 memory,
                 at,
                 spelling,
@@ -767,11 +781,32 @@ mod tests {
             .map(|n| n.canonical_name)
     }
 
-    /// Every mention row of one entity, archive flag included. The flag
-    /// is the mechanism; a name is only its consequence.
+    /// Every stable spelling row of one entity. Archive state belongs to
+    /// citations and is read through `citation_rows` below.
     fn mention_rows(db: &MetadataDb, id: EntityId) -> Vec<brain_metadata::EntityMentionRow> {
         let rtxn = db.read_txn().unwrap();
         brain_metadata::entity_mentions(&rtxn, id).unwrap()
+    }
+
+    fn citation_rows(
+        db: &MetadataDb,
+        id: EntityId,
+    ) -> Vec<brain_metadata::tables::entity_mention::MentionCitationRow> {
+        let rtxn = db.read_txn().unwrap();
+        let mut out = Vec::new();
+        let citations = rtxn
+            .open_table(brain_metadata::tables::entity_mention::ENTITY_MENTION_CITATIONS_TABLE)
+            .unwrap();
+        for spelling in brain_metadata::entity_mentions(&rtxn, id).unwrap() {
+            let (lo, hi) = brain_metadata::tables::entity_mention::citations_for_mention_bounds(
+                spelling.key(),
+            );
+            for entry in citations.range(lo..=hi).unwrap() {
+                let (_, row) = entry.unwrap();
+                out.push(row.value());
+            }
+        }
+        out
     }
 
     /// Whether the identity row is still there, which is whether the id
@@ -1331,14 +1366,15 @@ mod tests {
         );
 
         let rows = mention_rows(&db, id);
+        let citations = citation_rows(&db, id);
         assert_eq!(
             rows.len(),
             1,
-            "the archive is a state, not a removal: the mention row is still there"
+            "the stable spelling remains while its citation is archived"
         );
         assert!(
-            rows[0].is_archived(),
-            "a forgotten memory's mention is archived"
+            citations[0].is_archived(),
+            "a forgotten memory's citation is archived"
         );
         assert_eq!(
             rendered(&db, id),
@@ -1359,22 +1395,22 @@ mod tests {
         let m = MemoryId::pack(0, 32, 1);
         seed_memory(&mut db, m);
         let id = entity_named_by(&mut db, "restore-alice", m, NOW);
-        let before = mention_rows(&db, id);
+        let before = citation_rows(&db, id);
 
         drive_cascade(
             &mut db,
             soft_apply(m, NOW + 1),
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
         );
-        assert!(mention_rows(&db, id)[0].is_archived());
+        assert!(citation_rows(&db, id)[0].is_archived());
 
         drive_revert(&mut db, m, NOW + 2);
 
         assert_eq!(
-            mention_rows(&db, id),
+            citation_rows(&db, id),
             before,
-            "the un-forget restores the mention exactly: same key, same sealed \
-             spelling, same instant, same flags"
+            "the un-forget restores the citation exactly: same key, sealed \
+             attributes, instant, and flags"
         );
         assert_eq!(
             rendered(&db, id).as_deref(),
@@ -1436,21 +1472,22 @@ mod tests {
 
         let rows = mention_rows(&db, id);
         assert_eq!(rows.len(), 2);
-        let forgotten_row = rows
+        let citations = citation_rows(&db, id);
+        let forgotten_row = citations
             .iter()
             .find(|r| r.memory_id() == forgotten)
-            .expect("the forgotten memory's mention");
-        let surviving_row = rows
+            .expect("the forgotten memory's citation");
+        let surviving_row = citations
             .iter()
             .find(|r| r.memory_id() == surviving)
-            .expect("the surviving memory's mention");
+            .expect("the surviving memory's citation");
         assert!(
             forgotten_row.is_archived(),
-            "the forgotten memory's mention is archived"
+            "the forgotten memory's citation is archived"
         );
         assert!(
             !surviving_row.is_archived(),
-            "another memory's mention is untouched"
+            "another memory's citation is untouched"
         );
         assert_eq!(
             rendered(&db, id).as_deref(),
@@ -1464,6 +1501,87 @@ mod tests {
             "a row another memory still names is not collected"
         );
         assert!(row_exists(&db, id));
+    }
+
+    #[test]
+    fn forgetting_one_same_spelling_citation_preserves_the_other_session() {
+        let (_dir, mut db) = open_db();
+        let forgotten = MemoryId::pack(0, 37, 1);
+        let surviving = MemoryId::pack(0, 38, 1);
+        let surviving_session = SessionId::from(77);
+        seed_memory(&mut db, forgotten);
+        seed_memory(&mut db, surviving);
+        let id = entity_named_by(&mut db, "shared-spelling", forgotten, NOW);
+        mention_from_session(
+            &mut db,
+            id,
+            surviving,
+            NOW + 1,
+            surviving_session,
+            "shared-spelling",
+        );
+        assert_eq!(mention_rows(&db, id).len(), 1, "one stable spelling row");
+        assert_eq!(
+            citation_rows(&db, id).len(),
+            2,
+            "both memories are retained"
+        );
+
+        drive_cascade(
+            &mut db,
+            soft_apply(forgotten, NOW + 2),
+            DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        );
+        let citations = citation_rows(&db, id);
+        assert_eq!(citations.len(), 2);
+        assert!(citations
+            .iter()
+            .find(|row| row.memory_id() == forgotten)
+            .unwrap()
+            .is_archived());
+        assert!(!citations
+            .iter()
+            .find(|row| row.memory_id() == surviving)
+            .unwrap()
+            .is_archived());
+        assert!(
+            brain_metadata::entity::ops::entity_mentions_for_session(
+                &db.read_txn().unwrap(),
+                &fixture_keys(),
+                __ts(),
+                id,
+                surviving_session,
+            )
+            .unwrap()
+            .iter()
+            .any(|view| view.has_live_citation()),
+            "the sibling session still resolves this spelling"
+        );
+        assert!(
+            brain_metadata::entity::ops::entity_mentions_for_session(
+                &db.read_txn().unwrap(),
+                &fixture_keys(),
+                __ts(),
+                id,
+                SessionId::DEFAULT,
+            )
+            .unwrap()
+            .is_empty(),
+            "the forgotten session no longer resolves its archived citation"
+        );
+        assert_eq!(rendered(&db, id).as_deref(), Some("shared-spelling"));
+
+        let expired = expire_grace(&mut db, forgotten);
+        assert_eq!(expired.deleted_mentions, 1);
+        let retried = expire_grace(&mut db, forgotten);
+        assert_eq!(retried.deleted_mentions, 0, "expiry retry is idempotent");
+        assert_eq!(
+            mention_rows(&db, id).len(),
+            1,
+            "sibling citation keeps spelling"
+        );
+        assert_eq!(citation_rows(&db, id).len(), 1);
+        assert_eq!(rendered(&db, id).as_deref(), Some("shared-spelling"));
     }
 
     #[test]

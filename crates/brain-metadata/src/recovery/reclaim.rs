@@ -131,7 +131,7 @@ fn purge_adjacent_edges(
     for definition in [EDGES_TABLE, EDGES_REVERSE_TABLE] {
         let mut edges = wtxn.open_table(definition).map_err(transient)?;
         let victims: Vec<Vec<u8>> = edges
-            .range::<&[u8]>(prefix.as_slice()..=hi.as_slice())
+            .range(prefix.as_slice()..=hi.as_slice())
             .map_err(transient)?
             .map(|entry| {
                 entry
@@ -165,11 +165,12 @@ fn strip_evidence_rows(
         let evidence = wtxn
             .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
             .map_err(transient)?;
-        evidence
+        let rows = evidence
             .range(lo..=hi)
             .map_err(transient)?
             .map(|entry| entry.map(|(key, _)| key.value().3).map_err(transient))
-            .collect::<Result<_, _>>()?
+            .collect::<Result<_, _>>();
+        rows?
     };
     let mut evidence_effects = Vec::new();
     let mut evidence_to_remove = Vec::new();
@@ -797,11 +798,8 @@ mod tests {
         let after = {
             let rtxn = db.read_txn().unwrap();
             let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
-            table
-                .get(&before.statement_id_bytes)
-                .unwrap()
-                .unwrap()
-                .value()
+            let guard = table.get(&before.statement_id_bytes).unwrap().unwrap();
+            guard.value()
         };
         assert!(after.is_tombstoned());
         assert_eq!(after.tombstoned_at_unix_nanos, Some(TS + 1));

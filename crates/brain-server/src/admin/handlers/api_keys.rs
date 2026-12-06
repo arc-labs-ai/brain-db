@@ -263,6 +263,7 @@ where
         Ok(b) => b,
         Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
+    let space_name = parsed.space.clone();
     // `may_act` is only meaningful under the ACT_AS grant. Reject the two
     // incoherent shapes: a `may_act` list without ACT_AS (the allowlist
     // would never be consulted), and an ACT_AS grant with an empty
@@ -295,11 +296,12 @@ where
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
 
-    let minted = match auth_store.mint(
+    let minted = match auth_store.mint_with_space_name(
         org_id,
         user_id,
         parsed.namespace,
         space_id,
+        space_name,
         permissions,
         parsed.may_act,
         now,
@@ -509,7 +511,34 @@ mod tests {
         for row in rows {
             let id = uuid::Uuid::from_bytes(row.user_id);
             assert_eq!(id.get_version_num(), 4);
+            assert_eq!(
+                row.space_name(),
+                None,
+                "opaque space IDs have no display name"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn api_keys_mint_structured_space_persists_its_exact_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::open(dir.path().join("api_keys.redb")).unwrap();
+        let space_name = "acme:worker";
+        let space_id: [u8; 16] = brain_core::SpaceId::derive_from_string("acme", space_name).into();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "namespace": "acme",
+            "permissions": ["ENCODE"],
+            "space": space_name,
+        }))
+        .unwrap();
+        let response = mint(http_body_util::Full::new(Bytes::from(body)), &store)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let rows = store.list_for_space(&space_id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].space_name(), Some(space_name));
     }
 
     #[tokio::test]

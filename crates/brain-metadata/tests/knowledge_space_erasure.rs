@@ -21,6 +21,7 @@
 //! - the erasure sweep does not enumerate a knowledge-space mention, and
 //!   cannot be pointed at one by naming the knowledge-base subject.
 
+use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_core::{

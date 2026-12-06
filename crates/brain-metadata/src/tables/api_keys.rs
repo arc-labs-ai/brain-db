@@ -8,6 +8,7 @@
 //! issued to a given space without scanning the primary table.
 
 use crate::impl_redb_rkyv_value;
+use brain_core::SpaceId;
 use redb::TableDefinition;
 
 /// Primary table: `BLAKE3(secret_bytes)` → [`ApiKeyRow`].
@@ -188,6 +189,9 @@ pub struct ApiKeyRow {
     /// The space identity this key acts as. Every operation issued
     /// while authenticated with this key is stamped with this space.
     pub space_id: [u8; 16],
+    /// Structured human-readable selector that derives this exact
+    /// `(namespace, space_id)`. Opaque-ID keys do not have one.
+    space_name: Option<String>,
     /// Permission bitfield (see [`permissions`]).
     pub permissions: u32,
     /// Allowlist of namespaces this key may act *for* when it carries the
@@ -227,12 +231,29 @@ impl ApiKeyRow {
             user_id,
             namespace,
             space_id,
+            space_name: None,
             permissions,
             may_act: Vec::new(),
             created_at_unix_nanos,
             last_used_at_unix_nanos: 0,
             revoked: false,
         }
+    }
+
+    /// Attach a display name only when it derives the exact key-bound space.
+    #[must_use]
+    pub fn with_space_name(mut self, name: Option<String>) -> Self {
+        self.space_name = name.filter(|name| {
+            let derived: [u8; 16] = SpaceId::derive_from_string(&self.namespace, name).into();
+            !name.is_empty() && derived == self.space_id
+        });
+        self
+    }
+
+    /// The structured display name bound to this key's exact namespace and space.
+    #[must_use]
+    pub fn space_name(&self) -> Option<&str> {
+        self.space_name.as_deref()
     }
 
     /// True iff `op` is permitted under this key.
@@ -242,13 +263,14 @@ impl ApiKeyRow {
     }
 }
 
-impl_redb_rkyv_value!(ApiKeyRow, "brain_metadata::ApiKeyRow");
+impl_redb_rkyv_value!(ApiKeyRow, "brain_metadata::ApiKeyRow::BoundSpaceName");
 
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use crate::tables::fresh_db;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     fn sample(byte: u8) -> ApiKeyRow {
         let mut hash = [0u8; 32];
@@ -298,6 +320,35 @@ mod tests {
         // Compound: must have all requested bits.
         assert!(row.allows(permissions::ENCODE | permissions::RECALL));
         assert!(!row.allows(permissions::ENCODE | permissions::ADMIN));
+    }
+
+    #[test]
+    fn mismatched_space_name_is_cleared() {
+        let row = sample(9).with_space_name(Some("acme:worker".into()));
+        assert_eq!(row.space_name(), None);
+
+        let namespace = "acme".to_owned();
+        let name = "acme:worker".to_owned();
+        let space_id: [u8; 16] = SpaceId::derive_from_string(&namespace, &name).into();
+        let row = ApiKeyRow::new(
+            [9; 32],
+            [1; 16],
+            [2; 16],
+            namespace,
+            space_id,
+            permissions::STANDARD_SPACE,
+            1,
+        )
+        .with_space_name(Some(name.clone()));
+        assert_eq!(row.space_name(), Some(name.as_str()));
+    }
+
+    #[test]
+    fn row_encoding_names_the_bound_space_name_shape() {
+        assert_eq!(
+            <ApiKeyRow as redb::Value>::type_name(),
+            redb::TypeName::new("brain_metadata::ApiKeyRow::BoundSpaceName")
+        );
     }
 }
 

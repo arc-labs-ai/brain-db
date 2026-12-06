@@ -46,6 +46,7 @@ use brain_protocol::{
     RelationTraverseRequest, RelationTraverseResponseFrame, RelationView, TraversalPathWire,
     TraversalStepWire,
 };
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::{caller_tombstone_reason, OpError};

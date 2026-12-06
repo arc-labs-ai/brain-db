@@ -1,5 +1,6 @@
 //! Reclaims dead memory-frame bytes under per-space write exclusion.
 
+use redb::ReadableTable;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, LinkedList};
 use std::future::Future;
@@ -221,9 +222,7 @@ fn read_space_page(
         ),
         None => (Included(lo), hi),
     };
-    let mut rows = table
-        .range::<[u8; 20]>((lower, Included(upper)))
-        .map_err(internal)?;
+    let mut rows = table.range((lower, Included(upper))).map_err(internal)?;
     let Some(last) = rows.next_back().transpose().map_err(internal)? else {
         return Ok(None);
     };

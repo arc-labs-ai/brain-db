@@ -38,12 +38,85 @@ pub enum ClassifyCompletion {
     Partial,
 }
 
+/// Resumable state for one input row. Identity covers the exact source text,
+/// inference identity, and ordered label set; callers must discard state when
+/// any of those inputs changes.
+#[derive(Debug, Clone)]
+pub struct ClassifyProgress {
+    identity: [u8; 32],
+    next_label_group: usize,
+    next_window: usize,
+    spans: Vec<ClassifiedSpan>,
+    truncated: bool,
+}
+
+impl ClassifyProgress {
+    pub fn new(
+        text: &str,
+        labels: &[&str],
+        model: &str,
+        next_label_group: usize,
+        next_window: usize,
+        spans: Vec<ClassifiedSpan>,
+        truncated: bool,
+    ) -> Self {
+        Self {
+            identity: progress_identity(text, labels, model),
+            next_label_group,
+            next_window,
+            spans,
+            truncated,
+        }
+    }
+
+    /// Whether this progress belongs to the exact classification input.
+    pub fn matches(&self, text: &str, labels: &[&str], model: &str) -> bool {
+        self.identity == progress_identity(text, labels, model)
+    }
+
+    /// Completed spans retained from earlier budget slices.
+    pub fn spans(&self) -> &[ClassifiedSpan] {
+        &self.spans
+    }
+
+    /// Whether this input was shortened to the classifier's byte limit.
+    pub fn was_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Next label prompt to process.
+    pub fn next_label_group(&self) -> usize {
+        self.next_label_group
+    }
+
+    /// Next window within `next_label_group`.
+    pub fn next_window(&self) -> usize {
+        self.next_window
+    }
+}
+
+fn progress_identity(text: &str, labels: &[&str], model: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"brain:classifier-progress\0");
+    for part in [text.as_bytes(), model.as_bytes()] {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    hasher.update(&(labels.len() as u64).to_le_bytes());
+    for label in labels {
+        hasher.update(&(label.len() as u64).to_le_bytes());
+        hasher.update(label.as_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
 /// Input-ordered spans, truncation count, and completion status for a batch.
 #[derive(Debug)]
 pub struct ClassifyOutcome {
     spans: Vec<Vec<ClassifiedSpan>>,
     truncated_inputs: usize,
     partial_finished: Option<Vec<bool>>,
+    progress: Vec<Option<ClassifyProgress>>,
 }
 
 impl ClassifyOutcome {
@@ -63,6 +136,25 @@ impl ClassifyOutcome {
             spans,
             truncated_inputs,
             partial_finished,
+            progress: Vec::new(),
+        }
+    }
+
+    /// Build a row-aligned result carrying resumable state for unfinished rows.
+    pub fn from_progress_rows(
+        rows: impl IntoIterator<Item = (Vec<ClassifiedSpan>, Option<ClassifyProgress>)>,
+        truncated_inputs: usize,
+    ) -> Self {
+        let (spans, progress): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let partial_finished = progress
+            .iter()
+            .any(Option::is_some)
+            .then(|| progress.iter().map(Option::is_none).collect());
+        Self {
+            spans,
+            truncated_inputs,
+            partial_finished,
+            progress,
         }
     }
 
@@ -93,10 +185,18 @@ impl ClassifyOutcome {
     /// A finished input includes inference for every window of its classified prefix.
     pub fn is_finished(&self, index: usize) -> bool {
         index < self.spans.len()
-            && self
-                .partial_finished
-                .as_ref()
-                .is_none_or(|rows| rows[index])
+            && if self.progress.is_empty() {
+                self.partial_finished
+                    .as_ref()
+                    .is_none_or(|rows| rows[index])
+            } else {
+                self.progress[index].is_none()
+            }
+    }
+
+    /// Resumable state for an unfinished row, if the model supports it.
+    pub fn progress(&self, index: usize) -> Option<&ClassifyProgress> {
+        self.progress.get(index).and_then(Option::as_ref)
     }
 }
 
@@ -146,6 +246,51 @@ pub trait ClassifierModel: Send + Sync {
         }
         spans.resize_with(inputs.len(), Vec::new);
         Ok(ClassifyOutcome::new(spans, 0, finished))
+    }
+
+    /// Resume row-aligned classifier work. Implementations that cannot
+    /// preserve an exact label/window cursor accept only fresh rows.
+    fn predict_batch_resumable_within(
+        &self,
+        inputs: &[(&str, &[&str])],
+        progress: &[Option<ClassifyProgress>],
+        budget: &ClassifyBudget,
+    ) -> Result<ClassifyOutcome, ExtractorError> {
+        if inputs.len() != progress.len() {
+            return Err(ExtractorError::InferenceFailed {
+                reason: "classifier progress row count does not match inputs".into(),
+            });
+        }
+        if progress.iter().any(Option::is_some) {
+            return Err(ExtractorError::InferenceFailed {
+                reason: "classifier does not support resuming partial rows".into(),
+            });
+        }
+        let outcome = self.predict_batch_within(inputs, budget)?;
+        if inputs
+            .iter()
+            .enumerate()
+            .any(|(index, _)| !outcome.is_finished(index) && !outcome.spans()[index].is_empty())
+        {
+            return Err(ExtractorError::InferenceFailed {
+                reason: "classifier returned partial spans without a resumable cursor".into(),
+            });
+        }
+        let rows = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, (text, labels))| {
+                let spans = outcome.spans()[index].clone();
+                let state = (!outcome.is_finished(index)).then(|| {
+                    ClassifyProgress::new(text, labels, self.version(), 0, 0, spans.clone(), false)
+                });
+                (spans, state)
+            })
+            .collect::<Vec<_>>();
+        Ok(ClassifyOutcome::from_progress_rows(
+            rows,
+            outcome.truncated_inputs(),
+        ))
     }
 
     /// Pinned model identifier — BLAKE3 fingerprint hex truncated to
@@ -217,7 +362,63 @@ impl ClassifierModel for GlinerClassifier {
         self.model.predict_batch_within(inputs, Some(budget))
     }
 
+    fn predict_batch_resumable_within(
+        &self,
+        inputs: &[(&str, &[&str])],
+        progress: &[Option<ClassifyProgress>],
+        budget: &ClassifyBudget,
+    ) -> Result<ClassifyOutcome, ExtractorError> {
+        self.model
+            .predict_batch_resumable_within(inputs, progress, Some(budget))
+    }
+
     fn version(&self) -> &str {
         self.model.version()
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    fn span() -> ClassifiedSpan {
+        ClassifiedSpan {
+            label: "Person".into(),
+            text: "Alice".into(),
+            char_start: 0,
+            char_end: 5,
+            confidence: 0.9,
+        }
+    }
+
+    #[test]
+    fn classifier_resume_contract_binds_identity_and_keeps_partial_output() {
+        let labels = ["Person", "Place"];
+        let retained = span();
+        let progress = ClassifyProgress::new(
+            "Alice visited Paris",
+            &labels,
+            "model-a",
+            1,
+            3,
+            vec![retained.clone()],
+            true,
+        );
+
+        assert!(progress.matches("Alice visited Paris", &labels, "model-a"));
+        assert!(!progress.matches("Alice visited Rome", &labels, "model-a"));
+        assert!(!progress.matches("Alice visited Paris", &labels, "model-b"));
+        assert!(!progress.matches("Alice visited Paris", &["Place", "Person"], "model-a"));
+        assert_eq!(progress.next_label_group(), 1);
+        assert_eq!(progress.next_window(), 3);
+        assert!(progress.was_truncated());
+        assert_eq!(progress.spans(), std::slice::from_ref(&retained));
+
+        let outcome =
+            ClassifyOutcome::from_progress_rows([(vec![retained.clone()], Some(progress))], 1);
+        assert_eq!(outcome.completion(), ClassifyCompletion::Partial);
+        assert!(!outcome.is_finished(0));
+        assert_eq!(outcome.spans(), &[vec![retained]]);
+        assert_eq!(outcome.progress(0).unwrap().next_window(), 3);
     }
 }

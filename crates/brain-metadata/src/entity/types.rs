@@ -191,7 +191,8 @@ pub fn entity_type_exists_rtxn(
     id: EntityTypeId,
 ) -> Result<bool, EntityTypeOpError> {
     let t = rtxn.open_table(ENTITY_TYPES_TABLE)?;
-    Ok(t.get(&id.raw())?.is_some())
+    let found = t.get(&id.raw())?.is_some();
+    Ok(found)
 }
 
 fn scope_index_get(
@@ -261,8 +262,7 @@ impl EntityTypeQnames {
         let row: Option<EntityTypeDefinition> = rtxn
             .open_table(ENTITY_TYPES_TABLE)
             .ok()
-            .and_then(|t| t.get(&entity_type_id).ok().flatten())
-            .map(|g| g.value());
+            .and_then(|t| t.get(&entity_type_id).ok().flatten().map(|g| g.value()));
         let qname = match row {
             None => String::new(),
             Some(row) => match self.namespace_name(rtxn, row.namespace_id) {
@@ -301,8 +301,7 @@ impl EntityTypeQnames {
         let name = rtxn
             .open_table(NAMESPACES_TABLE)
             .ok()
-            .and_then(|t| t.get(&namespace_id).ok().flatten())
-            .map(|g| g.value().name);
+            .and_then(|t| t.get(&namespace_id).ok().flatten().map(|g| g.value().name));
         self.by_namespace.insert(namespace_id, name.clone());
         name
     }

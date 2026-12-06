@@ -31,6 +31,7 @@
 //! events, so the writer is the only place those side-effects live.
 
 use crate::clock::now_unix_nanos;
+use redb::ReadableTable;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -1578,6 +1579,7 @@ fn map_apply_err(e: ApplyError) -> WriterError {
 mod tests {
     use super::*;
     use crate::apply::StorageFault;
+    use redb::ReadableTable;
 
     #[test]
     fn typed_refusals_keep_their_detail_and_ops_code() {
@@ -2850,7 +2852,8 @@ mod tests {
         let Ok(table) = rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE) else {
             return false;
         };
-        table.get(&id.raw().to_be_bytes()).expect("get").is_some()
+        let hit = table.get(&id.raw().to_be_bytes()).expect("get");
+        hit.is_some()
     }
 
     #[tokio::test]

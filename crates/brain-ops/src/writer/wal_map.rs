@@ -59,16 +59,19 @@ use brain_metadata::recovery::phase_bodies::{
 use brain_metadata::tables::entity::EntityMetadata;
 use brain_metadata::tables::entity_mention::AttributeIntent;
 use brain_metadata::tables::statement::{metadata_from_statement, EvidenceEntryRow};
+use brain_metadata::{MemoryPayloadError, RowScope, SubjectDataKeys};
 use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::payload::{
     EncodePayload, ForgetPayload, ForgetReason, LinkPayload, PhaseBodyRecord, RelationLinkPayload,
-    RelationSupersedePayload, RelationTombstonePayload, UnlinkPayload, UpdateKindPayload,
-    UpdateSessionPayload, WalPayload,
+    RelationSupersedePayload, RelationTombstonePayload, SpaceEncodePayload,
+    SpaceEncodePayloadError, UnlinkPayload, UpdateKindPayload, UpdateSessionPayload, WalPayload,
 };
 
 use crate::apply::entity::mention_from_upsert_phase;
 use crate::apply::statement::statement_from_upsert_phase;
-use crate::write::{Phase, SupersedeReplacement, SupersedeTarget, TombstoneTarget, Write};
+use crate::write::{
+    Phase, SpaceEncodeIntent, SupersedeReplacement, SupersedeTarget, TombstoneTarget, Write,
+};
 
 /// Why a phase was refused before any WAL record was built for it.
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -337,6 +340,114 @@ fn mention_body(m: &brain_metadata::entity::ops::MentionWrite) -> MentionBody {
     }
 }
 
+/// Failure to build the sealed record before WAL admission.
+#[derive(Debug, thiserror::Error)]
+pub enum SpaceEncodeWalError {
+    #[error("expected one ENCODE memory upsert")]
+    ExpectedMemoryUpsert,
+    #[error("deduplicated ENCODE requires its content digest")]
+    MissingContentDigest,
+    #[error(transparent)]
+    Seal(#[from] MemoryPayloadError),
+    #[error(transparent)]
+    Payload(#[from] SpaceEncodePayloadError),
+}
+
+/// Seal ENCODE with the payload keys held by the selected generation owner.
+pub fn space_encode_to_wal_payload(
+    intent: &SpaceEncodeIntent,
+    keys: &dyn SubjectDataKeys,
+) -> Result<SpaceEncodePayload, SpaceEncodeWalError> {
+    let write = intent.write();
+    let [phase @ Phase::UpsertMemory {
+        deduplicate,
+        content_hash,
+        ..
+    }] = write.phases.as_slice()
+    else {
+        return Err(SpaceEncodeWalError::ExpectedMemoryUpsert);
+    };
+    if *deduplicate && content_hash.is_none() {
+        return Err(SpaceEncodeWalError::MissingContentDigest);
+    }
+    let body = encode_memory_body(phase, write, Some(keys), *intent.request_hash())
+        .ok_or(SpaceEncodeWalError::ExpectedMemoryUpsert)??;
+    let request = intent.request_key();
+    Ok(SpaceEncodePayload::new(
+        request.identity(),
+        request.request_id(),
+        body,
+    )?)
+}
+
+fn encode_memory_body(
+    phase: &Phase,
+    write: &Write,
+    keys: Option<&dyn SubjectDataKeys>,
+    request_hash: [u8; 32],
+) -> Option<Result<EncodePayload, MemoryPayloadError>> {
+    let Phase::UpsertMemory {
+        id,
+        text,
+        vector,
+        kind,
+        salience,
+        session_id,
+        subject,
+        tier,
+        embedding_model_fp,
+        content_hash,
+        deduplicate,
+        occurred_at_unix_nanos,
+        created_at_unix_nanos,
+        ..
+    } = phase
+    else {
+        return None;
+    };
+    let scope = RowScope::new(write.namespace, write.space_id);
+    Some(
+        brain_metadata::recovery::memory::seal_encode_payloads(
+            keys,
+            scope,
+            *id,
+            *subject,
+            text,
+            vector.as_ref(),
+        )
+        .map(|sealed| EncodePayload {
+            memory_id: *id,
+            // The body carries the writer correlation ID.
+            request_id: brain_core::RequestId(write.write_id.as_uuid()),
+            space_id: write.space_id,
+            namespace_id: write.namespace,
+            session_id: *session_id,
+            kind: *kind,
+            salience_initial: salience.raw(),
+            embedding_model_fp: *embedding_model_fp,
+            sealed_text: sealed.sealed_text,
+            text_len: sealed.text_len,
+            sealed_vector: sealed.sealed_vector,
+            vector_dims: sealed.vector_dims,
+            // Inline edges aren't part of Phase::UpsertMemory — they
+            // ride as separate Phase::Link records in the same write
+            // (wrapped in TxnBegin/Commit).
+            edges: Vec::new(),
+            request_hash,
+            response_payload: Vec::new(),
+            deduplicate: *deduplicate,
+            occurred_at_unix_nanos: *occurred_at_unix_nanos,
+            created_at_unix_nanos: *created_at_unix_nanos,
+            // Pinned, not re-derived at replay: which end user contributed
+            // this memory and at what tier it was written exist nowhere but
+            // this record (I3).
+            subject: subject.map(brain_metadata::tables::memory::MemorySubject::to_bytes),
+            tier: brain_metadata::statement::resolve::tier_to_byte(*tier),
+            content_hash: *content_hash,
+        }),
+    )
+}
+
 /// `keys` computes the name tag an entity-create body carries — a keyed
 /// digest of `(type, normalised name)` under the space key. It is `Some`
 /// whenever a phase of this write answered [`Phase::needs_entity_keys`], and
@@ -359,92 +470,25 @@ fn non_relation_phase_to_wal_payload(
         // dedup index keys its own MAC over, and replay cannot compute one
         // any more: the text in this record is sealed. Everything else about
         // the dedup index still flows through redb.
-        Phase::UpsertMemory {
-            id,
-            text,
-            vector,
-            kind,
-            salience,
-            session_id,
-            subject,
-            tier,
-            embedding_model_fp,
-            content_hash,
-            deduplicate,
-            occurred_at_unix_nanos,
-            created_at_unix_nanos,
-            ..
-        } => {
-            // The seal, before the append. The key is the one this memory's
-            // subject column names, and the binding is the row id the write
-            // is about to commit — so the ciphertext opens on that row and
-            // on no other, and replay copies it in rather than re-sealing.
-            let sealed = match brain_metadata::recovery::memory::seal_encode_payloads(
-                keys.map(|k| k as &dyn brain_metadata::tables::entity_mention::SubjectDataKeys),
-                scope,
-                *id,
-                *subject,
-                text,
-                vector.as_ref(),
-            ) {
-                Ok(sealed) => sealed,
-                // No record, and deliberately not a plaintext one. The apply
-                // path seals the same three classes under the same key and
-                // refuses the write when it cannot, so this write lands
-                // nowhere rather than half-durable.
-                //
-                // The one shape that would make this a durability hole is a
-                // key source that is absent HERE and present on the apply
-                // path. `Phase::needs_entity_keys` is what decides whether
-                // the caller resolves one, and it must answer `true` for
-                // `UpsertMemory` for that not to happen.
-                Err(e) => {
-                    tracing::error!(
-                        target: "brain_ops::writer",
-                        write_id = ?write.write_id,
-                        memory_id = ?id,
-                        refusal = %e,
-                        "ENCODE payloads could not be sealed, so this write maps to no WAL \
-                         record; the apply path refuses the same write for the same reason",
-                    );
-                    return None;
-                }
-            };
-            Some(WalPayload::Encode(EncodePayload {
-                memory_id: *id,
-                // The WAL's request_id field carries the WriteId (both are
-                // UUIDv7, 16 bytes). Recovery keys the idempotency cache off
-                // this field.
-                request_id: brain_core::RequestId(write.write_id.as_uuid()),
-                space_id: write.space_id,
-                namespace_id: write.namespace,
-                session_id: *session_id,
-                kind: *kind,
-                salience_initial: salience.raw(),
-                embedding_model_fp: *embedding_model_fp,
-                sealed_text: sealed.sealed_text,
-                text_len: sealed.text_len,
-                sealed_vector: sealed.sealed_vector,
-                vector_dims: sealed.vector_dims,
-                // Inline edges aren't part of Phase::UpsertMemory — they
-                // ride as separate Phase::Link records in the same write
-                // (wrapped in TxnBegin/Commit).
-                edges: Vec::new(),
-                // request_hash + response_payload are unused by the write
-                // path; durability rides on WriteIdempotencyCache.
-                request_hash: [0; 32],
-                response_payload: Vec::new(),
-                deduplicate: *deduplicate,
-                occurred_at_unix_nanos: *occurred_at_unix_nanos,
-                created_at_unix_nanos: *created_at_unix_nanos,
-                // Pinned, not re-derived at replay: which end user contributed
-                // this memory and at what tier it was written exist nowhere but
-                // this record (I3).
-                subject: subject.map(brain_metadata::tables::memory::MemorySubject::to_bytes),
-                tier: brain_metadata::statement::resolve::tier_to_byte(*tier),
-                content_hash: *content_hash,
-            }))
-        }
+        Phase::UpsertMemory { id, .. } => match encode_memory_body(
+            phase,
+            write,
+            keys.map(|keys| keys as &dyn SubjectDataKeys),
+            [0; 32],
+        )? {
+            Ok(body) => Some(WalPayload::Encode(body)),
+            Err(error) => {
+                tracing::error!(
+                    target: "brain_ops::writer",
+                    write_id = ?write.write_id,
+                    memory_id = ?id,
+                    refusal = %error,
+                    "ENCODE payloads could not be sealed, so this write maps to no WAL \
+                     record; the apply path refuses the same write for the same reason",
+                );
+                None
+            }
+        },
 
         Phase::Link {
             from,
@@ -958,6 +1002,94 @@ mod tests {
     fn write_as_tenant(phase: Phase) -> Write {
         Write::single(WriteId::new(), SpaceId::from(TENANT_SPACE), phase)
             .with_namespace(brain_core::NamespaceId::from(TENANT_NAMESPACE))
+    }
+
+    fn with_space_encode_intent(
+        content_hash: Option<[u8; 32]>,
+        test: impl FnOnce(SpaceEncodeIntent),
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let namespace = brain_core::NamespaceId::from(TENANT_NAMESPACE);
+        let catalog = brain_storage::NamespaceCatalog::reconcile(
+            root.path(),
+            &[(0, "brain".into()), (TENANT_NAMESPACE, "tenant".into())],
+        )
+        .unwrap();
+        let space = SpaceId::from(TENANT_SPACE);
+        let generation = uuid::Uuid::from_bytes([7; 16]);
+        let identity = brain_storage::SpaceIdentity::new(
+            catalog.lookup(namespace).unwrap().uuid(),
+            space,
+            generation,
+        )
+        .unwrap();
+        let request = brain_core::RequestId::from([5; 16]);
+        let phase = Phase::UpsertMemory {
+            id: MemoryId::pack(TENANT_NAMESPACE, 11, 1),
+            text: "the space owns this memory".into(),
+            vector: Box::new([0.125; brain_embed::VECTOR_DIM]),
+            kind: MemoryKind::Episodic,
+            salience: Salience::default(),
+            session_id: SessionId(9),
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
+            embedding_model_fp: [6; 16],
+            content_hash,
+            deduplicate: true,
+            occurred_at_unix_nanos: Some(17),
+            created_at_unix_nanos: 19,
+            arena_slot: 11,
+        };
+        let write = Write::single(WriteId::from_request(request, space), space, phase)
+            .with_namespace(namespace)
+            .with_request_hash([8; 32]);
+        test(SpaceEncodeIntent::new(identity, &catalog, request, write).unwrap());
+    }
+
+    #[test]
+    fn space_encode_payload_preserves_scope_and_both_request_ids() {
+        with_space_encode_intent(Some([3; 32]), |intent| {
+            let payload = space_encode_to_wal_payload(&intent, &test_keys()).unwrap();
+            let decoded = SpaceEncodePayload::decode(&payload.encode_to_bytes()).unwrap();
+            let request = intent.request_key();
+            assert_eq!(decoded.identity(), request.identity());
+            assert_eq!(decoded.native_request_id(), request.request_id());
+            let body = decoded
+                .body_for(request.identity(), intent.namespace())
+                .unwrap();
+            assert_eq!(
+                body.request_id,
+                brain_core::RequestId(intent.write().write_id.as_uuid())
+            );
+            assert_ne!(body.request_id, decoded.native_request_id());
+            assert_eq!(body.memory_id, intent.memory_id());
+            assert_eq!(&body.request_hash, intent.request_hash());
+            assert_eq!(body.created_at_unix_nanos, 19);
+            assert_eq!(body.occurred_at_unix_nanos, Some(17));
+            assert_eq!(body.content_hash, Some([3; 32]));
+            assert!(body.edges.is_empty());
+            assert!(body.response_payload.is_empty());
+            assert!(!body.sealed_text.is_empty());
+            assert!(!body.sealed_vector.is_empty());
+        });
+    }
+
+    #[test]
+    fn space_encode_payload_refuses_unavailable_keys_and_dedup_digest() {
+        with_space_encode_intent(Some([3; 32]), |intent| {
+            let mut keys = test_keys();
+            keys.destroy_space();
+            assert!(matches!(
+                space_encode_to_wal_payload(&intent, &keys),
+                Err(SpaceEncodeWalError::Seal(MemoryPayloadError::NoSpaceKey))
+            ));
+        });
+        with_space_encode_intent(None, |intent| {
+            assert!(matches!(
+                space_encode_to_wal_payload(&intent, &test_keys()),
+                Err(SpaceEncodeWalError::MissingContentDigest)
+            ));
+        });
     }
 
     /// Every memory and edge mutation carries the `(namespace, space)` of

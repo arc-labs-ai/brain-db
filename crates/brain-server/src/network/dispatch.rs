@@ -31,11 +31,11 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::error::ErrorCode;
 
 use crate::auth::{
-    act_as_grant_violation, act_as_space_violation, derive_scope_from_handshake, hex32, AuthError,
-    AuthStore, RequestScope,
+    act_as_grant_violation, act_as_namespace_violation, act_as_space_violation,
+    derive_scope_from_handshake, hex32, AuthError, AuthStore, RequestScope,
 };
 use brain_protocol::codec::opcode::Opcode;
-use brain_protocol::envelope::request::RequestBody;
+use brain_protocol::envelope::request::{RecallScopeWire, RequestBody};
 use brain_protocol::envelope::response::{
     ErrorCategoryWire, ErrorCodeWire, ErrorDetails, ErrorResponse, PongResponse, ResponseBody,
     ServerPingResponse,
@@ -544,6 +544,9 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
     };
 
     if let Some(selector) = brain_protocol::act_as_of(&req) {
+        if let Err(error) = act_as_namespace_violation(&selector.namespace) {
+            return Action::Inline(error_frame_from_op_error(opcode, stream_id, &error));
+        }
         if let Err((code, message)) = check_act_as(&scope, selector) {
             return Action::Inline(error_frame(stream_id, code, message));
         }
@@ -920,6 +923,18 @@ pub(crate) async fn run_op_dispatch(
         },
         None => op.scope.to_caller(op.connection_id),
     };
+    let opcode = op.req.opcode();
+    if matches!(&op.req, RequestBody::Recall(recall) if recall.scope == RecallScopeWire::Namespace)
+    {
+        if let Err(error) = caller.require(bits::RECALL, "RECALL") {
+            return vec![error_frame_from_op_error(opcode, stream_id, &error)];
+        }
+        return vec![error_frame(
+            stream_id,
+            ErrorCode::InvalidArgument,
+            "recall requires exactly one space",
+        )];
+    }
     // A delegated caller can never hold LLM_CREDENTIAL (it is not delegable),
     // so this only ever matters for the principal's own identity.
     let caller = if op.transport_confidential {
@@ -936,7 +951,6 @@ pub(crate) async fn run_op_dispatch(
     // `brain.space_id` is the EFFECTIVE identity (the target under act_as).
     // Under delegation we also record the acting connection principal —
     // per RFC 8693 the acting party is never erased from the audit trail.
-    let opcode = op.req.opcode();
     let request_span = tracing::info_span!(
         "client.request",
         brain.operation = ?opcode,
@@ -980,37 +994,6 @@ pub(crate) async fn run_op_dispatch(
             request_span.record("span_id", span_ctx.span_id().to_string());
         }
     }
-    // Namespace-wide RECALL cannot be served by a single shard — a namespace's
-    // spaces are spread across shards. Fan the raw-candidate gather out to every
-    // shard, merge the pools, and shape once on the bound (coordinator) shard.
-    if let RequestBody::Recall(r) = &op.req {
-        if matches!(
-            r.scope,
-            brain_protocol::ops::memory::RecallScopeWire::Namespace
-        ) {
-            // A transaction lives on exactly one shard; a namespace-wide read
-            // fans out to all of them, where the txn does not exist. The two
-            // are incoherent — reject rather than fail with TxnNotFound on the
-            // other shards.
-            if r.txn_id.is_some() {
-                return vec![error_frame(
-                    stream_id,
-                    ErrorCode::InvalidArgument,
-                    "namespace-wide recall (scope=Namespace) is not supported inside a transaction",
-                )];
-            }
-            return run_namespace_recall(
-                stream_id,
-                r.clone(),
-                caller,
-                op.target_shard,
-                shards,
-                request_span,
-            )
-            .await;
-        }
-    }
-
     let result = shard
         .dispatch_op(op.req, caller, request_span.clone())
         .await;
@@ -1052,106 +1035,6 @@ pub(crate) async fn run_op_dispatch(
             "shard is no longer accepting requests",
         )],
         Err(DispatchError::Op(e)) => vec![error_frame_from_op_error(opcode, stream_id, &e)],
-    }
-}
-
-/// Namespace-wide RECALL fan-out (Phase C). A namespace's spaces are spread
-/// across shards, so this:
-///   1. fans the raw-candidate gather out to EVERY shard in parallel (each
-///      shard scopes to the caller's namespace across its own spaces),
-///   2. merges the pools into one global candidate pool (RRF by within-shard
-///      rank, deduped, bounded),
-///   3. shapes once on the bound (coordinator) shard, over the merged pool.
-///
-/// Fail-closed: if any shard's gather errors, the whole read fails rather than
-/// silently returning a partial answer that drops a shard's spaces. The tenant
-/// wall is enforced per shard (Phase B `admits`, namespace unconditional), so
-/// the fan-out can never gather another tenant's rows.
-async fn run_namespace_recall(
-    stream_id: u32,
-    req: brain_protocol::ops::memory::RecallRequest,
-    caller: brain_ops::RequestCaller,
-    coordinator_shard: u16,
-    shards: Arc<Vec<ShardHandle>>,
-    request_span: tracing::Span,
-) -> Vec<Frame> {
-    use brain_protocol::envelope::response::ResponseBody;
-
-    if shards.is_empty() {
-        return vec![error_frame(
-            stream_id,
-            ErrorCode::ShardUnavailable,
-            "no shards available for namespace-wide recall",
-        )];
-    }
-
-    // Stage 1 — parallel fan-out of the raw-candidate gather to every shard.
-    let mut set = tokio::task::JoinSet::new();
-    for shard in shards.iter() {
-        let shard = shard.clone();
-        let req = req.clone();
-        let caller = caller.clone();
-        let span = request_span.clone();
-        set.spawn(async move { shard.recall_gather(req, caller, span).await });
-    }
-    let mut partials: Vec<brain_ops::NamespaceRecallPartial> = Vec::with_capacity(shards.len());
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(Ok(partial)) => partials.push(partial),
-            Ok(Err(DispatchError::ShardDisconnected)) => {
-                return vec![error_frame(
-                    stream_id,
-                    ErrorCode::ShardUnavailable,
-                    "a shard is no longer accepting requests (namespace recall)",
-                )];
-            }
-            Ok(Err(DispatchError::Op(e))) => {
-                return vec![error_frame_from_op_error(Opcode::RecallReq, stream_id, &e)];
-            }
-            Err(join_err) => {
-                return vec![error_frame(
-                    stream_id,
-                    ErrorCode::Internal,
-                    &format!("namespace recall gather task failed: {join_err}"),
-                )];
-            }
-        }
-    }
-
-    // Stage 2 — global merge across shards: candidate pool + HyPE union + the
-    // best grounded answer (so a grounded commit fires even when the subject's
-    // facts live off the coordinator).
-    let merged = brain_ops::merge_namespace_partials(partials);
-
-    // Stage 3 — single global shaping pass on the coordinator (bound) shard.
-    let Some(coordinator) = shards.get(coordinator_shard as usize) else {
-        return vec![error_frame(
-            stream_id,
-            ErrorCode::ShardUnavailable,
-            &format!(
-                "coordinator shard {} out of range [0, {})",
-                coordinator_shard,
-                shards.len()
-            ),
-        )];
-    };
-    match coordinator
-        .recall_shape_merged(merged, req, caller, request_span)
-        .await
-    {
-        Ok(frame) => vec![build_response_frame(
-            stream_id,
-            true,
-            ResponseBody::Recall(frame),
-        )],
-        Err(DispatchError::ShardDisconnected) => vec![error_frame(
-            stream_id,
-            ErrorCode::ShardUnavailable,
-            "coordinator shard is no longer accepting requests",
-        )],
-        Err(DispatchError::Op(e)) => {
-            vec![error_frame_from_op_error(Opcode::RecallReq, stream_id, &e)]
-        }
     }
 }
 
@@ -3096,10 +2979,66 @@ mod tests {
             org_id: [0u8; 16],
             user_id: [0u8; 16],
             namespace: "acme".to_owned(),
+            space_name: None,
             permissions: 0,
             may_act: Vec::new(),
             key_hash: [0u8; 32],
         }
+    }
+
+    #[test]
+    fn space_list_key_name_is_carried_only_for_the_bound_effective_scope() {
+        let bound_name = "service:worker";
+        let bound_id = SpaceId::derive_from_string("acme", bound_name);
+        let mut scope = test_scope();
+        scope.space_id = bound_id;
+        scope.space_name = Some(bound_name.to_owned());
+
+        let same_scope = scope
+            .to_effective_caller(
+                &brain_protocol::ActAs {
+                    namespace: "acme".into(),
+                    space: String::new(),
+                    subject: String::new(),
+                    grant: 0,
+                },
+                [1; 16],
+            )
+            .expect("empty selector retains same-namespace bound scope");
+        assert_eq!(same_scope.space_id, bound_id);
+        assert_eq!(same_scope.space_string, bound_name);
+
+        let mut opaque_scope = scope.clone();
+        opaque_scope.space_name = None;
+        assert!(opaque_scope.to_caller([1; 16]).space_string.is_empty());
+
+        let other_namespace = scope
+            .to_effective_caller(
+                &brain_protocol::ActAs {
+                    namespace: "other".into(),
+                    space: String::new(),
+                    subject: String::new(),
+                    grant: 0,
+                },
+                [1; 16],
+            )
+            .expect("valid explicit namespace");
+        assert_eq!(other_namespace.namespace, "other");
+        assert!(other_namespace.space_string.is_empty());
+
+        let explicit_other_space = scope
+            .to_effective_caller(
+                &brain_protocol::ActAs {
+                    namespace: "other".into(),
+                    space: "target:space".into(),
+                    subject: String::new(),
+                    grant: 0,
+                },
+                [1; 16],
+            )
+            .expect("valid explicit target space");
+        assert_eq!(explicit_other_space.space_string, "target:space");
+        assert_ne!(explicit_other_space.space_string, bound_name);
     }
 
     /// Dispatching a `TXN_COMMIT` must NOT demote the route at dispatch time.

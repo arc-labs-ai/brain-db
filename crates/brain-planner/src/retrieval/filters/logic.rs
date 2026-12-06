@@ -37,12 +37,13 @@
 use brain_core::PredicateId;
 use brain_core::{Statement, StatementKind};
 use brain_index::RankedItemId;
+use brain_metadata::entity::ops::entity_mention_views;
 use brain_metadata::statement::statement_get;
-use brain_metadata::tables::entity_mention::{mentions_of_entity_bounds, ENTITY_MENTIONS_TABLE};
 use brain_metadata::tables::memory::{flags as memory_flags, MEMORIES_TABLE};
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::MetadataDb;
 use redb::ReadTransaction;
+use redb::ReadableTable;
 
 use crate::retrieval::fusion::FusedItem;
 use crate::retrieval::router::TimeRange;
@@ -187,7 +188,7 @@ pub fn apply_filter_chain(
     stats.after_supersession = items.len() as u32;
     stats.dropped_by_supersession = dropped;
 
-    let (mut items, dropped) = filter_as_of(items, chain, &rtxn, trace_detail)?;
+    let (mut items, dropped) = filter_as_of(items, chain, &rtxn, metadata, trace_detail)?;
     stats.after_as_of = items.len() as u32;
     stats.dropped_by_as_of = dropped;
 
@@ -451,6 +452,7 @@ fn filter_as_of(
     items: Vec<FusedItem>,
     chain: &FilterChain,
     rtxn: &ReadTransaction,
+    db: &MetadataDb,
     trace_detail: bool,
 ) -> FilterStepResult {
     let Some(record_time) = chain.as_of_record_time_unix_nanos else {
@@ -473,7 +475,12 @@ fn filter_as_of(
             }
             RankedItemId::Memory(id) => open_memory_row(rtxn, id)?
                 .is_some_and(|row| row.created_at_unix_nanos <= record_time),
-            RankedItemId::Entity(id) => entity_recorded_by(rtxn, id, record_time)?,
+            RankedItemId::Entity(id) => {
+                let keys = db
+                    .entity_keys()
+                    .map_err(|e| FilterError::Metadata(format!("entity keys: {e}")))?;
+                entity_recorded_by(rtxn, keys, id, record_time)?
+            }
             RankedItemId::Relation(_) => return Err(unsupported_relation_record_time()),
         };
         if keep {
@@ -536,21 +543,15 @@ pub fn as_of_matches(stmt: &Statement, record_time_unix_nanos: u64) -> bool {
 /// not establish when the entity was learned.
 fn entity_recorded_by(
     rtxn: &ReadTransaction,
+    keys: &(dyn brain_metadata::EntityKeys + Send + Sync),
     id: brain_core::EntityId,
     record_time: u64,
 ) -> Result<bool, FilterError> {
-    let table = rtxn
-        .open_table(ENTITY_MENTIONS_TABLE)
-        .map_err(|e| FilterError::Metadata(format!("open ENTITY_MENTIONS_TABLE: {e}")))?;
-    let (start, end) = mentions_of_entity_bounds(id);
-    let mut mentions = table
-        .range(start..=end)
-        .map_err(|e| FilterError::Metadata(format!("entity mentions range: {e}")))?;
-    let Some(first) = mentions.next() else {
-        return Ok(false);
-    };
-    let (_, row) = first.map_err(|e| FilterError::Metadata(format!("entity mention get: {e}")))?;
-    Ok(row.value().first_seen_at() <= record_time)
+    let mentions = entity_mention_views(rtxn, keys, id)
+        .map_err(|e| FilterError::Metadata(format!("entity mention views: {e}")))?;
+    Ok(mentions.iter().any(|mention| {
+        mention.has_live_citation() && mention.spelling().first_seen_at() <= record_time
+    }))
 }
 
 fn memory_created_at_ms(
@@ -716,7 +717,6 @@ mod record_time_tests {
     use brain_metadata::tables::memory::MemoryMetadata;
     use brain_metadata::tables::relation::{metadata_from_relation, RelationAttribution};
     use brain_metadata::{RowScope, TypeScope};
-    use redb::ReadableTable;
 
     const ANCHOR: u64 = 1_500;
 
@@ -830,32 +830,24 @@ mod record_time_tests {
     }
 
     #[test]
-    fn as_of_excludes_missing_rows_and_entities_without_recorded_mentions() {
+    fn as_of_excludes_missing_rows_and_entities_without_live_evidence() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = MetadataDb::open(dir.path().join("metadata.redb"))
             .expect("metadata")
             .with_entity_keys(std::sync::Arc::new(fixture_entity_keys()));
         let ids = record_items(&db, ANCHOR, 1);
-        let RankedItemId::Entity(entity) = ids[1] else {
-            unreachable!();
-        };
+        assert!(
+            matches!(ids[1], RankedItemId::Entity(_)),
+            "fixture must create an entity",
+        );
         let wtxn = db.write_txn().expect("write txn");
-        {
-            let mut mentions = wtxn.open_table(ENTITY_MENTIONS_TABLE).expect("mentions");
-            let (start, end) = mentions_of_entity_bounds(entity);
-            let keys: Vec<_> = mentions
-                .range(start..=end)
-                .expect("mention range")
-                .map(|entry| {
-                    let (_, row) = entry.expect("mention row");
-                    row.value().key()
-                })
-                .collect();
-            assert!(!keys.is_empty());
-            for key in keys {
-                mentions.remove(&key).expect("remove mention");
-            }
-        }
+        brain_metadata::entity::lifecycle::entity_forget_memory(
+            &wtxn,
+            db.entity_keys().expect("entity keys"),
+            RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xA1; 16]),
+            MemoryId::from_raw(1),
+        )
+        .expect("archive its only live mention citation");
         wtxn.commit().expect("commit");
         let ids = vec![
             ids[1],

@@ -18,8 +18,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use brain_core::{EdgeKind, MemoryId, NamespaceId};
-use brain_metadata::tables::memory::MemoryMetadata;
+use brain_core::{EdgeKind, MemoryId, NamespaceId, SpaceId, SubjectId, TrustTier};
+#[cfg(test)]
+use brain_core::{MemoryKind, SessionId};
+use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject};
 use brain_protocol::envelope::request::{
     ForgetMode, TxnAbortRequest, TxnBeginRequest, TxnCommitRequest,
 };
@@ -81,6 +83,22 @@ pub enum TxnFinalResponse {
     Abort(TxnFinalAbort),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Admission {
+    timeout_seconds: u32,
+    started_at_unix_nanos: u64,
+}
+
+impl Admission {
+    fn into_response(self, txn_id: TxnId) -> TxnBeginResponse {
+        TxnBeginResponse {
+            txn_id,
+            timeout_seconds: self.timeout_seconds,
+            started_at_unix_nanos: self.started_at_unix_nanos,
+        }
+    }
+}
+
 /// Effective identity every write buffered in a transaction commits as.
 ///
 /// Captured once, at `TXN_BEGIN`, from the authorized `act_as` selector the
@@ -95,6 +113,132 @@ pub struct DelegatedIdentity {
     pub space_id: brain_core::SpaceId,
     pub namespace: brain_core::NamespaceId,
     pub space_string: String,
+}
+
+/// Authenticated authority frozen for an exact-generation transaction.
+///
+/// Only the server's space owner should construct this after resolving the
+/// caller's Active placement. It binds both the physical incarnation and the
+/// effective actor so a later request cannot reuse a transaction against a
+/// sibling or recreated space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxnAuthority {
+    identity: brain_storage::SpaceIdentity,
+    namespace: NamespaceId,
+    space: SpaceId,
+    space_string: String,
+    subject: Option<SubjectId>,
+    tier: TrustTier,
+    connection_id: [u8; 16],
+}
+
+impl TxnAuthority {
+    pub fn new(
+        identity: brain_storage::SpaceIdentity,
+        namespace: NamespaceId,
+        space: SpaceId,
+        space_string: String,
+        subject: Option<SubjectId>,
+        tier: TrustTier,
+        connection_id: [u8; 16],
+    ) -> Result<Self, OpError> {
+        if namespace.is_system() || space == SpaceId::NIL || identity.space() != space {
+            return Err(OpError::Unauthorized(
+                "transaction requires one authenticated user space generation".into(),
+            ));
+        }
+        Ok(Self {
+            identity,
+            namespace,
+            space,
+            space_string,
+            subject,
+            tier,
+            connection_id,
+        })
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> brain_storage::SpaceIdentity {
+        self.identity
+    }
+
+    #[must_use]
+    pub fn namespace(&self) -> NamespaceId {
+        self.namespace
+    }
+
+    #[must_use]
+    pub fn space(&self) -> SpaceId {
+        self.space
+    }
+
+    #[must_use]
+    pub fn space_string(&self) -> &str {
+        &self.space_string
+    }
+
+    #[must_use]
+    pub fn subject(&self) -> Option<SubjectId> {
+        self.subject
+    }
+
+    #[must_use]
+    pub fn tier(&self) -> TrustTier {
+        self.tier
+    }
+
+    #[must_use]
+    pub fn connection_id(&self) -> [u8; 16] {
+        self.connection_id
+    }
+}
+
+/// Authenticated caller-visible identity used to recover a transaction's
+/// frozen generation authority. Physical generation identity is deliberately
+/// absent; only begin-time owner resolution may supply it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxnRequestScope {
+    namespace: NamespaceId,
+    space: SpaceId,
+    space_string: String,
+    subject: Option<SubjectId>,
+    tier: TrustTier,
+    connection_id: [u8; 16],
+}
+
+impl TxnRequestScope {
+    pub fn new(
+        namespace: NamespaceId,
+        space: SpaceId,
+        space_string: String,
+        subject: Option<SubjectId>,
+        tier: TrustTier,
+        connection_id: [u8; 16],
+    ) -> Result<Self, OpError> {
+        if namespace.is_system() || space == SpaceId::NIL {
+            return Err(OpError::Unauthorized(
+                "transaction request requires an authenticated user space".into(),
+            ));
+        }
+        Ok(Self {
+            namespace,
+            space,
+            space_string,
+            subject,
+            tier,
+            connection_id,
+        })
+    }
+
+    fn matches(&self, authority: &TxnAuthority) -> bool {
+        self.namespace == authority.namespace
+            && self.space == authority.space
+            && self.space_string == authority.space_string
+            && self.subject == authority.subject
+            && self.tier == authority.tier
+            && self.connection_id == authority.connection_id
+    }
 }
 
 struct PendingHypeCleanup {
@@ -256,9 +400,149 @@ pub struct TxnBuffer {
     /// For request-hash conflict detection on intra-txn replay.
     pub request_hashes: HashMap<[u8; 16], [u8; 32]>,
     replay_only_forgets: u32,
+    operation_order: Vec<TxnBufferOperationIndex>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TxnBufferOperationIndex {
+    Encode(usize),
+    Forget(usize),
+    Link(usize),
+    Unlink(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TxnBufferOperation<'a> {
+    Encode(&'a BufferedEncode),
+    Forget(&'a BufferedForget),
+    Link(&'a BufferedLink),
+    Unlink(&'a BufferedUnlink),
 }
 
 impl TxnBuffer {
+    pub fn push_encode(&mut self, value: BufferedEncode) -> Result<(), OpError> {
+        self.check_capacity_for_push()?;
+        let index = self.encodes.len();
+        self.encodes.push(value);
+        self.operation_order
+            .push(TxnBufferOperationIndex::Encode(index));
+        Ok(())
+    }
+
+    pub fn push_forget(&mut self, value: BufferedForget) -> Result<(), OpError> {
+        self.check_capacity_for_push()?;
+        let index = self.forgets.len();
+        self.forgets.push(value);
+        self.operation_order
+            .push(TxnBufferOperationIndex::Forget(index));
+        Ok(())
+    }
+
+    pub fn push_link(&mut self, value: BufferedLink) -> Result<(), OpError> {
+        self.check_capacity_for_push()?;
+        let index = self.links.len();
+        self.links.push(value);
+        self.operation_order
+            .push(TxnBufferOperationIndex::Link(index));
+        Ok(())
+    }
+
+    pub fn push_unlink(&mut self, value: BufferedUnlink) -> Result<(), OpError> {
+        self.check_capacity_for_push()?;
+        let index = self.unlinks.len();
+        self.unlinks.push(value);
+        self.operation_order
+            .push(TxnBufferOperationIndex::Unlink(index));
+        Ok(())
+    }
+
+    pub fn ordered_operations(&self) -> Result<Vec<TxnBufferOperation<'_>>, OpError> {
+        let operation_count = self.ops_count();
+        if operation_count > MAX_TXN_OPS {
+            return Err(OpError::TransactionTooLarge {
+                ops: operation_count,
+                cap: MAX_TXN_OPS,
+            });
+        }
+        if self.operation_order.len() != operation_count as usize {
+            return Err(OpError::Internal(
+                "transaction buffer operation order is incomplete".into(),
+            ));
+        }
+        let mut encodes = vec![false; self.encodes.len()];
+        let mut forgets = vec![false; self.forgets.len()];
+        let mut links = vec![false; self.links.len()];
+        let mut unlinks = vec![false; self.unlinks.len()];
+        let mut ordered = Vec::with_capacity(self.operation_order.len());
+        for operation in &self.operation_order {
+            let member = match *operation {
+                TxnBufferOperationIndex::Encode(index) => {
+                    let Some(seen) = encodes.get_mut(index) else {
+                        return Err(OpError::Internal(
+                            "transaction buffer ENCODE order index is invalid".into(),
+                        ));
+                    };
+                    if std::mem::replace(seen, true) {
+                        return Err(OpError::Internal(
+                            "transaction buffer ENCODE order index repeats".into(),
+                        ));
+                    }
+                    TxnBufferOperation::Encode(&self.encodes[index])
+                }
+                TxnBufferOperationIndex::Forget(index) => {
+                    let Some(seen) = forgets.get_mut(index) else {
+                        return Err(OpError::Internal(
+                            "transaction buffer FORGET order index is invalid".into(),
+                        ));
+                    };
+                    if std::mem::replace(seen, true) {
+                        return Err(OpError::Internal(
+                            "transaction buffer FORGET order index repeats".into(),
+                        ));
+                    }
+                    TxnBufferOperation::Forget(&self.forgets[index])
+                }
+                TxnBufferOperationIndex::Link(index) => {
+                    let Some(seen) = links.get_mut(index) else {
+                        return Err(OpError::Internal(
+                            "transaction buffer LINK order index is invalid".into(),
+                        ));
+                    };
+                    if std::mem::replace(seen, true) {
+                        return Err(OpError::Internal(
+                            "transaction buffer LINK order index repeats".into(),
+                        ));
+                    }
+                    TxnBufferOperation::Link(&self.links[index])
+                }
+                TxnBufferOperationIndex::Unlink(index) => {
+                    let Some(seen) = unlinks.get_mut(index) else {
+                        return Err(OpError::Internal(
+                            "transaction buffer UNLINK order index is invalid".into(),
+                        ));
+                    };
+                    if std::mem::replace(seen, true) {
+                        return Err(OpError::Internal(
+                            "transaction buffer UNLINK order index repeats".into(),
+                        ));
+                    }
+                    TxnBufferOperation::Unlink(&self.unlinks[index])
+                }
+            };
+            ordered.push(member);
+        }
+        if encodes.contains(&false)
+            || forgets.contains(&false)
+            || links.contains(&false)
+            || unlinks.contains(&false)
+        {
+            return Err(OpError::Internal(
+                "transaction buffer has an unindexed operation".into(),
+            ));
+        }
+        Ok(ordered)
+    }
+
     #[must_use]
     pub fn ops_count(&self) -> u32 {
         let n = self.encodes.len() + self.forgets.len() + self.links.len() + self.unlinks.len();
@@ -302,7 +586,10 @@ impl TxnBuffer {
             edges_removed,
         };
         if tombstoned {
+            let index = self.forgets.len();
             self.forgets.push(forget);
+            self.operation_order
+                .push(TxnBufferOperationIndex::Forget(index));
             self.tombstoned.insert(forget.memory_id);
         } else {
             self.replay_only_forgets += 1;
@@ -405,6 +692,8 @@ const MAX_TXN_ENTRIES: usize = 4096;
 const MAX_OPEN_TXNS_PER_NAMESPACE: u32 = MAX_TXN_ENTRIES as u32 / 8;
 
 /// A bounded transaction store with monotonic idle and replay deadlines.
+/// Deadlines saturate at the platform's last representable Instant. Idle expiry
+/// and terminal replay retention end at that horizon.
 /// Terminal responses are retained for 30 seconds, or until evicted to admit
 /// a new transaction at capacity. Operations that require an existing
 /// transaction (in-transaction reads and writes, TXN_COMMIT, TXN_ABORT) return
@@ -421,12 +710,12 @@ impl Default for TxnStore {
     }
 }
 
-use entries::TxnEntries;
+use entries::{AdmissionRequest, TxnEntries};
 
 mod entries {
     use super::{
-        HashMap, NamespaceId, OpError, TxnBeginResponse, TxnEntry, TxnId, TxnState,
-        MAX_OPEN_TXNS_PER_NAMESPACE, MAX_TXN_ENTRIES,
+        Admission, DelegatedIdentity, HashMap, NamespaceId, OpError, TxnAuthority, TxnEntry, TxnId,
+        TxnState, MAX_OPEN_TXNS_PER_NAMESPACE, MAX_TXN_ENTRIES,
     };
     use std::collections::{hash_map::Entry, BTreeSet};
     use std::time::Instant;
@@ -457,6 +746,15 @@ mod entries {
     struct StoredTxn {
         namespace: NamespaceId,
         entry: TxnEntry,
+    }
+
+    pub struct AdmissionRequest {
+        pub id: TxnId,
+        pub namespace: NamespaceId,
+        pub connection_id: [u8; 16],
+        pub now: Instant,
+        pub timeout_seconds: u32,
+        pub authority: Option<TxnAuthority>,
     }
 
     #[derive(Default)]
@@ -492,17 +790,29 @@ mod entries {
 
         pub fn admit(
             &mut self,
-            id: TxnId,
-            namespace: NamespaceId,
-            begin: impl FnOnce() -> TxnEntry,
-        ) -> Result<TxnBeginResponse, OpError> {
-            let response = |entry: &TxnEntry| TxnBeginResponse {
-                txn_id: id,
-                timeout_seconds: entry.timeout_seconds(),
-                started_at_unix_nanos: entry.started_at_unix_nanos(),
-            };
+            request: AdmissionRequest,
+            started_at_unix_nanos: impl FnOnce() -> u64,
+            delegated: impl FnOnce() -> Option<DelegatedIdentity>,
+        ) -> Result<Admission, OpError> {
+            let AdmissionRequest {
+                id,
+                namespace,
+                connection_id,
+                now,
+                timeout_seconds,
+                authority,
+            } = request;
             if let Some(stored) = self.by_id.get(&id) {
-                return Ok(response(&stored.entry));
+                if stored.namespace != namespace
+                    || stored.entry.connection_id() != connection_id
+                    || stored.entry.authority() != authority.as_ref()
+                {
+                    return Err(OpError::TxnNotFound);
+                }
+                return Ok(Admission {
+                    timeout_seconds: stored.entry.timeout_seconds(),
+                    started_at_unix_nanos: stored.entry.started_at_unix_nanos(),
+                });
             }
             let count = self.open_by_namespace.get(&namespace).copied().unwrap_or(0);
             if count >= MAX_OPEN_TXNS_PER_NAMESPACE {
@@ -517,8 +827,15 @@ mod entries {
             } else {
                 None
             };
-            let entry = begin();
-            let reply = response(&entry);
+            let started_at_unix_nanos = started_at_unix_nanos();
+            let entry = TxnEntry::begin(
+                now,
+                started_at_unix_nanos,
+                timeout_seconds,
+                delegated(),
+                connection_id,
+                authority,
+            );
             if let Some(key) = evict {
                 self.remove_terminal(key);
             }
@@ -531,7 +848,10 @@ mod entries {
             );
             self.by_id.insert(id, StoredTxn { namespace, entry });
             self.open_by_namespace.insert(namespace, count + 1);
-            Ok(reply)
+            Ok(Admission {
+                timeout_seconds,
+                started_at_unix_nanos,
+            })
         }
 
         pub fn abort_for_connection(
@@ -653,6 +973,43 @@ enum CommitClaim {
     },
 }
 
+/// A terminal claim for an exact-generation transaction.
+///
+/// The authority travels with the extracted buffer so a commit adapter cannot
+/// accidentally submit it using a caller reconstructed from the commit
+/// request.
+pub enum ScopedCommitClaim {
+    Replay(TxnCommitResponse),
+    Claimed {
+        buffer: Box<TxnBuffer>,
+        authority: TxnAuthority,
+    },
+}
+
+fn buffered_encode_replay(
+    buffer: &TxnBuffer,
+    request_id: [u8; 16],
+    request_hash: [u8; 32],
+) -> Result<Option<MemoryId>, OpError> {
+    let Some(prior_hash) = buffer.request_hashes.get(&request_id) else {
+        return Ok(None);
+    };
+    if prior_hash != &request_hash {
+        return Err(OpError::Conflict(
+            "transaction ENCODE request ID was reused with different inputs".into(),
+        ));
+    }
+    match buffer.request_id_cache.get(&request_id) {
+        Some(BufferedReplay::Encode { memory_id, .. }) => Ok(Some(*memory_id)),
+        Some(_) => Err(OpError::Conflict(
+            "transaction request ID belongs to a different operation".into(),
+        )),
+        None => Err(OpError::Internal(
+            "transaction request hash has no replay entry".into(),
+        )),
+    }
+}
+
 impl TxnStore {
     #[must_use]
     pub fn new() -> Self {
@@ -666,6 +1023,29 @@ impl TxnStore {
             entries: Mutex::new(TxnEntries::default()),
             clock,
         }
+    }
+
+    /// Return the exact generation authority frozen at begin after checking
+    /// every caller-visible identity fact for this active request.
+    pub fn scoped_authority_for_request(
+        &self,
+        txn_id: TxnId,
+        request: &TxnRequestScope,
+    ) -> Result<TxnAuthority, OpError> {
+        let mut entries = self.entries.lock();
+        let now = self.clock.monotonic_now();
+        entries.sweep(now);
+        entries.update(txn_id, |entry| {
+            let authority = entry
+                .authority()
+                .filter(|authority| {
+                    entry.connection_id() == request.connection_id && request.matches(authority)
+                })
+                .cloned()
+                .ok_or(OpError::TxnNotFound)?;
+            entry.touch_active(now)?;
+            Ok(authority)
+        })
     }
 
     #[cfg(test)]
@@ -696,7 +1076,9 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
         entries.update(txn_id, |entry| {
-            if !txn_owned_by(entry.connection_id(), caller_connection_id) {
+            if entry.authority().is_some()
+                || !txn_owned_by(entry.connection_id(), caller_connection_id)
+            {
                 return Err(OpError::TxnNotFound);
             }
             entry.touch_active(now)
@@ -737,10 +1119,219 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
         entries.update(txn_id, |entry| {
-            if !txn_owned_by(entry.connection_id(), caller_connection_id) {
+            // The connection-only API is reserved for legacy unscoped
+            // transactions. Exact-generation entries require the authority
+            // checked by `with_scoped_buffer`.
+            if entry.authority().is_some()
+                || !txn_owned_by(entry.connection_id(), caller_connection_id)
+            {
                 return Err(OpError::TxnNotFound);
             }
             entry.with_active_buffer(now, f)
+        })
+    }
+
+    /// Apply `f` only when both the opening connection and the frozen exact
+    /// generation/actor authority match. Mismatches are intentionally
+    /// indistinguishable from an unknown transaction.
+    pub fn with_scoped_buffer<R>(
+        &self,
+        txn_id: TxnId,
+        authority: &TxnAuthority,
+        f: impl FnOnce(&mut TxnBuffer) -> Result<R, OpError>,
+    ) -> Result<R, OpError> {
+        let mut entries = self.entries.lock();
+        let now = self.clock.monotonic_now();
+        entries.sweep(now);
+        entries.update(txn_id, |entry| {
+            if entry.authority() != Some(authority)
+                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            {
+                return Err(OpError::TxnNotFound);
+            }
+            entry.with_active_buffer(now, f)
+        })
+    }
+
+    /// Check the request-ID replay cache for a prepared exact-space ENCODE.
+    /// This is safe before embedding because the authority and digest are
+    /// already derived from the authenticated request.
+    pub fn scoped_encode_replay(
+        &self,
+        txn_id: TxnId,
+        authority: &TxnAuthority,
+        request_id: [u8; 16],
+        request_hash: [u8; 32],
+    ) -> Result<Option<MemoryId>, OpError> {
+        self.with_scoped_buffer(txn_id, authority, |buffer| {
+            buffered_encode_replay(buffer, request_id, request_hash)
+        })
+    }
+
+    /// Admit a prepared ENCODE and its replay facts as one bounded mutation.
+    /// The buffer cannot be poisoned with a row for another namespace, space,
+    /// actor, or trust tier even if an adapter supplies the wrong value.
+    pub fn admit_scoped_encode(
+        &self,
+        txn_id: TxnId,
+        authority: &TxnAuthority,
+        encode: BufferedEncode,
+    ) -> Result<MemoryId, OpError> {
+        let space_bytes: [u8; 16] = authority.space().into();
+        if encode.memory_id.namespace() != authority.namespace()
+            || encode.space_id != authority.space()
+            || encode.subject.map(MemorySubject::subject) != authority.subject()
+            || encode.tier != authority.tier()
+            || encode.metadata.memory_id_bytes != encode.memory_id.to_be_bytes()
+            || encode.metadata.namespace_id != authority.namespace().raw()
+            || encode.metadata.space_id_bytes != space_bytes
+            || encode.metadata.subject_bytes != encode.subject.map(MemorySubject::to_bytes)
+        {
+            return Err(OpError::TxnNotFound);
+        }
+        let request_id = encode.request_id;
+        let request_hash = encode.request_hash;
+        let memory_id = encode.memory_id;
+        self.with_scoped_buffer(txn_id, authority, |buffer| {
+            if let Some(replayed) = buffered_encode_replay(buffer, request_id, request_hash)? {
+                return Ok(replayed);
+            }
+            buffer.check_capacity_for_push()?;
+            buffer.push_encode(encode)?;
+            buffer.request_hashes.insert(request_id, request_hash);
+            buffer.request_id_cache.insert(
+                request_id,
+                BufferedReplay::Encode {
+                    memory_id,
+                    edge_outcomes: Vec::new(),
+                },
+            );
+            Ok(memory_id)
+        })
+    }
+
+    /// Claim a scoped transaction using its full frozen authority. The
+    /// connection ID alone is never sufficient for exact-generation commit.
+    pub fn claim_scoped_for_commit(
+        &self,
+        txn_id: TxnId,
+        authority: &TxnAuthority,
+    ) -> Result<ScopedCommitClaim, OpError> {
+        let mut entries = self.entries.lock();
+        let now = self.clock.monotonic_now();
+        entries.sweep(now);
+        entries.update(txn_id, |entry| {
+            if entry.authority() != Some(authority)
+                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            {
+                return Err(OpError::TxnNotFound);
+            }
+            if let Some(TxnFinalResponse::Commit(committed)) = entry.final_response() {
+                return Ok(ScopedCommitClaim::Replay(TxnCommitResponse {
+                    txn_id,
+                    committed_at_unix_nanos: committed.committed_at_unix_nanos,
+                    operations_applied: committed.operations_applied,
+                }));
+            }
+            let buffer = entry.mark_committing()?;
+            Ok(ScopedCommitClaim::Claimed {
+                buffer: Box::new(buffer),
+                authority: authority.clone(),
+            })
+        })
+    }
+
+    /// Restore a claimed exact transaction only when the WAL adapter knows
+    /// the record was not appended. Ambiguous WAL outcomes must stay claimed
+    /// for startup reconciliation.
+    pub fn restore_scoped_commit(
+        &self,
+        txn_id: TxnId,
+        authority: &TxnAuthority,
+        buffer: Box<TxnBuffer>,
+    ) -> Result<(), OpError> {
+        let mut entries = self.entries.lock();
+        let now = self.clock.monotonic_now();
+        entries.sweep(now);
+        entries.update(txn_id, |entry| {
+            if entry.authority() != Some(authority)
+                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            {
+                return Err(OpError::TxnNotFound);
+            }
+            entry.restore_active_after_refusal(*buffer)
+        })
+    }
+
+    /// Record the terminal response after the exact generation commit is
+    /// durable. The authority and Committing state must still match.
+    pub fn mark_scoped_committed(
+        &self,
+        txn_id: TxnId,
+        authority: &TxnAuthority,
+        response: TxnFinalCommit,
+    ) -> Result<(), OpError> {
+        let mut entries = self.entries.lock();
+        let now = self.clock.monotonic_now();
+        entries.sweep(now);
+        entries.update(txn_id, |entry| {
+            if entry.authority() != Some(authority)
+                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            {
+                return Err(OpError::TxnNotFound);
+            }
+            entry.mark_committed(response, now)
+        })
+    }
+
+    /// Terminally abort a scoped commit after a definite non-retryable
+    /// refusal. The taken buffer is dropped with the transaction.
+    pub fn abort_scoped_commit(
+        &self,
+        txn_id: TxnId,
+        authority: &TxnAuthority,
+        operations_discarded: u32,
+    ) -> Result<(), OpError> {
+        let mut entries = self.entries.lock();
+        let now = self.clock.monotonic_now();
+        entries.sweep(now);
+        entries.update(txn_id, |entry| {
+            if entry.authority() != Some(authority)
+                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            {
+                return Err(OpError::TxnNotFound);
+            }
+            entry.abort_commit(operations_discarded, now)
+        })
+    }
+
+    /// Abort a scoped transaction only when the caller presents the exact
+    /// authority that was pinned at begin.
+    pub fn abort_scoped(
+        &self,
+        txn_id: TxnId,
+        authority: &TxnAuthority,
+    ) -> Result<TxnAbortResponse, OpError> {
+        let mut entries = self.entries.lock();
+        let now = self.clock.monotonic_now();
+        entries.sweep(now);
+        entries.update(txn_id, |entry| {
+            if entry.authority() != Some(authority)
+                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            {
+                return Err(OpError::TxnNotFound);
+            }
+            if let Some(TxnFinalResponse::Abort(aborted)) = entry.final_response() {
+                return Ok(TxnAbortResponse {
+                    txn_id,
+                    operations_discarded: aborted.operations_discarded,
+                });
+            }
+            let operations_discarded = entry.abort(now)?;
+            Ok(TxnAbortResponse {
+                txn_id,
+                operations_discarded,
+            })
         })
     }
 
@@ -760,7 +1351,9 @@ impl TxnStore {
             // may commit it. A foreign connection is turned away as
             // TxnNotFound before it can learn the txn's state or apply the
             // opener's buffered writes under its own identity.
-            if !txn_owned_by(entry.connection_id(), caller_connection_id) {
+            if entry.authority().is_some()
+                || !txn_owned_by(entry.connection_id(), caller_connection_id)
+            {
                 return Err(OpError::TxnNotFound);
             }
             // Replay support.
@@ -799,7 +1392,9 @@ impl TxnStore {
             // foreign connection is rejected as TxnNotFound so it can neither
             // discard another connection's buffered work nor probe for its
             // existence.
-            if !txn_owned_by(entry.connection_id(), caller_connection_id) {
+            if entry.authority().is_some()
+                || !txn_owned_by(entry.connection_id(), caller_connection_id)
+            {
                 return Err(OpError::TxnNotFound);
             }
             if let Some(TxnFinalResponse::Abort(a)) = entry.final_response() {
@@ -829,15 +1424,46 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
 
-        entries.admit(txn_id, namespace, || {
-            TxnEntry::begin(
-                now,
-                self.clock.unix_nanos(),
-                timeout_seconds,
-                delegated(),
-                connection_id,
+        entries
+            .admit(
+                AdmissionRequest {
+                    id: txn_id,
+                    namespace,
+                    connection_id,
+                    now,
+                    timeout_seconds,
+                    authority: None,
+                },
+                || self.clock.unix_nanos(),
+                delegated,
             )
-        })
+            .map(|admission| admission.into_response(txn_id))
+    }
+
+    /// Begin or replay a transaction bound to the exact active generation.
+    pub fn begin_scoped(
+        &self,
+        txn_id: TxnId,
+        timeout_seconds: u32,
+        authority: TxnAuthority,
+    ) -> Result<TxnBeginResponse, OpError> {
+        let mut entries = self.entries.lock();
+        let now = self.clock.monotonic_now();
+        entries.sweep(now);
+        entries
+            .admit(
+                AdmissionRequest {
+                    id: txn_id,
+                    namespace: authority.namespace(),
+                    connection_id: authority.connection_id(),
+                    now,
+                    timeout_seconds,
+                    authority: Some(authority),
+                },
+                || self.clock.unix_nanos(),
+                || None,
+            )
+            .map(|admission| admission.into_response(txn_id))
     }
 
     fn abort_commit(&self, txn_id: TxnId, operations_discarded: u32) -> Result<(), OpError> {
@@ -917,6 +1543,21 @@ pub async fn handle_txn_begin(
                 space_string: ctx.executor.caller_space_string.clone(),
             })
         },
+    )
+}
+
+/// Admit a transaction whose exact-generation authority was resolved by the
+/// server's space owner. The wire `act_as` value is intentionally not used as
+/// authority; `TxnAuthority` contains the already-authorized effective actor.
+pub fn begin_scoped(
+    request: TxnBeginRequest,
+    authority: TxnAuthority,
+    store: &TxnStore,
+) -> Result<TxnBeginResponse, OpError> {
+    store.begin_scoped(
+        request.txn_id,
+        clamp_timeout(request.timeout_seconds),
+        authority,
     )
 }
 
@@ -1258,6 +1899,594 @@ mod tests {
 
     use std::time::Duration;
 
+    fn scoped_authority(
+        space_byte: u8,
+        generation_byte: u8,
+        connection_id: [u8; 16],
+    ) -> TxnAuthority {
+        let space = SpaceId::from([space_byte; 16]);
+        let identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::from_bytes([0xA1; 16]),
+            space,
+            uuid::Uuid::from_bytes([generation_byte; 16]),
+        )
+        .unwrap();
+        TxnAuthority::new(
+            identity,
+            NamespaceId::from(17),
+            space,
+            format!("space-{space_byte}"),
+            Some(SubjectId::from_bytes([0xB1; 16])),
+            TrustTier::Asserted,
+            connection_id,
+        )
+        .unwrap()
+    }
+
+    fn scoped_buffered_encode(
+        authority: &TxnAuthority,
+        memory_id: MemoryId,
+        request_id: [u8; 16],
+        request_hash: [u8; 32],
+    ) -> BufferedEncode {
+        let session_id = SessionId::from(0xA2_u64);
+        let subject = authority
+            .subject()
+            .map(MemorySubject::new)
+            .transpose()
+            .unwrap();
+        let metadata = MemoryMetadata::new_active(
+            memory_id,
+            authority.namespace(),
+            authority.space(),
+            session_id,
+            memory_id.slot(),
+            memory_id.version(),
+            subject,
+            authority.tier(),
+            MemoryKind::Episodic,
+            [0xA3; 16],
+            0.5,
+            4,
+            123,
+        );
+        BufferedEncode {
+            memory_id,
+            metadata,
+            text: "test".into(),
+            vector: [0.25; brain_embed::VECTOR_DIM],
+            edges: Vec::new(),
+            kind: MemoryKind::Episodic,
+            session_id,
+            salience_initial: 0.5,
+            fingerprint: [0xA3; 16],
+            request_id,
+            request_hash,
+            created_at_unix_nanos: 123,
+            occurred_at_unix_nanos: None,
+            space_id: authority.space(),
+            subject,
+            tier: authority.tier(),
+        }
+    }
+
+    #[test]
+    fn txn_scope_authority_constructor_rejects_invalid_identity() {
+        let space = SpaceId::from([1; 16]);
+        let wrong_space_identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::from_bytes([2; 16]),
+            space,
+            uuid::Uuid::from_bytes([3; 16]),
+        )
+        .unwrap();
+        assert!(TxnAuthority::new(
+            wrong_space_identity,
+            NamespaceId::from(1),
+            SpaceId::from([4; 16]),
+            String::new(),
+            None,
+            TrustTier::Asserted,
+            [5; 16],
+        )
+        .is_err());
+
+        assert!(TxnAuthority::new(
+            wrong_space_identity,
+            NamespaceId::SYSTEM,
+            space,
+            String::new(),
+            None,
+            TrustTier::Asserted,
+            [5; 16],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn txn_scope_authority_pins_generation_actor_and_connection() {
+        let store = TxnStore::new();
+        let txn_id = [0xC1; 16];
+        let authority = scoped_authority(1, 2, [3; 16]);
+        let first = store
+            .begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+            .unwrap();
+        let replay = store.begin_scoped(txn_id, 1, authority.clone()).unwrap();
+        assert_eq!(first, replay);
+
+        let calls = std::cell::Cell::new(0);
+        store
+            .with_scoped_buffer(txn_id, &authority, |_| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        for changed in [
+            scoped_authority(1, 9, [3; 16]),
+            scoped_authority(2, 2, [3; 16]),
+            scoped_authority(1, 2, [4; 16]),
+        ] {
+            assert!(matches!(
+                store.with_scoped_buffer(txn_id, &changed, |_| {
+                    calls.set(99);
+                    Ok(())
+                }),
+                Err(OpError::TxnNotFound)
+            ));
+            assert!(matches!(
+                store.begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, changed),
+                Err(OpError::TxnNotFound)
+            ));
+        }
+        assert_eq!(calls.get(), 1, "rejected scopes never touch the buffer");
+    }
+
+    #[test]
+    fn txn_request_authority_matches_all_authenticated_scope_facts() {
+        let store = TxnStore::new();
+        let txn_id = [0xC7; 16];
+        let authority = scoped_authority(3, 4, [5; 16]);
+        store
+            .begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+            .unwrap();
+        let request = |namespace, space, name: &str, subject, tier, connection| {
+            TxnRequestScope::new(namespace, space, name.to_owned(), subject, tier, connection)
+                .unwrap()
+        };
+        let exact = request(
+            authority.namespace(),
+            authority.space(),
+            authority.space_string(),
+            authority.subject(),
+            authority.tier(),
+            authority.connection_id(),
+        );
+        assert_eq!(
+            store.scoped_authority_for_request(txn_id, &exact).unwrap(),
+            authority
+        );
+
+        for changed in [
+            request(
+                NamespaceId::from(18),
+                authority.space(),
+                authority.space_string(),
+                authority.subject(),
+                authority.tier(),
+                authority.connection_id(),
+            ),
+            request(
+                authority.namespace(),
+                SpaceId::from([0x44; 16]),
+                authority.space_string(),
+                authority.subject(),
+                authority.tier(),
+                authority.connection_id(),
+            ),
+            request(
+                authority.namespace(),
+                authority.space(),
+                authority.space_string(),
+                Some(SubjectId::from_bytes([0x45; 16])),
+                authority.tier(),
+                authority.connection_id(),
+            ),
+            request(
+                authority.namespace(),
+                authority.space(),
+                authority.space_string(),
+                authority.subject(),
+                TrustTier::Curated,
+                authority.connection_id(),
+            ),
+            request(
+                authority.namespace(),
+                authority.space(),
+                authority.space_string(),
+                authority.subject(),
+                authority.tier(),
+                [0x46; 16],
+            ),
+        ] {
+            assert!(matches!(
+                store.scoped_authority_for_request(txn_id, &changed),
+                Err(OpError::TxnNotFound)
+            ));
+        }
+        assert!(matches!(
+            store.with_scoped_buffer(txn_id, &authority, |_| Ok(())),
+            Ok(())
+        ));
+    }
+
+    #[test]
+    fn txn_scope_legacy_access_refuses_without_touching_state_or_buffer() {
+        let store = TxnStore::new();
+        let txn_id = [0xC2; 16];
+        let authority = scoped_authority(8, 9, [7; 16]);
+        store
+            .begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+            .unwrap();
+        store
+            .with_scoped_buffer(txn_id, &authority, |buffer| {
+                fill_buffer(buffer, 2);
+                Ok(())
+            })
+            .unwrap();
+
+        let calls = std::cell::Cell::new(0);
+        assert!(matches!(
+            store.with_buffer(txn_id, [7; 16], |_| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            }),
+            Err(OpError::TxnNotFound)
+        ));
+        assert!(matches!(
+            store.validate_active(txn_id, [7; 16]),
+            Err(OpError::TxnNotFound)
+        ));
+        assert!(matches!(
+            store.claim_for_commit(txn_id, [7; 16]),
+            Err(OpError::TxnNotFound)
+        ));
+        assert!(matches!(
+            store.abort(txn_id, [7; 16]),
+            Err(OpError::TxnNotFound)
+        ));
+
+        {
+            let entries = store.entries.lock();
+            let entry = entries.get(&txn_id).expect("scoped entry remains admitted");
+            assert_eq!(entry.state(), TxnState::Active);
+            assert_eq!(entry.authority(), Some(&authority));
+        }
+        let retained_ops = store
+            .with_scoped_buffer(txn_id, &authority, |buffer| Ok(buffer.ops_count()))
+            .unwrap();
+        assert_eq!(
+            retained_ops, 2,
+            "legacy APIs must preserve the scoped buffer"
+        );
+        assert_eq!(calls.get(), 0, "refused access must not invoke its closure");
+    }
+
+    #[test]
+    fn txn_scope_terminal_authority_claim_abort_and_replay() {
+        let store = TxnStore::new();
+        let txn_id = [0xC3; 16];
+        let authority = scoped_authority(10, 11, [12; 16]);
+        store
+            .begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+            .unwrap();
+        store
+            .with_scoped_buffer(txn_id, &authority, |buffer| {
+                fill_buffer(buffer, 3);
+                Ok(())
+            })
+            .unwrap();
+
+        for changed in [
+            scoped_authority(10, 13, [12; 16]),
+            scoped_authority(14, 11, [12; 16]),
+            scoped_authority(10, 11, [15; 16]),
+        ] {
+            assert!(matches!(
+                store.claim_scoped_for_commit(txn_id, &changed),
+                Err(OpError::TxnNotFound)
+            ));
+            assert!(matches!(
+                store.abort_scoped(txn_id, &changed),
+                Err(OpError::TxnNotFound)
+            ));
+        }
+        {
+            let entries = store.entries.lock();
+            let entry = entries.get(&txn_id).unwrap();
+            assert_eq!(entry.state(), TxnState::Active);
+        }
+        let retained_ops = store
+            .with_scoped_buffer(txn_id, &authority, |buffer| Ok(buffer.ops_count()))
+            .unwrap();
+        assert_eq!(retained_ops, 3);
+
+        let ScopedCommitClaim::Claimed {
+            buffer,
+            authority: pinned,
+        } = store.claim_scoped_for_commit(txn_id, &authority).unwrap()
+        else {
+            panic!("first matching commit claim must own the buffer");
+        };
+        assert_eq!(pinned, authority);
+        assert_eq!(buffer.ops_count(), 3);
+        assert!(matches!(
+            store.with_scoped_buffer(txn_id, &authority, |_| Ok(())),
+            Err(OpError::TxnExpired)
+        ));
+
+        store
+            .entries
+            .lock()
+            .update(txn_id, |entry| {
+                entry.mark_committed(
+                    TxnFinalCommit {
+                        committed_at_unix_nanos: 99,
+                        operations_applied: 3,
+                    },
+                    Instant::now(),
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            store.claim_scoped_for_commit(txn_id, &authority),
+            Ok(ScopedCommitClaim::Replay(TxnCommitResponse {
+                committed_at_unix_nanos: 99,
+                operations_applied: 3,
+                ..
+            }))
+        ));
+
+        let abort_store = TxnStore::new();
+        let abort_id = [0xC4; 16];
+        abort_store
+            .begin_scoped(abort_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+            .unwrap();
+        abort_store
+            .with_scoped_buffer(abort_id, &authority, |buffer| {
+                fill_buffer(buffer, 2);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            abort_store.abort_scoped(abort_id, &authority).unwrap(),
+            TxnAbortResponse {
+                txn_id: abort_id,
+                operations_discarded: 2,
+            }
+        );
+        assert!(matches!(
+            abort_store.abort_scoped(abort_id, &authority),
+            Ok(TxnAbortResponse {
+                operations_discarded: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn txn_scoped_commit_finalization() {
+        let store = TxnStore::new();
+        let txn_id = [0xC8; 16];
+        let authority = scoped_authority(31, 32, [33; 16]);
+        store
+            .begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+            .unwrap();
+        store
+            .with_scoped_buffer(txn_id, &authority, |buffer| {
+                fill_buffer(buffer, 4);
+                Ok(())
+            })
+            .unwrap();
+
+        let ScopedCommitClaim::Claimed { buffer, .. } =
+            store.claim_scoped_for_commit(txn_id, &authority).unwrap()
+        else {
+            panic!("first commit must own the active buffer");
+        };
+        let changed = scoped_authority(31, 32, [34; 16]);
+        assert!(matches!(
+            store.mark_scoped_committed(
+                txn_id,
+                &changed,
+                TxnFinalCommit {
+                    committed_at_unix_nanos: 90,
+                    operations_applied: 4,
+                }
+            ),
+            Err(OpError::TxnNotFound)
+        ));
+        store
+            .restore_scoped_commit(txn_id, &authority, buffer)
+            .unwrap();
+        assert_eq!(
+            store
+                .with_scoped_buffer(txn_id, &authority, |buffer| Ok(buffer.ops_count()))
+                .unwrap(),
+            4
+        );
+
+        let ScopedCommitClaim::Claimed { buffer, .. } =
+            store.claim_scoped_for_commit(txn_id, &authority).unwrap()
+        else {
+            panic!("restored commit must be claimable");
+        };
+        drop(buffer);
+        store
+            .mark_scoped_committed(
+                txn_id,
+                &authority,
+                TxnFinalCommit {
+                    committed_at_unix_nanos: 91,
+                    operations_applied: 4,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            store.claim_scoped_for_commit(txn_id, &authority),
+            Ok(ScopedCommitClaim::Replay(TxnCommitResponse {
+                committed_at_unix_nanos: 91,
+                operations_applied: 4,
+                ..
+            }))
+        ));
+
+        let abort_id = [0xC9; 16];
+        store
+            .begin_scoped(abort_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+            .unwrap();
+        let ScopedCommitClaim::Claimed { buffer, .. } =
+            store.claim_scoped_for_commit(abort_id, &authority).unwrap()
+        else {
+            panic!("abort fixture commit must be claimed");
+        };
+        drop(buffer);
+        store.abort_scoped_commit(abort_id, &authority, 0).unwrap();
+        assert_eq!(
+            store.abort_scoped(abort_id, &authority).unwrap(),
+            TxnAbortResponse {
+                txn_id: abort_id,
+                operations_discarded: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn txn_scoped_encode_admission_api() {
+        let authority = scoped_authority(21, 22, [23; 16]);
+        let txn_id = [0xC5; 16];
+        let store = TxnStore::new();
+        store
+            .begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+            .unwrap();
+        let memory_id = MemoryId::pack(authority.namespace().raw(), 7, 2);
+        let request_id = [0xC6; 16];
+        let request_hash = [0xC7; 32];
+        assert_eq!(
+            store
+                .scoped_encode_replay(txn_id, &authority, request_id, request_hash)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .admit_scoped_encode(
+                    txn_id,
+                    &authority,
+                    scoped_buffered_encode(&authority, memory_id, request_id, request_hash),
+                )
+                .unwrap(),
+            memory_id
+        );
+        assert_eq!(
+            store
+                .scoped_encode_replay(txn_id, &authority, request_id, request_hash)
+                .unwrap(),
+            Some(memory_id)
+        );
+
+        let conflict = store.admit_scoped_encode(
+            txn_id,
+            &authority,
+            scoped_buffered_encode(&authority, memory_id, request_id, [0xC8; 32]),
+        );
+        assert!(matches!(conflict, Err(OpError::Conflict(_))));
+
+        let mut foreign = scoped_buffered_encode(&authority, memory_id, [0xC9; 16], [0xCA; 32]);
+        foreign.space_id = SpaceId::from([0xCB; 16]);
+        assert!(matches!(
+            store.admit_scoped_encode(txn_id, &authority, foreign),
+            Err(OpError::TxnNotFound)
+        ));
+
+        let count = store
+            .with_scoped_buffer(txn_id, &authority, |buffer| Ok(buffer.ops_count()))
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "conflicts and scope mismatch leave buffer unchanged"
+        );
+
+        let full_store = TxnStore::new();
+        let full_id = [0xCC; 16];
+        full_store
+            .begin_scoped(full_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+            .unwrap();
+        full_store
+            .with_scoped_buffer(full_id, &authority, |buffer| {
+                fill_buffer(buffer, MAX_TXN_OPS as usize);
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            full_store.admit_scoped_encode(
+                full_id,
+                &authority,
+                scoped_buffered_encode(
+                    &authority,
+                    MemoryId::pack(authority.namespace().raw(), 8, 1),
+                    [0xCD; 16],
+                    [0xCE; 32],
+                ),
+            ),
+            Err(OpError::TransactionTooLarge { .. })
+        ));
+        let full_count = full_store
+            .with_scoped_buffer(full_id, &authority, |buffer| Ok(buffer.ops_count()))
+            .unwrap();
+        assert_eq!(full_count, MAX_TXN_OPS);
+    }
+
+    #[test]
+    fn txn_scope_authority_refuses_scoped_unscoped_id_collision() {
+        let txn_id = [0xD1; 16];
+        let store = TxnStore::new();
+        store
+            .begin(
+                txn_id,
+                DEFAULT_TIMEOUT_SECONDS,
+                [1; 16],
+                NamespaceId::SYSTEM,
+                || None,
+            )
+            .unwrap();
+        assert!(matches!(
+            store.begin_scoped(
+                txn_id,
+                DEFAULT_TIMEOUT_SECONDS,
+                scoped_authority(1, 2, [1; 16])
+            ),
+            Err(OpError::TxnNotFound)
+        ));
+
+        let other = TxnStore::new();
+        other
+            .begin_scoped(
+                txn_id,
+                DEFAULT_TIMEOUT_SECONDS,
+                scoped_authority(1, 2, [1; 16]),
+            )
+            .unwrap();
+        assert!(matches!(
+            other.begin(
+                txn_id,
+                DEFAULT_TIMEOUT_SECONDS,
+                [1; 16],
+                NamespaceId::SYSTEM,
+                || None,
+            ),
+            Err(OpError::TxnNotFound)
+        ));
+    }
+
     struct TestClock {
         now: Mutex<Instant>,
         unix: std::sync::atomic::AtomicU64,
@@ -1286,6 +2515,14 @@ mod tests {
         }
     }
 
+    impl TestClock {
+        fn set_instant(&self, now: Instant) {
+            let mut current = self.now.lock();
+            assert!(now >= *current);
+            *current = now;
+        }
+    }
+
     impl TxnClock for TestClock {
         fn monotonic_now(&self) -> Instant {
             *self.now.lock()
@@ -1295,6 +2532,22 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.unix.load(std::sync::atomic::Ordering::Relaxed)
         }
+    }
+
+    pub fn injected_horizon() -> Instant {
+        let mut horizon = Instant::now();
+        for shift in (0..64).rev() {
+            if let Some(next) = horizon.checked_add(Duration::from_secs(1u64 << shift)) {
+                horizon = next;
+            }
+        }
+        for shift in (0..30).rev() {
+            if let Some(next) = horizon.checked_add(Duration::from_nanos(1u64 << shift)) {
+                horizon = next;
+            }
+        }
+        assert!(horizon.checked_add(Duration::from_nanos(1)).is_none());
+        horizon
     }
 
     fn clock_context() -> (tempfile::TempDir, OpsContext, Arc<TestClock>) {
@@ -1443,6 +2696,81 @@ mod tests {
             space_id: brain_core::SpaceId(uuid::Uuid::nil()),
         });
         assert_eq!(buf.ops_count(), 5);
+    }
+
+    #[test]
+    fn txn_operation_order_preserves_admission_sequence() {
+        let authority = scoped_authority(8, 9, [10; 16]);
+        let memory_a = MemoryId::pack(authority.namespace().raw(), 1, 1);
+        let memory_b = MemoryId::pack(authority.namespace().raw(), 2, 1);
+        let mut buffer = TxnBuffer::default();
+        buffer
+            .push_encode(scoped_buffered_encode(
+                &authority, memory_a, [11; 16], [12; 32],
+            ))
+            .unwrap();
+        buffer
+            .push_link(BufferedLink {
+                source: memory_a,
+                target: memory_b,
+                kind: EdgeKind::Caused,
+                weight: 0.7,
+                request_id: [13; 16],
+                request_hash: [14; 32],
+                created_at_unix_nanos: 15,
+                space_id: authority.space(),
+            })
+            .unwrap();
+        buffer
+            .push_forget(BufferedForget {
+                memory_id: memory_b,
+                mode: ForgetMode::Soft,
+                request_id: [16; 16],
+                request_hash: [17; 32],
+                created_at_unix_nanos: 18,
+                space_id: authority.space(),
+            })
+            .unwrap();
+        buffer
+            .push_unlink(BufferedUnlink {
+                source: memory_b,
+                target: memory_a,
+                kind: EdgeKind::Supports,
+                request_id: [19; 16],
+                request_hash: [20; 32],
+                created_at_unix_nanos: 21,
+                space_id: authority.space(),
+            })
+            .unwrap();
+        buffer
+            .push_link(BufferedLink {
+                source: memory_b,
+                target: memory_a,
+                kind: EdgeKind::Supports,
+                weight: 0.4,
+                request_id: [22; 16],
+                request_hash: [23; 32],
+                created_at_unix_nanos: 24,
+                space_id: authority.space(),
+            })
+            .unwrap();
+
+        let ordered = buffer.ordered_operations().unwrap();
+        assert_eq!(ordered.len(), 5);
+        assert!(matches!(ordered[0], TxnBufferOperation::Encode(_)));
+        assert!(
+            matches!(ordered[1], TxnBufferOperation::Link(link) if link.request_id == [13; 16])
+        );
+        assert!(
+            matches!(ordered[2], TxnBufferOperation::Forget(forget) if forget.request_id == [16; 16])
+        );
+        assert!(
+            matches!(ordered[3], TxnBufferOperation::Unlink(unlink) if unlink.request_id == [19; 16])
+        );
+        assert!(
+            matches!(ordered[4], TxnBufferOperation::Link(link) if link.request_id == [22; 16])
+        );
+        assert_eq!(buffer.ordered_operations().unwrap().len(), 5);
     }
 
     #[test]
@@ -2137,6 +3465,111 @@ mod tests {
                 (MAX_TXN_ENTRIES, MAX_TXN_ENTRIES, 0)
             );
         });
+    }
+
+    #[test]
+    fn txn_deadline_horizon_keeps_commit_and_disconnect_indexes_consistent() {
+        let clock = TestClock::new();
+        let horizon = injected_horizon();
+        clock.set_instant(horizon.checked_sub(Duration::from_secs(60)).unwrap());
+        let store = TxnStore::with_clock(clock.clone());
+        let id = [1; 16];
+        let conn = [2; 16];
+        store
+            .begin(id, MAX_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || None)
+            .unwrap();
+        assert_eq!(store.entries.lock().keys(), (vec![(horizon, id)], vec![]));
+        clock.set_instant(horizon.checked_sub(Duration::from_secs(1)).unwrap());
+        assert_eq!(store.validate_active(id, conn).unwrap(), horizon);
+        let CommitClaim::Claimed { .. } = store.claim_for_commit(id, conn).unwrap() else {
+            panic!("active claim");
+        };
+        assert_eq!(store.entries.lock().keys(), (vec![], vec![]));
+        store
+            .mark_committed(
+                id,
+                TxnFinalCommit {
+                    committed_at_unix_nanos: 7,
+                    operations_applied: 0,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store.entries.lock().get(&id).unwrap().state(),
+            TxnState::Committed
+        );
+        assert_eq!(store.entries.lock().keys(), (vec![], vec![(horizon, id)]));
+        clock.set_instant(horizon);
+        assert_eq!(store.sweep_at(horizon), 1);
+        assert_eq!(store.entries.lock().sizes(), (0, 0, 0));
+
+        let clock = TestClock::new();
+        clock.set_instant(horizon.checked_sub(Duration::from_secs(1)).unwrap());
+        let store = TxnStore::with_clock(clock.clone());
+        store
+            .begin(id, MAX_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || None)
+            .unwrap();
+        let other = [3; 16];
+        store
+            .begin(
+                other,
+                MAX_TIMEOUT_SECONDS,
+                [4; 16],
+                NamespaceId::SYSTEM,
+                || None,
+            )
+            .unwrap();
+        assert_eq!(store.abort_orphaned_for_connection(conn), [id]);
+        assert_eq!(
+            store.entries.lock().keys(),
+            (vec![(horizon, other)], vec![(horizon, id)])
+        );
+        clock.set_instant(horizon);
+        assert_eq!(store.sweep_at(horizon), 3);
+        assert_eq!(store.entries.lock().sizes(), (0, 0, 0));
+    }
+
+    #[test]
+    fn txn_deadline_horizon_preserves_bounded_terminal_capacity_eviction() {
+        let clock = TestClock::new();
+        let horizon = injected_horizon();
+        clock.set_instant(horizon.checked_sub(Duration::from_secs(2)).unwrap());
+        let store = TxnStore::with_clock(clock);
+        let conn = [2; 16];
+        for number in 0..MAX_TXN_ENTRIES {
+            store
+                .begin(
+                    (number as u128).to_be_bytes(),
+                    MIN_TIMEOUT_SECONDS,
+                    conn,
+                    NamespaceId::SYSTEM,
+                    || None,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.abort_orphaned_for_connection(conn).len(),
+            MAX_TXN_ENTRIES
+        );
+        assert_eq!(
+            store.entries.lock().sizes(),
+            (MAX_TXN_ENTRIES, 0, MAX_TXN_ENTRIES)
+        );
+        let fresh = [255; 16];
+        store
+            .begin(
+                fresh,
+                MIN_TIMEOUT_SECONDS,
+                conn,
+                NamespaceId::SYSTEM,
+                || None,
+            )
+            .unwrap();
+        let entries = store.entries.lock();
+        assert!(entries.get(&[0; 16]).is_none());
+        assert_eq!(entries.get(&fresh).unwrap().state(), TxnState::Active);
+        assert_eq!(entries.sizes(), (MAX_TXN_ENTRIES, 1, MAX_TXN_ENTRIES - 1));
     }
 
     #[test]

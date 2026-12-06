@@ -232,9 +232,10 @@ pub fn get(
 ) -> Result<Option<WorkerCheckpointRow>, redb::Error> {
     let encoded = subject.encode();
     let table = rtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
-    Ok(table
+    let row = table
         .get(&(worker_id, encoded.as_slice()))?
-        .map(|g| g.value()))
+        .map(|g| g.value());
+    Ok(row)
 }
 
 /// Transition `(worker_id, subject)` to `Started`. Idempotent: a

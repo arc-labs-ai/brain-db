@@ -8,6 +8,7 @@ use brain_metadata::tables::memory::{flags, MEMORIES_TABLE};
 use brain_planner::{plan_forget_inner, ForgetOp, ForgetOutcome};
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
 use brain_protocol::envelope::response::ForgetResponse;
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
@@ -283,6 +284,7 @@ fn handle_forget_in_txn(
     ctx: &OpsContext,
 ) -> Result<ForgetResponse, OpError> {
     plan_forget_inner(&req, &ctx.planner_ctx)?;
+    ctx.validate_transaction_active(txn_id)?;
 
     let memory_id = MemoryId::from(req.memory_id);
     let request_hash = hash_forget_request(&ForgetOp {
@@ -292,15 +294,13 @@ fn handle_forget_in_txn(
         space_id: ctx.executor.caller_space,
     });
 
-    let cached = ctx
-        .txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            let cached = buf.replay_forget(req.request_id, request_hash)?;
-            if cached.is_none() {
-                buf.check_capacity_for_push()?;
-            }
-            Ok(cached)
-        })?;
+    let cached = ctx.with_transaction_buffer(txn_id, |buf| {
+        let cached = buf.replay_forget(req.request_id, request_hash)?;
+        if cached.is_none() {
+            buf.check_capacity_for_push()?;
+        }
+        Ok(cached)
+    })?;
     if let Some(response) = cached {
         return Ok(response);
     }
@@ -309,57 +309,56 @@ fn handle_forget_in_txn(
     let rtxn = store.read_txn().map_err(metadata_read_failed)?;
     let committed = lifecycle(&rtxn, ctx, memory_id)?;
 
-    ctx.txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            if let Some(response) = buf.replay_forget(req.request_id, request_hash)? {
-                return Ok(response);
-            }
-            buf.check_capacity_for_push()?;
-            let lifecycle = if matches!(committed, ForgetLifecycle::HardForgotten) {
-                committed
-            } else if buf.tombstoned.contains(&memory_id) {
-                match buf
-                    .forgets
-                    .iter()
-                    .rfind(|forget| forget.memory_id == memory_id)
-                {
-                    Some(forget) if matches!(forget.mode, ForgetMode::Hard) => {
-                        ForgetLifecycle::HardForgotten
-                    }
-                    _ => ForgetLifecycle::SoftForgotten,
-                }
-            } else if matches!(committed, ForgetLifecycle::Missing)
-                && buf
-                    .encodes
-                    .iter()
-                    .any(|encode| encode.memory_id == memory_id)
+    ctx.with_transaction_buffer(txn_id, |buf| {
+        if let Some(response) = buf.replay_forget(req.request_id, request_hash)? {
+            return Ok(response);
+        }
+        buf.check_capacity_for_push()?;
+        let lifecycle = if matches!(committed, ForgetLifecycle::HardForgotten) {
+            committed
+        } else if buf.tombstoned.contains(&memory_id) {
+            match buf
+                .forgets
+                .iter()
+                .rfind(|forget| forget.memory_id == memory_id)
             {
-                ForgetLifecycle::Active
+                Some(forget) if matches!(forget.mode, ForgetMode::Hard) => {
+                    ForgetLifecycle::HardForgotten
+                }
+                _ => ForgetLifecycle::SoftForgotten,
+            }
+        } else if matches!(committed, ForgetLifecycle::Missing)
+            && buf
+                .encodes
+                .iter()
+                .any(|encode| encode.memory_id == memory_id)
+        {
+            ForgetLifecycle::Active
+        } else {
+            committed
+        };
+        let outcome = lifecycle.outcome(req.mode);
+        let edges_removed = if matches!(lifecycle, ForgetLifecycle::Active) {
+            let view = if matches!(committed, ForgetLifecycle::Active) {
+                EdgeView::CommittedAndBuffer(buf)
             } else {
-                committed
+                EdgeView::Buffer(buf)
             };
-            let outcome = lifecycle.outcome(req.mode);
-            let edges_removed = if matches!(lifecycle, ForgetLifecycle::Active) {
-                let view = if matches!(committed, ForgetLifecycle::Active) {
-                    EdgeView::CommittedAndBuffer(buf)
-                } else {
-                    EdgeView::Buffer(buf)
-                };
-                count_live_edges(&rtxn, memory_id, view)?
-            } else {
-                0
-            };
-            Ok(buf.record_forget(
-                BufferedForget {
-                    memory_id,
-                    mode: req.mode,
-                    request_id: req.request_id,
-                    request_hash,
-                    created_at_unix_nanos: now_unix_nanos(),
-                    space_id: ctx.executor.caller_space,
-                },
-                outcome,
-                edges_removed,
-            ))
-        })
+            count_live_edges(&rtxn, memory_id, view)?
+        } else {
+            0
+        };
+        Ok(buf.record_forget(
+            BufferedForget {
+                memory_id,
+                mode: req.mode,
+                request_id: req.request_id,
+                request_hash,
+                created_at_unix_nanos: now_unix_nanos(),
+                space_id: ctx.executor.caller_space,
+            },
+            outcome,
+            edges_removed,
+        ))
+    })
 }

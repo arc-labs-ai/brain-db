@@ -16,7 +16,7 @@
 
 use brain_core::SpaceId;
 use brain_metadata::api_keys::bits as perm_bits;
-use brain_protocol::envelope::request::RequestBody;
+use brain_protocol::envelope::request::{RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
 
 use crate::context::OpsContext;
@@ -308,6 +308,70 @@ impl RequestCaller {
             )))
         }
     }
+}
+
+/// Owned create input for resolving the effective namespace on a blocking owner.
+pub struct PreparedNativeSpaceCreate {
+    namespace: String,
+    space: SpaceId,
+    effective_label: String,
+    request_id: [u8; 16],
+    metadata: Option<Vec<u8>>,
+}
+
+impl PreparedNativeSpaceCreate {
+    #[must_use]
+    pub fn into_parts(self) -> (String, SpaceId, String, SpaceCreateRequest) {
+        (
+            self.namespace,
+            self.space,
+            self.effective_label,
+            SpaceCreateRequest {
+                request_id: self.request_id,
+                metadata: self.metadata,
+                act_as: None,
+            },
+        )
+    }
+}
+
+/// Check native create authority against the authenticated, effective caller.
+/// Namespace storage resolution happens after this handoff.
+pub fn prepare_native_space_create(
+    caller: RequestCaller,
+    request: SpaceCreateRequest,
+) -> Result<PreparedNativeSpaceCreate, OpError> {
+    let body = RequestBody::SpaceCreate(request);
+    enforce_permission(&caller, &body)?;
+    enforce_namespace(&caller, &body)?;
+    if caller.namespace == brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE {
+        return Err(OpError::Unauthorized(
+            "SPACE_CREATE cannot target the reserved system namespace".into(),
+        ));
+    }
+    brain_metadata::namespace::validate_namespace_name(&caller.namespace)
+        .map_err(|error| OpError::Unauthorized(format!("SPACE_CREATE: {error}")))?;
+    if caller.space_id == SpaceId::NIL {
+        return Err(OpError::Unauthorized(
+            "SPACE_CREATE requires an authenticated space".into(),
+        ));
+    }
+
+    let RequestBody::SpaceCreate(SpaceCreateRequest {
+        request_id,
+        metadata,
+        ..
+    }) = body
+    else {
+        unreachable!("wrapped a SpaceCreate body above")
+    };
+    Ok(PreparedNativeSpaceCreate {
+        namespace: caller.namespace,
+        space: caller.space_id,
+        effective_label: caller.space_string,
+        request_id,
+        metadata,
+    })
 }
 
 /// Result of dispatching a single wire request.
@@ -1284,6 +1348,113 @@ mod tests {
                 Err(OpError::InvalidRequest(reason)) if reason == "api key has no user identity; re-mint it"
             ));
         });
+    }
+
+    fn supplied_create_selector() -> brain_protocol::ActAs {
+        brain_protocol::ActAs {
+            namespace: "other-tenant".into(),
+            space: "other-space".into(),
+            subject: "other-subject".into(),
+            grant: perm_bits::ENCODE,
+        }
+    }
+
+    #[test]
+    fn prepare_native_space_create_moves_direct_request_fields() {
+        let caller = strict(perm_bits::ENCODE, "1acme_eu", space(1));
+        let metadata = vec![0, 1, 2, 255];
+        let allocation = metadata.as_ptr();
+        let request_id = [7; 16];
+        let prepared = prepare_native_space_create(
+            caller,
+            SpaceCreateRequest {
+                request_id,
+                metadata: Some(metadata),
+                act_as: None,
+            },
+        )
+        .unwrap();
+        let (namespace, target, label, request) = prepared.into_parts();
+        assert_eq!(namespace, "1acme_eu");
+        assert_eq!(target, space(1));
+        assert!(label.is_empty());
+        assert_eq!(request.request_id, request_id);
+        assert!(request.act_as.is_none());
+        let metadata = request.metadata.unwrap();
+        assert_eq!(metadata, [0, 1, 2, 255]);
+        assert_eq!(metadata.as_ptr(), allocation);
+    }
+
+    #[test]
+    fn prepare_native_space_create_uses_only_the_effective_delegated_target() {
+        let namespace = "acme-eu";
+        let label = "support:customer-42";
+        let target = SpaceId::derive_from_string(namespace, label);
+        let effective = perm_bits::delegated_permissions(perm_bits::ALL, perm_bits::ENCODE);
+        let caller = strict(effective, namespace, target)
+            .with_space_string(label.into())
+            .delegated(None);
+        let prepared = prepare_native_space_create(
+            caller,
+            SpaceCreateRequest {
+                request_id: [8; 16],
+                metadata: Some(Vec::new()),
+                act_as: Some(supplied_create_selector()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.into_parts(),
+            (
+                namespace.to_owned(),
+                target,
+                label.to_owned(),
+                SpaceCreateRequest {
+                    request_id: [8; 16],
+                    metadata: Some(Vec::new()),
+                    act_as: None,
+                },
+            )
+        );
+    }
+
+    #[test]
+    fn prepare_native_space_create_requires_registry_create_permission() {
+        let caller = strict(perm_bits::RECALL, "acme", space(1));
+        let result = prepare_native_space_create(
+            caller,
+            SpaceCreateRequest {
+                request_id: [9; 16],
+                metadata: None,
+                act_as: Some(supplied_create_selector()),
+            },
+        );
+        assert!(matches!(result, Err(OpError::Unauthorized(message))
+            if message == "API key lacks permission: REGISTRY_CREATE"));
+    }
+
+    #[test]
+    fn prepare_native_space_create_rejects_incomplete_or_reserved_effective_scope() {
+        for (namespace, target) in [
+            ("", space(1)),
+            ("Acme Europe", space(1)),
+            (
+                brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE,
+                space(1),
+            ),
+            ("acme", SpaceId::NIL),
+        ] {
+            let caller = strict(perm_bits::ENCODE, namespace, target);
+            let result = prepare_native_space_create(
+                caller,
+                SpaceCreateRequest {
+                    request_id: [10; 16],
+                    metadata: None,
+                    act_as: Some(supplied_create_selector()),
+                },
+            );
+            assert!(matches!(result, Err(OpError::Unauthorized(_))));
+        }
     }
 
     /// A delegated write names the end user it acts for, and its mentions are

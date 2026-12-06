@@ -22,6 +22,7 @@
 //!   namespace field. A retriever bound to the shard store reads a file no
 //!   tenant write ever touched, which returns nothing and reports nothing.
 
+use redb::ReadableTable;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -827,7 +828,7 @@ impl BrainSemanticRetriever {
             None => std::ops::Bound::Unbounded,
         };
         let range = timeline_t
-            .range::<&[u8]>((lower_bound, upper_bound))
+            .range((lower_bound, upper_bound))
             .map_err(|e| SemanticError::Internal(format!("timeline range: {e}")))?;
         // One reader for the coverage proof: only payload-open refusals count
         // as covered without a node. Missing rows, storage failures and vectors
@@ -988,7 +989,7 @@ impl BrainSemanticRetriever {
                 Some(u) => std::ops::Bound::Excluded(u.as_slice()),
                 None => std::ops::Bound::Unbounded,
             };
-            let Ok(range) = timeline_t.range::<&[u8]>((lower, upper)) else {
+            let Ok(range) = timeline_t.range((lower, upper)) else {
                 continue;
             };
             let mut exhausted = true;
@@ -1112,7 +1113,7 @@ impl BrainSemanticRetriever {
         };
 
         let range = timeline_t
-            .range::<&[u8]>((lower_bound, upper_bound))
+            .range((lower_bound, upper_bound))
             .map_err(|e| SemanticError::Internal(format!("timeline range: {e}")))?;
 
         // The row supplies both liveness and the subject sealing identity.

@@ -11,7 +11,7 @@ use brain_protocol::schema::ExtractorTarget;
 
 use super::gliner_label;
 use super::model::{
-    ClassifiedSpan, ClassifierModel, ClassifyBudget, ClassifyCompletion, ClassifyOutcome,
+    ClassifiedSpan, ClassifierModel, ClassifyBudget, ClassifyOutcome, ClassifyProgress,
 };
 use super::offload::ClassifierOffload;
 use crate::framework::extractor::{
@@ -262,16 +262,8 @@ impl ClassifierExtractor {
         ctx: &ExtractionContext<'_>,
         mems: &[Memory],
         budget: Option<&ClassifyBudget>,
+        progress: Option<&[Option<ClassifyProgress>]>,
     ) -> Vec<BatchRowOutcome> {
-        let split_outcome = |outcome: ClassifyOutcome| {
-            let finished = (outcome.completion() == ClassifyCompletion::Partial).then(|| {
-                (0..outcome.spans().len())
-                    .map(|i| outcome.is_finished(i))
-                    .collect::<Vec<_>>()
-            });
-            (outcome.into_spans(), finished)
-        };
-
         let at = ctx.now_unix_nanos;
         if mems.is_empty() {
             return Vec::new();
@@ -310,11 +302,15 @@ impl ClassifierExtractor {
         let pass_width = pass_width(brain_core::bounds::active());
 
         let mut out = Vec::with_capacity(mems.len());
-        for pass in mems.chunks(pass_width) {
+        for (pass_index, pass) in mems.chunks(pass_width).enumerate() {
             if budget.is_some_and(ClassifyBudget::is_spent) {
                 out.resize_with(mems.len(), || BatchRowOutcome::Deferred);
                 break;
             }
+            let start = pass_index * pass_width;
+            let pass_progress = progress
+                .map(|rows| rows[start..start + pass.len()].to_vec())
+                .unwrap_or_else(|| vec![None; pass.len()]);
 
             let texts: Vec<String> = pass
                 .iter()
@@ -333,19 +329,23 @@ impl ClassifierExtractor {
             // runs here, as the single-input path does.
             let outcome = match &self.offload {
                 Some(offload) => match budget {
-                    Some(budget) => offload
-                        .predict_batch_within(
-                            Arc::clone(model),
-                            texts,
-                            label_owned.clone(),
-                            budget.clone(),
-                        )
-                        .await
-                        .map(split_outcome),
+                    Some(budget) => {
+                        offload
+                            .predict_batch_resumable_within(
+                                Arc::clone(model),
+                                texts,
+                                label_owned.clone(),
+                                pass_progress,
+                                budget.clone(),
+                            )
+                            .await
+                    }
                     None => offload
                         .predict_batch(Arc::clone(model), texts, label_owned.clone())
                         .await
-                        .map(|spans| (spans, None)),
+                        .map(|spans| {
+                            ClassifyOutcome::from_rows(spans.into_iter().map(|s| (s, true)), 0)
+                        }),
                 },
                 None => {
                     let label_refs: Vec<&str> = label_owned.iter().map(String::as_str).collect();
@@ -354,18 +354,20 @@ impl ClassifierExtractor {
                         .map(|t| (t.as_str(), label_refs.as_slice()))
                         .collect();
                     match budget {
-                        Some(budget) => model
-                            .predict_batch_within(&batch_inputs, budget)
-                            .map(split_outcome),
-                        None => model
-                            .predict_batch(&batch_inputs)
-                            .map(|spans| (spans, None)),
+                        Some(budget) => model.predict_batch_resumable_within(
+                            &batch_inputs,
+                            &pass_progress,
+                            budget,
+                        ),
+                        None => model.predict_batch(&batch_inputs).map(|spans| {
+                            ClassifyOutcome::from_rows(spans.into_iter().map(|s| (s, true)), 0)
+                        }),
                     }
                 }
             };
 
             // A failed pass fails only the memories that were inside it.
-            let (batched, finished) = match outcome {
+            let outcome = match outcome {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!(
@@ -382,10 +384,17 @@ impl ClassifierExtractor {
                 }
             };
 
-            debug_assert_eq!(batched.len(), pass.len());
-            for (index, spans) in batched.into_iter().enumerate() {
-                if finished.as_ref().is_some_and(|rows| !rows[index]) {
-                    out.push(BatchRowOutcome::Deferred);
+            debug_assert_eq!(outcome.spans().len(), pass.len());
+            for index in 0..pass.len() {
+                let spans = outcome.spans()[index].clone();
+                if !outcome.is_finished(index) {
+                    out.push(match outcome.progress(index) {
+                        Some(progress) => BatchRowOutcome::DeferredWithProgress {
+                            extractor_id: self.id,
+                            progress: progress.clone(),
+                        },
+                        None => BatchRowOutcome::Deferred,
+                    });
                     continue;
                 }
 
@@ -553,13 +562,18 @@ impl Extractor for ClassifierExtractor {
         mems: &'a [Memory],
     ) -> Pin<Box<dyn Future<Output = Vec<ExtractionResult>> + Send + 'a>> {
         Box::pin(async move {
-            self.run_batch_core(ctx, mems, None)
+            self.run_batch_core(ctx, mems, None, None)
                 .await
                 .into_iter()
                 .map(|row| match row {
                     BatchRowOutcome::Finished(result) => result,
                     // A batch without a budget cannot defer.
                     BatchRowOutcome::Deferred => ExtractionResult::failure(
+                        "classifier budget spent before this memory was classified",
+                        ctx.now_unix_nanos,
+                        ctx.now_unix_nanos,
+                    ),
+                    BatchRowOutcome::DeferredWithProgress { .. } => ExtractionResult::failure(
                         "classifier budget spent before this memory was classified",
                         ctx.now_unix_nanos,
                         ctx.now_unix_nanos,
@@ -575,7 +589,32 @@ impl Extractor for ClassifierExtractor {
         mems: &'a [Memory],
         budget: &'a ClassifyBudget,
     ) -> Pin<Box<dyn Future<Output = Vec<BatchRowOutcome>> + Send + 'a>> {
-        Box::pin(self.run_batch_core(ctx, mems, Some(budget)))
+        Box::pin(self.run_batch_core(ctx, mems, Some(budget), None))
+    }
+
+    fn run_batch_with_progress<'a>(
+        &'a self,
+        ctx: &'a ExtractionContext<'a>,
+        mems: &'a [Memory],
+        budget: &'a ClassifyBudget,
+        progress: &'a [Option<ClassifyProgress>],
+    ) -> Pin<Box<dyn Future<Output = Vec<BatchRowOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            if progress.len() != mems.len() {
+                return mems
+                    .iter()
+                    .map(|_| {
+                        BatchRowOutcome::Finished(ExtractionResult::failure(
+                            "classifier progress row count does not match inputs",
+                            ctx.now_unix_nanos,
+                            ctx.now_unix_nanos,
+                        ))
+                    })
+                    .collect();
+            }
+            self.run_batch_core(ctx, mems, Some(budget), Some(progress))
+                .await
+        })
     }
 }
 
@@ -757,6 +796,54 @@ mod budget_tests {
                 ))
             })
         }
+
+        fn predict_batch_resumable_within(
+            &self,
+            model: Arc<dyn ClassifierModel>,
+            texts: Vec<String>,
+            labels: Vec<String>,
+            progress: Vec<Option<ClassifyProgress>>,
+            _budget: ClassifyBudget,
+        ) -> ClassifiedOutcomeFuture {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                if texts.len() != progress.len() {
+                    return Err(ExtractorError::InferenceFailed {
+                        reason: "test progress row count mismatch".into(),
+                    });
+                }
+                let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let rows = texts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, text)| {
+                        let prior = progress[index]
+                            .as_ref()
+                            .filter(|saved| saved.matches(text, &label_refs, model.version()));
+                        if text == "Carol" && prior.is_none() {
+                            let partial = spans(text.clone());
+                            let cursor = ClassifyProgress::new(
+                                text,
+                                &label_refs,
+                                model.version(),
+                                0,
+                                1,
+                                partial.clone(),
+                                false,
+                            );
+                            (partial, Some(cursor))
+                        } else {
+                            let complete = prior
+                                .map(|saved| saved.spans().to_vec())
+                                .filter(|saved| !saved.is_empty())
+                                .unwrap_or_else(|| spans(text.clone()));
+                            (complete, None)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                Ok(ClassifyOutcome::from_progress_rows(rows, 0))
+            })
+        }
     }
 
     fn extractor(offload: Arc<TestOffload>) -> ClassifierExtractor {
@@ -826,13 +913,42 @@ mod budget_tests {
         let ext = extractor(Arc::new(TestOffload::default()));
         let registry = ExtractorRegistry::new();
         let rows = block_on(ext.run_batch_within(&context(&registry), &memories(), &budget(false)));
-        let [BatchRowOutcome::Finished(alice), BatchRowOutcome::Finished(bob), BatchRowOutcome::Deferred] =
+        let [BatchRowOutcome::Finished(alice), BatchRowOutcome::Finished(bob), BatchRowOutcome::DeferredWithProgress { .. }] =
             rows.as_slice()
         else {
-            panic!("expected two finished rows followed by one deferred row");
+            panic!("expected two finished rows followed by one resumable row");
         };
         assert_success(alice, "Alice");
         assert_success(bob, "Bob");
+    }
+
+    #[test]
+    fn deferred_progress_resumes_to_the_uninterrupted_classifier_result() {
+        let ext = extractor(Arc::new(TestOffload::default()));
+        let registry = ExtractorRegistry::new();
+        let context = context(&registry);
+        let input = memories()[2].clone();
+        let first = block_on(ext.run_batch_with_progress(
+            &context,
+            std::slice::from_ref(&input),
+            &budget(false),
+            &[None],
+        ));
+        let [BatchRowOutcome::DeferredWithProgress { progress, .. }] = first.as_slice() else {
+            panic!("expected resumable progress for Carol");
+        };
+        assert_eq!(progress.next_window(), 1);
+
+        let second = block_on(ext.run_batch_with_progress(
+            &context,
+            std::slice::from_ref(&input),
+            &budget(false),
+            &[Some(progress.clone())],
+        ));
+        let [BatchRowOutcome::Finished(result)] = second.as_slice() else {
+            panic!("expected completed classifier result");
+        };
+        assert_success(result, "Carol");
     }
 
     #[test]

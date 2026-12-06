@@ -7,6 +7,7 @@ use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef, RequestId};
 use brain_planner::{LinkOp, UnlinkOp, WriterError};
 use brain_protocol::envelope::request::{EdgeKindWire, LinkRequest, UnlinkRequest};
 use brain_protocol::envelope::response::{LinkResponse, UnlinkResponse};
+use redb::ReadableTable;
 
 use crate::apply::edge::{require_live_owned_endpoint, EndpointRefusal};
 use crate::context::OpsContext;
@@ -135,10 +136,14 @@ fn peek_link_state(
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
     }
     .encode();
-    Ok(edges_t
-        .get(key.as_slice())
-        .map_err(link_read_error)?
-        .is_some())
+    let found = {
+        let found = edges_t
+            .get(key.as_slice())
+            .map_err(link_read_error)?
+            .is_some();
+        found
+    };
+    Ok(found)
 }
 
 fn link_read_error(error: redb::StorageError) -> OpError {
@@ -277,7 +282,8 @@ fn peek_edge_exists(
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
     }
     .encode();
-    Ok(edges_t.get(key.as_slice()).ok().flatten().is_some())
+    let hit = edges_t.get(key.as_slice()).ok().flatten();
+    Ok(hit.is_some())
 }
 
 async fn handle_link_in_txn(
@@ -285,9 +291,7 @@ async fn handle_link_in_txn(
     txn_id: [u8; 16],
     ctx: &OpsContext,
 ) -> Result<LinkResponse, OpError> {
-    let _ = ctx
-        .txn_store
-        .validate_active(txn_id, ctx.caller_connection_id)?;
+    ctx.validate_transaction_active(txn_id)?;
 
     let source = MemoryId::from(req.source);
     let target = MemoryId::from(req.target);
@@ -303,46 +307,41 @@ async fn handle_link_in_txn(
     let request_hash = hash_link_request(&op);
 
     // Replay check.
-    let cached = ctx
-        .txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            if let Some(prior) = buf.request_hashes.get(&req.request_id) {
-                if prior != &request_hash {
-                    return Err(OpError::Conflict(
-                        "link in-txn request_id replay with different params".into(),
-                    ));
-                }
-                if let Some(BufferedReplay::Link {
-                    source,
-                    target,
-                    kind,
-                    weight,
-                    created_at_unix_nanos,
-                    already_existed,
-                }) = buf.request_id_cache.get(&req.request_id)
-                {
-                    return Ok(Some(LinkResponse {
-                        source: (*source).into(),
-                        target: (*target).into(),
-                        kind: EdgeKindWire::from(*kind),
-                        weight: *weight,
-                        created_at_unix_nanos: *created_at_unix_nanos,
-                        already_existed: *already_existed,
-                    }));
-                }
+    let cached = ctx.with_transaction_buffer(txn_id, |buf| {
+        if let Some(prior) = buf.request_hashes.get(&req.request_id) {
+            if prior != &request_hash {
+                return Err(OpError::Conflict(
+                    "link in-txn request_id replay with different params".into(),
+                ));
             }
-            Ok(None)
-        })?;
+            if let Some(BufferedReplay::Link {
+                source,
+                target,
+                kind,
+                weight,
+                created_at_unix_nanos,
+                already_existed,
+            }) = buf.request_id_cache.get(&req.request_id)
+            {
+                return Ok(Some(LinkResponse {
+                    source: (*source).into(),
+                    target: (*target).into(),
+                    kind: EdgeKindWire::from(*kind),
+                    weight: *weight,
+                    created_at_unix_nanos: *created_at_unix_nanos,
+                    already_existed: *already_existed,
+                }));
+            }
+        }
+        Ok(None)
+    })?;
     if let Some(resp) = cached {
         return Ok(resp);
     }
 
     // Reject the 1001st op now — replay-cache hits still replay, but
     // a fresh LINK against a full buffer fails fast.
-    ctx.txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            buf.check_capacity_for_push()
-        })?;
+    ctx.with_transaction_buffer(txn_id, |buf| buf.check_capacity_for_push())?;
 
     // Validate both endpoints (committed or pending in-buffer).
     let (src_committed, tgt_committed) = {
@@ -361,21 +360,20 @@ async fn handle_link_in_txn(
             require_live_owned_endpoint(&table, caller, target).map_err(link_read_error)?,
         )
     };
-    ctx.txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            for (role, id, committed) in [
-                ("source", source, src_committed),
-                ("target", target, tgt_committed),
-            ] {
-                match committed {
-                    Ok(()) => {}
-                    Err(EndpointRefusal::NotFound)
-                        if buf.encodes.iter().any(|encode| encode.memory_id == id) => {}
-                    Err(refusal) => return Err(refusal.into_op_error(role, id)),
-                }
+    ctx.with_transaction_buffer(txn_id, |buf| {
+        for (role, id, committed) in [
+            ("source", source, src_committed),
+            ("target", target, tgt_committed),
+        ] {
+            match committed {
+                Ok(()) => {}
+                Err(EndpointRefusal::NotFound)
+                    if buf.encodes.iter().any(|encode| encode.memory_id == id) => {}
+                Err(refusal) => return Err(refusal.into_op_error(role, id)),
             }
-            Ok(())
-        })?;
+        }
+        Ok(())
+    })?;
 
     // Detect already_existed against committed edges + earlier-in-txn links.
     let already_existed = {
@@ -394,14 +392,16 @@ async fn handle_link_in_txn(
             disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
         }
         .encode();
-        let committed_has = table.get(key.as_slice()).ok().flatten().is_some();
-        ctx.txn_store
-            .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-                Ok(
-                    (committed_has || buf.has_pending_edge(source, kind, target))
-                        && !buf.edge_is_unlinked(source, kind, target),
-                )
-            })?
+        let committed_has = {
+            let found = table.get(key.as_slice()).ok().flatten().is_some();
+            found
+        };
+        ctx.with_transaction_buffer(txn_id, |buf| {
+            Ok(
+                (committed_has || buf.has_pending_edge(source, kind, target))
+                    && !buf.edge_is_unlinked(source, kind, target),
+            )
+        })?
     };
 
     let created_at = now_unix_nanos();
@@ -415,23 +415,22 @@ async fn handle_link_in_txn(
         created_at_unix_nanos: created_at,
         space_id: ctx.executor.caller_space,
     };
-    ctx.txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            buf.links.push(buffered);
-            buf.request_hashes.insert(req.request_id, request_hash);
-            buf.request_id_cache.insert(
-                req.request_id,
-                BufferedReplay::Link {
-                    source,
-                    target,
-                    kind,
-                    weight: req.weight,
-                    created_at_unix_nanos: created_at,
-                    already_existed,
-                },
-            );
-            Ok(())
-        })?;
+    ctx.with_transaction_buffer(txn_id, |buf| {
+        buf.push_link(buffered)?;
+        buf.request_hashes.insert(req.request_id, request_hash);
+        buf.request_id_cache.insert(
+            req.request_id,
+            BufferedReplay::Link {
+                source,
+                target,
+                kind,
+                weight: req.weight,
+                created_at_unix_nanos: created_at,
+                already_existed,
+            },
+        );
+        Ok(())
+    })?;
 
     Ok(LinkResponse {
         source: source.into(),
@@ -448,9 +447,7 @@ async fn handle_unlink_in_txn(
     txn_id: [u8; 16],
     ctx: &OpsContext,
 ) -> Result<UnlinkResponse, OpError> {
-    let _ = ctx
-        .txn_store
-        .validate_active(txn_id, ctx.caller_connection_id)?;
+    ctx.validate_transaction_active(txn_id)?;
 
     let source = MemoryId::from(req.source);
     let target = MemoryId::from(req.target);
@@ -464,42 +461,37 @@ async fn handle_unlink_in_txn(
     };
     let request_hash = hash_unlink_request(&op);
 
-    let cached = ctx
-        .txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            if let Some(prior) = buf.request_hashes.get(&req.request_id) {
-                if prior != &request_hash {
-                    return Err(OpError::Conflict(
-                        "unlink in-txn request_id replay with different params".into(),
-                    ));
-                }
-                if let Some(BufferedReplay::Unlink {
-                    source,
-                    target,
-                    kind,
-                    removed,
-                }) = buf.request_id_cache.get(&req.request_id)
-                {
-                    return Ok(Some(UnlinkResponse {
-                        source: (*source).into(),
-                        target: (*target).into(),
-                        kind: EdgeKindWire::from(*kind),
-                        removed: *removed,
-                    }));
-                }
+    let cached = ctx.with_transaction_buffer(txn_id, |buf| {
+        if let Some(prior) = buf.request_hashes.get(&req.request_id) {
+            if prior != &request_hash {
+                return Err(OpError::Conflict(
+                    "unlink in-txn request_id replay with different params".into(),
+                ));
             }
-            Ok(None)
-        })?;
+            if let Some(BufferedReplay::Unlink {
+                source,
+                target,
+                kind,
+                removed,
+            }) = buf.request_id_cache.get(&req.request_id)
+            {
+                return Ok(Some(UnlinkResponse {
+                    source: (*source).into(),
+                    target: (*target).into(),
+                    kind: EdgeKindWire::from(*kind),
+                    removed: *removed,
+                }));
+            }
+        }
+        Ok(None)
+    })?;
     if let Some(resp) = cached {
         return Ok(resp);
     }
 
     // Reject the 1001st op now — replay-cache hits still replay, but
     // a fresh UNLINK against a full buffer fails fast.
-    ctx.txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            buf.check_capacity_for_push()
-        })?;
+    ctx.with_transaction_buffer(txn_id, |buf| buf.check_capacity_for_push())?;
 
     // Decide `removed` at preview time. An edge "exists" if it's in
     // the committed `edges_out` table OR appears in any pending
@@ -527,7 +519,8 @@ async fn handle_unlink_in_txn(
             disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
         }
         .encode();
-        table.get(key.as_slice()).ok().flatten().is_some()
+        let hit = table.get(key.as_slice()).ok().flatten();
+        hit.is_some()
     };
     let created_at = now_unix_nanos();
     let buffered = BufferedUnlink {
@@ -539,31 +532,29 @@ async fn handle_unlink_in_txn(
         created_at_unix_nanos: created_at,
         space_id: ctx.executor.caller_space,
     };
-    let removed = ctx
-        .txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            let removed = (committed_has || buf.has_pending_edge(source, kind, target))
-                && !buf.edge_is_unlinked(source, kind, target);
-            let owns_endpoints = [source, target]
-                .into_iter()
-                .zip(ownership)
-                .all(|(id, owned)| owned || buf.encodes_memory_in(id, ctx.executor.caller_space));
-            buf.unlinks.push(buffered);
-            if owns_endpoints {
-                buf.mark_edge_unlinked(source, kind, target);
-            }
-            buf.request_hashes.insert(req.request_id, request_hash);
-            buf.request_id_cache.insert(
-                req.request_id,
-                BufferedReplay::Unlink {
-                    source,
-                    target,
-                    kind,
-                    removed,
-                },
-            );
-            Ok(removed)
-        })?;
+    let removed = ctx.with_transaction_buffer(txn_id, |buf| {
+        let removed = (committed_has || buf.has_pending_edge(source, kind, target))
+            && !buf.edge_is_unlinked(source, kind, target);
+        let owns_endpoints = [source, target]
+            .into_iter()
+            .zip(ownership)
+            .all(|(id, owned)| owned || buf.encodes_memory_in(id, ctx.executor.caller_space));
+        buf.push_unlink(buffered)?;
+        if owns_endpoints {
+            buf.mark_edge_unlinked(source, kind, target);
+        }
+        buf.request_hashes.insert(req.request_id, request_hash);
+        buf.request_id_cache.insert(
+            req.request_id,
+            BufferedReplay::Unlink {
+                source,
+                target,
+                kind,
+                removed,
+            },
+        );
+        Ok(removed)
+    })?;
 
     Ok(UnlinkResponse {
         source: source.into(),

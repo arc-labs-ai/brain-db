@@ -497,7 +497,7 @@ fn list_directional_page(
     let mut has_more = false;
     let mut last_key: Option<Vec<u8>> = None;
 
-    for entry in table.range::<&[u8]>((lo_bound, hi_bound))? {
+    for entry in table.range((lo_bound, hi_bound))? {
         let (k, v) = entry?;
         let raw = k.value();
         let key = edge::EdgeKey::decode(raw)?;
@@ -1135,7 +1135,7 @@ fn find_identical_active_relation(
 
     let table = wtxn.open_table(EDGES_TABLE)?;
     let sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
-    for entry in table.range::<&[u8]>(prefix.as_slice()..=hi.as_slice())? {
+    for entry in table.range(prefix.as_slice()..=hi.as_slice())? {
         let (k, _) = entry?;
         let key = edge::EdgeKey::decode(k.value())?;
         if key.from != anchor {
@@ -1191,7 +1191,7 @@ fn collect_typed_conflicts(
         wtxn.open_table(EDGES_REVERSE_TABLE)?
     };
     let sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
-    for entry in table.range::<&[u8]>(prefix_with_kind.as_slice()..=hi.as_slice())? {
+    for entry in table.range(prefix_with_kind.as_slice()..=hi.as_slice())? {
         let (k, _) = entry?;
         let key = edge::EdgeKey::decode(k.value())?;
         if key.from != anchor {

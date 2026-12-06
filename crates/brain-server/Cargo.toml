@@ -21,6 +21,7 @@ default = []
 # needs no HTTP stack of its own.
 summarizer-llm = []
 summarizer-ollama = ["reqwest"]
+wal-crash-test-hooks = []
 
 [dependencies]
 # The import set is kept minimal so this crate compiles on non-Linux hosts.

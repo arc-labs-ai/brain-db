@@ -311,7 +311,7 @@ pub fn memory_timeline_page(
         (lo, hi)
     };
 
-    let range = timeline_t.range::<&[u8]>((lower_bound, upper_bound))?;
+    let range = timeline_t.range((lower_bound, upper_bound))?;
 
     // Peek one past `limit` so `has_more` reflects a genuine next page,
     // not merely a full page.
@@ -454,6 +454,19 @@ impl MemorySubject {
         } else {
             Ok(Self(subject))
         }
+    }
+
+    /// A memory in the namespace's knowledge space has no contributing
+    /// subject. Other spaces validate the optional effective subject.
+    pub fn for_scope(
+        namespace: NamespaceId,
+        space: SpaceId,
+        candidate: Option<SubjectId>,
+    ) -> Result<Option<Self>, SubjectRefused> {
+        if RowScope::new(namespace, space).is_knowledge_space() {
+            return Ok(None);
+        }
+        candidate.map(Self::new).transpose()
     }
 
     #[must_use]
@@ -885,6 +898,45 @@ mod tests {
     use super::*;
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
     use redb::{Database, ReadableDatabase};
+
+    #[test]
+    fn effective_memory_subject_uses_the_authoritative_knowledge_space() {
+        let namespace = NamespaceId::from(7);
+        let knowledge = SpaceId::from(crate::knowledge_space(namespace.raw()));
+        let other_knowledge = SpaceId::from(crate::knowledge_space(8));
+        let exact_subject = SubjectId::from_bytes([9; 16]);
+        let reserved_subject = SubjectId::from_bytes([0; 16]);
+
+        for candidate in [None, Some(exact_subject), Some(reserved_subject)] {
+            assert_eq!(
+                MemorySubject::for_scope(namespace, knowledge, candidate),
+                Ok(None)
+            );
+        }
+        assert_eq!(
+            MemorySubject::for_scope(namespace, other_knowledge, Some(exact_subject)),
+            Ok(Some(MemorySubject::new(exact_subject).unwrap()))
+        );
+    }
+
+    #[test]
+    fn effective_memory_subject_validates_ordinary_space_candidates() {
+        let namespace = NamespaceId::from(7);
+        let ordinary = SpaceId::from([8; 16]);
+        let subject = SubjectId::from_bytes([9; 16]);
+        assert_eq!(
+            MemorySubject::for_scope(namespace, ordinary, None),
+            Ok(None)
+        );
+        assert_eq!(
+            MemorySubject::for_scope(namespace, ordinary, Some(subject)),
+            Ok(Some(MemorySubject::new(subject).unwrap()))
+        );
+        assert_eq!(
+            MemorySubject::for_scope(namespace, ordinary, Some(SubjectId::from_bytes([0; 16]))),
+            Err(SubjectRefused::KnowledgeBase)
+        );
+    }
 
     fn aid(byte: u8) -> SpaceId {
         let mut b = [0u8; 16];

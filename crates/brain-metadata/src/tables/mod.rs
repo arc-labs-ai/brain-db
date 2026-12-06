@@ -142,6 +142,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     };
     use entity_mention::{
         ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
+        ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
         RELATIONS_BY_SUBJECT_TABLE,
     };
     use entity_type::ENTITY_TYPES_TABLE;
@@ -207,6 +208,8 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
     let _ = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+    let _ = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    let _ = wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
     let _ = wtxn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
