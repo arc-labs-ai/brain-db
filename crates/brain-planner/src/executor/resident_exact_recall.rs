@@ -10,17 +10,13 @@ use crate::query::{
     AccessStrategy, ExactRecallPlan, OperatorBudget, OperatorMetrics, PhysicalPlan, QueryBudget,
     QueryBudgetError, RowPredicateSummary, UnaryOperator,
 };
+use crate::recall_limits::{CANDIDATES, LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS, TEXT_BYTES};
 use crate::retrieval::fusion::{fuse_rrf, FusedItem};
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
 use super::postings::{LexicalCounters, LexicalTraversal};
 use super::*;
 
-const SCAN_ROWS: u64 = 4096;
-const LEXICAL_CANDIDATES: u64 = 65_536;
-const CANDIDATES: u64 = SCAN_ROWS + LEXICAL_CANDIDATES;
-const TEXT_BYTES: u64 = 8 * 1024 * 1024;
-const RETURNED_EDGES: u64 = 4096;
 const CHECKPOINT_INTERVAL: usize = 64;
 const TRACE_SAMPLE: usize = 64;
 
@@ -243,6 +239,9 @@ impl<'a> RecallPipeline<'a> {
                 let UnaryOperator::SingleLaneRrf { rrf_k } = node.operator() else {
                     return Err(invalid);
                 };
+                if ranked.budget().candidates() < node.input().budget().candidates() {
+                    return Err(invalid);
+                }
                 ([Some(node.input()), None], rrf_k.get())
             }
             PhysicalPlan::Access(_) => return Err(invalid),
@@ -602,6 +601,8 @@ impl ResidentSpaceUse {
         let mut hits = Vec::with_capacity(ranks.len());
         let mut text_allowance = budget.bytes();
         let mut edge_allowance = budget.fanout();
+        const EDGE_ENTRY_LIMIT: u64 = 16_384;
+        let mut edge_entries_left = EDGE_ENTRY_LIMIT;
         let mut hydrated_bytes = 0;
         for ranking in ranks {
             context.check()?;
@@ -626,14 +627,25 @@ impl ResidentSpaceUse {
             hydrated_bytes += text.len() as u64;
 
             let edges = if pipeline.include_edges {
+                context.check()?;
                 let edges = list_memory_edges_from_checked(
                     snapshot.txn,
                     id,
                     None,
                     edge_allowance.max(1) as usize,
                     |error| QueryExecutionError::from(ResidentSpaceRecordsError::from(error)),
-                    || Ok::<_, QueryExecutionError>(context.check()?),
+                    || {
+                        context.check()?;
+                        edge_entries_left = edge_entries_left.checked_sub(1).ok_or(
+                            ResidentSpaceRecordsError::SearchBudget {
+                                resource: "edge index entry",
+                                limit: EDGE_ENTRY_LIMIT,
+                            },
+                        )?;
+                        Ok(())
+                    },
                 )?;
+                context.check()?;
                 edge_allowance = edge_allowance.checked_sub(edges.total).ok_or(
                     ResidentSpaceRecordsError::SearchBudget {
                         resource: "response edge",

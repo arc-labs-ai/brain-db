@@ -11,8 +11,8 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use brain_core::{
-    EdgeKind, EdgeKindRef, EdgeOrigin, MemoryId, MemoryKind, NamespaceId, NodeRef, RequestId,
-    SessionId, SpaceId, TrustTier, MAX_SLOT_INDEX,
+    EdgeKind, EdgeKindRef, EdgeOrigin, EntityId, MemoryId, MemoryKind, NamespaceId, NodeRef,
+    RequestId, SessionId, SpaceId, TrustTier, MAX_SLOT_INDEX,
 };
 use brain_crypto::{
     generate_kek, GenerationKeystore, KeyRing, Keystore, KeystoreError, LogSigner, MemoryReplica,
@@ -1071,9 +1071,20 @@ impl<'a> RecallFixtureQuery<'a> {
         accepts: impl Fn(&MemoryMetadata) -> bool,
         keys: impl FnMut(Option<SubjectId>) -> Result<InMemoryEntityKeys, GenerationKeyError>,
     ) -> Result<ExactRecallOutput, QueryExecutionError> {
+        self.execute_with_deadline(operation, plan, recall_fixture_deadline(), accepts, keys)
+    }
+
+    fn execute_with_deadline(
+        self,
+        operation: &ResidentSpaceUse,
+        plan: &ExactRecallPlan,
+        deadline: Instant,
+        accepts: impl Fn(&MemoryMetadata) -> bool,
+        keys: impl FnMut(Option<SubjectId>) -> Result<InMemoryEntityKeys, GenerationKeyError>,
+    ) -> Result<ExactRecallOutput, QueryExecutionError> {
         operation.execute_exact_recall(
             plan,
-            QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+            QueryDeadline::new(deadline, Arc::default()),
             self.inputs(),
             accepts,
             keys,
@@ -1113,7 +1124,7 @@ fn seed_recall_edges(
     fixture: &Fixture,
     published: &Published,
     from: MemoryId,
-    peers: impl IntoIterator<Item = MemoryId>,
+    peers: impl IntoIterator<Item = NodeRef>,
 ) {
     use brain_metadata::tables::edge::{
         client_edge_data, link, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE,
@@ -1130,7 +1141,7 @@ fn seed_recall_edges(
                 &mut reverse,
                 NodeRef::Memory(from),
                 EdgeKindRef::Builtin(EdgeKind::References),
-                NodeRef::Memory(peer),
+                peer,
                 zero_disambiguator(),
                 &client_edge_data(0.5, 0, 1020),
             )
@@ -1199,7 +1210,12 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
             &published,
             &[(dead, dead_row), (wrong_model, other_model_row)],
         );
-        seed_recall_edges(&fixture, &published, common, [semantic_only]);
+        seed_recall_edges(
+            &fixture,
+            &published,
+            common,
+            [NodeRef::Memory(semantic_only)],
+        );
 
         let resident = fixture.open(&published);
         let operation = resident.try_acquire(identity).unwrap();
@@ -1331,27 +1347,67 @@ fn seed_recall_documents(
     slots: std::ops::RangeInclusive<u64>,
     text: &str,
 ) {
+    seed_recall_documents_with_subjects(fixture, published, slots, text, |_| None);
+}
+
+fn seed_recall_documents_with_subjects(
+    fixture: &Fixture,
+    published: &Published,
+    slots: std::ops::RangeInclusive<u64>,
+    text: &str,
+    subject_for: impl Fn(u64) -> Option<SubjectId>,
+) {
+    seed_recall_document_rows(
+        fixture,
+        published,
+        slots.map(|slot| (slot, text)),
+        subject_for,
+    );
+}
+
+fn seed_recall_document_rows<'a>(
+    fixture: &Fixture,
+    published: &Published,
+    documents: impl IntoIterator<Item = (u64, &'a str)>,
+    subject_for: impl Fn(u64) -> Option<SubjectId>,
+) {
     let db = fixture.pin(published).open_clean(cache()).unwrap();
     let txn = db.write_txn().unwrap();
     let scope = brain_metadata::RowScope::new(
         NamespaceId::from(LOCAL_NAMESPACE),
         published.paths.identity().space(),
     );
-    let keys = recall_keys(None).unwrap();
     {
         let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
-        for slot in slots {
+        for (slot, text) in documents {
             let id = recall_id(slot);
             let mut row = resident_memory_row(published, id, 20);
             row.text_size = text.len().try_into().unwrap();
+            let subject = subject_for(slot);
+            row.subject_bytes = subject.map(|value| value.to_bytes());
             memories.insert(id.to_be_bytes(), &row).unwrap();
             if !text.is_empty() {
+                let keys = postings_fixture_keys(subject).unwrap();
                 let keying = MemoryKeying::of_row(scope, &row).unwrap();
                 put_text_keyed(&txn, Some(&keys), &keying, id, text.as_bytes()).unwrap();
             }
         }
     }
     txn.commit().unwrap();
+}
+
+fn postings_fixture_keys(
+    subject: Option<SubjectId>,
+) -> Result<InMemoryEntityKeys, GenerationKeyError> {
+    let mut keys = recall_keys(subject)?;
+    if let Some(subject) = subject {
+        keys.admit_subject(subject, [9; 32]);
+    }
+    Ok(keys)
+}
+
+fn postings_fixture_subject(slot: u64) -> Option<SubjectId> {
+    Some(SubjectId::from_bytes(recall_id(slot).to_be_bytes()))
 }
 
 fn assert_recall_refusal(
@@ -1361,7 +1417,17 @@ fn assert_recall_refusal(
     keys: impl FnMut(Option<SubjectId>) -> Result<InMemoryEntityKeys, GenerationKeyError>,
     check: impl FnOnce(ResidentSpaceRecordsError),
 ) {
-    match query.execute(operation, &query.plan(identity), |_| true, keys) {
+    assert_records_refusal(
+        query.execute(operation, &query.plan(identity), |_| true, keys),
+        check,
+    );
+}
+
+fn assert_records_refusal(
+    result: Result<ExactRecallOutput, QueryExecutionError>,
+    check: impl FnOnce(ResidentSpaceRecordsError),
+) {
+    match result {
         Err(QueryExecutionError::Records(error)) => check(error),
         Err(error) => panic!("expected records refusal, got {error:?}"),
         Ok(_) => panic!("physical search returned results"),
@@ -1479,7 +1545,7 @@ fn exact_recall_refuses_missing_key_and_foreign_edge_peer() {
         Some(vector),
     );
     seed_recall_documents(&fixture, &sibling, 2..=2, "sibling peer");
-    seed_recall_edges(&fixture, &published, anchor, [peer]);
+    seed_recall_edges(&fixture, &published, anchor, [NodeRef::Memory(peer)]);
     let bystander = fixture.open(&sibling);
     let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
     assert_eq!(
@@ -1605,7 +1671,12 @@ fn exact_recall_refuses_budget_overflows() {
     let identity = published.paths.identity();
     seed_recall_documents(&fixture, &published, 1..=1, "orchard");
     // Edge quota must refuse before checking the missing peers.
-    seed_recall_edges(&fixture, &published, anchor, (2..=4098).map(recall_id));
+    seed_recall_edges(
+        &fixture,
+        &published,
+        anchor,
+        (2..=4098).map(|slot| NodeRef::Memory(recall_id(slot))),
+    );
     let resident = fixture.open(&published);
     let operation = resident.try_acquire(identity).unwrap();
     let edges = RecallFixtureQuery {
@@ -1635,6 +1706,56 @@ fn exact_recall_refuses_budget_overflows() {
     assert_eq!(calls.get(), 1, "only the cold rebuild acquires a key");
 }
 
+#[test]
+fn exact_recall_edge_index_work_is_bounded() {
+    const EDGE_ENTRY_LIMIT: u64 = 16_384;
+
+    let fixture = Fixture::new();
+    let anchor = recall_id(1);
+    let query = RecallFixtureQuery {
+        include_edges: true,
+        ..RecallFixtureQuery::lexical("orchard")
+    };
+    let entity_peers =
+        |count| (1u128..=count).map(|id| NodeRef::Entity(EntityId::from_bytes(id.to_be_bytes())));
+
+    for (generation, count) in [(2, 16_385), (4, 32_768)] {
+        let published = fixture.publish(generation);
+        let identity = published.paths.identity();
+        seed_recall_documents(&fixture, &published, 1..=1, "orchard");
+        // The missing memory peer must only be read after the page is admitted.
+        let missing_peer = NodeRef::Memory(recall_id(2));
+        seed_recall_edges(
+            &fixture,
+            &published,
+            anchor,
+            [missing_peer].into_iter().chain(entity_peers(count - 1)),
+        );
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(identity).unwrap();
+        assert_recall_refusal(&operation, identity, query, recall_keys, |error| {
+            assert_recall_budget(error, "edge index entry", EDGE_ENTRY_LIMIT);
+        });
+    }
+
+    let published = fixture.publish(6);
+    let identity = published.paths.identity();
+    seed_recall_documents(&fixture, &published, 1..=2, "orchard");
+    seed_recall_edges(&fixture, &published, anchor, entity_peers(8192));
+    seed_recall_edges(&fixture, &published, recall_id(2), entity_peers(8193));
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let one_hit = RecallFixtureQuery { limit: 1, ..query };
+    let (hits, _) = one_hit
+        .execute(&operation, &one_hit.plan(identity), |_| true, recall_keys)
+        .unwrap()
+        .into_parts();
+    assert_eq!(hits.len(), 1);
+    assert_recall_refusal(&operation, identity, query, recall_keys, |error| {
+        assert_recall_budget(error, "edge index entry", EDGE_ENTRY_LIMIT);
+    });
+}
+
 fn assert_recall_budget(error: ResidentSpaceRecordsError, resource: &str, limit: u64) {
     assert!(
         matches!(error, ResidentSpaceRecordsError::SearchBudget {
@@ -1642,6 +1763,212 @@ fn assert_recall_budget(error: ResidentSpaceRecordsError, resource: &str, limit:
     } if actual == resource && actual_limit == limit),
         "{error:?}"
     );
+}
+
+fn assert_postings_unpublished(published: &Published) {
+    let index =
+        redb::Database::open(published.paths.derived().join("recall-postings.redb")).unwrap();
+    let read = index.begin_read().unwrap();
+    let coverage = TableDefinition::<(), [u8; 32]>::new("coverage");
+    assert!(matches!(
+        read.open_table(coverage),
+        Err(redb::TableError::TableDoesNotExist(_))
+    ));
+    let postings = redb::MultimapTableDefinition::<[u8; 32], [u8; 16]>::new("memory_terms");
+    assert!(matches!(
+        read.open_multimap_table(postings),
+        Err(redb::TableError::TableDoesNotExist(_))
+    ));
+}
+
+fn postings_fixture_terms(count: usize) -> String {
+    let text = (0..count)
+        .map(|term| format!("orchard{term}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tokens = brain_index::tantivy_shard::tokenizer::lexical_terms(&text);
+    assert_eq!(
+        tokens
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        count
+    );
+    text
+}
+
+fn postings_work_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(3600)
+}
+
+fn assert_postings_read(
+    operation: &ResidentSpaceUse,
+    query: RecallFixtureQuery<'_>,
+    rows: u64,
+    hits_expected: u64,
+    deadline: Instant,
+) {
+    let plan = query.plan(operation.identity());
+    let (hits, metrics) = query
+        .execute_with_deadline(operation, &plan, deadline, |_| true, postings_fixture_keys)
+        .unwrap()
+        .into_parts();
+    let ids: Vec<_> = hits
+        .into_iter()
+        .map(|hit| hit.into_parts().0.memory_id())
+        .collect();
+    assert_eq!(ids, (1..=hits_expected).map(recall_id).collect::<Vec<_>>());
+    let metrics = metrics.unwrap();
+    let lexical = metrics.lexical().unwrap();
+    assert_eq!(lexical.rows_visited(), rows);
+}
+
+#[test]
+fn exact_recall_postings_rebuild_is_bounded() {
+    const MIB: usize = 1024 * 1024;
+    let fixture = Fixture::new();
+    let insert_text = postings_fixture_terms(4096);
+    let mut byte_text = String::from("orchard0");
+    byte_text.extend(std::iter::repeat_n(' ', 4 * MIB - byte_text.len()));
+    let query = RecallFixtureQuery::lexical("orchard0");
+
+    for (number, rows, text, resource, ceiling, expected_keys) in [
+        (2, 131_073, "", "postings source row", 131_072, 0),
+        (4, 262_144, "", "postings source row", 131_072, 0),
+        (
+            6,
+            17,
+            byte_text.as_str(),
+            "postings rebuild text byte",
+            64 * MIB as u64,
+            16,
+        ),
+        (
+            8,
+            18,
+            byte_text.as_str(),
+            "postings rebuild text byte",
+            64 * MIB as u64,
+            16,
+        ),
+        (
+            10,
+            257,
+            insert_text.as_str(),
+            "postings rebuild insert",
+            1_048_576,
+            257,
+        ),
+        (
+            12,
+            513,
+            insert_text.as_str(),
+            "postings rebuild insert",
+            1_048_576,
+            257,
+        ),
+    ] {
+        let published = fixture.publish(number);
+        let seeded_rows = if resource == "postings rebuild insert" {
+            256
+        } else {
+            rows
+        };
+        seed_recall_document_rows(
+            &fixture,
+            &published,
+            (1..=seeded_rows)
+                .map(|slot| (slot, text))
+                .chain((seeded_rows + 1..=rows).map(|slot| (slot, "orchard0"))),
+            postings_fixture_subject,
+        );
+        let identity = published.paths.identity();
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(identity).unwrap();
+        let calls = Cell::new(0);
+        let result = query.execute_with_deadline(
+            &operation,
+            &query.plan(identity),
+            postings_work_deadline(),
+            |_| true,
+            |owner| {
+                assert_ne!(expected_keys, 0, "row ceiling must precede key lookup");
+                calls.set(calls.get() + 1);
+                postings_fixture_keys(owner)
+            },
+        );
+        assert_records_refusal(result, |error| {
+            assert_recall_budget(error, resource, ceiling)
+        });
+        assert_eq!(calls.get(), expected_keys);
+        assert_postings_unpublished(&published);
+        drop(operation);
+        assert!(resident.begin_close().try_close().is_ok());
+
+        let db = fixture.pin(&published).open_clean(cache()).unwrap();
+        let txn = db.write_txn().unwrap();
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            for slot in 2..=rows {
+                memories.remove(recall_id(slot).to_be_bytes()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        drop(db);
+        if text.is_empty() {
+            seed_recall_documents(&fixture, &published, 1..=1, "orchard0");
+        }
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(identity).unwrap();
+        assert_postings_read(&operation, query, 1, 1, postings_work_deadline());
+        assert_postings_read(&operation, query, 0, 1, postings_work_deadline());
+    }
+}
+
+#[test]
+fn exact_recall_postings_lookup_is_bounded() {
+    const STEPS: usize = 262_144;
+    let fixture = Fixture::new();
+    let text = postings_fixture_terms(300);
+    let warm = RecallFixtureQuery::lexical("orchard0");
+    let all = RecallFixtureQuery::lexical(&text);
+
+    for (number, size) in [(2, 1024_usize), (4, 2048)] {
+        let published = fixture.publish(number);
+        seed_recall_documents(&fixture, &published, 1..=size as u64, &text);
+        let identity = published.paths.identity();
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(identity).unwrap();
+        assert_postings_read(&operation, warm, size as u64, 4, postings_work_deadline());
+
+        let predicates = Cell::new(0);
+        let result = all.execute_with_deadline(
+            &operation,
+            &all.plan(identity),
+            postings_work_deadline(),
+            |_| {
+                predicates.set(predicates.get() + 1);
+                false
+            },
+            |_| panic!("covered lookup requires no rebuild or hydration keys"),
+        );
+        match result {
+            Err(QueryExecutionError::Records(error)) => {
+                assert_recall_budget(error, "postings lookup step", STEPS as u64);
+            }
+            Err(error) => panic!("expected lookup work refusal, got {error:?}"),
+            Ok(_) => panic!("over-budget lookup returned results"),
+        }
+        let complete_terms = STEPS / (size + 1);
+        let partial_term_entries = STEPS % (size + 1) - 1;
+        let admitted_probes = complete_terms + 1;
+        assert_eq!(
+            predicates.get(),
+            complete_terms * size + partial_term_entries
+        );
+        assert_eq!(predicates.get() + admitted_probes, STEPS);
+        assert_postings_read(&operation, warm, 0, 4, postings_work_deadline());
+    }
 }
 
 #[test]
@@ -1761,11 +2088,93 @@ fn exact_recall_pruned_lanes_follow_physical_ranking() {
 }
 
 #[test]
+fn exact_recall_rejects_undersized_unary_ranking_before_keys() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    seed_recall_documents(&fixture, &published, 1..=1, "orchard");
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+
+    let query = RecallFixtureQuery::lexical("orchard");
+    let plan = query.plan(identity);
+    let Some(hydrated @ PhysicalPlan::Unary(hydrate)) = plan.pipeline() else {
+        panic!("expected hydrate");
+    };
+    let limited @ PhysicalPlan::Unary(limit) = hydrate.input() else {
+        panic!("expected limit");
+    };
+    let ranked @ PhysicalPlan::Unary(rank) = limit.input() else {
+        panic!("expected single-lane ranking");
+    };
+    let input = rank.input();
+    let PhysicalPlan::Access(access) = input else {
+        panic!("expected lexical access");
+    };
+    let leaf = PhysicalPlan::leaf(
+        &query.bound(identity),
+        input.scope(),
+        access.strategy(),
+        input.budget(),
+        input.estimate(),
+    )
+    .unwrap();
+    let budget = ranked.budget();
+    let undersized = PhysicalPlan::unary(
+        leaf,
+        rank.operator(),
+        OperatorBudget::new(
+            budget.rows(),
+            input.budget().candidates() - 1,
+            budget.bytes(),
+            budget.fanout(),
+        ),
+        ranked.estimate(),
+    );
+    let limited = PhysicalPlan::unary(
+        undersized,
+        limit.operator(),
+        limited.budget(),
+        limited.estimate(),
+    );
+    let malformed = ExactRecallPlan::Pipeline(PhysicalPlan::unary(
+        limited,
+        hydrate.operator(),
+        hydrated.budget(),
+        hydrated.estimate(),
+    ));
+
+    assert!(matches!(
+        query.execute(
+            &operation,
+            &malformed,
+            |_| true,
+            |_| panic!("invalid ranking must precede key lookup"),
+        ),
+        Err(QueryExecutionError::InvalidRecallPlan)
+    ));
+
+    let (hits, _) = query
+        .execute(&operation, &plan, |_| true, recall_keys)
+        .unwrap()
+        .into_parts();
+    let [hit]: [_; 1] = hits.try_into().ok().expect("one lexical hit");
+    let (row, _, _, _) = hit.into_parts();
+    assert_eq!(row.memory_id(), recall_id(1));
+}
+
+#[test]
 fn exact_recall_interrupts_without_partial_results() {
     let fixture = Fixture::new();
     let published = fixture.publish(2);
     let identity = published.paths.identity();
-    seed_recall_documents(&fixture, &published, 1..=129, "orchard");
+    seed_recall_documents_with_subjects(
+        &fixture,
+        &published,
+        1..=129,
+        "orchard",
+        postings_fixture_subject,
+    );
     let resident = fixture.open(&published);
     let operation = resident.try_acquire(identity).unwrap();
     let query = RecallFixtureQuery::lexical("orchard");
@@ -1881,33 +2290,54 @@ fn exact_recall_interrupts_without_partial_results() {
             |_| true,
             move |owner| {
                 calls.set(calls.get() + 1);
-                started.send(()).unwrap();
-                acknowledged.recv().unwrap();
-                recall_keys(owner)
+                if calls.get() == 2 {
+                    started.send(()).unwrap();
+                    acknowledged.recv().unwrap();
+                }
+                postings_fixture_keys(owner)
             },
             true,
         )
     });
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls.get(), 2);
     assert!(matches!(
         result,
         Err(QueryExecutionError::Interrupted(
             QueryInterrupted::Cancelled
         ))
     ));
+    assert_postings_unpublished(&published);
     drop(operation);
 
     let operation = resident.try_acquire(identity).unwrap();
-    let (hits, metrics) = query
-        .execute(&operation, &plan, |_| true, recall_keys)
-        .unwrap()
-        .into_parts();
-    let ids: Vec<_> = hits
-        .into_iter()
-        .map(|hit| hit.into_parts().0.memory_id())
-        .collect();
-    assert_eq!(ids, (1..=4).map(recall_id).collect::<Vec<_>>());
-    assert_eq!(metrics.unwrap().lexical().unwrap().rows_visited(), 129);
+    assert_postings_read(&operation, query, 129, 4, recall_fixture_deadline());
+
+    cancelled.store(false, Ordering::Relaxed);
+    let predicates = Cell::new(0);
+    let result = operation.execute_exact_recall(
+        &plan,
+        future(),
+        query.inputs(),
+        |_| {
+            predicates.set(predicates.get() + 1);
+            if predicates.get() == 7 {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            true
+        },
+        |_| -> Result<InMemoryEntityKeys, GenerationKeyError> {
+            panic!("warm scan cancellation must precede hydration")
+        },
+        true,
+    );
+    assert_eq!(predicates.get(), 7);
+    assert!(matches!(
+        result,
+        Err(QueryExecutionError::Interrupted(
+            QueryInterrupted::Cancelled
+        ))
+    ));
+    assert_postings_read(&operation, query, 0, 4, recall_fixture_deadline());
 
     let custom_rank = through_hydrate(ranked(), 8 * 1024 * 1024);
     assert!(custom_rank
@@ -1916,7 +2346,7 @@ fn exact_recall_interrupts_without_partial_results() {
         .explain()
         .contains("SingleLaneRrf rrf_k=1 "));
     let (hits, _) = query
-        .execute(&operation, &custom_rank, |_| true, recall_keys)
+        .execute(&operation, &custom_rank, |_| true, postings_fixture_keys)
         .unwrap()
         .into_parts();
     assert_eq!(hits.len(), 4);
@@ -1936,7 +2366,7 @@ fn exact_recall_interrupts_without_partial_results() {
         |owner| {
             calls.set(calls.get() + 1);
             cancelled.store(true, Ordering::Relaxed);
-            recall_keys(owner)
+            postings_fixture_keys(owner)
         },
         true,
     );

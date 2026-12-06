@@ -365,6 +365,52 @@ impl TxnOverlay {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn exact_recall_lowering_refuses_reserved_operators() {
+    use std::time::{Duration, Instant};
+
+    use brain_core::SpaceId;
+    use brain_storage::{NamespaceUuid, SpaceIdentity};
+    use uuid::Uuid;
+
+    use super::{ExactRecallLoweringError, PhysicalPlan};
+
+    let namespace = NamespaceUuid::parse_dir_name("00000000-0000-0000-0000-000000000001").unwrap();
+    let identity =
+        SpaceIdentity::new(namespace, SpaceId(Uuid::from_u128(2)), Uuid::from_u128(3)).unwrap();
+    let scope = QueryScope::from_authorized(identity);
+    let bound = BoundQuery::new(
+        scope,
+        Some("cue"),
+        None,
+        RowPredicateSummary::Filtered,
+        3,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap();
+    let lexical = || LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 1).unwrap());
+    let one = NonZeroUsize::new(1).unwrap();
+    for lane in [
+        LogicalPlan::GraphExpand(GraphExpand {
+            input: Box::new(lexical()),
+            depth: one,
+            fanout: one,
+        }),
+        LogicalPlan::ClaimLookup(ClaimLookup { scope, k: one }),
+        LogicalPlan::TxnOverlay(TxnOverlay {
+            input: Box::new(lexical()),
+        }),
+    ] {
+        let limited = LogicalPlan::Limit(Limit::new(lane, 1).unwrap());
+        let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+        assert_eq!(
+            PhysicalPlan::lower_exact_recall(&bound, &logical),
+            Err(ExactRecallLoweringError::InvalidShape),
+        );
+    }
+}
+
 #[path = "rewrite.rs"]
 mod rewrite;
 

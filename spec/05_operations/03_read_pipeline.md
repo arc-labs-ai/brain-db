@@ -118,13 +118,54 @@ lane scores. Both lists are bounded by the admitted candidate ceilings.
 Rerank is explicitly unapplied with zero candidates, zero latency and empty
 orders. With tracing disabled the response omits the trace.
 
-### Exact-space resident RECALL deadline
+### Exact-space resident RECALL
+
+An authorized generation can execute an empty plan or Hydrate over Limit
+over ranked lanes. Ranking uses single-lane RRF for one lane and binary
+RRF for two, with k=30. The lanes are generation postings and an exact
+vector scan, optionally with a row filter. A unary ranking ceiling must
+cover its input lane's candidate ceiling.
+(`crates/brain-planner/src/query/lower.rs:58–181`,
+`crates/brain-planner/src/retrieval/fusion/logic.rs:25`,
+`crates/brain-planner/src/executor/resident_exact_recall.rs:232–247`)
+
+A requested hit limit of zero selects 50. Values above 1000 select 1000.
+The vector scan admits at most 4096 source rows. The lexical lane admits
+at most 65,536 candidates and both lanes together admit at most 69,632
+candidates before Limit. Hydration admits 8 MiB of response text and 4096
+returned memory edges in total.
+(`crates/brain-ops/src/handlers/recall.rs:99–109,985–990`,
+`crates/brain-planner/src/recall_limits.rs:1–5`)
+
+An uncovered postings rebuild admits at most 131,072 source rows, 64 MiB
+of source text, 8 MiB per document, and 1,048,576 distinct document-term
+insertions. Coverage is committed with the complete postings replacement.
+A postings scan admits 262,144 steps, charging both term probes and
+posting entries. Edge hydration examines at most 16,384 raw outgoing
+index entries across the request, including entries excluded from the
+memory-only response.
+(`crates/brain-planner/src/executor/resident_space_postings.rs:21–24,117–222`,
+`crates/brain-planner/src/executor/resident_exact_recall.rs:604–647`)
+
+Work-ceiling refusal ends the stream with one `RateLimited` (`0x0073`)
+error and zero hits. The HTTP mapping is 429 `rate_limited`. Internal
+plan and lowering failures use `Internal` (`0x0080`).
+(`crates/brain-ops/src/handlers/recall.rs:330–353`,
+`crates/brain-ops/src/error.rs:361–373`,
+`crates/brain-server/src/network/dispatch.rs:1385`,
+`crates/brain-protocol/src/shared/enums.rs:534–544`,
+`../brain-edge/src/error/mod.rs:142`)
 
 The resident RECALL execution deadline is 30 seconds from the start of query
 binding, after cue preparation. The executor checks the deadline and cancellation
-cooperatively between batches. Expiry sends one terminal native ERROR frame
-with `QueryTimeout` (`0x0160`, `Unavailable`). Cancellation uses `Cancelled`
-(`0x0085`). Both errors end the stream with zero result hits.
+cooperatively at traversal checkpoints. Expiry sends one terminal native
+ERROR frame with `QueryTimeout` (`0x0160`, `Unavailable`). Cancellation uses
+`Cancelled` (`0x0085`). Both errors end the stream with zero result hits.
+(`crates/brain-ops/src/handlers/recall.rs:229,367–392`,
+`crates/brain-planner/src/executor/resident_space_postings.rs:117–222`,
+`crates/brain-planner/src/executor/resident_exact_recall.rs:607–648`,
+`crates/brain-server/src/network/dispatch.rs:1398–1400`,
+`crates/brain-protocol/src/shared/enums.rs:544,567`)
 
 When brain-edge receives the native timeout, `POST /v1/recall` returns HTTP
 503 with error code `engine.unavailable` and omits `engine_code`

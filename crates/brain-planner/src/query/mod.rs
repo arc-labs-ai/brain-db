@@ -6,9 +6,7 @@ mod logical;
 mod physical;
 mod scope;
 
-pub use budget::{
-    Estimate, OperatorBudget, OperatorMetrics, OperatorOutcome, QueryBudget, QueryBudgetError,
-};
+pub use budget::{Estimate, OperatorBudget, OperatorMetrics, QueryBudget, QueryBudgetError};
 pub use logical::*;
 pub use physical::{
     AccessStrategy, ExactRecallLoweringError, ExactRecallPlan, PhysicalAccess, PhysicalFuse,

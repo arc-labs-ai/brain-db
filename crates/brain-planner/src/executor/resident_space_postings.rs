@@ -13,12 +13,15 @@ use super::{
     GenerationKeyError, MemoryId, MemoryMetadata, ResidentSpaceRecordsError, ResidentSpaceUse,
     SubjectDataKeys, SubjectId,
 };
+use crate::recall_limits::TEXT_BYTES;
 
 const COVERAGE: TableDefinition<(), [u8; 32]> = TableDefinition::new("coverage");
 const TERMS: MultimapTableDefinition<[u8; 32], [u8; 16]> =
     MultimapTableDefinition::new("memory_terms");
-const MAX_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
-const CHECKPOINT_INTERVAL: usize = 64;
+const REBUILD_ROWS: u64 = 131_072;
+const REBUILD_BYTES: u64 = 64 * 1024 * 1024;
+const REBUILD_INSERTS: u64 = 1_048_576;
+const LOOKUP_STEPS: u64 = 262_144;
 
 #[derive(Default)]
 pub struct LexicalCounters {
@@ -98,10 +101,8 @@ impl ResidentSpaceUse {
             .set_cache_size(4 * 1024 * 1024)
             .create_with_backend(redb::backends::FileBackend::new(file))
             .map_err(index_error)?;
-        let epoch = self.postings_epoch(
-            source,
-            memories.len().map_err(ResidentSpaceRecordsError::from)?,
-        )?;
+        let rows = memories.len().map_err(ResidentSpaceRecordsError::from)?;
+        let epoch = self.postings_epoch(source, rows)?;
         let covered = {
             let txn = index.begin_read().map_err(index_error)?;
             let result = match txn.open_table(COVERAGE) {
@@ -115,19 +116,23 @@ impl ResidentSpaceUse {
             result
         };
         if !covered {
+            checkpoint()?;
+            if rows > REBUILD_ROWS {
+                return Err(ResidentSpaceRecordsError::SearchBudget {
+                    resource: "postings source row",
+                    limit: REBUILD_ROWS,
+                }
+                .into());
+            }
+            let mut bytes_left = REBUILD_BYTES;
+            let mut inserts_left = REBUILD_INSERTS;
             let write = index.begin_write().map_err(index_error)?;
             write.delete_multimap_table(TERMS).map_err(index_error)?;
             {
                 let mut postings = write.open_multimap_table(TERMS).map_err(index_error)?;
                 let mut last_key = None;
-                for (offset, entry) in memories
-                    .iter()
-                    .map_err(ResidentSpaceRecordsError::from)?
-                    .enumerate()
-                {
-                    if offset % CHECKPOINT_INTERVAL == 0 {
-                        checkpoint()?;
-                    }
+                for entry in memories.iter().map_err(ResidentSpaceRecordsError::from)? {
+                    checkpoint()?;
                     let (id, stored) = entry.map_err(ResidentSpaceRecordsError::from)?;
                     if let Some(work) = counters.as_deref_mut() {
                         work.source_rows += 1;
@@ -138,13 +143,19 @@ impl ResidentSpaceUse {
                     if !row.is_active() || row.text_size == 0 {
                         continue;
                     }
-                    if u64::from(row.text_size) > MAX_DOCUMENT_BYTES {
+                    if u64::from(row.text_size) > TEXT_BYTES {
                         return Err(ResidentSpaceRecordsError::SearchBudget {
                             resource: "text byte",
-                            limit: MAX_DOCUMENT_BYTES,
+                            limit: TEXT_BYTES,
                         }
                         .into());
                     }
+                    charge(
+                        &mut bytes_left,
+                        u64::from(row.text_size),
+                        REBUILD_BYTES,
+                        "postings rebuild text byte",
+                    )?;
                     let subject = row.subject();
                     if last_key
                         .as_ref()
@@ -156,15 +167,25 @@ impl ResidentSpaceUse {
                         ));
                     }
                     let (_, key) = last_key.as_ref().expect("key acquired above");
+                    checkpoint()?;
                     let text = self.read_text(source, &row, key)?.unwrap_or_default();
-                    let terms: HashSet<_> = lexical_terms(&text).into_iter().collect();
-                    for (offset, term) in terms.into_iter().enumerate() {
-                        if offset % CHECKPOINT_INTERVAL == 0 {
-                            checkpoint()?;
+                    checkpoint()?;
+                    let tokens = lexical_terms(&text);
+                    checkpoint()?;
+                    let mut distinct = HashSet::new();
+                    for term in &tokens {
+                        checkpoint()?;
+                        if distinct.insert(term) {
+                            charge(
+                                &mut inserts_left,
+                                1,
+                                REBUILD_INSERTS,
+                                "postings rebuild insert",
+                            )?;
+                            postings
+                                .insert(term_key(term), id.to_be_bytes())
+                                .map_err(index_error)?;
                         }
-                        postings
-                            .insert(term_key(&term), id.to_be_bytes())
-                            .map_err(index_error)?;
                     }
                 }
                 write
@@ -180,13 +201,23 @@ impl ResidentSpaceUse {
         let txn = index.begin_read().map_err(index_error)?;
         let postings = txn.open_multimap_table(TERMS).map_err(index_error)?;
         let mut matches = HashMap::new();
-        let mut posting_offset = 0;
+        let mut lookup_steps_left = LOOKUP_STEPS;
         for term in terms {
+            checkpoint()?;
+            charge(
+                &mut lookup_steps_left,
+                1,
+                LOOKUP_STEPS,
+                "postings lookup step",
+            )?;
             for id in postings.get(term_key(term)).map_err(index_error)? {
-                if posting_offset % CHECKPOINT_INTERVAL == 0 {
-                    checkpoint()?;
-                }
-                posting_offset += 1;
+                checkpoint()?;
+                charge(
+                    &mut lookup_steps_left,
+                    1,
+                    LOOKUP_STEPS,
+                    "postings lookup step",
+                )?;
                 let id = MemoryId::from_be_bytes(id.map_err(index_error)?.value());
                 if let Some(work) = counters.as_deref_mut() {
                     work.posting_entries += 1;
@@ -243,6 +274,18 @@ impl ResidentSpaceUse {
         epoch.update(brain_index::tantivy_shard::tokenizer::active_lexical_language().as_bytes());
         Ok(*epoch.finalize().as_bytes())
     }
+}
+
+fn charge(
+    remaining: &mut u64,
+    amount: u64,
+    limit: u64,
+    resource: &'static str,
+) -> Result<(), ResidentSpaceRecordsError> {
+    *remaining = remaining
+        .checked_sub(amount)
+        .ok_or(ResidentSpaceRecordsError::SearchBudget { resource, limit })?;
+    Ok(())
 }
 
 fn term_key(term: &str) -> [u8; 32] {

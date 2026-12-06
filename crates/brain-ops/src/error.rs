@@ -16,6 +16,7 @@ use thiserror::Error;
 use brain_core::NamespaceId;
 use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::executor::{QueryExecutionError, QueryInterrupted, ResidentSpaceRecordsError};
+use brain_planner::query::ExactRecallLoweringError;
 use brain_planner::{ExecError, PlanError, WriterError};
 use brain_storage::SpaceIdentity;
 
@@ -93,6 +94,9 @@ pub enum OpError {
 
     #[error("internal error: {0}")]
     RecallPlan(#[source] QueryExecutionError),
+
+    #[error("internal error: {0}")]
+    RecallLowering(#[source] ExactRecallLoweringError),
 
     #[error("quota exceeded: {0}")]
     RecallQuota(#[source] ResidentSpaceRecordsError),
@@ -356,7 +360,8 @@ impl OpError {
             Self::NamespaceStorageUnavailable { .. }
             | Self::RecallRecords(_)
             | Self::RecallInvariant { .. }
-            | Self::RecallPlan(_) => ErrorCode::InternalError,
+            | Self::RecallPlan(_)
+            | Self::RecallLowering(_) => ErrorCode::InternalError,
             Self::RecallInterrupted(QueryInterrupted::Deadline) => ErrorCode::QueryTimeout,
             Self::RecallInterrupted(QueryInterrupted::Cancelled) => ErrorCode::Cancelled,
             Self::TxnExpired => ErrorCode::TxnExpired,

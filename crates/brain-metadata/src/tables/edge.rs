@@ -613,23 +613,18 @@ fn memory_edge_page_checked<E>(
     kind_filter: Option<EdgeKindRef>,
     limit: usize,
     map_error: impl Fn(EdgeOpError) -> E,
-    mut checkpoint: impl FnMut() -> Result<(), E>,
+    mut admit_entry: impl FnMut() -> Result<(), E>,
 ) -> Result<MemoryEdgePage, E> {
-    const CHECKPOINT_INTERVAL: usize = 64;
-
     let (lo, hi) = range_bounds(anchor, kind_filter);
     let mut rows = Vec::new();
     let mut total = 0u64;
     let storage_error = |error| map_error(EdgeOpError::from(error));
-    checkpoint()?;
     let range = table
         .range(lo.as_slice()..=hi.as_slice())
         .map_err(storage_error)?;
-    for (index, entry) in range.enumerate() {
+    for entry in range {
+        admit_entry()?;
         let (k, v) = entry.map_err(storage_error)?;
-        if index != 0 && index % CHECKPOINT_INTERVAL == 0 {
-            checkpoint()?;
-        }
         let key = EdgeKey::decode(k.value()).map_err(|error| map_error(error.into()))?;
         // Defensive: range bounds should already exclude this.
         if key.from != anchor {
@@ -651,7 +646,6 @@ fn memory_edge_page_checked<E>(
             rows.push((ek, m, v.value()));
         }
     }
-    checkpoint()?;
     Ok(MemoryEdgePage { rows, total })
 }
 
@@ -711,14 +705,15 @@ pub fn list_memory_edges_from(
     memory_edge_page(&table, NodeRef::Memory(from), filter, limit)
 }
 
-/// Outgoing memory-edge page with interruption checks throughout the scan.
+/// Outgoing memory-edge page with admission before decoding each index entry.
+/// Admission includes entries that the page filters out.
 pub fn list_memory_edges_from_checked<E>(
     rtxn: &ReadTransaction,
     from: MemoryId,
     kind: Option<EdgeKind>,
     limit: usize,
     map_error: impl Fn(EdgeOpError) -> E,
-    checkpoint: impl FnMut() -> Result<(), E>,
+    admit_entry: impl FnMut() -> Result<(), E>,
 ) -> Result<MemoryEdgePage, E> {
     let filter = kind.map(EdgeKindRef::Builtin);
     let table = rtxn
@@ -730,7 +725,7 @@ pub fn list_memory_edges_from_checked<E>(
         filter,
         limit,
         map_error,
-        checkpoint,
+        admit_entry,
     )
 }
 
@@ -1387,47 +1382,69 @@ mod tests {
     }
 
     #[test]
-    fn checked_outgoing_page_observes_checkpoint_after_retention_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = fresh_db(&dir);
-        let d = data(1.0);
-        let anchor = mid(1);
-        let wtxn = db.begin_write().unwrap();
-        {
-            let mut et = wtxn.open_table(EDGES_TABLE).unwrap();
-            let mut rt = wtxn.open_table(EDGES_REVERSE_TABLE).unwrap();
-            for slot in 2..=131 {
-                link(
-                    &mut et,
-                    &mut rt,
-                    NodeRef::Memory(anchor),
-                    EdgeKindRef::Builtin(EdgeKind::Caused),
-                    NodeRef::Memory(mid(slot)),
-                    zero_disambiguator(),
-                    &d,
-                )
-                .unwrap();
-            }
-        }
-        wtxn.commit().unwrap();
-
-        let rtxn = db.begin_read().unwrap();
-        let mut checks = 0;
-        let result = list_memory_edges_from_checked(
-            &rtxn,
-            anchor,
-            Some(EdgeKind::Caused),
-            1,
-            |_| "edge error",
-            || {
-                checks += 1;
-                if checks == 3 {
-                    return Err("interrupted");
+    fn checked_outgoing_page_admits_each_raw_entry() {
+        for size in [130, 260] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = fresh_db(&dir);
+            let d = data(1.0);
+            let anchor = mid(1);
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut et = wtxn.open_table(EDGES_TABLE).unwrap();
+                let mut rt = wtxn.open_table(EDGES_REVERSE_TABLE).unwrap();
+                let peers = (2..).map(|slot| NodeRef::Memory(mid(slot))).take(size / 2);
+                let entities = (0..size / 2).map(|byte| NodeRef::Entity(eid(byte as u8)));
+                for peer in peers.chain(entities) {
+                    link(
+                        &mut et,
+                        &mut rt,
+                        NodeRef::Memory(anchor),
+                        EdgeKindRef::Builtin(EdgeKind::Caused),
+                        peer,
+                        zero_disambiguator(),
+                        &d,
+                    )
+                    .unwrap();
                 }
-                Ok(())
-            },
-        );
-        assert!(matches!(result, Err("interrupted")));
+            }
+            wtxn.commit().unwrap();
+
+            let rtxn = db.begin_read().unwrap();
+            let mut admissions = 0;
+            let page = list_memory_edges_from_checked(
+                &rtxn,
+                anchor,
+                None,
+                1,
+                |_| "edge error",
+                || {
+                    admissions += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(admissions, size);
+            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.total, (size / 2) as u64);
+
+            let mut admissions = 0;
+            let result = list_memory_edges_from_checked(
+                &rtxn,
+                anchor,
+                None,
+                1,
+                |_| "edge error",
+                || {
+                    admissions += 1;
+                    if admissions == 3 {
+                        return Err("interrupted");
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(admissions, 3);
+            assert!(matches!(result, Err("interrupted")));
+        }
     }
 
     #[test]

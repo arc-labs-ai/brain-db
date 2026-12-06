@@ -1,5 +1,6 @@
 use std::num::NonZeroU32;
 
+use crate::recall_limits::{CANDIDATES, LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS, TEXT_BYTES};
 use crate::retrieval::fusion::DEFAULT_K;
 
 use super::super::logical::LogicalPlan;
@@ -9,10 +10,6 @@ use super::{
     QueryScope, UnaryOperator,
 };
 
-const SCAN_ROWS: u64 = 4096;
-const LEXICAL_CANDIDATES: u64 = 65_536;
-const HYDRATE_TEXT_BYTES: u64 = 8 * 1024 * 1024;
-const HYDRATE_EDGES: u64 = 4096;
 const RRF_K: NonZeroU32 = NonZeroU32::new(DEFAULT_K).expect("positive default RRF constant");
 
 /// Result of lowering exact recall for one authorized generation.
@@ -93,7 +90,7 @@ impl PhysicalPlan {
             UnaryOperator::Hydrate {
                 include_edges: hydrate.include_edges(),
             },
-            OperatorBudget::new(candidates, candidates, HYDRATE_TEXT_BYTES, HYDRATE_EDGES),
+            OperatorBudget::new(candidates, candidates, TEXT_BYTES, RETURNED_EDGES),
             Estimate::Unknown,
         )))
     }
@@ -127,7 +124,7 @@ fn lower_fusion(
         first,
         second,
         RRF_K,
-        OperatorBudget::new(0, SCAN_ROWS + LEXICAL_CANDIDATES, 0, 0),
+        OperatorBudget::new(0, CANDIDATES, 0, 0),
         Estimate::Unknown,
     )?))
 }

@@ -132,7 +132,7 @@ fn lowering_preserves_scope_on_every_leaf() {
 }
 
 #[test]
-fn lowering_refuses_graph_claim_txn() {
+fn logical_constructors_refuse_graph_claim_txn() {
     let bound = bound(3, None);
     assert_eq!(
         GraphExpand::new(lexical(&bound), 1, 1),

@@ -81,6 +81,8 @@ impl RecallCancellation {
 impl Drop for RecallCancellation {
     fn drop(&mut self) {
         self.token.store(true, Ordering::Relaxed);
+        #[cfg(feature = "wal-crash-test-hooks")]
+        tracing::debug!("recall worker cancellation signalled");
     }
 }
 
@@ -1284,9 +1286,22 @@ impl SpaceOperations {
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     self.with_resident(&caller, |resident, scope, binding| {
-                        query.execute(resident, cancel, |subject| {
+                        let result = query.execute(resident, cancel, |subject| {
+                            #[cfg(feature = "wal-crash-test-hooks")]
+                            tracing::debug!("recall worker key lookup");
                             scope.replay_payload_key(binding, subject)
-                        })
+                        });
+                        #[cfg(feature = "wal-crash-test-hooks")]
+                        tracing::debug!(
+                            cancelled = matches!(
+                                &result,
+                                Err(OpError::RecallInterrupted(
+                                    brain_planner::executor::QueryInterrupted::Cancelled
+                                ))
+                            ),
+                            "recall worker finished"
+                        );
+                        result
                     })
                 })
             })

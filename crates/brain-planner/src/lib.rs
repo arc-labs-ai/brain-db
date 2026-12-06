@@ -32,6 +32,7 @@ pub mod explain;
 pub mod plan;
 pub mod planner;
 pub mod query;
+mod recall_limits;
 pub mod resolution;
 pub mod retrieval;
 pub mod stats;

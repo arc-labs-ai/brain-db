@@ -7,8 +7,12 @@
 #![cfg(target_os = "linux")]
 
 use std::net::SocketAddr;
+#[cfg(feature = "wal-crash-test-hooks")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+#[cfg(feature = "wal-crash-test-hooks")]
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
@@ -18,7 +22,7 @@ use brain_protocol::connection::handshake::{
 };
 use brain_protocol::envelope::request::{
     CancelStreamRequest, CancellationReason, EncodeRequest, MemoryInspectRequest, RecallRequest,
-    RequestBody,
+    RequestBody, SpaceCreateRequest,
 };
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::error::{ErrorCode, ProtocolError};
@@ -603,42 +607,112 @@ impl Dispatcher for GatedDispatcher {
 struct ShardCancellationEvents {
     cancelled: AtomicUsize,
     warnings: AtomicUsize,
+    #[cfg(feature = "wal-crash-test-hooks")]
+    worker: RecallWorkerEvents,
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[derive(Default)]
+struct RecallWorkerEvents {
+    armed: AtomicBool,
+    key_entries: AtomicUsize,
+    entered: Notify,
+    signalled: Notify,
+    finished: Notify,
+    cancelled: AtomicBool,
+    gate_timed_out: AtomicBool,
+    released: Mutex<bool>,
+    release: Condvar,
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+impl RecallWorkerEvents {
+    fn key_lookup(&self) {
+        if self.key_entries.fetch_add(1, Ordering::Relaxed) != 0 {
+            return;
+        }
+        let released = self.released.lock().expect("worker gate lock");
+        self.entered.notify_one();
+        let (released, _) = self
+            .release
+            .wait_timeout_while(released, Duration::from_secs(5), |released| !*released)
+            .expect("worker gate wait");
+        self.gate_timed_out.store(!*released, Ordering::Relaxed);
+    }
+
+    fn release_key_lookup(&self) {
+        *self.released.lock().expect("worker gate lock") = true;
+        self.release.notify_one();
+    }
 }
 
 struct ShardCancellationLayer(Arc<ShardCancellationEvents>);
 
 impl<S: Subscriber> Layer<S> for ShardCancellationLayer {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-        if event.metadata().target() != "brain_server::shard" {
+        let metadata = event.metadata();
+        let shard_event = metadata.target() == "brain_server::shard";
+        #[cfg(feature = "wal-crash-test-hooks")]
+        let worker_event = metadata.target() == "brain_server::shard::space_operations"
+            && *metadata.level() == Level::DEBUG
+            && self.0.worker.armed.load(Ordering::Acquire);
+        #[cfg(not(feature = "wal-crash-test-hooks"))]
+        let worker_event = false;
+        if !shard_event && !worker_event {
             return;
         }
 
-        struct Message<'a> {
-            level: Level,
-            events: &'a ShardCancellationEvents,
+        #[derive(Default)]
+        struct Fields {
+            message: String,
+            #[cfg(feature = "wal-crash-test-hooks")]
+            cancelled: Option<bool>,
         }
 
-        impl Visit for Message<'_> {
+        impl Visit for Fields {
             fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                if field.name() != "message" {
-                    return;
+                if field.name() == "message" {
+                    self.message = format!("{value:?}");
                 }
-                let message = format!("{value:?}");
-                if self.level == Level::DEBUG && message.contains("shard read cancelled") {
-                    self.events.cancelled.fetch_add(1, Ordering::Relaxed);
-                }
-                if self.level == Level::WARN
-                    && (message.contains("reply dropped") || message.contains("cancelled"))
-                {
-                    self.events.warnings.fetch_add(1, Ordering::Relaxed);
+            }
+
+            #[cfg(feature = "wal-crash-test-hooks")]
+            fn record_bool(&mut self, field: &Field, value: bool) {
+                if field.name() == "cancelled" {
+                    self.cancelled = Some(value);
                 }
             }
         }
 
-        event.record(&mut Message {
-            level: *event.metadata().level(),
-            events: &self.0,
-        });
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if shard_event {
+            if *metadata.level() == Level::DEBUG && fields.message.contains("shard read cancelled")
+            {
+                self.0.cancelled.fetch_add(1, Ordering::Relaxed);
+            }
+            if *metadata.level() == Level::WARN
+                && (fields.message.contains("reply dropped")
+                    || fields.message.contains("cancelled"))
+            {
+                self.0.warnings.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[cfg(feature = "wal-crash-test-hooks")]
+        if worker_event {
+            let worker = &self.0.worker;
+            match fields.message.as_str() {
+                "recall worker key lookup" => worker.key_lookup(),
+                "recall worker cancellation signalled" => worker.signalled.notify_one(),
+                "recall worker finished" => {
+                    worker
+                        .cancelled
+                        .store(fields.cancelled == Some(true), Ordering::Relaxed);
+                    worker.finished.notify_one();
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -650,9 +724,35 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     )
     .expect("install shard cancellation event capture");
     let data_dir = tempfile::TempDir::new().expect("shard directory");
+    let shard_root = data_dir.path().join("0");
+    brain_storage::ensure_dirs(&shard_root).expect("create isolated shard directories");
+    let namespace = {
+        let db = brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
+            .expect("open isolated namespace registry");
+        let txn = db.write_txn().expect("begin namespace seed");
+        let namespace = brain_metadata::namespace::namespace_intern_or_get(&txn, "test", 0)
+            .expect("intern test namespace");
+        txn.commit().expect("commit namespace seed");
+        namespace
+    };
+    brain_storage::NamespaceCatalog::reconcile(
+        &shard_root,
+        &[(namespace.raw(), "test".to_owned())],
+    )
+    .expect("publish namespace storage address");
+    let keystore = brain_server::config::KeystoreConfig {
+        dir: Some(data_dir.path().join("keystore")),
+        replica_dir: Some(data_dir.path().join("destruction-log")),
+        signing_seed: None,
+    };
+    let sources = Arc::new(
+        shard::keys::open(&keystore, data_dir.path(), None)
+            .expect("open isolated keystore and destruction log"),
+    );
     let dispatcher = Arc::new(GatedDispatcher::default());
     let config = shard::ShardSpawnConfig::new(data_dir.path(), dispatcher.clone())
-        .with_fixture_key_sources()
+        .with_key_sources(sources.clone())
+        .with_generation_custody(Some(sources))
         .with_fixture_extractor_drain_disabled();
     let (handle, joiner) = shard::spawn_shard(0, config).expect("start shard");
     let mut topology = empty_topology();
@@ -694,6 +794,25 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     )
     .await;
     cancellation_reply(&mut client, 0, Opcode::AuthOk).await;
+
+    send_request(
+        &mut client,
+        15,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    let frame = cancellation_reply(&mut client, 15, Opcode::SpaceCreateResp).await;
+    let ResponseBody::SpaceCreate(space) =
+        ResponseBody::decode(Opcode::SpaceCreateResp, &frame.payload)
+            .expect("decode space creation")
+    else {
+        panic!("expected space creation response");
+    };
+    assert!(space.created, "authenticated space was created");
 
     cancel_target(&mut client, 3, 1).await;
     assert_cancel_ack(&mut client, 3, 1).await;
@@ -741,7 +860,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     };
     assert!(write.lsn > 0);
 
-    send_gated_recall(&mut client, 7, RecallScopeWire::Space).await;
+    send_gated_recall(&mut client, 7).await;
     tokio::time::timeout(Duration::from_secs(5), dispatcher.read.entered.notified())
         .await
         .expect("read reached the embedder");
@@ -771,7 +890,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     .await;
     cancellation_reply(&mut client, 7, Opcode::MemoryInspectResp).await;
 
-    send_gated_recall(&mut client, 13, RecallScopeWire::Namespace).await;
+    send_gated_recall(&mut client, 13).await;
     tokio::time::timeout(Duration::from_secs(5), dispatcher.read.entered.notified())
         .await
         .expect("second read reached the shard embedder");
@@ -779,22 +898,74 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     tokio::time::timeout(Duration::from_secs(5), dispatcher.read.stopped.notified())
         .await
         .expect("disconnect dropped the pending shard read");
+    #[cfg(feature = "wal-crash-test-hooks")]
+    {
+        let mut client = TcpStream::connect(server.addr).await.expect("connect");
+        client.set_nodelay(true).expect("set TCP_NODELAY");
+        client
+            .write_all(&hello_frame("recall-worker-disconnect-test".into()).encode())
+            .await
+            .expect("send HELLO");
+        cancellation_reply(&mut client, 0, Opcode::Welcome).await;
+        send_request(
+            &mut client,
+            0,
+            RequestBody::Auth(AuthPayload {
+                method: AuthMethod::Token,
+                credentials: AuthCredentials::Token(key.secret_bytes.to_vec()),
+            }),
+        )
+        .await;
+        cancellation_reply(&mut client, 0, Opcode::AuthOk).await;
+
+        let worker = &events.worker;
+        let timeout = Duration::from_secs(5);
+        worker.armed.store(true, Ordering::Release);
+        send_gated_recall(&mut client, 1).await;
+        dispatcher.read.release.add_permits(1);
+        let entered = tokio::time::timeout(timeout, worker.entered.notified()).await;
+        drop(client);
+        let signalled = if entered.is_ok() {
+            Some(tokio::time::timeout(timeout, worker.signalled.notified()).await)
+        } else {
+            None
+        };
+        worker.release_key_lookup();
+        entered.expect("resident RECALL reached its first key lookup");
+        signalled
+            .expect("worker gate entered")
+            .expect("disconnect signalled resident cancellation while its key lookup was parked");
+        tokio::time::timeout(timeout, worker.finished.notified())
+            .await
+            .expect("resident RECALL worker finished");
+        assert!(worker.cancelled.load(Ordering::Relaxed));
+        assert_eq!(worker.key_entries.load(Ordering::Relaxed), 1);
+        assert!(!worker.gate_timed_out.load(Ordering::Relaxed));
+    }
     server.stop().await;
     let span = tracing::Span::current();
     tokio::task::spawn_blocking(move || span.in_scope(|| joiner.join()))
         .await
         .expect("join worker")
         .expect("join shard");
-    assert_eq!(events.cancelled.load(Ordering::Relaxed), 2);
+    let expected_cancellations = if cfg!(feature = "wal-crash-test-hooks") {
+        3
+    } else {
+        2
+    };
+    assert_eq!(
+        events.cancelled.load(Ordering::Relaxed),
+        expected_cancellations
+    );
     assert_eq!(events.warnings.load(Ordering::Relaxed), 0);
 }
 
-async fn send_gated_recall(client: &mut TcpStream, stream_id: u32, scope: RecallScopeWire) {
+async fn send_gated_recall(client: &mut TcpStream, stream_id: u32) {
     send_request(
         client,
         stream_id,
         RequestBody::Recall(RecallRequest {
-            scope,
+            scope: RecallScopeWire::Space,
             trace: false,
             cue_text: READ_CUE.into(),
             subject_name: String::new(),
@@ -850,6 +1021,11 @@ async fn cancellation_reply(client: &mut TcpStream, stream_id: u32, opcode: Opco
         .expect("reply within 5s")
         .expect("read reply");
     assert_eq!(frame.header.stream_id_u32(), stream_id);
+    if opcode != Opcode::Error && frame.header.opcode_u16() == Opcode::Error.as_u16() {
+        let error =
+            ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode unexpected error");
+        panic!("expected {opcode:?} on stream {stream_id}, received {error:?}");
+    }
     assert_eq!(frame.header.opcode_u16(), opcode.as_u16());
     frame
 }

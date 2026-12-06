@@ -36,6 +36,21 @@ Depends on `brain-embed` (cue embedding), `brain-index` (ANN), `brain-metadata`
 query-router heuristics and `rustfft` for VSA. It is the engine `brain-ops`
 drives for every read and write operation.
 
+## Exact-space RECALL
+
+`query::PhysicalPlan::lower_exact_recall` binds the physical plan to one
+authorized resident generation. An empty plan reads no retrieval lane.
+A pipeline is Hydrate over Limit over either single-lane RRF or binary
+RRF. Its access lanes are generation postings and a bounded exact vector
+scan, each with an optional row filter. Both ranking shapes use RRF k=30.
+(`src/query/lower.rs:58–181`, `src/retrieval/fusion/logic.rs:25`)
+
+The executor validates the plan before opening its snapshot. It refuses
+requests that exceed a work ceiling without returning partial hits.
+See the [resident RECALL contract](../../spec/05_operations/03_read_pipeline.md#exact-space-resident-recall)
+for limits and terminal error codes.
+(`src/executor/resident_exact_recall.rs:337–363`)
+
 ## Spec
 
 - [`../../spec/13_retrievers/05_retrieval_query.md`](../../spec/13_retrievers/05_retrieval_query.md)

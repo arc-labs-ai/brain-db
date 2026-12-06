@@ -118,13 +118,6 @@ impl OperatorMetrics {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub enum OperatorOutcome<T, E = QueryBudgetError, R = QueryBudgetError> {
-    Complete(T),
-    Refused(R),
-    Failed(E),
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Estimate {
     Exact(u64),

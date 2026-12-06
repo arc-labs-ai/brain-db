@@ -1,0 +1,5 @@
+pub const SCAN_ROWS: u64 = 4096;
+pub const LEXICAL_CANDIDATES: u64 = 65_536;
+pub const CANDIDATES: u64 = SCAN_ROWS + LEXICAL_CANDIDATES;
+pub const TEXT_BYTES: u64 = 8 * 1024 * 1024;
+pub const RETURNED_EDGES: u64 = 4096;

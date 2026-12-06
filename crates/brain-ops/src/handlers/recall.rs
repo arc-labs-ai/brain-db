@@ -323,6 +323,13 @@ pub struct ResidentRecall {
     embed_ms: f64,
 }
 
+fn lower_resident_recall(
+    bound: &BoundQuery,
+    logical: &LogicalPlan,
+) -> Result<brain_planner::query::ExactRecallPlan, OpError> {
+    PhysicalPlan::lower_exact_recall(bound, logical).map_err(OpError::RecallLowering)
+}
+
 fn resident_recall_execution_error(
     scope: brain_storage::SpaceIdentity,
     error: QueryExecutionError,
@@ -386,8 +393,7 @@ impl ResidentRecall {
         )?;
         let req = self.request;
         let limit = bound.limit();
-        let plan = PhysicalPlan::lower_exact_recall(&bound, &logical)
-            .map_err(|error| OpError::Internal(error.to_string()))?;
+        let plan = lower_resident_recall(&bound, &logical)?;
         let deadline = QueryDeadline::new(bound.deadline(), cancel);
         let inputs = ExactRecallInputs::new(
             &req.cue_text,
@@ -3199,6 +3205,45 @@ mod tests {
     use brain_planner::retrieval::router::Retriever;
 
     #[test]
+    fn resident_recall_lowering_keeps_typed_cause() {
+        use crate::error::ErrorCode;
+        use brain_planner::query::ExactRecallLoweringError;
+        use std::error::Error as _;
+
+        let identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::allocate(),
+            brain_core::SpaceId(uuid::Uuid::from_u128(1)),
+            uuid::Uuid::from_u128(2),
+        )
+        .expect("valid test identity");
+        let mut req = req_with_max(0);
+        refuse_unsupported_resident_recall(&mut req).expect("supported recall");
+        let (bound, _) = bind_resident_recall(
+            &req,
+            None,
+            identity,
+            Instant::now() + RESIDENT_RECALL_DEADLINE,
+        )
+        .expect("valid recall plan");
+        let bare_lane = LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 1).unwrap());
+
+        let error = lower_resident_recall(&bound, &bare_lane).expect_err("bare lane must refuse");
+        assert!(matches!(
+            &error,
+            OpError::RecallLowering(ExactRecallLoweringError::InvalidShape)
+        ));
+        assert_eq!(error.error_code(), ErrorCode::InternalError);
+        assert_eq!(
+            error.to_string(),
+            format!("internal error: {}", ExactRecallLoweringError::InvalidShape)
+        );
+        assert_eq!(
+            error.source().unwrap().downcast_ref(),
+            Some(&ExactRecallLoweringError::InvalidShape)
+        );
+    }
+
+    #[test]
     fn resident_recall_execution_errors_keep_their_codes() {
         use crate::error::ErrorCode;
         use brain_planner::executor::QueryInterrupted;
@@ -3255,6 +3300,24 @@ mod tests {
                 "quota exceeded: space search exceeds its candidates budget of 17",
             ),
             (
+                ResidentSpaceRecordsError::SearchBudget {
+                    resource: "postings lookup step",
+                    limit: 262_144,
+                }
+                .into(),
+                ErrorCode::QuotaExceeded,
+                "quota exceeded: space search exceeds its postings lookup step budget of 262144",
+            ),
+            (
+                ResidentSpaceRecordsError::SearchBudget {
+                    resource: "edge index entry",
+                    limit: 16_384,
+                }
+                .into(),
+                ErrorCode::QuotaExceeded,
+                "quota exceeded: space search exceeds its edge index entry budget of 16384",
+            ),
+            (
                 ResidentSpaceRecordsError::MemoryTable(redb::TableError::TableDoesNotExist(
                     "memories".into(),
                 ))
@@ -3295,6 +3358,10 @@ mod tests {
                     ));
                 }
                 OpError::RecallQuota(cause) | OpError::RecallRecords(cause) => {
+                    assert_eq!(
+                        matches!(&error, OpError::RecallQuota(_)),
+                        code == ErrorCode::QuotaExceeded
+                    );
                     assert!(std::ptr::eq(
                         error.source().unwrap().downcast_ref().unwrap(),
                         cause
@@ -4298,8 +4365,7 @@ mod tests {
         assert_eq!(bound.limit().get(), DEFAULT_RECALL_RESULTS as usize);
         assert_eq!(bound.deadline(), deadline);
         assert!(bound.has_cue());
-        brain_planner::query::PhysicalPlan::lower_exact_recall(&bound, &plan)
-            .expect("ranked plan lowers to exact recall");
+        lower_resident_recall(&bound, &plan).expect("ranked plan lowers to exact recall");
 
         req.cue_text.clear();
         req.age_bound_unix_nanos = Some(1);
