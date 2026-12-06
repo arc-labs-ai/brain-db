@@ -2,6 +2,7 @@
 // These fixtures retain concrete create errors to assert exact refusal variants.
 #![allow(clippy::result_large_err)]
 
+use std::cell::Cell;
 use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,16 +17,18 @@ use brain_core::{
 use brain_crypto::{
     generate_kek, GenerationKeystore, KeyRing, Keystore, KeystoreError, LogSigner, MemoryReplica,
 };
+use brain_index::RankedItemId;
 use brain_metadata::{
     select_active_space,
     tables::memory::{flags as memory_flags, MemoryMetadata, MEMORIES_TABLE},
     tables::slot_version::{retire_slot, SlotVersionError, SLOT_VERSIONS_TABLE},
     tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE},
     ActiveSpaceProvision, ActiveSpaceSelectionError, GenerationKeyError, GenerationKeyScope,
-    GenerationKeySnapshot, GenerationKeyState, GenerationRootKeys, MemoryPayloadError, MetadataDb,
-    PublishedSpaceRecords, RecordsEvidence, ReservePlacement, SelectedActiveSpace, SpacePlacement,
-    SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
-    SpaceRegistrationError, StagedGeneration, StagedSpaceRegistration, SubjectDataKeys, SubjectId,
+    GenerationKeySnapshot, GenerationKeyState, GenerationRootKeys, InMemoryEntityKeys,
+    MemoryPayloadError, MetadataDb, PublishedSpaceRecords, RecordsEvidence, ReservePlacement,
+    SelectedActiveSpace, SpacePlacement, SpacePlacements, SpaceProvisionOutcome,
+    SpacePublicationContinuation, SpaceRecordsError, SpaceRegistrationError, StagedGeneration,
+    StagedSpaceRegistration, SubjectDataKeys, SubjectId,
 };
 use brain_ops::clock::TxnClock;
 use brain_ops::forget::handle_forget;
@@ -33,14 +36,19 @@ use brain_ops::test_support::{keyed_ops_context_for_tests, run_in_glommio};
 use brain_ops::txn::TxnAuthority;
 use brain_ops::{OpError, TxnId, TxnStore};
 use brain_planner::executor::{
-    ExecutionContext, FailedSpaceOpenCleanup, QueryDeadline, QueryExecutionError,
-    ResidentMemoryLifecycle, ResidentSpaceAdmission, ResidentSpaceClose, ResidentSpaceDirectory,
-    ResidentSpaceDirectoryError, ResidentSpaceRecords, ResidentSpaceRecordsError,
-    SpaceStoreAdmission, SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError,
-    SpaceStoreCapacity, SpaceStoreCharge, SpaceStoreOpenAttempt, SpaceStoreResource,
-    SpaceUsePermitError,
+    ExactRecallInputs, ExactRecallOutput, ExecutionContext, FailedSpaceOpenCleanup, QueryDeadline,
+    QueryExecutionError, QueryInterrupted, ResidentMemoryLifecycle, ResidentSpaceAdmission,
+    ResidentSpaceClose, ResidentSpaceDirectory, ResidentSpaceDirectoryError, ResidentSpaceRecords,
+    ResidentSpaceRecordsError, ResidentSpaceUse, SpaceMemoryQuery, SpaceStoreAdmission,
+    SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError, SpaceStoreCapacity,
+    SpaceStoreCharge, SpaceStoreOpenAttempt, SpaceStoreResource, SpaceUsePermitError,
 };
-use brain_planner::query::{OperatorBudget, QueryBudget, QueryScope};
+use brain_planner::query::{
+    AccessStrategy, AnnTopK, BoundQuery, Estimate, ExactRecallPlan, Filter, Fuse, Hydrate,
+    LexicalTopK, Limit, LogicalPlan, OperatorBudget, PhysicalPlan, QueryBudget, QueryBudgetError,
+    QueryScope, RowPredicateSummary, UnaryOperator,
+};
+use brain_planner::retrieval::router::Retriever;
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
 use brain_protocol::{SpaceCreateRequest, SpaceCreateResponse};
 use brain_server::{
@@ -989,6 +997,800 @@ fn put_generation_content(
     txn.commit().unwrap();
     drop(db);
     drop(pin);
+}
+
+type RecallVector = [f32; brain_core::VECTOR_DIM];
+type RecallContribution = (Retriever, u32, f32);
+
+#[derive(Clone, Copy)]
+struct RecallFixtureQuery<'a> {
+    cue: &'a str,
+    vector: Option<([u8; 16], &'a RecallVector)>,
+    limit: usize,
+    threshold: f32,
+    include_edges: bool,
+    predicate: RowPredicateSummary,
+}
+
+impl<'a> RecallFixtureQuery<'a> {
+    fn lexical(cue: &'a str) -> Self {
+        Self {
+            cue,
+            vector: None,
+            limit: 4,
+            threshold: 0.0,
+            include_edges: false,
+            predicate: RowPredicateSummary::Unfiltered,
+        }
+    }
+
+    fn bound(self, identity: SpaceIdentity) -> BoundQuery {
+        BoundQuery::new(
+            QueryScope::from_authorized(identity),
+            (!self.cue.is_empty()).then_some(self.cue),
+            self.vector.map(|(_, vector)| vector.len()),
+            self.predicate,
+            self.limit,
+            recall_fixture_deadline(),
+        )
+        .unwrap()
+    }
+
+    fn plan(self, identity: SpaceIdentity) -> ExactRecallPlan {
+        let bound = self.bound(identity);
+        let mut lanes = Vec::new();
+        if !self.cue.is_empty() {
+            lanes.push(LogicalPlan::LexicalTopK(
+                LexicalTopK::new(&bound, self.limit).unwrap(),
+            ));
+        }
+        if let Some((_, vector)) = self.vector {
+            lanes.push(LogicalPlan::AnnTopK(
+                AnnTopK::new(&bound, vector.len(), self.limit).unwrap(),
+            ));
+        }
+        let ranked = match lanes.len() {
+            0 => return ExactRecallPlan::Empty(bound.scope()),
+            1 => lanes.pop().unwrap(),
+            _ => LogicalPlan::Fuse(Fuse::new(lanes).unwrap()),
+        };
+        let filtered = LogicalPlan::Filter(Filter::new(ranked, self.predicate).unwrap());
+        let limited = LogicalPlan::Limit(Limit::new(filtered, self.limit).unwrap());
+        let hydrated = LogicalPlan::Hydrate(Hydrate::new(limited, self.include_edges).unwrap());
+        PhysicalPlan::lower_exact_recall(&bound, &hydrated.rewrite(NonZeroUsize::MIN)).unwrap()
+    }
+
+    fn inputs(self) -> ExactRecallInputs<'a> {
+        ExactRecallInputs::new(self.cue, self.vector, self.threshold)
+    }
+
+    fn legacy(self) -> SpaceMemoryQuery<'a> {
+        SpaceMemoryQuery::new(
+            self.cue,
+            self.vector,
+            NonZeroUsize::new(self.limit).unwrap(),
+            self.threshold,
+            self.include_edges,
+        )
+    }
+
+    fn execute(
+        self,
+        operation: &ResidentSpaceUse,
+        plan: &ExactRecallPlan,
+        accepts: impl Fn(&MemoryMetadata) -> bool,
+        keys: impl FnMut(Option<SubjectId>) -> Result<InMemoryEntityKeys, GenerationKeyError>,
+    ) -> Result<ExactRecallOutput, QueryExecutionError> {
+        operation.execute_exact_recall(
+            plan,
+            QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+            self.inputs(),
+            accepts,
+            keys,
+            true,
+        )
+    }
+}
+
+fn recall_fixture_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
+fn recall_id(slot: u64) -> MemoryId {
+    MemoryId::pack(LOCAL_NAMESPACE, slot, 1)
+}
+
+fn recall_unit_vector() -> RecallVector {
+    let mut vector = [0.0; brain_core::VECTOR_DIM];
+    vector[0] = 1.0;
+    vector
+}
+
+fn recall_keys(_: Option<SubjectId>) -> Result<InMemoryEntityKeys, GenerationKeyError> {
+    Ok(InMemoryEntityKeys::new([8; 32]))
+}
+
+fn recall_contributions(
+    rank: &brain_planner::retrieval::fusion::FusedItem,
+) -> Vec<RecallContribution> {
+    rank.contributing
+        .iter()
+        .map(|entry| (entry.retriever, entry.rank, entry.raw_score))
+        .collect()
+}
+
+fn seed_recall_edges(
+    fixture: &Fixture,
+    published: &Published,
+    from: MemoryId,
+    peers: impl IntoIterator<Item = MemoryId>,
+) {
+    use brain_metadata::tables::edge::{
+        client_edge_data, link, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE,
+    };
+
+    let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    {
+        let mut edges = txn.open_table(EDGES_TABLE).unwrap();
+        let mut reverse = txn.open_table(EDGES_REVERSE_TABLE).unwrap();
+        for peer in peers {
+            link(
+                &mut edges,
+                &mut reverse,
+                NodeRef::Memory(from),
+                EdgeKindRef::Builtin(EdgeKind::References),
+                NodeRef::Memory(peer),
+                zero_disambiguator(),
+                &client_edge_data(0.5, 0, 1020),
+            )
+            .unwrap();
+        }
+    }
+    txn.commit().unwrap();
+}
+
+#[test]
+fn exact_recall_matches_resident_search() {
+    use Retriever::{Lexical, Semantic};
+
+    let fixture = Fixture::new();
+    let vector = recall_unit_vector();
+    let mut weak = vector;
+    weak[1] = 1.0;
+    let opposite = vector.map(|value| -value);
+    let [first, common, semantic_only, filtered, dead, wrong_model, low] =
+        [1, 2, 3, 4, 5, 6, 7].map(recall_id);
+    let subject = SubjectId::from_bytes([9; 16]);
+    for (number, common_text, common_vector) in [
+        (2, "orchard primary", vector),
+        (4, "orchard sibling", opposite),
+    ] {
+        let published = fixture.publish(number);
+        let identity = published.paths.identity();
+        let mut keys = InMemoryEntityKeys::new([number; 32]);
+        keys.admit_subject(subject, [9; 32]);
+        for (id, text, embedding) in [
+            (first, Some("orchard first"), None),
+            (common, Some(common_text), Some(common_vector)),
+            (semantic_only, Some("ocean"), Some(vector)),
+            (low, Some("meadow"), Some(weak)),
+        ] {
+            put_generation_content(&fixture, &published, &keys, id, None, text, embedding);
+        }
+        put_generation_content(
+            &fixture,
+            &published,
+            &keys,
+            filtered,
+            Some(subject),
+            None,
+            Some(vector),
+        );
+        put_generation_content(&fixture, &published, &keys, dead, None, None, Some(vector));
+        put_generation_content(
+            &fixture,
+            &published,
+            &keys,
+            wrong_model,
+            None,
+            None,
+            Some(vector),
+        );
+        let mut dead_row = resident_memory_row(&published, dead, 20);
+        dead_row.text_size = 0;
+        dead_row.set_flag(memory_flags::ACTIVE, false);
+        dead_row.tombstoned_at_unix_nanos = Some(2000);
+        let mut other_model_row = resident_memory_row(&published, wrong_model, 21);
+        other_model_row.text_size = 0;
+        other_model_row.subject_bytes = Some(subject.to_bytes());
+        populate_resident_memories(
+            &fixture,
+            &published,
+            &[(dead, dead_row), (wrong_model, other_model_row)],
+        );
+        seed_recall_edges(&fixture, &published, common, [semantic_only]);
+
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(identity).unwrap();
+        let accepts = |row: &MemoryMetadata| row.memory_id() != filtered;
+        let keys = |owner| {
+            assert_eq!(owner, None, "excluded rows must not acquire keys");
+            Ok(InMemoryEntityKeys::new([number; 32]))
+        };
+        let lexical = RecallFixtureQuery::lexical("orchard");
+        let semantic = RecallFixtureQuery {
+            vector: Some(([20; 16], &vector)),
+            threshold: 0.9,
+            predicate: RowPredicateSummary::Filtered,
+            ..RecallFixtureQuery::lexical("")
+        };
+        let mixed = RecallFixtureQuery {
+            cue: "orchard",
+            limit: 1,
+            include_edges: true,
+            ..semantic
+        };
+        let lexical_hits = vec![
+            (first, "orchard first", vec![(Lexical, 1, 1.0)]),
+            (common, common_text, vec![(Lexical, 2, 1.0)]),
+        ];
+        let (semantic_hits, mixed_hits) = if number == 2 {
+            (
+                vec![
+                    (common, common_text, vec![(Semantic, 1, 1.0)]),
+                    (semantic_only, "ocean", vec![(Semantic, 2, 1.0)]),
+                ],
+                vec![(
+                    common,
+                    common_text,
+                    vec![(Semantic, 1, 1.0), (Lexical, 2, 1.0)],
+                )],
+            )
+        } else {
+            (
+                vec![(semantic_only, "ocean", vec![(Semantic, 1, 1.0)])],
+                vec![(first, "orchard first", vec![(Lexical, 1, 1.0)])],
+            )
+        };
+        lexical
+            .execute(&operation, &lexical.plan(identity), accepts, keys)
+            .unwrap();
+        for (query, expected) in [
+            (lexical, lexical_hits),
+            (semantic, semantic_hits),
+            (mixed, mixed_hits),
+            (RecallFixtureQuery::lexical("!!!"), vec![]),
+            (RecallFixtureQuery::lexical(""), vec![]),
+        ] {
+            let plan = query.plan(identity);
+            let keys = |owner| {
+                assert!(
+                    !matches!(query.cue, "" | "!!!") || query.vector.is_some(),
+                    "empty recall must not acquire keys",
+                );
+                keys(owner)
+            };
+            let old = operation
+                .search_memories(query.legacy(), accepts, keys)
+                .unwrap();
+            let (hits, metrics) = query
+                .execute(&operation, &plan, accepts, keys)
+                .unwrap()
+                .into_parts();
+            assert_eq!(old.len(), hits.len());
+            assert_eq!(hits.len(), expected.len());
+            for ((old, hit), (id, expected_text, expected_contributions)) in
+                old.into_iter().zip(hits).zip(expected)
+            {
+                let (row, text, rank, edges) = hit.into_parts();
+                let (old_row, old_text, old_rank, old_edges) = old.into_parts();
+                assert_eq!(row, old_row);
+                assert_eq!(text, old_text);
+                assert_eq!(rank.id, old_rank.id);
+                assert_eq!(rank.fused_score, old_rank.fused_score);
+                assert_eq!(rank.rerank_score, old_rank.rerank_score);
+                assert_eq!(recall_contributions(&rank), recall_contributions(&old_rank));
+                assert_eq!(
+                    edges.as_ref().map(|page| (page.total, &page.rows)),
+                    old_edges.as_ref().map(|page| (page.total, &page.rows)),
+                );
+                assert_eq!(row.memory_id(), id);
+                assert_eq!(row.space_id(), identity.space());
+                assert_eq!(text, expected_text);
+                assert_eq!(rank.id, RankedItemId::Memory(id));
+                assert_eq!(rank.rerank_score, None);
+                let expected_score: f64 = expected_contributions
+                    .iter()
+                    .map(|&(_, rank, _)| 1.0 / (30.0 + f64::from(rank)))
+                    .sum();
+                assert_eq!(rank.fused_score, expected_score);
+                assert_eq!(recall_contributions(&rank), expected_contributions);
+                match edges {
+                    Some(page) if id == common => {
+                        assert!(query.include_edges);
+                        assert_eq!(page.total, 1);
+                        assert_eq!(
+                            page.rows,
+                            vec![(
+                                EdgeKind::References,
+                                semantic_only,
+                                brain_metadata::tables::edge::client_edge_data(0.5, 0, 1020)
+                            )]
+                        );
+                    }
+                    Some(page) => {
+                        assert!(query.include_edges);
+                        assert_eq!(page.total, 0);
+                        assert!(page.rows.is_empty());
+                    }
+                    None => assert!(!query.include_edges),
+                }
+            }
+            if query.include_edges {
+                let explain = plan.pipeline().unwrap().explain();
+                for expected in [
+                    "Hydrate include_edges=true budget(rows=1, candidates=1, bytes=8388608, fanout=4096)",
+                    "Limit limit=1",
+                    "Access strategy=GenerationPostings budget(rows=18446744073709551615, candidates=65536",
+                    "Access strategy=ExactVectorScan row_cap=4096",
+                ] {
+                    assert!(explain.contains(expected), "{explain}");
+                }
+                assert!(explain.contains(&format!("generation={}", identity.generation())));
+                let metrics = metrics.unwrap();
+                let lane = metrics.semantic().unwrap();
+                assert_eq!(lane.rows_visited(), 7);
+                assert_eq!(lane.dead_rows(), 1);
+                assert_eq!(lane.frame_opens(), 3);
+                assert_eq!(lane.predicate_rejections(), 1);
+                assert_eq!(
+                    lane.confidence_rejections(),
+                    if number == 2 { 1 } else { 2 }
+                );
+                assert_eq!(metrics.dropped_by_limit().len(), 2);
+            }
+        }
+    }
+}
+
+fn seed_recall_documents(
+    fixture: &Fixture,
+    published: &Published,
+    slots: std::ops::RangeInclusive<u64>,
+    text: &str,
+) {
+    let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    let scope = brain_metadata::RowScope::new(
+        NamespaceId::from(LOCAL_NAMESPACE),
+        published.paths.identity().space(),
+    );
+    let keys = recall_keys(None).unwrap();
+    {
+        let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+        for slot in slots {
+            let id = recall_id(slot);
+            let mut row = resident_memory_row(published, id, 20);
+            row.text_size = text.len().try_into().unwrap();
+            memories.insert(id.to_be_bytes(), &row).unwrap();
+            if !text.is_empty() {
+                let keying = MemoryKeying::of_row(scope, &row).unwrap();
+                put_text_keyed(&txn, Some(&keys), &keying, id, text.as_bytes()).unwrap();
+            }
+        }
+    }
+    txn.commit().unwrap();
+}
+
+fn assert_recall_refusal(
+    operation: &ResidentSpaceUse,
+    identity: SpaceIdentity,
+    query: RecallFixtureQuery<'_>,
+    keys: impl FnMut(Option<SubjectId>) -> Result<InMemoryEntityKeys, GenerationKeyError> + Clone,
+    check: impl Fn(ResidentSpaceRecordsError),
+) {
+    let old = operation.search_memories(query.legacy(), |_| true, keys.clone());
+    let new = query.execute(operation, &query.plan(identity), |_| true, keys);
+    check(old.err().expect("legacy search returned results"));
+    match new {
+        Err(QueryExecutionError::Records(error)) => check(error),
+        Err(error) => panic!("expected records refusal, got {error:?}"),
+        Ok(_) => panic!("physical search returned results"),
+    }
+}
+
+#[test]
+fn exact_recall_refuses_missing_key_and_foreign_edge_peer() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let sibling = fixture.publish(4);
+    let identity = published.paths.identity();
+    let anchor = recall_id(1);
+    let peer = recall_id(2);
+    let vector = recall_unit_vector();
+    put_generation_content(
+        &fixture,
+        &published,
+        &recall_keys(None).unwrap(),
+        anchor,
+        None,
+        Some("orchard"),
+        Some(vector),
+    );
+    seed_recall_documents(&fixture, &sibling, 2..=2, "sibling peer");
+    seed_recall_edges(&fixture, &published, anchor, [peer]);
+    let bystander = fixture.open(&sibling);
+    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    assert_eq!(
+        sibling_use.memory_get(peer).unwrap().unwrap().space_id(),
+        sibling.paths.identity().space()
+    );
+
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let query = RecallFixtureQuery {
+        include_edges: true,
+        ..RecallFixtureQuery::lexical("orchard")
+    };
+    let semantic = RecallFixtureQuery {
+        vector: Some(([20; 16], &vector)),
+        ..RecallFixtureQuery::lexical("")
+    };
+    let missing_keys = |_| {
+        let mut keys = recall_keys(None)?;
+        keys.destroy_space();
+        Ok(keys)
+    };
+    assert_recall_refusal(&operation, identity, semantic, missing_keys, |error| {
+        assert!(
+            matches!(
+                error,
+                ResidentSpaceRecordsError::Payload(MemoryPayloadError::NoSpaceKey)
+            ),
+            "{error:?}"
+        );
+    });
+    let owner_mismatch = |error| {
+        assert!(
+            matches!(error, ResidentSpaceRecordsError::MemoryOwnerMismatch),
+            "{error:?}"
+        );
+    };
+    assert_recall_refusal(&operation, identity, query, recall_keys, owner_mismatch);
+    drop(operation);
+    assert!(resident.begin_close().try_close().is_ok());
+
+    let foreign_row = sibling_use.memory_get(peer).unwrap().unwrap();
+    populate_resident_memories(&fixture, &published, &[(peer, foreign_row)]);
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    assert_recall_refusal(&operation, identity, semantic, recall_keys, owner_mismatch);
+}
+
+#[test]
+fn exact_recall_refuses_legacy_budget_overflows() {
+    const TEXT_CAP: u32 = 8 * 1024 * 1024;
+    let fixture = Fixture::new();
+    let vector = recall_unit_vector();
+    let semantic = RecallFixtureQuery {
+        vector: Some(([20; 16], &vector)),
+        ..RecallFixtureQuery::lexical("")
+    };
+    for rows in [4096, 4097] {
+        let published = fixture.publish(if rows == 4096 { 2 } else { 4 });
+        let identity = published.paths.identity();
+        let rows_to_seed: Vec<_> = (1..=rows)
+            .map(recall_id)
+            .map(|id| (id, resident_memory_row(&published, id, 21)))
+            .collect();
+        populate_resident_memories(&fixture, &published, &rows_to_seed);
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(identity).unwrap();
+        let no_keys = |_| panic!("row budget or model exclusion must precede key lookup");
+        if rows == 4096 {
+            assert!(operation
+                .search_memories(semantic.legacy(), |_| true, no_keys)
+                .unwrap()
+                .is_empty());
+            let (hits, metrics) = semantic
+                .execute(&operation, &semantic.plan(identity), |_| true, no_keys)
+                .unwrap()
+                .into_parts();
+            assert!(hits.is_empty());
+            assert_eq!(metrics.unwrap().semantic().unwrap().rows_visited(), 4096);
+        } else {
+            assert_recall_refusal(&operation, identity, semantic, no_keys, |error| {
+                assert_recall_budget(error, "row", 4096);
+            });
+        }
+    }
+
+    let published = fixture.publish(6);
+    let identity = published.paths.identity();
+    let anchor = recall_id(1);
+    put_generation_content(
+        &fixture,
+        &published,
+        &recall_keys(None).unwrap(),
+        anchor,
+        None,
+        None,
+        Some(vector),
+    );
+    let mut oversized = resident_memory_row(&published, anchor, 20);
+    oversized.text_size = TEXT_CAP + 1;
+    populate_resident_memories(&fixture, &published, &[(anchor, oversized)]);
+    {
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(identity).unwrap();
+        assert_recall_refusal(
+            &operation,
+            identity,
+            RecallFixtureQuery::lexical("orchard"),
+            |_| panic!("document size must be checked before the key lookup"),
+            |error| assert_recall_budget(error, "text byte", u64::from(TEXT_CAP)),
+        );
+        let lookups = Cell::new(0);
+        assert_recall_refusal(
+            &operation,
+            identity,
+            semantic,
+            |owner| {
+                lookups.set(lookups.get() + 1);
+                recall_keys(owner)
+            },
+            |error| assert_recall_budget(error, "response text byte", u64::from(TEXT_CAP)),
+        );
+        assert_eq!(lookups.get(), 2);
+    }
+
+    let published = fixture.publish(8);
+    let identity = published.paths.identity();
+    seed_recall_documents(&fixture, &published, 1..=1, "orchard");
+    // Edge quota must refuse before checking the missing peers.
+    seed_recall_edges(&fixture, &published, anchor, (2..=4098).map(recall_id));
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let edges = RecallFixtureQuery {
+        include_edges: true,
+        ..RecallFixtureQuery::lexical("orchard")
+    };
+    assert_recall_refusal(&operation, identity, edges, recall_keys, |error| {
+        assert_recall_budget(error, "response edge", 4096);
+    });
+
+    let published = fixture.publish(10);
+    let identity = published.paths.identity();
+    seed_recall_documents(&fixture, &published, 1..=65_537, "orchard");
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let calls = Cell::new(0);
+    assert_recall_refusal(
+        &operation,
+        identity,
+        RecallFixtureQuery::lexical("orchard"),
+        |owner| {
+            calls.set(calls.get() + 1);
+            recall_keys(owner)
+        },
+        |error| assert_recall_budget(error, "lexical candidate", 65_536),
+    );
+    assert_eq!(calls.get(), 1, "only the cold rebuild acquires a key");
+}
+
+fn assert_recall_budget(error: ResidentSpaceRecordsError, resource: &str, limit: u64) {
+    assert!(
+        matches!(error, ResidentSpaceRecordsError::SearchBudget {
+        resource: actual, limit: actual_limit,
+    } if actual == resource && actual_limit == limit),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn exact_recall_interrupts_without_partial_results() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    seed_recall_documents(&fixture, &published, 1..=129, "orchard");
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let query = RecallFixtureQuery::lexical("orchard");
+    let plan = query.plan(identity);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let no_keys = |_| -> Result<InMemoryEntityKeys, _> {
+        panic!("preflight refusal must precede key access");
+    };
+    let execute_preflight = |plan: &ExactRecallPlan, deadline| {
+        operation.execute_exact_recall(plan, deadline, query.inputs(), |_| true, no_keys, true)
+    };
+    let future = || QueryDeadline::new(recall_fixture_deadline(), Arc::clone(&cancelled));
+    assert!(matches!(
+        execute_preflight(
+            &plan,
+            QueryDeadline::new(Instant::now(), Arc::clone(&cancelled))
+        ),
+        Err(QueryExecutionError::Interrupted(QueryInterrupted::Deadline))
+    ));
+
+    let foreign = SpaceIdentity::new(
+        identity.namespace(),
+        identity.space(),
+        Uuid::from_bytes([51; 16]),
+    )
+    .unwrap();
+    assert!(matches!(
+        execute_preflight(&query.plan(foreign), future()),
+        Err(QueryExecutionError::ScopeMismatch)
+    ));
+
+    assert!(matches!(
+        operation.execute_exact_recall(
+            &ExactRecallPlan::Empty(QueryScope::from_authorized(foreign)),
+            future(),
+            RecallFixtureQuery::lexical("").inputs(),
+            |_| true,
+            no_keys,
+            true,
+        ),
+        Err(QueryExecutionError::ScopeMismatch)
+    ));
+
+    let bound = query.bound(identity);
+    let leaf = || {
+        PhysicalPlan::leaf(
+            &bound,
+            bound.scope(),
+            AccessStrategy::GenerationPostings,
+            OperatorBudget::new(u64::MAX, 65_536, 0, 0),
+            Estimate::Unknown,
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        execute_preflight(&ExactRecallPlan::Pipeline(leaf()), future()),
+        Err(QueryExecutionError::InvalidRecallPlan)
+    ));
+    let limited = PhysicalPlan::unary(
+        leaf(),
+        UnaryOperator::Limit(bound.limit()),
+        OperatorBudget::new(0, 4, 0, 0),
+        Estimate::Unknown,
+    );
+    let oversized = ExactRecallPlan::Pipeline(PhysicalPlan::unary(
+        limited,
+        UnaryOperator::Hydrate {
+            include_edges: false,
+        },
+        OperatorBudget::new(4, 4, 8 * 1024 * 1024 + 1, 0),
+        Estimate::Unknown,
+    ));
+    assert!(matches!(
+        execute_preflight(&oversized, future()),
+        Err(QueryExecutionError::Budget(
+            QueryBudgetError::CeilingExceeded
+        ))
+    ));
+
+    let calls = Cell::new(0);
+    let result = thread::scope(|scope| {
+        let (started, ready) = std::sync::mpsc::channel();
+        let (stopped, acknowledged) = std::sync::mpsc::channel();
+        let token = Arc::clone(&cancelled);
+        scope.spawn(move || {
+            if ready.recv().is_ok() {
+                token.store(true, Ordering::Relaxed);
+                stopped.send(()).unwrap();
+            }
+        });
+        let calls = &calls;
+        operation.execute_exact_recall(
+            &plan,
+            future(),
+            query.inputs(),
+            |_| true,
+            move |owner| {
+                calls.set(calls.get() + 1);
+                started.send(()).unwrap();
+                acknowledged.recv().unwrap();
+                recall_keys(owner)
+            },
+            true,
+        )
+    });
+    assert_eq!(calls.get(), 1);
+    assert!(matches!(
+        result,
+        Err(QueryExecutionError::Interrupted(
+            QueryInterrupted::Cancelled
+        ))
+    ));
+    drop(operation);
+
+    let operation = resident.try_acquire(identity).unwrap();
+    let (hits, metrics) = query
+        .execute(&operation, &plan, |_| true, recall_keys)
+        .unwrap()
+        .into_parts();
+    let ids: Vec<_> = hits
+        .into_iter()
+        .map(|hit| hit.into_parts().0.memory_id())
+        .collect();
+    assert_eq!(ids, (1..=4).map(recall_id).collect::<Vec<_>>());
+    assert_eq!(metrics.unwrap().lexical().unwrap().rows_visited(), 129);
+
+    cancelled.store(false, Ordering::Relaxed);
+    let calls = Cell::new(0);
+    let result = operation.execute_exact_recall(
+        &plan,
+        future(),
+        query.inputs(),
+        |_| true,
+        |owner| {
+            calls.set(calls.get() + 1);
+            cancelled.store(true, Ordering::Relaxed);
+            recall_keys(owner)
+        },
+        true,
+    );
+    assert_eq!(calls.get(), 1);
+    assert!(matches!(
+        result,
+        Err(QueryExecutionError::Interrupted(
+            QueryInterrupted::Cancelled
+        ))
+    ));
+    drop(operation);
+    assert!(resident.begin_close().try_close().is_ok());
+}
+
+#[test]
+fn exact_recall_warm_postings_work_is_independent_of_unrelated_rows() {
+    let fixture = Fixture::new();
+    let query = RecallFixtureQuery::lexical("orchard");
+    let mut counts = Vec::new();
+    for (number, rows) in [(2, 16), (4, 4097)] {
+        let published = fixture.publish(number);
+        let identity = published.paths.identity();
+        seed_recall_documents(&fixture, &published, 1..=2, "orchard");
+        seed_recall_documents(&fixture, &published, 3..=rows, "ocean");
+        let plan = query.plan(identity);
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(identity).unwrap();
+        let (_, metrics) = query
+            .execute(&operation, &plan, |_| true, recall_keys)
+            .unwrap()
+            .into_parts();
+        assert_eq!(metrics.unwrap().lexical().unwrap().rows_visited(), rows);
+        drop(operation);
+        assert!(resident.begin_close().try_close().is_ok());
+
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(identity).unwrap();
+        let calls = Cell::new(0);
+        let (hits, metrics) = query
+            .execute(
+                &operation,
+                &plan,
+                |_| true,
+                |owner| {
+                    calls.set(calls.get() + 1);
+                    recall_keys(owner)
+                },
+            )
+            .unwrap()
+            .into_parts();
+        let ids: Vec<_> = hits
+            .into_iter()
+            .map(|hit| hit.into_parts().0.memory_id())
+            .collect();
+        assert_eq!(ids, vec![recall_id(1), recall_id(2)]);
+        let metrics = metrics.unwrap();
+        let lane = metrics.lexical().unwrap();
+        counts.push((lane.posting_entries(), lane.rows_visited(), calls.get()));
+    }
+    assert_eq!(counts, vec![(2, 0, 1), (2, 0, 1)]);
 }
 
 #[test]
