@@ -2,9 +2,13 @@
 //! the unified writer; in-TXN ops buffer for later commit.
 
 use crate::clock::now_unix_nanos;
-use brain_core::MemoryId;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use brain_core::{EdgeKind, MemoryId};
 use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to};
 use brain_metadata::tables::memory::{flags, MEMORIES_TABLE};
+use brain_planner::executor::{ResidentMemoryLifecycle, ResidentSpaceUse};
 use brain_planner::{plan_forget_inner, ForgetOp, ForgetOutcome};
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
 use brain_protocol::envelope::response::ForgetResponse;
@@ -16,7 +20,7 @@ use crate::handlers::hype_vectors::delete_hype_vectors;
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::index::text_indexer::MemoryTextOp;
 use crate::state::idempotency::hash_forget_request;
-use crate::txn::{BufferedForget, TxnBuffer};
+use crate::txn::{BufferedForget, ForgetOverlayRevision, TxnBuffer};
 use crate::write::phase::TombstoneMode as PhaseTombstoneMode;
 use crate::write::{Phase, PhaseAck, TombstoneTarget, Write, WriteId};
 
@@ -25,7 +29,7 @@ pub async fn handle_forget(
     ctx: &OpsContext,
 ) -> Result<ForgetResponse, OpError> {
     if let Some(txn_id) = req.txn_id {
-        return handle_forget_in_txn(req, txn_id, ctx);
+        return handle_forget_in_txn(req, txn_id, ctx).await;
     }
 
     let memory_id_wire = req.memory_id;
@@ -169,6 +173,17 @@ fn metadata_read_failed(error: impl std::fmt::Display) -> OpError {
     ))
 }
 
+impl From<ResidentMemoryLifecycle> for ForgetLifecycle {
+    fn from(state: ResidentMemoryLifecycle) -> Self {
+        match state {
+            ResidentMemoryLifecycle::Missing => Self::Missing,
+            ResidentMemoryLifecycle::Active => Self::Active,
+            ResidentMemoryLifecycle::SoftForgotten => Self::SoftForgotten,
+            ResidentMemoryLifecycle::HardForgotten => Self::HardForgotten,
+        }
+    }
+}
+
 enum EdgeView<'a> {
     Committed,
     CommittedAndBuffer(&'a TxnBuffer),
@@ -244,6 +259,107 @@ fn count_live_edges(
     Ok(count)
 }
 
+type DirectedEdge = (MemoryId, EdgeKind, MemoryId);
+
+struct ForgetOverlay {
+    mode: Option<ForgetMode>,
+    tombstoned: HashSet<MemoryId>,
+    encoded: HashSet<MemoryId>,
+    linked: HashSet<DirectedEdge>,
+    unlinked: HashSet<DirectedEdge>,
+}
+
+impl ForgetOverlay {
+    fn capture(buffer: &TxnBuffer, id: MemoryId) -> Self {
+        Self {
+            mode: buffered_forget_mode(buffer, id),
+            tombstoned: buffer.tombstoned.clone(),
+            encoded: buffer
+                .encodes
+                .iter()
+                .map(|encode| encode.memory_id)
+                .collect(),
+            linked: buffer.linked_edges_at(id),
+            unlinked: buffer
+                .unlinked_edges
+                .iter()
+                .copied()
+                .filter(|(source, _, target)| *source == id || *target == id)
+                .collect(),
+        }
+    }
+
+    fn preview(
+        mut self,
+        reader: &ResidentSpaceUse,
+        id: MemoryId,
+        mode: ForgetMode,
+        checkpoint: impl FnMut() -> Result<(), OpError>,
+    ) -> Result<(ForgetOutcome, u32), OpError> {
+        reader.with_memory_snapshot(id, metadata_read_failed, |snapshot| {
+            let committed = ForgetLifecycle::from(snapshot.anchor_lifecycle());
+            let lifecycle = overlay_lifecycle(committed, self.mode, self.encoded.contains(&id));
+            let outcome = lifecycle.outcome(mode);
+            let mut count = 0u32;
+            if !matches!(lifecycle, ForgetLifecycle::Active) {
+                return Ok((outcome, count));
+            }
+            let peer_of = |source, target| if source == id { target } else { source };
+            snapshot.visit_live_incident_edges(
+                metadata_read_failed,
+                checkpoint,
+                |source, kind, target| {
+                    if !self.tombstoned.contains(&peer_of(source, target))
+                        && !self.unlinked.contains(&(source, kind, target))
+                    {
+                        self.linked.remove(&(source, kind, target));
+                        count = count.saturating_add(1);
+                    }
+                },
+            )?;
+            for (source, _, target) in self.linked {
+                let peer = peer_of(source, target);
+                if !self.tombstoned.contains(&peer)
+                    && (peer == id
+                        || self.encoded.contains(&peer)
+                        || matches!(
+                            snapshot.lifecycle(peer).map_err(metadata_read_failed)?,
+                            ResidentMemoryLifecycle::Active
+                        ))
+                {
+                    count = count.saturating_add(1);
+                }
+            }
+            Ok((outcome, count))
+        })
+    }
+}
+
+fn buffered_forget_mode(buffer: &TxnBuffer, id: MemoryId) -> Option<ForgetMode> {
+    buffer.tombstoned.contains(&id).then(|| {
+        buffer
+            .forgets
+            .iter()
+            .rfind(|forget| forget.memory_id == id)
+            .map_or(ForgetMode::Soft, |forget| forget.mode)
+    })
+}
+
+fn overlay_lifecycle(
+    committed: ForgetLifecycle,
+    buffered_mode: Option<ForgetMode>,
+    buffered_encode: bool,
+) -> ForgetLifecycle {
+    match (committed, buffered_mode, buffered_encode) {
+        (ForgetLifecycle::HardForgotten, _, _) | (_, Some(ForgetMode::Hard), _) => {
+            ForgetLifecycle::HardForgotten
+        }
+        (_, Some(ForgetMode::Soft), _) => ForgetLifecycle::SoftForgotten,
+        (ForgetLifecycle::Missing, None, true) => ForgetLifecycle::Active,
+        _ => committed,
+    }
+}
+
 fn lifecycle(
     rtxn: &redb::ReadTransaction,
     ctx: &OpsContext,
@@ -278,21 +394,28 @@ fn map_mode(mode: ForgetMode) -> PhaseTombstoneMode {
     }
 }
 
-fn handle_forget_in_txn(
+async fn handle_forget_in_txn(
     req: ForgetRequest,
     txn_id: [u8; 16],
     ctx: &OpsContext,
 ) -> Result<ForgetResponse, OpError> {
     plan_forget_inner(&req, &ctx.planner_ctx)?;
-    ctx.validate_transaction_active(txn_id)?;
-
     let memory_id = MemoryId::from(req.memory_id);
+    let space_id = ctx.executor.caller_space;
     let request_hash = hash_forget_request(&ForgetOp {
         request_id: brain_core::RequestId::from(req.request_id),
         memory_id,
         mode: req.mode,
-        space_id: ctx.executor.caller_space,
+        space_id,
     });
+    let forget = BufferedForget {
+        memory_id,
+        mode: req.mode,
+        request_id: req.request_id,
+        request_hash,
+        created_at_unix_nanos: now_unix_nanos(),
+        space_id,
+    };
 
     let cached = ctx.with_transaction_buffer(txn_id, |buf| {
         let cached = buf.replay_forget(req.request_id, request_hash)?;
@@ -305,39 +428,89 @@ fn handle_forget_in_txn(
         return Ok(response);
     }
 
+    match ctx.transaction_space_reader(txn_id)? {
+        Some(reader) => preview_scoped_forget(ctx, txn_id, reader, forget).await,
+        None => preview_legacy_forget(ctx, txn_id, forget),
+    }
+}
+
+enum ScopedForgetPreview {
+    Replay(ForgetResponse),
+    Scan(ForgetOverlayRevision, ForgetOverlay),
+}
+
+async fn preview_scoped_forget(
+    ctx: &OpsContext,
+    txn_id: [u8; 16],
+    reader: &ResidentSpaceUse,
+    mut forget: BufferedForget,
+) -> Result<ForgetResponse, OpError> {
+    let authority = ctx.transaction_authority().ok_or(OpError::TxnNotFound)?;
+    let store = &ctx.txn_store;
+    let deadline = store.scoped_preview_deadline(txn_id, authority)?;
+    loop {
+        let (revision, overlay) = match store.with_scoped_buffer(txn_id, authority, |buffer| {
+            store.check_preview_deadline(deadline)?;
+            if let Some(response) = buffer.replay_forget(forget.request_id, forget.request_hash)? {
+                return Ok(ScopedForgetPreview::Replay(response));
+            }
+            buffer.check_capacity_for_push()?;
+            Ok(ScopedForgetPreview::Scan(
+                buffer.forget_overlay_revision(),
+                ForgetOverlay::capture(buffer, forget.memory_id),
+            ))
+        })? {
+            ScopedForgetPreview::Replay(response) => return Ok(response),
+            ScopedForgetPreview::Scan(revision, overlay) => (revision, overlay),
+        };
+        let owner = reader.share_for_blocking();
+        let worker_store = Arc::clone(store);
+        let span = tracing::Span::current();
+        let preview = glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    let checkpoint = || worker_store.check_preview_deadline(deadline);
+                    checkpoint()?;
+                    overlay.preview(&owner, forget.memory_id, forget.mode, checkpoint)
+                })
+            })
+            .await;
+        if matches!(&preview, Err(OpError::TxnExpired)) {
+            return Err(OpError::TxnExpired);
+        }
+
+        if let Some(response) = store.with_scoped_buffer(txn_id, authority, |buffer| {
+            store.check_preview_deadline(deadline)?;
+            forget.created_at_unix_nanos = now_unix_nanos();
+            buffer.record_forget_if_current(&revision, forget, preview)
+        })? {
+            return Ok(response);
+        }
+    }
+}
+
+fn preview_legacy_forget(
+    ctx: &OpsContext,
+    txn_id: [u8; 16],
+    mut forget: BufferedForget,
+) -> Result<ForgetResponse, OpError> {
     let store = ctx.executor.tenant_store()?;
     let rtxn = store.read_txn().map_err(metadata_read_failed)?;
-    let committed = lifecycle(&rtxn, ctx, memory_id)?;
-
+    let committed = lifecycle(&rtxn, ctx, forget.memory_id)?;
     ctx.with_transaction_buffer(txn_id, |buf| {
-        if let Some(response) = buf.replay_forget(req.request_id, request_hash)? {
+        if let Some(response) = buf.replay_forget(forget.request_id, forget.request_hash)? {
             return Ok(response);
         }
         buf.check_capacity_for_push()?;
-        let lifecycle = if matches!(committed, ForgetLifecycle::HardForgotten) {
-            committed
-        } else if buf.tombstoned.contains(&memory_id) {
-            match buf
-                .forgets
+        let memory_id = forget.memory_id;
+        let lifecycle = overlay_lifecycle(
+            committed,
+            buffered_forget_mode(buf, memory_id),
+            buf.encodes
                 .iter()
-                .rfind(|forget| forget.memory_id == memory_id)
-            {
-                Some(forget) if matches!(forget.mode, ForgetMode::Hard) => {
-                    ForgetLifecycle::HardForgotten
-                }
-                _ => ForgetLifecycle::SoftForgotten,
-            }
-        } else if matches!(committed, ForgetLifecycle::Missing)
-            && buf
-                .encodes
-                .iter()
-                .any(|encode| encode.memory_id == memory_id)
-        {
-            ForgetLifecycle::Active
-        } else {
-            committed
-        };
-        let outcome = lifecycle.outcome(req.mode);
+                .any(|encode| encode.memory_id == memory_id),
+        );
+        let outcome = lifecycle.outcome(forget.mode);
         let edges_removed = if matches!(lifecycle, ForgetLifecycle::Active) {
             let view = if matches!(committed, ForgetLifecycle::Active) {
                 EdgeView::CommittedAndBuffer(buf)
@@ -348,17 +521,7 @@ fn handle_forget_in_txn(
         } else {
             0
         };
-        Ok(buf.record_forget(
-            BufferedForget {
-                memory_id,
-                mode: req.mode,
-                request_id: req.request_id,
-                request_hash,
-                created_at_unix_nanos: now_unix_nanos(),
-                space_id: ctx.executor.caller_space,
-            },
-            outcome,
-            edges_removed,
-        ))
+        forget.created_at_unix_nanos = now_unix_nanos();
+        Ok(buf.record_forget(forget, outcome, edges_removed))
     })
 }

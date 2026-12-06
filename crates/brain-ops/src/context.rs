@@ -20,6 +20,7 @@ use brain_extractors::{ClassifierConfig, ExtractorRegistry};
 use brain_index::{EntityVectorIndex, GraphRetriever, LexicalRetriever, SemanticRetriever};
 use brain_llm::LlmCredentialResolver;
 use brain_metadata::LlmCacheDb;
+use brain_planner::executor::ResidentSpaceUse;
 use brain_planner::{ExecutorContext, PlannerContext};
 use brain_rerank::RerankService;
 use parking_lot::{Mutex, RwLock};
@@ -148,6 +149,9 @@ pub struct OpsContext {
     /// The transaction's begin-time generation and actor scope, installed
     /// only after the server validates it against the authenticated request.
     transaction_authority: Option<crate::handlers::txn::TxnAuthority>,
+    /// Counted exact-generation reader acquired by the native space owner for
+    /// this authorized transaction request.
+    transaction_space_reader: Option<Arc<ResidentSpaceUse>>,
     /// Planner-side config + budgets. Defaults are fine for v1; the
     /// builder is here so the server can override budgets at startup.
     pub planner_ctx: PlannerContext,
@@ -322,11 +326,47 @@ impl OpsContext {
         self
     }
 
+    /// Attach the counted resident reader only when its generation matches
+    /// the transaction's frozen authority.
+    pub fn with_transaction_space_reader(
+        mut self,
+        reader: Arc<ResidentSpaceUse>,
+    ) -> Result<Self, crate::OpError> {
+        let Some(authority) = self.transaction_authority.as_ref() else {
+            return Err(crate::OpError::TxnNotFound);
+        };
+        if authority.identity() != reader.identity() {
+            return Err(crate::OpError::TxnNotFound);
+        }
+        self.transaction_space_reader = Some(reader);
+        Ok(self)
+    }
+
     /// The verified transaction authority, if this request was scoped by the
     /// native space owner.
     #[must_use]
     pub fn transaction_authority(&self) -> Option<&crate::handlers::txn::TxnAuthority> {
         self.transaction_authority.as_ref()
+    }
+
+    /// Return the exact-generation reader for a currently active scoped
+    /// transaction. Legacy in-process transaction contexts have no reader.
+    pub fn transaction_space_reader(
+        &self,
+        txn_id: [u8; 16],
+    ) -> Result<Option<&ResidentSpaceUse>, crate::OpError> {
+        let Some(authority) = self.transaction_authority() else {
+            return Ok(None);
+        };
+        self.with_transaction_buffer(txn_id, |_| Ok(()))?;
+        let reader = self
+            .transaction_space_reader
+            .as_deref()
+            .ok_or(crate::OpError::TxnNotFound)?;
+        if reader.identity() != authority.identity() {
+            return Err(crate::OpError::TxnNotFound);
+        }
+        Ok(Some(reader))
     }
 
     /// Validate and access the active transaction through its frozen exact
@@ -441,6 +481,7 @@ impl OpsContext {
             caller_writer_channel: brain_core::WriterChannel::first_party(0),
             caller_subject: None,
             transaction_authority: None,
+            transaction_space_reader: None,
             planner_ctx: PlannerContext::default(),
             shard_count: 1,
             txn_store: Arc::new(TxnStore::new()),

@@ -1,6 +1,7 @@
 //! Durable exact-generation responses for native transaction commits.
 
 use brain_core::{SpaceId, TxnId};
+use brain_storage::wal::payload::SpaceTransactionPayload;
 use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{
     ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
@@ -44,6 +45,8 @@ pub enum SpaceTxnReceiptError {
     EmptyTransaction,
     #[error("transaction receipt has an invalid fixed encoding")]
     InvalidEncoding,
+    #[error("transaction receipt operation count exceeds u32")]
+    OperationCountOverflow,
     #[error("transaction receipt belongs to another exact generation")]
     WrongOwner,
     #[error("transaction receipt key differs from its value")]
@@ -72,6 +75,28 @@ pub struct SpaceTxnReceipt {
 }
 
 impl SpaceTxnReceipt {
+    /// Build the terminal receipt from the same canonical WAL facts used by
+    /// both transaction application and pending-repair verification.
+    pub fn from_transaction(
+        identity: SpaceIdentity,
+        lsn: Lsn,
+        transaction: &SpaceTransactionPayload,
+    ) -> Result<Self, SpaceTxnReceiptError> {
+        if transaction.identity() != identity {
+            return Err(SpaceTxnReceiptError::WrongOwner);
+        }
+        let operations_applied = u32::try_from(transaction.members().len())
+            .map_err(|_| SpaceTxnReceiptError::OperationCountOverflow)?;
+        Self::new(
+            identity,
+            transaction.transaction_id(),
+            *blake3::hash(&transaction.encode_to_bytes()).as_bytes(),
+            lsn,
+            transaction.committed_at_unix_nanos(),
+            operations_applied,
+        )
+    }
+
     pub fn new(
         identity: SpaceIdentity,
         transaction_id: TxnId,
@@ -187,6 +212,41 @@ pub fn read_space_txn_receipt(
     identity: SpaceIdentity,
     transaction_id: TxnId,
 ) -> Result<Option<SpaceTxnReceipt>, SpaceTxnReceiptError> {
+    read_space_txn_receipt_with_policy(
+        transaction,
+        identity,
+        transaction_id,
+        OrderedIndexPolicy::Membership,
+    )
+}
+
+/// Read a terminal receipt and require its ordered LSN entry to point back to
+/// the same transaction. Pending-repair proof uses this stricter lookup.
+pub fn read_space_txn_receipt_for_repair(
+    transaction: &ReadTransaction,
+    identity: SpaceIdentity,
+    transaction_id: TxnId,
+) -> Result<Option<SpaceTxnReceipt>, SpaceTxnReceiptError> {
+    read_space_txn_receipt_with_policy(
+        transaction,
+        identity,
+        transaction_id,
+        OrderedIndexPolicy::ExactValue,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrderedIndexPolicy {
+    Membership,
+    ExactValue,
+}
+
+fn read_space_txn_receipt_with_policy(
+    transaction: &ReadTransaction,
+    identity: SpaceIdentity,
+    transaction_id: TxnId,
+    policy: OrderedIndexPolicy,
+) -> Result<Option<SpaceTxnReceipt>, SpaceTxnReceiptError> {
     let table = match transaction.open_table(RECEIPTS) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -208,7 +268,9 @@ pub fn read_space_txn_receipt(
     let Some(indexed_transaction) = ordered.get(&receipt.order_key())? else {
         return Err(SpaceTxnReceiptError::MissingOrderIndex);
     };
-    if indexed_transaction.value() != *transaction_id.0.as_bytes() {
+    if policy == OrderedIndexPolicy::ExactValue
+        && indexed_transaction.value() != *transaction_id.0.as_bytes()
+    {
         return Err(SpaceTxnReceiptError::OrderIndexMismatch);
     }
     Ok(Some(receipt))
@@ -389,8 +451,16 @@ mod tests {
             .unwrap();
         write.commit().unwrap();
         let read = db.read_txn().unwrap();
+        assert_eq!(
+            read_space_txn_receipt(&read, expected.identity(), expected.transaction_id()).unwrap(),
+            Some(expected)
+        );
         assert!(matches!(
-            read_space_txn_receipt(&read, expected.identity(), expected.transaction_id()),
+            read_space_txn_receipt_for_repair(
+                &read,
+                expected.identity(),
+                expected.transaction_id()
+            ),
             Err(SpaceTxnReceiptError::OrderIndexMismatch)
         ));
     }

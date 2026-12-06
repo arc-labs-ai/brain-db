@@ -14,7 +14,7 @@ use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::state::idempotency::{hash_link_request, hash_unlink_request};
-use crate::txn::{BufferedLink, BufferedReplay, BufferedUnlink};
+use crate::txn::{BufferedLink, BufferedReplay, BufferedUnlink, TxnBuffer};
 use crate::write::{Phase, PhaseAck, Write, WriteId};
 
 pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkResponse, OpError> {
@@ -146,7 +146,7 @@ fn peek_link_state(
     Ok(found)
 }
 
-fn link_read_error(error: redb::StorageError) -> OpError {
+fn link_read_error(error: impl std::fmt::Display) -> OpError {
     OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(
         error.to_string(),
     ))
@@ -258,6 +258,100 @@ fn committed_endpoint_ownership(
     Ok([owned(source), owned(target)])
 }
 
+fn transaction_link_endpoint_states(
+    ctx: &OpsContext,
+    txn_id: [u8; 16],
+    source: MemoryId,
+    target: MemoryId,
+) -> Result<[TransactionEndpointState; 2], OpError> {
+    if let Some(reader) = ctx.transaction_space_reader(txn_id)? {
+        return exact_endpoint_states(reader, source, target);
+    }
+    let rtxn = ctx
+        .executor
+        .tenant_store()?
+        .read_txn()
+        .map_err(link_read_error)?;
+    let mem_t = rtxn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .map_err(link_read_error)?;
+    let caller =
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+    let mut states = [TransactionEndpointState::Missing; 2];
+    for (index, id) in [source, target].into_iter().enumerate() {
+        states[index] =
+            match require_live_owned_endpoint(&mem_t, caller, id).map_err(link_read_error)? {
+                Ok(()) => TransactionEndpointState::Active,
+                Err(EndpointRefusal::NotFound) => TransactionEndpointState::Missing,
+                Err(EndpointRefusal::Forgotten) => TransactionEndpointState::Forgotten,
+            };
+    }
+    Ok(states)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TransactionEndpointState {
+    Active,
+    Missing,
+    Forgotten,
+}
+
+fn transaction_endpoint_state(
+    lifecycle: brain_planner::executor::ResidentMemoryLifecycle,
+) -> TransactionEndpointState {
+    match lifecycle {
+        brain_planner::executor::ResidentMemoryLifecycle::Missing => {
+            TransactionEndpointState::Missing
+        }
+        brain_planner::executor::ResidentMemoryLifecycle::Active => {
+            TransactionEndpointState::Active
+        }
+        brain_planner::executor::ResidentMemoryLifecycle::SoftForgotten
+        | brain_planner::executor::ResidentMemoryLifecycle::HardForgotten => {
+            TransactionEndpointState::Forgotten
+        }
+    }
+}
+
+fn exact_endpoint_states(
+    reader: &brain_planner::executor::ResidentSpaceUse,
+    source: MemoryId,
+    target: MemoryId,
+) -> Result<[TransactionEndpointState; 2], OpError> {
+    Ok([
+        transaction_endpoint_state(reader.memory_lifecycle(source).map_err(link_read_error)?),
+        transaction_endpoint_state(reader.memory_lifecycle(target).map_err(link_read_error)?),
+    ])
+}
+
+fn transaction_endpoint_ownership(
+    ctx: &OpsContext,
+    txn_id: [u8; 16],
+    source: MemoryId,
+    target: MemoryId,
+) -> Result<[bool; 2], OpError> {
+    if let Some(reader) = ctx.transaction_space_reader(txn_id)? {
+        return Ok(exact_endpoint_states(reader, source, target)?
+            .map(|state| state == TransactionEndpointState::Active));
+    }
+    committed_endpoint_ownership(ctx, source, target)
+}
+
+fn transaction_edge_exists(
+    ctx: &OpsContext,
+    txn_id: [u8; 16],
+    source: MemoryId,
+    kind: EdgeKind,
+    target: MemoryId,
+) -> Result<bool, OpError> {
+    if let Some(reader) = ctx.transaction_space_reader(txn_id)? {
+        return reader
+            .memory_edge_exists(source, kind, target)
+            .map_err(link_read_error);
+    }
+    peek_edge_exists(ctx, source, target, kind)
+}
+
 /// Read EDGES_TABLE for the (source, kind, target) tuple. Returns
 /// `true` if the canonical forward row exists. Used by handle_unlink
 /// to compute the `removed` wire flag pre-submit.
@@ -306,8 +400,7 @@ async fn handle_link_in_txn(
     };
     let request_hash = hash_link_request(&op);
 
-    // Replay check.
-    let cached = ctx.with_transaction_buffer(txn_id, |buf| {
+    let replay = |buf: &mut TxnBuffer| {
         if let Some(prior) = buf.request_hashes.get(&req.request_id) {
             if prior != &request_hash {
                 return Err(OpError::Conflict(
@@ -334,89 +427,57 @@ async fn handle_link_in_txn(
             }
         }
         Ok(None)
+    };
+    let cached = ctx.with_transaction_buffer(txn_id, |buf| {
+        let cached = replay(buf)?;
+        if cached.is_none() {
+            buf.check_capacity_for_push()?;
+        }
+        Ok(cached)
     })?;
     if let Some(resp) = cached {
         return Ok(resp);
     }
 
-    // Reject the 1001st op now — replay-cache hits still replay, but
-    // a fresh LINK against a full buffer fails fast.
-    ctx.with_transaction_buffer(txn_id, |buf| buf.check_capacity_for_push())?;
-
-    // Validate both endpoints (committed or pending in-buffer).
-    let (src_committed, tgt_committed) = {
-        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-        let table = rtxn
-            .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-            .map_err(|e| {
-                OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-            })?;
-        let caller =
-            brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-        (
-            require_live_owned_endpoint(&table, caller, source).map_err(link_read_error)?,
-            require_live_owned_endpoint(&table, caller, target).map_err(link_read_error)?,
-        )
-    };
+    let committed = transaction_link_endpoint_states(ctx, txn_id, source, target)?;
+    let committed_has = !committed.contains(&TransactionEndpointState::Forgotten)
+        && transaction_edge_exists(ctx, txn_id, source, kind, target)?;
     ctx.with_transaction_buffer(txn_id, |buf| {
-        for (role, id, committed) in [
-            ("source", source, src_committed),
-            ("target", target, tgt_committed),
+        if let Some(response) = replay(buf)? {
+            return Ok(response);
+        }
+        for (role, id, state) in [
+            ("source", source, committed[0]),
+            ("target", target, committed[1]),
         ] {
-            match committed {
-                Ok(()) => {}
-                Err(EndpointRefusal::NotFound)
-                    if buf.encodes.iter().any(|encode| encode.memory_id == id) => {}
-                Err(refusal) => return Err(refusal.into_op_error(role, id)),
+            if buf.tombstoned.contains(&id) {
+                return Err(EndpointRefusal::NotFound.into_op_error(role, id));
+            }
+            match state {
+                TransactionEndpointState::Active => {}
+                TransactionEndpointState::Forgotten => {
+                    return Err(EndpointRefusal::Forgotten.into_op_error(role, id));
+                }
+                TransactionEndpointState::Missing
+                    if buf.encodes_memory_in(id, ctx.executor.caller_space) => {}
+                TransactionEndpointState::Missing => {
+                    return Err(EndpointRefusal::NotFound.into_op_error(role, id));
+                }
             }
         }
-        Ok(())
-    })?;
-
-    // Detect already_existed against committed edges + earlier-in-txn links.
-    let already_existed = {
-        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
+        let already_existed = (committed_has || buf.has_pending_edge(source, kind, target))
+            && !buf.edge_is_unlinked(source, kind, target);
+        let created_at = now_unix_nanos();
+        buf.push_link(BufferedLink {
+            source,
+            target,
+            kind,
+            weight: req.weight,
+            request_id: req.request_id,
+            request_hash,
+            created_at_unix_nanos: created_at,
+            space_id: ctx.executor.caller_space,
         })?;
-        let table = rtxn
-            .open_table(brain_metadata::tables::edge::EDGES_TABLE)
-            .map_err(|e| {
-                OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-            })?;
-        let key = brain_metadata::tables::edge::EdgeKey {
-            from: brain_core::NodeRef::Memory(source),
-            kind: brain_core::EdgeKindRef::Builtin(kind),
-            to: brain_core::NodeRef::Memory(target),
-            disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
-        }
-        .encode();
-        let committed_has = {
-            let found = table.get(key.as_slice()).ok().flatten().is_some();
-            found
-        };
-        ctx.with_transaction_buffer(txn_id, |buf| {
-            Ok(
-                (committed_has || buf.has_pending_edge(source, kind, target))
-                    && !buf.edge_is_unlinked(source, kind, target),
-            )
-        })?
-    };
-
-    let created_at = now_unix_nanos();
-    let buffered = BufferedLink {
-        source,
-        target,
-        kind,
-        weight: req.weight,
-        request_id: req.request_id,
-        request_hash,
-        created_at_unix_nanos: created_at,
-        space_id: ctx.executor.caller_space,
-    };
-    ctx.with_transaction_buffer(txn_id, |buf| {
-        buf.push_link(buffered)?;
         buf.request_hashes.insert(req.request_id, request_hash);
         buf.request_id_cache.insert(
             req.request_id,
@@ -429,16 +490,14 @@ async fn handle_link_in_txn(
                 already_existed,
             },
         );
-        Ok(())
-    })?;
-
-    Ok(LinkResponse {
-        source: source.into(),
-        target: target.into(),
-        kind: EdgeKindWire::from(kind),
-        weight: req.weight,
-        created_at_unix_nanos: created_at,
-        already_existed,
+        Ok(LinkResponse {
+            source: source.into(),
+            target: target.into(),
+            kind: EdgeKindWire::from(kind),
+            weight: req.weight,
+            created_at_unix_nanos: created_at,
+            already_existed,
+        })
     })
 }
 
@@ -502,26 +561,9 @@ async fn handle_unlink_in_txn(
     // When the caller owns both endpoints through committed memories or buffered ENCODEs,
     // UNLINK marks the edge identity even if the edge is absent, so Forget excludes a later
     // LINK of that identity from its removal count and the transaction lens hides it.
-    let ownership = committed_endpoint_ownership(ctx, source, target)?;
-    let committed_has = ownership == [true, true] && {
-        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-        let table = rtxn
-            .open_table(brain_metadata::tables::edge::EDGES_TABLE)
-            .map_err(|e| {
-                OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-            })?;
-        let key = brain_metadata::tables::edge::EdgeKey {
-            from: brain_core::NodeRef::Memory(source),
-            kind: brain_core::EdgeKindRef::Builtin(kind),
-            to: brain_core::NodeRef::Memory(target),
-            disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
-        }
-        .encode();
-        let hit = table.get(key.as_slice()).ok().flatten();
-        hit.is_some()
-    };
+    let ownership = transaction_endpoint_ownership(ctx, txn_id, source, target)?;
+    let committed_has =
+        ownership == [true; 2] && transaction_edge_exists(ctx, txn_id, source, kind, target)?;
     let created_at = now_unix_nanos();
     let buffered = BufferedUnlink {
         source,

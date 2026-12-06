@@ -281,6 +281,81 @@ impl EdgeKey {
     }
 }
 
+/// The forward and reverse index keys for one logical edge row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EdgeKeyPair {
+    forward: EdgeKey,
+    reverse: EdgeKey,
+}
+
+/// Return the reverse-index key paired with one forward key.
+#[must_use]
+pub fn reverse_index_key(forward: EdgeKey) -> EdgeKey {
+    EdgeKey {
+        from: forward.to,
+        kind: forward.kind,
+        to: forward.from,
+        disambiguator: forward.disambiguator,
+    }
+}
+
+impl EdgeKeyPair {
+    #[must_use]
+    pub fn forward(self) -> EdgeKey {
+        self.forward
+    }
+
+    #[must_use]
+    pub fn reverse(self) -> EdgeKey {
+        self.reverse
+    }
+}
+
+/// Expand one logical edge into its canonical row and optional symmetric
+/// mirror, with the paired reverse-index key for each row.
+pub fn link_key_pairs(
+    from: NodeRef,
+    kind: EdgeKindRef,
+    to: NodeRef,
+    disambiguator: [u8; DISAMBIGUATOR_LEN],
+) -> impl Iterator<Item = EdgeKeyPair> {
+    let primary = EdgeKeyPair {
+        forward: EdgeKey {
+            from,
+            kind,
+            to,
+            disambiguator,
+        },
+        reverse: reverse_index_key(EdgeKey {
+            from,
+            kind,
+            to,
+            disambiguator,
+        }),
+    };
+    let mirror = (symmetric_auto_mirror(kind) && from != to).then_some(EdgeKeyPair {
+        forward: EdgeKey {
+            from: to,
+            kind,
+            to: from,
+            disambiguator,
+        },
+        reverse: reverse_index_key(EdgeKey {
+            from: to,
+            kind,
+            to: from,
+            disambiguator,
+        }),
+    });
+    [Some(primary), mirror].into_iter().flatten()
+}
+
+/// Construct the persisted value used by native client LINK operations.
+#[must_use]
+pub fn client_edge_data(weight: f32, origin: u8, timestamp_ns: u64) -> EdgeData {
+    EdgeData::new(weight, origin, derived_by::CLIENT, timestamp_ns)
+}
+
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum EdgeKeyError {
     #[error("short read: {0} bytes")]
@@ -338,36 +413,10 @@ pub fn link(
     disambiguator: [u8; DISAMBIGUATOR_LEN],
     data: &EdgeData,
 ) -> Result<(), EdgeOpError> {
-    insert_pair(edges, edges_reverse, from, kind, to, disambiguator, data)?;
-    if symmetric_auto_mirror(kind) && from != to {
-        insert_pair(edges, edges_reverse, to, kind, from, disambiguator, data)?;
+    for pair in link_key_pairs(from, kind, to, disambiguator) {
+        edges.insert(pair.forward.encode().as_slice(), data)?;
+        edges_reverse.insert(pair.reverse.encode().as_slice(), data)?;
     }
-    Ok(())
-}
-
-fn insert_pair(
-    edges: &mut Table<'_, &[u8], EdgeData>,
-    edges_reverse: &mut Table<'_, &[u8], EdgeData>,
-    from: NodeRef,
-    kind: EdgeKindRef,
-    to: NodeRef,
-    disambiguator: [u8; DISAMBIGUATOR_LEN],
-    data: &EdgeData,
-) -> Result<(), EdgeOpError> {
-    let fwd = EdgeKey {
-        from,
-        kind,
-        to,
-        disambiguator,
-    };
-    let rev = EdgeKey {
-        from: to,
-        kind,
-        to: from,
-        disambiguator,
-    };
-    edges.insert(fwd.encode().as_slice(), data)?;
-    edges_reverse.insert(rev.encode().as_slice(), data)?;
     Ok(())
 }
 
@@ -382,35 +431,14 @@ pub fn unlink(
     to: NodeRef,
     disambiguator: [u8; DISAMBIGUATOR_LEN],
 ) -> Result<bool, EdgeOpError> {
-    let fwd = EdgeKey {
-        from,
-        kind,
-        to,
-        disambiguator,
-    };
-    let rev = EdgeKey {
-        from: to,
-        kind,
-        to: from,
-        disambiguator,
-    };
-    let removed = edges.remove(fwd.encode().as_slice())?.is_some();
-    edges_reverse.remove(rev.encode().as_slice())?;
-    if symmetric_auto_mirror(kind) && from != to {
-        let mirror_fwd = EdgeKey {
-            from: to,
-            kind,
-            to: from,
-            disambiguator,
-        };
-        let mirror_rev = EdgeKey {
-            from,
-            kind,
-            to,
-            disambiguator,
-        };
-        edges.remove(mirror_fwd.encode().as_slice())?;
-        edges_reverse.remove(mirror_rev.encode().as_slice())?;
+    let mut removed = false;
+    for (index, pair) in link_key_pairs(from, kind, to, disambiguator).enumerate() {
+        if index == 0 {
+            removed = edges.remove(pair.forward.encode().as_slice())?.is_some();
+        } else {
+            let _ = edges.remove(pair.forward.encode().as_slice())?;
+        }
+        let _ = edges_reverse.remove(pair.reverse.encode().as_slice())?;
     }
     Ok(removed)
 }
@@ -596,6 +624,45 @@ fn memory_edge_page(
         }
     }
     Ok(MemoryEdgePage { rows, total })
+}
+
+/// Visit memory-to-memory built-in edge identities in index order, outgoing
+/// first and then incoming. A self-edge appears in both directions.
+/// Checkpoints run before decoding the first candidate and every 64 candidates
+/// thereafter in each index, including candidates the walk would filter out.
+pub fn visit_memory_incident_edges<E>(
+    txn: &ReadTransaction,
+    id: MemoryId,
+    map_error: impl Fn(EdgeOpError) -> E,
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+    mut visit: impl FnMut(bool, EdgeKind, MemoryId, [u8; DISAMBIGUATOR_LEN]) -> Result<(), E>,
+) -> Result<(), E> {
+    const CHECKPOINT_INTERVAL: usize = 64;
+
+    let anchor = NodeRef::Memory(id);
+    let (lo, hi) = range_bounds(anchor, None);
+    let edge_error = |error| map_error(EdgeOpError::from(error));
+    for (incoming, definition) in [(false, EDGES_TABLE), (true, EDGES_REVERSE_TABLE)] {
+        let table = txn
+            .open_table(definition)
+            .map_err(|error| map_error(EdgeOpError::from(error)))?;
+        let range = table
+            .range(lo.as_slice()..=hi.as_slice())
+            .map_err(edge_error)?;
+        for (index, entry) in range.enumerate() {
+            let (key, _) = entry.map_err(edge_error)?;
+            if index % CHECKPOINT_INTERVAL == 0 {
+                checkpoint()?;
+            }
+            let key = EdgeKey::decode(key.value()).map_err(|error| map_error(error.into()))?;
+            if let (true, EdgeKindRef::Builtin(kind), NodeRef::Memory(peer)) =
+                (key.from == anchor, key.kind, key.to)
+            {
+                visit(incoming, kind, peer, key.disambiguator)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Memory-only outgoing walk. Returns up to `limit` `(EdgeKind, MemoryId,

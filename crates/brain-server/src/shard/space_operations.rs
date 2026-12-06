@@ -276,12 +276,23 @@ impl SpaceOperations {
     ) -> Result<TxnBeginResponse, OpError> {
         caller.require(brain_metadata::api_keys::bits::ENCODE, "TXN")?;
         require_scope(&caller)?;
+        let transaction_id = brain_core::TxnId(uuid::Uuid::from_bytes(request.txn_id));
         let authority = glommio::executor()
             .spawn_blocking(move || {
                 let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
                 let namespace = self.authenticated_namespace(&owner, &caller)?;
                 let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
                 let identity = ready.resident.identity();
+                if ready
+                    .resident
+                    .transaction_receipt(transaction_id)
+                    .map_err(unavailable)?
+                    .is_some()
+                {
+                    return Err(OpError::InvalidRequest(
+                        "transaction ID has already committed in this space".into(),
+                    ));
+                }
                 TxnAuthority::new(
                     identity,
                     namespace,
@@ -304,6 +315,19 @@ impl SpaceOperations {
         txn_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
     ) -> Result<TxnAuthority, OpError> {
+        self.authorize_transaction_request_with_reader(caller, txn_id, store)
+            .await
+            .map(|(authority, _reader)| authority)
+    }
+
+    /// Revalidate a native transaction and acquire a counted read handle from
+    /// the same active exact generation before handlers inspect committed rows.
+    pub async fn authorize_transaction_request_with_reader(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        txn_id: [u8; 16],
+        store: Arc<brain_ops::TxnStore>,
+    ) -> Result<(TxnAuthority, Arc<ResidentSpaceUse>), OpError> {
         require_scope(&caller)?;
         glommio::executor()
             .spawn_blocking(move || {
@@ -319,10 +343,14 @@ impl SpaceOperations {
                     caller.connection_id,
                 )?;
                 let authority = store.scoped_authority_for_request(txn_id, &request)?;
-                if authority.identity() != ready.resident.identity() {
+                let identity = ready.resident.identity();
+                #[cfg(feature = "wal-crash-test-hooks")]
+                let identity = self.fixture_selected_identity(identity)?;
+                if authority.identity() != identity {
                     return Err(OpError::TxnNotFound);
                 }
-                Ok(authority)
+                let reader = ready.resident.try_acquire(identity).map_err(unavailable)?;
+                Ok((authority, Arc::new(reader)))
             })
             .await
     }
@@ -344,6 +372,19 @@ impl SpaceOperations {
                 let namespace = owner.authenticated_namespace(&owner_state, &caller)?;
                 let ready = owner.ready_for(&mut owner_state, namespace, caller.space_id)?;
                 let identity = ready.resident.identity();
+                if let Some(receipt) = ready
+                    .resident
+                    .transaction_receipt(brain_core::TxnId(uuid::Uuid::from_bytes(transaction_id)))
+                    .map_err(unavailable)?
+                {
+                    return Ok(PreparedSpaceTransaction::Replay(TxnCommitResponse {
+                        txn_id: transaction_id,
+                        committed_at_unix_nanos: receipt.committed_at_unix_nanos(),
+                        operations_applied: receipt.operations_applied(),
+                    }));
+                }
+                #[cfg(feature = "wal-crash-test-hooks")]
+                let identity = owner.fixture_selected_identity(identity)?;
                 let authority = transaction_authority(
                     identity,
                     namespace,
@@ -651,9 +692,9 @@ impl SpaceOperations {
 
         // This is the explicit namespace-space creation boundary. A partial
         // pair is corruption and remains a refusal in SpacePlacements.
-        SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
-            .and_then(|placements| placements.initialize())
+        let placements = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
             .map_err(unavailable)?;
+        placements.initialize().map_err(unavailable)?;
 
         let previous = std::mem::replace(&mut owner.state, ResidentState::Empty);
         let mut custody = match previous {
@@ -665,7 +706,7 @@ impl SpaceOperations {
             }
             other => {
                 drop(other);
-                open_or_initialize_generation_custody(sources, &paths).map_err(unavailable)?
+                open_or_initialize_generation_custody(sources, &paths, &placements)?
             }
         };
 
@@ -1488,6 +1529,31 @@ impl SpaceOperations {
         };
         let mut select = || {
             let (keystore, ring) = custody.parts_mut();
+            #[cfg(feature = "wal-crash-test-hooks")]
+            {
+                let marker = paths.root().join(format!("retire-generation-{}", space.0));
+                match std::fs::metadata(&marker) {
+                    Ok(_) => {
+                        let placement =
+                            SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+                                .and_then(|placements| placements.lookup(space))
+                                .map_err(unavailable)?
+                                .ok_or_else(|| {
+                                    unavailable("retirement fixture requires a placement")
+                                })?;
+                        let scope =
+                            brain_metadata::GenerationKeyScope::new(placement.intent().identity())
+                                .map_err(unavailable)?;
+                        let signer = sources.signer().map_err(unavailable)?;
+                        keystore
+                            .destroy_root(&signer, scope.names(), now_unix_nanos()? / 1_000_000)
+                            .map_err(unavailable)?;
+                        std::fs::remove_file(marker).map_err(unavailable)?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(unavailable(error)),
+                }
+            }
             let selected = select_active_space(
                 &control,
                 catalog,
@@ -1546,6 +1612,24 @@ impl SpaceOperations {
             binding,
         });
         Ok(ready_state(&mut owner.state))
+    }
+
+    #[cfg(feature = "wal-crash-test-hooks")]
+    fn fixture_selected_identity(&self, selected: SpaceIdentity) -> Result<SpaceIdentity, OpError> {
+        let paths = brain_storage::NamespacePaths::at(
+            self.stores.catalog().shard_root(),
+            selected.namespace(),
+        );
+        let marker = paths
+            .root()
+            .join(format!("replace-generation-{}", selected.space().0));
+        let bytes = match std::fs::read(marker) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(selected),
+            Err(error) => return Err(unavailable(error)),
+        };
+        let generation = uuid::Uuid::from_slice(&bytes).map_err(unavailable)?;
+        SpaceIdentity::new(selected.namespace(), selected.space(), generation).map_err(unavailable)
     }
 
     fn open_cold_space(
@@ -1624,15 +1708,28 @@ impl SpaceOperations {
 fn open_or_initialize_generation_custody(
     sources: &KeystoreKeySources,
     paths: &brain_storage::NamespacePaths,
+    placements: &SpacePlacements<'_>,
 ) -> Result<NamespaceGenerationCustody, OpError> {
     let custody_path = paths.spaces_keystore();
     match std::fs::symlink_metadata(&custody_path) {
         Ok(_) => sources
             .open_generation_custody_existing(paths)
             .map_err(unavailable),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => sources
-            .initialize_generation_custody(paths)
-            .map_err(unavailable),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let (existing, _) = placements
+                .placement_page(None, NonZeroUsize::MIN)
+                .map_err(unavailable)?
+                .into_parts();
+            if existing.is_empty() {
+                sources
+                    .initialize_generation_custody(paths)
+                    .map_err(unavailable)
+            } else {
+                sources
+                    .open_generation_custody_existing(paths)
+                    .map_err(unavailable)
+            }
+        }
         Err(error) => Err(unavailable(format!(
             "inspect generation custody at {}: {error}",
             custody_path.display()

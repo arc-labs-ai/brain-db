@@ -6337,15 +6337,18 @@ async fn shard_main_loop(
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
                     dispatch_reply(reply_tx, cancellable, "DispatchOp", async move {
                         let authorized_ops = if let Some(txn_id) = native_transaction_id(&req) {
-                            let authority = space_operations
+                            let (authority, reader) = space_operations
                                 .clone()
-                                .authorize_transaction_request(
+                                .authorize_transaction_request_with_reader(
                                     caller.clone(),
                                     txn_id,
                                     Arc::clone(&ops.txn_store),
                                 )
                                 .await?;
-                            (*ops).clone().with_transaction_authority(authority)
+                            (*ops)
+                                .clone()
+                                .with_transaction_authority(authority)
+                                .with_transaction_space_reader(reader)?
                         } else {
                             (*ops).clone()
                         };

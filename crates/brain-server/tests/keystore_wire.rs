@@ -3,14 +3,14 @@
 //! Every other harness test runs on the in-process fixture key sources, which
 //! hold their material in a map and therefore prove nothing about key
 //! handling. This file runs one shard on the key material `[keystore]`
-//! provisions — a keystore file per namespace, a filesystem write-once replica
+//! provisions — namespace-local keystore files, a filesystem write-once replica
 //! for the destruction log, and a signing seed created on first boot — and
 //! asserts that a write lands through it and reads back.
 //!
 //! What it pins, which a unit test cannot: that the whole chain is connected.
 //! Config, `shard::keys::open`, the `NamespaceKeySources` factory, the key
-//! sources `NamespaceStores::get` attaches, the space key the registry mints
-//! on first write, the subject data key minted at its first seal, and the
+//! sources `NamespaceStores::get` attaches, the key minted for an exact space
+//! generation, the subject data key minted at its first seal, and the
 //! mention that seals the spelling under it.
 
 #![cfg(target_os = "linux")]
@@ -22,7 +22,7 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
-use brain_protocol::{EncodeRequest, EntityCreateRequest, EntityGetRequest};
+use brain_protocol::{EncodeRequest, EntityCreateRequest, EntityGetRequest, SpaceCreateRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -136,8 +136,8 @@ fn rid() -> [u8; 16] {
 
 /// A write lands on real key material, and the name comes back.
 ///
-/// A deployment with no keystore refuses both halves of this: the registry
-/// cannot mint the space's key, so no space is provisioned, and the entity
+/// A deployment with no keystore cannot mint the key for an exact space
+/// generation, so no space is provisioned, and the entity
 /// graph has no key source, so no name tag is computable and no mention can be
 /// sealed. Reading the spelling back is what proves the key material was used
 /// rather than merely present.
@@ -147,9 +147,8 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
     let server = start_with_real_keystore(data_dir.path()).await;
 
     // The destruction-log replica is where the config named it, and the
-    // signing seed was created beside the keys it signs for. The keystore
-    // FILES are not here: each namespace's two sit inside that namespace's own
-    // directory on the shard that owns it.
+    // signing seed was created in the configured keystore directory. Each
+    // namespace's custody files live inside its directory on the owning shard.
     assert!(data_dir.path().join("keystore").is_dir());
     assert!(data_dir.path().join("destruction-log").is_dir());
     assert!(data_dir
@@ -201,12 +200,26 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         other => panic!("entity get failed: 0x{op:04x} {other:?}"),
     }
 
-    // A memory write brings the space into being, and the registry mints that
-    // space's key before it writes the row — so a store with no key material
-    // refuses this with `no key material is configured`.
+    // SPACE_CREATE publishes the exact generation and mints its key before ENCODE.
     let (op, resp) = round_trip(
         &mut client,
         5,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: rid(),
+            act_as: None,
+        }),
+    )
+    .await;
+    match resp {
+        ResponseBody::SpaceCreate(created) if op == Opcode::SpaceCreateResp.as_u16() => {
+            assert!(created.created);
+        }
+        other => panic!("space creation on real key material failed: {other:?}"),
+    }
+    let (op, resp) = round_trip(
+        &mut client,
+        7,
         RequestBody::Encode(EncodeRequest {
             text: "Priya works with the platform team".into(),
             session_id: 0,
@@ -225,13 +238,8 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         "a memory write on real key material must land: {resp:?}"
     );
 
-    // The namespace the writes landed in has a keystore of its own, INSIDE its
-    // own directory, holding both halves of the key tree: the entity graph's
-    // own scope, minted when the namespace's key material was first resolved,
-    // and the space keys the registry mints as spaces come into being. The
-    // shard's catalog is what names those directories — a directory is named
-    // by the namespace's address, which is unique across the deployment and
-    // does not change when the tenant is renamed.
+    // The shard catalog identifies the namespace directories containing entity
+    // custody and exact-generation custody.
     let shard_root = data_dir.path().join("0");
     let namespaces: Vec<_> = brain_storage::load_catalog(&shard_root)
         .expect("the shard catalog names every namespace directory")
@@ -255,13 +263,10 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
             "and it is reachable from that one directory and nowhere else"
         );
     }
-    // The space-key file appears when a space key is first minted, so it is
-    // present for the namespace the memory write landed in and absent for a
-    // namespace that was merely resolved — a background sweep resolving every
-    // namespace must not mint a space key in one.
+    // spaces.keystore holds exact-generation custody for the published space.
     assert!(
         namespaces.iter().any(|ns| ns.spaces_keystore().is_file()),
-        "the memory write minted a space key through the real keystore"
+        "space publication persisted exact-generation custody"
     );
 
     server.stop().await;

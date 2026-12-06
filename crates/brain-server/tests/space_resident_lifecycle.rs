@@ -4,7 +4,10 @@
 
 use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
 
 use brain_core::{
     MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId, TrustTier, MAX_SLOT_INDEX,
@@ -23,13 +26,19 @@ use brain_metadata::{
     SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
     SpaceRegistrationError, StagedGeneration, StagedSpaceRegistration, SubjectDataKeys, SubjectId,
 };
+use brain_ops::clock::TxnClock;
+use brain_ops::forget::handle_forget;
+use brain_ops::test_support::{keyed_ops_context_for_tests, run_in_glommio};
+use brain_ops::txn::TxnAuthority;
+use brain_ops::{OpError, TxnId, TxnStore};
 use brain_planner::executor::{
-    FailedSpaceOpenCleanup, ResidentSpaceAdmission, ResidentSpaceClose, ResidentSpaceDirectory,
-    ResidentSpaceDirectoryError, ResidentSpaceRecords, ResidentSpaceRecordsError,
-    SpaceStoreAdmission, SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError,
-    SpaceStoreCapacity, SpaceStoreCharge, SpaceStoreOpenAttempt, SpaceStoreResource,
-    SpaceUsePermitError,
+    FailedSpaceOpenCleanup, ResidentMemoryLifecycle, ResidentSpaceAdmission, ResidentSpaceClose,
+    ResidentSpaceDirectory, ResidentSpaceDirectoryError, ResidentSpaceRecords,
+    ResidentSpaceRecordsError, SpaceStoreAdmission, SpaceStoreAdmissionClass, SpaceStoreBudget,
+    SpaceStoreBudgetError, SpaceStoreCapacity, SpaceStoreCharge, SpaceStoreOpenAttempt,
+    SpaceStoreResource, SpaceUsePermitError,
 };
+use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
 use brain_protocol::{SpaceCreateRequest, SpaceCreateResponse};
 use brain_server::{
     space_create_queue, SpaceCreateError, SpaceCreateInputError, SpaceCreateJob, SpaceCreateOwner,
@@ -1123,6 +1132,399 @@ fn counted_generation_content_returns_independent_text_and_vectors_with_owned_li
     assert!(bystander.begin_close().try_close().is_ok());
     assert_eq!(first_content.1.as_deref(), Some("first text"));
     assert_eq!(sibling_content.2.unwrap()[0], 0.75);
+}
+
+#[test]
+fn exact_transaction_reader() {
+    let fixture = Fixture::new();
+    let first = fixture.publish_fresh(2);
+    let sibling = fixture.publish_fresh(4);
+    let source = MemoryId::pack(LOCAL_NAMESPACE, 41, 1);
+    let target = MemoryId::pack(LOCAL_NAMESPACE, 42, 1);
+    let additional_targets: Vec<_> = (100..116)
+        .map(|slot| MemoryId::pack(LOCAL_NAMESPACE, slot, 1))
+        .collect();
+    let subject = SubjectId::from_bytes([0x61; 16]);
+    let first_keys = generation_payload_keys(
+        &fixture,
+        &first,
+        "txn-reader-first-keys",
+        true,
+        Some(subject),
+    );
+    let sibling_keys = generation_payload_keys(
+        &fixture,
+        &sibling,
+        "txn-reader-sibling-keys",
+        true,
+        Some(subject),
+    );
+    for published in [&first, &sibling] {
+        let keys = if published.paths.identity() == first.paths.identity() {
+            &first_keys
+        } else {
+            &sibling_keys
+        };
+        put_generation_content(&fixture, published, keys, source, None, None, None);
+        put_generation_content(&fixture, published, keys, target, None, None, None);
+        for id in &additional_targets {
+            put_generation_content(&fixture, published, keys, *id, None, None, None);
+        }
+    }
+
+    let (db, _pin) = fixture.pin(&sibling).open_clean_pinned(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    let mut edges = txn
+        .open_table(brain_metadata::tables::edge::EDGES_TABLE)
+        .unwrap();
+    let mut reverse = txn
+        .open_table(brain_metadata::tables::edge::EDGES_REVERSE_TABLE)
+        .unwrap();
+    for peer in std::iter::once(target).chain(additional_targets.iter().copied()) {
+        brain_metadata::tables::edge::link(
+            &mut edges,
+            &mut reverse,
+            brain_core::NodeRef::Memory(source),
+            brain_core::EdgeKindRef::Builtin(brain_core::EdgeKind::References),
+            brain_core::NodeRef::Memory(peer),
+            brain_metadata::tables::edge::zero_disambiguator(),
+            &brain_metadata::tables::edge::EdgeData::new(
+                1.0,
+                brain_metadata::tables::edge::origin::EXPLICIT,
+                brain_metadata::tables::edge::derived_by::CLIENT,
+                99,
+            ),
+        )
+        .unwrap();
+    }
+    drop(edges);
+    drop(reverse);
+    txn.commit().unwrap();
+    drop(db);
+
+    let first_resident = fixture.open(&first);
+    let sibling_resident = fixture.open(&sibling);
+    let first_use = first_resident.try_acquire(first.paths.identity()).unwrap();
+    let sibling_use = sibling_resident
+        .try_acquire(sibling.paths.identity())
+        .unwrap();
+    assert!(first_use.memory_get(source).unwrap().is_some());
+    assert!(first_use.memory_get(target).unwrap().is_some());
+    assert!(!first_use
+        .memory_edge_exists(source, brain_core::EdgeKind::References, target)
+        .unwrap());
+    assert!(sibling_use
+        .memory_edge_exists(source, brain_core::EdgeKind::References, target)
+        .unwrap());
+    let foreign_namespace = MemoryId::pack(LOCAL_NAMESPACE + 1, 41, 1);
+    assert!(first_use.memory_get(foreign_namespace).unwrap().is_none());
+    assert!(!first_use
+        .memory_edge_exists(foreign_namespace, brain_core::EdgeKind::References, target,)
+        .unwrap());
+    assert!(first_use
+        .memory_edges(source, 8)
+        .unwrap()
+        .unwrap()
+        .0
+        .rows
+        .is_empty());
+    let (bounded_outgoing, bounded_incoming) =
+        sibling_use.memory_edges(source, 3).unwrap().unwrap();
+    assert_eq!(bounded_outgoing.rows.len(), 3);
+    assert_eq!(bounded_outgoing.total, 17);
+    assert!(bounded_incoming.rows.is_empty());
+    assert!(matches!(
+        sibling_use.memory_edges(source, 0),
+        Err(ResidentSpaceRecordsError::ZeroMemoryEdgeLimit)
+    ));
+}
+
+#[test]
+fn exact_transaction_reader_lifecycle_is_generation_scoped() {
+    let fixture = Fixture::new();
+    let first = fixture.publish_fresh(2);
+    let sibling = fixture.publish_fresh(4);
+    let active = MemoryId::pack(LOCAL_NAMESPACE, 51, 1);
+    let soft = MemoryId::pack(LOCAL_NAMESPACE, 52, 1);
+    let hard = MemoryId::pack(LOCAL_NAMESPACE, 53, 1);
+    let subject = SubjectId::from_bytes([0x62; 16]);
+    let keys = generation_payload_keys(&fixture, &first, "txn-lifecycle-keys", true, Some(subject));
+    for id in [active, soft, hard] {
+        put_generation_content(&fixture, &first, &keys, id, None, None, None);
+    }
+    let (db, _pin) = fixture.pin(&first).open_clean_pinned(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    {
+        let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+        let mut row = memories.get_mut(soft.to_be_bytes()).unwrap().unwrap();
+        let mut value = row.value();
+        value.flags &= !memory_flags::ACTIVE;
+        row.insert(&value).unwrap();
+        drop(row);
+        let mut row = memories.get_mut(hard.to_be_bytes()).unwrap().unwrap();
+        let mut value = row.value();
+        value.flags |= memory_flags::HARD_FORGOTTEN;
+        row.insert(&value).unwrap();
+        drop(row);
+        assert!(!memories
+            .get(soft.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value()
+            .is_active());
+    }
+    txn.commit().unwrap();
+    drop(db);
+    drop(_pin);
+
+    let first_use = fixture
+        .open(&first)
+        .try_acquire(first.paths.identity())
+        .unwrap();
+    let sibling_use = fixture
+        .open(&sibling)
+        .try_acquire(sibling.paths.identity())
+        .unwrap();
+    assert_eq!(
+        first_use.memory_lifecycle(active).unwrap(),
+        ResidentMemoryLifecycle::Active
+    );
+    assert_eq!(
+        first_use.memory_lifecycle(soft).unwrap(),
+        ResidentMemoryLifecycle::SoftForgotten
+    );
+    assert_eq!(
+        first_use.memory_lifecycle(hard).unwrap(),
+        ResidentMemoryLifecycle::HardForgotten
+    );
+    assert_eq!(
+        first_use
+            .memory_lifecycle(MemoryId::pack(LOCAL_NAMESPACE, 54, 1))
+            .unwrap(),
+        ResidentMemoryLifecycle::Missing
+    );
+    assert_eq!(
+        sibling_use.memory_lifecycle(active).unwrap(),
+        ResidentMemoryLifecycle::Missing
+    );
+    assert_eq!(
+        first_use
+            .memory_lifecycle(MemoryId::pack(LOCAL_NAMESPACE + 1, 51, 1))
+            .unwrap(),
+        ResidentMemoryLifecycle::Missing
+    );
+}
+
+struct ForgetScanClock {
+    start: Instant,
+    executor: ThreadId,
+    seconds: AtomicUsize,
+    worker_reads: AtomicUsize,
+    expired_executor_reads: AtomicUsize,
+    refresh: OnceLock<(Weak<TxnStore>, TxnId, TxnAuthority)>,
+}
+
+impl TxnClock for ForgetScanClock {
+    fn monotonic_now(&self) -> Instant {
+        if thread::current().id() == self.executor {
+            if self.seconds.load(Ordering::SeqCst) == 2 {
+                self.expired_executor_reads.fetch_add(1, Ordering::SeqCst);
+            }
+        } else {
+            match self.worker_reads.fetch_add(1, Ordering::SeqCst) {
+                1 => {
+                    // Refresh the live lease at the first candidate while the
+                    // preview retains the deadline it captured at time zero.
+                    self.seconds.store(1, Ordering::SeqCst);
+                    let (store, txn_id, authority) = self.refresh.get().unwrap();
+                    store
+                        .upgrade()
+                        .unwrap()
+                        .with_scoped_buffer(*txn_id, authority, |_| Ok(()))
+                        .unwrap();
+                }
+                // The refresh samples the clock once between checkpoints.
+                3 => self.seconds.store(2, Ordering::SeqCst),
+                _ => {}
+            }
+        }
+        self.start + Duration::from_secs(self.seconds.load(Ordering::SeqCst) as u64)
+    }
+
+    fn unix_nanos(&self) -> u64 {
+        1
+    }
+}
+
+struct ForgetScanEmbedder;
+
+impl brain_embed::Dispatcher for ForgetScanEmbedder {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        unreachable!("FORGET does not embed")
+    }
+
+    fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        unreachable!("FORGET does not embed")
+    }
+
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+
+    fn fingerprint(&self) -> [u8; 16] {
+        [0; 16]
+    }
+}
+
+#[test]
+fn scoped_forget_scan_expiry() {
+    run_in_glommio(|| async {
+        for incoming in [false, true] {
+            for degree in [128, 512] {
+                check_scoped_forget_scan_expiry(incoming, degree).await;
+            }
+        }
+    });
+}
+
+async fn check_scoped_forget_scan_expiry(incoming: bool, degree: u64) {
+    use brain_core::{EdgeKind, EdgeKindRef, NodeRef};
+    use brain_metadata::tables::edge::{
+        derived_by, link, origin, zero_disambiguator, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE,
+    };
+
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let identity = published.paths.identity();
+    let namespace = NamespaceId::from(LOCAL_NAMESPACE);
+    let anchor = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+    let missing_peer_slot = 67;
+    let (db, pin) = fixture.pin(&published).open_clean_pinned(cache()).unwrap();
+    let write = db.write_txn().unwrap();
+    {
+        let mut memories = write.open_table(MEMORIES_TABLE).unwrap();
+        memories
+            .insert(
+                anchor.to_be_bytes(),
+                resident_memory_row(&published, anchor, 1),
+            )
+            .unwrap();
+        let mut edges = write.open_table(EDGES_TABLE).unwrap();
+        let mut reverse = write.open_table(EDGES_REVERSE_TABLE).unwrap();
+        let data = EdgeData::new(1.0, origin::EXPLICIT, derived_by::CLIENT, 99);
+        for slot in 2..=degree + 1 {
+            let peer = MemoryId::pack(LOCAL_NAMESPACE, slot, 1);
+            if slot != missing_peer_slot {
+                let mut row = resident_memory_row(&published, peer, 1);
+                row.flags &= !memory_flags::ACTIVE;
+                memories.insert(peer.to_be_bytes(), row).unwrap();
+            }
+            let (source, target) = if incoming {
+                (peer, anchor)
+            } else {
+                (anchor, peer)
+            };
+            link(
+                &mut edges,
+                &mut reverse,
+                NodeRef::Memory(source),
+                EdgeKindRef::Builtin(EdgeKind::References),
+                NodeRef::Memory(target),
+                zero_disambiguator(),
+                &data,
+            )
+            .unwrap();
+        }
+    }
+    write.commit().unwrap();
+    drop(db);
+    drop(pin);
+
+    let resident = fixture.open(&published);
+    let reader = Arc::new(resident.try_acquire(identity).unwrap());
+    let clock = Arc::new(ForgetScanClock {
+        start: Instant::now(),
+        executor: thread::current().id(),
+        seconds: AtomicUsize::new(0),
+        worker_reads: AtomicUsize::new(0),
+        expired_executor_reads: AtomicUsize::new(0),
+        refresh: OnceLock::new(),
+    });
+    let store = Arc::new(TxnStore::with_clock(clock.clone()));
+    let txn_id = [0x61; 16];
+    let authority = TxnAuthority::new(
+        identity,
+        namespace,
+        identity.space(),
+        "forget-scan".into(),
+        None,
+        TrustTier::Observed,
+        [0x62; 16],
+    )
+    .unwrap();
+    store.begin_scoped(txn_id, 2, authority.clone()).unwrap();
+    assert!(clock
+        .refresh
+        .set((Arc::downgrade(&store), txn_id, authority.clone()))
+        .is_ok());
+
+    let root = TempDir::new().unwrap();
+    let mut ctx = keyed_ops_context_for_tests(Arc::new(ForgetScanEmbedder), root.path()).ctx;
+    ctx.executor = ctx
+        .executor
+        .with_caller_namespace(namespace)
+        .with_caller_space(identity.space());
+    let ctx = ctx
+        .with_txn_store(store.clone())
+        .with_caller_connection_id(authority.connection_id())
+        .with_transaction_authority(authority.clone())
+        .with_transaction_space_reader(reader.clone())
+        .unwrap();
+    let request = ForgetRequest {
+        memory_id: anchor.into(),
+        mode: ForgetMode::Soft,
+        request_id: [0x63; 16],
+        txn_id: Some(txn_id),
+        act_as: None,
+    };
+
+    assert!(matches!(
+        handle_forget(request.clone(), &ctx).await,
+        Err(OpError::TxnExpired)
+    ));
+    // Worker entry, candidate 1, lease refresh, candidate 65. The executor
+    // never reaches the recording boundary when the worker reports expiry.
+    assert_eq!(clock.worker_reads.load(Ordering::SeqCst), 4);
+    assert_eq!(clock.expired_executor_reads.load(Ordering::SeqCst), 0);
+    store
+        .with_scoped_buffer(txn_id, &authority, |buffer| {
+            assert_eq!(buffer.ops_count(), 0);
+            assert!(buffer.forgets.is_empty());
+            assert!(buffer.tombstoned.is_empty());
+            assert!(!buffer.request_id_cache.contains_key(&request.request_id));
+            assert!(!buffer.request_hashes.contains_key(&request.request_id));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        reader.memory_lifecycle(anchor).unwrap(),
+        ResidentMemoryLifecycle::Active
+    );
+
+    // A scan with time remaining reaches candidate 66, whose missing peer
+    // makes any traversal past the expiry checkpoint observable.
+    assert!(matches!(
+        handle_forget(request, &ctx).await,
+        Err(OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(message)))
+            if message == ResidentSpaceRecordsError::MemoryOwnerMismatch.to_string()
+    ));
+
+    let draining = resident.begin_close();
+    assert_eq!(draining.active(), 1);
+    drop(ctx);
+    drop(reader);
+    assert_eq!(draining.active(), 0);
+    assert!(draining.try_close().is_ok());
 }
 
 #[test]

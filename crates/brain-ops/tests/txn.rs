@@ -32,9 +32,15 @@ use brain_protocol::envelope::response::{
 // Mock dispatcher: deterministic per-text vector.
 // ---------------------------------------------------------------------------
 
+struct ClockHook {
+    reads_remaining: usize,
+    action: Box<dyn FnOnce() + Send>,
+}
+
 struct TestClock {
     now: std::sync::Mutex<Instant>,
     unix: std::sync::atomic::AtomicU64,
+    hook: std::sync::Mutex<Option<ClockHook>>,
 }
 
 impl TestClock {
@@ -42,6 +48,7 @@ impl TestClock {
         Arc::new(Self {
             now: std::sync::Mutex::new(Instant::now()),
             unix: std::sync::atomic::AtomicU64::new(1_000_000_000_000),
+            hook: std::sync::Mutex::new(None),
         })
     }
 
@@ -56,6 +63,22 @@ impl TestClock {
 
 impl TxnClock for TestClock {
     fn monotonic_now(&self) -> Instant {
+        let action = {
+            let mut hook = self.hook.lock().unwrap();
+            if let Some(pending) = hook.as_mut() {
+                pending.reads_remaining -= 1;
+                if pending.reads_remaining == 0 {
+                    hook.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = action {
+            (hook.action)();
+        }
         *self.now.lock().unwrap()
     }
     fn unix_nanos(&self) -> u64 {
@@ -1846,6 +1869,77 @@ fn txn_noop_forget_shares_phase_capacity() {
                 .was_already_forgotten
         );
         assert_eq!(commit(&fix, txn).await.operations_applied, 1);
+    })
+}
+
+#[test]
+fn txn_forget_uses_one_committed_snapshot() {
+    use brain_core::{EdgeKind, EdgeKindRef, NodeRef};
+    use brain_metadata::tables::edge::{
+        unlink, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE,
+    };
+
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let source = encode(&fix, [1; 16], "snapshot source", None).await;
+        let target = encode(&fix, [2; 16], "snapshot target", None).await;
+        dispatch(
+            RequestBody::Link(link_req(
+                source,
+                target,
+                EdgeKindWire::Caused,
+                1.0,
+                [3; 16],
+                None,
+            )),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+
+        let txn = [4; 16];
+        begin(&fix, txn, 60).await;
+        let store = brain_ops::test_support::store_of_memory(&fix.ctx, target.into());
+        // The first clock read checks replay and capacity. The second occurs
+        // at the recording lock after the committed lifecycle read.
+        *fix.clock.hook.lock().unwrap() = Some(ClockHook {
+            reads_remaining: 2,
+            action: Box::new(move || {
+                let write = store.write_txn().unwrap();
+                {
+                    let mut edges = write.open_table(EDGES_TABLE).unwrap();
+                    let mut reverse = write.open_table(EDGES_REVERSE_TABLE).unwrap();
+                    assert!(unlink(
+                        &mut edges,
+                        &mut reverse,
+                        NodeRef::Memory(source.into()),
+                        EdgeKindRef::Builtin(EdgeKind::Caused),
+                        NodeRef::Memory(target.into()),
+                        zero_disambiguator(),
+                    )
+                    .unwrap());
+                }
+                write.commit().unwrap();
+            }),
+        });
+
+        let response = dispatch_forget(&fix, forget_req(target, [5; 16], Some(txn)))
+            .await
+            .unwrap();
+        assert!(fix.clock.hook.lock().unwrap().is_none());
+        assert_eq!(response.memory_id, target);
+        assert!(!response.was_already_forgotten);
+        assert_eq!(response.edges_removed, 1);
+        assert_eq!(abort(&fix, txn).await.operations_discarded, 1);
+
+        let fresh_txn = [6; 16];
+        begin(&fix, fresh_txn, 60).await;
+        let fresh = dispatch_forget(&fix, forget_req(target, [7; 16], Some(fresh_txn)))
+            .await
+            .unwrap();
+        assert!(!fresh.was_already_forgotten);
+        assert_eq!(fresh.edges_removed, 0);
     })
 }
 

@@ -30,8 +30,8 @@ pub use resident_space_directory::{
     ResidentSpaceDirectory, ResidentSpaceDirectoryError,
 };
 pub use resident_space_records::{
-    ClosedSpaceRecords, DrainingSpaceRecords, ResidentSpaceRecords, ResidentSpaceRecordsError,
-    ResidentSpaceUse, SpaceMemoryQuery,
+    ClosedSpaceRecords, DrainingSpaceRecords, ResidentMemoryLifecycle, ResidentSpaceRecords,
+    ResidentSpaceRecordsError, ResidentSpaceUse, SpaceMemoryQuery,
 };
 pub use result::{
     DerivedInference, EncodeResult, EvidenceItem, ForgetResult, InferenceKind, InferenceStep,

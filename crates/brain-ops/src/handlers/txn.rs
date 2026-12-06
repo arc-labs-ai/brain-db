@@ -400,7 +400,13 @@ pub struct TxnBuffer {
     /// For request-hash conflict detection on intra-txn replay.
     pub request_hashes: HashMap<[u8; 16], [u8; 32]>,
     replay_only_forgets: u32,
+    forget_preview_identity: Option<Arc<()>>,
     operation_order: Vec<TxnBufferOperationIndex>,
+}
+
+pub struct ForgetOverlayRevision {
+    identity: Arc<()>,
+    operations: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -571,6 +577,41 @@ impl TxnBuffer {
             Some(BufferedReplay::Forget(response)) => Ok(Some(*response)),
             _ => Ok(None),
         }
+    }
+
+    /// Each successful scoped overlay mutation consumes a buffer slot.
+    pub fn forget_overlay_revision(&mut self) -> ForgetOverlayRevision {
+        ForgetOverlayRevision {
+            identity: Arc::clone(
+                self.forget_preview_identity
+                    .get_or_insert_with(Arc::default),
+            ),
+            operations: self.capacity_used(),
+        }
+    }
+
+    /// Return a replay, record the current preview, or signal that a fresh
+    /// snapshot is required. A stale preview cannot enter the reply cache.
+    pub fn record_forget_if_current(
+        &mut self,
+        revision: &ForgetOverlayRevision,
+        forget: BufferedForget,
+        preview: Result<(brain_planner::ForgetOutcome, u32), OpError>,
+    ) -> Result<Option<ForgetResponse>, OpError> {
+        if let Some(response) = self.replay_forget(forget.request_id, forget.request_hash)? {
+            return Ok(Some(response));
+        }
+        if revision.operations != self.capacity_used()
+            || !self
+                .forget_preview_identity
+                .as_ref()
+                .is_some_and(|identity| Arc::ptr_eq(identity, &revision.identity))
+        {
+            return Ok(None);
+        }
+        self.check_capacity_for_push()?;
+        let (outcome, edges_removed) = preview?;
+        Ok(Some(self.record_forget(forget, outcome, edges_removed)))
     }
 
     pub fn record_forget(
@@ -1140,6 +1181,32 @@ impl TxnStore {
         authority: &TxnAuthority,
         f: impl FnOnce(&mut TxnBuffer) -> Result<R, OpError>,
     ) -> Result<R, OpError> {
+        self.with_scoped_entry(txn_id, authority, |entry, now| {
+            entry.with_active_buffer(now, f)
+        })
+    }
+
+    pub fn scoped_preview_deadline(
+        &self,
+        txn_id: TxnId,
+        authority: &TxnAuthority,
+    ) -> Result<Instant, OpError> {
+        self.with_scoped_entry(txn_id, authority, TxnEntry::touch_active)
+    }
+
+    pub fn check_preview_deadline(&self, deadline: Instant) -> Result<(), OpError> {
+        if self.clock.monotonic_now() >= deadline {
+            return Err(OpError::TxnExpired);
+        }
+        Ok(())
+    }
+
+    fn with_scoped_entry<R>(
+        &self,
+        txn_id: TxnId,
+        authority: &TxnAuthority,
+        f: impl FnOnce(&mut TxnEntry, Instant) -> Result<R, OpError>,
+    ) -> Result<R, OpError> {
         let mut entries = self.entries.lock();
         let now = self.clock.monotonic_now();
         entries.sweep(now);
@@ -1149,7 +1216,7 @@ impl TxnStore {
             {
                 return Err(OpError::TxnNotFound);
             }
-            entry.with_active_buffer(now, f)
+            f(entry, now)
         })
     }
 
@@ -2617,6 +2684,58 @@ mod tests {
                 space_id: brain_core::SpaceId(uuid::Uuid::nil()),
             });
         }
+    }
+
+    #[test]
+    fn txn_forget_overlay_revision() {
+        let mut buffer = TxnBuffer::default();
+        let forget = BufferedForget {
+            memory_id: MemoryId::from(1u128),
+            mode: ForgetMode::Soft,
+            request_id: [1; 16],
+            request_hash: [1; 32],
+            created_at_unix_nanos: 0,
+            space_id: SpaceId(uuid::Uuid::nil()),
+        };
+        let stale = buffer.forget_overlay_revision();
+        let earlier = BufferedForget {
+            memory_id: MemoryId::from(2u128),
+            request_id: [2; 16],
+            request_hash: [2; 32],
+            ..forget
+        };
+        buffer.record_forget(earlier, brain_planner::ForgetOutcome::Tombstoned, 0);
+        let preview = |edges| Ok((brain_planner::ForgetOutcome::Tombstoned, edges));
+        assert!(buffer
+            .record_forget_if_current(&stale, forget, preview(9))
+            .unwrap()
+            .is_none());
+        assert!(buffer
+            .replay_forget(forget.request_id, forget.request_hash)
+            .unwrap()
+            .is_none());
+        assert!(!buffer.tombstoned.contains(&forget.memory_id));
+
+        let current = buffer.forget_overlay_revision();
+        let response = buffer
+            .record_forget_if_current(&current, forget, preview(8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.edges_removed, 8);
+        assert!(buffer.tombstoned.contains(&forget.memory_id));
+        let replay = buffer
+            .record_forget_if_current(&stale, forget, preview(9))
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.edges_removed, 8);
+        assert_eq!(buffer.ops_count(), 2);
+
+        let mut replacement = TxnBuffer::default();
+        replacement.forget_overlay_revision();
+        assert!(replacement
+            .record_forget_if_current(&stale, forget, preview(9))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

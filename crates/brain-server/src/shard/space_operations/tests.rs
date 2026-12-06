@@ -4,8 +4,8 @@ use std::time::Duration;
 use brain_core::{MemoryKind, RequestId, Salience, SessionId};
 use brain_metadata::{
     tables::memory::{MemoryMetadata, MemorySubject},
-    MetadataDb, SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation,
-    StagedSpaceRegistration,
+    MetadataDb, PlacementState, ReservePlacement, SpacePlacements, SpaceProvisionOutcome,
+    SpacePublicationContinuation, StagedSpaceRegistration,
 };
 use brain_ops::write::{Write, WriteId};
 use brain_ops::writer::{channel_wal_sink, WalAppendMessage};
@@ -336,62 +336,209 @@ async fn native_space_create_dispatch_publishes_distinct_sibling_generations() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn native_space_create_refuses_damaged_custody_without_replacing_it() {
+async fn native_space_create_refuses_missing_or_damaged_custody() {
+    use std::os::unix::fs::MetadataExt;
+
     use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
     use brain_protocol::{RequestBody, SpaceCreateRequest};
 
-    let fixture = Fixture::new();
-    let Fixture {
-        _root: root,
-        stores,
-        keys,
-        namespace,
-        paths,
-        ..
-    } = fixture;
-    let control = stores.get(namespace).unwrap();
-    drop(control);
-    drop(stores);
-    let damaged = b"unrecognized generation custody bytes";
-    std::fs::write(paths.spaces_keystore(), damaged).unwrap();
+    for missing in [false, true] {
+        let Fixture {
+            _root: root,
+            stores,
+            keys,
+            paths,
+            ..
+        } = Fixture::new();
+        drop(stores);
+        let custody_path = paths.spaces_keystore();
+        let retained = root.path().join("retained-generation-custody");
+        std::fs::rename(&custody_path, &retained).unwrap();
+        let before = if missing {
+            None
+        } else {
+            std::fs::write(&custody_path, [0_u8]).unwrap();
+            Some(std::fs::metadata(&custody_path).unwrap())
+        };
 
+        let embedder = Arc::new(NativeFixtureEmbedder::default());
+        let mut config = ShardSpawnConfig::new(root.path(), embedder)
+            .with_fixture_key_sources()
+            .with_generation_custody(Some(keys));
+        config.rerank.enabled = false;
+        let (handle, joiner) = spawn_shard(0, config).unwrap();
+        let space = SpaceId::from([46; 16]);
+        let caller = RequestCaller::from_scope(
+            space,
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        )
+        .with_space_string("native-create-damaged".into());
+        assert!(matches!(
+            handle
+                .dispatch_op(
+                    RequestBody::SpaceCreate(SpaceCreateRequest {
+                        metadata: None,
+                        request_id: [46; 16],
+                        act_as: None,
+                    }),
+                    caller,
+                    tracing::Span::none(),
+                )
+                .await,
+            Err(DispatchError::Op(OpError::NamespaceStorageUnavailable { detail }))
+                if detail.contains("keystore.unopenable")
+                    && (!missing || detail.contains("existing generation custody state is missing"))
+        ));
+        drop(handle);
+        tokio::task::spawn_blocking(move || joiner.join())
+            .await
+            .unwrap()
+            .unwrap();
+
+        if let Some(before) = before {
+            let after = std::fs::metadata(&custody_path).unwrap();
+            assert_eq!(after.ino(), before.ino());
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        } else {
+            assert_eq!(
+                std::fs::symlink_metadata(&custody_path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+
+        let control = MetadataDb::open(paths.metadata_db()).unwrap();
+        let placements = SpacePlacements::new(control.db(), paths.uuid(), LIMIT).unwrap();
+        assert!(placements.lookup(space).unwrap().is_none());
+    }
+
+    const RESERVED_NAMESPACE: &str = "native_reserved_custody";
+    let root = tempfile::tempdir().unwrap();
+    let shard_root = root.path().join("0");
+    brain_storage::ensure_dirs(&shard_root).unwrap();
+    let layout = ShardPaths::at(&shard_root);
+    let shared = Arc::new(MetadataDb::open(layout.metadata_db()).unwrap());
+    let write = shared.write_txn().unwrap();
+    let namespace =
+        brain_metadata::namespace::namespace_intern_or_get(&write, RESERVED_NAMESPACE, 1).unwrap();
+    write.commit().unwrap();
+    let catalog = brain_storage::NamespaceCatalog::reconcile(
+        &shard_root,
+        &[(namespace.raw(), RESERVED_NAMESPACE.to_owned())],
+    )
+    .unwrap();
+    let paths = catalog.lookup(namespace).unwrap();
+    std::fs::create_dir_all(paths.root()).unwrap();
+    let control = MetadataDb::open(paths.metadata_db()).unwrap();
+    let placements = SpacePlacements::new(control.db(), paths.uuid(), LIMIT).unwrap();
+    placements.initialize().unwrap();
+    let reserved_space = SpaceId::from([48; 16]);
+    let reserved_identity = SpaceIdentity::new(
+        paths.uuid(),
+        reserved_space,
+        uuid::Uuid::from_bytes([49; 16]),
+    )
+    .unwrap();
+    let registration = StagedSpaceRegistration::new(
+        paths.uuid(),
+        reserved_space,
+        [48; 16],
+        10,
+        "reservation-only".into(),
+        None,
+    )
+    .unwrap();
+    let reservation = registration.reservation(reserved_identity).unwrap();
+    let ReservePlacement::Reserved(reserved) = placements.reserve(reservation).unwrap() else {
+        panic!("the fresh namespace must persist its first reservation");
+    };
+    assert_eq!(reserved.state(), PlacementState::Reserved);
+    let (records, cursor) = placements
+        .placement_page(None, NonZeroUsize::new(2).unwrap())
+        .unwrap()
+        .into_parts();
+    assert_eq!(records, vec![reserved]);
+    assert!(cursor.is_none());
+    let custody_path = paths.spaces_keystore();
+    assert_eq!(
+        std::fs::symlink_metadata(&custody_path).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let replica_path = root
+        .path()
+        .join("replica")
+        .join(paths.uuid().to_string())
+        .join("spaces");
+    drop(brain_crypto::FileReplica::new(&replica_path).unwrap());
+    drop(placements);
+    drop(control);
+    drop(catalog);
+    drop(shared);
+
+    let key_config = crate::config::KeystoreConfig {
+        dir: Some(root.path().join("keys")),
+        replica_dir: Some(root.path().join("replica")),
+        signing_seed: None,
+    };
+    let keys = Arc::new(super::super::keys::open(&key_config, root.path(), None).unwrap());
     let embedder = Arc::new(NativeFixtureEmbedder::default());
     let mut config = ShardSpawnConfig::new(root.path(), embedder)
         .with_fixture_key_sources()
         .with_generation_custody(Some(keys));
     config.rerank.enabled = false;
     let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let candidate = SpaceId::from([50; 16]);
     let caller = RequestCaller::from_scope(
-        SpaceId::from([46; 16]),
+        candidate,
         [7; 16],
         [8; 16],
-        NAMESPACE.into(),
+        RESERVED_NAMESPACE.into(),
         brain_metadata::api_keys::bits::ENCODE,
     )
-    .with_space_string("native-create-damaged".into());
-    assert!(matches!(
-        handle
-            .dispatch_op(
-                RequestBody::SpaceCreate(SpaceCreateRequest {
-                    metadata: None,
-                    request_id: [46; 16],
-                    act_as: None,
-                }),
-                caller,
-                tracing::Span::none(),
-            )
-            .await,
-        Err(DispatchError::Op(_))
-    ));
-    assert_eq!(
-        std::fs::read(paths.spaces_keystore()).unwrap().as_slice(),
-        damaged
+    .with_space_string("native-reservation-only".into());
+    let outcome = handle
+        .dispatch_op(
+            RequestBody::SpaceCreate(SpaceCreateRequest {
+                metadata: None,
+                request_id: [50; 16],
+                act_as: None,
+            }),
+            caller,
+            tracing::Span::none(),
+        )
+        .await;
+    assert!(
+        matches!(
+            &outcome,
+            Err(DispatchError::Op(OpError::NamespaceStorageUnavailable { detail }))
+                if detail.contains("keystore.unopenable")
+                    && detail.contains("existing generation custody state is missing")
+        ),
+        "reservation-only create must fail closed: {outcome:?}"
     );
     drop(handle);
     tokio::task::spawn_blocking(move || joiner.join())
         .await
         .unwrap()
         .unwrap();
+
+    assert_eq!(
+        std::fs::symlink_metadata(&custody_path).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let control = MetadataDb::open(paths.metadata_db()).unwrap();
+    let placements = SpacePlacements::new(control.db(), paths.uuid(), LIMIT).unwrap();
+    assert_eq!(placements.lookup(reserved_space).unwrap(), Some(reserved));
+    assert!(placements.lookup(candidate).unwrap().is_none());
+    let (records, cursor) = placements
+        .placement_page(None, NonZeroUsize::new(2).unwrap())
+        .unwrap()
+        .into_parts();
+    assert_eq!(records, vec![reserved]);
+    assert!(cursor.is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -625,21 +772,20 @@ fn txn_owner_request_validation() {
         )
         .unwrap();
 
-        assert_eq!(
-            owner
-                .clone()
-                .authorize_transaction_request(caller.clone(), txn_id, Arc::clone(&store))
-                .await
-                .unwrap(),
-            expected
-        );
+        let (authority, reader) = owner
+            .clone()
+            .authorize_transaction_request_with_reader(caller.clone(), txn_id, Arc::clone(&store))
+            .await
+            .unwrap();
+        assert_eq!(authority, expected);
+        assert_eq!(reader.identity(), fixture.first);
         let sibling = fixture
             .first_party_caller(fixture.sibling)
             .with_session_id(connection_id);
         assert!(matches!(
             owner
                 .clone()
-                .authorize_transaction_request(sibling, txn_id, Arc::clone(&store))
+                .authorize_transaction_request_with_reader(sibling, txn_id, Arc::clone(&store))
                 .await,
             Err(brain_ops::OpError::TxnNotFound)
         ));

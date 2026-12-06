@@ -22,7 +22,8 @@
 //!   ns/<uuid>/statements.tantivy/   (typed-graph — directory, per namespace)
 //!   ns/<uuid>/memory_text.tantivy/  (typed-graph — directory, per namespace)
 //!   ns/<uuid>/keystore/entity.keystore  (per namespace — the entity key tree)
-//!   ns/<uuid>/keystore/spaces.keystore  (per namespace — every space key)
+//!   ns/<uuid>/keystore/spaces.keystore  (per namespace — exact-generation custody)
+//!   ns/<uuid>/keystore/registry-spaces.keystore  (per namespace — registry space keys)
 //! ```
 //!
 //! **A namespace is one directory, named by its deployment-unique address.**
@@ -160,9 +161,11 @@ pub const KEYSTORE_DIR: &str = "keystore";
 /// namespace, under the reserved entity scope.
 pub const ENTITY_KEYSTORE_FILE: &str = "entity.keystore";
 
-/// `keystore/spaces.keystore` — every space key in one namespace, so a purge
-/// can destroy one space's key and no other.
+/// `keystore/spaces.keystore` — exact-generation custody for one namespace.
 pub const SPACES_KEYSTORE_FILE: &str = "spaces.keystore";
+
+/// `keystore/registry-spaces.keystore` — the namespace registry's space keys.
+pub const REGISTRY_SPACES_KEYSTORE_FILE: &str = "registry-spaces.keystore";
 
 /// `aids.cache` — the retrieval aids, beside the row store they were taken
 /// out of.
@@ -398,9 +401,15 @@ impl NamespacePaths {
     }
 
     #[must_use]
-    /// Every space key in this namespace.
+    /// Exact-generation custody for this namespace.
     pub fn spaces_keystore(&self) -> PathBuf {
         self.keystore_dir().join(SPACES_KEYSTORE_FILE)
+    }
+
+    #[must_use]
+    /// Namespace registry space keys.
+    pub fn registry_spaces_keystore(&self) -> PathBuf {
+        self.keystore_dir().join(REGISTRY_SPACES_KEYSTORE_FILE)
     }
 }
 
@@ -654,6 +663,7 @@ mod tests {
             p.statements_tantivy(),
             p.entity_keystore(),
             p.spaces_keystore(),
+            p.registry_spaces_keystore(),
             p.llm_credentials_db(),
         ] {
             assert!(
@@ -663,6 +673,8 @@ mod tests {
             );
         }
         assert_ne!(p.entity_keystore(), p.spaces_keystore());
+        assert_ne!(p.registry_spaces_keystore(), p.spaces_keystore());
+        assert_ne!(p.registry_spaces_keystore(), p.entity_keystore());
     }
 
     /// The directory name does not move when the namespace is renamed: it is

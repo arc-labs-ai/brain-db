@@ -544,6 +544,54 @@ fn link_contradicts_allows_negative_weight() {
 // ===========================================================================
 
 #[test]
+fn unlink_to_forgotten_memory_reports_existing_edge_in_txn() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let a = encode(&fix, [1; 16], "alpha").await;
+        let b = encode(&fix, [2; 16], "beta").await;
+        unwrap_link(
+            dispatch(
+                RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.5, [3; 16])),
+                RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let write = fix.metadata.write_txn().unwrap();
+        {
+            let mut memories = write.open_table(MEMORIES_TABLE).unwrap();
+            let mut row = memories
+                .get_mut(MemoryId::from(b).to_be_bytes())
+                .unwrap()
+                .unwrap();
+            let mut value = row.value();
+            value.set_flag(brain_metadata::tables::memory::flags::ACTIVE, false);
+            assert!(value.is_tombstoned());
+            row.insert(&value).unwrap();
+        }
+        write.commit().unwrap();
+        assert!(edge_exists(&fix, a, CoreEdgeKind::Caused, b));
+
+        let txn_id = [5; 16];
+        begin_link_txn(&fix, txn_id).await;
+        let mut req = unlink_req(a, b, EdgeKindWire::Caused, [4; 16]);
+        req.txn_id = Some(txn_id);
+        let response = unwrap_unlink(
+            dispatch(
+                RequestBody::Unlink(req),
+                RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(response.removed);
+    })
+}
+
+#[test]
 fn unlink_removes_existing_edge_and_decrements_counts() {
     run_in_glommio(|| async {
         let fix = build_fixture();

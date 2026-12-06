@@ -8,11 +8,17 @@ pub use search::SpaceMemoryQuery;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use brain_core::{MemoryId, NamespaceId, RequestId, SlotIndex, MAX_SLOT_INDEX, VECTOR_DIM};
+use brain_core::{
+    EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, RequestId, SlotIndex, TxnId,
+    MAX_SLOT_INDEX, VECTOR_DIM,
+};
 use brain_metadata::{
-    read_space_encode_receipt,
+    read_space_encode_receipt, read_space_txn_receipt,
     registry::{self, RegistryError},
-    tables::edge::{list_memory_edges_from, list_memory_edges_to, EdgeOpError, MemoryEdgePage},
+    tables::edge::{
+        list_memory_edges_from, list_memory_edges_to, visit_memory_incident_edges, EdgeKey,
+        EdgeOpError, MemoryEdgePage, EDGES_TABLE,
+    },
     tables::memory::{MemoryMetadata, MEMORIES_TABLE},
     tables::next_lsn::NEXT_LSN_TABLE,
     tables::slot_version::{version_for_next_occupant, SlotVersionError},
@@ -20,7 +26,8 @@ use brain_metadata::{
     ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, ContentHitRequest,
     GenerationKeyError, MemoryPayloadError, MetadataDb, MetadataDbError, PublishedSpaceRecords,
     RowScope, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpacePlacement, SpaceRecordsError,
-    SpaceRegistrationError, SubjectDataKeys, SubjectId, TextReader,
+    SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError, SubjectDataKeys, SubjectId,
+    TextReader,
 };
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::{
@@ -36,6 +43,14 @@ use super::{SpaceUseDrain, SpaceUseGate, SpaceUsePermit, SpaceUsePermitError};
 
 /// Owned metadata, optional text, and optional vector from one resident snapshot.
 pub type ResidentMemoryContent = (MemoryMetadata, Option<String>, Option<[f32; VECTOR_DIM]>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResidentMemoryLifecycle {
+    Missing,
+    Active,
+    SoftForgotten,
+    HardForgotten,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResidentSpaceRecordsError {
@@ -57,6 +72,8 @@ pub enum ResidentSpaceRecordsError {
     Registration(#[from] SpaceRegistrationError),
     #[error(transparent)]
     EncodeReceipt(#[from] SpaceEncodeReceiptError),
+    #[error(transparent)]
+    TransactionReceipt(#[from] SpaceTxnReceiptError),
     #[error(transparent)]
     EncodeCommit(#[from] MetadataSinkError),
     #[error(transparent)]
@@ -88,6 +105,8 @@ pub enum ResidentSpaceRecordsError {
     Edges(#[from] EdgeOpError),
     #[error("space search exceeds its {resource} budget of {limit}")]
     SearchBudget { resource: &'static str, limit: u64 },
+    #[error("exact-generation memory edge reads require a nonzero result limit")]
+    ZeroMemoryEdgeLimit,
     #[error("space search index: {0}")]
     SearchIndex(String),
 }
@@ -225,8 +244,18 @@ impl ResidentSpaceRecords {
         let permit = self.gate.admission().try_acquire(identity)?;
         Ok(ResidentSpaceUse {
             records: Arc::clone(&self.records),
-            permit,
+            permit: Arc::new(permit),
         })
+    }
+
+    /// Read a terminal commit receipt from this exact generation while holding
+    /// the normal counted resident-use permit.
+    pub fn transaction_receipt(
+        &self,
+        transaction_id: TxnId,
+    ) -> Result<Option<SpaceTxnReceipt>, ResidentSpaceRecordsError> {
+        self.try_acquire(self.identity())?
+            .transaction_receipt(transaction_id)
     }
 
     #[must_use]
@@ -238,15 +267,100 @@ impl ResidentSpaceRecords {
     }
 }
 
-/// Move-only operation ownership, including file lifetime. Keep this on the
-/// blocking worker through the real operation even when its observer cancels.
-/// The Arc MUST drop before the permit: zero counts then imply no read owner.
+/// Counted operation ownership, including file lifetime. A blocking job
+/// retains the charge through completion even when its observer cancels.
+/// The records drop before the permit so zero counts imply no read owner.
 pub struct ResidentSpaceUse {
     records: Arc<Records>,
-    permit: SpaceUsePermit,
+    permit: Arc<SpaceUsePermit>,
+}
+
+/// One exact-generation snapshot for memory lifecycle and incident edge reads.
+pub struct ResidentMemorySnapshot<'a> {
+    owner: &'a ResidentSpaceUse,
+    txn: &'a redb::ReadTransaction,
+    memories: redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+    anchor: MemoryId,
+    anchor_lifecycle: ResidentMemoryLifecycle,
+}
+
+impl ResidentMemorySnapshot<'_> {
+    pub fn anchor_lifecycle(&self) -> ResidentMemoryLifecycle {
+        self.anchor_lifecycle
+    }
+
+    pub fn lifecycle(
+        &self,
+        id: MemoryId,
+    ) -> Result<ResidentMemoryLifecycle, ResidentSpaceRecordsError> {
+        self.owner.memory_lifecycle_from(&self.memories, id)
+    }
+
+    pub fn visit_live_incident_edges<E>(
+        &self,
+        map_error: impl Fn(ResidentSpaceRecordsError) -> E,
+        checkpoint: impl FnMut() -> Result<(), E>,
+        mut visit: impl FnMut(MemoryId, EdgeKind, MemoryId),
+    ) -> Result<(), E> {
+        if self.anchor_lifecycle != ResidentMemoryLifecycle::Active {
+            return Ok(());
+        }
+        let id = self.anchor;
+        visit_memory_incident_edges(
+            self.txn,
+            id,
+            |error| map_error(error.into()),
+            checkpoint,
+            |incoming, kind, peer, _| {
+                let row = self
+                    .owner
+                    .read_edge_peer(&self.memories, peer)
+                    .map_err(&map_error)?;
+                if row.is_active() && !(incoming && peer == id) {
+                    let (source, target) = if incoming { (peer, id) } else { (id, peer) };
+                    visit(source, kind, target);
+                }
+                Ok(())
+            },
+        )
+    }
 }
 
 impl ResidentSpaceUse {
+    /// Share the same counted ownership with a blocking job.
+    pub fn share_for_blocking(&self) -> Self {
+        Self {
+            records: Arc::clone(&self.records),
+            permit: Arc::clone(&self.permit),
+        }
+    }
+
+    pub fn with_memory_snapshot<T, E>(
+        &self,
+        anchor: MemoryId,
+        map_error: impl Fn(ResidentSpaceRecordsError) -> E,
+        read: impl FnOnce(ResidentMemorySnapshot<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let txn = self
+            .records
+            .db
+            .read_txn()
+            .map_err(|error| map_error(MetadataDbError::from(error).into()))?;
+        let memories = txn
+            .open_table(MEMORIES_TABLE)
+            .map_err(|error| map_error(error.into()))?;
+        let anchor_lifecycle = self
+            .memory_lifecycle_from(&memories, anchor)
+            .map_err(map_error)?;
+        read(ResidentMemorySnapshot {
+            owner: self,
+            txn: &txn,
+            memories,
+            anchor,
+            anchor_lifecycle,
+        })
+    }
+
     /// Resolve the identifier for an already reserved shard slot against
     /// this generation's occupancy and version. This check writes no state.
     pub fn memory_id_for_slot(
@@ -276,6 +390,19 @@ impl ResidentSpaceUse {
             self.identity(),
             self.records.namespace,
             request_id,
+        )?)
+    }
+
+    /// Look up a terminal transaction response in this exact records store.
+    pub fn transaction_receipt(
+        &self,
+        transaction_id: TxnId,
+    ) -> Result<Option<SpaceTxnReceipt>, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        Ok(read_space_txn_receipt(
+            &txn,
+            self.identity(),
+            transaction_id,
         )?)
     }
 
@@ -436,23 +563,24 @@ impl ResidentSpaceUse {
         table: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
         edges: &MemoryEdgePage,
     ) -> Result<(), ResidentSpaceRecordsError> {
-        let scope = RowScope::new(self.records.namespace, self.identity().space());
         for (_, peer, _) in &edges.rows {
-            if peer.namespace() != self.records.namespace {
-                return Err(ResidentSpaceRecordsError::MemoryOwnerMismatch);
-            }
-            let peer_row = table
-                .get(peer.to_be_bytes())?
-                .ok_or(ResidentSpaceRecordsError::MemoryOwnerMismatch)?
-                .value();
-            if peer_row.memory_id_bytes != peer.to_be_bytes()
-                || peer_row.namespace_id != scope.namespace_id
-                || peer_row.space_id_bytes != scope.space_id_bytes
-            {
-                return Err(ResidentSpaceRecordsError::MemoryOwnerMismatch);
-            }
+            self.read_edge_peer(table, *peer)?;
         }
         Ok(())
+    }
+
+    fn read_edge_peer(
+        &self,
+        table: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+        peer: MemoryId,
+    ) -> Result<MemoryMetadata, ResidentSpaceRecordsError> {
+        match self.read_memory_row_from(table, peer) {
+            Ok(None) | Err(ResidentSpaceRecordsError::MemoryKeyMismatch) => {
+                Err(ResidentSpaceRecordsError::MemoryOwnerMismatch)
+            }
+            Ok(Some(row)) => Ok(row),
+            Err(error) => Err(error),
+        }
     }
 
     fn payloads(
@@ -500,6 +628,113 @@ impl ResidentSpaceUse {
         self.read_memory_from(&table, id)
     }
 
+    /// Read the lifecycle state of a memory without exposing another space's row.
+    pub fn memory_lifecycle(
+        &self,
+        id: MemoryId,
+    ) -> Result<ResidentMemoryLifecycle, ResidentSpaceRecordsError> {
+        if id.namespace() != self.records.namespace {
+            return Ok(ResidentMemoryLifecycle::Missing);
+        }
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        let table = txn.open_table(MEMORIES_TABLE)?;
+        self.memory_lifecycle_from(&table, id)
+    }
+
+    fn memory_lifecycle_from(
+        &self,
+        table: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+        id: MemoryId,
+    ) -> Result<ResidentMemoryLifecycle, ResidentSpaceRecordsError> {
+        let Some(row) = self.read_memory_row_from(table, id)? else {
+            return Ok(ResidentMemoryLifecycle::Missing);
+        };
+        Ok(
+            if row.flags & brain_metadata::tables::memory::flags::HARD_FORGOTTEN != 0 {
+                ResidentMemoryLifecycle::HardForgotten
+            } else if row.is_active() {
+                ResidentMemoryLifecycle::Active
+            } else {
+                ResidentMemoryLifecycle::SoftForgotten
+            },
+        )
+    }
+
+    /// Read a canonical edge only when both active endpoints belong to this
+    /// exact generation. Missing and foreign IDs remain indistinguishable.
+    pub fn memory_edge_exists(
+        &self,
+        source: MemoryId,
+        kind: EdgeKind,
+        target: MemoryId,
+    ) -> Result<bool, ResidentSpaceRecordsError> {
+        if source.namespace() != self.records.namespace
+            || target.namespace() != self.records.namespace
+        {
+            return Ok(false);
+        }
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        let memories = txn.open_table(MEMORIES_TABLE)?;
+        if self.read_memory_from(&memories, source)?.is_none()
+            || self.read_memory_from(&memories, target)?.is_none()
+        {
+            return Ok(false);
+        }
+        let edges = txn.open_table(EDGES_TABLE)?;
+        let key = EdgeKey {
+            from: NodeRef::Memory(source),
+            kind: EdgeKindRef::Builtin(kind),
+            to: NodeRef::Memory(target),
+            disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
+        }
+        .encode();
+        let exists = edges.get(key.as_slice())?.is_some();
+        Ok(exists)
+    }
+
+    /// Read bounded outgoing and incoming edge pages from one generation
+    /// snapshot. The page total counts candidates before inactive peers are
+    /// removed, so callers can detect an incomplete active-edge result.
+    pub fn memory_edges(
+        &self,
+        id: MemoryId,
+        limit: usize,
+    ) -> Result<Option<(MemoryEdgePage, MemoryEdgePage)>, ResidentSpaceRecordsError> {
+        if limit == 0 {
+            return Err(ResidentSpaceRecordsError::ZeroMemoryEdgeLimit);
+        }
+        if id.namespace() != self.records.namespace {
+            return Ok(None);
+        }
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        let memories = txn.open_table(MEMORIES_TABLE)?;
+        if self.read_memory_from(&memories, id)?.is_none() {
+            return Ok(None);
+        }
+        let mut outgoing = list_memory_edges_from(&txn, id, None, limit)?;
+        let mut incoming = list_memory_edges_to(&txn, id, None, limit)?;
+        self.check_edge_owners(&memories, &outgoing)?;
+        self.check_edge_owners(&memories, &incoming)?;
+        self.retain_active_edge_peers(&memories, &mut outgoing)?;
+        self.retain_active_edge_peers(&memories, &mut incoming)?;
+        Ok(Some((outgoing, incoming)))
+    }
+
+    fn retain_active_edge_peers(
+        &self,
+        memories: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+        page: &mut MemoryEdgePage,
+    ) -> Result<(), ResidentSpaceRecordsError> {
+        let mut active = Vec::with_capacity(page.rows.len());
+        for (kind, peer, data) in std::mem::take(&mut page.rows) {
+            if self.read_memory_from(memories, peer)?.is_some() {
+                active.push((kind, peer, data));
+            }
+        }
+        page.rows = active;
+        Ok(())
+    }
+
     /// The query plan/configuration supplies the ceiling. Check it before
     /// transaction admission or result allocation; preserve order and duplicates
     /// in one metadata snapshot, with no raw MVCC or file guard in the result.
@@ -534,6 +769,16 @@ impl ResidentSpaceUse {
         table: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
         id: MemoryId,
     ) -> Result<Option<MemoryMetadata>, ResidentSpaceRecordsError> {
+        Ok(self
+            .read_memory_row_from(table, id)?
+            .filter(MemoryMetadata::is_active))
+    }
+
+    fn read_memory_row_from(
+        &self,
+        table: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+        id: MemoryId,
+    ) -> Result<Option<MemoryMetadata>, ResidentSpaceRecordsError> {
         if id.namespace() != self.records.namespace {
             return Ok(None);
         }
@@ -548,7 +793,7 @@ impl ResidentSpaceUse {
         if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
             return Err(ResidentSpaceRecordsError::MemoryOwnerMismatch);
         }
-        Ok(row.is_active().then_some(row))
+        Ok(Some(row))
     }
 
     /// Hydrate an immutable provisioning decision under this exact counted

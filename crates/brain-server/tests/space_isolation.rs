@@ -21,12 +21,14 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
+#[cfg(feature = "wal-crash-test-hooks")]
+use brain_protocol::envelope::error::ErrorResponse;
 use brain_protocol::envelope::request::{
     EncodeRequest, MemoryInspectRequest, RecallRequest, RequestBody, SpaceCreateRequest,
     TxnAbortRequest, TxnBeginRequest, TxnCommitRequest,
 };
 use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::shared::enums::ErrorCategoryWire;
+use brain_protocol::shared::enums::{ErrorCategoryWire, ErrorCodeWire};
 use brain_protocol::Frame;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -157,7 +159,15 @@ async fn encode_with_request_id(
     text: &str,
     request_id: [u8; 16],
 ) -> (u128, u64) {
-    let req = EncodeRequest {
+    let (opcode, body) = round_trip(client, stream_id, encode_request(text, request_id)).await;
+    match body {
+        ResponseBody::Encode(r) if opcode == Opcode::EncodeResp.as_u16() => (r.memory_id, r.lsn),
+        other => panic!("encode failed: opcode={opcode} body={other:?}"),
+    }
+}
+
+fn encode_request(text: &str, request_id: [u8; 16]) -> RequestBody {
+    RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
         request_id,
@@ -166,12 +176,7 @@ async fn encode_with_request_id(
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
-    };
-    let (opcode, body) = round_trip(client, stream_id, RequestBody::Encode(req)).await;
-    match body {
-        ResponseBody::Encode(r) if opcode == Opcode::EncodeResp.as_u16() => (r.memory_id, r.lsn),
-        other => panic!("encode failed: opcode={opcode} body={other:?}"),
-    }
+    })
 }
 
 async fn encode_in_transaction(
@@ -244,13 +249,41 @@ async fn stage_transaction_link_unlink_forget(
             act_as: None,
         }),
     ];
-    for (index, request) in requests.into_iter().enumerate() {
-        let (_, response) = round_trip(client, 7 + index as u32 * 2, request).await;
-        assert!(
-            !matches!(response, ResponseBody::Error(_)),
-            "transaction operation {index} failed: {response:?}"
-        );
+    let [link_survivor, link_unlinked, unlink, forget] = requests;
+    for (stream_id, request, target_id) in [
+        (7, link_survivor, survivor_id),
+        (9, link_unlinked, unlinked_id),
+    ] {
+        let (opcode, response) = round_trip(client, stream_id, request).await;
+        assert_eq!(opcode, Opcode::LinkResp.as_u16(), "{response:?}");
+        let ResponseBody::Link(response) = response else {
+            panic!("expected LINK preview: {response:?}");
+        };
+        assert_eq!(response.source, source_id);
+        assert_eq!(response.target, target_id);
+        assert_eq!(response.kind, EdgeKindWire::References);
+        assert_eq!(response.weight, 1.0);
+        assert!(response.created_at_unix_nanos > 0);
+        assert!(!response.already_existed);
     }
+    let (opcode, response) = round_trip(client, 11, unlink).await;
+    assert_eq!(opcode, Opcode::UnlinkResp.as_u16(), "{response:?}");
+    let ResponseBody::Unlink(response) = response else {
+        panic!("expected UNLINK preview: {response:?}");
+    };
+    assert_eq!(response.source, source_id);
+    assert_eq!(response.target, unlinked_id);
+    assert_eq!(response.kind, EdgeKindWire::References);
+    assert!(response.removed);
+
+    let (opcode, response) = round_trip(client, 13, forget).await;
+    assert_eq!(opcode, Opcode::ForgetResp.as_u16(), "{response:?}");
+    let ResponseBody::Forget(response) = response else {
+        panic!("expected FORGET preview: {response:?}");
+    };
+    assert_eq!(response.memory_id, forgotten_id);
+    assert!(!response.was_already_forgotten);
+    assert_eq!(response.edges_removed, 0);
 }
 
 #[cfg(feature = "wal-crash-test-hooks")]
@@ -375,6 +408,1068 @@ async fn native_txn_operation_admission() {
     assert!(!reference_targets.contains(&unlinked_id));
 }
 
+#[cfg(feature = "wal-crash-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_txn_admission_refusal_retry() {
+    use brain_storage::wal::payload::{SpaceTransactionOperationPayload, SpaceTransactionPayload};
+    use brain_storage::wal::{WalReader, WalRecord, WalRecordKind};
+
+    let data_dir = tempfile::tempdir().expect("isolated transaction refusal directory");
+    let root = data_dir.path();
+    seed_test_namespace(root);
+    let target_space = [0xA1; 16];
+    let sibling_space = [0xA2; 16];
+    let seed = start_with_real_keystore(root).await;
+    let mut target = connect_preview_client(&seed, target_space).await;
+    let mut sibling = connect_preview_client(&seed, sibling_space).await;
+    create_space(&mut target, 1).await;
+    create_space(&mut sibling, 1).await;
+    drop(target);
+    drop(sibling);
+    seed.stop().await;
+    let namespace = test_namespace_paths(root);
+    let (target_records, _) = generation_records_paths(root, target_space, sibling_space);
+
+    let server = start_with_real_keystore(root).await;
+    let mut target = connect_preview_client(&server, target_space).await;
+    let mut sibling = connect_preview_client(&server, sibling_space).await;
+    let txn_id = [0xA3; 16];
+    let encode_ids = [[0xA4; 16], [0xA5; 16]];
+    begin_preview_transaction(&mut target, txn_id).await;
+    let (source_id, _) =
+        encode_in_transaction(&mut target, 3, "refusal source", encode_ids[0], txn_id).await;
+    let (destination_id, _) =
+        encode_in_transaction(&mut target, 5, "refusal target", encode_ids[1], txn_id).await;
+
+    let shard = root.join("0");
+    let shard_uuid = std::fs::read(shard.join("shard.uuid"))
+        .expect("read isolated shard identity")
+        .try_into()
+        .expect("shard identity is sixteen bytes");
+    let read_wal = || {
+        WalReader::open(shard.join("wal"), shard_uuid)
+            .expect("open isolated shard WAL")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("decode isolated shard WAL")
+    };
+    let transaction_frames = |records: &[WalRecord]| {
+        records
+            .iter()
+            .filter(|record| record.kind == WalRecordKind::SpaceTransaction)
+            .map(|record| {
+                SpaceTransactionPayload::decode(&record.payload)
+                    .expect("decode isolated shard transaction")
+            })
+            .filter(|frame| frame.transaction_id().0.as_bytes() == &txn_id)
+            .collect::<Vec<_>>()
+    };
+    let baseline = read_wal();
+    assert!(transaction_frames(&baseline).is_empty());
+
+    let link = |request_id, weight| {
+        RequestBody::Link(LinkRequest {
+            source: source_id,
+            target: destination_id,
+            kind: EdgeKindWire::References,
+            weight,
+            request_id,
+            txn_id: Some(txn_id),
+            act_as: None,
+        })
+    };
+    preview_error(
+        round_trip(&mut sibling, 3, link([0xA6; 16], 0.5)).await,
+        ErrorCodeWire::TxnNotFound,
+    );
+    let after_wrong_scope = read_wal();
+    assert_eq!(after_wrong_scope, baseline, "wrong scope changed the WAL");
+    assert!(transaction_frames(&after_wrong_scope).is_empty());
+
+    let error = preview_error(
+        round_trip(&mut target, 7, link([0xA7; 16], 2.0)).await,
+        ErrorCodeWire::InvalidArgument,
+    );
+    assert!(error.message.contains("weight 2 out of range"), "{error:?}");
+    let after_invalid = read_wal();
+    assert_eq!(
+        after_invalid, after_wrong_scope,
+        "invalid LINK changed the WAL"
+    );
+    assert!(transaction_frames(&after_invalid).is_empty());
+
+    let accepted_link_id = [0xA8; 16];
+    let (opcode, body) = round_trip(&mut target, 9, link(accepted_link_id, 0.5)).await;
+    assert_eq!(opcode, Opcode::LinkResp.as_u16(), "{body:?}");
+    assert!(matches!(body, ResponseBody::Link(_)));
+    let (opcode, body) = round_trip(
+        &mut target,
+        11,
+        RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnCommitResp.as_u16(), "{body:?}");
+    let ResponseBody::TxnCommit(commit) = body else {
+        panic!("expected transaction commit response: {body:?}");
+    };
+    assert_eq!(commit.txn_id, txn_id);
+    assert_eq!(commit.operations_applied, 3);
+
+    let committed = transaction_frames(&read_wal());
+    let [frame] = committed.as_slice() else {
+        panic!("expected one transaction frame, found {}", committed.len());
+    };
+    drop(target);
+    drop(sibling);
+    server.stop().await;
+
+    let identity = frame.identity();
+    let frame_paths = brain_storage::SpaceGenerationPaths::new(&shard, &namespace, identity)
+        .expect("derive WAL owner's exact generation paths");
+    assert_eq!(frame_paths.records(), target_records);
+    assert_eq!(frame.members().len(), commit.operations_applied as usize);
+    let [source, destination, edge] = frame.members() else {
+        panic!("expected two ENCODEs followed by one LINK");
+    };
+    for (member, request_id, memory_id) in [
+        (source, encode_ids[0], source_id),
+        (destination, encode_ids[1], destination_id),
+    ] {
+        assert_eq!(member.request_id().0.as_bytes(), &request_id);
+        let SpaceTransactionOperationPayload::Encode(encode) = member.payload() else {
+            panic!("expected ENCODE: {:?}", member.payload());
+        };
+        let body = encode
+            .body_for(identity, frame.local_namespace())
+            .expect("ENCODE belongs to the transaction owner");
+        assert_eq!(body.memory_id.raw(), memory_id);
+    }
+    assert_eq!(edge.request_id().0.as_bytes(), &accepted_link_id);
+    let SpaceTransactionOperationPayload::Link(link) = edge.payload() else {
+        panic!("expected LINK: {:?}", edge.payload());
+    };
+    assert_eq!(link.source, brain_core::NodeRef::Memory(source_id.into()));
+    assert_eq!(
+        link.target,
+        brain_core::NodeRef::Memory(destination_id.into())
+    );
+    assert_eq!(
+        link.edge_kind,
+        brain_core::EdgeKindRef::Builtin(brain_core::EdgeKind::References)
+    );
+    assert_eq!(link.weight, 0.5);
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_txn_precommitted_targets() {
+    let data_dir = tempfile::tempdir().expect("isolated precommitted transaction directory");
+    seed_test_namespace(data_dir.path());
+    let target_space = [0xD1; 16];
+    let sibling_space = [0xD2; 16];
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut target = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect precommitted target");
+    let mut sibling = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect equal-ID sibling");
+    handshake_as(
+        &mut target,
+        &server.mint("test", target_space, brain_metadata::api_keys::bits::FULL),
+    )
+    .await;
+    handshake_as(
+        &mut sibling,
+        &server.mint("test", sibling_space, brain_metadata::api_keys::bits::FULL),
+    )
+    .await;
+    create_space(&mut target, 1).await;
+    create_space(&mut sibling, 1).await;
+
+    let source_text = "precommitted transaction source";
+    let target_text = "precommitted transaction target";
+    let source_id = encode(&mut target, 3, source_text).await;
+    let target_id = encode(&mut target, 5, target_text).await;
+    let stale_peer_id = encode(&mut target, 7, "forgotten stale-edge peer").await;
+    let sibling_source_id = encode(&mut sibling, 3, "sibling source").await;
+    let sibling_target_id = encode(&mut sibling, 5, "sibling target").await;
+    assert_ne!(source_id, sibling_source_id);
+    assert_ne!(target_id, sibling_target_id);
+
+    server.stop().await;
+    drop(target);
+    drop(sibling);
+    let (target_records, sibling_records) =
+        generation_records_paths(data_dir.path(), target_space, sibling_space);
+    link_generation_memories(&target_records, source_id, target_id);
+    link_generation_memories(&target_records, source_id, stale_peer_id);
+    forget_generation_memory(&target_records, stale_peer_id);
+    copy_generation_memories(
+        &target_records,
+        &sibling_records,
+        &[source_id, target_id],
+        sibling_space,
+    );
+
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut target = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("reconnect precommitted target after copied sibling rows");
+    let mut sibling = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("reconnect sibling with equal memory IDs");
+    handshake_as(
+        &mut target,
+        &server.mint("test", target_space, brain_metadata::api_keys::bits::FULL),
+    )
+    .await;
+    handshake_as(
+        &mut sibling,
+        &server.mint("test", sibling_space, brain_metadata::api_keys::bits::FULL),
+    )
+    .await;
+
+    let target_txn = [0xD4; 16];
+    let sibling_txn = [0xD5; 16];
+    for (client, stream_id, txn_id) in
+        [(&mut target, 9, target_txn), (&mut sibling, 9, sibling_txn)]
+    {
+        let (opcode, body) = round_trip(
+            client,
+            stream_id,
+            RequestBody::TxnBegin(TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 30,
+                act_as: None,
+            }),
+        )
+        .await;
+        assert_eq!(opcode, Opcode::TxnBeginResp.as_u16());
+        assert!(matches!(body, ResponseBody::TxnBegin(_)));
+    }
+
+    let link_request = LinkRequest {
+        source: source_id,
+        target: target_id,
+        kind: EdgeKindWire::References,
+        weight: 0.75,
+        request_id: [0xD6; 16],
+        txn_id: Some(target_txn),
+        act_as: None,
+    };
+    let (opcode, body) = round_trip(&mut target, 11, RequestBody::Link(link_request.clone())).await;
+    assert_eq!(opcode, Opcode::LinkResp.as_u16());
+    let ResponseBody::Link(link_response) = body else {
+        panic!("expected LINK response: {body:?}");
+    };
+    assert!(link_response.already_existed);
+    let (opcode, body) = round_trip(
+        &mut target,
+        13,
+        RequestBody::Unlink(UnlinkRequest {
+            source: source_id,
+            target: target_id,
+            kind: EdgeKindWire::References,
+            request_id: [0xD7; 16],
+            txn_id: Some(target_txn),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::UnlinkResp.as_u16());
+    assert!(matches!(body, ResponseBody::Unlink(response) if response.removed));
+    let (opcode, body) = round_trip(
+        &mut target,
+        15,
+        RequestBody::Forget(ForgetRequest {
+            memory_id: target_id,
+            mode: ForgetMode::Hard,
+            request_id: [0xD8; 16],
+            txn_id: Some(target_txn),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::ForgetResp.as_u16());
+    assert!(
+        matches!(body, ResponseBody::Forget(response) if !response.was_already_forgotten && response.edges_removed == 0)
+    );
+    let (opcode, body) = round_trip(&mut target, 29, RequestBody::Link(link_request)).await;
+    assert_eq!(opcode, Opcode::LinkResp.as_u16());
+    let ResponseBody::Link(retry_response) = body else {
+        panic!("expected LINK retry response: {body:?}");
+    };
+    assert_eq!(retry_response, link_response);
+    let (opcode, body) = round_trip(
+        &mut target,
+        27,
+        RequestBody::Link(LinkRequest {
+            source: source_id,
+            target: stale_peer_id,
+            kind: EdgeKindWire::References,
+            weight: 0.25,
+            request_id: [0xDD; 16],
+            txn_id: Some(target_txn),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    assert!(
+        matches!(body, ResponseBody::Error(error) if error.category == ErrorCategoryWire::Validation as u8)
+    );
+    let (opcode, body) = round_trip(
+        &mut target,
+        17,
+        RequestBody::Link(LinkRequest {
+            source: source_id,
+            target: target_id,
+            kind: EdgeKindWire::References,
+            weight: 0.25,
+            request_id: [0xDB; 16],
+            txn_id: Some(target_txn),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    assert!(
+        matches!(body, ResponseBody::Error(error) if error.category == ErrorCategoryWire::NotFound as u8)
+    );
+    let (opcode, body) = round_trip(
+        &mut target,
+        19,
+        RequestBody::Forget(ForgetRequest {
+            memory_id: source_id,
+            mode: ForgetMode::Hard,
+            request_id: [0xDC; 16],
+            txn_id: Some(target_txn),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::ForgetResp.as_u16());
+    assert!(
+        matches!(body, ResponseBody::Forget(response) if !response.was_already_forgotten && response.edges_removed == 0)
+    );
+    let (opcode, body) = round_trip(
+        &mut target,
+        21,
+        RequestBody::TxnCommit(TxnCommitRequest { txn_id: target_txn }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnCommitResp.as_u16());
+    assert!(matches!(body, ResponseBody::TxnCommit(response) if response.operations_applied == 4));
+
+    let (opcode, body) = round_trip(
+        &mut sibling,
+        11,
+        RequestBody::Unlink(UnlinkRequest {
+            source: source_id,
+            target: target_id,
+            kind: EdgeKindWire::References,
+            request_id: [0xD9; 16],
+            txn_id: Some(sibling_txn),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::UnlinkResp.as_u16());
+    assert!(matches!(body, ResponseBody::Unlink(response) if !response.removed));
+    let (opcode, body) = round_trip(
+        &mut sibling,
+        13,
+        RequestBody::Link(LinkRequest {
+            source: source_id,
+            target: target_id,
+            kind: EdgeKindWire::References,
+            weight: 0.5,
+            request_id: [0xDA; 16],
+            txn_id: Some(sibling_txn),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::LinkResp.as_u16());
+    assert!(matches!(body, ResponseBody::Link(response) if !response.already_existed));
+    let (opcode, body) = round_trip(
+        &mut sibling,
+        15,
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id: sibling_txn,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnCommitResp.as_u16());
+    assert!(matches!(body, ResponseBody::TxnCommit(response) if response.operations_applied == 2));
+
+    match inspect(&mut target, 23, source_id).await {
+        ResponseBody::Error(error) => assert_eq!(error.category, ErrorCategoryWire::NotFound as u8),
+        other => panic!("target hard FORGET was not applied: {other:?}"),
+    }
+    match inspect(&mut target, 25, target_id).await {
+        ResponseBody::Error(error) => assert_eq!(error.category, ErrorCategoryWire::NotFound as u8),
+        other => panic!("target hard FORGET after rejected LINK was not applied: {other:?}"),
+    }
+    match inspect(&mut sibling, 17, sibling_target_id).await {
+        ResponseBody::MemoryInspect(memory) => assert_eq!(memory.text, "sibling target"),
+        other => panic!("sibling equal-ID memory changed: {other:?}"),
+    }
+    server.stop().await;
+    let target_db = brain_metadata::MetadataDb::open(&target_records)
+        .expect("reopen target generation after hard FORGET");
+    let target_txn = target_db.read_txn().expect("read target tombstone");
+    let target_table = target_txn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .expect("open target tombstone rows");
+    let target_row = target_table
+        .get(brain_core::MemoryId::from(source_id).to_be_bytes())
+        .expect("read target tombstone row")
+        .expect("target tombstone row remains");
+    assert!(target_row.value().is_hard_forgotten());
+    drop(target_row);
+    drop(target_table);
+    drop(target_txn);
+    drop(target_db);
+
+    let sibling_db = brain_metadata::MetadataDb::open(&sibling_records)
+        .expect("reopen sibling generation after target hard FORGET");
+    let sibling_txn = sibling_db.read_txn().expect("read sibling equal-ID row");
+    let sibling_table = sibling_txn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .expect("open sibling equal-ID rows");
+    let sibling_row = sibling_table
+        .get(brain_core::MemoryId::from(source_id).to_be_bytes())
+        .expect("read sibling equal-ID memory")
+        .expect("sibling keeps its equal-ID row");
+    assert!(sibling_row.value().is_active());
+    drop(sibling_row);
+    drop(sibling_table);
+    drop(sibling_txn);
+    drop(sibling_db);
+    assert_distinct_generation_files(data_dir.path(), target_space, sibling_space);
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_txn_forget_high_degree() {
+    let data_dir = tempfile::tempdir().expect("isolated high-degree transaction directory");
+    seed_test_namespace(data_dir.path());
+    let space = [0xE1; 16];
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut client = TcpStream::connect(server.data_plane_addr).await.unwrap();
+    handshake_as(
+        &mut client,
+        &server.mint("test", space, brain_metadata::api_keys::bits::FULL),
+    )
+    .await;
+    create_space(&mut client, 1).await;
+    let anchor = encode(&mut client, 3, "high-degree transaction anchor").await;
+    server.stop().await;
+    drop(client);
+
+    let (records, _) = generation_records_paths(data_dir.path(), space, space);
+    let (unlinked_peer, duplicate_peer) = seed_high_degree_forget_edges(&records, anchor);
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut client = TcpStream::connect(server.data_plane_addr).await.unwrap();
+    handshake_as(
+        &mut client,
+        &server.mint("test", space, brain_metadata::api_keys::bits::FULL),
+    )
+    .await;
+
+    let txn_id = [0xE2; 16];
+    let (opcode, _) = round_trip(
+        &mut client,
+        1,
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 30,
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnBeginResp.as_u16());
+
+    let (opcode, body) = round_trip(
+        &mut client,
+        3,
+        RequestBody::Link(LinkRequest {
+            source: anchor,
+            target: duplicate_peer,
+            kind: EdgeKindWire::References,
+            weight: 0.75,
+            request_id: [0xE3; 16],
+            txn_id: Some(txn_id),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::LinkResp.as_u16());
+    assert!(matches!(body, ResponseBody::Link(response) if response.already_existed));
+    let (opcode, body) = round_trip(
+        &mut client,
+        5,
+        RequestBody::Unlink(UnlinkRequest {
+            source: anchor,
+            target: unlinked_peer,
+            kind: EdgeKindWire::References,
+            request_id: [0xE4; 16],
+            txn_id: Some(txn_id),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::UnlinkResp.as_u16());
+    assert!(matches!(body, ResponseBody::Unlink(response) if response.removed));
+
+    let (opcode, body) = round_trip(
+        &mut client,
+        7,
+        RequestBody::Forget(ForgetRequest {
+            memory_id: anchor,
+            mode: ForgetMode::Soft,
+            request_id: [0xE5; 16],
+            txn_id: Some(txn_id),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::ForgetResp.as_u16());
+    let ResponseBody::Forget(response) = body else {
+        panic!("unexpected FORGET response: {body:?}");
+    };
+    assert!(!response.was_already_forgotten);
+    // 4,097 edges in each direction, less both edges to the inactive
+    // peer and the buffered UNLINK, plus one self-edge.
+    assert_eq!(response.edges_removed, 8192);
+
+    let (opcode, body) = round_trip(
+        &mut client,
+        9,
+        RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnCommitResp.as_u16());
+    assert!(matches!(body, ResponseBody::TxnCommit(response) if response.operations_applied == 3));
+    match inspect(&mut client, 11, anchor).await {
+        ResponseBody::Error(error) => assert_eq!(error.category, ErrorCategoryWire::NotFound as u8),
+        other => panic!("high-degree FORGET was not applied: {other:?}"),
+    }
+    server.stop().await;
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn seed_high_degree_forget_edges(path: &std::path::Path, anchor: u128) -> (u128, u128) {
+    use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef};
+    use brain_metadata::tables::{edge, memory};
+
+    let anchor = MemoryId::from(anchor);
+    let peer = |offset| MemoryId::pack(anchor.namespace().raw(), anchor.slot() + offset, 1);
+    let db = brain_metadata::MetadataDb::open(path).unwrap();
+    let txn = db.write_txn().unwrap();
+    {
+        let mut memories = txn.open_table(memory::MEMORIES_TABLE).unwrap();
+        let template = memories.get(anchor.to_be_bytes()).unwrap().unwrap().value();
+        let mut edges = txn.open_table(edge::EDGES_TABLE).unwrap();
+        let mut reverse = txn.open_table(edge::EDGES_REVERSE_TABLE).unwrap();
+        let data = edge::EdgeData::new(1.0, edge::origin::EXPLICIT, edge::derived_by::CLIENT, 1);
+        let mut link = |source, target| {
+            edge::link(
+                &mut edges,
+                &mut reverse,
+                NodeRef::Memory(source),
+                EdgeKindRef::Builtin(EdgeKind::References),
+                NodeRef::Memory(target),
+                edge::zero_disambiguator(),
+                &data,
+            )
+            .unwrap();
+        };
+        for offset in 1..=4097 {
+            let id = peer(offset);
+            let mut row = template.clone();
+            row.memory_id_bytes = id.to_be_bytes();
+            row.slot_id = id.slot();
+            row.slot_version = id.version();
+            row.set_flag(memory::flags::ACTIVE, offset != 1);
+            memories.insert(&row.memory_id_bytes, &row).unwrap();
+            link(anchor, id);
+            link(id, anchor);
+        }
+        link(anchor, anchor);
+    }
+    txn.commit().unwrap();
+    (peer(2).raw(), peer(3).raw())
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_txn_preview_scope_refusal() {
+    for fault in [
+        PreviewGenerationFault::MissingRecords,
+        PreviewGenerationFault::RetiredCustody,
+        PreviewGenerationFault::ReplacementGeneration,
+    ] {
+        assert_generation_preview_refusal(fault).await;
+    }
+    assert_foreign_preview_matches_absent().await;
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[derive(Clone, Copy, Debug)]
+enum PreviewGenerationFault {
+    MissingRecords,
+    RetiredCustody,
+    ReplacementGeneration,
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+async fn connect_preview_client(server: &support_harness::Server, space: [u8; 16]) -> TcpStream {
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect transaction preview client");
+    handshake_as(
+        &mut client,
+        &server.mint("test", space, brain_metadata::api_keys::bits::FULL),
+    )
+    .await;
+    client
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+async fn begin_preview_transaction(client: &mut TcpStream, txn_id: [u8; 16]) {
+    let (opcode, body) = round_trip(
+        client,
+        1,
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 30,
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnBeginResp.as_u16());
+    assert!(matches!(body, ResponseBody::TxnBegin(_)));
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn preview_requests(
+    txn_id: [u8; 16],
+    source: u128,
+    target: u128,
+    request_tag: u8,
+) -> [RequestBody; 3] {
+    [
+        RequestBody::Link(LinkRequest {
+            source,
+            target,
+            kind: EdgeKindWire::References,
+            weight: 1.0,
+            request_id: [request_tag; 16],
+            txn_id: Some(txn_id),
+            act_as: None,
+        }),
+        RequestBody::Unlink(UnlinkRequest {
+            source,
+            target,
+            kind: EdgeKindWire::References,
+            request_id: [request_tag + 1; 16],
+            txn_id: Some(txn_id),
+            act_as: None,
+        }),
+        RequestBody::Forget(ForgetRequest {
+            memory_id: target,
+            mode: ForgetMode::Hard,
+            request_id: [request_tag + 2; 16],
+            txn_id: Some(txn_id),
+            act_as: None,
+        }),
+    ]
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn preview_error(response: (u16, ResponseBody), code: ErrorCodeWire) -> ErrorResponse {
+    let (opcode, body) = response;
+    assert_eq!(opcode, Opcode::Error.as_u16(), "{body:?}");
+    let ResponseBody::Error(error) = body else {
+        panic!("expected {code:?}, got {body:?}");
+    };
+    assert_eq!(error.code, code as u16, "{error:?}");
+    error
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+async fn assert_generation_preview_refusal(fault: PreviewGenerationFault) {
+    let data_dir = tempfile::tempdir().expect("isolated generation fault directory");
+    let root = data_dir.path();
+    seed_test_namespace(root);
+    let space = [0x75; 16];
+    let server = start_with_real_keystore(root).await;
+    let mut client = connect_preview_client(&server, space).await;
+    create_space(&mut client, 1).await;
+    let source = encode(&mut client, 3, "generation refusal source").await;
+    let target = encode(&mut client, 5, "generation refusal target").await;
+    drop(client);
+    server.stop().await;
+
+    let (records, _) = generation_records_paths(root, space, space);
+    let namespace = test_namespace_paths(root);
+    let control = namespace.metadata_db();
+    copy_generation_memories(&records, &control, &[source, target], space);
+    link_generation_memories(&records, source, target);
+    link_generation_memories(&control, source, target);
+    let before = generation_data_snapshot(&records, Some(source));
+    assert_eq!(before.1, vec![target]);
+    assert_preview_rows_and_edges(&control, source, &[target], &[source, target], &[]);
+
+    let server = start_with_real_keystore(root).await;
+    let mut client = connect_preview_client(&server, space).await;
+    let txn_id = [0x76; 16];
+    begin_preview_transaction(&mut client, txn_id).await;
+    let (staged, _) = encode_in_transaction(
+        &mut client,
+        3,
+        "uncommitted generation member",
+        [0x77; 16],
+        txn_id,
+    )
+    .await;
+
+    let shard = root.join("0");
+    let space_uuid = uuid::Uuid::from_bytes(space);
+    let held_records = root.join("held-generation-records.redb");
+    let retirement_marker = namespace
+        .root()
+        .join(format!("retire-generation-{space_uuid}"));
+    let (code, message) = match fault {
+        PreviewGenerationFault::MissingRecords => {
+            std::fs::rename(&records, &held_records).expect("remove published records path");
+            (
+                ErrorCodeWire::Internal,
+                "storage for this namespace is temporarily unavailable; retry",
+            )
+        }
+        PreviewGenerationFault::RetiredCustody => {
+            std::fs::write(&retirement_marker, [])
+                .expect("request retirement of exact generation root");
+            (
+                ErrorCodeWire::Internal,
+                "storage for this namespace is temporarily unavailable; retry",
+            )
+        }
+        PreviewGenerationFault::ReplacementGeneration => {
+            std::fs::write(
+                namespace
+                    .root()
+                    .join(format!("replace-generation-{space_uuid}")),
+                uuid::Uuid::now_v7().as_bytes(),
+            )
+            .expect("set replacement selection identity");
+            (ErrorCodeWire::TxnNotFound, "transaction not found")
+        }
+    };
+
+    let requests = preview_requests(txn_id, source, target, 0x78)
+        .into_iter()
+        .chain([RequestBody::TxnCommit(TxnCommitRequest { txn_id })]);
+    for (index, request) in requests.enumerate() {
+        let operation = request.opcode();
+        let response = round_trip(&mut client, 5 + index as u32 * 2, request).await;
+        let error = preview_error(response, code);
+        assert!(
+            error.message.contains(message),
+            "{fault:?} {operation:?}: {error:?}"
+        );
+    }
+
+    drop(client);
+    server.stop().await;
+    if matches!(fault, PreviewGenerationFault::MissingRecords) {
+        assert!(
+            !records.exists(),
+            "pinning must not recreate the records file"
+        );
+        std::fs::rename(&held_records, &records).expect("restore records for inspection");
+    }
+    if matches!(fault, PreviewGenerationFault::RetiredCustody) {
+        assert!(
+            !retirement_marker.exists(),
+            "generation root retirement did not complete"
+        );
+    }
+    assert_eq!(generation_data_snapshot(&records, Some(source)), before);
+    assert_preview_rows_and_edges(&records, source, &[target], &[source, target], &[staged]);
+    assert_preview_rows_and_edges(&control, source, &[target], &[source, target], &[staged]);
+    assert_eq!(preview_transaction_frames(&shard, txn_id), 0, "{fault:?}");
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+async fn assert_foreign_preview_matches_absent() {
+    let data_dir = tempfile::tempdir().expect("isolated foreign preview directory");
+    let root = data_dir.path();
+    seed_test_namespace(root);
+    let space = [0x85; 16];
+    let sibling_space = [0x86; 16];
+    let server = start_with_real_keystore(root).await;
+    let mut client = connect_preview_client(&server, space).await;
+    let mut sibling = connect_preview_client(&server, sibling_space).await;
+    create_space(&mut client, 1).await;
+    create_space(&mut sibling, 1).await;
+    let source = encode(&mut client, 3, "local edge source").await;
+    let local = encode(&mut client, 5, "local edge target").await;
+    let foreign = encode(&mut sibling, 3, "sibling-only memory").await;
+    let foreign_id = brain_core::MemoryId::from(foreign);
+    let absent = brain_core::MemoryId::pack(
+        foreign_id.namespace().raw(),
+        foreign_id.slot(),
+        foreign_id
+            .version()
+            .checked_add(1)
+            .expect("fresh fixture version"),
+    )
+    .raw();
+    assert_ne!(foreign, source);
+    assert_ne!(foreign, local);
+    drop(client);
+    drop(sibling);
+    server.stop().await;
+
+    let (records, sibling_records) = generation_records_paths(root, space, sibling_space);
+    copy_generation_memories(&records, &sibling_records, &[source], sibling_space);
+    link_generation_memories(&sibling_records, source, foreign);
+    link_generation_memories(&records, source, local);
+    assert_preview_rows_and_edges(
+        &records,
+        source,
+        &[local],
+        &[source, local],
+        &[foreign, absent],
+    );
+    assert_preview_rows_and_edges(
+        &sibling_records,
+        source,
+        &[foreign],
+        &[source, foreign],
+        &[absent],
+    );
+
+    let server = start_with_real_keystore(root).await;
+    let mut client = connect_preview_client(&server, space).await;
+    let txn_id = [0x87; 16];
+    begin_preview_transaction(&mut client, txn_id).await;
+    let mut link_errors = Vec::new();
+    for (target, stream, tag) in [(foreign, 3, 0x88), (absent, 9, 0x8B)] {
+        let [link, unlink, forget] = preview_requests(txn_id, source, target, tag);
+        let mut error = preview_error(
+            round_trip(&mut client, stream, link).await,
+            ErrorCodeWire::MemoryNotFound,
+        );
+        assert_eq!(error.category, ErrorCategoryWire::NotFound as u8);
+        assert_eq!(
+            error.message,
+            format!("memory not found: LINK target memory {target} not found")
+        );
+        error.message.clear();
+        link_errors.push(error);
+        let (opcode, body) = round_trip(&mut client, stream + 2, unlink).await;
+        assert_eq!(opcode, Opcode::UnlinkResp.as_u16());
+        assert!(matches!(body, ResponseBody::Unlink(response)
+            if response.source == source && response.target == target
+            && response.kind == EdgeKindWire::References && !response.removed));
+        let (opcode, body) = round_trip(&mut client, stream + 4, forget).await;
+        assert_eq!(opcode, Opcode::ForgetResp.as_u16());
+        assert!(matches!(body, ResponseBody::Forget(response)
+            if response.memory_id == target && response.was_already_forgotten
+            && response.edges_removed == 0));
+    }
+    assert_eq!(link_errors[0], link_errors[1]);
+    let (opcode, body) = round_trip(
+        &mut client,
+        15,
+        RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnCommitResp.as_u16(), "{body:?}");
+    assert!(matches!(body, ResponseBody::TxnCommit(response)
+        if response.txn_id == txn_id && response.operations_applied == 2));
+
+    drop(client);
+    server.stop().await;
+    assert_preview_rows_and_edges(
+        &records,
+        source,
+        &[local],
+        &[source, local],
+        &[foreign, absent],
+    );
+    assert_preview_rows_and_edges(
+        &sibling_records,
+        source,
+        &[foreign],
+        &[source, foreign],
+        &[absent],
+    );
+    assert_eq!(preview_transaction_frames(&root.join("0"), txn_id), 1);
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn assert_preview_rows_and_edges(
+    path: &std::path::Path,
+    source: u128,
+    targets: &[u128],
+    active: &[u128],
+    missing: &[u128],
+) {
+    let db = brain_metadata::MetadataDb::open(path).expect("open preview fixture records");
+    let txn = db.read_txn().expect("read preview fixture records");
+    let rows = txn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .expect("open preview fixture memory rows");
+    for id in active {
+        let row = rows
+            .get(id.to_be_bytes())
+            .expect("read active preview fixture row")
+            .expect("preview fixture row must survive");
+        assert!(row.value().is_active(), "memory {id} must remain active");
+    }
+    for id in missing {
+        assert!(rows
+            .get(id.to_be_bytes())
+            .expect("check absent fixture row")
+            .is_none());
+    }
+    let edges = brain_metadata::tables::edge::list_memory_edges_from(
+        &txn,
+        brain_core::MemoryId::from(source),
+        Some(brain_core::EdgeKind::References),
+        0,
+    )
+    .expect("read preview fixture edges");
+    let actual: Vec<_> = edges
+        .rows
+        .into_iter()
+        .map(|(_, target, _)| target.raw())
+        .collect();
+    assert_eq!(actual, targets);
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn preview_transaction_frames(shard: &std::path::Path, txn_id: [u8; 16]) -> usize {
+    let shard_uuid = std::fs::read(shard.join("shard.uuid"))
+        .expect("read preview fixture shard identity")
+        .try_into()
+        .expect("shard identity is sixteen bytes");
+    brain_storage::wal::WalReader::open(shard.join("wal"), shard_uuid)
+        .expect("open preview fixture WAL")
+        .map(|record| record.expect("decode preview fixture WAL record"))
+        .filter(|record| record.kind == brain_storage::wal::WalRecordKind::SpaceTransaction)
+        .filter(|record| {
+            brain_storage::wal::payload::SpaceTransactionPayload::decode(&record.payload)
+                .expect("decode preview fixture transaction")
+                .transaction_id()
+                .0
+                .as_bytes()
+                == &txn_id
+        })
+        .count()
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn copy_generation_memories(
+    source_path: &std::path::Path,
+    target_path: &std::path::Path,
+    ids: &[u128],
+    target_space: [u8; 16],
+) {
+    let source = brain_metadata::MetadataDb::open(source_path).expect("open source generation");
+    let source_txn = source.read_txn().expect("read source generation rows");
+    let source_table = source_txn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .expect("open source memory rows");
+    let mut rows = Vec::with_capacity(ids.len());
+    for raw_id in ids {
+        let id = brain_core::MemoryId::from(*raw_id);
+        rows.push(
+            source_table
+                .get(id.to_be_bytes())
+                .expect("read precommitted target row")
+                .expect("target row exists in its generation")
+                .value(),
+        );
+    }
+    drop(source_table);
+    drop(source_txn);
+    drop(source);
+
+    let target = brain_metadata::MetadataDb::open(target_path).expect("open sibling generation");
+    let txn = target
+        .write_txn()
+        .expect("begin sibling fixture transaction");
+    {
+        let mut memories = txn
+            .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+            .expect("open sibling memory rows");
+        for mut row in rows {
+            row.space_id_bytes = target_space;
+            memories
+                .insert(&row.memory_id_bytes, &row)
+                .expect("copy equal-ID row into sibling generation");
+        }
+    }
+    txn.commit().expect("commit equal-ID sibling fixture");
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn link_generation_memories(path: &std::path::Path, source: u128, target: u128) {
+    let db = brain_metadata::MetadataDb::open(path).expect("open target generation records");
+    let txn = db.write_txn().expect("begin target generation edge setup");
+    {
+        let mut edges = txn
+            .open_table(brain_metadata::tables::edge::EDGES_TABLE)
+            .expect("open target generation edges");
+        let mut reverse = txn
+            .open_table(brain_metadata::tables::edge::EDGES_REVERSE_TABLE)
+            .expect("open target generation reverse edges");
+        brain_metadata::tables::edge::link(
+            &mut edges,
+            &mut reverse,
+            brain_core::NodeRef::Memory(brain_core::MemoryId::from(source)),
+            brain_core::EdgeKindRef::Builtin(brain_core::EdgeKind::References),
+            brain_core::NodeRef::Memory(brain_core::MemoryId::from(target)),
+            brain_metadata::tables::edge::zero_disambiguator(),
+            &brain_metadata::tables::edge::EdgeData::new(
+                1.0,
+                brain_metadata::tables::edge::origin::EXPLICIT,
+                brain_metadata::tables::edge::derived_by::CLIENT,
+                1,
+            ),
+        )
+        .expect("insert target-only committed edge");
+    }
+    txn.commit().expect("commit target-only edge fixture");
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn forget_generation_memory(path: &std::path::Path, memory_id: u128) {
+    let db = brain_metadata::MetadataDb::open(path).expect("open generation for tombstone setup");
+    let txn = db.write_txn().expect("begin generation tombstone setup");
+    {
+        let mut memories = txn
+            .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+            .expect("open generation memory rows");
+        let mut row = memories
+            .get_mut(brain_core::MemoryId::from(memory_id).to_be_bytes())
+            .expect("read stale-edge peer")
+            .expect("stale-edge peer exists");
+        let mut value = row.value();
+        value.set_flag(brain_metadata::tables::memory::flags::ACTIVE, false);
+        row.insert(&value)
+            .expect("mark stale-edge peer soft-forgotten");
+    }
+    txn.commit().expect("commit stale-edge peer tombstone");
+}
+
 /// Create the exact generation bound to this authenticated key.
 async fn create_space(client: &mut TcpStream, stream_id: u32) {
     let request = SpaceCreateRequest {
@@ -418,6 +1513,42 @@ fn generation_records_paths(
     space_a: [u8; 16],
     space_b: [u8; 16],
 ) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (_, records_a) = generation_records(data_dir, space_a);
+    let (_, records_b) = generation_records(data_dir, space_b);
+    (records_a, records_b)
+}
+
+fn generation_records(
+    data_dir: &std::path::Path,
+    space: [u8; 16],
+) -> (brain_storage::SpaceIdentity, std::path::PathBuf) {
+    let namespace_paths = test_namespace_paths(data_dir);
+    let control = brain_metadata::MetadataDb::open(namespace_paths.metadata_db())
+        .expect("open namespace placement store");
+    let placements = brain_metadata::SpacePlacements::new(
+        control.db(),
+        namespace_paths.uuid(),
+        std::num::NonZeroU64::MIN,
+    )
+    .expect("open space placements");
+    let placement = placements
+        .lookup(brain_core::SpaceId::from(space))
+        .expect("read exact placement")
+        .expect("SPACE_CREATE published placement");
+    assert!(matches!(
+        placement.state(),
+        brain_metadata::PlacementState::Active(_)
+    ));
+    let identity = placement.intent().identity();
+    let paths =
+        brain_storage::SpaceGenerationPaths::new(&data_dir.join("0"), &namespace_paths, identity)
+            .expect("derive exact generation paths");
+    let records = paths.records();
+    assert!(records.is_file(), "exact records file exists: {records:?}");
+    (identity, records)
+}
+
+fn test_namespace_paths(data_dir: &std::path::Path) -> brain_storage::NamespacePaths {
     let shard_root = data_dir.join("0");
     let shard_db = brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
         .expect("reopen shard namespace registry");
@@ -434,37 +1565,7 @@ fn generation_records_paths(
         .into_iter()
         .find(|entry| entry.id == namespace.raw())
         .expect("test namespace has a durable address");
-    let namespace_paths = brain_storage::NamespacePaths::at(&shard_root, namespace_entry.uuid);
-    let control = brain_metadata::MetadataDb::open(namespace_paths.metadata_db())
-        .expect("open namespace placement store");
-    let placements = brain_metadata::SpacePlacements::new(
-        control.db(),
-        namespace_paths.uuid(),
-        std::num::NonZeroU64::MIN,
-    )
-    .expect("open space placements");
-    let path_for = |space: [u8; 16]| {
-        let placement = placements
-            .lookup(brain_core::SpaceId::from(space))
-            .expect("read exact placement")
-            .expect("SPACE_CREATE published placement");
-        assert!(matches!(
-            placement.state(),
-            brain_metadata::PlacementState::Active(_)
-        ));
-        let paths = brain_storage::SpaceGenerationPaths::new(
-            &shard_root,
-            &namespace_paths,
-            placement.intent().identity(),
-        )
-        .expect("derive exact generation paths");
-        let records = paths.records();
-        assert!(records.is_file(), "exact records file exists: {records:?}");
-        records
-    };
-    let records_a = path_for(space_a);
-    let records_b = path_for(space_b);
-    (records_a, records_b)
+    brain_storage::NamespacePaths::at(&shard_root, namespace_entry.uuid)
 }
 
 fn assert_distinct_generation_files(
@@ -588,6 +1689,247 @@ async fn inspect(client: &mut TcpStream, stream_id: u32, memory_id: u128) -> Res
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn native_generation_custody_restart() {
+    let root = tempfile::tempdir().expect("isolated custody fixture root");
+    let output =
+        std::process::Command::new(std::env::current_exe().expect("integration test executable"))
+            .args([
+                "--exact",
+                "generation_custody_restart_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("BRAIN_TEST_GENERATION_CUSTODY_ROOT", root.path())
+            .output()
+            .expect("run isolated custody restart fixture");
+    assert!(
+        output.status.success(),
+        "custody fixture exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = String::from_utf8(output.stdout).expect("UTF-8 startup events");
+    assert!(
+        events.contains("shard ready"),
+        "restarted shard readiness was not captured"
+    );
+    for fault in [
+        "keystore.unopenable",
+        "not readable by this build",
+        "capability degraded",
+    ] {
+        assert!(!events.contains(fault), "healthy restart emitted {fault}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "spawned by native_generation_custody_restart to isolate startup tracing"]
+async fn generation_custody_restart_fixture() {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("BRAIN_TEST_GENERATION_CUSTODY_ROOT").expect("owned custody fixture root"),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        for fault in [
+            GenerationCustodyFault::Missing,
+            GenerationCustodyFault::Malformed,
+        ] {
+            let dir = tempfile::tempdir_in(&root).expect("isolated custody fault directory");
+            assert_generation_custody_refusal(dir.path(), fault).await;
+        }
+        let dir = tempfile::tempdir_in(&root).expect("isolated healthy custody directory");
+        assert_healthy_custody_restart(dir.path()).await;
+    })
+    .await
+    .expect("native custody fixture deadline");
+}
+
+async fn connect_custody_scope(server: &support_harness::Server, space: [u8; 16]) -> TcpStream {
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect custody scope");
+    handshake_as(
+        &mut client,
+        &server.mint("test", space, brain_metadata::api_keys::bits::FULL),
+    )
+    .await;
+    client
+}
+
+async fn assert_custody_memory(client: &mut TcpStream, stream_id: u32, id: u128, text: &str) {
+    match inspect(client, stream_id, id).await {
+        ResponseBody::MemoryInspect(memory) => {
+            assert_eq!(memory.memory_id, id);
+            assert_eq!(memory.text, text);
+        }
+        other => panic!("custody memory is not inspectable: {other:?}"),
+    }
+}
+
+async fn assert_healthy_custody_restart(root: &std::path::Path) {
+    let scopes = [
+        ([0x71; 16], "cedar grows on the northern slope"),
+        ([0x72; 16], "the river crosses the southern meadow"),
+    ];
+    let server = start_with_real_keystore(root).await;
+    let mut client = connect_custody_scope(&server, scopes[0].0).await;
+    let (opcode, body) = round_trip(
+        &mut client,
+        1,
+        RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+            entity_type_id: 1,
+            canonical_name: "Priya Raman".into(),
+            aliases: Vec::new(),
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::EntityCreateResp.as_u16(), "{body:?}");
+    drop(client);
+
+    let mut ids = Vec::with_capacity(scopes.len());
+    for (space, text) in scopes {
+        let mut client = connect_custody_scope(&server, space).await;
+        create_space(&mut client, 1).await;
+        let id = encode(&mut client, 3, text).await;
+        assert_custody_memory(&mut client, 5, id, text).await;
+        ids.push(id);
+    }
+    server.stop().await;
+    let identities: Vec<_> = scopes
+        .iter()
+        .map(|(space, _)| generation_records(root, *space).0)
+        .collect();
+    assert_ne!(identities[0], identities[1]);
+
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .try_init()
+        .expect("capture startup events in the fixture process");
+    let server = start_with_real_keystore(root).await;
+    for ((space, text), id) in scopes.into_iter().zip(ids) {
+        let mut client = connect_custody_scope(&server, space).await;
+        assert_custody_memory(&mut client, 1, id, text).await;
+    }
+    server.stop().await;
+    for ((space, _), identity) in scopes.into_iter().zip(identities) {
+        assert_eq!(generation_records(root, space).0, identity);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GenerationCustodyFault {
+    Missing,
+    Malformed,
+}
+
+async fn assert_generation_custody_refusal(root: &std::path::Path, fault: GenerationCustodyFault) {
+    use std::os::unix::fs::MetadataExt;
+
+    seed_test_namespace(root);
+    let original = [0x73; 16];
+    let sibling = [0x74; 16];
+    let server = start_with_real_keystore(root).await;
+    let mut client = connect_custody_scope(&server, original).await;
+    create_space(&mut client, 1).await;
+    drop(client);
+    server.stop().await;
+
+    let (original_identity, _) = generation_records(root, original);
+    let paths = test_namespace_paths(root);
+    let custody = paths.spaces_keystore();
+    let malformed = match fault {
+        GenerationCustodyFault::Missing => {
+            std::fs::remove_file(&custody).expect("remove published generation custody");
+            None
+        }
+        GenerationCustodyFault::Malformed => {
+            let staged = root.join("malformed-custody-fixture");
+            std::fs::write(&staged, [0_u8]).expect("stage synthetic malformed custody");
+            std::fs::rename(staged, &custody).expect("install malformed custody fixture");
+            Some(std::fs::symlink_metadata(&custody).expect("malformed custody metadata"))
+        }
+    };
+
+    let server = start_with_real_keystore(root).await;
+    let mut client = connect_custody_scope(&server, original).await;
+    assert_custody_storage_refusal(
+        round_trip(
+            &mut client,
+            1,
+            encode_request(
+                "write without generation custody",
+                *uuid::Uuid::now_v7().as_bytes(),
+            ),
+        )
+        .await,
+        fault,
+    );
+    drop(client);
+    let mut client = connect_custody_scope(&server, sibling).await;
+    assert_custody_storage_refusal(
+        round_trip(
+            &mut client,
+            1,
+            RequestBody::SpaceCreate(SpaceCreateRequest {
+                metadata: None,
+                request_id: *uuid::Uuid::now_v7().as_bytes(),
+                act_as: None,
+            }),
+        )
+        .await,
+        fault,
+    );
+    drop(client);
+    server.stop().await;
+
+    let after = std::fs::symlink_metadata(&custody);
+    if let Some(before) = malformed {
+        let after = after.expect("malformed custody remains in place");
+        assert_eq!(after.dev(), before.dev());
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.ctime(), before.ctime());
+        assert_eq!(after.ctime_nsec(), before.ctime_nsec());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    } else {
+        assert_eq!(after.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+    assert_eq!(generation_records(root, original).0, original_identity);
+    let control = brain_metadata::MetadataDb::open(paths.metadata_db())
+        .expect("open namespace placement store after refusal");
+    let placements =
+        brain_metadata::SpacePlacements::new(control.db(), paths.uuid(), std::num::NonZeroU64::MIN)
+            .expect("open space placements after refusal");
+    assert!(
+        placements
+            .lookup(brain_core::SpaceId::from(sibling))
+            .unwrap()
+            .is_none(),
+        "{fault:?} custody left a sibling placement"
+    );
+}
+
+fn assert_custody_storage_refusal(
+    (opcode, body): (u16, ResponseBody),
+    fault: GenerationCustodyFault,
+) {
+    assert_eq!(opcode, Opcode::Error.as_u16(), "{fault:?}: {body:?}");
+    let ResponseBody::Error(error) = body else {
+        panic!("{fault:?}: expected storage refusal, got {body:?}");
+    };
+    assert_eq!(error.code, ErrorCodeWire::Internal as u16);
+    assert_eq!(error.category, ErrorCategoryWire::Internal as u8);
+    assert_eq!(
+        error.message,
+        "storage for this namespace is temporarily unavailable; retry"
+    );
+}
 
 /// The core isolation guarantee: space B's RECALL never returns a memory that
 /// space A encoded — even though both spaces live on the same shard and share
@@ -828,6 +2170,30 @@ const CRASH_TXN_REQUEST_ID: [u8; 16] = [0xD8; 16];
 const CRASH_TXN_SURVIVOR_REQUEST_ID: [u8; 16] = [0xD6; 16];
 
 #[cfg(feature = "wal-crash-test-hooks")]
+async fn wait_for_synced_lsn(
+    child: &mut std::process::Child,
+    marker: &std::path::Path,
+    description: &str,
+) -> u64 {
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Ok(contents) = std::fs::read_to_string(marker) {
+            if let Ok(lsn) = contents.trim().parse::<u64>() {
+                return lsn;
+            }
+        }
+        if let Some(status) = child.try_wait().expect("poll crash-test child") {
+            panic!("{description} child exited before post-sync barrier: {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for complete {description} LSN marker"
+        );
+        sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
 const CRASH_TXN_UNLINKED_REQUEST_ID: [u8; 16] = [0xD5; 16];
 
 #[cfg(feature = "wal-crash-test-hooks")]
@@ -852,6 +2218,9 @@ const CRASH_FORGET_ONLY_TXN_ID: [u8; 16] = [0xCB; 16];
 const CRASH_FORGET_ONLY_MEMORY_REQUEST_ID: [u8; 16] = [0xCC; 16];
 
 #[cfg(feature = "wal-crash-test-hooks")]
+const CRASH_FORGET_ONLY_SURVIVOR_REQUEST_ID: [u8; 16] = [0xCF; 16];
+
+#[cfg(feature = "wal-crash-test-hooks")]
 const CRASH_FORGET_ONLY_REQUEST_ID: [u8; 16] = [0xCD; 16];
 
 #[cfg(feature = "wal-crash-test-hooks")]
@@ -861,7 +2230,13 @@ const CRASH_FORGET_ONLY_SIBLING_REQUEST_ID: [u8; 16] = [0xCE; 16];
 const CRASH_FORGET_ONLY_TEXT: &str = "memory removed by an operation-only transaction";
 
 #[cfg(feature = "wal-crash-test-hooks")]
+const CRASH_FORGET_ONLY_SURVIVOR_TEXT: &str = "surviving LINK endpoint after forget";
+
+#[cfg(feature = "wal-crash-test-hooks")]
 const CRASH_FORGET_ONLY_SIBLING_TEXT: &str = "sibling survives operation-only replay";
+
+#[cfg(feature = "wal-crash-test-hooks")]
+const CRASH_TXN_SIBLING_REQUEST_ID: [u8; 16] = [0xD9; 16];
 
 #[cfg(feature = "wal-crash-test-hooks")]
 const CRASH_TXN_SIBLING_TEXT: &str = "sibling data remains separate after transaction replay";
@@ -951,21 +2326,7 @@ async fn native_encode_restart() {
             .expect("start native listener child"),
     );
 
-    let deadline = Instant::now() + std::time::Duration::from_secs(30);
-    while !marker.is_file() {
-        if let Some(status) = child.0.try_wait().expect("poll child") {
-            panic!("child exited before the post-sync barrier: {status}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for synced WAL"
-        );
-        sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let synced_lsn = std::fs::read_to_string(&marker)
-        .expect("read synced LSN marker")
-        .parse::<u64>()
-        .expect("marker contains assigned LSN");
+    let synced_lsn = wait_for_synced_lsn(&mut child.0, &marker, "ENCODE").await;
     assert!(synced_lsn > 0);
     child.0.kill().expect("SIGKILL child after durable sync");
     let status = child.0.wait().expect("reap killed child");
@@ -1056,6 +2417,266 @@ async fn native_encode_restart() {
 }
 
 #[cfg(feature = "wal-crash-test-hooks")]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SiblingEvidence {
+    namespace_uuid: [u8; 16],
+    space_id: [u8; 16],
+    generation: [u8; 16],
+    receipt_request_digest: [u8; 32],
+    receipt_operation_time: u64,
+    row_digest: [u8; 32],
+    vector_name: String,
+    vector_digest: [u8; 32],
+    wal_header: (u8, u8, u64, u64),
+    wal_payload_digest: [u8; 32],
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TransactionCrashBaseline {
+    sibling_id: [u8; 16],
+    sibling_lsn: u64,
+    forgotten_id: [u8; 16],
+    sibling: SiblingEvidence,
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+impl TransactionCrashBaseline {
+    fn write(
+        data_dir: &std::path::Path,
+        space: [u8; 16],
+        request_id: [u8; 16],
+        (sibling_id, sibling_lsn): (u128, u64),
+        forgotten_id: u128,
+    ) {
+        let baseline = Self {
+            sibling_id: sibling_id.to_be_bytes(),
+            sibling_lsn,
+            forgotten_id: forgotten_id.to_be_bytes(),
+            sibling: SiblingEvidence::capture(data_dir, space, request_id, sibling_id, sibling_lsn),
+        };
+        let staging = data_dir.join("transaction-crash-baseline.staging");
+        use std::io::Write;
+
+        let bytes = serde_json::to_vec(&baseline).expect("serialize crash baseline");
+        let mut file = std::fs::File::create(&staging).expect("create crash baseline");
+        file.write_all(&bytes).expect("write crash baseline");
+        file.sync_all().expect("sync crash baseline");
+        std::fs::rename(staging, data_dir.join("transaction-crash-baseline.json"))
+            .expect("publish crash baseline");
+    }
+
+    fn read(data_dir: &std::path::Path) -> Self {
+        let bytes = std::fs::read(data_dir.join("transaction-crash-baseline.json"))
+            .expect("read original crash baseline");
+        serde_json::from_slice(&bytes).expect("decode original crash baseline")
+    }
+
+    async fn inspect_sibling(&self, client: &mut TcpStream, stream: u32, text: &str) {
+        match inspect(client, stream, u128::from_be_bytes(self.sibling_id)).await {
+            ResponseBody::MemoryInspect(memory) => {
+                assert_eq!(memory.text, text);
+                assert_eq!(
+                    memory.artifact.record.as_ref().map(|record| record.lsn),
+                    Some(self.sibling_lsn)
+                );
+            }
+            other => panic!("original sibling missing after transaction replay: {other:?}"),
+        }
+    }
+
+    fn assert_sibling(&self, data_dir: &std::path::Path, space: [u8; 16], request_id: [u8; 16]) {
+        assert_eq!(
+            SiblingEvidence::capture(
+                data_dir,
+                space,
+                request_id,
+                u128::from_be_bytes(self.sibling_id),
+                self.sibling_lsn,
+            ),
+            self.sibling,
+            "replay changed the original sibling evidence"
+        );
+    }
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+impl SiblingEvidence {
+    fn capture(
+        data_dir: &std::path::Path,
+        space: [u8; 16],
+        request_id: [u8; 16],
+        memory_id: u128,
+        lsn: u64,
+    ) -> Self {
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+        use brain_storage::wal::{payload::SpaceEncodePayload, WalRecordKind};
+
+        let (identity, records) = generation_records(data_dir, space);
+        let memory_id = brain_core::MemoryId::from(memory_id);
+        let request_id = brain_core::RequestId::from(request_id);
+        assert!(lsn > 0);
+        let record = recovery_wal(data_dir)
+            .find(|record| record.lsn.raw() == lsn)
+            .expect("original sibling WAL record exists");
+        assert_eq!(record.kind, WalRecordKind::SpaceEncode);
+        let payload =
+            SpaceEncodePayload::decode(&record.payload).expect("decode sibling ENCODE WAL");
+        assert_eq!(payload.identity(), identity);
+        assert_eq!(payload.native_request_id(), request_id);
+        let db = brain_metadata::MetadataDb::open(&records).expect("open sibling records");
+        let txn = db.read_txn().expect("read sibling records");
+        let receipt = brain_metadata::read_space_encode_receipt(
+            &txn,
+            identity,
+            memory_id.namespace(),
+            request_id,
+        )
+        .expect("read original sibling ENCODE receipt")
+        .expect("original sibling receipt exists");
+        assert_eq!(receipt.memory_id(), memory_id);
+        assert_eq!(receipt.lsn(), record.lsn);
+        let wal_receipt = brain_metadata::SpaceEncodeReceipt::from_payload(
+            memory_id.namespace(),
+            record.lsn,
+            &payload,
+        )
+        .expect("derive full sibling receipt from WAL");
+        assert_eq!(
+            receipt, wal_receipt,
+            "sibling durable receipt must match the original WAL"
+        );
+
+        let rows = txn
+            .open_table(MEMORIES_TABLE)
+            .expect("open sibling memory rows");
+        let mut entries = rows.iter().expect("iterate sibling memory rows");
+        let (key, row) = entries
+            .next()
+            .expect("original sibling row exists")
+            .expect("read sibling row");
+        assert_eq!(key.value(), memory_id.to_be_bytes());
+        let row = row.value();
+        assert!(row.is_active());
+        assert!(entries.next().is_none(), "sibling has exactly one row");
+        let row_digest = *blake3::hash(&<MemoryMetadata as redb::Value>::as_bytes(&row)).as_bytes();
+
+        let mut frames = std::fs::read_dir(
+            records
+                .parent()
+                .expect("sibling generation root")
+                .join("vectors"),
+        )
+        .expect("read sibling vector directory")
+        .map(|entry| entry.expect("read sibling vector entry"))
+        .filter(|entry| entry.file_type().expect("read vector entry type").is_file());
+        let frame = frames.next().expect("original sibling vector frame exists");
+        assert!(
+            frames.next().is_none(),
+            "sibling has exactly one vector frame"
+        );
+        let vector_bytes = std::fs::read(frame.path()).expect("read original sibling vector frame");
+        Self {
+            namespace_uuid: *identity.namespace().as_bytes(),
+            space_id: *identity.space().0.as_bytes(),
+            generation: *identity.generation().as_bytes(),
+            receipt_request_digest: *receipt.request_digest(),
+            receipt_operation_time: receipt.operation_time_unix_nanos(),
+            row_digest,
+            vector_name: frame
+                .file_name()
+                .into_string()
+                .expect("UTF-8 vector frame name"),
+            vector_digest: *blake3::hash(&vector_bytes).as_bytes(),
+            wal_header: (
+                record.kind.as_u8(),
+                record.flags,
+                record.timestamp_ns,
+                record.space_id_lo64,
+            ),
+            wal_payload_digest: *blake3::hash(&record.payload).as_bytes(),
+        }
+    }
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn recovery_wal(data_dir: &std::path::Path) -> impl Iterator<Item = brain_storage::wal::WalRecord> {
+    let shard_root = data_dir.join("0");
+    let shard_uuid = std::fs::read(shard_root.join("shard.uuid"))
+        .expect("read exact test shard identity")
+        .try_into()
+        .expect("shard identity is sixteen bytes");
+    brain_storage::wal::WalReader::open(shard_root.join("wal"), shard_uuid)
+        .expect("open isolated shard WAL")
+        .map(|record| record.expect("decode isolated shard WAL"))
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn assert_hard_tombstone(records: &std::path::Path, memory_id: u128) {
+    let db = brain_metadata::MetadataDb::open(records).expect("open target records");
+    let txn = db.read_txn().expect("read target records");
+    let rows = txn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .expect("open target memory rows");
+    let row = rows
+        .get(memory_id.to_be_bytes())
+        .expect("read target tombstone")
+        .expect("original target tombstone exists");
+    assert!(
+        row.value().is_hard_forgotten(),
+        "target has a durable hard tombstone"
+    );
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn forget_only_frame(
+    data_dir: &std::path::Path,
+    identity: brain_storage::SpaceIdentity,
+    synced_lsn: u64,
+    memory_id: u128,
+) -> brain_storage::wal::WalRecord {
+    use brain_storage::wal::{
+        payload::{ForgetMode, SpaceTransactionOperationPayload, SpaceTransactionPayload},
+        WalRecordKind,
+    };
+
+    let mut matching = recovery_wal(data_dir)
+        .filter(|record| record.kind == WalRecordKind::SpaceTransaction)
+        .map(|record| {
+            let group = SpaceTransactionPayload::decode(&record.payload)
+                .expect("decode exact transaction WAL");
+            (record, group)
+        })
+        .filter(|(_, group)| group.transaction_id().0.as_bytes() == &CRASH_FORGET_ONLY_TXN_ID);
+    let (record, group) = matching.next().expect("FORGET transaction frame exists");
+    assert!(
+        matching.next().is_none(),
+        "FORGET transaction has exactly one WAL frame"
+    );
+    assert_eq!(record.lsn.raw(), synced_lsn);
+    assert_eq!(group.identity(), identity);
+    let [member] = group.members() else {
+        panic!("expected exactly one accepted member in the FORGET transaction");
+    };
+    let SpaceTransactionOperationPayload::Forget(forget) = member.payload() else {
+        panic!("expected the sole accepted member to be FORGET");
+    };
+    assert_eq!(forget.mode, ForgetMode::Hard);
+    assert_eq!(forget.memory_id.raw(), memory_id);
+    assert_eq!(
+        forget.request_id.0.as_bytes(),
+        &CRASH_FORGET_ONLY_REQUEST_ID
+    );
+    assert_eq!(forget.space_id, identity.space());
+    assert_eq!(
+        forget.namespace_id,
+        brain_core::MemoryId::from(memory_id).namespace()
+    );
+    assert_eq!(group.local_namespace(), forget.namespace_id);
+    record
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_txn_restart_child() {
     let Some(data_dir) = std::env::var_os(CRASH_TXN_CHILD_DATA_ENV) else {
@@ -1083,15 +2704,36 @@ async fn native_txn_restart_child() {
     .await;
     create_space(&mut a, 1).await;
     create_space(&mut b, 1).await;
-    let sibling_request = [0xD9; 16];
-    let _ = encode_with_request_id(&mut b, 1, CRASH_TXN_SIBLING_TEXT, sibling_request).await;
+    let (source_id, _) =
+        encode_with_request_id(&mut a, 3, CRASH_TXN_TEXT, CRASH_TXN_REQUEST_ID).await;
+    let (forgotten_id, _) = encode_with_request_id(
+        &mut a,
+        5,
+        CRASH_TXN_FORGOTTEN_TEXT,
+        CRASH_TXN_FORGOTTEN_REQUEST_ID,
+    )
+    .await;
+    let sibling = encode_with_request_id(
+        &mut b,
+        1,
+        CRASH_TXN_SIBLING_TEXT,
+        CRASH_TXN_SIBLING_REQUEST_ID,
+    )
+    .await;
     initial.stop().await;
+    TransactionCrashBaseline::write(
+        &data_dir,
+        space_b,
+        CRASH_TXN_SIBLING_REQUEST_ID,
+        sibling,
+        forgotten_id,
+    );
 
     let marker = data_dir.join("post-sync-transaction.marker");
     let server = start_with_real_keystore_paused_after_sync(&data_dir, &marker).await;
     let mut a = TcpStream::connect(server.data_plane_addr)
         .await
-        .expect("connect target after sibling commit");
+        .expect("connect target after committing the seed memories");
     handshake_as(
         &mut a,
         &server.mint("test", space_a, brain_metadata::api_keys::bits::FULL),
@@ -1099,7 +2741,7 @@ async fn native_txn_restart_child() {
     .await;
     let (opcode, response) = round_trip(
         &mut a,
-        3,
+        1,
         RequestBody::TxnBegin(TxnBeginRequest {
             txn_id: CRASH_TXN_ID,
             timeout_seconds: 30,
@@ -1109,17 +2751,9 @@ async fn native_txn_restart_child() {
     .await;
     assert_eq!(opcode, Opcode::TxnBeginResp.as_u16());
     assert!(matches!(response, ResponseBody::TxnBegin(_)));
-    let (source_id, _) = encode_in_transaction(
-        &mut a,
-        5,
-        CRASH_TXN_TEXT,
-        CRASH_TXN_REQUEST_ID,
-        CRASH_TXN_ID,
-    )
-    .await;
     let (survivor_id, _) = encode_in_transaction(
         &mut a,
-        7,
+        3,
         CRASH_TXN_SURVIVOR_TEXT,
         CRASH_TXN_SURVIVOR_REQUEST_ID,
         CRASH_TXN_ID,
@@ -1127,17 +2761,9 @@ async fn native_txn_restart_child() {
     .await;
     let (unlinked_id, _) = encode_in_transaction(
         &mut a,
-        9,
+        5,
         CRASH_TXN_UNLINKED_TEXT,
         CRASH_TXN_UNLINKED_REQUEST_ID,
-        CRASH_TXN_ID,
-    )
-    .await;
-    let (forgotten_id, _) = encode_in_transaction(
-        &mut a,
-        11,
-        CRASH_TXN_FORGOTTEN_TEXT,
-        CRASH_TXN_FORGOTTEN_REQUEST_ID,
         CRASH_TXN_ID,
     )
     .await;
@@ -1152,7 +2778,7 @@ async fn native_txn_restart_child() {
     .await;
     let (opcode, response) = round_trip(
         &mut a,
-        13,
+        15,
         RequestBody::TxnCommit(TxnCommitRequest {
             txn_id: CRASH_TXN_ID,
         }),
@@ -1179,21 +2805,7 @@ async fn native_txn_restart() {
             .spawn()
             .expect("start native transaction listener child"),
     );
-    let deadline = Instant::now() + std::time::Duration::from_secs(30);
-    while !marker.is_file() {
-        if let Some(status) = child.0.try_wait().expect("poll transaction child") {
-            panic!("transaction child exited before post-sync barrier: {status}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for synced transaction WAL"
-        );
-        sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let synced_lsn = std::fs::read_to_string(&marker)
-        .expect("read synced transaction LSN")
-        .parse::<u64>()
-        .expect("transaction marker contains assigned LSN");
+    let synced_lsn = wait_for_synced_lsn(&mut child.0, &marker, "transaction").await;
     assert!(synced_lsn > 0);
     child
         .0
@@ -1208,6 +2820,9 @@ async fn native_txn_restart() {
 
     let space_a = [0xACu8; 16];
     let space_b = [0xBCu8; 16];
+    let baseline = TransactionCrashBaseline::read(data_dir.path());
+    assert!(baseline.sibling_lsn < synced_lsn);
+    let (target_identity, target_records) = generation_records(data_dir.path(), space_a);
     let first = start_with_real_keystore(data_dir.path()).await;
     let mut a = TcpStream::connect(first.data_plane_addr)
         .await
@@ -1225,9 +2840,12 @@ async fn native_txn_restart() {
         &first.mint("test", space_b, brain_metadata::api_keys::bits::FULL),
     )
     .await;
-    let (source_id, target_lsn) =
+    let (source_id, source_lsn) =
         encode_with_request_id(&mut a, 1, CRASH_TXN_TEXT, CRASH_TXN_REQUEST_ID).await;
-    assert_eq!(target_lsn, synced_lsn, "replay preserves transaction LSN");
+    assert!(
+        (1..synced_lsn).contains(&source_lsn),
+        "source ENCODE receipt predates the transaction WAL frame"
+    );
     let (survivor_id, survivor_lsn) = encode_with_request_id(
         &mut a,
         3,
@@ -1254,21 +2872,22 @@ async fn native_txn_restart() {
         CRASH_TXN_FORGOTTEN_REQUEST_ID,
     )
     .await;
-    assert_eq!(forgotten_lsn, synced_lsn);
-    let (sibling_id, sibling_lsn) =
-        encode_with_request_id(&mut b, 1, CRASH_TXN_SIBLING_TEXT, [0xD9; 16]).await;
-    assert!(sibling_lsn > 0);
+    assert!(
+        (1..synced_lsn).contains(&forgotten_lsn),
+        "forgotten endpoint's ENCODE receipt predates the transaction WAL frame"
+    );
+    assert_eq!(forgotten_id.to_be_bytes(), baseline.forgotten_id);
     match inspect(&mut a, 9, forgotten_id).await {
         ResponseBody::Error(error) => assert_eq!(
             error.category,
             ErrorCategoryWire::NotFound as u8,
-            "transaction hard-forget removed its ENCODE member"
+            "transaction hard-forget removed the precommitted memory"
         ),
-        other => panic!("forgotten transaction member returned after replay: {other:?}"),
+        other => panic!("forgotten memory returned after replay: {other:?}"),
     }
     match inspect(&mut a, 11, source_id).await {
         ResponseBody::MemoryInspect(memory) => assert_eq!(memory.text, CRASH_TXN_TEXT),
-        other => panic!("source transaction member is not inspectable: {other:?}"),
+        other => panic!("precommitted source is not inspectable: {other:?}"),
     }
     match inspect(&mut a, 13, survivor_id).await {
         ResponseBody::MemoryInspect(memory) => {
@@ -1284,16 +2903,84 @@ async fn native_txn_restart() {
         ResponseBody::MemoryInspect(memory) => assert_eq!(memory.text, CRASH_TXN_UNLINKED_TEXT),
         other => panic!("unlinked transaction member is not inspectable: {other:?}"),
     }
+    let (opcode, body) = round_trip(
+        &mut a,
+        17,
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id: CRASH_TXN_ID,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnCommitResp.as_u16());
+    let ResponseBody::TxnCommit(first_commit_replay) = body else {
+        panic!("expected recovered durable transaction receipt: {body:?}");
+    };
+    assert_eq!(first_commit_replay.txn_id, CRASH_TXN_ID);
+    assert_eq!(first_commit_replay.operations_applied, 6);
+    assert!(first_commit_replay.committed_at_unix_nanos > 0);
+
+    let (opcode, body) = round_trip(
+        &mut a,
+        19,
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id: CRASH_TXN_ID,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnCommitResp.as_u16());
+    let ResponseBody::TxnCommit(second_commit_replay) = body else {
+        panic!("expected repeated durable transaction receipt: {body:?}");
+    };
+    assert_eq!(
+        second_commit_replay, first_commit_replay,
+        "repeated commit returns the exact durable response"
+    );
+
+    let (opcode, body) = round_trip(
+        &mut b,
+        3,
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id: CRASH_TXN_ID,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    let ResponseBody::Error(error) = body else {
+        panic!("sibling generation unexpectedly returned the commit receipt: {body:?}");
+    };
+    assert_eq!(error.category, ErrorCategoryWire::NotFound as u8);
+    baseline
+        .inspect_sibling(&mut b, 5, CRASH_TXN_SIBLING_TEXT)
+        .await;
+
+    let (opcode, body) = round_trip(
+        &mut a,
+        21,
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id: CRASH_TXN_ID,
+            timeout_seconds: 30,
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    let ResponseBody::Error(error) = body else {
+        panic!("expected committed transaction ID reuse refusal: {body:?}");
+    };
+    assert_eq!(error.category, ErrorCategoryWire::Validation as u8);
+
     first.stop().await;
-    let (target_records, sibling_records) =
-        generation_records_paths(data_dir.path(), space_a, space_b);
+    assert_eq!(
+        generation_records(data_dir.path(), space_a).0,
+        target_identity
+    );
+    assert_hard_tombstone(&target_records, forgotten_id);
+    baseline.assert_sibling(data_dir.path(), space_b, CRASH_TXN_SIBLING_REQUEST_ID);
     let (first_target_facts, first_reference_targets) =
         generation_data_snapshot(&target_records, Some(source_id));
-    let first_sibling_facts = generation_data_facts(&sibling_records);
     assert_eq!(first_target_facts, (4, 1));
     assert_eq!(first_reference_targets, [survivor_id]);
     assert!(!first_reference_targets.contains(&unlinked_id));
-    assert_eq!(first_sibling_facts, (1, 1));
 
     let second = start_with_real_keystore(data_dir.path()).await;
     let mut a = TcpStream::connect(second.data_plane_addr)
@@ -1314,8 +3001,8 @@ async fn native_txn_restart() {
     .await;
     assert_eq!(
         encode_with_request_id(&mut a, 1, CRASH_TXN_TEXT, CRASH_TXN_REQUEST_ID).await,
-        (source_id, target_lsn),
-        "second replay preserves the source member receipt"
+        (source_id, source_lsn),
+        "second replay preserves the precommitted source receipt"
     );
     assert_eq!(
         encode_with_request_id(
@@ -1348,11 +3035,6 @@ async fn native_txn_restart() {
         .await,
         (forgotten_id, forgotten_lsn)
     );
-    assert_eq!(
-        encode_with_request_id(&mut b, 1, CRASH_TXN_SIBLING_TEXT, [0xD9; 16],).await,
-        (sibling_id, sibling_lsn),
-        "second replay does not duplicate sibling data"
-    );
     match inspect(&mut a, 9, forgotten_id).await {
         ResponseBody::Error(error) => assert_eq!(
             error.category,
@@ -1373,14 +3055,37 @@ async fn native_txn_restart() {
         ResponseBody::MemoryInspect(memory) => assert_eq!(memory.text, CRASH_TXN_UNLINKED_TEXT),
         other => panic!("unlinked member missing after second transaction restart: {other:?}"),
     }
+    baseline
+        .inspect_sibling(&mut b, 3, CRASH_TXN_SIBLING_TEXT)
+        .await;
     second.stop().await;
+    assert_eq!(
+        generation_records(data_dir.path(), space_a).0,
+        target_identity
+    );
+    assert_hard_tombstone(&target_records, forgotten_id);
+    baseline.assert_sibling(data_dir.path(), space_b, CRASH_TXN_SIBLING_REQUEST_ID);
+    let transaction_frames = recovery_wal(data_dir.path())
+        .filter(|record| record.kind == brain_storage::wal::WalRecordKind::SpaceTransaction)
+        .filter(|record| {
+            brain_storage::wal::payload::SpaceTransactionPayload::decode(&record.payload)
+                .expect("decode exact transaction WAL payload")
+                .transaction_id()
+                .0
+                .as_bytes()
+                == &CRASH_TXN_ID
+        })
+        .count();
+    assert_eq!(
+        transaction_frames, 1,
+        "replayed commit retries did not append a duplicate transaction WAL frame"
+    );
     assert_distinct_generation_files(data_dir.path(), space_a, space_b);
     let (second_target_facts, second_reference_targets) =
         generation_data_snapshot(&target_records, Some(source_id));
     assert_eq!(second_target_facts, first_target_facts);
     assert_eq!(second_reference_targets, first_reference_targets);
     assert_eq!(second_reference_targets, [survivor_id]);
-    assert_eq!(generation_data_facts(&sibling_records), first_sibling_facts);
 }
 
 #[cfg(feature = "wal-crash-test-hooks")]
@@ -1419,7 +3124,15 @@ async fn native_txn_forget_only_restart_child() {
     )
     .await
     .0;
-    let _ = encode_with_request_id(
+    let survivor_id = encode_with_request_id(
+        &mut a,
+        5,
+        CRASH_FORGET_ONLY_SURVIVOR_TEXT,
+        CRASH_FORGET_ONLY_SURVIVOR_REQUEST_ID,
+    )
+    .await
+    .0;
+    let sibling = encode_with_request_id(
         &mut b,
         3,
         CRASH_FORGET_ONLY_SIBLING_TEXT,
@@ -1427,6 +3140,13 @@ async fn native_txn_forget_only_restart_child() {
     )
     .await;
     initial.stop().await;
+    TransactionCrashBaseline::write(
+        &data_dir,
+        space_b,
+        CRASH_FORGET_ONLY_SIBLING_REQUEST_ID,
+        sibling,
+        memory_id,
+    );
 
     let marker = data_dir.join("post-sync-forget-only-transaction.marker");
     let server = start_with_real_keystore_paused_after_sync(&data_dir, &marker).await;
@@ -1464,15 +3184,33 @@ async fn native_txn_forget_only_restart_child() {
     .await;
     assert_eq!(opcode, Opcode::ForgetResp.as_u16());
     assert!(matches!(response, ResponseBody::Forget(_)));
-    let _ = round_trip(
+    let (opcode, response) = round_trip(
         &mut a,
         7,
+        RequestBody::Link(LinkRequest {
+            source: memory_id,
+            target: survivor_id,
+            kind: EdgeKindWire::References,
+            weight: 1.0,
+            request_id: [0xD0; 16],
+            txn_id: Some(CRASH_FORGET_ONLY_TXN_ID),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    assert!(
+        matches!(response, ResponseBody::Error(error) if error.category == ErrorCategoryWire::NotFound as u8)
+    );
+    let (opcode, response) = round_trip(
+        &mut a,
+        9,
         RequestBody::TxnCommit(TxnCommitRequest {
             txn_id: CRASH_FORGET_ONLY_TXN_ID,
         }),
     )
     .await;
-    panic!("post-sync operation-only transaction barrier must keep commit pending");
+    panic!("post-sync operation-only transaction barrier must keep commit pending; got {opcode}: {response:?}");
 }
 
 #[cfg(feature = "wal-crash-test-hooks")]
@@ -1495,21 +3233,7 @@ async fn native_txn_forget_only_restart() {
             .spawn()
             .expect("start operation-only transaction child"),
     );
-    let deadline = Instant::now() + std::time::Duration::from_secs(30);
-    while !marker.is_file() {
-        if let Some(status) = child.0.try_wait().expect("poll operation-only child") {
-            panic!("operation-only child exited before post-sync barrier: {status}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for synced operation-only WAL"
-        );
-        sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let synced_lsn = std::fs::read_to_string(&marker)
-        .expect("read operation-only transaction LSN")
-        .parse::<u64>()
-        .expect("operation-only marker contains assigned LSN");
+    let synced_lsn = wait_for_synced_lsn(&mut child.0, &marker, "operation-only transaction").await;
     assert!(synced_lsn > 0);
     child
         .0
@@ -1520,6 +3244,16 @@ async fn native_txn_forget_only_restart() {
 
     let space_a = [0xCCu8; 16];
     let space_b = [0xCDu8; 16];
+    let baseline = TransactionCrashBaseline::read(data_dir.path());
+    assert!(baseline.sibling_lsn < synced_lsn);
+    let original_memory_id = u128::from_be_bytes(baseline.forgotten_id);
+    let (target_identity, target_records) = generation_records(data_dir.path(), space_a);
+    let synced_frame = forget_only_frame(
+        data_dir.path(),
+        target_identity,
+        synced_lsn,
+        original_memory_id,
+    );
     let first = start_with_real_keystore(data_dir.path()).await;
     let mut a = TcpStream::connect(first.data_plane_addr)
         .await
@@ -1545,13 +3279,15 @@ async fn native_txn_forget_only_restart() {
     )
     .await;
     assert!(memory_lsn < synced_lsn);
-    let (sibling_id, sibling_lsn) = encode_with_request_id(
-        &mut b,
-        1,
-        CRASH_FORGET_ONLY_SIBLING_TEXT,
-        CRASH_FORGET_ONLY_SIBLING_REQUEST_ID,
+    let (survivor_id, survivor_lsn) = encode_with_request_id(
+        &mut a,
+        3,
+        CRASH_FORGET_ONLY_SURVIVOR_TEXT,
+        CRASH_FORGET_ONLY_SURVIVOR_REQUEST_ID,
     )
     .await;
+    assert!(survivor_lsn < synced_lsn);
+    assert_eq!(memory_id, original_memory_id);
     match inspect(&mut a, 3, memory_id).await {
         ResponseBody::Error(error) => assert_eq!(
             error.category,
@@ -1560,24 +3296,56 @@ async fn native_txn_forget_only_restart() {
         ),
         other => panic!("operation-only hard-forget did not recover: {other:?}"),
     }
-    match inspect(&mut b, 3, sibling_id).await {
+    match inspect(&mut a, 5, survivor_id).await {
         ResponseBody::MemoryInspect(memory) => {
-            assert_eq!(memory.text, CRASH_FORGET_ONLY_SIBLING_TEXT)
+            assert_eq!(memory.text, CRASH_FORGET_ONLY_SURVIVOR_TEXT)
         }
-        other => panic!("operation-only replay changed sibling state: {other:?}"),
+        other => panic!("surviving FORGET-then-LINK endpoint changed: {other:?}"),
     }
+    baseline
+        .inspect_sibling(&mut b, 3, CRASH_FORGET_ONLY_SIBLING_TEXT)
+        .await;
     first.stop().await;
-    let (target_records, sibling_records) =
-        generation_records_paths(data_dir.path(), space_a, space_b);
+    assert_eq!(
+        generation_records(data_dir.path(), space_a).0,
+        target_identity
+    );
+    assert_hard_tombstone(&target_records, original_memory_id);
+    baseline.assert_sibling(
+        data_dir.path(),
+        space_b,
+        CRASH_FORGET_ONLY_SIBLING_REQUEST_ID,
+    );
+    assert_eq!(
+        forget_only_frame(
+            data_dir.path(),
+            target_identity,
+            synced_lsn,
+            original_memory_id
+        ),
+        synced_frame,
+    );
     let target_facts = generation_data_facts(&target_records);
-    let sibling_facts = generation_data_facts(&sibling_records);
-    assert_eq!(target_facts, (1, 1));
-    assert_eq!(sibling_facts, (1, 1));
+    assert_eq!(target_facts, (2, 1));
+    assert!(
+        generation_data_snapshot(&target_records, Some(memory_id))
+            .1
+            .is_empty(),
+        "a LINK rejected after FORGET has no WAL replay effect"
+    );
 
     let second = start_with_real_keystore(data_dir.path()).await;
     let mut a = TcpStream::connect(second.data_plane_addr)
         .await
         .expect("connect second operation-only restart");
+    let mut b = TcpStream::connect(second.data_plane_addr)
+        .await
+        .expect("connect second operation-only sibling restart");
+    handshake_as(
+        &mut b,
+        &second.mint("test", space_b, brain_metadata::api_keys::bits::FULL),
+    )
+    .await;
     handshake_as(
         &mut a,
         &second.mint("test", space_a, brain_metadata::api_keys::bits::FULL),
@@ -1594,6 +3362,17 @@ async fn native_txn_forget_only_restart() {
         (memory_id, memory_lsn),
         "second replay preserves the original ENCODE receipt"
     );
+    assert_eq!(
+        encode_with_request_id(
+            &mut a,
+            3,
+            CRASH_FORGET_ONLY_SURVIVOR_TEXT,
+            CRASH_FORGET_ONLY_SURVIVOR_REQUEST_ID,
+        )
+        .await,
+        (survivor_id, survivor_lsn),
+        "second replay preserves the other ENCODE receipt"
+    );
     match inspect(&mut a, 3, memory_id).await {
         ResponseBody::Error(error) => assert_eq!(
             error.category,
@@ -1602,9 +3381,41 @@ async fn native_txn_forget_only_restart() {
         ),
         other => panic!("memory returned after second operation-only restart: {other:?}"),
     }
+    match inspect(&mut a, 5, survivor_id).await {
+        ResponseBody::MemoryInspect(memory) => {
+            assert_eq!(memory.text, CRASH_FORGET_ONLY_SURVIVOR_TEXT)
+        }
+        other => panic!("survivor changed after second operation-only replay: {other:?}"),
+    }
+    baseline
+        .inspect_sibling(&mut b, 3, CRASH_FORGET_ONLY_SIBLING_TEXT)
+        .await;
     second.stop().await;
+    assert_eq!(
+        generation_records(data_dir.path(), space_a).0,
+        target_identity
+    );
+    assert_hard_tombstone(&target_records, original_memory_id);
+    baseline.assert_sibling(
+        data_dir.path(),
+        space_b,
+        CRASH_FORGET_ONLY_SIBLING_REQUEST_ID,
+    );
+    assert_eq!(
+        forget_only_frame(
+            data_dir.path(),
+            target_identity,
+            synced_lsn,
+            original_memory_id
+        ),
+        synced_frame,
+    );
     assert_distinct_generation_files(data_dir.path(), space_a, space_b);
     assert_eq!(generation_data_facts(&target_records), target_facts);
-    assert_eq!(generation_data_facts(&sibling_records), sibling_facts);
-    assert!(sibling_lsn > 0);
+    assert!(
+        generation_data_snapshot(&target_records, Some(memory_id))
+            .1
+            .is_empty(),
+        "the rejected LINK remains absent after the second restart"
+    );
 }

@@ -28,7 +28,7 @@
 //! long as every write in the space computes the same one, and a destruction
 //! guarantee that cannot be honoured must not be offered.
 //!
-//! ## One keystore file per namespace, inside the namespace's own directory
+//! ## Custody files and destruction logs
 //!
 //! **A namespace's key material is addressed by its storage ADDRESS** — the
 //! [`brain_storage::NamespaceUuid`] its directory is named by, which is unique
@@ -38,7 +38,7 @@
 //! first on another carry the same id, and this handle is shared by every
 //! shard in the process.
 //!
-//! Each namespace's two keystore files sit in `ns/<uuid>/keystore/`, inside
+//! Each namespace's keystore files sit in `ns/<uuid>/keystore/`, inside
 //! that namespace's own directory: a namespace is one self-contained
 //! directory, and its rows and the keys those rows are sealed under are
 //! reachable from one place.
@@ -50,13 +50,11 @@
 //! orphan it. (`replica_for` carries why the log is per keystore and not per
 //! deployment.)
 //!
-//! - `spaces.keystore` — every space key in the namespace. Scope-taking, so
-//!   the registry can mint a key for whichever space a write brings into
-//!   being and a purge can destroy that one space's key and no other.
+//! - `spaces.keystore` — format-2 custody for exact space generations.
+//! - `registry-spaces.keystore` — format-1 keys for the namespace registry.
 //! - `entity.keystore` — the entity graph's key tree, under the reserved
 //!   scope [`ENTITY_KEY_SCOPE`].
 //!
-//! **The second file is a stated limit, not a design.**
 //! [`brain_metadata::EntityKeys`] carries no space: `name_tag` takes a type
 //! and a name, and `seal_mention` takes a subject and an opaque binding. One
 //! `MetadataDb` holds every space in its namespace and exposes exactly one
@@ -111,8 +109,10 @@ use zeroize::Zeroizing;
 /// derived from the same two strings.
 pub const ENTITY_KEY_SCOPE: &str = "entity-graph";
 
-/// Replica subdirectory for one namespace's space-key destruction log.
+/// Replica subdirectory for exact-generation destruction records.
 const SPACES_REPLICA_DIR: &str = "spaces";
+/// Replica subdirectory for namespace registry space-key destruction records.
+const REGISTRY_SPACES_REPLICA_DIR: &str = "registry-spaces";
 /// Replica subdirectory for one namespace's entity-key destruction log.
 const ENTITY_REPLICA_DIR: &str = "entity";
 /// Replica subdirectory used only to prove the replica root is usable at
@@ -600,8 +600,7 @@ impl KeystoreKeySources {
             .map_err(|source| NamespaceKeystoreError::Replica { path, source })
     }
 
-    /// Build both halves for the namespace whose directory is `namespace`,
-    /// opening its two keystore files inside it.
+    /// Open the namespace registry and entity key trees for this storage address.
     ///
     /// The storage address is the whole address: it names this namespace's
     /// directory, its replica subdirectory and the keystore scope the entity
@@ -619,14 +618,11 @@ impl KeystoreKeySources {
             source,
         })?;
 
-        // The space half. Scope-taking, over one keystore holding every space
-        // key in the namespace, because the registry mints a key for
-        // whichever space a write brings into being and a purge destroys that
-        // one space's key and no other.
-        let spaces_path = namespace.spaces_keystore();
+        // The registry mints and destroys keys by space scope.
+        let spaces_path = namespace.registry_spaces_keystore();
         let spaces = Keystore::open(
             &spaces_path,
-            self.replica_for(address, SPACES_REPLICA_DIR)?,
+            self.replica_for(address, REGISTRY_SPACES_REPLICA_DIR)?,
             self.verifier(),
         )
         .map_err(|source| NamespaceKeystoreError::Unopenable {
@@ -1119,30 +1115,27 @@ mod tests {
         assert_eq!(actual.rotation(), expected.rotation());
     }
 
-    fn generation_custody_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-        fn visit(path: &Path, root: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+    fn generation_custody_tree(root: &Path) -> BTreeMap<PathBuf, (u64, u64, u64, i64, i64)> {
+        use std::os::unix::fs::MetadataExt;
+
+        type Entry = (u64, u64, u64, i64, i64);
+
+        fn visit(path: &Path, root: &Path, out: &mut BTreeMap<PathBuf, Entry>) {
             let metadata = std::fs::symlink_metadata(path).unwrap();
+            out.insert(
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                (
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.len(),
+                    metadata.mtime(),
+                    metadata.mtime_nsec(),
+                ),
+            );
             if metadata.is_dir() {
-                out.insert(path.strip_prefix(root).unwrap().to_path_buf(), None);
                 for entry in std::fs::read_dir(path).unwrap() {
                     visit(&entry.unwrap().path(), root, out);
                 }
-            } else if metadata.file_type().is_symlink() {
-                out.insert(
-                    path.strip_prefix(root).unwrap().to_path_buf(),
-                    Some(
-                        std::fs::read_link(path)
-                            .unwrap()
-                            .as_os_str()
-                            .as_encoded_bytes()
-                            .to_vec(),
-                    ),
-                );
-            } else {
-                out.insert(
-                    path.strip_prefix(root).unwrap().to_path_buf(),
-                    Some(std::fs::read(path).unwrap()),
-                );
             }
         }
         let mut out = BTreeMap::new();
@@ -1153,9 +1146,17 @@ mod tests {
     #[test]
     fn generation_custody_explicit_create_mint_and_reopen_preserves_exact_binding_and_siblings() {
         let d = Deployment::new();
-        let sources = d.sources();
-        let first = d.namespace("first-shard", NamespaceId::from(1));
-        let sibling = d.namespace("sibling-shard", NamespaceId::from(1));
+        let sources = Arc::new(d.sources());
+        let (id, store) = d.shard("first-shard", NS_NAME, Arc::clone(&sources));
+        assert_eq!(id, NS);
+        let (registry_ns, registry_space) = brain_metadata::registry::keys::keystore_names(scope());
+        assert!(store
+            .space_keys()
+            .mint_space_key(&registry_ns, &registry_space)
+            .unwrap());
+        drop(store);
+        let first = d.namespace("first-shard", id);
+        let sibling = d.namespace("sibling-shard", id);
         assert_ne!(first.uuid(), sibling.uuid());
         let mut first_owner = sources.initialize_generation_custody(&first).unwrap();
         let mut sibling_owner = sources.initialize_generation_custody(&sibling).unwrap();
@@ -1170,7 +1171,30 @@ mod tests {
         assert_ne!(first_root.key_id(), sibling_root.key_id());
         drop(first_owner);
         drop(sibling_owner);
-        let reopened = d.sources();
+        drop(sources);
+        let generation_file = generation_custody_tree(&first.spaces_keystore());
+        let reopened = Arc::new(d.sources());
+        let (_, store) = d.shard("first-shard", NS_NAME, Arc::clone(&reopened));
+        assert!(store.entity_keys().is_ok());
+        assert!(store
+            .space_keys()
+            .holds_space_key(&registry_ns, &registry_space));
+        assert!(first.registry_spaces_keystore().is_file());
+        assert_eq!(
+            generation_custody_tree(&first.spaces_keystore()),
+            generation_file
+        );
+        let registry_replica = reopened
+            .replica_root
+            .join(first.uuid().to_string())
+            .join(REGISTRY_SPACES_REPLICA_DIR);
+        assert_eq!(
+            FileReplica::open_existing(&registry_replica)
+                .unwrap()
+                .head_seq()
+                .unwrap(),
+            0
+        );
         let mut first_owner = reopened.open_generation_custody_existing(&first).unwrap();
         let mut sibling_owner = reopened.open_generation_custody_existing(&sibling).unwrap();
         generation_custody_live(&mut first_owner, &first_root);
@@ -1211,8 +1235,15 @@ mod tests {
                 .unwrap(),
             0
         );
+        assert_eq!(
+            FileReplica::open_existing(&registry_replica)
+                .unwrap()
+                .head_seq()
+                .unwrap(),
+            0
+        );
         assert!(!first_replica.starts_with(first.root()));
-        let sibling_bytes = std::fs::read(sibling.spaces_keystore()).unwrap();
+        let sibling_files = generation_custody_tree(&sibling.keystore_dir());
         let mut first_owner = reopened.open_generation_custody_existing(&first).unwrap();
         let (custody, ring) = first_owner.parts_mut();
         assert!(matches!(
@@ -1225,8 +1256,8 @@ mod tests {
         let mut sibling_owner = reopened.open_generation_custody_existing(&sibling).unwrap();
         generation_custody_live(&mut sibling_owner, &sibling_root);
         assert_eq!(
-            std::fs::read(sibling.spaces_keystore()).unwrap(),
-            sibling_bytes
+            generation_custody_tree(&sibling.keystore_dir()),
+            sibling_files
         );
     }
 
@@ -1325,9 +1356,7 @@ mod tests {
         let mut owner = sources.initialize_generation_custody(&namespace).unwrap();
         generation_custody_mint(&mut owner, generation_custody_identity(&namespace));
         drop(owner);
-        let mut bytes = std::fs::read(namespace.spaces_keystore()).unwrap();
-        bytes.truncate(1); // malformed archive, not an assumed field offset
-        std::fs::write(namespace.spaces_keystore(), &bytes).unwrap();
+        std::fs::write(namespace.spaces_keystore(), [0_u8]).unwrap();
         let before = generation_custody_tree(d.dir.path());
         assert!(matches!(
             sources.open_generation_custody_existing(&namespace),
@@ -1493,11 +1522,10 @@ mod tests {
             "the entity key tree is a file inside the namespace's directory"
         );
         assert!(paths.entity_keystore().starts_with(paths.root()));
-        // The spaces keystore is addressed inside the namespace from the
-        // moment the namespace has an address. The FILE appears when the
-        // first space key is minted, not when the key sources open, so only
-        // its location is a claim this early.
+        assert!(paths.registry_spaces_keystore().starts_with(paths.root()));
+        assert!(!paths.registry_spaces_keystore().exists());
         assert!(paths.spaces_keystore().starts_with(paths.root()));
+        assert!(!paths.spaces_keystore().exists());
 
         let log = d
             .dir
