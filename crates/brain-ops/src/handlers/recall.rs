@@ -41,7 +41,8 @@
 
 use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
-use std::sync::{atomic::AtomicBool, Arc};
+#[cfg(test)]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{EntityId, MemoryId, SessionId};
@@ -226,7 +227,6 @@ pub async fn handle_recall(
 }
 
 // Resident recall plans carry a deadline 30 seconds after binding starts.
-const RESIDENT_RECALL_DEADLINE: Duration = Duration::from_secs(30);
 
 fn refuse_unsupported_resident_recall(req: &mut RecallRequest) -> Result<(), OpError> {
     if req.scope != RecallScopeWire::Space {
@@ -382,19 +382,19 @@ impl ResidentRecall {
     pub fn execute<K: brain_metadata::SubjectDataKeys>(
         self,
         resident: &ResidentSpaceUse,
-        cancel: Arc<AtomicBool>,
+        deadline: QueryDeadline,
         keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
     ) -> Result<RecallResponseFrame, OpError> {
+        deadline.check().map_err(OpError::RecallInterrupted)?;
         let (bound, logical) = bind_resident_recall(
             &self.request,
             self.query_vector.as_ref().map(|(_, vector)| vector.len()),
             resident.identity(),
-            Instant::now() + RESIDENT_RECALL_DEADLINE,
+            deadline.expires_at(),
         )?;
         let req = self.request;
         let limit = bound.limit();
         let plan = lower_resident_recall(&bound, &logical)?;
-        let deadline = QueryDeadline::new(bound.deadline(), cancel);
         let inputs = ExactRecallInputs::new(
             &req.cue_text,
             self.query_vector
@@ -405,7 +405,7 @@ impl ResidentRecall {
         let (matches, metrics) = resident
             .execute_exact_recall(
                 &plan,
-                deadline,
+                deadline.clone(),
                 inputs,
                 |row| {
                     row.salience >= req.salience_floor
@@ -498,6 +498,7 @@ impl ResidentRecall {
             &ids,
             &answer,
         );
+        deadline.check().map_err(OpError::RecallInterrupted)?;
         Ok(recall_frame(memories, &answer, None, trace))
     }
 }
@@ -3222,7 +3223,7 @@ mod tests {
             &req,
             None,
             identity,
-            Instant::now() + RESIDENT_RECALL_DEADLINE,
+            Instant::now() + Duration::from_secs(30),
         )
         .expect("valid recall plan");
         let bare_lane = LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 1).unwrap());
@@ -4355,7 +4356,7 @@ mod tests {
         .expect("valid test identity");
         let mut req = req_with_max(0);
         refuse_unsupported_resident_recall(&mut req).expect("supported recall");
-        let deadline = Instant::now() + RESIDENT_RECALL_DEADLINE;
+        let deadline = Instant::now() + Duration::from_secs(30);
         let (bound, plan) =
             bind_resident_recall(&req, Some(brain_embed::VECTOR_DIM), identity, deadline)
                 .expect("valid recall plan");

@@ -169,6 +169,7 @@ pub(crate) enum ShardRequest {
     DispatchOp {
         req: Box<RequestBody>,
         caller: brain_ops::RequestCaller,
+        recall_deadline_at: Option<std::time::Instant>,
         reply_tx: oneshot::Sender<Result<brain_ops::DispatchOutcome, OpError>>,
         /// The connection-layer `client.request` span. `tracing::Span` is a
         /// `Send + Sync` handle, so it rides the channel unchanged; the shard
@@ -2261,11 +2262,14 @@ impl ShardHandle {
         caller: brain_ops::RequestCaller,
         parent_span: tracing::Span,
     ) -> Result<brain_ops::DispatchOutcome, DispatchError> {
+        let recall_deadline_at = matches!(&req, RequestBody::Recall(_))
+            .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send_async(ShardRequest::DispatchOp {
                 req: Box::new(req),
                 caller,
+                recall_deadline_at,
                 reply_tx,
                 parent_span,
             })
@@ -6286,6 +6290,7 @@ async fn shard_main_loop(
             ShardRequest::DispatchOp {
                 req,
                 caller,
+                recall_deadline_at,
                 reply_tx,
                 parent_span,
             } => {
@@ -6363,7 +6368,12 @@ async fn shard_main_loop(
                                     brain_protocol::envelope::response::ResponseBody::MemoryInspect(response),
                                 )),
                             RequestBody::Recall(request) => space_operations
-                                .recall(caller, request, &authorized_ops)
+                                .recall(
+                                    caller,
+                                    request,
+                                    &authorized_ops,
+                                    recall_deadline_at.expect("RECALL has a dispatch deadline"),
+                                )
                                 .await
                                 .map(|response| brain_ops::DispatchOutcome::single(
                                     brain_protocol::envelope::response::ResponseBody::Recall(response),

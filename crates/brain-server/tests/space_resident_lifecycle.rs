@@ -2339,6 +2339,31 @@ fn exact_recall_interrupts_without_partial_results() {
     ));
     assert_postings_read(&operation, query, 0, 4, recall_fixture_deadline());
 
+    cancelled.store(false, Ordering::Relaxed);
+    let deadline_at = Instant::now() + Duration::from_secs(2);
+    let predicates = Cell::new(0);
+    let result = operation.execute_exact_recall(
+        &plan,
+        QueryDeadline::new(deadline_at, Arc::clone(&cancelled)),
+        query.inputs(),
+        |_| {
+            predicates.set(predicates.get() + 1);
+            if predicates.get() == 1 {
+                std::thread::sleep(deadline_at.saturating_duration_since(Instant::now()));
+            }
+            true
+        },
+        |_| -> Result<InMemoryEntityKeys, GenerationKeyError> {
+            panic!("expired warm scan must stop before hydration")
+        },
+        true,
+    );
+    assert_eq!(predicates.get(), 1);
+    assert!(matches!(
+        result,
+        Err(QueryExecutionError::Interrupted(QueryInterrupted::Deadline))
+    ));
+
     let custom_rank = through_hydrate(ranked(), 8 * 1024 * 1024);
     assert!(custom_rank
         .pipeline()

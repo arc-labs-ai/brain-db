@@ -1274,19 +1274,35 @@ impl SpaceOperations {
         caller: RequestCaller,
         request: RecallRequest,
         ctx: &OpsContext,
+        deadline_at: std::time::Instant,
     ) -> Result<RecallResponseFrame, OpError> {
         caller.require(brain_metadata::api_keys::bits::RECALL, "RECALL")?;
         require_scope(&caller)?;
-        let query =
-            brain_ops::handlers::recall::ResidentRecall::prepare(request, &caller, ctx).await?;
         let cancellation = RecallCancellation::new();
-        let cancel = cancellation.token();
+        let deadline =
+            brain_planner::executor::QueryDeadline::new(deadline_at, cancellation.token());
+        deadline.check().map_err(OpError::RecallInterrupted)?;
+        let query = glommio::timer::timeout(
+            deadline_at.saturating_duration_since(std::time::Instant::now()),
+            async {
+                Ok::<_, glommio::GlommioError<()>>(
+                    brain_ops::handlers::recall::ResidentRecall::prepare(request, &caller, ctx)
+                        .await,
+                )
+            },
+        )
+        .await
+        .map_err(|_| {
+            OpError::RecallInterrupted(brain_planner::executor::QueryInterrupted::Deadline)
+        })??;
+        deadline.check().map_err(OpError::RecallInterrupted)?;
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
+                    deadline.check().map_err(OpError::RecallInterrupted)?;
                     self.with_resident(&caller, |resident, scope, binding| {
-                        let result = query.execute(resident, cancel, |subject| {
+                        let result = query.execute(resident, deadline, |subject| {
                             #[cfg(feature = "wal-crash-test-hooks")]
                             tracing::debug!("recall worker key lookup");
                             scope.replay_payload_key(binding, subject)
