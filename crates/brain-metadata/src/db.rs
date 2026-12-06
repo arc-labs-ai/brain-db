@@ -72,6 +72,15 @@ pub use space_registration::{
     StagedSpaceRegistration, VerifiedStagedRegistration,
 };
 
+/// A storage fault that requires reopening the metadata database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MetadataReopenCause {
+    #[error("redb reported a previous I/O failure")]
+    PreviousIo,
+    #[error("redb reported a closed database")]
+    DatabaseClosed,
+}
+
 /// Public type wrapping the redb metadata file.
 ///
 /// Designed to be shared via `Arc<MetadataDb>` across a shard's reader
@@ -86,6 +95,7 @@ pub struct MetadataDb {
     pub(crate) db: Database,
     schema_version: u32,
     path: PathBuf,
+    legacy_write_fault: std::sync::OnceLock<MetadataReopenCause>,
 
     /// Cached recovery target. Loaded at [`MetadataDb::open`] from the
     /// `checkpoints` table's most-recent row; advanced by
@@ -239,12 +249,27 @@ impl MetadataDb {
             db,
             schema_version,
             path,
+            legacy_write_fault: std::sync::OnceLock::new(),
             durable_lsn: AtomicU64::new(durable_lsn),
             pending_checkpoints: Mutex::new(HashMap::new()),
             entity_keys: None,
             space_keys: None,
             aids: None,
         }
+    }
+
+    pub fn legacy_write_fault(&self) -> Option<MetadataReopenCause> {
+        self.legacy_write_fault.get().copied()
+    }
+
+    pub fn latch_legacy_write_fault(&self, cause: MetadataReopenCause) -> MetadataReopenCause {
+        if self.legacy_write_fault.set(cause).is_ok() {
+            tracing::warn!(error = %cause, "namespace metadata store requires reopen");
+        }
+        *self
+            .legacy_write_fault
+            .get()
+            .expect("a legacy write fault is latched")
     }
 
     /// Reclaim the pages this store's committed writes left behind.
@@ -422,6 +447,26 @@ mod tests {
 
     fn db_path(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("metadata.redb")
+    }
+
+    #[test]
+    fn legacy_write_fault_is_scoped_to_the_open_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        let db = MetadataDb::open(&path).unwrap();
+        let first = MetadataReopenCause::PreviousIo;
+
+        assert_eq!(db.legacy_write_fault(), None);
+        assert_eq!(db.latch_legacy_write_fault(first), first);
+        assert_eq!(
+            db.latch_legacy_write_fault(MetadataReopenCause::DatabaseClosed),
+            first
+        );
+        assert_eq!(db.legacy_write_fault(), Some(first));
+
+        drop(db);
+        let reopened = MetadataDb::open(&path).unwrap();
+        assert_eq!(reopened.legacy_write_fault(), None);
     }
 
     #[test]

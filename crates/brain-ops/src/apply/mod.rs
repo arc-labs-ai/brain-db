@@ -17,6 +17,7 @@
 //! the live writer's submit loop, and WAL recovery on shard startup.
 //! Same function, same wtxn type, exactly the same effects.
 
+use brain_metadata::db::MetadataReopenCause;
 use brain_planner::executor::writer::WriteRefusal;
 use redb::WriteTransaction;
 
@@ -132,12 +133,9 @@ impl ApplyError {
 ///
 /// Deliberately coarser than redb's own taxonomy, which splits its failures
 /// across four overlapping enums. The only question any consumer asks is
-/// whether re-running the identical write could ever produce a different
-/// outcome; the three deterministic kinds are kept apart because an operator
-/// responds to each differently — restore the file, shrink the payload, fix
-/// the code. `Transient` is the fallback for anything unclassified, so a redb
-/// variant nobody has mapped costs a retry rather than permanently abandoning
-/// the work.
+/// whether re-running the identical write could produce a different outcome
+/// on the open handle. Each terminal class identifies the required response.
+/// Unclassified failures are `Transient`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageFault {
     /// redb reports the on-disk state as damaged. No retry succeeds; the file
@@ -154,8 +152,10 @@ pub enum StorageFault {
     /// key type whose ordering is not total, or an operation the storage
     /// backend does not implement. An engine or migration defect.
     Misuse,
-    /// I/O, a closed database, a poisoned lock, or a transaction still held by
-    /// a live reader. A later attempt may succeed.
+    /// Terminal for the open metadata handle. The database must be reopened.
+    ReopenRequired(MetadataReopenCause),
+    /// I/O, a poisoned lock, or a transaction still held by a live reader.
+    /// A later attempt may succeed.
     Transient,
 }
 
@@ -177,6 +177,7 @@ impl std::fmt::Display for StorageFault {
             Self::Corrupted => "corrupted",
             Self::ValueTooLarge => "value_too_large",
             Self::Misuse => "misuse",
+            Self::ReopenRequired(_) => "reopen_required",
             Self::Transient => "transient",
         };
         f.write_str(s)
@@ -200,11 +201,11 @@ impl RedbFault for redb::StorageError {
         match self {
             Self::Corrupted(_) => StorageFault::Corrupted,
             Self::ValueTooLarge(_) => StorageFault::ValueTooLarge,
-            Self::Io(_)
-            | Self::Backend(_)
-            | Self::PreviousIo
-            | Self::DatabaseClosed
-            | Self::LockPoisoned(_) => StorageFault::Transient,
+            Self::PreviousIo => StorageFault::ReopenRequired(MetadataReopenCause::PreviousIo),
+            Self::DatabaseClosed => {
+                StorageFault::ReopenRequired(MetadataReopenCause::DatabaseClosed)
+            }
+            Self::Io(_) | Self::Backend(_) | Self::LockPoisoned(_) => StorageFault::Transient,
             Self::Unsupported => StorageFault::Misuse,
             // redb marks this enum `#[non_exhaustive]`, so a wildcard is
             // required. An unrecognised failure is treated as retryable: a
@@ -273,6 +274,10 @@ impl RedbFault for redb::Error {
             | Self::TransactionPoisoned
             | Self::Unsupported
             | Self::UnorderedKey => StorageFault::Misuse,
+            Self::PreviousIo => StorageFault::ReopenRequired(MetadataReopenCause::PreviousIo),
+            Self::DatabaseClosed => {
+                StorageFault::ReopenRequired(MetadataReopenCause::DatabaseClosed)
+            }
             // `redb::Error` is `#[non_exhaustive]`, and its remaining known
             // variants are lock, durability and savepoint-lifecycle states a
             // later attempt can clear. Anything redb adds lands here too,
@@ -510,13 +515,45 @@ mod tests {
             ),
             (
                 ApplyError::storage("MEMORIES get", &redb::StorageError::DatabaseClosed),
-                StorageFault::Transient,
+                StorageFault::ReopenRequired(MetadataReopenCause::DatabaseClosed),
             ),
         ];
         for (err, expected) in cases {
             match err {
                 ApplyError::Storage { fault, .. } => assert_eq!(fault, expected),
                 other => panic!("expected Storage, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn redb_reopen_required_preserves_cause() {
+        const OPERATION: &str = "metadata operation";
+        let cases: [(fn() -> redb::StorageError, MetadataReopenCause); 2] = [
+            (
+                || redb::StorageError::PreviousIo,
+                MetadataReopenCause::PreviousIo,
+            ),
+            (
+                || redb::StorageError::DatabaseClosed,
+                MetadataReopenCause::DatabaseClosed,
+            ),
+        ];
+        for (storage_error, cause) in cases {
+            let errors = [
+                ApplyError::storage(OPERATION, &storage_error()),
+                ApplyError::storage(OPERATION, &redb::Error::from(storage_error())),
+                ApplyError::storage(OPERATION, &redb::TransactionError::from(storage_error())),
+                ApplyError::storage(OPERATION, &redb::CommitError::from(storage_error())),
+                ApplyError::storage(OPERATION, &redb::TableError::Storage(storage_error())),
+            ];
+            for error in errors {
+                let ApplyError::Storage { fault, detail } = error else {
+                    panic!("expected Storage, got {error:?}");
+                };
+                assert_eq!(fault, StorageFault::ReopenRequired(cause));
+                assert!(fault.is_deterministic());
+                assert!(detail.starts_with("metadata operation: "), "{detail}");
             }
         }
     }

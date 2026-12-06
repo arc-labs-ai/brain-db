@@ -283,11 +283,13 @@ fn bump_edge_count(
 mod tests {
     use super::*;
     use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef};
+    use brain_metadata::db::MetadataReopenCause;
     use brain_metadata::tables::edge::zero_disambiguator;
     use brain_metadata::MetadataDb;
     use redb::ReadableTableMetadata;
     use tempfile::TempDir;
 
+    use crate::apply::StorageFault;
     use crate::write::{Phase, Write, WriteId};
 
     #[test]
@@ -299,7 +301,7 @@ mod tests {
         assert!(matches!(
             error,
             ApplyError::Storage {
-                fault: crate::apply::StorageFault::Transient,
+                fault: StorageFault::ReopenRequired(MetadataReopenCause::DatabaseClosed),
                 ..
             }
         ));

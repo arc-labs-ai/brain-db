@@ -841,6 +841,7 @@ pub fn sync_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_metadata::db::MetadataReopenCause;
     use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
     use brain_protocol::envelope::response::{
         EncodeStageArtifact, EnrichedEntity, EnrichedRelation, EnrichedStatement, GraphEnrichment,
@@ -2011,7 +2012,7 @@ mod tests {
                     context: "artifact remove",
                     source: redb::StorageError::DatabaseClosed,
                 },
-                StorageFault::Transient,
+                StorageFault::ReopenRequired(MetadataReopenCause::DatabaseClosed),
             ),
         ];
         for (error, expected) in cases {

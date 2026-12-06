@@ -176,6 +176,12 @@ pub enum WriterError {
     PendingIndexFull { requested: usize, available: usize },
     #[error("writer internal error: {0}")]
     Internal(String),
+    #[error("metadata transaction could not be committed")]
+    MetadataCommit(#[source] redb::CommitError),
+    #[error("write idempotency state could not be read")]
+    IdempotencyLookup(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("namespace metadata storage requires an operator to reopen the database")]
+    MetadataReopenRequired(#[source] brain_metadata::db::MetadataReopenCause),
     /// The shard's write-ahead log is in its terminal broken state: a
     /// durability failure has latched for the life of the process, so this
     /// write and every later one fails until an operator restarts the shard.

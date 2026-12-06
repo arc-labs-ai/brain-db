@@ -188,6 +188,8 @@ pub struct RealWriterHandle {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    #[cfg(test)]
+    next_metadata_commit_failure: Mutex<Option<redb::CommitError>>,
     hnsw_writer: Mutex<HnswWriter>,
     erasure_indexes: Option<ErasureIndexes>,
     /// Per-memory lifecycle exclusion. The short mutex protects the set only;
@@ -851,6 +853,8 @@ impl RealWriterHandle {
             frame_lifecycle: FrameLifecycleGate::default(),
             #[cfg(test)]
             frame_commit_pause: Mutex::new(None),
+            #[cfg(test)]
+            next_metadata_commit_failure: Mutex::new(None),
             hnsw_writer: Mutex::new(hnsw_writer),
             erasure_indexes: None,
             memory_lifecycle: Arc::default(),

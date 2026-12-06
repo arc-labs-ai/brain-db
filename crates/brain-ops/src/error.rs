@@ -372,10 +372,14 @@ impl OpError {
                 ExecError::WriterFailed(WriterError::PendingIndexFull { .. }) => {
                     ErrorCode::Overloaded
                 }
-                ExecError::WriterFailed(WriterError::Internal(_)) => ErrorCode::InternalError,
-                ExecError::WriterFailed(WriterError::StorageFaulted { .. }) => {
-                    ErrorCode::ShardStorageFaulted
-                }
+                ExecError::WriterFailed(
+                    WriterError::Internal(_)
+                    | WriterError::MetadataCommit(_)
+                    | WriterError::IdempotencyLookup(_),
+                ) => ErrorCode::InternalError,
+                ExecError::WriterFailed(
+                    WriterError::StorageFaulted { .. } | WriterError::MetadataReopenRequired(_),
+                ) => ErrorCode::ShardStorageFaulted,
             },
         }
     }

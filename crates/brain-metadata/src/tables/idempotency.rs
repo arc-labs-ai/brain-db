@@ -19,7 +19,7 @@
 //! - Pruning scheduler / cadence.
 //! - The `IdempotencyConflict` wire error variant. brain-core / brain-protocol.
 
-use redb::{Table, TableDefinition};
+use redb::{ReadableTable, Table, TableDefinition};
 
 // ---------------------------------------------------------------------------
 // Table.
@@ -29,6 +29,63 @@ use redb::{Table, TableDefinition};
 /// UUIDv7).
 pub const IDEMPOTENCY_TABLE: TableDefinition<'static, [u8; 16], IdempotencyEntry> =
     TableDefinition::new("idempotency");
+
+const RAW_IDEMPOTENCY_TABLE: TableDefinition<'static, [u8; 16], RawIdempotencyValue> =
+    TableDefinition::new("idempotency");
+
+#[derive(Debug)]
+struct RawIdempotencyValue;
+
+impl redb::Value for RawIdempotencyValue {
+    type SelfType<'a> = &'a [u8];
+    type AsBytes<'a> = &'a [u8];
+
+    fn fixed_width() -> Option<usize> {
+        None
+    }
+
+    fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
+    where
+        Self: 'a,
+    {
+        data
+    }
+
+    fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
+    where
+        Self: 'a,
+        Self: 'b,
+    {
+        *value
+    }
+
+    fn type_name() -> redb::TypeName {
+        <IdempotencyEntry as redb::Value>::type_name()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadEntryError {
+    #[error("read idempotency table")]
+    Redb(#[source] redb::Error),
+    #[error("decode idempotency row")]
+    Decode(#[source] rkyv::rancor::Error),
+}
+
+/// Reads one durable entry and reports table, storage, and archive errors.
+pub fn read_entry(
+    txn: &redb::ReadTransaction,
+    key: [u8; 16],
+) -> Result<Option<IdempotencyEntry>, ReadEntryError> {
+    let table = txn
+        .open_table(RAW_IDEMPOTENCY_TABLE)
+        .map_err(|error| ReadEntryError::Redb(error.into()))?;
+    let row = table
+        .get(key)
+        .map_err(|error| ReadEntryError::Redb(error.into()))?;
+    row.map(|value| decode_entry(value.value()).map_err(ReadEntryError::Decode))
+        .transpose()
+}
 
 // ---------------------------------------------------------------------------
 // response_kind byte mapping — idempotency-required op catalog.
@@ -146,11 +203,7 @@ impl redb::Value for IdempotencyEntry {
     where
         Self: 'a,
     {
-        // rkyv 0.7's validation includes alignment; redb returns bytes
-        // at arbitrary alignment, so copy into an AlignedVec first.
-        let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
-        buf.extend_from_slice(data);
-        rkyv::from_bytes::<IdempotencyEntry, rkyv::rancor::Error>(&buf)
+        decode_entry(data)
             .expect("IdempotencyEntry bytes failed rkyv validation; redb file is corrupt")
     }
 
@@ -167,6 +220,12 @@ impl redb::Value for IdempotencyEntry {
     fn type_name() -> redb::TypeName {
         redb::TypeName::new("brain_metadata::IdempotencyEntry")
     }
+}
+
+fn decode_entry(data: &[u8]) -> Result<IdempotencyEntry, rkyv::rancor::Error> {
+    let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
+    buf.extend_from_slice(data);
+    rkyv::from_bytes::<IdempotencyEntry, rkyv::rancor::Error>(&buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +335,39 @@ mod tests {
     }
 
     // ----- CRUD ----------------------------------------------------------
+
+    #[test]
+    fn read_entry_checks_the_archive_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        {
+            let rtxn = db.begin_read().unwrap();
+            assert!(matches!(
+                read_entry(&rtxn, rid(1)),
+                Err(ReadEntryError::Redb(redb::Error::TableDoesNotExist(_)))
+            ));
+        }
+
+        let entry = sample(1, T0);
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut table = wtxn.open_table(IDEMPOTENCY_TABLE).unwrap();
+            table.insert(rid(1), &entry).unwrap();
+        }
+        {
+            let mut table = wtxn.open_table(RAW_IDEMPOTENCY_TABLE).unwrap();
+            table.insert(rid(2), b"".as_slice()).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(read_entry(&rtxn, rid(1)).unwrap(), Some(entry));
+        assert_eq!(read_entry(&rtxn, rid(3)).unwrap(), None);
+        assert!(matches!(
+            read_entry(&rtxn, rid(2)),
+            Err(ReadEntryError::Decode(_))
+        ));
+    }
 
     #[test]
     fn insert_and_get_round_trips() {

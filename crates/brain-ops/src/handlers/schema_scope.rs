@@ -277,6 +277,11 @@ pub fn map_writer_err(err: WriterError) -> OpError {
         err @ WriterError::PendingIndexFull { .. } => OpError::Overloaded(err.to_string()),
         WriterError::Internal(msg) => OpError::Internal(msg),
         WriterError::StorageFaulted { detail } => OpError::ShardStorageFaulted { detail },
+        err @ (WriterError::MetadataCommit(_)
+        | WriterError::IdempotencyLookup(_)
+        | WriterError::MetadataReopenRequired(_)) => {
+            OpError::ExecError(brain_planner::ExecError::WriterFailed(err))
+        }
     }
 }
 

@@ -17,12 +17,12 @@
 //!    then append to WAL. A multi-phase write gets TxnBegin + N payloads + TxnCommit.
 //! 3. Push every memory upsert into its space's frame appender, then flush once.
 //!    Frames and their tip are synced before any pointer enters redb.
-//! 4. Retire statement question points and aids for affected statements.
-//! 5. Open ONE `WriteTransaction`.
-//! 6. For each phase: call [`crate::apply::dispatch`] against the wtxn and
+//! 4. Open ONE `WriteTransaction`.
+//! 5. For each phase: call [`crate::apply::dispatch`] against the wtxn and
 //!    put each upserted memory's frame pointer in that same transaction.
-//! 7. Stamp the idempotency row in that same wtxn, then commit. Apply the
+//! 6. Stamp the idempotency row in that same wtxn, then commit. Apply the
 //!    reserved memory index mutations before resolving the LSN watermark.
+//! 7. Retire statement question points and aids before releasing the frame gate.
 //! 8. Publish one event per phase that has a wire-side counterpart.
 //! 9. Fan out to the lexical indexer and the derivation workers.
 //! 10. Return the [`WriteAck`].
@@ -31,6 +31,7 @@
 //! events, so the writer is the only place those side-effects live.
 
 use crate::clock::now_unix_nanos;
+use parking_lot::RwLock;
 use redb::ReadableTable;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -38,6 +39,7 @@ use std::time::Instant;
 
 use brain_core::edges::edge::EdgeWeight;
 use brain_core::{EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId, SubjectId, VECTOR_DIM};
+use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{PendingAdmissionError, PendingMutation};
 use brain_metadata::frame_crypto::FrameCrypto;
 use brain_metadata::{memory_vector_pointer_put, SealedUnder, VectorPointer};
@@ -54,7 +56,9 @@ use crate::handlers::subscribe::{edge_payload_to_event, EventEnvelope};
 use crate::metrics::{IdempotencyOutcome, SubmitOutcome, WriteStage, WriterMetrics};
 use crate::state::ack_codec;
 use crate::write::{Phase, PhaseAck, SupersedeTarget, TombstoneTarget, Write, WriteAck, WriteId};
-use brain_metadata::tables::idempotency::{response_kind, IdempotencyEntry, IDEMPOTENCY_TABLE};
+use brain_metadata::tables::idempotency::{
+    read_entry, response_kind, IdempotencyEntry, ReadEntryError, IDEMPOTENCY_TABLE,
+};
 
 use super::wal_map::{phase_to_wal_payload, WalMapError};
 use super::{RealWriterHandle, RedbCommittedWatermark};
@@ -218,6 +222,16 @@ pub enum CacheLookup {
     Conflict,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum IdempotencyLookupError {
+    #[error("read idempotency table")]
+    Redb(#[source] redb::Error),
+    #[error("decode durable idempotency row")]
+    Row(#[source] rkyv::rancor::Error),
+    #[error("decode durable write acknowledgement")]
+    Ack(#[source] ack_codec::CodecError),
+}
+
 impl Default for WriteIdempotencyCache {
     fn default() -> Self {
         Self::new()
@@ -262,6 +276,16 @@ impl WriteIdempotencyCache {
         id: WriteId,
         request_hash: Option<[u8; 32]>,
     ) -> CacheLookup {
+        self.lookup_for_submit(metadata, id, request_hash)
+            .unwrap_or(CacheLookup::Miss)
+    }
+
+    fn lookup_for_submit(
+        &self,
+        metadata: &brain_planner::SharedMetadataDb,
+        id: WriteId,
+        request_hash: Option<[u8; 32]>,
+    ) -> Result<CacheLookup, IdempotencyLookupError> {
         let now = self.now();
 
         // Hot path.
@@ -269,43 +293,30 @@ impl WriteIdempotencyCache {
             let hot = self.hot.lock();
             if let Some(entry) = hot.get(&id) {
                 if entry.created_at_unix_nanos.saturating_add(self.ttl_nanos) >= now {
-                    return classify(entry.request_hash, request_hash, &entry.ack);
+                    return Ok(classify(entry.request_hash, request_hash, &entry.ack));
                 }
             }
         }
 
         // Cold path: open a read txn against the durable table.
         let (decoded, stored_hash, created_at) = {
-            let Ok(rtxn) = metadata.read_txn() else {
-                return CacheLookup::Miss;
+            let rtxn = metadata
+                .read_txn()
+                .map_err(|error| IdempotencyLookupError::Redb(error.into()))?;
+            let Some(entry) = read_entry(&rtxn, id.to_bytes()).map_err(|error| match error {
+                ReadEntryError::Redb(source) => IdempotencyLookupError::Redb(source),
+                ReadEntryError::Decode(source) => IdempotencyLookupError::Row(source),
+            })?
+            else {
+                return Ok(CacheLookup::Miss);
             };
-            let table = match rtxn.open_table(IDEMPOTENCY_TABLE) {
-                Ok(t) => t,
-                Err(_) => return CacheLookup::Miss,
-            };
-            let Some(row) = table.get(id.to_bytes()).ok().flatten() else {
-                return CacheLookup::Miss;
-            };
-            let entry = row.value();
             if entry.is_expired(now, self.ttl_nanos) {
-                return CacheLookup::Miss;
+                return Ok(CacheLookup::Miss);
             }
-            let stored_hash = if entry.request_hash == [0u8; 32] {
-                None
-            } else {
-                Some(entry.request_hash)
-            };
-            match ack_codec::decode_write_ack(&entry.response_payload) {
-                Ok(a) => (Arc::new(a), stored_hash, entry.created_at_unix_nanos),
-                Err(e) => {
-                    tracing::warn!(
-                        error = ?e,
-                        write_id = ?id,
-                        "idempotency row decode failed; treating as miss",
-                    );
-                    return CacheLookup::Miss;
-                }
-            }
+            let stored_hash = (entry.request_hash != [0; 32]).then_some(entry.request_hash);
+            let decoded = ack_codec::decode_write_ack(&entry.response_payload)
+                .map_err(IdempotencyLookupError::Ack)?;
+            (Arc::new(decoded), stored_hash, entry.created_at_unix_nanos)
         };
 
         let result = classify(stored_hash, request_hash, &decoded);
@@ -319,7 +330,7 @@ impl WriteIdempotencyCache {
                 },
             );
         }
-        result
+        Ok(result)
     }
 
     /// Populate the in-memory hot cache after a successful submit.
@@ -532,14 +543,14 @@ impl RealWriterHandle {
             None
         };
 
-        match cache.lookup_with_hash(&store, write.write_id, write.request_hash) {
-            CacheLookup::Hit(cached) => {
+        match cache.lookup_for_submit(&store, write.write_id, write.request_hash) {
+            Ok(CacheLookup::Hit(cached)) => {
                 metrics.record_idempotency(IdempotencyOutcome::Hit);
                 // Hand the cached Arc straight back to the caller — no
                 // inner clone. Hot replays cost one Arc bump.
                 return Ok(cached);
             }
-            CacheLookup::Conflict => {
+            Ok(CacheLookup::Conflict) => {
                 metrics.record_idempotency(IdempotencyOutcome::Conflict);
                 record_phase_outcomes(&metrics, &write, SubmitOutcome::Conflict, start.elapsed());
                 return Err(WriterError::Conflict(format!(
@@ -547,7 +558,11 @@ impl RealWriterHandle {
                     write.write_id
                 )));
             }
-            CacheLookup::Miss => metrics.record_idempotency(IdempotencyOutcome::Miss),
+            Ok(CacheLookup::Miss) => metrics.record_idempotency(IdempotencyOutcome::Miss),
+            Err(error) => {
+                record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+                return Err(WriterError::IdempotencyLookup(Box::new(error)));
+            }
         }
 
         // Restore and Forget must not pass an accepted reclaim while its WAL
@@ -661,7 +676,18 @@ impl RealWriterHandle {
             }
         }
 
-        execute_hnsw_side_effects(self, &write);
+        #[cfg(test)]
+        let injected_commit_failure = self.next_metadata_commit_failure.lock().take();
+
+        let retires_questions = write
+            .phases
+            .iter()
+            .any(|phase| retired_statement(phase).is_some());
+        let statement_question_index = if retires_questions {
+            self.statement_question_index.clone()
+        } else {
+            None
+        };
 
         // 5-7. Open wtxn, apply each phase and its frame pointer, stamp the durable
         // idempotency row inside the same wtxn, commit. The
@@ -768,13 +794,22 @@ impl RealWriterHandle {
             // Stage timer: the redb commit — B-tree page writes plus
             // redb's durability fsync for every phase in this write.
             let commit_started = Instant::now();
+            #[cfg(test)]
+            let commit_result = match injected_commit_failure {
+                Some(error) => {
+                    drop(wtxn);
+                    Err(error)
+                }
+                None => wtxn.commit(),
+            };
+            #[cfg(not(test))]
             let commit_result = wtxn.commit();
             metrics
                 .stages()
                 .record(WriteStage::RedbCommit, commit_started.elapsed());
             if let Err(e) = commit_result {
                 record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
-                return Err(WriterError::Internal(format!("commit: {e:?}")));
+                return Err(WriterError::MetadataCommit(e));
             }
             if !pending_mutations.is_empty() {
                 let _hnsw_span = tracing::info_span!("brain.hnsw.insert").entered();
@@ -788,6 +823,9 @@ impl RealWriterHandle {
             // records are not sufficient: an out-of-order commit or a
             // failed write must not let recovery skip an unapplied record.
             lsn_reservation.commit();
+            if retires_questions {
+                execute_hnsw_side_effects(statement_question_index.as_deref(), &store, &write);
+            }
             drop(frame_write);
             Ok((write, durable_ack, lifecycle))
         };
@@ -1234,65 +1272,36 @@ fn pending_index_mutation(phase: &Phase) -> Option<PendingMutation<'_>> {
     }
 }
 
-/// Retire question points and aids for tombstoned and superseded statements.
-fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) {
-    for phase in write.phases.iter() {
-        match phase {
-            Phase::Tombstone {
-                target: TombstoneTarget::Statement(id),
-                ..
-            } => {
-                // Tombstoning points a statement does not own is a no-op,
-                // so a repeated tombstone and a statement with no question
-                // vectors both succeed.
-                if let Some(index) = &writer.statement_question_index {
-                    index.write().mark_statement_tombstoned(*id);
-                }
-                retire_question_aids(writer, write.namespace, *id);
-            }
-            Phase::Supersede {
-                target: SupersedeTarget::Statement(old),
-                ..
-            } => {
-                // A superseded statement stops being answerable, so it stops
-                // being a probe target. Only the superseded row is retired:
-                // the replacement generates its own question points through
-                // the embed queue and must stay probeable.
-                if let Some(index) = &writer.statement_question_index {
-                    index.write().mark_statement_tombstoned(*old);
-                }
-                retire_question_aids(writer, write.namespace, *old);
-            }
-            _ => {}
+fn retired_statement(phase: &Phase) -> Option<brain_core::StatementId> {
+    match phase {
+        Phase::Tombstone {
+            target: TombstoneTarget::Statement(id),
+            ..
         }
+        | Phase::Supersede {
+            target: SupersedeTarget::Statement(id),
+            ..
+        } => Some(*id),
+        _ => None,
     }
 }
 
-/// Drop a retired statement's question-bridge aid rows from `aids.cache`.
-///
-/// Here, and not in `brain_metadata`'s tombstone and supersede functions,
-/// because the aid vectors are rows in a SEPARATE FILE (§2) and those
-/// functions hold the row store's transaction only. This is the one site that
-/// already enumerates every tombstoned and superseded statement and holds the
-/// store the aid cache hangs off, so the durable retirement lands beside the
-/// in-RAM retirement of the same points instead of in another crate.
-///
-/// Best-effort and post-commit, deliberately. A failure here leaves an aid for
-/// a statement that is no longer current, and two things downstream make that a
-/// cache miss rather than a wrong answer: the semantic retriever validates
-/// every bridge hit against the statement row before returning it, and the boot
-/// rebuild drops an aid whose statement is gone or retired instead of inserting
-/// it as a probe target. The reverse order — dropping the aid before the row
-/// store commits — would lose aids for statements that survive, which costs
-/// ranking for no gain.
-fn retire_question_aids(
-    writer: &RealWriterHandle,
-    namespace: brain_core::NamespaceId,
-    statement: brain_core::StatementId,
+/// Retire question points and aids for tombstoned and superseded statements.
+fn execute_hnsw_side_effects(
+    index: Option<&RwLock<StatementQuestionHnswIndex>>,
+    store: &brain_metadata::MetadataDb,
+    write: &Write,
 ) {
-    let Ok(store) = writer.store_for(namespace) else {
-        return;
-    };
+    for id in write.phases.iter().filter_map(retired_statement) {
+        if let Some(index) = index {
+            index.write().mark_statement_tombstoned(id);
+        }
+        retire_question_aids(store, id);
+    }
+}
+
+/// Drop a committed retired statement's question-bridge aid rows from `aids.cache`.
+fn retire_question_aids(store: &brain_metadata::MetadataDb, statement: brain_core::StatementId) {
     let Some(aids) = store.aids() else {
         return;
     };
@@ -2268,7 +2277,11 @@ mod tests {
         Arc<RwLock<StatementQuestionHnswIndex>>,
     ) {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let aids_path = dir.path().join(brain_metadata::AIDS_CACHE_FILE);
+        let aids = brain_metadata::AidsCache::open(aids_path).unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb"))
+            .unwrap()
+            .with_aids(Arc::new(aids));
         let metadata: SharedMetadataDb = Arc::new(db);
         let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let mut writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
@@ -2362,18 +2375,55 @@ mod tests {
             before.iter().any(|(id, _, _)| *id == live),
             "the surviving statement must be returned before tombstoning"
         );
+        let store = writer.store_for(brain_core::NamespaceId::SYSTEM).unwrap();
+        let aids = store.aids().unwrap();
+        {
+            let wtxn = aids.write_txn().unwrap();
+            for id in [dead, live] {
+                brain_metadata::statement_question_put(&wtxn, id, 0, Slot::Object, &vector)
+                    .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        let tombstone = Phase::Tombstone {
+            target: TombstoneTarget::Statement(dead),
+            reason: 0,
+            at_unix_nanos: 1_700_000_002_000,
+        };
+        *writer.next_metadata_commit_failure.lock() = Some(redb::CommitError::from(
+            redb::StorageError::Io(std::io::Error::other("injected metadata commit failure")),
+        ));
+        let failed_id = WriteId::new();
+        let err = writer
+            .submit(Write::single(failed_id, space, tombstone.clone()))
+            .await
+            .expect_err("the injected commit failure must refuse the write");
+        assert!(matches!(err, WriterError::MetadataCommit(_)), "{err:?}");
+        let error = crate::error::OpError::from(brain_planner::ExecError::WriterFailed(err));
+        assert_eq!(error.error_code(), crate::error::ErrorCode::InternalError);
+
+        let after_failure = bridge.read().search(&vector, 8).unwrap();
+        assert_eq!(bridge.read().tombstone_count(), 0);
+        {
+            let rtxn = aids.read_txn().unwrap();
+            for id in [dead, live] {
+                assert!(after_failure.iter().any(|(found, _, _)| *found == id));
+                assert!(brain_metadata::statement_question_has_vectors(&rtxn, id).unwrap());
+            }
+        }
+        {
+            let rtxn = store.read_txn().unwrap();
+            let table = rtxn.open_table(IDEMPOTENCY_TABLE).unwrap();
+            assert!(table.get(failed_id.to_bytes()).unwrap().is_none());
+        }
+
         writer
-            .submit(Write::single(
-                WriteId::new(),
-                space,
-                Phase::Tombstone {
-                    target: TombstoneTarget::Statement(dead),
-                    reason: 0,
-                    at_unix_nanos: 1_700_000_002_000,
-                },
-            ))
+            .submit(Write::single(WriteId::new(), space, tombstone))
             .await
             .expect("statement tombstone must succeed");
+        let rtxn = aids.read_txn().unwrap();
+        assert!(!brain_metadata::statement_question_has_vectors(&rtxn, dead).unwrap());
+        assert!(brain_metadata::statement_question_has_vectors(&rtxn, live).unwrap());
         let after = bridge.read().search(&vector, 8).unwrap();
         assert!(
             after.iter().all(|(id, _, _)| *id != dead),
@@ -3835,6 +3885,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn submit_refuses_unreadable_idempotency_state() {
+        use crate::error::{ErrorCode, OpError};
+        use crate::writer::wal_sink::RecordingWalSink;
+        use brain_planner::ExecError;
+
+        for drop_table in [true, false] {
+            let (_dir, writer) = build_writer();
+            let sink = Arc::new(RecordingWalSink::new());
+            let writer = writer.with_wal_sink(sink.clone());
+            let memory = MemoryId::pack(0, 1, 0);
+            let hash = [0x42; 32];
+            let write = Write::single(WriteId::new(), SpaceId::default(), upsert_phase(1))
+                .with_request_hash(hash);
+            let key = write.write_id.to_bytes();
+            let store = writer.store_for(write.namespace).unwrap();
+            let ack = writer.submit(write.clone()).await.unwrap();
+            assert!(memory_row_present(&store, memory));
+            let wal_count = sink.len();
+            let watermark = writer.redb_committed_watermark().load();
+
+            let now = ack.committed_at_unix_nanos;
+            let empty_ack = IdempotencyEntry::new(
+                response_kind::UNKNOWN,
+                None,
+                Vec::new(),
+                hash,
+                now,
+                ack.lsn_first.raw(),
+            );
+            let wtxn = store.write_txn().unwrap();
+            if drop_table {
+                assert!(wtxn.delete_table(IDEMPOTENCY_TABLE).unwrap());
+            } else {
+                let mut table = wtxn.open_table(IDEMPOTENCY_TABLE).unwrap();
+                assert!(table.insert(key, &empty_ack).unwrap().is_some());
+            }
+            wtxn.commit().unwrap();
+
+            let cache = Arc::new(WriteIdempotencyCache::with_clock(move || now));
+            let writer = writer.with_write_idempotency_cache(cache.clone());
+            let error = writer
+                .submit(write)
+                .await
+                .expect_err("cold retry must refuse");
+            let WriterError::IdempotencyLookup(source) = &error else {
+                panic!("expected an idempotency lookup error, got {error:?}");
+            };
+            let source = source.downcast_ref::<IdempotencyLookupError>();
+            if drop_table {
+                assert!(matches!(
+                    source,
+                    Some(IdempotencyLookupError::Redb(
+                        redb::Error::TableDoesNotExist(_)
+                    ))
+                ));
+            } else {
+                assert!(matches!(
+                    source,
+                    Some(IdempotencyLookupError::Ack(
+                        ack_codec::CodecError::Underrun(0)
+                    ))
+                ));
+            }
+            assert_eq!(
+                OpError::from(ExecError::WriterFailed(error)).error_code(),
+                ErrorCode::InternalError
+            );
+            assert_eq!(sink.len(), wal_count);
+            assert_eq!(writer.redb_committed_watermark().load(), watermark);
+            assert_eq!(cache.hot_len(), 0);
+            assert!(memory_row_present(&store, memory));
+            let rtxn = store.read_txn().unwrap();
+            let entry = read_entry(&rtxn, key);
+            if drop_table {
+                assert!(matches!(
+                    entry,
+                    Err(ReadEntryError::Redb(redb::Error::TableDoesNotExist(_)))
+                ));
+            } else {
+                assert_eq!(entry.unwrap(), Some(empty_ack));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pending_capacity_refusal_is_pre_wal() {
         use crate::writer::wal_sink::RecordingWalSink;
 
@@ -3876,8 +4011,8 @@ mod tests {
                 })
             ));
             assert!(matches!(
-                cache.lookup_with_hash(&store, write.write_id, write.request_hash),
-                CacheLookup::Miss
+                cache.lookup_for_submit(&store, write.write_id, write.request_hash),
+                Ok(CacheLookup::Miss)
             ));
         }
         assert_eq!(sink.len(), wal_count);

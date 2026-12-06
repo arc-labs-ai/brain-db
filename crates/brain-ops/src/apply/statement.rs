@@ -429,6 +429,7 @@ mod classifier_tests {
     use super::{statement_op_err, ApplyError, EntityOpError, WriteRefusal};
     use crate::apply::StorageFault;
     use brain_core::{EntityId, EntityTypeId, MemoryId, StatementId, StatementKind};
+    use brain_metadata::db::MetadataReopenCause;
     use brain_metadata::statement::StatementOpError;
 
     #[test]
@@ -503,7 +504,7 @@ mod classifier_tests {
                 StatementOpError::Storage(redb::StorageError::DatabaseClosed)
             ),
             ApplyError::Storage {
-                fault: StorageFault::Transient,
+                fault: StorageFault::ReopenRequired(MetadataReopenCause::DatabaseClosed),
                 ..
             }
         ));
