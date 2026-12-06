@@ -62,12 +62,12 @@ impl BoundaryClassifier {
                 "classifier sequence length must be between 1 and {DEFAULT_MAX_SEQ_LEN} tokens"
             )));
         }
-        let dir = config
-            .model_path
-            .as_deref()
-            .ok_or_else(|| ExtractorError::ModelNotFound {
+        if !config.has_path() {
+            return Err(ExtractorError::ModelNotFound {
                 id: "model_path unset".into(),
-            })?;
+            });
+        }
+        let dir = config.model_path();
         if !dir.is_dir() {
             return Err(ExtractorError::ModelNotFound {
                 id: format!("not a directory: {}", dir.display()),
