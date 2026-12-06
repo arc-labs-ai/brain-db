@@ -1379,9 +1379,6 @@ pub enum ShardError {
     #[error("shard has shut down or is unreachable")]
     ShardDisconnected,
 
-    #[error("worker status collection is already in flight")]
-    WorkerStatusBusy,
-
     #[error("failed to launch Glommio executor: {0}")]
     Spawn(String),
 
@@ -7359,25 +7356,56 @@ mod tests {
         fixture.stop().await;
     }
 
+    fn worker_snapshot_extractor_depth(snapshot: &worker_status::Snapshot) -> u64 {
+        snapshot
+            .iter()
+            .find(|(_, kind, _)| *kind == WorkerKind::Extractor)
+            .unwrap()
+            .2
+            .pending_work_estimate
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn worker_snapshot_budget_is_bounded() {
         let fixture = WorkerSnapshotFixture::new();
+        let baseline = fixture
+            .handle()
+            .scheduler_snapshot_with_read(Box::new(|| 37))
+            .await
+            .unwrap();
+        assert_eq!(worker_snapshot_extractor_depth(&baseline), 37);
+
         let (gate, read) = WorkerSnapshotReadGate::new();
         let handle = fixture.handle();
-        let snapshot = tokio::spawn(async move { handle.scheduler_snapshot_with_read(read).await });
+        let snapshot = tokio::spawn(
+            async move { handle.scheduler_snapshot_with_read(read).await }.in_current_span(),
+        );
         gate.wait_until_entered().await;
+        let mut overlaps = tokio::task::JoinSet::new();
         for _ in 0..16 {
-            let busy = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                fixture.handle().scheduler_snapshot_with_read(Box::new(|| {
-                    panic!("an over-budget status read must not run")
-                })),
-            )
-            .await
-            .expect("status saturation must not park the mailbox");
-            assert!(matches!(busy, Err(ShardError::WorkerStatusBusy)));
+            let handle = fixture.handle();
+            overlaps.spawn(
+                async move {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        handle.scheduler_snapshot_with_read(Box::new(|| {
+                            panic!("an over-budget status read must not run")
+                        })),
+                    )
+                    .await
+                    .expect("status saturation must not park the mailbox")
+                    .unwrap()
+                }
+                .in_current_span(),
+            );
         }
-        fixture.handle().ping().await.unwrap();
+        while let Some(snapshot) = overlaps.join_next().await {
+            assert_eq!(worker_snapshot_extractor_depth(&snapshot.unwrap()), 37);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), fixture.handle().ping())
+            .await
+            .expect("a held status read must not park Ping")
+            .unwrap();
         gate.release();
         snapshot.await.unwrap().unwrap();
         fixture.stop().await;
@@ -7388,7 +7416,9 @@ mod tests {
         let fixture = WorkerSnapshotFixture::new();
         let (gate, read) = WorkerSnapshotReadGate::new();
         let handle = fixture.handle();
-        let snapshot = tokio::spawn(async move { handle.scheduler_snapshot_with_read(read).await });
+        let snapshot = tokio::spawn(
+            async move { handle.scheduler_snapshot_with_read(read).await }.in_current_span(),
+        );
         gate.wait_until_entered().await;
         snapshot.abort();
         assert!(snapshot.await.unwrap_err().is_cancelled());
@@ -7397,21 +7427,32 @@ mod tests {
             fixture.handle().scheduler_snapshot(),
         )
         .await
-        .expect("dropped scrape must not park later admission");
-        assert!(matches!(busy, Err(ShardError::WorkerStatusBusy)));
+        .expect("dropped scrape must not park later admission")
+        .unwrap();
+        assert_eq!(worker_snapshot_extractor_depth(&busy), 0);
         fixture.handle().ping().await.unwrap();
         gate.release();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+
+        let recovered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                match fixture.handle().scheduler_snapshot().await {
-                    Ok(_) => break,
-                    Err(ShardError::WorkerStatusBusy) => tokio::task::yield_now().await,
-                    Err(error) => panic!("status capacity failed to recover: {error}"),
+                let (ran, completed) = tokio::sync::oneshot::channel();
+                let snapshot = fixture
+                    .handle()
+                    .scheduler_snapshot_with_read(Box::new(move || {
+                        let _ = ran.send(());
+                        89
+                    }))
+                    .await
+                    .unwrap();
+                if completed.await.is_ok() {
+                    break snapshot;
                 }
+                tokio::task::yield_now().await;
             }
         })
         .await
         .expect("completed blocking work must return its permit");
+        assert_eq!(worker_snapshot_extractor_depth(&recovered), 89);
         fixture.stop().await;
     }
 
@@ -7442,7 +7483,7 @@ mod tests {
                     .await
                     .unwrap();
             let address = bound.local_addr();
-            let task = tokio::spawn(bound.serve());
+            let task = tokio::spawn(bound.serve().in_current_span());
             Self {
                 address,
                 shutdown,
@@ -7452,10 +7493,24 @@ mod tests {
         }
 
         async fn post(&self, path: &str) -> String {
+            self.request("POST", path).await
+        }
+
+        async fn get(&self, path: &str) -> String {
+            let response =
+                tokio::time::timeout(std::time::Duration::from_secs(2), self.request("GET", path))
+                    .await
+                    .expect("HTTP telemetry must not wait for depth collection");
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            body.to_owned()
+        }
+
+        async fn request(&self, method: &str, path: &str) -> String {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut stream = tokio::net::TcpStream::connect(self.address).await.unwrap();
             let request = format!(
-                "POST {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer test-admin-token\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                "{method} {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer test-admin-token\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
             );
             stream.write_all(request.as_bytes()).await.unwrap();
             let mut response = Vec::new();
@@ -7493,7 +7548,9 @@ mod tests {
         let admin = WorkerSnapshotAdmin::new(fixture.handle()).await;
         let (gate, read) = WorkerSnapshotReadGate::new();
         let handle = fixture.handle();
-        let snapshot = tokio::spawn(async move { handle.scheduler_snapshot_with_read(read).await });
+        let snapshot = tokio::spawn(
+            async move { handle.scheduler_snapshot_with_read(read).await }.in_current_span(),
+        );
         gate.wait_until_entered().await;
 
         let names = tokio::time::timeout(
@@ -7510,13 +7567,86 @@ mod tests {
         )
         .await
         .expect("HTTP control must not wait for depth collection");
-        let still_busy = fixture.handle().scheduler_snapshot().await;
+        let still_busy = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fixture.handle().scheduler_snapshot(),
+        )
+        .await
+        .expect("worker telemetry must not wait for depth collection")
+        .unwrap();
+        assert_eq!(still_busy.len(), names.len());
+        for name in names {
+            assert!(still_busy.iter().any(|(worker, _, _)| *worker == name));
+        }
         gate.release();
         snapshot.await.unwrap().unwrap();
         admin.stop().await;
         fixture.stop().await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(matches!(still_busy, Err(ShardError::WorkerStatusBusy)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_snapshot_held_collection_keeps_telemetry() {
+        let fixture = WorkerSnapshotFixture::new();
+        let handle = fixture.handle();
+        let admin = WorkerSnapshotAdmin::new(handle.clone()).await;
+        let names = handle.registered_worker_names().await.unwrap();
+        let shard_id = handle.shard_id();
+        let (gate, read) = WorkerSnapshotReadGate::new();
+        let snapshot = tokio::spawn(
+            async move { handle.scheduler_snapshot_with_read(read).await }.in_current_span(),
+        );
+        gate.wait_until_entered().await;
+
+        let workers: serde_json::Value =
+            serde_json::from_str(&admin.get("/v1/workers").await).unwrap();
+        assert!(workers.get("errors").is_none());
+        let roster = workers["workers"].as_array().unwrap();
+        assert_eq!(roster.len(), names.len());
+        for name in &names {
+            assert!(roster
+                .iter()
+                .any(|entry| entry["name"].as_str() == Some(*name)));
+        }
+
+        let diagnostics_path = format!("/v1/diagnostics/debug-snapshot?shard={shard_id}");
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(&admin.get(&diagnostics_path).await).unwrap();
+        assert!(!diagnostics["workers"].as_array().unwrap().is_empty());
+
+        let metrics = admin.get("/metrics").await;
+        for name in names {
+            let sample =
+                format!("brain_worker_cycles_total{{shard=\"{shard_id}\",worker=\"{name}\"}} ");
+            assert!(
+                metrics.lines().any(|line| line.starts_with(&sample)),
+                "{sample}"
+            );
+        }
+
+        gate.release();
+        let completed = snapshot.await.unwrap().unwrap();
+        assert_eq!(worker_snapshot_extractor_depth(&completed), 89);
+
+        let (gate, read) = WorkerSnapshotReadGate::new();
+        let handle = fixture.handle();
+        let snapshot = tokio::spawn(
+            async move { handle.scheduler_snapshot_with_read(read).await }.in_current_span(),
+        );
+        gate.wait_until_entered().await;
+        let cached = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fixture.handle().scheduler_snapshot(),
+        )
+        .await
+        .expect("a held status read must serve the last completed depth")
+        .unwrap();
+        assert_eq!(worker_snapshot_extractor_depth(&cached), 89);
+        gate.release();
+        snapshot.await.unwrap().unwrap();
+
+        admin.stop().await;
+        fixture.stop().await;
     }
 
     #[test]
