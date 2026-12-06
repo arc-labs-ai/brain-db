@@ -1008,6 +1008,14 @@ pub(crate) async fn run_op_dispatch(
         }
     }
 
+    frames_from_dispatch_result(opcode, stream_id, result)
+}
+
+fn frames_from_dispatch_result(
+    opcode: Opcode,
+    stream_id: u32,
+    result: Result<brain_ops::DispatchOutcome, DispatchError>,
+) -> Vec<Frame> {
     match result {
         Ok(outcome) => match outcome {
             brain_ops::DispatchOutcome::Single(body) => {
@@ -1386,6 +1394,8 @@ fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Fra
         OpCode::Overloaded => (ErrorCode::Overloaded, Some(1000)),
         OpCode::ShardStorageFaulted => (ErrorCode::ShardStorageFaulted, None),
         OpCode::PermanentFault => (ErrorCode::UnrecoverableInternal, None),
+        OpCode::QueryTimeout => (ErrorCode::QueryTimeout, None),
+        OpCode::Cancelled => (ErrorCode::Cancelled, None),
         OpCode::InternalError => (ErrorCode::Internal, None),
     };
     let wire_code = ErrorCodeWire::from(code) as u16;
@@ -3249,6 +3259,7 @@ mod tests {
     #[test]
     fn all_ops_error_codes_reach_the_wire() {
         use brain_planner::executor::writer::WriteRefusal;
+        use brain_planner::executor::QueryInterrupted;
 
         let missing = |what| OpError::NotFound {
             what,
@@ -3350,6 +3361,14 @@ mod tests {
                 ErrorCodeWire::UnrecoverableInternal,
             ),
             (
+                OpError::RecallInterrupted(QueryInterrupted::Deadline),
+                ErrorCodeWire::QueryTimeout,
+            ),
+            (
+                OpError::RecallInterrupted(QueryInterrupted::Cancelled),
+                ErrorCodeWire::Cancelled,
+            ),
+            (
                 OpError::Internal("read failed".into()),
                 ErrorCodeWire::Internal,
             ),
@@ -3368,6 +3387,46 @@ mod tests {
             if expected == ErrorCodeWire::TransactionConflict {
                 assert_eq!(error.category, ErrorCategoryWire::Conflict as u8);
             }
+        }
+    }
+
+    #[test]
+    fn recall_query_timeout_is_a_terminal_wire_error() {
+        use brain_planner::executor::QueryInterrupted;
+
+        for (cause, code, category) in [
+            (
+                QueryInterrupted::Deadline,
+                0x0160,
+                ErrorCategoryWire::Unavailable,
+            ),
+            (
+                QueryInterrupted::Cancelled,
+                0x0085,
+                ErrorCategoryWire::Internal,
+            ),
+        ] {
+            let frames = frames_from_dispatch_result(
+                Opcode::RecallReq,
+                7,
+                Err(DispatchError::Op(OpError::RecallInterrupted(cause))),
+            );
+            let [frame] = frames.as_slice() else {
+                panic!("interrupted RECALL must emit exactly one frame");
+            };
+            assert_eq!(frame.header.stream_id_u32(), 7);
+            assert_eq!(frame.header.flags_u8(), FLAG_EOS);
+            assert_eq!(frame.header.opcode_u16(), Opcode::Error.as_u16());
+            let ResponseBody::Error(error) =
+                ResponseBody::decode(Opcode::Error, &frame.payload).unwrap()
+            else {
+                panic!("interrupted RECALL must only emit an error, with no hits");
+            };
+            assert_eq!(error.code, code);
+            assert_eq!(error.category, category as u8);
+            assert_eq!(error.message, cause.to_string());
+            assert_eq!(error.details, None);
+            assert_eq!(error.retry_after_ms, None);
         }
     }
 

@@ -201,7 +201,8 @@ fn cue_only_recall_omits_vector_lane() {
             include_edges: false,
         },
     );
-    let filtered = unary(limited, UnaryOperator::Limit(bound.limit()));
+    let ranked = unary(limited, UnaryOperator::Limit(bound.limit()));
+    let filtered = unary(ranked, UnaryOperator::SingleLaneRrf { rrf_k: RRF_K });
     access(
         unary(filtered, UnaryOperator::Filter(bound.row_predicate())),
         AccessStrategy::GenerationPostings,
@@ -232,23 +233,27 @@ fn rewritten_k_preserves_complete_exact_recall_lanes() {
     assert_eq!(lowered, original);
 }
 
+fn hydrate_ranked(bound: &BoundQuery, ranked: LogicalPlan) -> LogicalPlan {
+    let limited = LogicalPlan::Limit(Limit::new(ranked, bound.limit().get()).unwrap());
+    LogicalPlan::Hydrate(Hydrate::new(limited, true).unwrap())
+}
+
 #[test]
-fn rewritten_empty_plan_lowers_to_empty() {
+fn rewritten_pruned_recall_preserves_surviving_lane_ranking() {
     let authorized = bound(3, Some(384));
     let contradictory = RowPredicateSummary::Contradictory;
-    let rewritten_recall = |lexical_predicate| {
+    let filtered = authorized.row_predicate();
+    let rewritten_recall = |vector_predicate, lexical_predicate| {
         let vector = LogicalPlan::AnnTopK(AnnTopK::new(&authorized, 384, 12).unwrap());
         let lanes = vec![
-            LogicalPlan::Filter(Filter::new(vector, contradictory).unwrap()),
+            LogicalPlan::Filter(Filter::new(vector, vector_predicate).unwrap()),
             LogicalPlan::Filter(Filter::new(lexical(&authorized), lexical_predicate).unwrap()),
         ];
         let fused = LogicalPlan::Fuse(Fuse::new(lanes).unwrap());
-        let limited = LogicalPlan::Limit(Limit::new(fused, authorized.limit().get()).unwrap());
-        LogicalPlan::Hydrate(Hydrate::new(limited, true).unwrap())
-            .rewrite(NonZeroUsize::new(2).unwrap())
+        hydrate_ranked(&authorized, fused).rewrite(NonZeroUsize::new(2).unwrap())
     };
 
-    let empty = rewritten_recall(contradictory);
+    let empty = rewritten_recall(contradictory, contradictory);
     assert_eq!(
         PhysicalPlan::lower_exact_recall(&authorized, &empty),
         Ok(ExactRecallPlan::Empty(authorized.scope()))
@@ -259,29 +264,77 @@ fn rewritten_empty_plan_lowers_to_empty() {
             PhysicalPlanError::ScopeMismatch
         ))
     );
-    let fused_empty = LogicalPlan::Fuse(Fuse::new(vec![rewritten_recall(contradictory)]).unwrap());
+    let fused_empty = LogicalPlan::Fuse(Fuse::new(vec![empty]).unwrap());
     assert_eq!(
-        PhysicalPlan::lower_exact_recall(&authorized, &fused_empty),
+        PhysicalPlan::lower_exact_recall(&authorized, &hydrate_ranked(&authorized, fused_empty)),
         Ok(ExactRecallPlan::Empty(authorized.scope()))
     );
-    let nested_empty = LogicalPlan::Limit(Limit::new(empty, authorized.limit().get()).unwrap());
-    assert_eq!(
-        PhysicalPlan::lower_exact_recall(&authorized, &nested_empty),
-        Err(ExactRecallLoweringError::UnexpectedEmpty)
-    );
 
-    let partial = rewritten_recall(authorized.row_predicate());
-    let outcome = PhysicalPlan::lower_exact_recall(&authorized, &partial).unwrap();
-    assert_eq!(outcome.scope(), authorized.scope());
-    let limited = unary(
-        outcome.pipeline().unwrap(),
-        UnaryOperator::Hydrate {
-            include_edges: true,
-        },
-    );
-    let filtered = unary(limited, UnaryOperator::Limit(authorized.limit()));
-    access(
-        unary(filtered, UnaryOperator::Filter(authorized.row_predicate())),
-        AccessStrategy::GenerationPostings,
+    for (logical, strategy, candidates, has_filter) in [
+        (
+            rewritten_recall(contradictory, filtered),
+            AccessStrategy::GenerationPostings,
+            LEXICAL_CANDIDATES,
+            true,
+        ),
+        (
+            rewritten_recall(filtered, contradictory),
+            AccessStrategy::ExactVectorScan { row_cap: SCAN_ROWS },
+            SCAN_ROWS,
+            true,
+        ),
+        (
+            hydrate_ranked(&authorized, lexical(&authorized)),
+            AccessStrategy::GenerationPostings,
+            LEXICAL_CANDIDATES,
+            false,
+        ),
+    ] {
+        let outcome = PhysicalPlan::lower_exact_recall(&authorized, &logical).unwrap();
+        assert_eq!(outcome.scope(), authorized.scope());
+        let plan = outcome.pipeline().unwrap();
+        let limited = unary(
+            plan,
+            UnaryOperator::Hydrate {
+                include_edges: true,
+            },
+        );
+        let ranked = unary(limited, UnaryOperator::Limit(authorized.limit()));
+        assert_eq!(ranked.budget(), OperatorBudget::new(0, candidates, 0, 0));
+        let lane = unary(ranked, UnaryOperator::SingleLaneRrf { rrf_k: RRF_K });
+        let leaf = if has_filter {
+            unary(lane, UnaryOperator::Filter(filtered))
+        } else {
+            lane
+        };
+        access(leaf, strategy);
+        assert!(plan
+            .explain()
+            .contains(&format!("SingleLaneRrf rrf_k={RRF_K}")));
+    }
+}
+
+#[test]
+fn lowering_refuses_incomplete_or_noncanonical_recall() {
+    let bound = bound(3, Some(384));
+    let fused = || LogicalPlan::Fuse(Fuse::new(vec![lexical(&bound)]).unwrap());
+    let limited = || LogicalPlan::Limit(Limit::new(lexical(&bound), bound.limit().get()).unwrap());
+    for logical in [
+        lexical(&bound),
+        fused(),
+        limited(),
+        LogicalPlan::Hydrate(Hydrate::new(lexical(&bound), false).unwrap()),
+        hydrate_ranked(&bound, limited()),
+        hydrate_ranked(&bound, LogicalPlan::Fuse(Fuse::new(vec![fused()]).unwrap())),
+    ] {
+        assert_eq!(
+            PhysicalPlan::lower_exact_recall(&bound, &logical),
+            Err(ExactRecallLoweringError::InvalidShape)
+        );
+    }
+    let duplicate = LogicalPlan::Fuse(Fuse::new(vec![lexical(&bound), lexical(&bound)]).unwrap());
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&bound, &hydrate_ranked(&bound, duplicate)),
+        Err(ExactRecallLoweringError::InvalidFusionInputs)
     );
 }

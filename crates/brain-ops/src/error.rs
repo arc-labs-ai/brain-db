@@ -15,7 +15,9 @@ use thiserror::Error;
 
 use brain_core::NamespaceId;
 use brain_planner::executor::writer::WriteRefusal;
+use brain_planner::executor::{QueryExecutionError, QueryInterrupted, ResidentSpaceRecordsError};
 use brain_planner::{ExecError, PlanError, WriterError};
+use brain_storage::SpaceIdentity;
 
 #[derive(Debug, Error)]
 pub enum OpError {
@@ -78,6 +80,25 @@ pub enum OpError {
     /// client.
     #[error("storage for this namespace is temporarily unavailable; retry")]
     NamespaceStorageUnavailable { detail: String },
+
+    #[error("{0}")]
+    RecallInterrupted(#[source] QueryInterrupted),
+
+    #[error("internal error: resident RECALL invariant failed: {source}")]
+    RecallInvariant {
+        scope: SpaceIdentity,
+        #[source]
+        source: QueryExecutionError,
+    },
+
+    #[error("internal error: {0}")]
+    RecallPlan(#[source] QueryExecutionError),
+
+    #[error("quota exceeded: {0}")]
+    RecallQuota(#[source] ResidentSpaceRecordsError),
+
+    #[error("storage for this namespace is temporarily unavailable; retry")]
+    RecallRecords(#[source] ResidentSpaceRecordsError),
 
     /// The request conflicts with committed state. Two causes: an
     /// idempotency mismatch on a duplicate `request_id` ("same RequestId
@@ -290,6 +311,8 @@ pub enum ErrorCode {
     ShardStorageFaulted,
     /// Engine state is permanently inconsistent and a retry cannot clear it.
     PermanentFault,
+    QueryTimeout,
+    Cancelled,
     InternalError,
 }
 
@@ -330,14 +353,19 @@ impl OpError {
             // One namespace's store, not the shard's log: retryable, so it
             // takes the `Internal` category rather than the terminal
             // operator-intervention code above.
-            Self::NamespaceStorageUnavailable { .. } => ErrorCode::InternalError,
+            Self::NamespaceStorageUnavailable { .. }
+            | Self::RecallRecords(_)
+            | Self::RecallInvariant { .. }
+            | Self::RecallPlan(_) => ErrorCode::InternalError,
+            Self::RecallInterrupted(QueryInterrupted::Deadline) => ErrorCode::QueryTimeout,
+            Self::RecallInterrupted(QueryInterrupted::Cancelled) => ErrorCode::Cancelled,
             Self::TxnExpired => ErrorCode::TxnExpired,
             Self::TxnNotFound => ErrorCode::TxnNotFound,
             Self::TransactionTooLarge { .. } => ErrorCode::TransactionTooLarge,
             Self::PredicateNotInSchema { .. } => ErrorCode::PredicateNotInSchema,
             Self::RelationTypeNotInSchema { .. } => ErrorCode::RelationTypeNotInSchema,
             Self::CardinalityViolation { .. } => ErrorCode::CardinalityViolation,
-            Self::QuotaExceeded(_) => ErrorCode::QuotaExceeded,
+            Self::QuotaExceeded(_) | Self::RecallQuota(_) => ErrorCode::QuotaExceeded,
             Self::Unauthorized(_) => ErrorCode::Unauthorized,
             Self::Overloaded(_) | Self::TxnStoreFull | Self::NamespaceTxnQuota { .. } => {
                 ErrorCode::Overloaded

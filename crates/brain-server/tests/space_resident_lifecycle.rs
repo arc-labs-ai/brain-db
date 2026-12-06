@@ -1303,7 +1303,7 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                 for expected in [
                     "Hydrate include_edges=true budget(rows=1, candidates=1, bytes=8388608, fanout=4096)",
                     "Limit limit=1",
-                    "Access strategy=GenerationPostings budget(rows=18446744073709551615, candidates=65536",
+                    "Access strategy=GenerationPostings budget(rows=uncapped, candidates=65536",
                     "Access strategy=ExactVectorScan row_cap=4096",
                 ] {
                     assert!(explain.contains(expected), "{explain}");
@@ -1553,6 +1553,122 @@ fn assert_recall_budget(error: ResidentSpaceRecordsError, resource: &str, limit:
 }
 
 #[test]
+fn exact_recall_pruned_lanes_follow_physical_ranking() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let vector = recall_unit_vector();
+    let keys = recall_keys(None).unwrap();
+    let lexical_id = recall_id(1);
+    let semantic_id = recall_id(2);
+    put_generation_content(
+        &fixture,
+        &published,
+        &keys,
+        lexical_id,
+        None,
+        Some("orchard"),
+        None,
+    );
+    put_generation_content(
+        &fixture,
+        &published,
+        &keys,
+        semantic_id,
+        None,
+        Some("ocean"),
+        Some(vector),
+    );
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let query = RecallFixtureQuery {
+        vector: Some(([20; 16], &vector)),
+        ..RecallFixtureQuery::lexical("orchard")
+    };
+    let bound = query.bound(identity);
+
+    for (pruned, survivor, expected_id, missing_signal) in [
+        (
+            Retriever::Semantic,
+            Retriever::Lexical,
+            lexical_id,
+            RecallFixtureQuery { cue: "", ..query },
+        ),
+        (
+            Retriever::Lexical,
+            Retriever::Semantic,
+            semantic_id,
+            RecallFixtureQuery {
+                vector: None,
+                ..query
+            },
+        ),
+    ] {
+        let lanes = [
+            (
+                Retriever::Lexical,
+                LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, query.limit).unwrap()),
+            ),
+            (
+                Retriever::Semantic,
+                LogicalPlan::AnnTopK(AnnTopK::new(&bound, vector.len(), query.limit).unwrap()),
+            ),
+        ]
+        .into_iter()
+        .map(|(retriever, lane)| {
+            if retriever == pruned {
+                LogicalPlan::Filter(Filter::new(lane, RowPredicateSummary::Contradictory).unwrap())
+            } else {
+                lane
+            }
+        })
+        .collect();
+        let fused = LogicalPlan::Fuse(Fuse::new(lanes).unwrap());
+        let limited = LogicalPlan::Limit(Limit::new(fused, query.limit).unwrap());
+        let logical =
+            LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap()).rewrite(NonZeroUsize::MIN);
+        let plan = PhysicalPlan::lower_exact_recall(&bound, &logical).unwrap();
+        assert_eq!(plan.scope().identity(), identity);
+        let explain = plan.pipeline().unwrap().explain();
+        assert!(explain.contains("SingleLaneRrf rrf_k=30"), "{explain}");
+        assert_eq!(
+            explain.contains("GenerationPostings budget(rows=uncapped"),
+            survivor == Retriever::Lexical
+        );
+        assert_eq!(
+            explain.contains("ExactVectorScan"),
+            survivor == Retriever::Semantic
+        );
+
+        let (hits, metrics) = query
+            .execute(&operation, &plan, |_| true, recall_keys)
+            .unwrap()
+            .into_parts();
+        let [hit]: [_; 1] = hits.try_into().ok().expect("one surviving hit");
+        let (row, _, ranking, _) = hit.into_parts();
+        assert_eq!(row.memory_id(), expected_id);
+        assert_eq!(ranking.id, RankedItemId::Memory(expected_id));
+        assert_eq!(ranking.fused_score, 1.0 / 31.0);
+        assert_eq!(recall_contributions(&ranking), vec![(survivor, 1, 1.0)]);
+        let metrics = metrics.unwrap();
+        assert_eq!(metrics.lexical().is_some(), survivor == Retriever::Lexical);
+        assert_eq!(
+            metrics.semantic().is_some(),
+            survivor == Retriever::Semantic
+        );
+        assert!(matches!(
+            missing_signal.execute(
+                &operation,
+                &plan,
+                |_| panic!("missing signal must precede row predicates"),
+                |_| panic!("missing signal must precede key lookup"),
+            ),
+            Err(QueryExecutionError::InvalidRecallPlan)
+        ));
+    }
+}
+
+#[test]
 fn exact_recall_interrupts_without_partial_results() {
     let fixture = Fixture::new();
     let published = fixture.publish(2);
@@ -1616,20 +1732,37 @@ fn exact_recall_interrupts_without_partial_results() {
         execute_preflight(&ExactRecallPlan::Pipeline(leaf()), future()),
         Err(QueryExecutionError::InvalidRecallPlan)
     ));
-    let limited = PhysicalPlan::unary(
-        leaf(),
-        UnaryOperator::Limit(bound.limit()),
-        OperatorBudget::new(0, 4, 0, 0),
-        Estimate::Unknown,
-    );
-    let oversized = ExactRecallPlan::Pipeline(PhysicalPlan::unary(
-        limited,
-        UnaryOperator::Hydrate {
-            include_edges: false,
-        },
-        OperatorBudget::new(4, 4, 8 * 1024 * 1024 + 1, 0),
-        Estimate::Unknown,
+    let through_hydrate = |ranked, text_bytes| {
+        let limited = PhysicalPlan::unary(
+            ranked,
+            UnaryOperator::Limit(bound.limit()),
+            OperatorBudget::new(0, 4, 0, 0),
+            Estimate::Unknown,
+        );
+        ExactRecallPlan::Pipeline(PhysicalPlan::unary(
+            limited,
+            UnaryOperator::Hydrate {
+                include_edges: false,
+            },
+            OperatorBudget::new(4, 4, text_bytes, 0),
+            Estimate::Unknown,
+        ))
+    };
+    assert!(matches!(
+        execute_preflight(&through_hydrate(leaf(), 0), future()),
+        Err(QueryExecutionError::InvalidRecallPlan)
     ));
+    let ranked = || {
+        PhysicalPlan::unary(
+            leaf(),
+            UnaryOperator::SingleLaneRrf {
+                rrf_k: std::num::NonZeroU32::MIN,
+            },
+            OperatorBudget::new(0, 65_536, 0, 0),
+            Estimate::Unknown,
+        )
+    };
+    let oversized = through_hydrate(ranked(), 8 * 1024 * 1024 + 1);
     assert!(matches!(
         execute_preflight(&oversized, future()),
         Err(QueryExecutionError::Budget(
@@ -1683,6 +1816,23 @@ fn exact_recall_interrupts_without_partial_results() {
         .collect();
     assert_eq!(ids, (1..=4).map(recall_id).collect::<Vec<_>>());
     assert_eq!(metrics.unwrap().lexical().unwrap().rows_visited(), 129);
+
+    let custom_rank = through_hydrate(ranked(), 8 * 1024 * 1024);
+    assert!(custom_rank
+        .pipeline()
+        .unwrap()
+        .explain()
+        .contains("SingleLaneRrf rrf_k=1 "));
+    let (hits, _) = query
+        .execute(&operation, &custom_rank, |_| true, recall_keys)
+        .unwrap()
+        .into_parts();
+    assert_eq!(hits.len(), 4);
+    for (hit, rank) in hits.into_iter().zip(1..=4) {
+        let (row, _, ranking, _) = hit.into_parts();
+        assert_eq!(row.memory_id(), recall_id(rank));
+        assert_eq!(ranking.fused_score, 1.0 / (1.0 + rank as f64));
+    }
 
     cancelled.store(false, Ordering::Relaxed);
     let calls = Cell::new(0);

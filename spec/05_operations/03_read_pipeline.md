@@ -101,6 +101,21 @@ the effective identity; the namespace-wide span is over the *effective* namespac
 additionally bounded to a per-shard top-K during fan-out so the merge cost stays
 proportional to one shard's work, not the whole corpus.
 
+### Exact-space resident RECALL deadline
+
+The resident RECALL execution deadline is 30 seconds from the start of query
+binding, after cue preparation. The executor checks the deadline and cancellation
+cooperatively between batches. Expiry sends one terminal native ERROR frame
+with `QueryTimeout` (`0x0160`, `Unavailable`). Cancellation uses `Cancelled`
+(`0x0085`). Both errors end the stream with zero result hits.
+
+When brain-edge receives the native timeout, `POST /v1/recall` returns HTTP
+503 with error code `engine.unavailable` and omits `engine_code`
+(`../brain-edge/src/error/mod.rs:166,236–240`). Its independent HTTP
+request timeout defaults to 30 seconds (`BRAIN_EDGE_REQUEST_TIMEOUT_SECS`)
+and can return HTTP 408 first
+(`../brain-edge/src/config/mod.rs:122`, `../brain-edge/src/lib.rs:135–138`).
+
 ### MEMORY_LIST — enumeration, not search
 
 `MEMORY_LIST` (`0x0027`) is a distinct read *kind*: a non-ranked, paginated

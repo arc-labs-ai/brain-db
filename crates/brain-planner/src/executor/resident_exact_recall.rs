@@ -10,7 +10,7 @@ use crate::query::{
     AccessStrategy, ExactRecallPlan, OperatorBudget, OperatorMetrics, PhysicalPlan, QueryBudget,
     QueryBudgetError, RowPredicateSummary, UnaryOperator,
 };
-use crate::retrieval::fusion::{fuse_rrf, FusedItem, DEFAULT_K};
+use crate::retrieval::fusion::{fuse_rrf, FusedItem};
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
 use super::postings::{LexicalCounters, LexicalTraversal};
@@ -238,17 +238,20 @@ impl<'a> RecallPipeline<'a> {
             return Err(invalid);
         };
         let ranked = limit_node.input();
-        let (lanes, rrf_k, fusion) = match ranked {
+        let (lanes, rrf_k) = match ranked {
             PhysicalPlan::Fuse(node) => {
                 let [first, second] = node.inputs();
-                (
-                    [Some(first), Some(second)],
-                    node.rrf_k().get(),
-                    Some(ranked.budget()),
-                )
+                ([Some(first), Some(second)], node.rrf_k().get())
             }
-            lane => ([Some(lane), None], DEFAULT_K, None),
+            PhysicalPlan::Unary(node) => {
+                let UnaryOperator::SingleLaneRrf { rrf_k } = node.operator() else {
+                    return Err(invalid);
+                };
+                ([Some(node.input()), None], rrf_k.get())
+            }
+            PhysicalPlan::Access(_) => return Err(invalid),
         };
+        let fusion = ranked.budget();
 
         let mut lexical = None;
         let mut semantic = None;
@@ -296,21 +299,16 @@ impl<'a> RecallPipeline<'a> {
                 _ => return Err(invalid),
             }
         }
-        let has_cue = !inputs.cue.is_empty();
-        if lexical.is_some() != has_cue || semantic.is_some() != inputs.vector.is_some() {
+        if lexical.is_some() && inputs.cue.is_empty() {
             return Err(invalid);
         }
 
         let limit_budget = hydrate.input().budget();
         let hydration = plan.budget();
-        for budget in [Some(limit_budget), Some(hydration), fusion]
-            .into_iter()
-            .flatten()
-        {
+        for budget in [limit_budget, hydration, fusion] {
             envelope.admit(&[budget])?;
         }
         enforce_ceiling(limit.get() as u64, limit_budget.candidates())?;
-        let fusion = fusion.unwrap_or_else(|| ranked.budget());
         Ok(Self {
             lexical,
             semantic,
@@ -450,11 +448,14 @@ impl ResidentSpaceUse {
                     let fusion_start = metrics.is_some().then(Instant::now);
                     context.check()?;
                     admit_fusion(&context, &semantic, &lexical, pipeline.fusion.candidates())?;
+                    let lanes = [
+                        (Retriever::Semantic, semantic),
+                        (Retriever::Lexical, lexical),
+                    ];
+                    let start = usize::from(pipeline.semantic.is_none());
+                    let end = lanes.len() - usize::from(pipeline.lexical.is_none());
                     let mut ranks = fuse_rrf(
-                        &[
-                            (Retriever::Semantic, semantic),
-                            (Retriever::Lexical, lexical),
-                        ],
+                        &lanes[start..end],
                         pipeline.rrf_k,
                         &PerRetrieverWeights::default(),
                     );

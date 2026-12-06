@@ -323,6 +323,28 @@ pub struct ResidentRecall {
     embed_ms: f64,
 }
 
+fn resident_recall_execution_error(
+    scope: brain_storage::SpaceIdentity,
+    error: QueryExecutionError,
+) -> OpError {
+    match error {
+        QueryExecutionError::Interrupted(cause) => OpError::RecallInterrupted(cause),
+        QueryExecutionError::ScopeMismatch | QueryExecutionError::StaleSnapshot { .. } => {
+            OpError::RecallInvariant {
+                scope,
+                source: error,
+            }
+        }
+        QueryExecutionError::InvalidRecallPlan | QueryExecutionError::Budget(_) => {
+            OpError::RecallPlan(error)
+        }
+        QueryExecutionError::Records(cause @ ResidentSpaceRecordsError::SearchBudget { .. }) => {
+            OpError::RecallQuota(cause)
+        }
+        QueryExecutionError::Records(cause) => OpError::RecallRecords(cause),
+    }
+}
+
 impl ResidentRecall {
     pub async fn prepare(
         mut req: RecallRequest,
@@ -401,17 +423,7 @@ impl ResidentRecall {
                 keys,
                 req.trace,
             )
-            .map_err(|error| match error {
-                QueryExecutionError::Records(
-                    error @ ResidentSpaceRecordsError::SearchBudget { .. },
-                ) => OpError::QuotaExceeded(error.to_string()),
-                QueryExecutionError::InvalidRecallPlan | QueryExecutionError::Budget(_) => {
-                    OpError::Internal(error.to_string())
-                }
-                _ => OpError::NamespaceStorageUnavailable {
-                    detail: error.to_string(),
-                },
-            })?
+            .map_err(|error| resident_recall_execution_error(bound.scope().identity(), error))?
             .into_parts();
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
@@ -3188,6 +3200,197 @@ mod tests {
     use super::*;
     use brain_metadata::DeclScope;
     use brain_planner::retrieval::router::Retriever;
+
+    #[test]
+    fn resident_recall_execution_errors_keep_their_codes() {
+        use crate::error::ErrorCode;
+        use brain_planner::executor::QueryInterrupted;
+        use brain_planner::query::QueryBudgetError;
+        use std::error::Error as _;
+
+        let (scope, frontier) = recall_error_test_frontier();
+        let cases = [
+            (
+                QueryInterrupted::Deadline.into(),
+                ErrorCode::QueryTimeout,
+                "query deadline has elapsed",
+            ),
+            (
+                QueryInterrupted::Cancelled.into(),
+                ErrorCode::Cancelled,
+                "query was cancelled",
+            ),
+            (
+                QueryExecutionError::ScopeMismatch,
+                ErrorCode::InternalError,
+                "internal error: resident RECALL invariant failed: resident generation does not match the authorized query scope",
+            ),
+            (
+                QueryExecutionError::StaleSnapshot {
+                    expected: frontier,
+                    observed: frontier,
+                },
+                ErrorCode::InternalError,
+                "internal error: resident RECALL invariant failed: records frontier changed between query phases",
+            ),
+            (
+                QueryExecutionError::InvalidRecallPlan,
+                ErrorCode::InternalError,
+                "internal error: physical plan does not match exact recall inputs",
+            ),
+            (
+                QueryBudgetError::CeilingExceeded.into(),
+                ErrorCode::InternalError,
+                "internal error: operator resources exceed the budget ceiling",
+            ),
+            (
+                QueryBudgetError::Overflow.into(),
+                ErrorCode::InternalError,
+                "internal error: query operator budget sum overflows",
+            ),
+            (
+                ResidentSpaceRecordsError::SearchBudget {
+                    resource: "candidates",
+                    limit: 17,
+                }
+                .into(),
+                ErrorCode::QuotaExceeded,
+                "quota exceeded: space search exceeds its candidates budget of 17",
+            ),
+            (
+                ResidentSpaceRecordsError::MemoryTable(redb::TableError::TableDoesNotExist(
+                    "memories".into(),
+                ))
+                .into(),
+                ErrorCode::InternalError,
+                "storage for this namespace is temporarily unavailable; retry",
+            ),
+        ];
+
+        for (cause, code, message) in cases {
+            let source_message = cause.to_string();
+            let error = resident_recall_execution_error(scope, cause);
+            assert_eq!(error.error_code(), code);
+            assert_eq!(error.to_string(), message);
+            assert_eq!(error.source().unwrap().to_string(), source_message);
+            match &error {
+                OpError::RecallInterrupted(cause) => {
+                    assert_eq!(error.source().unwrap().downcast_ref(), Some(cause));
+                }
+                OpError::RecallInvariant {
+                    scope: actual,
+                    source,
+                } => {
+                    assert_eq!(*actual, scope);
+                    assert!(error
+                        .source()
+                        .unwrap()
+                        .downcast_ref::<QueryExecutionError>()
+                        .is_some());
+                    if let QueryExecutionError::StaleSnapshot { expected, observed } = source {
+                        assert_eq!((*expected, *observed), (frontier, frontier));
+                    }
+                }
+                OpError::RecallPlan(cause) => {
+                    assert!(std::ptr::eq(
+                        error.source().unwrap().downcast_ref().unwrap(),
+                        cause
+                    ));
+                }
+                OpError::RecallQuota(cause) | OpError::RecallRecords(cause) => {
+                    assert!(std::ptr::eq(
+                        error.source().unwrap().downcast_ref().unwrap(),
+                        cause
+                    ));
+                }
+                other => panic!("expected a typed resident RECALL error, got {other:?}"),
+            }
+        }
+    }
+
+    fn recall_error_test_frontier() -> (
+        brain_storage::SpaceIdentity,
+        brain_planner::executor::RecordsFrontier,
+    ) {
+        use brain_core::{NamespaceId, SpaceId};
+        use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+        use brain_metadata::{
+            GenerationKeyState, GenerationRootKeys, MetadataDb, PublishedSpaceRecords,
+            SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation,
+            StagedSpaceRegistration,
+        };
+        use brain_planner::executor::ResidentSpaceRecords;
+        use brain_storage::{NamespaceCatalog, SpaceGenerationPaths};
+        use std::num::{NonZeroU64, NonZeroUsize};
+
+        let root = tempfile::tempdir().unwrap();
+        let namespace = NamespaceId(7);
+        let catalog =
+            NamespaceCatalog::reconcile(root.path(), &[(namespace.raw(), "fixture".into())])
+                .unwrap();
+        let locator = catalog.lookup(namespace).unwrap();
+        std::fs::create_dir_all(locator.root()).unwrap();
+        let control = MetadataDb::open(locator.metadata_db()).unwrap();
+        let limit = NonZeroU64::MIN;
+        let cache = NonZeroUsize::new(1024 * 1024).unwrap();
+        SpacePlacements::new(control.db(), locator.uuid(), limit)
+            .unwrap()
+            .initialize()
+            .unwrap();
+        let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+        let signer = LogSigner::generate().unwrap();
+        let mut custody = GenerationKeystore::create(
+            &root.path().join("custody"),
+            Arc::new(MemoryReplica::new()),
+            signer.verifier(),
+        )
+        .unwrap();
+        let mut continuation = SpacePublicationContinuation::new(
+            &control,
+            &catalog,
+            namespace,
+            &mut custody,
+            &ring,
+            cache,
+            limit,
+        )
+        .unwrap();
+        let registration = StagedSpaceRegistration::new(
+            locator.uuid(),
+            SpaceId::from([7; 16]),
+            [4; 16],
+            19,
+            "fixture".into(),
+            None,
+        )
+        .unwrap();
+        let SpaceProvisionOutcome::Published(receipt) =
+            continuation.provision_first(registration).unwrap()
+        else {
+            panic!("fixture must publish its generation");
+        };
+        let active = continuation
+            .active_after_publication(receipt)
+            .unwrap()
+            .placement();
+        let scope = active.intent().identity();
+        let paths = SpaceGenerationPaths::new(root.path(), &locator, scope).unwrap();
+        let GenerationKeyState::Live(snapshot) =
+            GenerationRootKeys::new(scope, &mut custody, &ring)
+                .unwrap()
+                .lookup_existing()
+                .unwrap()
+        else {
+            panic!("fixture generation must have a live key");
+        };
+        let pin = PublishedSpaceRecords::pin(&paths, active, snapshot).unwrap();
+        let resident = ResidentSpaceRecords::open(pin, namespace, &catalog, cache, 1).unwrap();
+        let permit = resident.try_acquire(scope).unwrap();
+        let frontier = permit
+            .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.frontier())
+            .unwrap();
+        (scope, frontier)
+    }
 
     /// Minimal `MemoryResult` for merge tests — only `memory_id` matters to the
     /// cross-shard merge (it ranks by within-shard position, dedups by id).

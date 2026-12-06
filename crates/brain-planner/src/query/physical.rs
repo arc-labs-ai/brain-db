@@ -31,6 +31,7 @@ pub struct PhysicalAccess {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnaryOperator {
     Filter(RowPredicateSummary),
+    SingleLaneRrf { rrf_k: NonZeroU32 },
     Limit(NonZeroUsize),
     Hydrate { include_edges: bool },
 }

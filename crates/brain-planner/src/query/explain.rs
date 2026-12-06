@@ -124,6 +124,9 @@ fn render_physical(output: &mut String, plan: &PhysicalPlan, level: usize) -> fm
             UnaryOperator::Filter(predicate) => {
                 write!(output, "Filter predicate={}", predicate_name(predicate))?;
             }
+            UnaryOperator::SingleLaneRrf { rrf_k } => {
+                write!(output, "SingleLaneRrf rrf_k={rrf_k}")?;
+            }
             UnaryOperator::Limit(limit) => write!(output, "Limit limit={limit}")?,
             UnaryOperator::Hydrate { include_edges } => {
                 write!(output, "Hydrate include_edges={include_edges}")?;
@@ -133,10 +136,15 @@ fn render_physical(output: &mut String, plan: &PhysicalPlan, level: usize) -> fm
     }
 
     let budget = plan.budget();
+    write!(output, " budget(rows=")?;
+    if budget.rows() == u64::MAX {
+        write!(output, "uncapped")?;
+    } else {
+        write!(output, "{}", budget.rows())?;
+    }
     write!(
         output,
-        " budget(rows={}, candidates={}, bytes={}, fanout={}) estimate=",
-        budget.rows(),
+        ", candidates={}, bytes={}, fanout={}) estimate=",
         budget.candidates(),
         budget.bytes(),
         budget.fanout(),
