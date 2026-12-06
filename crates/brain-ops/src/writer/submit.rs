@@ -42,7 +42,7 @@ use brain_core::{EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId, SubjectI
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{PendingAdmissionError, PendingMutation};
 use brain_metadata::frame_crypto::FrameCrypto;
-use brain_metadata::{memory_vector_pointer_put, SealedUnder, VectorPointer};
+use brain_metadata::{memory_vector_pointer_put, SealedUnder, VectorPointer, VectorPointerOpError};
 use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::WriterError;
 use brain_protocol::EventType;
@@ -51,7 +51,7 @@ use brain_storage::frames::writer::FrameKey;
 use brain_storage::wal::payload::WalPayload;
 use brain_storage::wal::record::{Lsn, WalRecord};
 
-use crate::apply::{dispatch, ApplyError};
+use crate::apply::{dispatch, ApplyError, RedbFault, StorageFault};
 use crate::handlers::subscribe::{edge_payload_to_event, EventEnvelope};
 use crate::metrics::{IdempotencyOutcome, SubmitOutcome, WriteStage, WriterMetrics};
 use crate::state::ack_codec;
@@ -492,6 +492,8 @@ impl RealWriterHandle {
     ///   wtxn auto-rolls-back on drop).
     /// - [`WriterError::StorageFaulted`] when the shard WAL is terminally
     ///   broken and requires an operator restart.
+    /// - [`WriterError::MetadataReopenRequired`] when the metadata handle
+    ///   requires reopening before it can accept writes.
     /// - [`WriterError::Conflict`] for idempotency mismatch — the same
     ///   `WriteId` replayed under a different `request_hash`.
     pub async fn submit(&self, write: Write) -> Result<Arc<WriteAck>, WriterError> {
@@ -529,6 +531,10 @@ impl RealWriterHandle {
                 return Err(WriterError::Internal(format!("namespace store: {e:?}")));
             }
         };
+        if let Some(cause) = store.legacy_write_fault() {
+            record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+            return Err(WriterError::MetadataReopenRequired(cause));
+        }
         // Admit purges before checking for a replay and before taking the frame write gate.
         let purge_admission = if write
             .phases
@@ -543,6 +549,10 @@ impl RealWriterHandle {
             None
         };
 
+        if let Some(cause) = store.legacy_write_fault() {
+            record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+            return Err(WriterError::MetadataReopenRequired(cause));
+        }
         match cache.lookup_for_submit(&store, write.write_id, write.request_hash) {
             Ok(CacheLookup::Hit(cached)) => {
                 metrics.record_idempotency(IdempotencyOutcome::Hit);
@@ -561,6 +571,11 @@ impl RealWriterHandle {
             Ok(CacheLookup::Miss) => metrics.record_idempotency(IdempotencyOutcome::Miss),
             Err(error) => {
                 record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+                if let IdempotencyLookupError::Redb(source) = &error {
+                    if let Some(error) = latch_reopen_required(&store, source.storage_fault()) {
+                        return Err(error);
+                    }
+                }
                 return Err(WriterError::IdempotencyLookup(Box::new(error)));
             }
         }
@@ -720,9 +735,14 @@ impl RealWriterHandle {
                 Ok(w) => w,
                 Err(e) => {
                     record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
-                    return Err(WriterError::Internal(format!("write_txn: {e:?}")));
+                    return Err(latch_reopen_required(&store, e.storage_fault())
+                        .unwrap_or_else(|| WriterError::Internal(format!("write_txn: {e:?}"))));
                 }
             };
+            if let Some(cause) = store.legacy_write_fault() {
+                record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+                return Err(WriterError::MetadataReopenRequired(cause));
+            }
 
             // Stage timer: every phase applied into this transaction plus
             // the idempotency stamp. A guard, not a bare `Instant`: this
@@ -744,6 +764,11 @@ impl RealWriterHandle {
                             SubmitOutcome::Err,
                             start.elapsed(),
                         );
+                        if let ApplyError::Storage { fault, .. } = &apply_err {
+                            if let Some(error) = latch_reopen_required(&store, *fault) {
+                                return Err(error);
+                            }
+                        }
                         return Err(map_apply_err(apply_err));
                     }
                 }
@@ -758,7 +783,16 @@ impl RealWriterHandle {
                             SubmitOutcome::Err,
                             start.elapsed(),
                         );
-                        return Err(WriterError::Internal(format!("memory vector pointer: {e}")));
+                        let fault = match &e {
+                            VectorPointerOpError::Storage(source) => Some(source.storage_fault()),
+                            VectorPointerOpError::Table(source) => Some(source.storage_fault()),
+                            VectorPointerOpError::InvalidPointer { .. } => None,
+                        };
+                        return Err(fault
+                            .and_then(|fault| latch_reopen_required(&store, fault))
+                            .unwrap_or_else(|| {
+                                WriterError::Internal(format!("memory vector pointer: {e}"))
+                            }));
                     }
                 }
             }
@@ -776,12 +810,18 @@ impl RealWriterHandle {
             };
             let idem_entry = idempotency_entry_for(&durable_ack, write.request_hash, committed_at);
             let idem_insert: Result<(), WriterError> = (|| {
-                let mut idem_table = wtxn
-                    .open_table(IDEMPOTENCY_TABLE)
-                    .map_err(|e| WriterError::Internal(format!("open IDEMPOTENCY_TABLE: {e:?}")))?;
+                let mut idem_table = wtxn.open_table(IDEMPOTENCY_TABLE).map_err(|e| {
+                    latch_reopen_required(&store, e.storage_fault()).unwrap_or_else(|| {
+                        WriterError::Internal(format!("open IDEMPOTENCY_TABLE: {e:?}"))
+                    })
+                })?;
                 idem_table
                     .insert(write.write_id.to_bytes(), &idem_entry)
-                    .map_err(|e| WriterError::Internal(format!("idempotency insert: {e:?}")))?;
+                    .map_err(|e| {
+                        latch_reopen_required(&store, e.storage_fault()).unwrap_or_else(|| {
+                            WriterError::Internal(format!("idempotency insert: {e:?}"))
+                        })
+                    })?;
                 Ok(())
             })();
             if let Err(e) = idem_insert {
@@ -809,7 +849,8 @@ impl RealWriterHandle {
                 .record(WriteStage::RedbCommit, commit_started.elapsed());
             if let Err(e) = commit_result {
                 record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
-                return Err(WriterError::MetadataCommit(e));
+                return Err(latch_reopen_required(&store, e.storage_fault())
+                    .unwrap_or(WriterError::MetadataCommit(e)));
             }
             if !pending_mutations.is_empty() {
                 let _hnsw_span = tracing::info_span!("brain.hnsw.insert").entered();
@@ -1584,10 +1625,21 @@ fn map_apply_err(e: ApplyError) -> WriterError {
     }
 }
 
+fn latch_reopen_required(
+    store: &brain_metadata::MetadataDb,
+    fault: StorageFault,
+) -> Option<WriterError> {
+    let StorageFault::ReopenRequired(cause) = fault else {
+        return None;
+    };
+    Some(WriterError::MetadataReopenRequired(
+        store.latch_legacy_write_fault(cause),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apply::StorageFault;
     use redb::ReadableTable;
 
     #[test]
@@ -3882,6 +3934,74 @@ mod tests {
             reason: 0,
             at_unix_nanos: 1_700_000_000_000,
         }
+    }
+
+    #[tokio::test]
+    async fn submit_latches_metadata_reopen_required() {
+        use crate::error::{ErrorCode, OpError};
+        use crate::writer::wal_sink::RecordingWalSink;
+        use brain_metadata::db::MetadataReopenCause;
+        use brain_planner::ExecError;
+
+        for (source, cause) in [
+            (
+                redb::StorageError::PreviousIo,
+                MetadataReopenCause::PreviousIo,
+            ),
+            (
+                redb::StorageError::DatabaseClosed,
+                MetadataReopenCause::DatabaseClosed,
+            ),
+        ] {
+            let (_dir, writer) = build_writer();
+            let sink = Arc::new(RecordingWalSink::new());
+            let writer = writer.with_wal_sink(sink.clone());
+            let space = SpaceId::default();
+            let failed = Write::single(WriteId::new(), space, upsert_phase(1));
+            let refused = Write::single(WriteId::new(), space, upsert_phase(2));
+            let failed_key = failed.write_id.to_bytes();
+            let refused_key = refused.write_id.to_bytes();
+            let store = writer.store_for(failed.namespace).unwrap();
+            let initial_wal_count = sink.len();
+            let watermark = writer.redb_committed_watermark().load();
+            *writer.next_metadata_commit_failure.lock() = Some(redb::CommitError::from(source));
+
+            let error = writer.submit(failed).await.expect_err("commit must refuse");
+            assert!(matches!(error, WriterError::MetadataReopenRequired(found) if found == cause));
+            assert_eq!(
+                OpError::from(ExecError::WriterFailed(error)).error_code(),
+                ErrorCode::ShardStorageFaulted
+            );
+            assert_eq!(store.legacy_write_fault(), Some(cause));
+            let wal_count = sink.len();
+            assert_eq!(wal_count, initial_wal_count + 1);
+
+            let error = writer
+                .submit(refused)
+                .await
+                .expect_err("faulted handle must refuse");
+            assert!(matches!(error, WriterError::MetadataReopenRequired(found) if found == cause));
+            assert_eq!(sink.len(), wal_count);
+            assert_eq!(writer.redb_committed_watermark().load(), watermark);
+            assert!(!memory_row_present(&store, MemoryId::pack(0, 1, 0)));
+            assert!(!memory_row_present(&store, MemoryId::pack(0, 2, 0)));
+            let rtxn = store.read_txn().unwrap();
+            assert!(read_entry(&rtxn, failed_key).unwrap().is_none());
+            assert!(read_entry(&rtxn, refused_key).unwrap().is_none());
+        }
+
+        let (_dir, writer) = build_writer();
+        let write = Write::single(WriteId::new(), SpaceId::default(), upsert_phase(1));
+        let key = write.write_id.to_bytes();
+        let store = writer.store_for(write.namespace).unwrap();
+        writer
+            .submit(write)
+            .await
+            .expect("healthy handle must write");
+        assert!(memory_row_present(&store, MemoryId::pack(0, 1, 0)));
+        assert!(read_entry(&store.read_txn().unwrap(), key)
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]
