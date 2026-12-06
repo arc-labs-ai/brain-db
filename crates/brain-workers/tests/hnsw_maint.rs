@@ -182,8 +182,6 @@ async fn capture_rebuild(
     Map<String, Value>,
 ) {
     let events = Arc::new(Mutex::new(Vec::new()));
-    // Keep callsite interest independent of untraced parallel test threads.
-    let _inert_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _subscriber = tracing::subscriber::set_default(RebuildEventsCollector(events.clone()));
     let outcome = brain_workers::rebuild_memory_index(index, source).await;
     let mut events = events.lock().unwrap();
@@ -774,6 +772,16 @@ where
     Fut: std::future::Future<Output = T> + 'static,
     T: Send + 'static,
 {
+    // Every test executor starts with two inert dispatches registered for the life of the process.
+    static INERT_DISPATCHES: std::sync::OnceLock<[tracing::Dispatch; 2]> =
+        std::sync::OnceLock::new();
+    INERT_DISPATCHES.get_or_init(|| {
+        [
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+        ]
+    });
+
     glommio::LocalExecutorBuilder::default()
         .name("worker-test")
         .spawn(move || async move { f().await })
