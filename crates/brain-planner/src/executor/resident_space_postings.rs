@@ -1,15 +1,22 @@
 //! Durable lexical candidates under the pinned generation's derived directory.
 
-use std::collections::hash_map::Entry;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
-use redb::{MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, TableDefinition};
+use brain_index::{tantivy_shard::tokenizer::lexical_terms, RankedItem};
+use redb::{
+    MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
+    ReadableTableMetadata, TableDefinition,
+};
 
-use super::*;
+use super::exact_recall::ranked;
+use super::{
+    GenerationKeyError, MemoryId, MemoryMetadata, ResidentSpaceRecordsError, ResidentSpaceUse,
+    SubjectDataKeys, SubjectId,
+};
 
 const COVERAGE: TableDefinition<(), [u8; 32]> = TableDefinition::new("coverage");
 const TERMS: MultimapTableDefinition<[u8; 32], [u8; 16]> =
     MultimapTableDefinition::new("memory_terms");
-const MAX_LEXICAL_CANDIDATES: usize = 65_536;
 const MAX_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: usize = 64;
 
@@ -63,24 +70,6 @@ impl<'a, C> LexicalTraversal<'a, C> {
 }
 
 impl ResidentSpaceUse {
-    pub fn lexical_candidates<K: SubjectDataKeys>(
-        &self,
-        source: &redb::ReadTransaction,
-        memories: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
-        terms: &HashSet<String>,
-        accepts: &impl Fn(&MemoryMetadata) -> bool,
-        keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-    ) -> Result<Vec<RankedItem>, ResidentSpaceRecordsError> {
-        self.lexical_candidates_checked(
-            source,
-            memories,
-            terms,
-            accepts,
-            keys,
-            LexicalTraversal::new(MAX_LEXICAL_CANDIDATES, || Ok(())),
-        )
-    }
-
     pub fn lexical_candidates_checked<K: SubjectDataKeys, E: From<ResidentSpaceRecordsError>>(
         &self,
         source: &redb::ReadTransaction,

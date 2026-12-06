@@ -1,15 +1,14 @@
 //! Blocking-only physical record ownership. Caller authentication, placement
 //! and crypto leases remain external prerequisites; these handles confer none.
 
-#[path = "resident_space_search.rs"]
-mod search;
-pub use search::SpaceMemoryQuery;
-
 #[path = "resident_exact_recall.rs"]
 mod exact_recall;
 pub use exact_recall::{
     ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, RecallLaneMetrics,
 };
+
+#[path = "resident_space_postings.rs"]
+mod postings;
 
 #[cfg(test)]
 #[path = "resident_space_records_tests.rs"]
@@ -388,6 +387,23 @@ impl ResidentMemorySnapshot<'_> {
 }
 
 impl ResidentSpaceUse {
+    fn check_search_row(
+        &self,
+        id: MemoryId,
+        row: &MemoryMetadata,
+    ) -> Result<(), ResidentSpaceRecordsError> {
+        if row.memory_id() != id {
+            return Err(ResidentSpaceRecordsError::MemoryKeyMismatch);
+        }
+        if id.namespace() != self.records.namespace
+            || row.namespace() != self.records.namespace
+            || row.space_id() != self.identity().space()
+        {
+            return Err(ResidentSpaceRecordsError::MemoryOwnerMismatch);
+        }
+        Ok(())
+    }
+
     /// Share the same counted ownership with a blocking job.
     pub fn share_for_blocking(&self) -> Self {
         Self {

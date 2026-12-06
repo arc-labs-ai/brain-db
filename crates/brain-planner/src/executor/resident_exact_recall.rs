@@ -13,7 +13,7 @@ use crate::query::{
 use crate::retrieval::fusion::{fuse_rrf, FusedItem, DEFAULT_K};
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
-use super::search::{order_lane, ranked, LexicalCounters, LexicalTraversal, ResidentMemoryHit};
+use super::postings::{LexicalCounters, LexicalTraversal};
 use super::*;
 
 const SCAN_ROWS: u64 = 4096;
@@ -45,6 +45,33 @@ impl<'a> ExactRecallInputs<'a> {
             vector,
             threshold,
         }
+    }
+}
+
+pub struct ResidentMemoryHit {
+    row: MemoryMetadata,
+    text: String,
+    ranking: FusedItem,
+    edges: Option<MemoryEdgePage>,
+}
+
+impl ResidentMemoryHit {
+    pub fn new(
+        row: MemoryMetadata,
+        text: String,
+        ranking: FusedItem,
+        edges: Option<MemoryEdgePage>,
+    ) -> Self {
+        Self {
+            row,
+            text,
+            ranking,
+            edges,
+        }
+    }
+
+    pub fn into_parts(self) -> (MemoryMetadata, String, FusedItem, Option<MemoryEdgePage>) {
+        (self.row, self.text, self.ranking, self.edges)
     }
 }
 
@@ -683,4 +710,28 @@ fn recall_key<'a, K: SubjectDataKeys>(
         .as_ref()
         .expect("payload key acquired for the current subject")
         .1)
+}
+
+pub fn ranked(id: MemoryId, score: f32) -> RankedItem {
+    RankedItem {
+        id: RankedItemId::Memory(id),
+        rank: 0,
+        score,
+        snippet: None,
+    }
+}
+
+fn order_lane(items: &mut [RankedItem]) {
+    items.sort_unstable_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| match (left.id, right.id) {
+                (RankedItemId::Memory(left), RankedItemId::Memory(right)) => left.cmp(&right),
+                _ => unreachable!("space memory search only ranks memory rows"),
+            })
+    });
+    for (index, item) in items.iter_mut().enumerate() {
+        item.rank = index as u32 + 1;
+    }
 }
