@@ -7422,14 +7422,24 @@ mod tests {
         gate.wait_until_entered().await;
         snapshot.abort();
         assert!(snapshot.await.unwrap_err().is_cancelled());
-        let busy = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            fixture.handle().scheduler_snapshot(),
-        )
+        let (ran, completed) = tokio::sync::oneshot::channel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let cached = fixture
+                .handle()
+                .scheduler_snapshot_with_read(Box::new(move || {
+                    let _ = ran.send(());
+                    47
+                }))
+                .await
+                .unwrap();
+            assert!(
+                completed.await.is_err(),
+                "the held collector must keep the overlapping reader from running"
+            );
+            assert_eq!(worker_snapshot_extractor_depth(&cached), 0);
+        })
         .await
-        .expect("dropped scrape must not park later admission")
-        .unwrap();
-        assert_eq!(worker_snapshot_extractor_depth(&busy), 0);
+        .expect("overlap must receive cached status and drop its reader");
         fixture.handle().ping().await.unwrap();
         gate.release();
 
