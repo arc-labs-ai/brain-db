@@ -10,13 +10,20 @@
 //! then created through `dispatch(RequestBody::Link(...))` so we
 //! exercise the real LINK code path end-to-end.
 
-use std::{rc::Rc, sync::Arc};
+use std::{
+    rc::Rc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw, SpaceVectorSource};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
+use brain_ops::handlers::limits::REASONING_TEXT_MAX_BYTES;
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
@@ -41,6 +48,25 @@ impl Dispatcher for NopDispatcher {
         Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
     fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    fn fingerprint(&self) -> [u8; 16] {
+        [0; 16]
+    }
+}
+
+struct CountingDispatcher(Arc<AtomicUsize>);
+
+impl Dispatcher for CountingDispatcher {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
+    }
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        self.0.fetch_add(texts.len(), Ordering::SeqCst);
         Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
     }
     fn query_prefix(&self) -> &str {
@@ -78,6 +104,14 @@ impl SpaceVectorSource for FrameReadPath {
 }
 
 async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) -> Fixture {
+    build_fixture_with_dispatcher(n_memories, edges, Arc::new(NopDispatcher)).await
+}
+
+async fn build_fixture_with_dispatcher(
+    n_memories: usize,
+    edges: &[(usize, EdgeKind, usize)],
+    dispatcher: Arc<dyn Dispatcher>,
+) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let db_path = tempdir.path().join("metadata.redb");
     let metadata = MetadataDb::open(&db_path).unwrap();
@@ -88,7 +122,7 @@ async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) ->
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let metadata: SharedMetadataDb = Arc::new(metadata);
     let executor = brain_ops::test_support::keyed_executor_for_tests(
-        Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
+        dispatcher,
         shared,
         hnsw_writer,
         metadata.clone(),
@@ -288,6 +322,119 @@ fn plan_no_path_returns_no_path_status() {
         );
         assert!(frame.steps.is_empty());
         assert_eq!(frame.plan_status, Some(WirePlanStatus::NoPathFound));
+    })
+}
+
+#[test]
+fn plan_by_vector_is_refused_on_both_endpoints() {
+    run_in_glommio(|| async {
+        let fix = build_fixture(2, &[(0, EdgeKind::Caused, 1)]).await;
+        let request = plan_request(fix.ids[0], fix.ids[1], 2);
+        let vector = PlanState::ByVector {
+            offset: 0,
+            dim: 384,
+        };
+        let mut vector_start = request.clone();
+        vector_start.start = vector.clone();
+        let mut vector_goal = request;
+        vector_goal.goal = vector;
+
+        for (endpoint, request) in [("start", vector_start), ("goal", vector_goal)] {
+            let err = dispatch(
+                RequestBody::Plan(request),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::InvalidRequest, "{endpoint}");
+            assert!(
+                matches!(
+                    err,
+                    OpError::PlanError(brain_planner::PlanError::Unsupported(
+                        "PLAN endpoint ByVector is not supported"
+                    ))
+                ),
+                "expected planner refusal for {endpoint}, got {err:?}"
+            );
+        }
+    })
+}
+
+#[test]
+fn plan_by_text_enforces_byte_cap_on_both_endpoints() {
+    run_in_glommio(|| async {
+        let fix = build_fixture(0, &[]).await;
+        let at_cap = "é".repeat(REASONING_TEXT_MAX_BYTES / "é".len());
+        let mut req = plan_request(MemoryId::from_raw(1), MemoryId::from_raw(2), 4);
+        req.start = PlanState::ByText(at_cap.clone());
+        req.goal = PlanState::ByText(at_cap.clone());
+        dispatch(
+            RequestBody::Plan(req.clone()),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+
+        let over_cap = PlanState::ByText(at_cap + "a");
+        let mut oversized_start = req.clone();
+        oversized_start.start = over_cap.clone();
+        req.goal = over_cap;
+        for (field, mut oversized) in [("start", oversized_start), ("goal", req)] {
+            oversized.budget.max_steps = 0;
+            let err = dispatch(
+                RequestBody::Plan(oversized),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+            assert!(
+                matches!(&err, OpError::InvalidField { field: actual, .. } if actual == field),
+                "expected InvalidField for {field}, got {err:?}"
+            );
+        }
+    })
+}
+
+#[test]
+fn plan_session_filter_limit_accepts_1024_and_rejects_1025_before_planning() {
+    run_in_glommio(|| async {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fix =
+            build_fixture_with_dispatcher(1, &[], Arc::new(CountingDispatcher(calls.clone())))
+                .await;
+        let mut at_limit = plan_request(fix.ids[0], fix.ids[0], 2);
+        at_limit.session_filter = Some((0..1024).collect());
+        assert!(dispatch(
+            RequestBody::Plan(at_limit),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .is_ok());
+        let calls_before_oversized = calls.load(Ordering::SeqCst);
+
+        let mut oversized = plan_request(fix.ids[0], fix.ids[0], 2);
+        oversized.start = PlanState::ByText("start".into());
+        oversized.goal = PlanState::ByText("goal".into());
+        oversized.session_filter = Some((0..1025).collect());
+        let err = dispatch(
+            RequestBody::Plan(oversized),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+        assert!(matches!(&err, OpError::InvalidField { field, .. } if field == "session_filter"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_before_oversized,
+            "oversized filter reached embedding/provider work"
+        );
     })
 }
 

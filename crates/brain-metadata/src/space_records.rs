@@ -307,6 +307,209 @@ fn encode_owner_storage(error: impl std::fmt::Display) -> MetadataSinkError {
     MetadataSinkError::Transient(error.to_string())
 }
 
+pub fn engine_error(error: redb::DatabaseError) -> SpaceRecordsError {
+    match error {
+        redb::DatabaseError::RepairAborted => SpaceRecordsError::RepairRequired,
+        other => SpaceRecordsError::Database(other),
+    }
+}
+
+fn initialize_space_schema(
+    db: &Database,
+    owner: &SpaceRecordsOwnerStamp,
+) -> Result<(), SchemaError> {
+    // New write transactions use Immediate durability in redb 4.1.
+    let txn = db.begin_write()?;
+    {
+        let mut meta = txn.open_table(SCHEMA_META_TABLE)?;
+        meta.insert(SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION)?;
+        meta.insert(SEALED_FORMAT_KEY, CURRENT_SEALED_FORMAT)?;
+    }
+    txn.open_table(OWNER_TABLE)?
+        .insert(OWNER_KEY, owner.to_bytes().as_slice())?;
+    crate::tables::materialize_all_tables(&txn)?;
+    txn.commit()?;
+    Ok(())
+}
+
+fn validate_space_schema(
+    db: &impl ReadableDatabase,
+    owner_stamp: &SpaceRecordsOwnerStamp,
+) -> Result<u32, SpaceRecordsError> {
+    let txn = db.begin_read().map_err(SchemaError::from)?;
+    validate_space_records_transaction(&txn, owner_stamp)
+}
+
+/// Internal sibling seam: no database or transaction is returned by the facade.
+pub fn validate_space_records_transaction(
+    txn: &ReadTransaction,
+    owner_stamp: &SpaceRecordsOwnerStamp,
+) -> Result<u32, SpaceRecordsError> {
+    let schema = require_existing_space_stamps(txn)?;
+    let owners = match txn.open_table(OWNER_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Err(SpaceRecordsError::MissingOwnerStamp);
+        }
+        Err(error) => return Err(SchemaError::from(error).into()),
+    };
+    let owner = owners
+        .get(OWNER_KEY)
+        .map_err(SchemaError::from)?
+        .ok_or(SpaceRecordsError::MissingOwnerStamp)?;
+    owner_stamp
+        .require_exact(owner.value())
+        .map_err(|error| match error {
+            SpaceRecordsOwnerStampError::Mismatch => SpaceRecordsError::OwnerStampMismatch,
+            other => SpaceRecordsError::OwnerStampFormat(other),
+        })?;
+    Ok(schema)
+}
+
+/// Private module-tree owner for one explicitly attested staged inode. Caller
+/// holds current control and custody exclusivity; this never admits Active data.
+pub struct AttestedStageRecords {
+    pin: PinnedSpaceGeneration,
+    owner: SpaceRecordsOwnerStamp,
+    initializing: SpacePlacement,
+    namespace: brain_core::NamespaceId,
+}
+
+pub enum StageClassification {
+    Clean(crate::SpaceCreateReceipt),
+    RepairRequired(Box<AttestedStageRepair>),
+}
+
+/// Only an actual read-only RepairRequired result constructs this capability.
+/// No raw database or generic callback is returned to the provisioning caller.
+pub struct AttestedStageRepair {
+    stage: AttestedStageRecords,
+}
+
+impl AttestedStageRecords {
+    pub fn new(
+        pin: PinnedSpaceGeneration,
+        snapshot: GenerationKeySnapshot,
+        initializing: SpacePlacement,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<Self, crate::SpaceRegistrationError> {
+        let stage = Self {
+            pin,
+            owner: SpaceRecordsOwnerStamp::from_snapshot(snapshot),
+            initializing,
+            namespace,
+        };
+        stage.require_attestation(initializing, stage.owner.identity(), stage.owner.binding())?;
+        Ok(stage)
+    }
+
+    fn require_attestation(
+        &self,
+        current: SpacePlacement,
+        identity: SpaceIdentity,
+        binding: brain_crypto::GenerationBindingId,
+    ) -> Result<(), crate::SpaceRegistrationError> {
+        use crate::SpaceRegistrationError;
+        let PlacementState::Initializing(evidence) = current.state() else {
+            return Err(SpaceRegistrationError::NotInitializing);
+        };
+        if current != self.initializing {
+            return Err(SpaceRegistrationError::AttestationNotCurrent);
+        }
+        if identity != current.intent().identity() || self.pin.identity() != identity {
+            return Err(SpaceRegistrationError::WrongGeneration);
+        }
+        let metadata = self
+            .pin
+            .records_file()
+            .metadata()
+            .map_err(SpaceRecordsError::from)?;
+        let actual = self.pin.file_identity();
+        if binding != self.owner.binding()
+            || evidence.key_binding() != *binding.as_bytes()
+            || !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.len() == 0
+            || metadata.dev() != evidence.device()
+            || metadata.ino() != evidence.inode()
+            || actual.device() != evidence.device()
+            || actual.inode() != evidence.inode()
+        {
+            return Err(SpaceRegistrationError::AttestationEvidenceMismatch);
+        }
+        Ok(())
+    }
+
+    pub fn classify(
+        self,
+        cache_bytes: NonZeroUsize,
+    ) -> Result<StageClassification, crate::SpaceRegistrationError> {
+        use super::space_registration::verify_registration_read_only;
+        use crate::SpaceRegistrationError;
+        self.require_attestation(
+            self.initializing,
+            self.owner.identity(),
+            self.owner.binding(),
+        )?;
+        match verify_registration_read_only(
+            &self.pin,
+            &self.owner,
+            self.initializing.intent(),
+            self.namespace,
+            cache_bytes,
+        ) {
+            Ok(receipt) => Ok(StageClassification::Clean(receipt)),
+            Err(SpaceRegistrationError::Records(SpaceRecordsError::RepairRequired)) => Ok(
+                StageClassification::RepairRequired(Box::new(AttestedStageRepair { stage: self })),
+            ),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl AttestedStageRepair {
+    /// Existing-only repair through the same pin retained by classification.
+    /// Close and sync happen even when the repaired own receipt is invalid.
+    pub fn repair(
+        self,
+        current: SpacePlacement,
+        snapshot: GenerationKeySnapshot,
+        cache_bytes: NonZeroUsize,
+    ) -> Result<crate::SpaceCreateReceipt, crate::SpaceRegistrationError> {
+        use super::space_registration::validate_registration_transaction;
+        self.stage
+            .require_attestation(current, snapshot.identity(), snapshot.binding())?;
+        let mut builder = Database::builder();
+        builder.set_cache_size(cache_bytes.get());
+        // This is the sole permitted existing-only repairing open. There is no
+        // creating API or fallback and no writable handle leaves this method.
+        let result = match builder.open(self.stage.pin.records_path()) {
+            Ok(db) => {
+                let result = (|| {
+                    let txn = db.begin_read()?;
+                    validate_registration_transaction(
+                        &txn,
+                        &self.stage.owner,
+                        current.intent(),
+                        self.stage.namespace,
+                    )
+                })();
+                drop(db);
+                result
+            }
+            Err(error) => Err(engine_error(error).into()),
+        };
+        // Repair may change bytes even on a failed own-receipt check. Keep the
+        // original inode pinned through owning Drop and the durability boundary.
+        self.stage
+            .pin
+            .records_file()
+            .sync_all()
+            .map_err(SpaceRecordsError::from)?;
+        result
+    }
+}
+
 #[cfg(test)]
 mod space_encode_commit {
     use std::fs;
@@ -360,7 +563,7 @@ mod space_encode_commit {
                     .unwrap();
             let namespace_paths = catalog.lookup(NAMESPACE).unwrap();
             fs::create_dir_all(namespace_paths.root()).unwrap();
-            let mut control = MetadataDb::open(namespace_paths.metadata_db()).unwrap();
+            let control = MetadataDb::open(namespace_paths.metadata_db()).unwrap();
             let limit = NonZeroU64::MIN;
             SpacePlacements::new(control.db(), namespace_paths.uuid(), limit)
                 .unwrap()
@@ -376,7 +579,7 @@ mod space_encode_commit {
             .unwrap();
             let active = {
                 let mut continuation = SpacePublicationContinuation::new(
-                    &mut control,
+                    &control,
                     &catalog,
                     NAMESPACE,
                     &mut custody,
@@ -1481,208 +1684,5 @@ mod space_encode_commit {
             fixture.commit_transaction(Lsn(42), &transaction).unwrap(),
             receipts
         );
-    }
-}
-
-pub fn engine_error(error: redb::DatabaseError) -> SpaceRecordsError {
-    match error {
-        redb::DatabaseError::RepairAborted => SpaceRecordsError::RepairRequired,
-        other => SpaceRecordsError::Database(other),
-    }
-}
-
-fn initialize_space_schema(
-    db: &Database,
-    owner: &SpaceRecordsOwnerStamp,
-) -> Result<(), SchemaError> {
-    // New write transactions use Immediate durability in redb 4.1.
-    let txn = db.begin_write()?;
-    {
-        let mut meta = txn.open_table(SCHEMA_META_TABLE)?;
-        meta.insert(SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION)?;
-        meta.insert(SEALED_FORMAT_KEY, CURRENT_SEALED_FORMAT)?;
-    }
-    txn.open_table(OWNER_TABLE)?
-        .insert(OWNER_KEY, owner.to_bytes().as_slice())?;
-    crate::tables::materialize_all_tables(&txn)?;
-    txn.commit()?;
-    Ok(())
-}
-
-fn validate_space_schema(
-    db: &impl ReadableDatabase,
-    owner_stamp: &SpaceRecordsOwnerStamp,
-) -> Result<u32, SpaceRecordsError> {
-    let txn = db.begin_read().map_err(SchemaError::from)?;
-    validate_space_records_transaction(&txn, owner_stamp)
-}
-
-/// Internal sibling seam: no database or transaction is returned by the facade.
-pub fn validate_space_records_transaction(
-    txn: &ReadTransaction,
-    owner_stamp: &SpaceRecordsOwnerStamp,
-) -> Result<u32, SpaceRecordsError> {
-    let schema = require_existing_space_stamps(txn)?;
-    let owners = match txn.open_table(OWNER_TABLE) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Err(SpaceRecordsError::MissingOwnerStamp);
-        }
-        Err(error) => return Err(SchemaError::from(error).into()),
-    };
-    let owner = owners
-        .get(OWNER_KEY)
-        .map_err(SchemaError::from)?
-        .ok_or(SpaceRecordsError::MissingOwnerStamp)?;
-    owner_stamp
-        .require_exact(owner.value())
-        .map_err(|error| match error {
-            SpaceRecordsOwnerStampError::Mismatch => SpaceRecordsError::OwnerStampMismatch,
-            other => SpaceRecordsError::OwnerStampFormat(other),
-        })?;
-    Ok(schema)
-}
-
-/// Private module-tree owner for one explicitly attested staged inode. Caller
-/// holds current control and custody exclusivity; this never admits Active data.
-pub struct AttestedStageRecords {
-    pin: PinnedSpaceGeneration,
-    owner: SpaceRecordsOwnerStamp,
-    initializing: SpacePlacement,
-    namespace: brain_core::NamespaceId,
-}
-
-pub enum StageClassification {
-    Clean(crate::SpaceCreateReceipt),
-    RepairRequired(Box<AttestedStageRepair>),
-}
-
-/// Only an actual read-only RepairRequired result constructs this capability.
-/// No raw database or generic callback is returned to the provisioning caller.
-pub struct AttestedStageRepair {
-    stage: AttestedStageRecords,
-}
-
-impl AttestedStageRecords {
-    pub fn new(
-        pin: PinnedSpaceGeneration,
-        snapshot: GenerationKeySnapshot,
-        initializing: SpacePlacement,
-        namespace: brain_core::NamespaceId,
-    ) -> Result<Self, crate::SpaceRegistrationError> {
-        let stage = Self {
-            pin,
-            owner: SpaceRecordsOwnerStamp::from_snapshot(snapshot),
-            initializing,
-            namespace,
-        };
-        stage.require_attestation(initializing, stage.owner.identity(), stage.owner.binding())?;
-        Ok(stage)
-    }
-
-    fn require_attestation(
-        &self,
-        current: SpacePlacement,
-        identity: SpaceIdentity,
-        binding: brain_crypto::GenerationBindingId,
-    ) -> Result<(), crate::SpaceRegistrationError> {
-        use crate::SpaceRegistrationError;
-        let PlacementState::Initializing(evidence) = current.state() else {
-            return Err(SpaceRegistrationError::NotInitializing);
-        };
-        if current != self.initializing {
-            return Err(SpaceRegistrationError::AttestationNotCurrent);
-        }
-        if identity != current.intent().identity() || self.pin.identity() != identity {
-            return Err(SpaceRegistrationError::WrongGeneration);
-        }
-        let metadata = self
-            .pin
-            .records_file()
-            .metadata()
-            .map_err(SpaceRecordsError::from)?;
-        let actual = self.pin.file_identity();
-        if binding != self.owner.binding()
-            || evidence.key_binding() != *binding.as_bytes()
-            || !metadata.is_file()
-            || metadata.nlink() != 1
-            || metadata.len() == 0
-            || metadata.dev() != evidence.device()
-            || metadata.ino() != evidence.inode()
-            || actual.device() != evidence.device()
-            || actual.inode() != evidence.inode()
-        {
-            return Err(SpaceRegistrationError::AttestationEvidenceMismatch);
-        }
-        Ok(())
-    }
-
-    pub fn classify(
-        self,
-        cache_bytes: NonZeroUsize,
-    ) -> Result<StageClassification, crate::SpaceRegistrationError> {
-        use super::space_registration::verify_registration_read_only;
-        use crate::SpaceRegistrationError;
-        self.require_attestation(
-            self.initializing,
-            self.owner.identity(),
-            self.owner.binding(),
-        )?;
-        match verify_registration_read_only(
-            &self.pin,
-            &self.owner,
-            self.initializing.intent(),
-            self.namespace,
-            cache_bytes,
-        ) {
-            Ok(receipt) => Ok(StageClassification::Clean(receipt)),
-            Err(SpaceRegistrationError::Records(SpaceRecordsError::RepairRequired)) => Ok(
-                StageClassification::RepairRequired(Box::new(AttestedStageRepair { stage: self })),
-            ),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-impl AttestedStageRepair {
-    /// Existing-only repair through the same pin retained by classification.
-    /// Close and sync happen even when the repaired own receipt is invalid.
-    pub fn repair(
-        self,
-        current: SpacePlacement,
-        snapshot: GenerationKeySnapshot,
-        cache_bytes: NonZeroUsize,
-    ) -> Result<crate::SpaceCreateReceipt, crate::SpaceRegistrationError> {
-        use super::space_registration::validate_registration_transaction;
-        self.stage
-            .require_attestation(current, snapshot.identity(), snapshot.binding())?;
-        let mut builder = Database::builder();
-        builder.set_cache_size(cache_bytes.get());
-        // This is the sole permitted existing-only repairing open. There is no
-        // creating API or fallback and no writable handle leaves this method.
-        let result = match builder.open(self.stage.pin.records_path()) {
-            Ok(db) => {
-                let result = (|| {
-                    let txn = db.begin_read()?;
-                    validate_registration_transaction(
-                        &txn,
-                        &self.stage.owner,
-                        current.intent(),
-                        self.stage.namespace,
-                    )
-                })();
-                drop(db);
-                result
-            }
-            Err(error) => Err(engine_error(error).into()),
-        };
-        // Repair may change bytes even on a failed own-receipt check. Keep the
-        // original inode pinned through owning Drop and the durability boundary.
-        self.stage
-            .pin
-            .records_file()
-            .sync_all()
-            .map_err(SpaceRecordsError::from)?;
-        result
     }
 }

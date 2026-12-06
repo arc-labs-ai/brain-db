@@ -315,7 +315,6 @@ fn unwrap_unlink(r: DispatchOutcome) -> UnlinkResponse {
         other => panic!("expected Unlink, got {other:?}"),
     }
 }
-#[allow(dead_code)]
 fn unwrap_forget(r: DispatchOutcome) -> ForgetResponse {
     match single_body(r) {
         ResponseBody::Forget(f) => f,
@@ -775,6 +774,120 @@ fn plan_in_txn_traverses_pending_link() {
         assert_eq!(outside.plan_status, Some(WirePlanStatus::NoPathFound));
 
         let _ = abort(&fix, txn).await;
+    })
+}
+
+#[test]
+fn scoped_txn_lens_reads_the_frozen_authority_buffer() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let space = brain_core::SpaceId::from([0xA2; 16]);
+        let caller = brain_ops::RequestCaller::from_scope(
+            space,
+            [0xA3; 16],
+            [0xA4; 16],
+            "scoped-tenant".into(),
+            brain_metadata::api_keys::bits::FULL,
+        )
+        .with_space_string("scoped-lens".into())
+        .with_confidential_transport();
+        let a = match single_body(
+            dispatch(
+                RequestBody::Encode(encode_req([0xA6; 16], "scoped plan source", None)),
+                caller.clone(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        ) {
+            ResponseBody::Encode(response) => response.memory_id,
+            other => panic!("expected scoped ENCODE, got {other:?}"),
+        };
+        let b = match single_body(
+            dispatch(
+                RequestBody::Encode(encode_req([0xA7; 16], "scoped plan target", None)),
+                caller.clone(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        ) {
+            ResponseBody::Encode(response) => response.memory_id,
+            other => panic!("expected scoped ENCODE, got {other:?}"),
+        };
+        let namespace = {
+            let shared = fix.ctx.executor.stores.shared();
+            let rtxn = shared.read_txn().unwrap();
+            brain_metadata::namespace::namespace_lookup_by_name(&rtxn, "scoped-tenant")
+                .unwrap()
+                .unwrap()
+        };
+        let identity = brain_storage::SpaceIdentity::new(
+            fix.ctx
+                .executor
+                .stores
+                .namespace_paths(namespace)
+                .unwrap()
+                .uuid(),
+            space,
+            uuid::Uuid::from_bytes([0xA3; 16]),
+        )
+        .unwrap();
+        let authority = brain_ops::handlers::txn::TxnAuthority::new(
+            identity,
+            namespace,
+            space,
+            "scoped-lens".into(),
+            None,
+            brain_core::TrustTier::Asserted,
+            [0; 16],
+        )
+        .unwrap();
+        let txn_id = [0xA5; 16];
+        fix.ctx
+            .txn_store
+            .begin_scoped(txn_id, 60, authority.clone())
+            .unwrap();
+        let scoped_ctx = fix.ctx.clone().with_transaction_authority(authority);
+        for (kind, request_id) in [
+            (EdgeKindWire::Caused, [0xA8; 16]),
+            (EdgeKindWire::Supports, [0xA9; 16]),
+        ] {
+            let _ = unwrap_link(
+                dispatch(
+                    RequestBody::Link(link_req(a, b, kind, 1.0, request_id, Some(txn_id))),
+                    caller.clone(),
+                    &scoped_ctx,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+
+        let plan = unwrap_plan(
+            dispatch(
+                RequestBody::Plan(plan_req(a, b, 3, Some(txn_id))),
+                caller.clone(),
+                &scoped_ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(plan.plan_status, Some(WirePlanStatus::GoalReached));
+
+        let reason = unwrap_reason(
+            dispatch(
+                RequestBody::Reason(reason_req(a, 2, Some(txn_id))),
+                caller,
+                &scoped_ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(reason
+            .inferences
+            .iter()
+            .any(|inference| inference.supporting_memories.contains(&b)));
     })
 }
 
@@ -1325,6 +1438,11 @@ fn txn_rejects_op_beyond_1000_cap() {
         let err = buffer_encode(&fix, txn, 1001).await.unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::TransactionTooLarge);
 
+        let err = dispatch_forget(&fix, forget_req(u128::MAX, [222; 16], Some(txn)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::TransactionTooLarge);
+
         // The buffer is intact at exactly 1000 — commit must succeed.
         // (Append-time rejection MUST NOT corrupt the buffer.)
         let c = commit(&fix, txn).await;
@@ -1642,5 +1760,343 @@ fn txn_idle_cutoff_is_independent_of_wall_clock() {
             .await,
             Err(OpError::TxnNotFound)
         ));
+    })
+}
+
+async fn dispatch_forget(fix: &Fixture, req: ForgetRequest) -> Result<ForgetResponse, OpError> {
+    dispatch(
+        RequestBody::Forget(req),
+        brain_ops::RequestCaller::for_tests(),
+        &fix.ctx,
+    )
+    .await
+    .map(unwrap_forget)
+}
+
+#[test]
+fn txn_noop_forget_replays_and_conflicts() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let forgotten = encode(&fix, [200; 16], "forgotten", None).await;
+        dispatch_forget(&fix, forget_req(forgotten, [201; 16], None))
+            .await
+            .unwrap();
+        let txn = [202; 16];
+        begin(&fix, txn, 60).await;
+
+        for (i, memory_id) in [forgotten, u128::MAX].into_iter().enumerate() {
+            let request_id = rid(203, i as u32);
+            let first = dispatch_forget(&fix, forget_req(memory_id, request_id, Some(txn)))
+                .await
+                .unwrap();
+            assert_eq!(first.memory_id, memory_id);
+            assert!(first.was_already_forgotten);
+            assert_eq!(first.edges_removed, 0);
+            let replay = dispatch_forget(&fix, forget_req(memory_id, request_id, Some(txn)))
+                .await
+                .unwrap();
+            assert_eq!(
+                ResponseBody::Forget(first).encode(),
+                ResponseBody::Forget(replay).encode()
+            );
+            let mut changed = forget_req(memory_id, request_id, Some(txn));
+            changed.mode = ForgetMode::Hard;
+            let err = dispatch_forget(&fix, changed).await.unwrap_err();
+            // Network dispatch maps this conflict to IdempotencyConflict.
+            assert_eq!(err.error_code(), ErrorCode::Conflict);
+        }
+
+        assert_eq!(abort(&fix, txn).await.operations_discarded, 0);
+    })
+}
+
+#[test]
+fn txn_noop_forget_shares_phase_capacity() {
+    use brain_ops::handlers::txn::MAX_TXN_OPS;
+
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let txn = [204; 16];
+        begin(&fix, txn, 60).await;
+        buffer_encode(&fix, txn, 0).await.unwrap();
+
+        for i in 1..MAX_TXN_OPS {
+            let response = dispatch_forget(&fix, forget_req(u128::MAX, rid(205, i), Some(txn)))
+                .await
+                .unwrap();
+            assert!(response.was_already_forgotten);
+        }
+        let err = dispatch_forget(
+            &fix,
+            forget_req(u128::MAX, rid(205, MAX_TXN_OPS), Some(txn)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            OpError::TransactionTooLarge {
+                ops: MAX_TXN_OPS,
+                cap: MAX_TXN_OPS
+            }
+        ));
+        assert!(
+            dispatch_forget(&fix, forget_req(u128::MAX, rid(205, 1), Some(txn)))
+                .await
+                .unwrap()
+                .was_already_forgotten
+        );
+        assert_eq!(commit(&fix, txn).await.operations_applied, 1);
+    })
+}
+
+#[test]
+fn txn_forget_counts_buffered_links_and_excludes_unlinks() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let a = encode(&fix, [206; 16], "edge source", None).await;
+        let b = encode(&fix, [207; 16], "edge target", None).await;
+        dispatch(
+            RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 1.0, [208; 16], None)),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+
+        let txn = [209; 16];
+        begin(&fix, txn, 60).await;
+        let u = unwrap_unlink(
+            dispatch(
+                RequestBody::Unlink(unlink_req(a, b, EdgeKindWire::Caused, [210; 16], Some(txn))),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(u.removed);
+        let response = dispatch_forget(&fix, forget_req(b, [211; 16], Some(txn)))
+            .await
+            .unwrap();
+        assert!(!response.was_already_forgotten);
+        assert_eq!(response.edges_removed, 0);
+        abort(&fix, txn).await;
+
+        let txn = [212; 16];
+        begin(&fix, txn, 60).await;
+        for (request_id, kind) in [
+            ([213; 16], EdgeKindWire::Caused),
+            ([214; 16], EdgeKindWire::Supports),
+            ([215; 16], EdgeKindWire::Supports),
+        ] {
+            dispatch(
+                RequestBody::Link(link_req(a, b, kind, 1.0, request_id, Some(txn))),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap();
+        }
+        let response = dispatch_forget(&fix, forget_req(b, [216; 16], Some(txn)))
+            .await
+            .unwrap();
+        assert!(!response.was_already_forgotten);
+        assert_eq!(response.edges_removed, 2);
+    })
+}
+
+#[test]
+fn txn_forget_replays_reply_with_buffered_link_count() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let source = encode(&fix, [221; 16], "edge source", None).await;
+        let target = encode(&fix, [222; 16], "edge target", None).await;
+        let txn = [223; 16];
+        begin(&fix, txn, 60).await;
+        dispatch(
+            RequestBody::Link(link_req(
+                source,
+                target,
+                EdgeKindWire::Caused,
+                1.0,
+                [224; 16],
+                Some(txn),
+            )),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+
+        let request_id = [225; 16];
+        let first = dispatch_forget(&fix, forget_req(target, request_id, Some(txn)))
+            .await
+            .unwrap();
+        assert_eq!(first.memory_id, target);
+        assert!(!first.was_already_forgotten);
+        assert_eq!(first.edges_removed, 1);
+
+        let replay = dispatch_forget(&fix, forget_req(target, request_id, Some(txn)))
+            .await
+            .unwrap();
+        assert_eq!(
+            ResponseBody::Forget(first).encode(),
+            ResponseBody::Forget(replay).encode()
+        );
+
+        let mut changed = forget_req(target, request_id, Some(txn));
+        changed.mode = ForgetMode::Hard;
+        let err = dispatch_forget(&fix, changed).await.unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::Conflict);
+        assert_eq!(abort(&fix, txn).await.operations_discarded, 2);
+    })
+}
+
+#[test]
+fn txn_forget_counts_buffered_inline_edges() {
+    use brain_ops::handlers::txn::BufferedEdgeSpec;
+
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let target = encode(&fix, [217; 16], "inline edge target", None).await;
+        let txn = [218; 16];
+        begin(&fix, txn, 60).await;
+        let source = encode(&fix, [219; 16], "inline edge source", Some(txn)).await;
+        fix.ctx
+            .txn_store
+            .with_buffer(txn, fix.ctx.caller_connection_id, |buf| {
+                buf.encodes[0].edges.push(BufferedEdgeSpec {
+                    target: target.into(),
+                    kind: brain_core::EdgeKind::Caused,
+                    weight: 1.0,
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        let response = dispatch_forget(&fix, forget_req(source, [220; 16], Some(txn)))
+            .await
+            .unwrap();
+        assert!(!response.was_already_forgotten);
+        assert_eq!(response.edges_removed, 1);
+    })
+}
+
+#[test]
+fn txn_forget_edge_count_follows_commit_phase_order() {
+    use brain_core::{EdgeKindRef, NodeRef};
+    use brain_metadata::tables::edge::{zero_disambiguator, EdgeKey, EDGES_TABLE};
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+
+    run_in_glommio(|| async {
+        for (case, kind, seed, expect_forget) in [
+            ("reverse unlink", EdgeKindWire::SimilarTo, false, Some(0)),
+            ("reverse relink", EdgeKindWire::SimilarTo, true, Some(0)),
+            (
+                "reverse relink without forget",
+                EdgeKindWire::SimilarTo,
+                true,
+                None,
+            ),
+            ("directed relink", EdgeKindWire::Caused, true, Some(0)),
+            (
+                "link without unlink",
+                EdgeKindWire::SimilarTo,
+                false,
+                Some(2),
+            ),
+            (
+                "unlink before first link",
+                EdgeKindWire::SimilarTo,
+                false,
+                Some(0),
+            ),
+        ] {
+            let fix = build_fixture();
+            let a = encode(&fix, [1; 16], "edge source", None).await;
+            let b = encode(&fix, [2; 16], "edge target", None).await;
+            let txn = [3; 16];
+            let caller = brain_ops::RequestCaller::for_tests;
+            let send = |body| dispatch(body, caller(), &fix.ctx);
+            let link =
+                |from, to, id, txn| RequestBody::Link(link_req(from, to, kind, 1.0, [id; 16], txn));
+            let unlink =
+                |from, to, id| RequestBody::Unlink(unlink_req(from, to, kind, [id; 16], Some(txn)));
+
+            if seed {
+                send(link(a, b, 4, None)).await.unwrap();
+            }
+            begin(&fix, txn, 60).await;
+            match case {
+                "reverse unlink" => {
+                    send(link(a, b, 5, Some(txn))).await.unwrap();
+                    assert!(unwrap_unlink(send(unlink(b, a, 6)).await.unwrap()).removed);
+                }
+                "link without unlink" => {
+                    send(link(a, b, 5, Some(txn))).await.unwrap();
+                }
+                _ => {
+                    assert_eq!(
+                        unwrap_unlink(send(unlink(a, b, 6)).await.unwrap()).removed,
+                        seed,
+                        "{case}"
+                    );
+                    let (from, to) = if brain_core::EdgeKind::from(kind).is_symmetric() {
+                        (b, a)
+                    } else {
+                        (a, b)
+                    };
+                    send(link(from, to, 5, Some(txn))).await.unwrap();
+                }
+            }
+
+            if let Some(count) = expect_forget {
+                let first = dispatch_forget(&fix, forget_req(a, [7; 16], Some(txn)))
+                    .await
+                    .unwrap();
+                assert!(!first.was_already_forgotten, "{case}");
+                assert_eq!(first.edges_removed, count, "{case}");
+                let retry = dispatch_forget(&fix, forget_req(a, [7; 16], Some(txn)))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    ResponseBody::Forget(first).encode(),
+                    ResponseBody::Forget(retry).encode(),
+                    "{case}"
+                );
+            }
+            commit(&fix, txn).await;
+
+            let store = brain_ops::test_support::store_of_memory(&fix.ctx, a.into());
+            let rtxn = store.read_txn().unwrap();
+            let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+            assert_eq!(
+                memories
+                    .get(brain_core::MemoryId::from(a).to_be_bytes())
+                    .unwrap()
+                    .unwrap()
+                    .value()
+                    .is_active(),
+                expect_forget.is_none(),
+                "{case}"
+            );
+            let edges = rtxn.open_table(EDGES_TABLE).unwrap();
+            for (from, to) in [(a, b), (b, a)] {
+                let key = EdgeKey {
+                    from: NodeRef::Memory(from.into()),
+                    kind: EdgeKindRef::Builtin(kind.into()),
+                    to: NodeRef::Memory(to.into()),
+                    disambiguator: zero_disambiguator(),
+                }
+                .encode();
+                // Soft Forget tombstones the memory at commit. Physical edge cleanup
+                // runs as a separate job.
+                assert_eq!(
+                    edges.get(key.as_slice()).unwrap().is_some(),
+                    expect_forget == Some(2),
+                    "{case}: {from} -> {to}"
+                );
+            }
+        }
     })
 }

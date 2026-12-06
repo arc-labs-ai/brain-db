@@ -5,20 +5,19 @@
 //! events change what survives.
 //!
 //! ```text
-//!  FORGET of the last citing memory
-//!    the mentions and relation rows move to the archive segment with the
-//!    text, so they are restorable: the row is KEPT, a read returns no
-//!    name for it, and at grace expiry the archived mentions are
-//!    range-deleted and the row is collected
+//!  FORGET of a citing memory
+//!    its citations and relation rows are archived with the text, so they
+//!    are restorable. Other citations keep the spelling live; at grace
+//!    expiry only the archived citations are removed.
 //!
 //!  ERASE of the last contributing subject
-//!    phase 1 destroys the data key, so every mention of that subject —
+//!    phase 1 destroys the data key, so every spelling and citation of that subject —
 //!    live and archived — is unrecoverable at once. There is no grace:
 //!    the row is marked ORPHANED at phase 1 and collected at phase 2
 //!
 //!  ERASE of one contributor of several
-//!    that subject's mentions and relation rows go; the entity keeps the
-//!    earliest surviving mention's name, so the displayed name may
+//!    that subject's citations and relation rows go; the entity keeps the
+//!    earliest surviving spelling's name, so the displayed name may
 //!    change, and it loses exactly the edges that subject asserted
 //!
 //!  SPACE or NAMESPACE purge
@@ -47,14 +46,15 @@ use brain_core::{EntityId, MemoryId, RelationId};
 use redb::{ReadableTable, WriteTransaction};
 
 use super::ops::{
-    entity_is_cited_inside_wtxn, entity_mentions_inside_wtxn, memory_mention_keys,
-    read_entity_inside_wtxn, remove_mention, rendered_name_from, set_mention_archived,
-    subject_mention_keys, teardown_resolver_indexes, EntityOpError, MentionResidency,
+    entity_is_cited_inside_wtxn, entity_mention_views_inside_wtxn, entity_mentions_inside_wtxn,
+    memory_mention_keys, read_entity_inside_wtxn, remove_mention, rendered_name_from,
+    set_mention_archived, subject_mention_key_page, teardown_resolver_indexes, EntityOpError,
+    MentionResidency,
 };
 use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_BY_TYPE_TABLE};
 use crate::tables::entity_mention::{
-    relations_of_subject_bounds, EntityKeys, SubjectId, SubjectKeyState, NO_NAME_TAG,
-    RELATIONS_BY_SUBJECT_TABLE,
+    citations_for_mention_bounds, relations_of_subject_bounds, EntityKeys, SubjectId,
+    SubjectKeyState, ENTITY_MENTION_CITATIONS_TABLE, NO_NAME_TAG, RELATIONS_BY_SUBJECT_TABLE,
 };
 use crate::tables::relation::{
     relation_flags, RelationMetadata, RELATIONS_BY_SESSION_TABLE, RELATION_BY_EVIDENCE_TABLE,
@@ -277,7 +277,7 @@ fn forget_subject_attribution(
 /// What a `FORGET` did to the entity graph.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForgetReport {
-    /// Mentions moved to the archive segment.
+    /// Memory citations moved to the archive segment.
     pub archived_mentions: usize,
     /// Relation rows moved with them.
     pub archived_relations: usize,
@@ -318,14 +318,8 @@ pub fn entity_forget_memory(
     let mut report = ForgetReport::default();
     let mut touched: Vec<EntityId> = Vec::new();
 
-    for (entity, at, subject) in memory_mention_keys(wtxn, scope, memory_id)? {
-        let key = (
-            entity.to_bytes(),
-            at,
-            subject.to_bytes(),
-            memory_id.to_be_bytes(),
-        );
-        if set_mention_archived(wtxn, key, true)? {
+    for (entity, key) in memory_mention_keys(wtxn, scope, memory_id)? {
+        if set_mention_archived(wtxn, scope, key, true)? {
             report.archived_mentions += 1;
         }
         if !touched.contains(&entity) {
@@ -352,12 +346,11 @@ pub fn entity_forget_memory(
 /// Outside the window there is nothing to restore, which is why the
 /// archived rows are range-deleted at expiry rather than at the forget.
 ///
-/// **The mention set is derived, not journalled.** The forward pass sets
-/// a flag and removes nothing, so the memory's mention index still names
-/// every row it archived, and that index is the record this replays. The
-/// undo journal carries only what the forward pass destroyed — evidence
-/// entries, confidence, currency — and a mention archive destroys none
-/// of them.
+/// The memory's citation index enumerates the rows it still cites. A
+/// spelling that another memory has since cited is already live and
+/// outside the original memory's index. The undo journal carries the
+/// evidence entries, confidence and currency that the forward pass
+/// removed.
 ///
 /// The restore surface refuses a hard-forgotten memory and one past
 /// grace before it submits the phase that reaches here, so this is
@@ -371,14 +364,8 @@ pub fn entity_forget_revert(
     memory_id: MemoryId,
 ) -> Result<ForgetReport, EntityOpError> {
     let mut report = ForgetReport::default();
-    for (entity, at, subject) in memory_mention_keys(wtxn, scope, memory_id)? {
-        let key = (
-            entity.to_bytes(),
-            at,
-            subject.to_bytes(),
-            memory_id.to_be_bytes(),
-        );
-        if set_mention_archived(wtxn, key, false)? {
+    for (_, key) in memory_mention_keys(wtxn, scope, memory_id)? {
+        if set_mention_archived(wtxn, scope, key, false)? {
             report.archived_mentions += 1;
         }
     }
@@ -393,7 +380,7 @@ pub fn entity_forget_revert(
 /// What a grace expiry collected.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CollectionReport {
-    /// Mentions range-deleted.
+    /// Memory citations range-deleted.
     pub deleted_mentions: usize,
     /// Relation rows removed.
     pub deleted_relations: usize,
@@ -405,7 +392,7 @@ pub struct CollectionReport {
 }
 
 /// The grace window on a `FORGET` has closed: range-delete this memory's
-/// archived mentions and relation rows, then collect every entity that is
+/// archived citations and relation rows, then collect every entity that is
 /// left with neither a readable mention nor a readable citation.
 ///
 /// # Errors
@@ -419,20 +406,14 @@ pub fn entity_forget_grace_expire(
     let mut report = CollectionReport::default();
     let mut touched: Vec<EntityId> = Vec::new();
 
-    for (entity, at, subject) in memory_mention_keys(wtxn, scope, memory_id)? {
-        let key = (
-            entity.to_bytes(),
-            at,
-            subject.to_bytes(),
-            memory_id.to_be_bytes(),
-        );
+    for (entity, key) in memory_mention_keys(wtxn, scope, memory_id)? {
         let archived = {
-            let t = wtxn.open_table(crate::tables::entity_mention::ENTITY_MENTIONS_TABLE)?;
+            let t = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
             let found = t.get(&key)?.map(|g| g.value().is_archived());
             found.unwrap_or(false)
         };
         if !archived {
-            // The mention was reverted, or was never archived by this
+            // The citation was reverted, or was never archived by this
             // forget. Nothing expires that is still live.
             continue;
         }
@@ -510,7 +491,7 @@ pub struct ErasureReport {
 /// - otherwise the entity keeps the earliest surviving mention's name,
 ///   and loses exactly the edges this subject asserted.
 ///
-/// The subject's mention rows are removed rather than left in place: the
+/// The subject's spelling and citation rows are removed rather than left in place: the
 /// payload is already unrecoverable, and the row's remaining columns
 /// state which subject held it, in which space, at which instant. The
 /// key destruction answers what the payload was; this answers the
@@ -567,19 +548,22 @@ pub fn entity_erase_subject_phase1(
         }
     }
 
-    for (entity, at, memory) in subject_mention_keys(wtxn, scope, subject)? {
-        let key = (
-            entity.to_bytes(),
-            at,
-            subject.to_bytes(),
-            memory.to_be_bytes(),
-        );
-        if remove_mention(wtxn, scope, key)? {
-            report.mentions_removed += 1;
+    let mut after = None;
+    loop {
+        let (page, next) = subject_mention_key_page(wtxn, scope, subject, after)?;
+        if page.is_empty() {
+            break;
         }
-        if !touched.contains(&entity) {
-            touched.push(entity);
+        for (entity, key, _) in page {
+            if remove_mention(wtxn, scope, key)? {
+                report.mentions_removed += 1;
+            }
+            if !touched.contains(&entity) {
+                touched.push(entity);
+            }
         }
+        let Some(cursor) = next else { break };
+        after = Some(cursor);
     }
 
     for entity in touched {
@@ -714,8 +698,8 @@ pub fn try_collect(
     Ok(Collected::Yes)
 }
 
-/// Remove an entity row, every index row that reached it, and the
-/// mentions nothing can read any more. Its id stops resolving.
+/// Remove an entity row, every index row that reached it, and the spelling
+/// citations nothing can read any more. Its id stops resolving.
 fn collect(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -724,7 +708,24 @@ fn collect(
     let scope = row.scope();
     teardown_resolver_indexes(wtxn, keys, row)?;
     for m in entity_mentions_inside_wtxn(wtxn, row.entity_id())? {
-        remove_mention(wtxn, scope, m.key())?;
+        let mut batch = Vec::with_capacity(64);
+        loop {
+            batch.clear();
+            {
+                let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+                let (lo, hi) = citations_for_mention_bounds(m.key());
+                for entry in citations.range(lo..=hi)?.take(64) {
+                    let (key, _) = entry?;
+                    batch.push(key.value());
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            for key in batch.drain(..) {
+                remove_mention(wtxn, scope, key)?;
+            }
+        }
     }
     {
         let mut t = wtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
@@ -751,6 +752,6 @@ fn has_name(
     let Some(row) = read_entity_inside_wtxn(wtxn, entity_id)? else {
         return Ok(false);
     };
-    let mentions = entity_mentions_inside_wtxn(wtxn, entity_id)?;
+    let mentions = entity_mention_views_inside_wtxn(wtxn, keys, entity_id)?;
     Ok(rendered_name_from(row.scope(), keys, &mentions, residency).is_some())
 }

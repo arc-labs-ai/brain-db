@@ -22,9 +22,10 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,11 +34,12 @@ use brain_protocol::envelope::response::{
     ErrorCategoryWire, ErrorCodeWire, ErrorResponse, ResponseBody,
 };
 use brain_protocol::error::{ErrorCategory, ErrorCode};
-use brain_protocol::{Frame, HEADER_SIZE, MAX_PAYLOAD_BYTES};
+use brain_protocol::{Frame, Header, HEADER_SIZE, MAX_PAYLOAD_BYTES};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{watch, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn, Instrument as _};
@@ -48,10 +50,11 @@ use crate::dispatch::{
     build_server_ping_frame, dispatch_frame, error_frame, run_op_dispatch, Action, CancelSubscribe,
     ConnState, IdleTimer, SubscribeStart, Tick, TxnRouteOutcome,
 };
-use crate::shard::ShardHandle;
+use crate::shard::{is_cancellable_read, ShardHandle};
 use crate::subscribe::{
-    build_cancel_stream_ack_frame, build_unsubscribe_response_frame, ShardEventHub,
-    SubscriptionRegistry,
+    build_cancel_stream_ack_frame, build_unsubscribe_response_frame,
+    empty_subscription_event_frame, ShardEventHub, SubscriptionRegistry, SubscriptionSetup,
+    SubscriptionSlot,
 };
 
 // Declared as a child module here (rather than a sibling under `network`) so the
@@ -61,6 +64,8 @@ use crate::subscribe::{
 #[path = "gate.rs"]
 pub mod gate;
 use gate::ConnectionGate;
+
+const PRE_AUTH_MAX_PAYLOAD_BYTES: u32 = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // Shutdown signal
@@ -747,10 +752,13 @@ where
     // and a slot in the shard queue) to the requests this process admits
     // across every shard; without it a client that pipelines requests without
     // reading responses grows tasks + memory without limit.
-    // `acquire`/release is the only state.
-    let op_limiter = Arc::new(Semaphore::new(
-        limits.max_concurrent_requests.max(1) as usize
-    ));
+    let request_limit = limits.max_concurrent_requests.max(1) as usize;
+    let op_limiter = Arc::new(Semaphore::new(request_limit));
+
+    let mut in_flight = HashMap::<u32, InFlightRequest>::new();
+
+    // Dropping the setup task set aborts in-flight work on connection exit.
+    let mut subscribe_setups = JoinSet::<()>::new();
 
     // The receiver loop owns the routing table. The sender stays alive for
     // the connection lifetime so the outcome receiver never sees closure.
@@ -760,6 +768,7 @@ where
     // caller needs for the disconnect-time txn sweep.
     macro_rules! exit {
         ($result:expr) => {{
+            subscriptions.close();
             return ($result, state.connection_id, state.opened_txn);
         }};
     }
@@ -770,6 +779,12 @@ where
         let next_deadline = match handshake_deadline {
             Some(d) => d,
             None => idle.next_deadline(),
+        };
+
+        let max_payload_bytes = if handshake_deadline.is_some() {
+            limits.max_payload_bytes.min(PRE_AUTH_MAX_PAYLOAD_BYTES)
+        } else {
+            limits.max_payload_bytes
         };
 
         tokio::select! {
@@ -807,7 +822,7 @@ where
             }
             // Keep a partial frame read alive while settling route outcomes.
             result = async {
-                let read_frame = read_one_frame(read, limits.max_payload_bytes, limits.read_timeout);
+                let read_frame = read_one_frame(read, max_payload_bytes, limits.read_timeout);
                 tokio::pin!(read_frame);
                 loop {
                     tokio::select! {
@@ -815,6 +830,11 @@ where
                         outcome = txn_outcome_rx.recv_async() => {
                             if let Ok(outcome) = outcome {
                                 state.txn_shards.apply_outcome(outcome);
+                            }
+                        }
+                        Some(result) = subscribe_setups.join_next(), if !subscribe_setups.is_empty() => {
+                            if let Err(error) = result {
+                                warn!(panicked = error.is_panic(), "subscription setup task failed");
                             }
                         }
                         result = &mut read_frame => break result,
@@ -860,17 +880,25 @@ where
                                 // (non-blocking) so a saturated connection gets a
                                 // clear error instead of head-of-line-blocking
                                 // unrelated control frames on the receiver loop.
-                                let permit = match op_limiter.clone().try_acquire_owned() {
+                                in_flight.retain(|_, request| !request.task.is_finished());
+                                let stream_limit = (
+                                    ErrorCode::StreamLimitExceeded,
+                                    "per-connection concurrent stream limit reached",
+                                );
+                                let admission = if in_flight.contains_key(&op.stream_id) {
+                                    Err((ErrorCode::InvalidArgument, "stream already has an in-flight request"))
+                                } else if in_flight.len() == request_limit {
+                                    Err(stream_limit)
+                                } else {
+                                    op_limiter.clone().try_acquire_owned().map_err(|_| stream_limit)
+                                };
+                                let permit = match admission {
                                     Ok(p) => p,
-                                    Err(_) => {
+                                    Err((code, message)) => {
                                         if let brain_protocol::envelope::request::RequestBody::TxnBegin(begin) = &op.req {
                                             state.txn_shards.reject_begin(&begin.txn_id);
                                         }
-                                        let frame = error_frame(
-                                            op.stream_id,
-                                            ErrorCode::StreamLimitExceeded,
-                                            "per-connection concurrent stream limit reached",
-                                        );
+                                        let frame = error_frame(op.stream_id, code, message);
                                         if frame_tx
                                             .send_async(OutgoingFrame {
                                                 bytes: frame.encode(),
@@ -916,7 +944,10 @@ where
                                     stream_id,
                                     target_shard,
                                 );
-                                tokio::spawn(
+                                let terminal_claimed = is_cancellable_read(&op.req)
+                                    .then(|| Arc::new(AtomicBool::new(false)));
+                                let task_terminal = terminal_claimed.clone();
+                                let task = tokio::spawn(
                                     async move {
                                         // Held until the task completes, then
                                         // dropped — releasing the stream slot.
@@ -929,6 +960,13 @@ where
                                         });
                                         let frames =
                                             run_op_dispatch(op, shards, txn_outcome_tx).await;
+                                        // Exactly one of the operation and CANCEL_STREAM publishes
+                                        // on this stream. A response already being sent owns its EOS.
+                                        if task_terminal
+                                            .is_some_and(|claimed| claimed.swap(true, Ordering::Relaxed))
+                                        {
+                                            return;
+                                        }
                                         if let (Some(timer), Some(last)) = (timer, frames.last()) {
                                             let status = response_status(last);
                                             timer.record(status);
@@ -948,17 +986,65 @@ where
                                     }
                                     .instrument(span),
                                 );
+                                in_flight.insert(stream_id, InFlightRequest { task, terminal_claimed });
                             }
                             Action::Subscribe(start) => {
-                                handle_subscribe_start(
-                                    start,
-                                    &subscriptions,
-                                    &frame_tx,
-                                    topology,
-                                )
-                                .await;
+                                let stream_id = start.stream_id;
+                                let admission = op_limiter.clone().try_acquire_owned()
+                                    .map_err(|_| crate::subscribe::OpError::StreamLimitExceeded)
+                                    .and_then(|permit| {
+                                        subscriptions.reserve(stream_id).map(|slot| (permit, slot))
+                                    });
+                                match admission {
+                                    Ok((permit, slot)) => {
+                                        let subscriptions = subscriptions.clone();
+                                        let tx = frame_tx.clone();
+                                        let shards = topology.shards.clone();
+                                        let mut cancel = slot.cancellation();
+                                        subscribe_setups.spawn(async move {
+                                            let reply = tokio::select! {
+                                                biased;
+                                                result = cancel.wait_for(|cancelled| *cancelled) => {
+                                                    result.ok().map(|_| empty_subscription_event_frame(stream_id))
+                                                }
+                                                result = handle_subscribe_start(
+                                                    start, slot, &subscriptions, &tx, &shards,
+                                                ) => match result {
+                                                    Ok(SubscriptionSetup::Started | SubscriptionSetup::Closed) => None,
+                                                    Ok(SubscriptionSetup::Cancelled) => {
+                                                        Some(empty_subscription_event_frame(stream_id))
+                                                    }
+                                                    Err(frame) => Some(frame),
+                                                },
+                                            };
+                                            if let Some(frame) = reply {
+                                                let _ = tx.send_async(OutgoingFrame {
+                                                    bytes: frame.encode(),
+                                                    close_after: false,
+                                                }).await;
+                                            }
+                                            drop(permit);
+                                        }.in_current_span());
+                                    }
+                                    Err(error) => {
+                                        if frame_tx.send_async(OutgoingFrame {
+                                            bytes: error.to_error_frame(stream_id).encode(),
+                                            close_after: false,
+                                        }).await.is_err() {
+                                            exit!(Ok(()));
+                                        }
+                                    }
+                                }
                             }
                             Action::CancelSubscribe(c) => {
+                                if let CancelSubscribe::CancelStream { req, .. } = &c {
+                                    let target = req.target_stream_id;
+                                    if let Some(request) = in_flight.get_mut(&target) {
+                                        if request.cancel(target, &frame_tx).await.is_err() {
+                                            exit!(Ok(()));
+                                        }
+                                    }
+                                }
                                 handle_cancel_subscribe(
                                     c,
                                     &subscriptions,
@@ -1069,10 +1155,11 @@ fn close_error_fallback_frame(code: ErrorCode, category: ErrorCategory) -> Frame
 
 async fn handle_subscribe_start(
     start: SubscribeStart,
-    subscriptions: &Arc<SubscriptionRegistry>,
+    slot: SubscriptionSlot,
+    subscriptions: &SubscriptionRegistry,
     frame_tx: &flume::Sender<OutgoingFrame>,
-    topology: &Topology,
-) {
+    shards: &[ShardHandle],
+) -> Result<SubscriptionSetup, Frame> {
     let SubscribeStart {
         stream_id,
         req,
@@ -1081,97 +1168,80 @@ async fn handle_subscribe_start(
         namespace,
     } = start;
 
-    // Resolve the `similar_to` reference vector ONCE, here at
-    // registration — a single boundary-safe round-trip to the owning
-    // shard. The per-event filter then runs entirely network-side; it
-    // never reaches back into shard state. A missing / tombstoned /
-    // out-of-space reference is rejected with `InvalidRequest` rather
-    // than silently degrading to an all-pass filter.
-    let similarity_reference = match req.filter.similar_to {
-        Some(sim) => {
-            let Some(shard) = topology.shards.get(target_shard as usize) else {
-                let frame = error_frame(
+    let similarity_reference = if let Some(sim) = req.filter.similar_to {
+        let unavailable = || {
+            error_frame(
+                stream_id,
+                ErrorCode::ShardUnavailable,
+                "subscribe: target shard unavailable while resolving the similarity reference vector",
+            )
+        };
+        let shard = shards.get(target_shard as usize).ok_or_else(unavailable)?;
+        let reference_id = brain_core::MemoryId::from(sim.reference_memory_id);
+        let vector = shard
+            .get_memory_vector(&namespace, space, reference_id)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(|| {
+                error_frame(
                     stream_id,
-                    ErrorCode::ShardUnavailable,
-                    "subscribe: target shard unavailable",
-                );
-                let _ = frame_tx
-                    .send_async(OutgoingFrame {
-                        bytes: frame.encode(),
-                        close_after: false,
-                    })
-                    .await;
-                return;
-            };
-            let reference_id = brain_core::MemoryId::from(sim.reference_memory_id);
-            match shard
-                .get_memory_vector(&namespace, space, reference_id)
-                .await
-            {
-                Ok(Some(v)) => Some(v),
-                // A shard-unreachable error is a transient infrastructure
-                // fault, not a client input error — surface it as
-                // ShardUnavailable (retriable) so a client doesn't treat
-                // its valid reference id as permanently bad. Only a
-                // resolved-to-None (Ok(None)) is a genuine bad reference.
-                Err(_) => {
-                    let frame = error_frame(
-                        stream_id,
-                        ErrorCode::ShardUnavailable,
-                        "subscribe: target shard unavailable while resolving \
-                         the similarity reference vector",
-                    );
-                    let _ = frame_tx
-                        .send_async(OutgoingFrame {
-                            bytes: frame.encode(),
-                            close_after: false,
-                        })
-                        .await;
-                    return;
-                }
-                Ok(None) => {
-                    let frame = error_frame(
-                        stream_id,
-                        ErrorCode::InvalidArgument,
-                        "subscribe: filter.similar_to.reference_memory_id does not \
-                         resolve to a live memory in this space",
-                    );
-                    let _ = frame_tx
-                        .send_async(OutgoingFrame {
-                            bytes: frame.encode(),
-                            close_after: false,
-                        })
-                        .await;
-                    return;
-                }
-            }
-        }
-        None => None,
+                    ErrorCode::InvalidArgument,
+                    "subscribe: filter.similar_to.reference_memory_id does not resolve to a live memory in this space",
+                )
+            })?;
+        Some(vector)
+    } else {
+        None
     };
 
-    match subscriptions.start(
-        stream_id,
-        target_shard,
-        &req,
-        frame_tx.clone(),
-        similarity_reference,
-    ) {
-        Ok(_) => {
-            // Subscription established. Per-sub task is running; it
-            // will start emitting SUBSCRIBE_EVENT frames as events
-            // arrive. We don't send a synchronous opener frame
-            // (the wire protocol doesn't require one); the client
-            // observes the first event when it lands.
+    subscriptions
+        .start(
+            slot,
+            target_shard,
+            &req,
+            frame_tx.clone(),
+            similarity_reference,
+        )
+        .await
+        .map_err(|error| error.to_error_frame(stream_id))
+}
+
+struct InFlightRequest {
+    task: JoinHandle<()>,
+    terminal_claimed: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for InFlightRequest {
+    fn drop(&mut self) {
+        if self.terminal_claimed.is_some() {
+            self.task.abort();
         }
-        Err(e) => {
-            let frame = e.to_error_frame(stream_id);
-            let _ = frame_tx
-                .send_async(OutgoingFrame {
-                    bytes: frame.encode(),
-                    close_after: false,
-                })
-                .await;
+    }
+}
+
+impl InFlightRequest {
+    async fn cancel(
+        &mut self,
+        stream_id: u32,
+        frame_tx: &flume::Sender<OutgoingFrame>,
+    ) -> Result<(), flume::SendError<OutgoingFrame>> {
+        let Some(terminal_claimed) = &self.terminal_claimed else {
+            return Ok(());
+        };
+        if self.task.is_finished() || terminal_claimed.swap(true, Ordering::Relaxed) {
+            return Ok(());
         }
+
+        self.task.abort();
+        // Release the stream permit and shard reply receiver before acknowledging.
+        let _ = (&mut self.task).await;
+        let frame = error_frame(stream_id, ErrorCode::Cancelled, "request cancelled");
+        frame_tx
+            .send_async(OutgoingFrame {
+                bytes: frame.encode(),
+                close_after: false,
+            })
+            .await
     }
 }
 
@@ -1282,13 +1352,15 @@ where
         Err(e) => return Err(FrameReadError::Io(e)),
     }
 
-    // Peek payload_len *without* validating yet — we want to bound the
-    // allocation before reading from the wire. `decode_with_max` re-
-    // validates the header (including magic / CRC) once the full frame
-    // bytes are present.
-    let payload_len_be = [header_buf[16], header_buf[17], header_buf[18]];
-    let payload_len =
-        u32::from_be_bytes([0, payload_len_be[0], payload_len_be[1], payload_len_be[2]]);
+    let decode_error = |e| {
+        FrameReadError::Protocol(
+            ErrorCode::BadFrame,
+            ErrorCategory::Protocol,
+            format!("frame decode: {e}"),
+        )
+    };
+    let header = Header::decode(&header_buf).map_err(decode_error)?;
+    let payload_len = header.payload_len_u32();
     if payload_len > max_payload_bytes {
         return Err(FrameReadError::Protocol(
             ErrorCode::BadFrame,
@@ -1313,13 +1385,7 @@ where
             })?;
     }
 
-    let (frame, rest) = Frame::decode_with_max(&buf, max_payload_bytes).map_err(|e| {
-        FrameReadError::Protocol(
-            ErrorCode::BadFrame,
-            ErrorCategory::Protocol,
-            format!("frame decode: {e}"),
-        )
-    })?;
+    let (frame, rest) = Frame::decode_with_max(&buf, max_payload_bytes).map_err(decode_error)?;
     debug_assert!(rest.is_empty(), "frame should consume the whole buffer");
     Ok(frame)
 }

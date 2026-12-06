@@ -34,6 +34,9 @@ use redb::{ReadableTable, ReadableTableMetadata};
 
 use super::{SpaceUseDrain, SpaceUseGate, SpaceUsePermit, SpaceUsePermitError};
 
+/// Owned metadata, optional text, and optional vector from one resident snapshot.
+pub type ResidentMemoryContent = (MemoryMetadata, Option<String>, Option<[f32; VECTOR_DIM]>);
+
 #[derive(Debug, thiserror::Error)]
 pub enum ResidentSpaceRecordsError {
     #[error("local namespace locator does not match the published generation")]
@@ -380,10 +383,7 @@ impl ResidentSpaceUse {
         &self,
         id: MemoryId,
         keys: &dyn SubjectDataKeys,
-    ) -> Result<
-        Option<(MemoryMetadata, Option<String>, Option<[f32; VECTOR_DIM]>)>,
-        ResidentSpaceRecordsError,
-    > {
+    ) -> Result<Option<ResidentMemoryContent>, ResidentSpaceRecordsError> {
         if id.namespace() != self.records.namespace {
             return Ok(None);
         }
@@ -563,8 +563,10 @@ impl ResidentSpaceUse {
             active.placement(),
         )?;
         let created = match active.request() {
-            ActiveSpaceRequest::OriginalRequest => receipt.created(),
-            ActiveSpaceRequest::ReplayedRequest | ActiveSpaceRequest::ExistingSpace => false,
+            ActiveSpaceRequest::OriginalRequest | ActiveSpaceRequest::ReplayedRequest => {
+                receipt.created()
+            }
+            ActiveSpaceRequest::ExistingSpace => false,
         };
         Ok((created, row))
     }

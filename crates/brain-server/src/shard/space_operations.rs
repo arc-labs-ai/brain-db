@@ -156,17 +156,18 @@ pub struct ContentHitQuery {
 
 impl ContentHitQuery {
     #[cfg(test)]
-    pub fn new(
-        identity: brain_storage::SpaceIdentity,
-        namespace: NamespaceId,
-        request_id: RequestId,
-        request_digest: [u8; 32],
-        content_hash: [u8; 32],
-        session_id: SessionId,
-        subject: Option<MemorySubject>,
-        tier: TrustTier,
-        has_active_schema: bool,
-    ) -> Result<Self, OpError> {
+    pub fn new(input: ContentHitQueryInput) -> Result<Self, OpError> {
+        let ContentHitQueryInput {
+            identity,
+            namespace,
+            request_id,
+            request_digest,
+            content_hash,
+            session_id,
+            subject,
+            tier,
+            has_active_schema,
+        } = input;
         if namespace.is_system() {
             return Err(OpError::InvalidRequest(
                 "ENCODE requires a user namespace".into(),
@@ -216,6 +217,19 @@ impl ContentHitQuery {
     ) -> Result<(), OpError> {
         require_encode_actor(caller, namespace, self.namespace, self.subject, self.tier)
     }
+}
+
+#[cfg(test)]
+pub struct ContentHitQueryInput {
+    pub identity: brain_storage::SpaceIdentity,
+    pub namespace: NamespaceId,
+    pub request_id: RequestId,
+    pub request_digest: [u8; 32],
+    pub content_hash: [u8; 32],
+    pub session_id: SessionId,
+    pub subject: Option<MemorySubject>,
+    pub tier: TrustTier,
+    pub has_active_schema: bool,
 }
 
 impl SpaceOperations {
@@ -273,7 +287,7 @@ impl SpaceOperations {
                     namespace,
                     caller.space_id,
                     caller.space_string.clone(),
-                    caller.mention_subject().map(Into::into),
+                    caller.mention_subject(),
                     caller.trust_tier(),
                     caller.connection_id,
                 )
@@ -300,7 +314,7 @@ impl SpaceOperations {
                     namespace,
                     caller.space_id,
                     caller.space_string.clone(),
-                    caller.mention_subject().map(Into::into),
+                    caller.mention_subject(),
                     caller.trust_tier(),
                     caller.connection_id,
                 )?;
@@ -333,7 +347,7 @@ impl SpaceOperations {
                 let authority = transaction_authority(
                     identity,
                     namespace,
-                    caller.mention_subject().map(Into::into),
+                    caller.mention_subject(),
                     caller.trust_tier(),
                     &caller,
                 )?;

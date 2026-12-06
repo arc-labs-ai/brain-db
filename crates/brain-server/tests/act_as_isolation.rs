@@ -23,14 +23,9 @@
 //!      identity), and a principal WITH the grant that names a namespace
 //!      outside its `may_act` allowlist is likewise rejected.
 //!
-//!   3. **SUBSCRIBE honors the same `act_as` contract.** Unlike every other
-//!      data-plane op, SUBSCRIBE bypasses the normal `run_op_dispatch` /
-//!      `act_as_of` path structurally (it mutates the connection-layer
-//!      `SubscriptionRegistry`, not `brain_ops`). It still runs the exact
-//!      same R1/R2 checks and routes to the effective space, so a
-//!      shared-pool caller can scope a subscription to a different space
-//!      it's permitted to `act_as` for — see the `subscribe_act_as_*` tests
-//!      below.
+//!   3. **SUBSCRIBE honors the same `act_as` contract.** A shared-pool caller
+//!      can scope a subscription to an authorized space. Both writes and
+//!      subscriptions refuse malformed space selectors before routing.
 //!
 //! A single shard (`start(1)`) collocates every identity on shard 0, so what's
 //! under test is the logical effective-identity scoping, not incidental
@@ -49,6 +44,9 @@ use brain_protocol::envelope::request::{
     EncodeRequest, RecallRequest, RequestBody, SubscribeRequest, SubscriptionFilter,
 };
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
+use brain_protocol::ops::memory::{
+    MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
+};
 use brain_protocol::{ActAs, EventType, Frame, TxnBeginRequest, TxnCommitRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -570,6 +568,105 @@ async fn act_as_outside_allowlist_is_denied() {
 // SUBSCRIBE act_as (item 7a)
 // ---------------------------------------------------------------------------
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn malformed_act_as_space_refuses_write_and_subscribe() {
+    use brain_metadata::api_keys::bits;
+
+    let server = start(1).await;
+    let namespace = "tenant_a";
+    let token = server.mint_with_may_act(
+        "svc",
+        *uuid::Uuid::now_v7().as_bytes(),
+        bits::ACT_AS | bits::STANDARD_SPACE,
+        vec![namespace.to_owned()],
+    );
+    let mut svc = TcpStream::connect(server.data_plane_addr).await.unwrap();
+    handshake_as(&mut svc, &token).await;
+
+    for (space, stream_id) in [("é".repeat(128) + "x", 1), ("line\nbreak".to_owned(), 5)] {
+        let space_id = *brain_core::SpaceId::derive_from_string(namespace, &space)
+            .0
+            .as_bytes();
+        let encode = EncodeRequest {
+            text: "malformed delegation must leave no memory".into(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: Some(act_as(namespace, &space)),
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: false,
+        };
+        let subscribe = SubscribeRequest {
+            filter: SubscriptionFilter {
+                session_filter: None,
+                kinds: None,
+                similar_to: None,
+                spaces: Some(vec![space_id]),
+                memory_ids: None,
+            },
+            include_history: false,
+            from_lsn: None,
+            max_inflight: 100,
+            act_as: Some(act_as(namespace, &space)),
+        };
+        for (id, request) in [
+            (stream_id, RequestBody::Encode(encode)),
+            (stream_id + 2, RequestBody::Subscribe(subscribe)),
+        ] {
+            let (opcode, body) =
+                tokio::time::timeout(Duration::from_secs(2), round_trip(&mut svc, id, request))
+                    .await
+                    .expect("malformed selector must receive an error frame");
+            expect_error(
+                opcode,
+                &body,
+                ErrorCodeWire::InvalidArgument,
+                "act_as.space",
+            );
+            let ResponseBody::Error(error) = body else {
+                unreachable!();
+            };
+            assert!(error.message.contains("act_as.space"));
+            assert!(!error.message.contains(&space));
+        }
+
+        let direct_token = server.mint(namespace, space_id, bits::STANDARD_SPACE);
+        let mut direct = TcpStream::connect(server.data_plane_addr).await.unwrap();
+        handshake_as(&mut direct, &direct_token).await;
+        let list = MemoryListRequest {
+            sort: MemoryListSortWire::Created,
+            dir: MemoryListDirWire::Asc,
+            limit: 10,
+            cursor: Vec::new(),
+            kinds: Vec::new(),
+            include_tombstoned: true,
+            time_axis: MemoryListTimeAxisWire::Created,
+            from_unix_nanos: 0,
+            to_unix_nanos: 0,
+            salience_min: 0.0,
+            salience_max: 1.0,
+            text_contains: String::new(),
+            act_as: None,
+        };
+        let (_, body) = round_trip(&mut direct, 1, RequestBody::MemoryList(list)).await;
+        let ResponseBody::MemoryList(page) = body else {
+            panic!("expected memory list, got {body:?}");
+        };
+        assert!(page.is_final && page.items.is_empty());
+
+        encode_as(&mut direct, 3, "event for rejected subscription", None).await;
+        assert!(
+            read_frame_within(&mut svc, Duration::from_millis(250))
+                .await
+                .is_none(),
+            "rejected subscription received a frame"
+        );
+    }
+
+    server.stop().await;
+}
+
 /// Positive: a service-principal connection issues SUBSCRIBE with `act_as`
 /// targeting a DIFFERENT space it's permitted to `may_act` for, and receives
 /// that space's events — not its own raw connection identity's. Two
@@ -584,7 +681,7 @@ async fn subscribe_act_as_receives_target_spaces_events() {
     // The wire selector is a string; the subscribe `spaces` filter is checked
     // against the 16-byte EFFECTIVE space, which the server derives from the
     // selector via UUIDv5 — so the filter must name that derived id.
-    let target_str = "tenant_sub_space";
+    let target_str = &"a".repeat(256);
     let target_space = *brain_core::SpaceId::derive_from_string("tenant_sub", target_str)
         .0
         .as_bytes();

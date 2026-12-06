@@ -14,13 +14,23 @@
 //! wtxn. Recovery runs the identical sequence, so replay converges on the
 //! same state the live write produced.
 
-use brain_metadata::extractor::ops::extractor_drop_declared;
-use brain_metadata::relation::types::{relation_type_drop_one, relation_type_drop_schema_declared};
-use brain_metadata::schema::apply::resolve_redeclarations;
-use brain_metadata::schema::predicate::{predicate_drop_one, predicate_drop_schema_declared};
-use brain_metadata::schema::store::{declared_context_wtxn, schema_upload_with_mode, SourceMode};
+use brain_metadata::entity::types::EntityTypeOpError;
+use brain_metadata::extractor::ops::{extractor_drop_declared, ExtractorOpError};
+use brain_metadata::relation::types::{
+    relation_type_drop_one, relation_type_drop_schema_declared, RelationTypeOpError,
+};
+use brain_metadata::schema::apply::{resolve_redeclarations, SchemaApplyError};
+use brain_metadata::schema::hierarchy::HierarchyError;
+use brain_metadata::schema::kind::KindOpError;
+use brain_metadata::schema::predicate::{
+    predicate_drop_one, predicate_drop_schema_declared, PredicateOpError,
+};
+use brain_metadata::schema::store::{
+    declared_context_wtxn, schema_upload_with_mode, SchemaStoreError, SourceMode,
+};
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use brain_metadata::DeclScope;
+use brain_planner::executor::writer::WriteRefusal;
 use brain_protocol::schema::{parse_schema, validate_with, ValidatedSchema};
 use brain_protocol::schema_drop_target;
 use redb::WriteTransaction;
@@ -74,28 +84,8 @@ pub fn apply_upsert_schema(
             ))
         })?
     };
-    // Both phases re-validate, against different contexts, and neither is the
-    // empty one.
-    //
-    // A plain UPLOAD is additive: it may reference types the active schema
-    // already declares, so it validates against the same merge target the
-    // handler used — otherwise WAL replay would reject a document the server
-    // accepted.
-    //
-    // A destructive phase (REPLACE / DROP) carries the namespace's whole new
-    // schema and overwrites the stored source, so it must NOT see the active
-    // schema: resolving against the document being replaced would hide a
-    // reference the new document leaves dangling, which is the one thing this
-    // check exists to catch.
-    //
-    // It must still see the system schema. That was the bug: `Person`,
-    // `Organization`, `Place` and the rest are declared once in the `brain`
-    // namespace and referenced by every tenant document without being
-    // re-declared, so validating "standalone" reported all of them as
-    // undeclared. Every SCHEMA_DROP and every SCHEMA_REPLACE whose document
-    // named a system entity type failed here as an `Invariant` — surfacing to
-    // the caller as a 502 with the detail withheld, after the handler had
-    // already accepted the request.
+    // Uploads can refer to declarations in the active schema. Replacements
+    // and drops validate against the system schema and their own declarations.
     let destructive = *replace_all || !drops.is_empty();
     let mode = if destructive {
         SourceMode::Replace
@@ -108,9 +98,13 @@ pub fn apply_upsert_schema(
         DeclScope::space(parsed.namespace.as_str(), *space)
     };
     let ctx = declared_context_wtxn(wtxn, context_scope)
-        .map_err(|e| ApplyError::Metadata(format!("declared context: {e}")))?;
+        .map_err(|e| schema_store_err("declared context", e))?;
     let validated = validate_with(&parsed, &ctx).map_err(|errs| {
-        ApplyError::Invariant(format!("UpsertSchema re-validate failed: {errs:?}"))
+        ApplyError::SchemaAdmission(
+            errs.into_iter()
+                .next()
+                .map_or_else(|| "schema validation failed".into(), |e| e.message),
+        )
     })?;
 
     let namespace = validated.as_schema().namespace.clone();
@@ -139,7 +133,7 @@ pub fn apply_upsert_schema(
     // field. Reading the scope from anything but the phase would let replay
     // reach a different answer than the apply it has to reproduce.
     let version = schema_upload_with_mode(wtxn, &validated, *space, *created_at_unix_nanos, mode)
-        .map_err(|e| ApplyError::Metadata(format!("schema_upload: {e}")))?;
+        .map_err(|e| schema_store_err("schema_upload", e))?;
 
     Ok(PhaseAck::UpsertedSchema {
         namespace,
@@ -150,17 +144,12 @@ pub fn apply_upsert_schema(
 
 /// Apply the destructive schema delta carried on an `UpsertSchema` phase.
 ///
-/// `replace_all` (SCHEMA_REPLACE) drops the declared predicate / relation type
-/// vocabulary the new document does not re-state unchanged, plus every
-/// extractor; `drops` (SCHEMA_DROP) removes specific
-/// declared targets. Both run before the additive `schema_upload`, so a plain
-/// UPLOAD (empty delta) is a no-op here. Shared by the live apply path and WAL
-/// recovery so the two never diverge. The decision to refuse a destructive
-/// delta is not made here: this function is shared by live apply and WAL
-/// recovery, and a replay that refused would wedge recovery on a write that
-/// was already acknowledged. The in-use gate therefore lives in the
-/// `SCHEMA_REPLACE` / `SCHEMA_DROP` handlers, where a caller can still be told
-/// no.
+/// REPLACE drops declared predicates and relation types that the new document
+/// does not restate unchanged, plus every declared extractor in the scope.
+/// DROP removes each named target and returns `NotFound` with the target kind
+/// (`predicate` or `relation_type`) if the scope does not declare it.
+/// Both run before the additive upload. The `SCHEMA_REPLACE` and `SCHEMA_DROP`
+/// handlers enforce the in-use gate.
 fn apply_schema_delta(
     wtxn: &WriteTransaction,
     scope: DeclScope<'_>,
@@ -172,31 +161,33 @@ fn apply_schema_delta(
     let mut dropped = 0usize;
     if replace_all {
         let redeclared = resolve_redeclarations(wtxn, validated, scope.space_id(), now_unix_nanos)
-            .map_err(|e| ApplyError::Metadata(format!("resolve redeclarations: {e}")))?;
+            .map_err(|e| schema_apply_err("resolve redeclarations", e))?;
         dropped += predicate_drop_schema_declared(wtxn, scope, &redeclared.predicates)
-            .map_err(|e| ApplyError::Metadata(format!("predicate drop-all: {e}")))?;
+            .map_err(|e| predicate_err("predicate drop-all", e))?;
         dropped += relation_type_drop_schema_declared(wtxn, scope, &redeclared.relation_types)
-            .map_err(|e| ApplyError::Metadata(format!("relation_type drop-all: {e}")))?;
+            .map_err(|e| relation_type_err("relation_type drop-all", e))?;
         dropped += extractor_drop_declared(wtxn, scope)
-            .map_err(|e| ApplyError::Metadata(format!("extractor drop-all: {e}")))?;
+            .map_err(|e| extractor_err("extractor drop-all", e))?;
     }
     for (kind, name) in drops {
         match *kind {
             schema_drop_target::PREDICATE => {
-                if predicate_drop_one(wtxn, scope, name)
-                    .map_err(|e| ApplyError::Metadata(format!("predicate drop {name:?}: {e}")))?
-                    .is_some()
-                {
-                    dropped += 1;
-                }
+                predicate_drop_one(wtxn, scope, name)
+                    .map_err(|e| predicate_err("predicate drop", e))?
+                    .ok_or_else(|| ApplyError::NotFound {
+                        what: "predicate",
+                        detail: name.clone(),
+                    })?;
+                dropped += 1;
             }
             schema_drop_target::RELATION_TYPE => {
-                if relation_type_drop_one(wtxn, scope, name)
-                    .map_err(|e| ApplyError::Metadata(format!("relation_type drop {name:?}: {e}")))?
-                    .is_some()
-                {
-                    dropped += 1;
-                }
+                relation_type_drop_one(wtxn, scope, name)
+                    .map_err(|e| relation_type_err("relation_type drop", e))?
+                    .ok_or_else(|| ApplyError::NotFound {
+                        what: "relation_type",
+                        detail: name.clone(),
+                    })?;
+                dropped += 1;
             }
             other => {
                 return Err(ApplyError::Invariant(format!(
@@ -208,6 +199,90 @@ fn apply_schema_delta(
     Ok(dropped)
 }
 
+fn schema_store_err(ctx: &str, error: SchemaStoreError) -> ApplyError {
+    match error {
+        SchemaStoreError::Apply(error) => schema_apply_err(ctx, error),
+        SchemaStoreError::Predicate(error) => predicate_err(ctx, error),
+        SchemaStoreError::Storage(_)
+        | SchemaStoreError::Table(_)
+        | SchemaStoreError::Transaction(_)
+        | SchemaStoreError::VersionOverflow { .. }
+        | SchemaStoreError::Encode(_) => ApplyError::Metadata(format!("{ctx}: {error}")),
+    }
+}
+
+fn schema_apply_err(ctx: &str, error: SchemaApplyError) -> ApplyError {
+    match error {
+        SchemaApplyError::Predicate(error) => predicate_err(ctx, error),
+        SchemaApplyError::RelationType(error) => relation_type_err(ctx, error),
+        SchemaApplyError::Extractor(error) => extractor_err(ctx, error),
+        SchemaApplyError::EntityType(EntityTypeOpError::AlreadyExists { .. })
+        | SchemaApplyError::Kind(KindOpError::Conflict(_) | KindOpError::Capacity) => {
+            ApplyError::Refused(WriteRefusal::StateConflict(error.to_string()))
+        }
+        SchemaApplyError::Hierarchy(
+            HierarchyError::NotFound(_)
+            | HierarchyError::TierTooLow { .. }
+            | HierarchyError::AlreadyCyclic { .. }
+            | HierarchyError::WouldCloseCycle { .. }
+            | HierarchyError::SearchTooLarge(_),
+        ) => ApplyError::InvalidRequest(error.to_string()),
+        SchemaApplyError::Storage(_)
+        | SchemaApplyError::Table(_)
+        | SchemaApplyError::ExtractorEncode(_)
+        | SchemaApplyError::EntityType(
+            EntityTypeOpError::Storage(_) | EntityTypeOpError::Table(_),
+        )
+        | SchemaApplyError::Kind(
+            KindOpError::Storage(_) | KindOpError::Table(_) | KindOpError::Commit(_),
+        )
+        | SchemaApplyError::Hierarchy(
+            HierarchyError::Storage(_) | HierarchyError::Table(_) | HierarchyError::KeyDecode(_),
+        ) => ApplyError::Metadata(format!("{ctx}: {error}")),
+    }
+}
+
+fn predicate_err(ctx: &str, error: PredicateOpError) -> ApplyError {
+    match error {
+        PredicateOpError::InvalidIdentifier { .. } => ApplyError::InvalidRequest(error.to_string()),
+        PredicateOpError::AlreadyExists { .. } => {
+            ApplyError::Refused(WriteRefusal::StateConflict(error.to_string()))
+        }
+        PredicateOpError::Storage(_)
+        | PredicateOpError::Table(_)
+        | PredicateOpError::Dependency(_)
+        | PredicateOpError::NotFound(_) => ApplyError::Metadata(format!("{ctx}: {error}")),
+    }
+}
+
+fn relation_type_err(ctx: &str, error: RelationTypeOpError) -> ApplyError {
+    match error {
+        RelationTypeOpError::InvalidIdentifier { .. } => {
+            ApplyError::InvalidRequest(error.to_string())
+        }
+        RelationTypeOpError::AlreadyExists { .. } => {
+            ApplyError::Refused(WriteRefusal::StateConflict(error.to_string()))
+        }
+        RelationTypeOpError::Storage(_) | RelationTypeOpError::Table(_) => {
+            ApplyError::Metadata(format!("{ctx}: {error}"))
+        }
+    }
+}
+
+fn extractor_err(ctx: &str, error: ExtractorOpError) -> ApplyError {
+    match error {
+        ExtractorOpError::InvalidIdentifier { .. } | ExtractorOpError::NotSystemNamespace(_) => {
+            ApplyError::InvalidRequest(error.to_string())
+        }
+        ExtractorOpError::AlreadyExists { .. } => {
+            ApplyError::Refused(WriteRefusal::StateConflict(error.to_string()))
+        }
+        ExtractorOpError::Storage(_)
+        | ExtractorOpError::Table(_)
+        | ExtractorOpError::NotFound { .. } => ApplyError::Metadata(format!("{ctx}: {error}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,7 +291,7 @@ mod tests {
     use brain_metadata::MetadataDb;
     use tempfile::TempDir;
 
-    use crate::write::{Phase, Write, WriteId};
+    use crate::write::WriteId;
 
     /// The declared type is `Widget` and deliberately NOT one of the system
     /// schema's built-ins (`Person`, `Organization`, `Project`, `Event`,
@@ -281,6 +356,154 @@ define entity_type Widget {
         let wtxn = db.write_txn().unwrap();
         apply_upsert_schema(&wtxn, phase, &write).unwrap();
         wtxn.commit().unwrap();
+    }
+
+    fn dispatch_phase(
+        db: &MetadataDb,
+        wtxn: &WriteTransaction,
+        phase: &Phase,
+    ) -> Result<PhaseAck, ApplyError> {
+        let write = Write::single(
+            WriteId::new(),
+            brain_core::SpaceId::default(),
+            phase.clone(),
+        );
+        crate::apply::dispatch(wtxn, db, phase, &write)
+    }
+
+    #[test]
+    fn conflicting_extractor_upload_refuses_and_rolls_back() {
+        use brain_metadata::schema::store::schema_active;
+
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let source = r#"
+namespace acme
+define entity_type Widget {
+}
+define extractor widget_mentions {
+    kind: pattern
+    target: entity Widget
+    patterns [/widget/]
+}
+"#;
+        apply_phase(&db, &upload_phase(SPACE_BASE, source, false));
+
+        let changed = source.replace("/widget/", "/gadget/");
+        let phase = upload_phase(SPACE_BASE, &changed, false);
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            dispatch_phase(&db, &wtxn, &phase),
+            Err(ApplyError::Refused(WriteRefusal::StateConflict(detail)))
+                if detail.contains("widget_mentions")
+        ));
+        wtxn.abort().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn conflicting_kind_upload_refuses_and_rolls_back() {
+        use brain_metadata::schema::store::schema_active;
+
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let source = r#"
+namespace acme
+define kind investment {
+    cardinality: set
+    temporal: event
+    object: [entity, quantity]
+    polarity: false
+}
+"#;
+        let wtxn = db.write_txn().unwrap();
+        dispatch_phase(&db, &wtxn, &upload_phase(SPACE_BASE, source, false)).unwrap();
+        wtxn.commit().unwrap();
+
+        let changed = source.replace("polarity: false", "polarity: true");
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            dispatch_phase(&db, &wtxn, &upload_phase(SPACE_BASE, &changed, false)),
+            Err(ApplyError::Refused(WriteRefusal::StateConflict(detail)))
+                if detail.contains("investment")
+        ));
+        wtxn.abort().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn drop_refuses_missing_and_invalid_targets() {
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let blob = serde_json::to_vec(&parse_schema(SOURCE).unwrap()).unwrap();
+        for (kind, expected) in [
+            (schema_drop_target::PREDICATE, "predicate"),
+            (schema_drop_target::RELATION_TYPE, "relation_type"),
+        ] {
+            let mut phase = upload_phase(SPACE_BASE, SOURCE, false);
+            let Phase::UpsertSchema {
+                blob: phase_blob,
+                drops,
+                ..
+            } = &mut phase
+            else {
+                unreachable!("upload_phase constructs UpsertSchema");
+            };
+            phase_blob.clone_from(&blob);
+            drops.push((kind, "missing".into()));
+            let wtxn = db.write_txn().unwrap();
+            assert!(matches!(
+                dispatch_phase(&db, &wtxn, &phase),
+                Err(ApplyError::NotFound { what, detail })
+                    if what == expected && detail == "missing"
+            ));
+            let Phase::UpsertSchema { drops, .. } = &mut phase else {
+                unreachable!("upload_phase constructs UpsertSchema");
+            };
+            drops[0].1.clear();
+            assert!(matches!(
+                dispatch_phase(&db, &wtxn, &phase),
+                Err(ApplyError::InvalidRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn revalidation_reports_the_first_admission_error() {
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let source = "namespace brain";
+        let schema = parse_schema(source).unwrap();
+        let expected = validate_with(&schema, &Default::default()).err().unwrap();
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            dispatch_phase(&db, &wtxn, &upload_phase(SPACE_BASE, source, false)),
+            Err(ApplyError::SchemaAdmission(detail)) if detail == expected[0].message
+        ));
+    }
+
+    #[test]
+    fn declared_context_table_fault_remains_metadata_error() {
+        use brain_metadata::tables::schema_version::SCHEMA_ACTIVE_VERSIONS_TABLE;
+
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let wtxn = db.write_txn().unwrap();
+        let _active_table = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE).unwrap();
+        assert!(matches!(
+            dispatch_phase(&db, &wtxn, &upload_phase(SPACE_BASE, SOURCE, false)),
+            Err(ApplyError::Metadata(detail)) if detail.starts_with("declared context: ")
+        ));
     }
 
     /// The id `acme:<name>` resolves to for a reader at the namespace base,

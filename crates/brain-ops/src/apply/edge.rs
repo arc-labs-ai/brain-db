@@ -6,12 +6,15 @@
 //! symmetric kinds. Typed-relation disambiguation rides on the
 //! `disambiguator` field of the phase.
 
-use brain_core::{MemoryId, NodeRef};
-use brain_metadata::tables::edge::{self, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
+use brain_core::edges::edge::EdgeWeight;
+use brain_core::{EdgeKindRef, MemoryId, NodeRef};
+use brain_metadata::tables::edge::{self, EdgeData, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use redb::{ReadableTable, WriteTransaction};
+use brain_metadata::RowScope;
+use redb::{ReadableTable, StorageError, WriteTransaction};
 
-use super::ApplyError;
+use super::{ApplyError, RedbFault};
+use crate::error::OpError;
 use crate::write::{Phase, PhaseAck, Write};
 
 /// Apply [`Phase::Link`].
@@ -33,26 +36,24 @@ pub fn apply_link(
     else {
         return Err(ApplyError::PhaseMisShape("expected Link"));
     };
+    let weight = match kind {
+        EdgeKindRef::Builtin(kind) => EdgeWeight::new(*weight, *kind)
+            .map_err(|err| ApplyError::InvalidRequest(format!("LINK {err}")))?
+            .get(),
+        EdgeKindRef::Mentions | EdgeKindRef::Typed(_) => *weight,
+    };
 
-    // Tenant wall (authoritative, inside the write txn). Memory endpoints are
-    // enumerable packed u128s, so without this guard a caller could forge
-    // cross-tenant edges (or probe foreign-id existence) by id. Every memory
-    // endpoint must be owned by the write's own `(namespace, space)`; one
-    // endpoint owned by anyone else reads as absent, so the edge is silently
-    // not created — the same NotFound-shaped leniency LINK already applies to
-    // a missing endpoint, with no foreign-exists vs absent distinction.
-    // Entity / Statement endpoints are produced only by scoped extractor /
-    // typed-graph writes, so only Memory endpoints need the by-id wall here.
-    let caller = brain_metadata::RowScope::new(write.namespace, write.space_id);
+    // A memory endpoint that is absent, foreign or forgotten leaves the graph unchanged.
+    let caller = RowScope::new(write.namespace, write.space_id);
     for endpoint in [from, to] {
         if let NodeRef::Memory(mem_id) = endpoint {
-            if !memory_owned_by(wtxn, *mem_id, caller)? {
+            if !live_owned_memory(wtxn, *mem_id, caller)? {
                 return Ok(PhaseAck::Linked);
             }
         }
     }
 
-    let data = EdgeData::new(*weight, *origin, *derived_by, *created_at_unix_nanos);
+    let data = EdgeData::new(weight, *origin, *derived_by, *created_at_unix_nanos);
 
     let mut edges_t = wtxn
         .open_table(EDGES_TABLE)
@@ -87,7 +88,7 @@ pub fn apply_link(
         *disambiguator,
         &data,
     )
-    .map_err(|e| ApplyError::Metadata(format!("link: {e:?}")))?;
+    .map_err(|e| edge_op_err("link", e))?;
 
     // Drop the table borrows before bump_edge_count opens MEMORIES.
     drop(edges_t);
@@ -121,17 +122,11 @@ pub fn apply_unlink(
         return Err(ApplyError::PhaseMisShape("expected Unlink"));
     };
 
-    // Tenant wall (authoritative, inside the write txn), the mirror of LINK's.
-    // An edge key is built from enumerable memory ids, so without this guard a
-    // caller could tear edges out of another tenant's graph by id. A write
-    // removes an edge only when the write's own `(namespace, space)` owns
-    // every memory endpoint; one endpoint owned by anyone else leaves the edge
-    // standing and the ack is the one an absent edge gets, so a foreign caller
-    // learns nothing about what exists.
-    let caller = brain_metadata::RowScope::new(write.namespace, write.space_id);
+    // A memory endpoint that is absent, foreign or forgotten leaves the graph unchanged.
+    let caller = RowScope::new(write.namespace, write.space_id);
     for endpoint in [from, to] {
         if let NodeRef::Memory(mem_id) = endpoint {
-            if !memory_owned_by(wtxn, *mem_id, caller)? {
+            if !live_owned_memory(wtxn, *mem_id, caller)? {
                 return Ok(PhaseAck::Unlinked);
             }
         }
@@ -153,7 +148,7 @@ pub fn apply_unlink(
             *to,
             *disambiguator,
         )
-        .map_err(|e| ApplyError::Metadata(format!("unlink: {e:?}")))?
+        .map_err(|e| edge_op_err("unlink", e))?
         // Drop borrows on scope exit so bump_edge_count can open MEMORIES.
     };
 
@@ -168,26 +163,71 @@ pub fn apply_unlink(
     Ok(PhaseAck::Unlinked)
 }
 
-/// `true` when `memory_id` exists and `caller` owns its row — the row's
-/// namespace and its space both match. A missing row and a row owned by
-/// another tenant both return `false`, and the LINK and UNLINK guards treat
-/// them identically: no edge written, no edge removed, no existence oracle.
-fn memory_owned_by(
+/// Undecodable edge keys are `Invariant`. redb faults retain their retry
+/// classification as `Storage`.
+fn edge_op_err(ctx: &str, e: EdgeOpError) -> ApplyError {
+    let detail = format!("{ctx}: {e}");
+    match e {
+        EdgeOpError::Storage(e) => ApplyError::Storage {
+            fault: e.storage_fault(),
+            detail,
+        },
+        EdgeOpError::Table(e) => ApplyError::Storage {
+            fault: e.storage_fault(),
+            detail,
+        },
+        EdgeOpError::KeyDecode(_) => ApplyError::Invariant(detail),
+    }
+}
+
+pub enum EndpointRefusal {
+    NotFound,
+    Forgotten,
+}
+
+impl EndpointRefusal {
+    pub fn into_op_error(self, role: &str, id: MemoryId) -> OpError {
+        let id = id.raw();
+        match self {
+            Self::NotFound => OpError::NotFound {
+                what: "memory",
+                detail: format!("LINK {role} memory {id} not found"),
+            },
+            Self::Forgotten => {
+                OpError::InvalidRequest(format!("LINK {role} memory {id}: endpoint is forgotten"))
+            }
+        }
+    }
+}
+
+/// A foreign endpoint is indistinguishable from a missing endpoint.
+pub fn require_live_owned_endpoint(
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    caller: RowScope,
+    id: MemoryId,
+) -> Result<Result<(), EndpointRefusal>, StorageError> {
+    let endpoint = edge::require_live_owned_endpoint(memories, caller, id)?;
+    Ok(endpoint.map_err(|refusal| match refusal {
+        edge::EndpointRefusal::NotFound | edge::EndpointRefusal::Foreign => {
+            EndpointRefusal::NotFound
+        }
+        edge::EndpointRefusal::Forgotten => EndpointRefusal::Forgotten,
+    }))
+}
+
+fn live_owned_memory(
     wtxn: &WriteTransaction,
     memory_id: MemoryId,
-    caller: brain_metadata::RowScope,
+    caller: RowScope,
 ) -> Result<bool, ApplyError> {
-    let t = wtxn
+    let memories = wtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-    let Some(g) = t
-        .get(memory_id.to_be_bytes())
-        .map_err(|e| ApplyError::storage("MEMORIES get", &e))?
-    else {
-        return Ok(false);
-    };
-    let row = g.value();
-    Ok(caller.owns(row.namespace_id, row.space_id_bytes))
+    Ok(
+        edge::require_live_owned_endpoint(&memories, caller, memory_id)
+            .map_err(|e| ApplyError::storage("MEMORIES get", &e))?
+            .is_ok(),
+    )
 }
 
 /// Adjust `edges_out_count` (`out=true`) or `edges_in_count` on
@@ -245,9 +285,25 @@ mod tests {
     use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef};
     use brain_metadata::tables::edge::zero_disambiguator;
     use brain_metadata::MetadataDb;
+    use redb::ReadableTableMetadata;
     use tempfile::TempDir;
 
     use crate::write::{Phase, Write, WriteId};
+
+    #[test]
+    fn edge_storage_error_preserves_fault_classification() {
+        let error = edge_op_err(
+            "link",
+            EdgeOpError::Storage(redb::StorageError::DatabaseClosed),
+        );
+        assert!(matches!(
+            error,
+            ApplyError::Storage {
+                fault: crate::apply::StorageFault::Transient,
+                ..
+            }
+        ));
+    }
 
     fn open_db() -> (TempDir, MetadataDb) {
         let dir = TempDir::new().unwrap();
@@ -256,7 +312,7 @@ mod tests {
     }
 
     /// Insert an ACTIVE memory row owned by `(namespace, space)` so the LINK
-    /// and UNLINK apply tenant-wall (`memory_owned_by`) admits it as an
+    /// and UNLINK scope check admits it as an
     /// endpoint for a write in that same scope.
     fn seed_memory_in(
         db: &MetadataDb,
@@ -293,6 +349,27 @@ mod tests {
         seed_memory_in(db, id, brain_core::NamespaceId::SYSTEM, space);
     }
 
+    fn tombstone_memory(db: &MetadataDb, id: MemoryId) {
+        let wtxn = db.write_txn().unwrap();
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        let mut row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+        row.flags &= !brain_metadata::tables::memory::flags::ACTIVE;
+        row.tombstoned_at_unix_nanos = Some(1);
+        memories.insert(id.to_be_bytes(), row).unwrap();
+        drop(memories);
+        wtxn.commit().unwrap();
+    }
+
+    fn edge_index_counts(db: &MetadataDb) -> (usize, usize) {
+        let rtxn = db.read_txn().unwrap();
+        let forward = rtxn.open_table(EDGES_TABLE).unwrap();
+        let reverse = rtxn.open_table(EDGES_REVERSE_TABLE).unwrap();
+        (
+            forward.iter().unwrap().count(),
+            reverse.iter().unwrap().count(),
+        )
+    }
+
     fn empty_write() -> Write {
         Write::single(
             WriteId::new(),
@@ -308,6 +385,44 @@ mod tests {
                 created_at_unix_nanos: 0,
             },
         )
+    }
+
+    #[test]
+    fn link_rejects_invalid_weight_before_writing() {
+        let (_dir, db) = open_db();
+        let write = empty_write();
+        let source = MemoryId::pack(0, 1, 0);
+        let target = MemoryId::pack(0, 2, 0);
+        seed_memory(&db, source, write.space_id);
+        seed_memory(&db, target, write.space_id);
+
+        let phase = Phase::Link {
+            from: NodeRef::Memory(source),
+            to: NodeRef::Memory(target),
+            kind: EdgeKindRef::Builtin(EdgeKind::SimilarTo),
+            weight: -0.5,
+            origin: 0,
+            derived_by: 0,
+            disambiguator: zero_disambiguator(),
+            created_at_unix_nanos: 0,
+        };
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            apply_link(&wtxn, &phase, &write),
+            Err(ApplyError::InvalidRequest(_))
+        ));
+        assert!(wtxn.open_table(EDGES_TABLE).unwrap().is_empty().unwrap());
+        assert!(wtxn
+            .open_table(EDGES_REVERSE_TABLE)
+            .unwrap()
+            .is_empty()
+            .unwrap());
+        let memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        for id in [source, target] {
+            let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+            assert_eq!(row.edges_out_count, 0);
+            assert_eq!(row.edges_in_count, 0);
+        }
     }
 
     #[test]
@@ -852,5 +967,53 @@ mod tests {
             !edge_present(&db, b1, a1),
             "LINK with one foreign endpoint must not create an edge"
         );
+    }
+
+    #[test]
+    fn link_apply_refuses_tombstoned_endpoint_without_writing_indexes() {
+        let (_dir, db) = open_db();
+        let source = MemoryId::pack(0, 1, 0);
+        let target = MemoryId::pack(0, 2, 0);
+        let write = empty_write();
+        seed_memory(&db, source, write.space_id);
+        seed_memory(&db, target, write.space_id);
+        tombstone_memory(&db, target);
+
+        let wtxn = db.write_txn().unwrap();
+        let ack = apply_link(&wtxn, &link_of(source, target, EdgeKind::Caused), &write).unwrap();
+        assert!(matches!(ack, PhaseAck::Linked));
+        wtxn.commit().unwrap();
+
+        assert_eq!(edge_index_counts(&db), (0, 0));
+        assert_eq!(counts(&db, source), (0, 0));
+        assert_eq!(counts(&db, target), (0, 0));
+    }
+
+    #[test]
+    fn unlink_apply_refuses_tombstoned_endpoint_without_changing_indexes() {
+        let (_dir, db) = open_db();
+        let source = MemoryId::pack(0, 1, 0);
+        let target = MemoryId::pack(0, 2, 0);
+        let write = empty_write();
+        seed_memory(&db, source, write.space_id);
+        seed_memory(&db, target, write.space_id);
+
+        {
+            let wtxn = db.write_txn().unwrap();
+            apply_link(&wtxn, &link_of(source, target, EdgeKind::Caused), &write).unwrap();
+            wtxn.commit().unwrap();
+        }
+        assert_eq!(edge_index_counts(&db), (1, 1));
+        tombstone_memory(&db, target);
+
+        let wtxn = db.write_txn().unwrap();
+        let ack =
+            apply_unlink(&wtxn, &unlink_of(source, target, EdgeKind::Caused), &write).unwrap();
+        assert!(matches!(ack, PhaseAck::Unlinked));
+        wtxn.commit().unwrap();
+
+        assert_eq!(edge_index_counts(&db), (1, 1));
+        assert_eq!(counts(&db, source), (1, 0));
+        assert_eq!(counts(&db, target), (0, 1));
     }
 }

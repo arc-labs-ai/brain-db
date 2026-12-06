@@ -13,6 +13,7 @@
 //! 7. Edges
 //! 8. Response
 
+use brain_core::edges::edge::EdgeWeight;
 use brain_core::{EdgeKind, MemoryId, MemoryKind, RequestId, SessionId};
 use brain_protocol::envelope::request::EncodeRequest;
 
@@ -167,13 +168,11 @@ pub fn validate_vector_direct(
             ),
         });
     }
-    for (i, (_, _, weight)) in edges.iter().enumerate() {
-        if !weight.is_finite() {
-            return Err(PlanError::InvalidParameters {
-                field: "edges[].weight",
-                reason: format!("edge {i} weight {weight} is not finite"),
-            });
-        }
+    for (i, &(_, kind, weight)) in edges.iter().enumerate() {
+        EdgeWeight::new(weight, kind).map_err(|err| PlanError::InvalidParameters {
+            field: "edges[].weight",
+            reason: format!("edge {i}: {err}"),
+        })?;
     }
     Ok(())
 }
@@ -341,14 +340,30 @@ mod tests {
     }
 
     #[test]
-    fn vector_direct_non_finite_edge_weight_is_rejected() {
+    fn vector_direct_rejects_invalid_edge_weights() {
         let cfg = PlannerConfig::default();
-        let edges = [(MemoryId::from(1u128), EdgeKind::References, f32::NAN)];
-        match validate_vector_direct("hello", MemoryKind::Episodic, 0.5, &edges, &cfg) {
-            Err(PlanError::InvalidParameters { field, .. }) => {
-                assert_eq!(field, "edges[].weight");
+        for weight in [f32::NAN, 1e30, -0.5] {
+            let edges = [(MemoryId::from(1u128), EdgeKind::References, weight)];
+            match validate_vector_direct("hello", MemoryKind::Episodic, 0.5, &edges, &cfg) {
+                Err(PlanError::InvalidParameters { field, reason }) => {
+                    assert_eq!(field, "edges[].weight");
+                    assert!(reason.starts_with("edge 0: weight "));
+                }
+                other => panic!("expected InvalidParameters[edges[].weight], got {other:?}"),
             }
-            other => panic!("expected InvalidParameters[edges.weight], got {other:?}"),
         }
+    }
+
+    #[test]
+    fn vector_direct_accepts_negative_contradiction_weight() {
+        let edges = [(MemoryId::from(1u128), EdgeKind::Contradicts, -0.5)];
+        validate_vector_direct(
+            "hello",
+            MemoryKind::Episodic,
+            0.5,
+            &edges,
+            &PlannerConfig::default(),
+        )
+        .unwrap();
     }
 }

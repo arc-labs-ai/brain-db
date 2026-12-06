@@ -23,11 +23,13 @@
 //! aren't useful. A non-None `txn_id` is rejected so we don't
 //! silently degrade the user's intent.
 
+use std::collections::HashSet;
+
 use crate::clock::now_unix_nanos;
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NodeRef, Salience, SessionId};
 use brain_embed::VECTOR_DIM;
-use brain_planner::{EdgeOutcome, EncodeOp, EncodeOpEdge};
-use brain_protocol::envelope::request::EncodeVectorDirectRequest;
+use brain_planner::{EncodeOp, EncodeOpEdge};
+use brain_protocol::envelope::request::{EdgeRequest, EncodeVectorDirectRequest};
 use brain_protocol::envelope::response::EncodeResponse;
 use redb::ReadableTable;
 
@@ -143,6 +145,9 @@ pub async fn handle_encode_vector_direct(
         crate::writer::submit::CacheLookup::Miss => {}
     }
 
+    let edges = validate_edge_targets(ctx, &req.edges)?;
+    let auto_edges_added = edges.len() as u32;
+
     // 5. Dedup against the index, scoped to (space, subject) exactly as
     // text-encode scopes it (§4c r1).
     if req.deduplicate {
@@ -175,14 +180,7 @@ pub async fn handle_encode_vector_direct(
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
     let created_at = now_unix_nanos();
 
-    // 7. Compute edge outcomes in one rtxn.
-    let edge_outcomes = compute_edge_outcomes(ctx, &req)?;
-    let auto_edges_added = edge_outcomes
-        .iter()
-        .filter(|o| matches!(o, EdgeOutcome::Inserted))
-        .count() as u32;
-
-    // 8. Build the Write. The supplied vector lands verbatim in the
+    // 7. Build the Write. The supplied vector lands verbatim in the
     //    Phase::UpsertMemory — no re-embed.
     let mut vector_arr = [0.0f32; VECTOR_DIM];
     vector_arr.copy_from_slice(&req.vector);
@@ -192,7 +190,7 @@ pub async fn handle_encode_vector_direct(
     // the caller's, the provenance is the engine's.
     let subject = ctx.memory_subject()?;
     let tier = ctx.caller_trust_tier;
-    let mut phases: Vec<Phase> = Vec::with_capacity(1 + req.edges.len());
+    let mut phases: Vec<Phase> = Vec::with_capacity(1 + edges.len());
     phases.push(Phase::UpsertMemory {
         id: memory_id,
         text: req.text.clone(),
@@ -215,10 +213,7 @@ pub async fn handle_encode_vector_direct(
         },
         deduplicate: req.deduplicate,
     });
-    for (edge, outcome) in req.edges.iter().zip(edge_outcomes.iter()) {
-        if !matches!(outcome, EdgeOutcome::Inserted) {
-            continue;
-        }
+    for edge in edges {
         phases.push(Phase::Link {
             from: NodeRef::Memory(memory_id),
             to: NodeRef::Memory(MemoryId::from(edge.target)),
@@ -231,7 +226,7 @@ pub async fn handle_encode_vector_direct(
         });
     }
 
-    // 9. Submit.
+    // 8. Submit.
     let write = Write::from_phases(write_id, ctx.executor.caller_space, phases)
         .with_namespace(ctx.executor.caller_namespace)
         .with_space_string(ctx.executor.caller_space_string.clone())
@@ -357,13 +352,14 @@ fn lookup_fingerprint(
     Ok(found.map(|g| g.value().memory_id()))
 }
 
-fn compute_edge_outcomes(
+fn validate_edge_targets<'a>(
     ctx: &OpsContext,
-    req: &EncodeVectorDirectRequest,
-) -> Result<Vec<EdgeOutcome>, OpError> {
-    if req.edges.is_empty() {
+    edges: &'a [EdgeRequest],
+) -> Result<Vec<&'a EdgeRequest>, OpError> {
+    if edges.is_empty() {
         return Ok(Vec::new());
     }
+
     let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
@@ -372,31 +368,41 @@ fn compute_edge_outcomes(
         .map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
-    Ok(req
-        .edges
-        .iter()
-        .map(|edge| {
-            let target = MemoryId::from(edge.target);
-            if mems_table
-                .get(target.to_be_bytes())
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                EdgeOutcome::Inserted
-            } else {
-                EdgeOutcome::TargetMissing
-            }
-        })
-        .collect())
+    let caller = ctx.executor.caller_scope();
+    let mut seen = HashSet::with_capacity(edges.len());
+    let mut validated = Vec::with_capacity(edges.len());
+    for (index, edge) in edges.iter().enumerate() {
+        let target = MemoryId::from(edge.target);
+        if !seen.insert((target, EdgeKind::from(edge.kind))) {
+            continue;
+        }
+
+        let row = mems_table
+            .get(target.to_be_bytes())
+            .map_err(|e| {
+                OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
+            })?
+            .map(|entry| entry.value())
+            .filter(|row| caller.owns(row.namespace_id, row.space_id_bytes))
+            .ok_or_else(|| OpError::NotFound {
+                what: "memory",
+                detail: format!("edges[{index}].target"),
+            })?;
+        if row.is_tombstoned() {
+            return Err(OpError::InvalidField {
+                field: format!("edges[{index}].target"),
+                expected: None,
+                actual: None,
+                reason: "edge target is tombstoned".into(),
+            });
+        }
+        validated.push(edge);
+    }
+    Ok(validated)
 }
 
-/// Idempotency hash for vector-direct encode. Mirrors the text-encode
-/// hash (so a request_id replay between the two paths surfaces a
-/// conflict rather than silently producing two memories). The supplied
-/// vector is not in the hash because the fingerprint already binds it
-/// — a different vector under the same fingerprint and text would be
-/// a pipeline-side bug we don't need to defend against at this layer.
+/// Binds the encode parameter digest and the supplied vector's
+/// little-endian f32 bytes to the idempotency key.
 fn encode_vector_direct_request_hash(
     req: &EncodeVectorDirectRequest,
     embedding_model_fp: [u8; 16],
@@ -427,7 +433,12 @@ fn encode_vector_direct_request_hash(
         },
         space_id: space,
     };
-    hash_encode_request(&op)
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&hash_encode_request(&op));
+    for value in &req.vector {
+        hasher.update(&value.to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// Hash a vector blob into the same `[u8; 32]` shape the dedup key

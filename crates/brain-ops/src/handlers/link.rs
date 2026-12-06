@@ -2,12 +2,14 @@
 //! unified writer; in-TXN ops buffer for later commit.
 
 use crate::clock::now_unix_nanos;
+use brain_core::edges::edge::EdgeWeight;
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef, RequestId};
 use brain_planner::{LinkOp, UnlinkOp, WriterError};
 use brain_protocol::envelope::request::{EdgeKindWire, LinkRequest, UnlinkRequest};
 use brain_protocol::envelope::response::{LinkResponse, UnlinkResponse};
 use redb::ReadableTable;
 
+use crate::apply::edge::{require_live_owned_endpoint, EndpointRefusal};
 use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::handlers::writer_handle::real_writer_handle;
@@ -16,7 +18,10 @@ use crate::txn::{BufferedLink, BufferedReplay, BufferedUnlink};
 use crate::write::{Phase, PhaseAck, Write, WriteId};
 
 pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkResponse, OpError> {
-    validate_weight(req.weight, EdgeKind::from(req.kind))?;
+    let kind = EdgeKind::from(req.kind);
+    let weight = EdgeWeight::new(req.weight, kind)
+        .map_err(|err| OpError::InvalidRequest(format!("LINK {err}")))?
+        .get();
     validate_distinct_endpoints("LINK", req.source, req.target)?;
 
     if let Some(txn_id) = req.txn_id {
@@ -25,7 +30,6 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
 
     let source = MemoryId::from(req.source);
     let target = MemoryId::from(req.target);
-    let kind = EdgeKind::from(req.kind);
 
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
@@ -35,7 +39,7 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
         source,
         target,
         kind,
-        weight: req.weight,
+        weight,
         space_id: ctx.executor.caller_space,
     });
 
@@ -51,7 +55,7 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
                 source: source.into(),
                 target: target.into(),
                 kind: EdgeKindWire::from(kind),
-                weight: req.weight,
+                weight,
                 created_at_unix_nanos: 0,
                 already_existed: false,
             });
@@ -67,26 +71,14 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
     // Validate endpoints + compute already_existed in one rtxn. The
     // wire response needs `already_existed` to distinguish a fresh
     // edge from an overwrite, and the submit ack doesn't surface it.
-    let (src_exists, tgt_exists, already_existed) = peek_link_state(ctx, source, target, kind)?;
-    if !src_exists {
-        return Err(OpError::NotFound {
-            what: "memory",
-            detail: format!("LINK source memory {} not found", source.raw()),
-        });
-    }
-    if !tgt_exists {
-        return Err(OpError::NotFound {
-            what: "memory",
-            detail: format!("LINK target memory {} not found", target.raw()),
-        });
-    }
+    let already_existed = peek_link_state(ctx, source, target, kind)?;
 
     let created_at = now_unix_nanos();
     let phase = Phase::Link {
         from: NodeRef::Memory(source),
         to: NodeRef::Memory(target),
         kind: EdgeKindRef::Builtin(kind),
-        weight: req.weight,
+        weight,
         origin: brain_metadata::tables::edge::origin::EXPLICIT,
         derived_by: brain_metadata::tables::edge::derived_by::CLIENT,
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
@@ -103,22 +95,19 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
         source: source.into(),
         target: target.into(),
         kind: EdgeKindWire::from(kind),
-        weight: req.weight,
+        weight,
         created_at_unix_nanos: created_at,
         already_existed,
     })
 }
 
-/// Read MEMORIES_TABLE for source + target existence and EDGES_TABLE
-/// for the (source, kind, target) tuple. Returns
-/// `(src_exists, tgt_exists, already_existed)` in one rtxn. Failure
-/// of any of these reads becomes `OpError::ExecError(MetadataReadFailed)`.
+/// Validate both endpoints and check for an existing edge in one read transaction.
 fn peek_link_state(
     ctx: &OpsContext,
     source: MemoryId,
     target: MemoryId,
     kind: EdgeKind,
-) -> Result<(bool, bool, bool), OpError> {
+) -> Result<bool, OpError> {
     let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
@@ -127,24 +116,13 @@ fn peek_link_state(
         .map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
-    // Tenant wall — an endpoint owned by another `(namespace, space)` reads
-    // as absent to this caller, so a cross-tenant LINK produces the same
-    // NotFound-shaped leniency as a genuinely missing id (no create, no
-    // existence oracle over foreign ids). Mirrors the read paths; the apply
-    // layer re-checks inside the write txn as the authoritative guard.
     let caller =
         brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    let owned = |id: MemoryId| -> bool {
-        mem_t
-            .get(id.to_be_bytes())
-            .ok()
-            .flatten()
-            .map(|g| g.value())
-            .is_some_and(|m| caller.owns(m.namespace_id, m.space_id_bytes))
-    };
-    let src_exists = owned(source);
-    let tgt_exists = owned(target);
-    drop(mem_t);
+    for (role, id) in [("source", source), ("target", target)] {
+        require_live_owned_endpoint(&mem_t, caller, id)
+            .map_err(link_read_error)?
+            .map_err(|refusal| refusal.into_op_error(role, id))?;
+    }
 
     let edges_t = rtxn
         .open_table(brain_metadata::tables::edge::EDGES_TABLE)
@@ -158,9 +136,20 @@ fn peek_link_state(
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
     }
     .encode();
-    let already_existed = edges_t.get(key.as_slice()).ok().flatten().is_some();
+    let found = {
+        let found = edges_t
+            .get(key.as_slice())
+            .map_err(link_read_error)?
+            .is_some();
+        found
+    };
+    Ok(found)
+}
 
-    Ok((src_exists, tgt_exists, already_existed))
+fn link_read_error(error: redb::StorageError) -> OpError {
+    OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(
+        error.to_string(),
+    ))
 }
 
 pub async fn handle_unlink(
@@ -215,8 +204,8 @@ pub async fn handle_unlink(
     // guard is, so an edge the caller does not own reports `removed: false`
     // — the answer an absent edge gets — and the flag is never an existence
     // oracle over another tenant's graph.
-    let removed =
-        caller_owns_endpoints(ctx, source, target)? && peek_edge_exists(ctx, source, target, kind)?;
+    let removed = committed_endpoint_ownership(ctx, source, target)? == [true, true]
+        && peek_edge_exists(ctx, source, target, kind)?;
 
     let phase = Phase::Unlink {
         from: NodeRef::Memory(source),
@@ -237,17 +226,17 @@ pub async fn handle_unlink(
     })
 }
 
-/// `true` when the caller's `(namespace, space)` owns the memory rows behind
-/// both edge endpoints. An endpoint that is missing, or owned by another
+/// Whether the caller's `(namespace, space)` owns each committed endpoint.
+/// An endpoint that is missing, or owned by another
 /// tenant, answers `false` — the same answer, so a caller learns nothing
 /// about ids outside its own scope. UNLINK uses this to decide whether the
 /// edge is its to report on at all; the apply layer re-asks inside the write
 /// txn as the authoritative guard.
-fn caller_owns_endpoints(
+fn committed_endpoint_ownership(
     ctx: &OpsContext,
     source: MemoryId,
     target: MemoryId,
-) -> Result<bool, OpError> {
+) -> Result<[bool; 2], OpError> {
     let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
@@ -266,7 +255,7 @@ fn caller_owns_endpoints(
             .map(|g| g.value())
             .is_some_and(|m| caller.owns(m.namespace_id, m.space_id_bytes))
     };
-    Ok(owned(source) && owned(target))
+    Ok([owned(source), owned(target)])
 }
 
 /// Read EDGES_TABLE for the (source, kind, target) tuple. Returns
@@ -302,7 +291,7 @@ async fn handle_link_in_txn(
     txn_id: [u8; 16],
     ctx: &OpsContext,
 ) -> Result<LinkResponse, OpError> {
-    let _ = ctx.validate_transaction_active(txn_id)?;
+    ctx.validate_transaction_active(txn_id)?;
 
     let source = MemoryId::from(req.source);
     let target = MemoryId::from(req.target);
@@ -364,40 +353,27 @@ async fn handle_link_in_txn(
             .map_err(|e| {
                 OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
             })?;
-        // Scope the existence probe: a foreign-tenant id must read as absent,
-        // not present, so this in-txn preview can't be used as a cross-tenant
-        // existence oracle. (The link mutation is already walled at apply time
-        // — apply/edge.rs checks both endpoints' space — this closes the probe.)
-        let in_scope = |id: MemoryId| {
-            table
-                .get(id.to_be_bytes())
-                .ok()
-                .flatten()
-                .map(|g| g.value())
-                .is_some_and(|row| {
-                    row.namespace_id == ctx.executor.caller_namespace.raw()
-                        && row.space_id_bytes == <[u8; 16]>::from(ctx.executor.caller_space)
-                })
-        };
-        (in_scope(source), in_scope(target))
+        let caller =
+            brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+        (
+            require_live_owned_endpoint(&table, caller, source).map_err(link_read_error)?,
+            require_live_owned_endpoint(&table, caller, target).map_err(link_read_error)?,
+        )
     };
-    let (src_pending, tgt_pending) = ctx.with_transaction_buffer(txn_id, |buf| {
-        let ids: std::collections::HashSet<MemoryId> =
-            buf.encodes.iter().map(|e| e.memory_id).collect();
-        Ok((ids.contains(&source), ids.contains(&target)))
+    ctx.with_transaction_buffer(txn_id, |buf| {
+        for (role, id, committed) in [
+            ("source", source, src_committed),
+            ("target", target, tgt_committed),
+        ] {
+            match committed {
+                Ok(()) => {}
+                Err(EndpointRefusal::NotFound)
+                    if buf.encodes.iter().any(|encode| encode.memory_id == id) => {}
+                Err(refusal) => return Err(refusal.into_op_error(role, id)),
+            }
+        }
+        Ok(())
     })?;
-    if !(src_committed || src_pending) {
-        return Err(OpError::NotFound {
-            what: "memory",
-            detail: format!("LINK source memory {} not found", source.raw()),
-        });
-    }
-    if !(tgt_committed || tgt_pending) {
-        return Err(OpError::NotFound {
-            what: "memory",
-            detail: format!("LINK target memory {} not found", target.raw()),
-        });
-    }
 
     // Detect already_existed against committed edges + earlier-in-txn links.
     let already_existed = {
@@ -416,29 +392,16 @@ async fn handle_link_in_txn(
             disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
         }
         .encode();
-        let committed_has = table.get(key.as_slice()).ok().flatten().is_some();
-        let key_triple = (source, kind, target);
-        let pending_has = ctx
-            .with_transaction_buffer(txn_id, |buf| {
-                Ok(buf
-                    .links
-                    .iter()
-                    .any(|l| (l.source, l.kind, l.target) == key_triple)
-                    || buf.encodes.iter().any(|e| {
-                        e.memory_id == source
-                            && e.edges
-                                .iter()
-                                .any(|edge| edge.target == target && edge.kind == kind)
-                    }))
-            })
-            .unwrap_or(false);
-        // Also consider pending unlinks — if the canonical triple is
-        // queued for removal, the next LINK is treated as a fresh
-        // create (not an overwrite) unless the unlink is removed.
-        let pending_unlinked = ctx
-            .with_transaction_buffer(txn_id, |buf| Ok(buf.unlinked_edges.contains(&key_triple)))
-            .unwrap_or(false);
-        (committed_has || pending_has) && !pending_unlinked
+        let committed_has = {
+            let found = table.get(key.as_slice()).ok().flatten().is_some();
+            found
+        };
+        ctx.with_transaction_buffer(txn_id, |buf| {
+            Ok(
+                (committed_has || buf.has_pending_edge(source, kind, target))
+                    && !buf.edge_is_unlinked(source, kind, target),
+            )
+        })?
     };
 
     let created_at = now_unix_nanos();
@@ -454,8 +417,6 @@ async fn handle_link_in_txn(
     };
     ctx.with_transaction_buffer(txn_id, |buf| {
         buf.push_link(buffered)?;
-        // If this LINK undoes a pending UNLINK, drop the unlink mark.
-        buf.unlinked_edges.remove(&(source, kind, target));
         buf.request_hashes.insert(req.request_id, request_hash);
         buf.request_id_cache.insert(
             req.request_id,
@@ -486,7 +447,7 @@ async fn handle_unlink_in_txn(
     txn_id: [u8; 16],
     ctx: &OpsContext,
 ) -> Result<UnlinkResponse, OpError> {
-    let _ = ctx.validate_transaction_active(txn_id)?;
+    ctx.validate_transaction_active(txn_id)?;
 
     let source = MemoryId::from(req.source);
     let target = MemoryId::from(req.target);
@@ -538,8 +499,11 @@ async fn handle_unlink_in_txn(
     // already queued for unlink. A committed edge counts only when the
     // caller owns both endpoints, so the preview answers for a foreign
     // edge exactly as it answers for an absent one.
-    let key_triple = (source, kind, target);
-    let committed_has = caller_owns_endpoints(ctx, source, target)? && {
+    // When the caller owns both endpoints through committed memories or buffered ENCODEs,
+    // UNLINK marks the edge identity even if the edge is absent, so Forget excludes a later
+    // LINK of that identity from its removal count and the transaction lens hides it.
+    let ownership = committed_endpoint_ownership(ctx, source, target)?;
+    let committed_has = ownership == [true, true] && {
         let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
@@ -558,23 +522,6 @@ async fn handle_unlink_in_txn(
         let hit = table.get(key.as_slice()).ok().flatten();
         hit.is_some()
     };
-    let pending_has = ctx.with_transaction_buffer(txn_id, |buf| {
-        Ok(buf
-            .links
-            .iter()
-            .any(|l| (l.source, l.kind, l.target) == key_triple)
-            || buf.encodes.iter().any(|e| {
-                e.memory_id == source
-                    && e.edges
-                        .iter()
-                        .any(|edge| edge.target == target && edge.kind == kind)
-            }))
-    })?;
-    let already_unlinked =
-        ctx.with_transaction_buffer(txn_id, |buf| Ok(buf.unlinked_edges.contains(&key_triple)))?;
-
-    let removed = (committed_has || pending_has) && !already_unlinked;
-
     let created_at = now_unix_nanos();
     let buffered = BufferedUnlink {
         source,
@@ -585,10 +532,16 @@ async fn handle_unlink_in_txn(
         created_at_unix_nanos: created_at,
         space_id: ctx.executor.caller_space,
     };
-    ctx.with_transaction_buffer(txn_id, |buf| {
+    let removed = ctx.with_transaction_buffer(txn_id, |buf| {
+        let removed = (committed_has || buf.has_pending_edge(source, kind, target))
+            && !buf.edge_is_unlinked(source, kind, target);
+        let owns_endpoints = [source, target]
+            .into_iter()
+            .zip(ownership)
+            .all(|(id, owned)| owned || buf.encodes_memory_in(id, ctx.executor.caller_space));
         buf.push_unlink(buffered)?;
-        if removed {
-            buf.unlinked_edges.insert(key_triple);
+        if owns_endpoints {
+            buf.mark_edge_unlinked(source, kind, target);
         }
         buf.request_hashes.insert(req.request_id, request_hash);
         buf.request_id_cache.insert(
@@ -600,7 +553,7 @@ async fn handle_unlink_in_txn(
                 removed,
             },
         );
-        Ok(())
+        Ok(removed)
     })?;
 
     Ok(UnlinkResponse {
@@ -622,20 +575,6 @@ fn validate_distinct_endpoints(op: &str, source: u128, target: u128) -> Result<(
     if source == target {
         return Err(OpError::InvalidRequest(format!(
             "{op} source and target are the same memory ({source}); an edge joins two memories"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_weight(weight: f32, kind: EdgeKind) -> Result<(), OpError> {
-    let (lo, hi) = if matches!(kind, EdgeKind::Contradicts) {
-        (-1.0_f32, 1.0_f32)
-    } else {
-        (0.0_f32, 1.0_f32)
-    };
-    if !(lo..=hi).contains(&weight) || weight.is_nan() {
-        return Err(OpError::InvalidRequest(format!(
-            "LINK weight {weight} out of range [{lo}, {hi}] for kind {kind:?}"
         )));
     }
     Ok(())

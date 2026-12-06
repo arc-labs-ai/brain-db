@@ -21,41 +21,104 @@ use brain_metadata::entity::ops::{
     EntityOpError, MentionWrite,
 };
 use brain_metadata::entity::review::{proposal_get_inside_wtxn, update_proposal_status};
+use brain_metadata::entity::trigram::TrigramOpError;
 use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
-use brain_metadata::tables::entity_mention::EntityKeys;
+use brain_metadata::tables::entity_mention::{
+    AttributeIntent, EntityKeys, MentionPayload, MentionStorageError,
+};
 use brain_metadata::tables::merge_review_queue::proposal_status;
+use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
 
 use super::ApplyError;
+use crate::error::mention_cap_reason;
 use crate::write::{Phase, PhaseAck, TombstoneTarget, Write};
 
-/// Classify an [`EntityOpError`] for the wire. A missing row and a
-/// name-tag collision are both the caller's request against committed
-/// state; the rest are the engine's own faults.
+/// Classifies entity mutations: a taken name is `NameTaken`, an unknown type is
+/// `EntityTypeMismatch`, and an unnamed entity is `StateConflict`. Missing and
+/// tombstoned rows are entity `NotFound`. Merged rows report their redirect
+/// through `EntityMergeConflict`. Redb faults become `Storage` and remaining
+/// engine faults become `Metadata`.
+/// The exhaustive match requires classification of every new metadata variant.
 fn entity_op_err(ctx: &'static str, e: EntityOpError) -> ApplyError {
-    use brain_metadata::entity::ops::EntityOpError as E;
-    let detail = format!("{ctx}: {e}");
+    use EntityOpError as E;
+
     match e {
-        E::NotFound(_) => ApplyError::NotFound {
+        E::NotFound(_) | E::Tombstoned(_) => ApplyError::NotFound {
             what: "entity",
-            detail,
+            detail: format!("{ctx}: {e}"),
         },
-        E::DuplicateNameTag { .. } => ApplyError::Conflict(detail),
-        _ => ApplyError::Metadata(detail),
+        E::Merged { .. } => {
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(format!("{ctx}: {e}")))
+        }
+        E::DuplicateNameTag { .. } => ApplyError::Refused(WriteRefusal::NameTaken(format!(
+            "{ctx}: canonical name is taken"
+        ))),
+        E::UnknownEntityType(_) => {
+            ApplyError::Refused(WriteRefusal::EntityTypeMismatch(format!("{ctx}: {e}")))
+        }
+        E::MentionCap { max, .. } => ApplyError::InvalidRequest(mention_cap_reason(max)),
+        E::Unnamed(_) => ApplyError::Refused(WriteRefusal::StateConflict(format!("{ctx}: {e}"))),
+        E::Storage(error) | E::TrigramOp(TrigramOpError::Storage(error)) => {
+            ApplyError::storage(ctx, &error)
+        }
+        E::MentionStorage(MentionStorageError::Storage(error)) => ApplyError::storage(ctx, &error),
+        E::Table(error) | E::TrigramOp(TrigramOpError::Table(error)) => {
+            ApplyError::storage(ctx, &error)
+        }
+        E::MentionStorage(MentionStorageError::Table(error)) => ApplyError::storage(ctx, &error),
+        E::MentionStorage(_) | E::MentionIndexCorrupt => {
+            ApplyError::Invariant(format!("{ctx}: {e}"))
+        }
+        E::Key(_) | E::MergeRedirectCycle(_) => ApplyError::Metadata(format!("{ctx}: {e}")),
     }
 }
 
-/// Classify an [`EntityMergeOpError`] for the wire, delegating the
-/// forwarded entity-op case so both paths agree on one classification.
+/// Classifies merges and unmerges: merge-state and scope refusals are
+/// `EntityMergeConflict`, type refusals are `EntityTypeMismatch`, and missing
+/// rows are entity `NotFound`. Nested entity operations use `entity_op_err`,
+/// including `NameTaken` for name collisions. Direct redb faults become
+/// `Storage` and remaining engine faults become `Metadata`.
+/// Refusal details include only caller-supplied IDs. The exhaustive match
+/// requires classification of every new metadata variant.
 fn entity_merge_op_err(ctx: &'static str, e: EntityMergeOpError) -> ApplyError {
-    let detail = format!("{ctx}: {e}");
+    use EntityMergeOpError as E;
+
     match e {
-        EntityMergeOpError::EntityNotFound(_) => ApplyError::NotFound {
+        E::EntityNotFound(_) => ApplyError::NotFound {
             what: "entity",
-            detail,
+            detail: format!("{ctx}: {e}"),
         },
-        EntityMergeOpError::EntityOp(inner) => entity_op_err(ctx, inner),
-        _ => ApplyError::Metadata(detail),
+        E::EntityOp(inner) => entity_op_err(ctx, inner),
+        E::AlreadyMerged(id, _) => ApplyError::Refused(WriteRefusal::EntityMergeConflict(format!(
+            "{ctx}: entity {id:?} is already merged"
+        ))),
+        // A TypeMismatch naming the same type on both sides refuses a merge across scopes.
+        E::TypeMismatch { survivor, merged } if survivor == merged => {
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(format!(
+                "{ctx}: entities belong to different scopes"
+            )))
+        }
+        E::TypeMismatch { .. } => ApplyError::Refused(WriteRefusal::EntityTypeMismatch(format!(
+            "{ctx}: entities have different types"
+        ))),
+        E::SelfMerge
+        | E::Tombstoned(_)
+        | E::NotMerged(_)
+        | E::LowConfidence(_)
+        | E::OutOfGracePeriod
+        | E::AuditMissing(_) => {
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(format!("{ctx}: {e}")))
+        }
+        E::Storage(error) | E::TrigramOp(TrigramOpError::Storage(error)) => {
+            ApplyError::storage(ctx, &error)
+        }
+        E::Table(error) | E::TrigramOp(TrigramOpError::Table(error)) => {
+            ApplyError::storage(ctx, &error)
+        }
+        E::EdgeOp(_) | E::EdgeKey(_) | E::StatementOp(_) => {
+            ApplyError::Metadata(format!("{ctx}: {e}"))
+        }
     }
 }
 
@@ -100,11 +163,9 @@ fn entity_scope_guard(
 /// never through the memory it cites.
 pub(crate) const NO_CITING_MEMORY: MemoryId = MemoryId::from_raw(0);
 
-/// Build the mention a [`Phase::UpsertEntity`] records. Shared by the
-/// apply path (which seals it via `entity_put`) and the WAL-mapping path
-/// (which serializes it into the WAL body), so a replay re-seals exactly
-/// the spelling the live write sealed. Returns `None` for any other phase
-/// shape.
+/// Build the mention a [`Phase::UpsertEntity`] records for a new entity, or return `None`
+/// for another phase. Nonempty attribute bytes set the initial value. An empty blob leaves
+/// attributes unchanged. Live apply and `EntityCreate` WAL replay use the same intent.
 pub(crate) fn mention_from_upsert_phase(phase: &Phase) -> Option<(EntityId, MentionWrite)> {
     let Phase::UpsertEntity {
         id,
@@ -118,6 +179,12 @@ pub(crate) fn mention_from_upsert_phase(phase: &Phase) -> Option<(EntityId, Ment
     else {
         return None;
     };
+    let bytes = attributes.as_bytes();
+    let payload = if bytes.is_empty() {
+        MentionPayload::named(canonical.clone())
+    } else {
+        MentionPayload::new(canonical.clone(), AttributeIntent::Set(bytes.to_vec()))
+    };
     Some((
         *id,
         MentionWrite {
@@ -125,10 +192,7 @@ pub(crate) fn mention_from_upsert_phase(phase: &Phase) -> Option<(EntityId, Ment
             session: *session,
             memory_id: NO_CITING_MEMORY,
             recorded_at_unix_nanos: *created_at_unix_nanos,
-            payload: brain_metadata::tables::entity_mention::MentionPayload {
-                spelling: canonical.clone(),
-                attributes: attributes.as_bytes().to_vec(),
-            },
+            payload,
         },
     ))
 }
@@ -260,10 +324,10 @@ pub fn apply_update_entity(
         session: *session,
         memory_id: NO_CITING_MEMORY,
         recorded_at_unix_nanos: *at_unix_nanos,
-        payload: brain_metadata::tables::entity_mention::MentionPayload {
-            spelling: spelling.clone(),
-            attributes: attributes_blob.clone(),
-        },
+        payload: MentionPayload::new(
+            spelling.clone(),
+            AttributeIntent::Set(attributes_blob.clone()),
+        ),
     };
     entity_mention_record(wtxn, keys, *id, &mention)
         .map_err(|e| entity_op_err("entity_mention_record", e))?;
@@ -311,9 +375,7 @@ pub fn apply_rename_entity(
         session: *session,
         memory_id: NO_CITING_MEMORY,
         recorded_at_unix_nanos: *at_unix_nanos,
-        payload: brain_metadata::tables::entity_mention::MentionPayload::named(
-            new_spelling.clone(),
-        ),
+        payload: MentionPayload::named(new_spelling.clone()),
     };
     entity_rename(wtxn, keys, *id, &mention).map_err(|e| entity_op_err("entity_rename", e))?;
 
@@ -510,6 +572,7 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
 
+    use crate::apply::dispatch;
     use crate::write::{Phase, TombstoneTarget, Write, WriteId};
 
     const NOW: u64 = 1_700_000_000_000_000_000;
@@ -809,38 +872,180 @@ mod tests {
         assert!(got.is_tombstoned());
     }
 
-    /// The §6b uniqueness refusal reaches the wire as a conflict, and it
-    /// carries no spelling: a tag is engine-internal, and a refusal is not a
-    /// surface for the name either.
+    #[test]
+    fn merge_with_tombstoned_source_is_refused() {
+        let (_dir, db) = open_db();
+        let scope = scope_a();
+        let target = seed_entity(&db, scope, "Alice");
+        let source = seed_entity(&db, scope, "Alicia");
+        let tombstone = Phase::Tombstone {
+            target: TombstoneTarget::Entity(source),
+            reason: 1,
+            at_unix_nanos: NOW + 1,
+        };
+        let wtxn = db.write_txn().unwrap();
+        dispatch(&wtxn, &db, &tombstone, &write_for(scope, tombstone.clone())).unwrap();
+        wtxn.commit().unwrap();
+
+        let phase = Phase::MergeEntities {
+            source,
+            target,
+            retain_aliases: true,
+            retain_attributes: true,
+            at_unix_nanos: NOW + 2,
+            confidence: 0.95,
+            reason: "test merge".into(),
+            actor: MergeActor::Space(scope.space_id_bytes),
+            grace_seconds: 7 * 24 * 60 * 60,
+        };
+        let wtxn = db.write_txn().unwrap();
+        let err = dispatch(&wtxn, &db, &phase, &write_for(scope, phase.clone())).unwrap_err();
+        assert!(matches!(
+            err,
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(detail))
+                if detail.contains(&format!("{source:?}"))
+        ));
+        let table = wtxn.open_table(ENTITIES_TABLE).unwrap();
+        let row = table.get(&source.to_bytes()).unwrap().unwrap().value();
+        assert!(row.is_tombstoned());
+        assert!(row.merged_into().is_none());
+        drop(table);
+        drop(wtxn);
+
+        let rtxn = db.read_txn().unwrap();
+        let row = brain_metadata::entity::ops::entity_identity_get(&rtxn, source)
+            .unwrap()
+            .unwrap();
+        assert!(row.is_tombstoned());
+        assert!(row.merged_into().is_none());
+    }
+
+    #[test]
+    fn dispatch_refuses_tombstoned_updates_and_merged_renames() {
+        let (_dir, db) = open_db();
+        let scope = scope_a();
+        let retired = seed_entity(&db, scope, "Retired");
+        let source = seed_entity(&db, scope, "Alice");
+        let target = seed_entity(&db, scope, "Alicia");
+        let wtxn = db.write_txn().unwrap();
+        for phase in [
+            Phase::Tombstone {
+                target: TombstoneTarget::Entity(retired),
+                reason: 1,
+                at_unix_nanos: NOW + 1,
+            },
+            Phase::MergeEntities {
+                source,
+                target,
+                retain_aliases: true,
+                retain_attributes: true,
+                at_unix_nanos: NOW + 2,
+                confidence: 0.95,
+                reason: "test merge".into(),
+                actor: MergeActor::Space(scope.space_id_bytes),
+                grace_seconds: 60,
+            },
+        ] {
+            dispatch(&wtxn, &db, &phase, &write_for(scope, phase.clone())).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let update = Phase::UpdateEntity {
+            id: retired,
+            subject: Some(FIXTURE_SUBJECT),
+            session: brain_core::SessionId::DEFAULT,
+            spelling: "Retired Update".into(),
+            attributes_blob: Vec::new(),
+            at_unix_nanos: NOW + 3,
+        };
+        let rename = Phase::RenameEntity {
+            id: source,
+            subject: Some(FIXTURE_SUBJECT),
+            session: brain_core::SessionId::DEFAULT,
+            new_spelling: "Merged Rename".into(),
+            at_unix_nanos: NOW + 4,
+        };
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            dispatch(&wtxn, &db, &update, &write_for(scope, update.clone())),
+            Err(ApplyError::NotFound { what: "entity", .. })
+        ));
+        assert!(matches!(
+            dispatch(&wtxn, &db, &rename, &write_for(scope, rename.clone())),
+            Err(ApplyError::Refused(WriteRefusal::EntityMergeConflict(detail)))
+                if detail.contains(&format!("{target:?}"))
+        ));
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            brain_metadata::entity::ops::entity_mentions(&rtxn, retired)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn create_with_taken_name_is_refused() {
+        let (_dir, db) = open_db();
+        let scope = scope_a();
+        let existing = seed_entity(&db, scope, "Alice");
+        let id = EntityId::new();
+        let phase = create_phase(id, "Alice");
+        let wtxn = db.write_txn().unwrap();
+        let err = dispatch(&wtxn, &db, &phase, &write_for(scope, phase.clone())).unwrap_err();
+        assert!(matches!(
+            err,
+            ApplyError::Refused(WriteRefusal::NameTaken(detail))
+                if !detail.contains("Alice") && !detail.contains(&format!("{existing:?}"))
+        ));
+        assert!(entity_get_inside_wtxn(&wtxn, &keys(), id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn unmerge_of_unmerged_entity_is_refused() {
+        let (_dir, db) = open_db();
+        let scope = scope_a();
+        let merged = seed_entity(&db, scope, "Alice");
+        let phase = Phase::UnmergeEntities {
+            merged,
+            actor: MergeActor::Space(scope.space_id_bytes),
+            at_unix_nanos: NOW + 1,
+        };
+        let wtxn = db.write_txn().unwrap();
+        let err = dispatch(&wtxn, &db, &phase, &write_for(scope, phase.clone())).unwrap_err();
+        assert!(matches!(
+            err,
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(detail))
+                if detail.contains(&format!("{merged:?}"))
+        ));
+    }
+
     #[test]
     fn entity_faults_are_classified_for_the_wire() {
         assert!(matches!(
             entity_op_err(
                 "entity_mention_record",
-                brain_metadata::entity::ops::EntityOpError::NotFound(EntityId::new())
+                EntityOpError::NotFound(EntityId::new())
             ),
             ApplyError::NotFound { what: "entity", .. }
         ));
-        let dup = entity_op_err(
-            "entity_put",
-            brain_metadata::entity::ops::EntityOpError::DuplicateNameTag {
-                type_id: brain_core::EntityTypeId::from(1),
-                existing: EntityId::new(),
-            },
-        );
-        assert!(matches!(dup, ApplyError::Conflict(_)));
-        assert!(
-            !format!("{dup:?}").contains("Alice"),
-            "a duplicate-tag refusal must not carry a spelling"
-        );
         assert!(matches!(
             entity_op_err(
                 "entity_put",
-                brain_metadata::entity::ops::EntityOpError::Storage(
-                    redb::StorageError::DatabaseClosed
-                )
+                EntityOpError::Storage(redb::StorageError::DatabaseClosed)
             ),
-            ApplyError::Metadata(_)
+            ApplyError::Storage { .. }
+        ));
+        assert!(matches!(
+            entity_merge_op_err(
+                "merge_entity",
+                EntityMergeOpError::Storage(redb::StorageError::DatabaseClosed),
+            ),
+            ApplyError::Storage { .. }
         ));
     }
 }

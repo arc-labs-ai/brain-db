@@ -11,10 +11,11 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload, ServerCapabilities,
 };
 use brain_protocol::envelope::request::{
-    CancelStreamRequest, CancellationReason, EncodeRequest, MemoryKindWire, RequestBody,
-    SimilarityFilter, SubscribeRequest, SubscriptionFilter, UnsubscribeRequest,
+    CancelStreamRequest, CancellationReason, EncodeRequest, EncodeVectorDirectRequest,
+    MemoryKindWire, PingRequest, RequestBody, SimilarityFilter, SubscribeRequest,
+    SubscriptionFilter, UnsubscribeRequest,
 };
-use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::Frame;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -600,10 +601,7 @@ async fn double_subscribe_with_same_stream_id_errors() {
     )
     .await;
 
-    let resp = read_event_within(&mut client, Duration::from_secs(2))
-        .await
-        .expect("error frame");
-    assert_eq!(resp.header.opcode_u16(), Opcode::Error.as_u16());
+    assert_subscribe_error(&mut client, sub_stream, ErrorCodeWire::StreamIdInUse).await;
 
     server.stop().await;
 }
@@ -995,6 +993,202 @@ async fn subscribe_from_lsn_zero_replays_everything_in_wal() {
     server.stop().await;
 }
 
+async fn send_history_subscribe(client: &mut TcpStream, stream_id: u32, space: [u8; 16]) {
+    let mut request = subscribe_request(own_filter(space));
+    request.from_lsn = Some(0);
+    send_frame(
+        client,
+        Frame::new(
+            Opcode::SubscribeReq.as_u16(),
+            FLAG_EOS,
+            stream_id,
+            RequestBody::Subscribe(request).encode(),
+        ),
+    )
+    .await;
+}
+
+async fn assert_subscribe_error(client: &mut TcpStream, stream_id: u32, code: ErrorCodeWire) {
+    let frame = read_event_within(client, Duration::from_secs(2))
+        .await
+        .expect("subscribe error");
+    assert_eq!(frame.header.stream_id_u32(), stream_id);
+    assert_eq!(frame.header.opcode_u16(), Opcode::Error.as_u16());
+    let body = ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode error");
+    let ResponseBody::Error(error) = body else {
+        panic!("expected error, got {body:?}");
+    };
+    assert_eq!(error.code, code as u16, "{}", error.message);
+}
+
+fn single_blocking_worker_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime")
+}
+
+async fn pause_blocking_worker() -> tokio::sync::oneshot::Sender<()> {
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        entered.send(()).expect("test awaiting worker");
+        let _ = resume.blocking_recv();
+    });
+    ready.await.expect("worker started");
+    release
+}
+
+#[test]
+fn ping_stays_responsive_during_history_subscribe_setup() {
+    single_blocking_worker_runtime().block_on(async {
+        let limits = ConnectionLimits {
+            max_concurrent_requests: 1,
+            ..ConnectionLimits::default()
+        };
+        let server = start_with_shards_and_limits(1, limits).await;
+        let space = *uuid::Uuid::now_v7().as_bytes();
+        let mut client = TcpStream::connect(server.addr).await.expect("connect");
+        complete_handshake(&mut client, &server.mint(space)).await;
+        for index in 0..128 {
+            let text = format!("historical entry {index} {}", "history data ".repeat(128));
+            encode_and_get_id(&mut client, 2 * index + 1, &text).await;
+        }
+
+        let release = pause_blocking_worker().await;
+        send_history_subscribe(&mut client, 301, space).await;
+        send_history_subscribe(&mut client, 303, space).await;
+        assert_subscribe_error(&mut client, 303, ErrorCodeWire::StreamLimitExceeded).await;
+
+        send_frame(
+            &mut client,
+            Frame::new(
+                Opcode::Ping.as_u16(),
+                FLAG_EOS,
+                0,
+                RequestBody::Ping(PingRequest {
+                    client_timestamp_unix_nanos: 42,
+                })
+                .encode(),
+            ),
+        )
+        .await;
+        let pong = read_event_within(&mut client, Duration::from_secs(1))
+            .await
+            .expect("Pong while history setup is waiting");
+        assert_eq!(pong.header.opcode_u16(), Opcode::Pong.as_u16());
+        assert_eq!(pong.header.stream_id_u32(), 0);
+
+        release.send(()).expect("release worker");
+        let event = read_event_within(&mut client, Duration::from_secs(2))
+            .await
+            .expect("historical event");
+        assert_eq!(event.header.opcode_u16(), Opcode::SubscribeEvent.as_u16());
+        assert_eq!(event.header.stream_id_u32(), 301);
+        drop(client);
+        server.stop().await;
+    });
+}
+
+#[tokio::test]
+async fn subscribe_wal_open_error_releases_stream_and_request_slots() {
+    let limits = ConnectionLimits {
+        max_concurrent_requests: 1,
+        max_concurrent_subscriptions: 1,
+        ..ConnectionLimits::default()
+    };
+    let server = start_with_shards_and_limits(1, limits).await;
+    let space = *uuid::Uuid::now_v7().as_bytes();
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    complete_handshake(&mut client, &server.mint(space)).await;
+    encode_and_get_id(&mut client, 1, "historical memory").await;
+
+    let malformed = server.handles[0].wal_dir().join("9999999999.wal");
+    std::fs::write(&malformed, []).expect("create malformed WAL segment");
+    send_history_subscribe(&mut client, 3, space).await;
+    assert_subscribe_error(&mut client, 3, ErrorCodeWire::Internal).await;
+
+    std::fs::remove_file(malformed).expect("remove malformed WAL segment");
+    send_history_subscribe(&mut client, 3, space).await;
+    let event = read_event_within(&mut client, Duration::from_secs(2))
+        .await
+        .expect("successful retry");
+    assert_eq!(event.header.opcode_u16(), Opcode::SubscribeEvent.as_u16());
+    assert_eq!(event.header.stream_id_u32(), 3);
+    drop(client);
+    server.stop().await;
+}
+
+#[test]
+fn disconnect_ends_pending_history_subscribe() {
+    single_blocking_worker_runtime().block_on(async {
+        let limits = ConnectionLimits {
+            max_concurrent_requests: 1,
+            ..ConnectionLimits::default()
+        };
+        let server = start_with_shards_and_limits(1, limits).await;
+        let space = *uuid::Uuid::now_v7().as_bytes();
+        let mut client = TcpStream::connect(server.addr).await.expect("connect");
+        complete_handshake(&mut client, &server.mint(space)).await;
+
+        let release = pause_blocking_worker().await;
+        send_history_subscribe(&mut client, 1, space).await;
+        send_history_subscribe(&mut client, 3, space).await;
+        assert_subscribe_error(&mut client, 3, ErrorCodeWire::StreamLimitExceeded).await;
+
+        send_frame(
+            &mut client,
+            Frame::new(
+                Opcode::CancelStream.as_u16(),
+                FLAG_EOS,
+                5,
+                RequestBody::CancelStream(CancelStreamRequest {
+                    target_stream_id: 1,
+                    reason: CancellationReason::ClientUnneeded,
+                })
+                .encode(),
+            ),
+        )
+        .await;
+        let mut saw_ack = false;
+        let mut saw_eos = false;
+        for _ in 0..2 {
+            let frame = read_event_within(&mut client, Duration::from_secs(1))
+                .await
+                .expect("pending subscription cancellation");
+            match frame.header.opcode_u16() {
+                opcode if opcode == Opcode::CancelStreamAck.as_u16() => {
+                    assert_eq!(frame.header.stream_id_u32(), 5);
+                    saw_ack = true;
+                }
+                opcode if opcode == Opcode::SubscribeEvent.as_u16() => {
+                    assert_eq!(frame.header.stream_id_u32(), 1);
+                    assert_ne!(frame.header.flags_u8() & FLAG_EOS, 0);
+                    saw_eos = true;
+                }
+                opcode => panic!("unexpected cancellation opcode {opcode}"),
+            }
+        }
+        assert!(saw_ack && saw_eos);
+
+        send_history_subscribe(&mut client, 7, space).await;
+        send_history_subscribe(&mut client, 9, space).await;
+        assert_subscribe_error(&mut client, 9, ErrorCodeWire::StreamLimitExceeded).await;
+
+        client.shutdown().await.expect("half-close client socket");
+        let mut byte = [0];
+        let count = tokio::time::timeout(Duration::from_secs(1), client.read(&mut byte))
+            .await
+            .expect("server closes while the WAL worker is paused")
+            .expect("read EOF");
+        assert_eq!(count, 0);
+        release.send(()).expect("release worker");
+
+        server.stop().await;
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribe_over_stream_cap_returns_stream_limit_exceeded() {
     // Cap the subscription budget at 2 for this connection. The third
@@ -1010,11 +1204,7 @@ async fn subscribe_over_stream_cap_returns_stream_limit_exceeded() {
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     complete_handshake(&mut client, &server.mint(space_id)).await;
 
-    // The receiver loop awaits each SUBSCRIBE's registration inline
-    // before reading the next frame, so by the time stream 5 is handled
-    // streams 1 and 3 are already registered — no sleep needed. A
-    // successful subscribe sends no synchronous frame; only the
-    // over-cap one produces a response (an Error).
+    // Pending and active subscriptions both count against the cap.
     for stream in [1u32, 3u32] {
         send_frame(
             &mut client,
@@ -1119,8 +1309,7 @@ async fn subscribe_similar_to_delivers_near_duplicate_not_unrelated() {
         .expect("connect writer");
     complete_handshake(&mut writer_client, &server.mint(space_id)).await;
 
-    // Encode the reference memory BEFORE subscribing (live-tail, so the
-    // reference itself is not re-delivered).
+    // Persist the reference vector before registering the live subscription.
     let reference_id =
         encode_and_get_id(&mut writer_client, 1, "the quick brown fox jumps over").await;
 
@@ -1176,6 +1365,105 @@ async fn subscribe_similar_to_delivers_near_duplicate_not_unrelated() {
     server.stop().await;
 }
 
+async fn encode_vector_direct_and_get_id(
+    client: &mut TcpStream,
+    stream: u32,
+    text: &str,
+    slot: usize,
+) -> u128 {
+    let mut vector = vec![0.0; VECTOR_DIM];
+    vector[slot] = 1.0;
+    let request = EncodeVectorDirectRequest {
+        text: text.into(),
+        vector,
+        model_fingerprint: [0; 16],
+        session_id: 0,
+        kind: MemoryKindWire::Episodic,
+        salience_hint: 0.5,
+        edges: vec![],
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        txn_id: None,
+        deduplicate: false,
+        act_as: None,
+    };
+    send_frame(
+        client,
+        Frame::new(
+            Opcode::EncodeVectorDirectReq.as_u16(),
+            FLAG_EOS,
+            stream,
+            RequestBody::EncodeVectorDirect(request).encode(),
+        ),
+    )
+    .await;
+    let frame = read_one_frame(client)
+        .await
+        .expect("vector-direct response");
+    assert_eq!(
+        frame.header.opcode_u16(),
+        Opcode::EncodeVectorDirectResp.as_u16(),
+        "expected EncodeVectorDirect response on stream {stream}",
+    );
+    let body = ResponseBody::decode(Opcode::EncodeVectorDirectResp, &frame.payload)
+        .expect("decode vector-direct response");
+    let ResponseBody::EncodeVectorDirect(encoded) = body else {
+        panic!("expected EncodeVectorDirect response, got {body:?}");
+    };
+    encoded.memory_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribe_similar_to_uses_vector_direct_anchor() {
+    // The text dispatcher yields zero vectors. The supplied vectors define
+    // the similarity of these memories.
+    let server = start_with_shards(1).await;
+    let space_id = *uuid::Uuid::now_v7().as_bytes();
+    let mut subscriber = TcpStream::connect(server.addr).await.expect("connect sub");
+    complete_handshake(&mut subscriber, &server.mint(space_id)).await;
+    let mut writer = TcpStream::connect(server.addr)
+        .await
+        .expect("connect writer");
+    complete_handshake(&mut writer, &server.mint(space_id)).await;
+
+    let anchor = encode_vector_direct_and_get_id(&mut writer, 1, "anchor text", 0).await;
+    let sub_stream = 5;
+    send_frame(
+        &mut subscriber,
+        Frame::new(
+            Opcode::SubscribeReq.as_u16(),
+            FLAG_EOS,
+            sub_stream,
+            RequestBody::Subscribe(subscribe_request(similarity_filter(space_id, anchor, 0.95)))
+                .encode(),
+        ),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let matched = encode_vector_direct_and_get_id(&mut writer, 3, "matching text", 0).await;
+    encode_vector_direct_and_get_id(&mut writer, 5, "orthogonal text", 1).await;
+
+    let frame = read_event_within(&mut subscriber, Duration::from_secs(3))
+        .await
+        .expect("expected event for the matching vector");
+    assert_eq!(frame.header.stream_id_u32(), sub_stream);
+    assert_eq!(frame.header.opcode_u16(), Opcode::SubscribeEvent.as_u16());
+    let body = ResponseBody::decode(Opcode::SubscribeEvent, &frame.payload)
+        .expect("decode subscription event");
+    let ResponseBody::SubscribeEvent(event) = body else {
+        panic!("expected SubscribeEvent, got {body:?}");
+    };
+    assert_eq!(event.memory_id, matched);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(800), read_one_frame(&mut subscriber))
+            .await
+            .is_err(),
+        "expected the subscription to stay open without a second event",
+    );
+
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscribe_similar_to_bad_reference_is_rejected() {
     let server = start_with_shards_limits_dispatcher(
@@ -1223,15 +1511,13 @@ async fn subscribe_similar_to_bad_reference_is_rejected() {
         Opcode::Error.as_u16(),
         "a bad similarity reference must return an Error frame"
     );
+    assert_eq!(frame.header.stream_id_u32(), sub_stream);
     let body = ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode error body");
-    match body {
-        ResponseBody::Error(e) => assert!(
-            e.message.contains("similar_to"),
-            "unexpected error message: {}",
-            e.message
-        ),
-        other => panic!("expected Error body, got {other:?}"),
-    }
+    let ResponseBody::Error(error) = body else {
+        panic!("expected Error body, got {body:?}");
+    };
+    assert_eq!(error.code, ErrorCodeWire::InvalidArgument as u16);
+    assert!(error.message.contains("similar_to"), "{}", error.message);
 
     server.stop().await;
 }

@@ -28,6 +28,7 @@ pub mod edges;
 pub mod error;
 pub mod ids;
 pub mod migration;
+mod namespace_name;
 pub mod nodes;
 pub mod resolution;
 pub mod retrieval_config;
@@ -49,6 +50,9 @@ pub use ids::{
 };
 pub use migration::{
     MigrationByReason, MigrationId, MigrationItem, MigrationPlan, MigrationReason, MigrationSummary,
+};
+pub use namespace_name::{
+    validate_namespace_name, InvalidNamespaceName, NamespaceName, NAMESPACE_NAME_MAX_LEN,
 };
 pub use nodes::{
     entity::{Entity, EntityAttributes, EntityType},

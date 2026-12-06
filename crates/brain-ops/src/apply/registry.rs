@@ -4,10 +4,42 @@
 //! scope by delegating to the idempotent `brain_metadata::registry` helpers —
 //! the same helpers WAL recovery replays, so live apply and replay converge.
 
+use brain_metadata::{RegistryError, SpacePurgeError};
+use brain_planner::executor::writer::WriteRefusal;
 use redb::WriteTransaction;
 
 use super::ApplyError;
 use crate::write::{Phase, PhaseAck, Write};
+
+fn registry_err(op: &'static str, e: RegistryError) -> ApplyError {
+    match e {
+        RegistryError::SpaceKey(_) if e.space_key_destroyed() => ApplyError::Refused(
+            WriteRefusal::StateConflict("space name was deleted and cannot be re-created".into()),
+        ),
+        RegistryError::Storage(_) | RegistryError::Table(_) | RegistryError::SpaceKey(_) => {
+            metadata_fault(op, e)
+        }
+    }
+}
+
+fn metadata_fault(op: &'static str, e: impl std::fmt::Display) -> ApplyError {
+    ApplyError::Metadata(format!("{op}: {e}"))
+}
+
+fn space_purge_err(e: SpacePurgeError) -> ApplyError {
+    match e {
+        SpacePurgeError::SpaceKey(cause) => registry_err("space_delete", cause.into()),
+        SpacePurgeError::Credentials(_)
+        | SpacePurgeError::Residency(_)
+        | SpacePurgeError::Storage(_)
+        | SpacePurgeError::Table(_)
+        | SpacePurgeError::VectorPointer(_)
+        | SpacePurgeError::Hype(_)
+        | SpacePurgeError::StatementQuestion(_)
+        | SpacePurgeError::Aids(_)
+        | SpacePurgeError::Namespace(_) => metadata_fault("space_delete", e),
+    }
+}
 
 fn scope_bytes(write: &Write) -> (u32, [u8; 16]) {
     (write.namespace.raw(), write.space_id.into())
@@ -38,7 +70,7 @@ pub fn apply_space_create(
         *created_at_unix_nanos,
         metadata.clone(),
     )
-    .map_err(|e| ApplyError::Metadata(format!("space_create: {e}")))?;
+    .map_err(|e| registry_err("space_create", e))?;
     Ok(PhaseAck::SpaceCreated { created })
 }
 
@@ -81,7 +113,7 @@ pub fn apply_space_delete(
         space,
         at_unix_nanos / 1_000_000,
     )
-    .map_err(|e| ApplyError::Metadata(format!("space_delete: {e}")))?;
+    .map_err(space_purge_err)?;
     if !report.credentials_purged {
         tracing::warn!(
             target: "brain_ops::apply",
@@ -120,7 +152,7 @@ pub fn apply_session_create(
         *created_at_unix_nanos,
         title.clone(),
     )
-    .map_err(|e| ApplyError::Metadata(format!("session_create: {e}")))?;
+    .map_err(|e| registry_err("session_create", e))?;
     Ok(PhaseAck::SessionCreated { created })
 }
 
@@ -136,7 +168,7 @@ pub fn apply_session_delete(
     };
     let (ns, space) = scope_bytes(write);
     let existed = brain_metadata::session_delete_registry(wtxn, ns, space, session_id.raw())
-        .map_err(|e| ApplyError::Metadata(format!("session_delete: {e}")))?;
+        .map_err(|e| registry_err("session_delete", e))?;
     Ok(PhaseAck::SessionDeleted { existed })
 }
 
@@ -146,7 +178,48 @@ mod tests {
     use crate::apply::dispatch;
     use crate::write::{PhaseAck, Write, WriteId};
     use brain_core::{NamespaceId, SessionId, SpaceId};
-    use brain_metadata::MetadataDb;
+    use brain_crypto::{KeyId, KeystoreError};
+    use brain_metadata::{MetadataDb, SpaceKeyError};
+
+    #[test]
+    fn destroyed_space_key_is_a_state_conflict_without_key_details() {
+        let error = registry_err(
+            "space_create",
+            SpaceKeyError::Keystore(KeystoreError::SpaceKeyDestroyed {
+                key_id: KeyId::space_key("3", "deleted"),
+                seq: 17,
+            })
+            .into(),
+        );
+        assert!(matches!(
+            error,
+            ApplyError::Refused(WriteRefusal::StateConflict(_))
+        ));
+        assert_eq!(
+            error.to_string(),
+            "space name was deleted and cannot be re-created"
+        );
+    }
+
+    #[test]
+    fn missing_key_material_remains_a_metadata_error() {
+        let cause = SpaceKeyError::NoKeyMaterial;
+        let expected = format!("session_create: space key: {cause}");
+        assert!(matches!(
+            registry_err("session_create", cause.into()),
+            ApplyError::Metadata(detail) if detail == expected
+        ));
+    }
+
+    #[test]
+    fn registry_storage_fault_remains_a_metadata_error() {
+        let cause = RegistryError::from(redb::StorageError::Corrupted("bad registry page".into()));
+        let expected = format!("session_delete: {cause}");
+        assert!(matches!(
+            registry_err("session_delete", cause),
+            ApplyError::Metadata(detail) if detail == expected
+        ));
+    }
 
     fn write_for(phase: Phase, space: SpaceId, ns: NamespaceId) -> Write {
         Write::single(WriteId::new(), space, phase).with_namespace(ns)

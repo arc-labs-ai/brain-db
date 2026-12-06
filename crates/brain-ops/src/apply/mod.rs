@@ -17,6 +17,7 @@
 //! the live writer's submit loop, and WAL recovery on shard startup.
 //! Same function, same wtxn type, exactly the same effects.
 
+use brain_planner::executor::writer::WriteRefusal;
 use redb::WriteTransaction;
 
 use crate::write::{Phase, PhaseAck, Write};
@@ -63,23 +64,15 @@ pub enum ApplyError {
     #[error("schema admission failed: {0}")]
     SchemaAdmission(String),
 
-    /// The caller asked for something that conflicts with state already
-    /// committed — a duplicate canonical name being the live case.
-    ///
-    /// Distinct from [`ApplyError::Metadata`] on purpose. Both originate in
-    /// the same helpers, but this one is the caller's doing and retrying it
-    /// unchanged can never succeed, whereas `Metadata` is the engine's own
-    /// fault and may well be transient. Collapsing the two tells a client to
-    /// retry forever against a request that is permanently refused.
+    /// The requested change is incompatible with committed state.
     #[error("conflict: {0}")]
     Conflict(String),
 
-    /// The phase carries input the apply layer refuses: an undeclared type, an
-    /// endpoint of the wrong entity type, or a supersede whose shape does not
-    /// match its target. Distinct from [`ApplyError::Metadata`] for the same
-    /// reason [`ApplyError::Conflict`] is — this one is the caller's doing and
-    /// no retry of the same request can succeed, whereas `Metadata` is our own
-    /// fault and may well be transient.
+    /// The phase was rejected by a domain rule.
+    #[error(transparent)]
+    Refused(WriteRefusal),
+
+    /// The phase carries input that violates an apply rule.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
@@ -127,6 +120,7 @@ impl ApplyError {
             Self::Invariant(_) => "invariant",
             Self::SchemaAdmission(_) => "schema_admission",
             Self::Conflict(_) => "conflict",
+            Self::Refused(_) => "refused",
             Self::InvalidRequest(_) => "invalid_request",
             Self::Metadata(_) => "metadata",
             Self::PhaseMisShape(_) => "phase_mis_shape",

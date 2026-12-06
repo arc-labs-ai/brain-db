@@ -16,7 +16,7 @@ pub const MAX_SPACE_TRANSACTION_OPS: usize = 1_000;
 /// Ordered payload carried by one exact-space transaction member.
 #[derive(Debug, PartialEq)]
 pub enum SpaceTransactionOperationPayload {
-    Encode(SpaceEncodePayload),
+    Encode(Box<SpaceEncodePayload>),
     Forget(ForgetPayload),
     Link(LinkPayload),
     Unlink(UnlinkPayload),
@@ -40,7 +40,7 @@ impl SpaceTransactionOperation {
             payload.native_request_id(),
             body.request_hash,
             body.created_at_unix_nanos,
-            SpaceTransactionOperationPayload::Encode(payload),
+            SpaceTransactionOperationPayload::Encode(Box::new(payload)),
         )
     }
 
@@ -218,7 +218,7 @@ impl SpaceTransactionOperation {
                         "ENCODE wrapper differs from its nested request facts",
                     ));
                 }
-                SpaceTransactionOperationPayload::Encode(payload)
+                SpaceTransactionOperationPayload::Encode(Box::new(payload))
             }
             1 => match WalPayload::decode(WalRecordKind::Forget, nested)
                 .map_err(|error| SpaceTransactionPayloadError::Nested(error.to_string()))?
@@ -374,7 +374,7 @@ impl SpaceTransactionPayload {
                             "duplicate memory ID in transaction group",
                         ));
                     }
-                    operations.push(payload.clone());
+                    operations.push((**payload).clone());
                 }
                 SpaceTransactionOperationPayload::Forget(payload) => {
                     validate_operation_scope(

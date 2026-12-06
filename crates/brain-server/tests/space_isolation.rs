@@ -22,12 +22,11 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::{
-    EncodeRequest, ForgetRequest, LinkRequest, MemoryInspectRequest, RecallRequest, RequestBody,
-    SpaceCreateRequest, TxnAbortRequest, TxnBeginRequest, TxnCommitRequest, UnlinkRequest,
+    EncodeRequest, MemoryInspectRequest, RecallRequest, RequestBody, SpaceCreateRequest,
+    TxnAbortRequest, TxnBeginRequest, TxnCommitRequest,
 };
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::shared::enums::ErrorCategoryWire;
-use brain_protocol::shared::primitives::{EdgeKindWire, ForgetMode};
 use brain_protocol::Frame;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -39,6 +38,10 @@ use redb::ReadableTable;
 
 mod support_harness;
 
+#[cfg(feature = "wal-crash-test-hooks")]
+use brain_protocol::envelope::request::{ForgetRequest, LinkRequest, UnlinkRequest};
+#[cfg(feature = "wal-crash-test-hooks")]
+use brain_protocol::shared::primitives::{EdgeKindWire, ForgetMode};
 use support_harness::start_with_real_keystore;
 #[cfg(feature = "wal-crash-test-hooks")]
 use support_harness::start_with_real_keystore_paused_after_sync;
@@ -245,7 +248,7 @@ async fn stage_transaction_link_unlink_forget(
         let (_, response) = round_trip(client, 7 + index as u32 * 2, request).await;
         assert!(
             !matches!(response, ResponseBody::Error(_)),
-            "transaction operation failed: {response:?}"
+            "transaction operation {index} failed: {response:?}"
         );
     }
 }
@@ -336,7 +339,11 @@ async fn native_txn_operation_admission() {
         RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
     )
     .await;
-    assert_eq!(opcode, Opcode::TxnCommitResp.as_u16());
+    assert_eq!(
+        opcode,
+        Opcode::TxnCommitResp.as_u16(),
+        "commit response: {response:?}"
+    );
     let ResponseBody::TxnCommit(response) = response else {
         panic!("expected transaction commit response: {response:?}");
     };
@@ -1143,7 +1150,7 @@ async fn native_txn_restart_child() {
         forgotten_id,
     )
     .await;
-    let _ = round_trip(
+    let (opcode, response) = round_trip(
         &mut a,
         13,
         RequestBody::TxnCommit(TxnCommitRequest {
@@ -1151,7 +1158,7 @@ async fn native_txn_restart_child() {
         }),
     )
     .await;
-    panic!("post-sync transaction barrier must keep commit pending");
+    panic!("post-sync transaction barrier must keep commit pending; got {opcode}: {response:?}");
 }
 
 #[cfg(feature = "wal-crash-test-hooks")]

@@ -110,7 +110,7 @@ mod tests {
                     what: "memory",
                     detail: "nope".into(),
                 },
-                ErrorCode::NotFound,
+                ErrorCode::MemoryNotFound,
             ),
             (OpError::Conflict("dup".into()), ErrorCode::Conflict),
             (
@@ -164,13 +164,13 @@ mod tests {
             ),
             (
                 OpError::PlanError(PlanError::Unsupported("xshard")),
-                ErrorCode::InternalError,
+                ErrorCode::InvalidRequest,
             ),
             (
                 OpError::ExecError(ExecError::MemoryNotFound {
                     memory_id: brain_core::MemoryId::from(7u128),
                 }),
-                ErrorCode::NotFound,
+                ErrorCode::MemoryNotFound,
             ),
         ];
         for (err, expected) in cases {
@@ -236,7 +236,7 @@ mod tests {
     #[test]
     fn a_writer_not_found_maps_to_the_precise_not_found_wire_code() {
         let cases = [
-            ("memory", ErrorCode::NotFound),
+            ("memory", ErrorCode::MemoryNotFound),
             ("entity", ErrorCode::EntityNotFound),
             ("subject entity", ErrorCode::EntityNotFound),
             ("statement", ErrorCode::StatementNotFound),

@@ -13,6 +13,8 @@
 
 use thiserror::Error;
 
+use brain_core::NamespaceId;
+use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::{ExecError, PlanError, WriterError};
 
 #[derive(Debug, Error)]
@@ -88,6 +90,10 @@ pub enum OpError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// A write rejected by a domain rule.
+    #[error(transparent)]
+    Refused(WriteRefusal),
+
     /// — space limits exceeded.
     #[error("quota exceeded: {0}")]
     QuotaExceeded(String),
@@ -102,6 +108,9 @@ pub enum OpError {
 
     #[error("overloaded: transaction store capacity reached")]
     TxnStoreFull,
+
+    #[error("overloaded: namespace open-transaction quota ({limit}) reached")]
+    NamespaceTxnQuota { namespace: NamespaceId, limit: u32 },
 
     /// — single FORGET targets > 100 000 memories.
     #[error("too many memories targeted by one request")]
@@ -236,13 +245,15 @@ pub enum OpError {
 pub enum ErrorCode {
     InvalidRequest,
     NotFound,
-    /// A typed-graph entity (or a statement's subject entity) was not
-    /// found. Split from the generic `NotFound` so the wire surfaces the
-    /// precise `EntityNotFound` code instead of `MemoryNotFound`.
+    MemoryNotFound,
     EntityNotFound,
-    /// A typed-graph statement was not found. Surfaces the wire
-    /// `StatementNotFound` code instead of the generic `MemoryNotFound`.
     StatementNotFound,
+    SubscriptionNotFound,
+    EntityMergeConflict,
+    EntityTypeMismatch,
+    StatementObjectTypeMismatch,
+    StatementContradictsExisting,
+    StateConflict,
     QuotaExceeded,
     Unauthorized,
     Conflict,
@@ -282,6 +293,26 @@ pub enum ErrorCode {
     InternalError,
 }
 
+fn not_found_code(what: &str) -> ErrorCode {
+    match what {
+        "memory" | "evidence memory" => ErrorCode::MemoryNotFound,
+        "entity" | "subject entity" => ErrorCode::EntityNotFound,
+        "statement" => ErrorCode::StatementNotFound,
+        "subscription" => ErrorCode::SubscriptionNotFound,
+        _ => ErrorCode::NotFound,
+    }
+}
+
+fn refusal_code(refusal: &WriteRefusal) -> ErrorCode {
+    match refusal {
+        WriteRefusal::EntityMergeConflict(_) => ErrorCode::EntityMergeConflict,
+        WriteRefusal::EntityTypeMismatch(_) => ErrorCode::EntityTypeMismatch,
+        WriteRefusal::NameTaken(_) | WriteRefusal::StateConflict(_) => ErrorCode::StateConflict,
+        WriteRefusal::StatementObjectTypeMismatch(_) => ErrorCode::StatementObjectTypeMismatch,
+        WriteRefusal::StatementContradictsExisting(_) => ErrorCode::StatementContradictsExisting,
+    }
+}
+
 impl OpError {
     /// Map this error to its wire `ErrorCode`.
     #[must_use]
@@ -291,14 +322,8 @@ impl OpError {
             | Self::InvalidField { .. }
             | Self::TooManyMemories
             | Self::SchemaConflict { .. } => ErrorCode::InvalidRequest,
-            // Route the typed-graph NotFound cases to their precise wire
-            // codes. The `what` tag is set at construction (here and in the
-            // `From<*OpError>` conversions); anything else stays generic.
-            Self::NotFound { what, .. } => match *what {
-                "entity" | "subject entity" => ErrorCode::EntityNotFound,
-                "statement" => ErrorCode::StatementNotFound,
-                _ => ErrorCode::NotFound,
-            },
+            Self::NotFound { what, .. } => not_found_code(what),
+            Self::Refused(refusal) => refusal_code(refusal),
             Self::Conflict(_) => ErrorCode::Conflict,
             Self::LlmCredentialMissing { .. } => ErrorCode::LlmCredentialMissing,
             Self::ShardStorageFaulted { .. } => ErrorCode::ShardStorageFaulted,
@@ -314,7 +339,9 @@ impl OpError {
             Self::CardinalityViolation { .. } => ErrorCode::CardinalityViolation,
             Self::QuotaExceeded(_) => ErrorCode::QuotaExceeded,
             Self::Unauthorized(_) => ErrorCode::Unauthorized,
-            Self::Overloaded(_) | Self::TxnStoreFull => ErrorCode::Overloaded,
+            Self::Overloaded(_) | Self::TxnStoreFull | Self::NamespaceTxnQuota { .. } => {
+                ErrorCode::Overloaded
+            }
             // Operator opted out of this capability — surfaces as an
             // invalid request because the client can fix it without
             // server-side intervention by dropping the opt-in flag.
@@ -327,7 +354,7 @@ impl OpError {
                 PlanError::QueryTooExpensive { .. } | PlanError::InvalidParameters { .. } => {
                     ErrorCode::InvalidRequest
                 }
-                PlanError::Unsupported(_) => ErrorCode::InternalError,
+                PlanError::Unsupported(_) => ErrorCode::InvalidRequest,
             },
             Self::ExecError(e) => match e {
                 ExecError::EmbedFailed(_)
@@ -335,12 +362,9 @@ impl OpError {
                 | ExecError::MetadataReadFailed(_)
                 | ExecError::Unsupported(_)
                 | ExecError::Internal(_) => ErrorCode::InternalError,
-                ExecError::MemoryNotFound { .. } => ErrorCode::NotFound,
-                ExecError::WriterFailed(WriterError::NotFound { what, .. }) => match *what {
-                    "entity" | "subject entity" => ErrorCode::EntityNotFound,
-                    "statement" => ErrorCode::StatementNotFound,
-                    _ => ErrorCode::NotFound,
-                },
+                ExecError::MemoryNotFound { .. } => ErrorCode::MemoryNotFound,
+                ExecError::WriterFailed(WriterError::NotFound { what, .. }) => not_found_code(what),
+                ExecError::WriterFailed(WriterError::Refused(refusal)) => refusal_code(refusal),
                 ExecError::WriterFailed(WriterError::Conflict(_)) => ErrorCode::Conflict,
                 ExecError::WriterFailed(WriterError::InvalidRequest(_)) => {
                     ErrorCode::InvalidRequest
@@ -394,6 +418,59 @@ mod tests {
     }
 
     #[test]
+    fn handler_and_writer_not_found_use_the_same_codes() {
+        for (what, expected) in [
+            ("memory", ErrorCode::MemoryNotFound),
+            ("evidence memory", ErrorCode::MemoryNotFound),
+            ("entity", ErrorCode::EntityNotFound),
+            ("subject entity", ErrorCode::EntityNotFound),
+            ("statement", ErrorCode::StatementNotFound),
+            ("subscription", ErrorCode::SubscriptionNotFound),
+            ("relation", ErrorCode::NotFound),
+        ] {
+            let handler = OpError::NotFound {
+                what,
+                detail: "missing row".into(),
+            };
+            let writer = OpError::from(ExecError::WriterFailed(WriterError::NotFound {
+                what,
+                detail: "missing row".into(),
+            }));
+            assert_eq!(handler.error_code(), expected, "{what}");
+            assert_eq!(writer.error_code(), expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn handler_and_writer_name_taken_are_state_conflicts() {
+        let handler = OpError::from(
+            brain_metadata::entity::ops::EntityOpError::DuplicateNameTag {
+                type_id: brain_core::EntityTypeId::from(1),
+                existing: brain_core::EntityId::new(),
+            },
+        );
+        assert!(matches!(
+            &handler,
+            OpError::Refused(WriteRefusal::NameTaken(_))
+        ));
+        let writer = OpError::from(ExecError::WriterFailed(WriterError::Refused(
+            WriteRefusal::NameTaken("duplicate name".into()),
+        )));
+        assert_eq!(handler.error_code(), ErrorCode::StateConflict);
+        assert_eq!(writer.error_code(), ErrorCode::StateConflict);
+    }
+
+    #[test]
+    fn executor_missing_memory_and_unsupported_plan_have_client_codes() {
+        let memory = OpError::from(ExecError::MemoryNotFound {
+            memory_id: MemoryId::from_raw(41),
+        });
+        let plan = OpError::from(PlanError::Unsupported("plan shape"));
+        assert_eq!(memory.error_code(), ErrorCode::MemoryNotFound);
+        assert_eq!(plan.error_code(), ErrorCode::InvalidRequest);
+    }
+
+    #[test]
     fn pending_index_full_reaches_wire_as_overloaded() {
         let saturation = || WriterError::PendingIndexFull {
             requested: 2,
@@ -410,7 +487,7 @@ mod tests {
     fn unknown_evidence_memory_surfaces_only_the_supplied_memory_id() {
         let id = MemoryId::from_raw(41);
         let error = OpError::from(StatementOpError::UnknownEvidenceMemory(id));
-        assert_eq!(error.error_code(), ErrorCode::NotFound);
+        assert_eq!(error.error_code(), ErrorCode::MemoryNotFound);
         assert_eq!(
             error.to_string(),
             format!("evidence memory not found: {id:?}")
@@ -525,6 +602,18 @@ impl From<brain_metadata::statement::StatementOpError> for OpError {
             E::Table(e) => storage_op_error(&e, format!("redb table: {e}")),
             E::Kind(e) => OpError::Internal(format!("kind registry: {e}")),
             E::PredicateOp(e) => OpError::from(e),
+            E::EntityOp(brain_metadata::entity::ops::EntityOpError::MentionStorage(
+                brain_metadata::tables::entity_mention::MentionStorageError::Storage(e),
+            )) => storage_op_error(&e, format!("entity mention storage: {e}")),
+            E::EntityOp(brain_metadata::entity::ops::EntityOpError::MentionStorage(
+                brain_metadata::tables::entity_mention::MentionStorageError::Table(e),
+            )) => storage_op_error(&e, format!("entity mention table: {e}")),
+            E::EntityOp(brain_metadata::entity::ops::EntityOpError::MentionStorage(e)) => {
+                OpError::PermanentFault(format!("entity mention invariant: {e}"))
+            }
+            E::EntityOp(brain_metadata::entity::ops::EntityOpError::MentionIndexCorrupt) => {
+                OpError::PermanentFault("entity mention citation index is corrupt".into())
+            }
             E::EntityOp(e) => {
                 OpError::Internal(format!("entity op forwarded from statement_ops: {e}"))
             }
@@ -532,14 +621,21 @@ impl From<brain_metadata::statement::StatementOpError> for OpError {
     }
 }
 
+pub fn mention_cap_reason(max: usize) -> String {
+    format!("entity has the maximum number of mentions ({max})")
+}
+
 impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
     fn from(err: brain_metadata::entity::ops::EntityOpError) -> Self {
         use brain_metadata::entity::ops::EntityOpError as E;
         match err {
-            E::NotFound(id) => OpError::NotFound {
+            E::NotFound(id) | E::Tombstoned(id) => OpError::NotFound {
                 what: "entity",
                 detail: format!("{id:?}"),
             },
+            e @ E::Merged { .. } => {
+                OpError::Refused(WriteRefusal::EntityMergeConflict(e.to_string()))
+            }
             E::UnknownEntityType(t) => {
                 OpError::InvalidRequest(format!("unknown entity_type {t:?}"))
             }
@@ -547,9 +643,27 @@ impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
             // The offending spelling is NOT in the message: a tag is
             // engine-internal, and a refusal is not a surface for the
             // name either. The caller resolves to `existing`.
-            E::DuplicateNameTag { type_id, existing } => OpError::Conflict(format!(
-                "an entity of type {type_id:?} already carries this name: {existing:?}"
+            E::DuplicateNameTag { type_id, existing } => OpError::Refused(WriteRefusal::NameTaken(
+                format!("an entity of type {type_id:?} already carries this name: {existing:?}"),
             )),
+            E::MentionCap { max, .. } => OpError::InvalidField {
+                field: "canonical_name".into(),
+                expected: None,
+                actual: None,
+                reason: mention_cap_reason(max),
+            },
+            E::MentionStorage(
+                brain_metadata::tables::entity_mention::MentionStorageError::Storage(e),
+            ) => storage_op_error(&e, format!("entity mention storage: {e}")),
+            E::MentionStorage(
+                brain_metadata::tables::entity_mention::MentionStorageError::Table(e),
+            ) => storage_op_error(&e, format!("entity mention table: {e}")),
+            E::MentionStorage(e) => {
+                OpError::PermanentFault(format!("entity mention invariant: {e}"))
+            }
+            E::MentionIndexCorrupt => {
+                OpError::PermanentFault("entity mention citation index is corrupt".into())
+            }
             E::Key(e) => OpError::Internal(format!("entity key: {e}")),
             E::Storage(e) => storage_op_error(&e, format!("redb storage: {e}")),
             E::Table(e) => storage_op_error(&e, format!("redb table: {e}")),

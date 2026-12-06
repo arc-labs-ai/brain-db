@@ -519,7 +519,7 @@ fn txn_owner_authority_pins_active_generation_before_admission() {
             fixture.namespace,
             fixture.first.space(),
             caller.space_string.clone(),
-            caller.mention_subject().map(Into::into),
+            caller.mention_subject(),
             caller.trust_tier(),
             connection_id,
         )
@@ -619,7 +619,7 @@ fn txn_owner_request_validation() {
             fixture.namespace,
             fixture.first.space(),
             caller.space_string.clone(),
-            caller.mention_subject().map(Into::into),
+            caller.mention_subject(),
             caller.trust_tier(),
             connection_id,
         )
@@ -798,7 +798,7 @@ fn space_transaction_commit_refuses_foreign_operation_and_restores_buffer() {
             fixture.namespace,
             fixture.first.space(),
             caller.space_string.clone(),
-            caller.mention_subject().map(Into::into),
+            caller.mention_subject(),
             caller.trust_tier(),
             caller.connection_id,
         )
@@ -1069,17 +1069,17 @@ fn content_query(
     digest: u8,
     schema: bool,
 ) -> ContentHitQuery {
-    ContentHitQuery::new(
+    ContentHitQuery::new(ContentHitQueryInput {
         identity,
         namespace,
-        RequestId::from([request; 16]),
-        [digest; 32],
-        *blake3::hash(TEXT.as_bytes()).as_bytes(),
-        SessionId::DEFAULT,
-        None,
-        TrustTier::Observed,
-        schema,
-    )
+        request_id: RequestId::from([request; 16]),
+        request_digest: [digest; 32],
+        content_hash: *blake3::hash(TEXT.as_bytes()).as_bytes(),
+        session_id: SessionId::DEFAULT,
+        subject: None,
+        tier: TrustTier::Observed,
+        has_active_schema: schema,
+    })
     .unwrap()
 }
 

@@ -238,7 +238,7 @@ fn a_knowledge_space_entity_is_created_and_its_mention_names_no_subject() {
         "a knowledge-space mention names no contributing end user"
     );
     assert!(
-        mentions[0].sealed.is_space_keyed(),
+        mentions[0].sealed().is_space_keyed(),
         "and its spelling is under the space-level payload key, not a subject's"
     );
 }

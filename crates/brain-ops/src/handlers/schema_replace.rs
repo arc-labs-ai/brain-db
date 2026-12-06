@@ -25,13 +25,21 @@
 
 use crate::clock::now_unix_nanos;
 use brain_core::RequestId;
-use brain_metadata::relation::ops::relation_reference_count_by_type;
-use brain_metadata::relation::types::relation_type_schema_declared_victims;
-use brain_metadata::schema::predicate::predicate_schema_declared_victims;
+use brain_metadata::entity::types::EntityTypeOpError;
+use brain_metadata::extractor::ops::ExtractorOpError;
+use brain_metadata::relation::ops::{relation_reference_count_by_type, RelationOpError};
+use brain_metadata::relation::types::{relation_type_schema_declared_victims, RelationTypeOpError};
+use brain_metadata::schema::apply::SchemaApplyError;
+use brain_metadata::schema::hierarchy::HierarchyError;
+use brain_metadata::schema::kind::KindOpError;
+use brain_metadata::schema::predicate::{predicate_schema_declared_victims, PredicateOpError};
 use brain_metadata::statement::crud::statement_reference_count_by_predicate;
+use brain_metadata::statement::StatementOpError;
+use brain_planner::executor::writer::WriteRefusal;
 use brain_protocol::schema::{parse_schema, validate_located_with};
 use brain_protocol::{SchemaReplaceRequest, SchemaReplaceResponse};
 
+use crate::apply::RedbFault;
 use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::handlers::limits::{check_byte_len, SCHEMA_DOCUMENT_MAX_BYTES};
@@ -50,6 +58,139 @@ fn format_reference_count(count: usize) -> String {
         format!("{count}+")
     } else {
         count.to_string()
+    }
+}
+
+fn storage_error(operation: &str, error: impl RedbFault + std::fmt::Display) -> OpError {
+    let detail = format!("{operation}: {error}");
+    if error.storage_fault().is_deterministic() {
+        OpError::PermanentFault(detail)
+    } else {
+        OpError::Internal(detail)
+    }
+}
+
+fn declaration_conflict(error: impl std::fmt::Display) -> OpError {
+    OpError::Refused(WriteRefusal::StateConflict(error.to_string()))
+}
+
+fn predicate_error(operation: &str, error: PredicateOpError) -> OpError {
+    match error {
+        PredicateOpError::Storage(error) => storage_error(operation, error),
+        PredicateOpError::Table(error) => storage_error(operation, error),
+        PredicateOpError::InvalidIdentifier { .. } => OpError::InvalidRequest(error.to_string()),
+        PredicateOpError::AlreadyExists { .. } => declaration_conflict(error),
+        PredicateOpError::Dependency(_) | PredicateOpError::NotFound(_) => {
+            OpError::Internal(format!("{operation}: {error}"))
+        }
+    }
+}
+
+fn relation_type_error(operation: &str, error: RelationTypeOpError) -> OpError {
+    match error {
+        RelationTypeOpError::Storage(error) => storage_error(operation, error),
+        RelationTypeOpError::Table(error) => storage_error(operation, error),
+        RelationTypeOpError::InvalidIdentifier { .. } => OpError::InvalidRequest(error.to_string()),
+        RelationTypeOpError::AlreadyExists { .. } => declaration_conflict(error),
+    }
+}
+
+fn redeclaration_error(error: SchemaApplyError) -> OpError {
+    const OPERATION: &str = "resolve redeclarations";
+    match error {
+        SchemaApplyError::Predicate(error) => predicate_error(OPERATION, error),
+        SchemaApplyError::RelationType(error) => relation_type_error(OPERATION, error),
+        SchemaApplyError::Storage(error)
+        | SchemaApplyError::EntityType(EntityTypeOpError::Storage(error))
+        | SchemaApplyError::Extractor(ExtractorOpError::Storage(error))
+        | SchemaApplyError::Kind(KindOpError::Storage(error))
+        | SchemaApplyError::Hierarchy(HierarchyError::Storage(error)) => {
+            storage_error(OPERATION, error)
+        }
+        SchemaApplyError::Table(error)
+        | SchemaApplyError::EntityType(EntityTypeOpError::Table(error))
+        | SchemaApplyError::Extractor(ExtractorOpError::Table(error))
+        | SchemaApplyError::Kind(KindOpError::Table(error))
+        | SchemaApplyError::Hierarchy(HierarchyError::Table(error)) => {
+            storage_error(OPERATION, error)
+        }
+        SchemaApplyError::Kind(KindOpError::Commit(error)) => storage_error(OPERATION, error),
+        SchemaApplyError::EntityType(EntityTypeOpError::AlreadyExists { .. })
+        | SchemaApplyError::Extractor(ExtractorOpError::AlreadyExists { .. })
+        | SchemaApplyError::Kind(KindOpError::Conflict(_) | KindOpError::Capacity) => {
+            declaration_conflict(error)
+        }
+        SchemaApplyError::Extractor(
+            ExtractorOpError::InvalidIdentifier { .. } | ExtractorOpError::NotSystemNamespace(_),
+        )
+        | SchemaApplyError::Hierarchy(
+            HierarchyError::NotFound(_)
+            | HierarchyError::TierTooLow { .. }
+            | HierarchyError::AlreadyCyclic { .. }
+            | HierarchyError::WouldCloseCycle { .. }
+            | HierarchyError::SearchTooLarge(_),
+        ) => OpError::InvalidRequest(error.to_string()),
+        SchemaApplyError::ExtractorEncode(_)
+        | SchemaApplyError::Extractor(ExtractorOpError::NotFound { .. })
+        | SchemaApplyError::Hierarchy(HierarchyError::KeyDecode(_)) => {
+            OpError::Internal(format!("{OPERATION}: {error}"))
+        }
+    }
+}
+
+fn statement_scan_error(error: StatementOpError) -> OpError {
+    use StatementOpError as E;
+
+    const OPERATION: &str = "statement reference count";
+    match error {
+        E::Storage(error) => storage_error(OPERATION, error),
+        E::Table(error) => storage_error(OPERATION, error),
+        E::Kind(_)
+        | E::NotFound(_)
+        | E::AlreadyExists(_)
+        | E::UnknownPredicate(_)
+        | E::UnknownSubject(_)
+        | E::UnknownEvidenceMemory(_)
+        | E::UnknownObjectEntity(_)
+        | E::ObjectEntityTypeMismatch { .. }
+        | E::SubjectEntityTypeMismatch { .. }
+        | E::InvalidArgument(_)
+        | E::AlreadySuperseded(..)
+        | E::AlreadyTombstoned(_)
+        | E::EventCannotSupersede
+        | E::KindMismatch { .. }
+        | E::SubjectMismatch
+        | E::PredicateMismatch
+        | E::DecodeFailed
+        | E::PredicateOp(_)
+        | E::EntityOp(_) => OpError::Internal(format!("{OPERATION}: {error}")),
+    }
+}
+
+fn relation_scan_error(error: RelationOpError) -> OpError {
+    use RelationOpError as E;
+
+    const OPERATION: &str = "relation reference count";
+    match error {
+        E::Storage(error) => storage_error(OPERATION, error),
+        E::Table(error) => storage_error(OPERATION, error),
+        E::EdgeOp(_)
+        | E::EdgeKey(_)
+        | E::NotFound(_)
+        | E::AlreadyExists(_)
+        | E::UnknownRelationType(_)
+        | E::UnknownEntity(_)
+        | E::InvalidArgument(_)
+        | E::AlreadySuperseded(..)
+        | E::AlreadyTombstoned(_)
+        | E::TypeMismatch { .. }
+        | E::EndpointMismatch
+        | E::CardinalityViolation { .. }
+        | E::EndpointTypeViolation { .. }
+        | E::Hierarchy(_)
+        | E::RelationTypeOp(_)
+        | E::EntityOp(_)
+        | E::Properties(_) => OpError::Internal(format!("{OPERATION}: {error}")),
     }
 }
 
@@ -168,21 +309,21 @@ pub async fn handle_schema_replace(
             .executor
             .tenant_store()?
             .write_txn()
-            .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
+            .map_err(|error| storage_error("open replace pre-check transaction", error))?;
         let redeclared =
             brain_metadata::schema::apply::resolve_redeclarations(&wtxn, &validated, space, now)
-                .map_err(|e| OpError::Internal(format!("resolve redeclarations: {e}")))?;
+                .map_err(redeclaration_error)?;
         let scope = brain_metadata::DeclScope::space(&namespace, space);
         let predicates = predicate_schema_declared_victims(&wtxn, scope, &redeclared.predicates)
-            .map_err(|e| OpError::Internal(format!("predicate victims: {e}")))?;
+            .map_err(|error| predicate_error("predicate victims", error))?;
         let relation_types =
             relation_type_schema_declared_victims(&wtxn, scope, &redeclared.relation_types)
-                .map_err(|e| OpError::Internal(format!("relation type victims: {e}")))?;
+                .map_err(|error| relation_type_error("relation type victims", error))?;
         let mut blockers = Vec::new();
         for victim in predicates {
             let count =
                 statement_reference_count_by_predicate(&wtxn, victim.id, REFERENCING_ROW_SCAN_CAP)
-                    .map_err(|e| OpError::Internal(format!("statement reference count: {e}")))?;
+                    .map_err(statement_scan_error)?;
             if count != 0 {
                 blockers.push(("predicate", victim.name, count));
             }
@@ -190,7 +331,7 @@ pub async fn handle_schema_replace(
         for victim in relation_types {
             let count =
                 relation_reference_count_by_type(&wtxn, victim.id, REFERENCING_ROW_SCAN_CAP)
-                    .map_err(|e| OpError::Internal(format!("relation reference count: {e}")))?;
+                    .map_err(relation_scan_error)?;
             if count != 0 {
                 blockers.push(("relation_type", victim.name, count));
             }
@@ -455,6 +596,77 @@ mod tests {
     fn active(metadata: &SharedMetadataDb) -> Option<u32> {
         let rtxn = metadata.read_txn().unwrap();
         schema_active(&rtxn, brain_metadata::DeclScope::base("acme")).unwrap()
+    }
+
+    fn assert_replace_rolled_back(
+        metadata: &SharedMetadataDb,
+        scope: brain_metadata::tables::scope::TypeScope,
+    ) {
+        assert_eq!(active(metadata), Some(1));
+        let rtxn = metadata.read_txn().unwrap();
+        assert!(
+            brain_metadata::entity::types::entity_type_lookup_rtxn(&rtxn, scope, "Temporary")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_redeclaration_refuses_replace_and_rolls_back() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed_schema(&metadata, V1);
+        let scope = brain_metadata::tables::scope::TypeScope::space(
+            ctx.executor.caller_namespace.raw(),
+            brain_metadata::tables::scope::SPACE_BASE,
+        );
+        let wtxn = metadata.write_txn().unwrap();
+        brain_metadata::entity::types::entity_type_intern(&wtxn, scope, "Widget", vec![1], 0)
+            .unwrap();
+        wtxn.commit().unwrap();
+
+        let document = "namespace acme\n\
+                        define entity_type Temporary {}\n\
+                        define entity_type Widget {}\n";
+        let error = handle_schema_replace(replace_req(document, [61; 16]), &ctx)
+            .await
+            .expect_err("incompatible entity type redeclaration must refuse replace");
+
+        assert_eq!(error.error_code(), crate::error::ErrorCode::StateConflict);
+        assert!(matches!(
+            error,
+            OpError::Refused(WriteRefusal::StateConflict(detail)) if detail.contains("Widget")
+        ));
+        assert_replace_rolled_back(&metadata, scope);
+    }
+
+    #[tokio::test]
+    async fn replace_reference_scan_table_fault_is_storage_error_and_rolls_back() {
+        use brain_metadata::tables::statement::STATEMENTS_TABLE;
+        use redb::TableDefinition;
+
+        let (_dir, ctx, metadata) = build_ctx();
+        seed_schema(&metadata, V1);
+        let wtxn = metadata.write_txn().unwrap();
+        wtxn.delete_table(STATEMENTS_TABLE).unwrap();
+        let wrong_statements = TableDefinition::<u32, u32>::new("statements");
+        drop(wtxn.open_table(wrong_statements).unwrap());
+        wtxn.commit().unwrap();
+
+        let document = "namespace acme\ndefine entity_type Temporary {}\n";
+        let error = handle_schema_replace(replace_req(document, [62; 16]), &ctx)
+            .await
+            .expect_err("a redb table mismatch must fail replace");
+
+        assert_eq!(error.error_code(), crate::error::ErrorCode::PermanentFault);
+        assert!(matches!(
+            error,
+            OpError::PermanentFault(detail) if detail.starts_with("statement reference count: ")
+        ));
+        let scope = brain_metadata::tables::scope::TypeScope::space(
+            ctx.executor.caller_namespace.raw(),
+            brain_metadata::tables::scope::SPACE_BASE,
+        );
+        assert_replace_rolled_back(&metadata, scope);
     }
 
     /// Seed one statement on `acme:prefers` so the replace gate has a row to

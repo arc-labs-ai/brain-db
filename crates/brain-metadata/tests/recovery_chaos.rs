@@ -427,7 +427,8 @@ fn replay_idempotent_relation_link_no_duplicates() {
     let rel = sample_relation_link(0xC3, ty);
     env.write_wal_records(vec![
         record(WalPayload::Encode(encode_payload(20, 5)), T0),
-        record(WalPayload::RelationLink(rel.clone()), T0 + 1),
+        record(WalPayload::Encode(encode_payload(21, 5)), T0 + 1),
+        record(WalPayload::RelationLink(rel.clone()), T0 + 2),
         record(
             WalPayload::Link(LinkPayload {
                 source: NodeRef::Memory(mid(20, 1)),
@@ -435,14 +436,12 @@ fn replay_idempotent_relation_link_no_duplicates() {
                 edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
                 weight: 0.5,
                 origin: EdgeOrigin::Explicit,
-                // The scope of the memory `encode_payload(20, 5)` wrote —
-                // the only tenant whose link can reach it. Slot 21 was
-                // never encoded, which is the absent-endpoint case the edge
-                // replay has always carried through.
+                // The scope both encoded memories live in — the only tenant
+                // whose link can join them.
                 space_id: aid(5),
                 namespace_id: brain_core::NamespaceId::from(5),
             }),
-            T0 + 2,
+            T0 + 3,
         ),
     ]);
 
@@ -452,7 +451,7 @@ fn replay_idempotent_relation_link_no_duplicates() {
         let meta = env.open_meta();
         let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
             .expect("first recover");
-        assert_eq!(report.records_replayed, 3);
+        assert_eq!(report.records_replayed, 4);
 
         let rtxn = meta.read_txn().unwrap();
         let edges = rtxn
@@ -475,6 +474,11 @@ fn replay_idempotent_relation_link_no_duplicates() {
             .count();
         (edges, sidecar, by_ev)
     };
+    assert_eq!(
+        counts_after_first,
+        (2, 1, 2),
+        "one relation edge plus exactly one memory link, one sidecar row, two evidence rows",
+    );
 
     // Second recover on the same metadata file + same WAL. Without
     // a CheckpointEnd in the WAL, durable_lsn stays at 0 and every
@@ -485,7 +489,7 @@ fn replay_idempotent_relation_link_no_duplicates() {
         let meta = env.open_meta();
         let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
             .expect("second recover");
-        assert_eq!(report.records_replayed, 3, "all 3 records re-apply");
+        assert_eq!(report.records_replayed, 4, "all 4 records re-apply");
     }
 
     let counts_after_second = {

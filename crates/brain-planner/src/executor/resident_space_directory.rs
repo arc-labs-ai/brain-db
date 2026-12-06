@@ -35,13 +35,13 @@ pub enum ResidentSpaceDirectoryError {
 /// Refusal retains the supplied file owner for return to its job or explicit
 /// blocking cleanup. The directory does not consume or install that owner.
 pub struct RefusedSpaceOpen {
-    error: ResidentSpaceDirectoryError,
-    resident: ResidentSpaceRecords,
+    error: Box<ResidentSpaceDirectoryError>,
+    resident: Box<ResidentSpaceRecords>,
 }
 
 impl RefusedSpaceOpen {
     pub fn into_parts(self) -> (ResidentSpaceDirectoryError, ResidentSpaceRecords) {
-        (self.error, self.resident)
+        (*self.error, *self.resident)
     }
 }
 
@@ -138,7 +138,10 @@ impl ResidentSpaceDirectory {
                 }
             });
         if let Err(error) = validation {
-            return Err(RefusedSpaceOpen { error, resident });
+            return Err(RefusedSpaceOpen {
+                error: Box::new(error),
+                resident: Box::new(resident),
+            });
         }
         self.budget
             .mark_resident(attempt)

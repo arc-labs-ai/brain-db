@@ -380,7 +380,7 @@ mod tests {
             Err(redb::TableError::TableDoesNotExist(_))
         ));
         drop(txn);
-        let wrong_paths = ShardPaths::at(&paths.metadata_db().with_extension("foreign"));
+        let wrong_paths = ShardPaths::at(paths.metadata_db().with_extension("foreign"));
         assert!(matches!(
             SpaceRepairJournal::new(&db, &wrong_paths, SHARD_ID),
             Err(SpaceRepairJournalError::WrongStore)

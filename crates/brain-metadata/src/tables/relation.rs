@@ -57,13 +57,11 @@
 //!   session-scoped read ranges over one session's relations instead of
 //!   every edge at an endpoint.
 //!
-//! The old `RELATIONS_TABLE` / `RELATIONS_BY_FROM_TABLE` /
-//! `RELATIONS_BY_TO_TABLE` from v1 are gone — the unified edge table
-//! is the directional index.
+//! The unified edge table is the directional index.
 
 use crate::impl_redb_rkyv_value;
 use crate::tables::entity_mention::{
-    MentionAad, MentionKeyError, MentionSeal, SubjectDataKeys, SubjectId,
+    push_hex, MentionKeyError, MentionSeal, RowAad, SubjectDataKeys, SubjectId, SPACE_KEYED,
 };
 use crate::tables::scope::RowScope;
 use brain_core::Relation;
@@ -233,16 +231,7 @@ impl RelationAttribution<'_> {
     }
 }
 
-/// The reserved id standing in the relation AAD's memory slot.
-///
-/// A relation's properties and an entity's mention are two payload
-/// classes sealed through one key source, whose row class is fixed at
-/// `brain:entity-mention:v1`. The class therefore cannot separate them,
-/// and the separator moves into the row id itself: the all-ones id,
-/// which no allocator can mint — a [`MemoryId`] is
-/// `namespace | space_ord | slot | version` and every one of those is
-/// handed out from a cursor starting at zero — so no mention's
-/// associated data can ever equal a relation's.
+/// The reserved id retained in the relation row binding's memory slot.
 const RELATION_PROPERTIES_SLOT: [u8; 16] = [0xFF; 16];
 
 /// The associated data a relation's sealed properties authenticate: the
@@ -251,7 +240,7 @@ const RELATION_PROPERTIES_SLOT: [u8; 16] = [0xFF; 16];
 /// Bound to the space, the relation id, the contributing subject and the
 /// instant the relation was extracted, so a ciphertext cannot be
 /// relocated to another row, subject, space or instant and still open.
-pub struct RelationAad(MentionAad);
+pub struct RelationAad(RowAad);
 
 impl RelationAad {
     /// `subject` is the row's subject column: `None` for a
@@ -264,12 +253,23 @@ impl RelationAad {
         subject: Option<SubjectId>,
         extracted_at_unix_nanos: u64,
     ) -> Self {
-        Self(MentionAad::new(
-            scope,
-            EntityId::from_bytes(relation_id.to_bytes()),
-            subject,
-            MemoryId::from_be_bytes(RELATION_PROPERTIES_SLOT),
-            extracted_at_unix_nanos,
+        let mut row = String::with_capacity(160);
+        push_hex(&mut row, &scope.space_id_bytes);
+        row.push(':');
+        push_hex(&mut row, &relation_id.to_bytes());
+        row.push(':');
+        match subject {
+            Some(subject) => push_hex(&mut row, &subject.to_bytes()),
+            None => row.push_str(SPACE_KEYED),
+        }
+        row.push(':');
+        push_hex(&mut row, &RELATION_PROPERTIES_SLOT);
+        row.push(':');
+        row.push_str(&extracted_at_unix_nanos.to_string());
+        Self(RowAad::new(
+            scope.namespace_id.to_string(),
+            row,
+            "brain:relation-properties",
         ))
     }
 
@@ -343,7 +343,9 @@ pub fn seal_relation_properties(
                 return Ok(None);
             }
             let aad = RelationAad::new(scope, relation_id, None, extracted_at_unix_nanos);
-            Ok(Some(keys.seal_mention(None, &aad.0, properties)?))
+            Ok(Some(MentionSeal::Space(
+                keys.seal_space_payload(&aad.0, properties)?,
+            )))
         }
         RelationAttribution::Subject { subject, keys } => {
             if knowledge {
@@ -353,11 +355,9 @@ pub fn seal_relation_properties(
                 return Ok(None);
             }
             let aad = RelationAad::new(scope, relation_id, Some(*subject), extracted_at_unix_nanos);
-            Ok(Some(keys.seal_mention(
-                Some(*subject),
-                &aad.0,
-                properties,
-            )?))
+            Ok(Some(MentionSeal::Subject(
+                keys.seal_subject_payload(*subject, &aad.0, properties)?,
+            )))
         }
     }
 }
@@ -384,7 +384,15 @@ pub fn relation_properties(
     };
     let subject = m.asserted_by();
     let aad = RelationAad::new(scope, id, subject, m.extracted_at_unix_nanos);
-    keys.open_mention(subject, &aad.0, sealed).map(Some)
+    match (subject, sealed) {
+        (Some(subject), MentionSeal::Subject(sealed)) => {
+            keys.open_subject_payload(subject, &aad.0, sealed).map(Some)
+        }
+        (None, MentionSeal::Space(sealed)) => keys.open_space_payload(&aad.0, sealed).map(Some),
+        (Some(_), MentionSeal::Space(_)) | (None, MentionSeal::Subject(_)) => {
+            Err(MentionKeyError::VariantMismatch)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -821,6 +829,43 @@ mod tests {
                 .unwrap()
                 .map(|p| p.to_vec()),
             Some(r.properties_blob.clone()),
+        );
+    }
+
+    #[test]
+    fn relation_properties_use_the_relation_payload_domain() {
+        let keys = keys();
+        let relation = with_properties(b"relation-properties");
+        let scope = test_scope();
+        let row = metadata_from_relation(
+            &relation,
+            scope,
+            &RelationAttribution::Subject {
+                subject: subject(),
+                keys: &keys,
+            },
+        )
+        .unwrap();
+        let MentionSeal::Subject(ciphertext) = row.sealed_properties.as_ref().unwrap() else {
+            panic!("subject relation properties use the subject key");
+        };
+        let mention_aad = crate::tables::entity_mention::MentionAad::stable(
+            scope,
+            EntityId::from_bytes(relation.id.to_bytes()),
+            Some(subject()),
+            relation.extracted_at_unix_nanos,
+            crate::tables::entity_mention::MentionSequence::FIRST,
+        );
+        assert_eq!(
+            keys.open_subject_payload(subject(), mention_aad.as_row_aad(), ciphertext),
+            Err(MentionKeyError::Unreadable),
+        );
+        assert_eq!(
+            relation_properties(&keys, scope, relation.id, &row)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            relation.properties_blob,
         );
     }
 

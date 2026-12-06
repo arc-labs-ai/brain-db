@@ -31,7 +31,8 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::error::ErrorCode;
 
 use crate::auth::{
-    act_as_grant_violation, derive_scope_from_handshake, hex32, AuthError, AuthStore, RequestScope,
+    act_as_grant_violation, act_as_namespace_violation, act_as_space_violation,
+    derive_scope_from_handshake, hex32, AuthError, AuthStore, RequestScope,
 };
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::request::{RecallScopeWire, RequestBody};
@@ -489,7 +490,7 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
         Opcode::Hello => return on_hello(frame, state, topology),
         Opcode::Auth => return on_auth(frame, state, topology),
         Opcode::Ping => return on_ping(frame),
-        Opcode::Bye => return on_bye(frame),
+        Opcode::Bye => return on_bye(),
         Opcode::ClientPong => return Action::Nothing,
         _ => {}
     }
@@ -542,26 +543,25 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
         }
     };
 
+    if let Some(selector) = brain_protocol::act_as_of(&req) {
+        if let Err(error) = act_as_namespace_violation(&selector.namespace) {
+            return Action::Inline(error_frame_from_op_error(opcode, stream_id, &error));
+        }
+        if let Err((code, message)) = check_act_as(&scope, selector) {
+            return Action::Inline(error_frame(stream_id, code, message));
+        }
+        if let Err(error) = act_as_space_violation(&selector.space) {
+            return Action::Inline(error_frame_from_op_error(opcode, stream_id, &error));
+        }
+    }
+
     // SUBSCRIBE / UNSUBSCRIBE / CANCEL_STREAM bypass
     // the shard-dispatch path: they mutate the connection-layer
     // SubscriptionRegistry rather than fanning a request to brain_ops.
-    let stream_id = frame.header.stream_id_u32();
     let req = match req {
         RequestBody::Subscribe(sub_req) => {
-            // SUBSCRIBE supports `act_as` the same way every other
-            // act-as-capable op does, but reaches the R1/R2 checks here
-            // instead of via the normal `act_as_of` block below (this
-            // branch returns before that point) because SUBSCRIBE
-            // structurally bypasses `brain_ops::dispatch` entirely. The
-            // checks themselves — and the effective-identity / shard
-            // routing they gate — are the exact same logic the normal
-            // path runs; see `check_act_as` and `pick_target_shard`'s
-            // `act_as` branch.
             let (effective_space, effective_namespace, target_shard) = match &sub_req.act_as {
                 Some(a) => {
-                    if let Err((code, message)) = check_act_as(&scope, a) {
-                        return Action::Inline(error_frame(stream_id, code, message));
-                    }
                     let routing = topology.routing.load_full();
                     // Ingress hashing: derive the 16-byte effective space from
                     // the structured string selector (namespace folded into the
@@ -618,19 +618,6 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
         }
         other => other,
     };
-
-    // Effective-identity (`act_as`) enforcement, fully generic over
-    // whichever op variants `act_as_of` matches — no verb is special-cased
-    // here. When a request carries an `act_as` selector, the connection
-    // principal must (R1) hold the ACT_AS grant and (R2) name a target
-    // namespace inside its `may_act` allowlist. Denials are hard: a
-    // failed act_as request is rejected with `ActAsDenied`, never silently
-    // downgraded to the principal's own identity.
-    if let Some(a) = brain_protocol::act_as_of(&req) {
-        if let Err((code, message)) = check_act_as(&scope, a) {
-            return Action::Inline(error_frame(stream_id, code, message));
-        }
-    }
 
     // Route + dispatch. An `act_as` request lands on the target identity's
     // shard so the impersonated write joins that identity's timeline and
@@ -725,7 +712,7 @@ fn on_hello(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action 
     let negotiated =
         match brain_protocol::connection::handshake::negotiate(&hello, &topology.server_caps) {
             Ok(n) => n,
-            Err(_) => {
+            Err(ProtocolError::BadVersion { .. }) => {
                 let server_max = topology
                     .server_caps
                     .supported_versions
@@ -740,6 +727,13 @@ fn on_hello(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action 
                     &format!(
                         "no mutual version (client max={client_max}, server max={server_max})"
                     ),
+                ));
+            }
+            Err(e) => {
+                return Action::CloseWith(error_frame(
+                    0,
+                    protocol_error_to_code(&e),
+                    &e.to_string(),
                 ));
             }
         };
@@ -861,11 +855,8 @@ fn on_ping(frame: Frame) -> Action {
     ))
 }
 
-fn on_bye(frame: Frame) -> Action {
-    // Echo a BYE back, then close. The protocol uses the same `Bye`
-    // opcode for both directions, so we hand-build
-    // the frame rather than going through `ResponseBody`.
-    let reply = Frame::new(Opcode::Bye.as_u16(), FLAG_EOS, 0, frame.payload.clone());
+fn on_bye() -> Action {
+    let reply = Frame::new(Opcode::Bye.as_u16(), FLAG_EOS, 0, Vec::new());
     Action::CloseWith(reply)
 }
 
@@ -932,10 +923,11 @@ pub(crate) async fn run_op_dispatch(
         },
         None => op.scope.to_caller(op.connection_id),
     };
+    let opcode = op.req.opcode();
     if matches!(&op.req, RequestBody::Recall(recall) if recall.scope == RecallScopeWire::Namespace)
     {
         if let Err(error) = caller.require(bits::RECALL, "RECALL") {
-            return vec![error_frame_from_op_error(stream_id, &error)];
+            return vec![error_frame_from_op_error(opcode, stream_id, &error)];
         }
         return vec![error_frame(
             stream_id,
@@ -961,7 +953,7 @@ pub(crate) async fn run_op_dispatch(
     // per RFC 8693 the acting party is never erased from the audit trail.
     let request_span = tracing::info_span!(
         "client.request",
-        brain.operation = ?op.req.opcode(),
+        brain.operation = ?opcode,
         brain.space_id = %caller.space_id.0,
         brain.shard = op.target_shard,
         brain.stream_id = stream_id,
@@ -1042,7 +1034,7 @@ pub(crate) async fn run_op_dispatch(
             ErrorCode::ShardUnavailable,
             "shard is no longer accepting requests",
         )],
-        Err(DispatchError::Op(e)) => vec![error_frame_from_op_error(stream_id, &e)],
+        Err(DispatchError::Op(e)) => vec![error_frame_from_op_error(opcode, stream_id, &e)],
     }
 }
 
@@ -1118,7 +1110,10 @@ fn classify_txn_route_outcome(
 fn is_transient_dispatch_error(e: &DispatchError) -> bool {
     match e {
         DispatchError::ShardDisconnected => true,
-        DispatchError::Op(brain_ops::error::OpError::TxnStoreFull) => false,
+        DispatchError::Op(
+            brain_ops::error::OpError::TxnStoreFull
+            | brain_ops::error::OpError::NamespaceTxnQuota { .. },
+        ) => false,
         DispatchError::Op(op) => matches!(
             op.error_code(),
             brain_ops::error::ErrorCode::Overloaded | brain_ops::error::ErrorCode::InternalError
@@ -1130,13 +1125,7 @@ fn is_transient_dispatch_error(e: &DispatchError) -> bool {
 // Routing helpers
 // ---------------------------------------------------------------------------
 
-/// R1 (`ACT_AS` grant) + R2 (`may_act` allowlist, wildcard-`"*"`-aware)
-/// authorization for an `act_as` selector. Returns `Err((code,
-/// message))` on denial — always `ErrorCode::ActAsDenied`, the same
-/// code and the same two checks every act-as-capable op's normal
-/// dispatch path enforces. The single point both the normal
-/// `act_as_of` block and SUBSCRIBE's structurally-separate branch
-/// call into, so the two can never drift.
+/// Authorize the selector's namespace and delegated grant before routing.
 fn check_act_as(
     scope: &RequestScope,
     a: &brain_protocol::ActAs,
@@ -1369,37 +1358,48 @@ fn error_details_for(e: &OpError) -> Option<ErrorDetails> {
     }
 }
 
-fn error_frame_from_op_error(stream_id: u32, e: &OpError) -> Frame {
-    let (code, retry_after_ms) = match e.error_code() {
-        brain_ops::error::ErrorCode::InvalidRequest => (ErrorCode::InvalidArgument, None),
-        brain_ops::error::ErrorCode::NotFound => (ErrorCode::MemoryNotFound, None),
-        brain_ops::error::ErrorCode::EntityNotFound => (ErrorCode::EntityNotFound, None),
-        brain_ops::error::ErrorCode::StatementNotFound => (ErrorCode::StatementNotFound, None),
-        brain_ops::error::ErrorCode::QuotaExceeded => (ErrorCode::RateLimited, None),
-        brain_ops::error::ErrorCode::Unauthorized => (ErrorCode::PermissionDenied, None),
-        brain_ops::error::ErrorCode::Conflict => (ErrorCode::IdempotencyConflict, None),
-        brain_ops::error::ErrorCode::TxnExpired => (ErrorCode::TransactionTimeout, None),
-        brain_ops::error::ErrorCode::TxnNotFound => (ErrorCode::TxnNotFound, None),
-        brain_ops::error::ErrorCode::TransactionTooLarge => (ErrorCode::TransactionTooLarge, None),
-        brain_ops::error::ErrorCode::PredicateNotInSchema => {
-            (ErrorCode::PredicateNotInSchema, None)
-        }
-        brain_ops::error::ErrorCode::RelationTypeNotInSchema => {
-            (ErrorCode::RelationTypeNotInSchema, None)
-        }
-        brain_ops::error::ErrorCode::CardinalityViolation => {
-            (ErrorCode::CardinalityViolation, None)
-        }
-        brain_ops::error::ErrorCode::LlmCredentialMissing => {
-            (ErrorCode::LlmCredentialMissing, None)
-        }
-        brain_ops::error::ErrorCode::Overloaded => (ErrorCode::Overloaded, Some(1000u32)),
-        brain_ops::error::ErrorCode::ShardStorageFaulted => (ErrorCode::ShardStorageFaulted, None),
-        brain_ops::error::ErrorCode::PermanentFault => (ErrorCode::UnrecoverableInternal, None),
-        brain_ops::error::ErrorCode::InternalError => (ErrorCode::Internal, None),
+fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Frame {
+    use brain_ops::error::ErrorCode as OpCode;
+
+    let op_code = e.error_code();
+    let (code, retry_after_ms) = match op_code {
+        OpCode::InvalidRequest | OpCode::NotFound => (ErrorCode::InvalidArgument, None),
+        OpCode::MemoryNotFound => (ErrorCode::MemoryNotFound, None),
+        OpCode::EntityNotFound => (ErrorCode::EntityNotFound, None),
+        OpCode::StatementNotFound => (ErrorCode::StatementNotFound, None),
+        OpCode::SubscriptionNotFound => (ErrorCode::SubscriptionNotFound, None),
+        OpCode::EntityMergeConflict => (ErrorCode::EntityMergeConflict, None),
+        OpCode::EntityTypeMismatch => (ErrorCode::EntityTypeMismatch, None),
+        OpCode::StatementObjectTypeMismatch => (ErrorCode::StatementObjectTypeMismatch, None),
+        OpCode::StatementContradictsExisting => (ErrorCode::StatementContradictsExisting, None),
+        OpCode::StateConflict => (ErrorCode::TransactionConflict, None),
+        OpCode::QuotaExceeded => (ErrorCode::RateLimited, None),
+        OpCode::Unauthorized => (ErrorCode::PermissionDenied, None),
+        OpCode::Conflict => (ErrorCode::IdempotencyConflict, None),
+        OpCode::TxnExpired => (ErrorCode::TransactionTimeout, None),
+        OpCode::TxnNotFound => (ErrorCode::TxnNotFound, None),
+        OpCode::TransactionTooLarge => (ErrorCode::TransactionTooLarge, None),
+        OpCode::PredicateNotInSchema => (ErrorCode::PredicateNotInSchema, None),
+        OpCode::RelationTypeNotInSchema => (ErrorCode::RelationTypeNotInSchema, None),
+        OpCode::CardinalityViolation => (ErrorCode::CardinalityViolation, None),
+        OpCode::LlmCredentialMissing => (ErrorCode::LlmCredentialMissing, None),
+        OpCode::Overloaded => (ErrorCode::Overloaded, Some(1000)),
+        OpCode::ShardStorageFaulted => (ErrorCode::ShardStorageFaulted, None),
+        OpCode::PermanentFault => (ErrorCode::UnrecoverableInternal, None),
+        OpCode::InternalError => (ErrorCode::Internal, None),
     };
+    let wire_code = ErrorCodeWire::from(code) as u16;
+    if matches!(op_code, OpCode::InternalError | OpCode::PermanentFault) {
+        tracing::warn!(
+            opcode = %format_args!("{:#06x}", opcode.as_u16()),
+            stream_id,
+            code = wire_code,
+            error = %e,
+            "operation failed"
+        );
+    }
     let body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(code) as u16,
+        code: wire_code,
         category: ErrorCategoryWire::from(code.category()) as u8,
         message: e.to_string(),
         details: error_details_for(e),
@@ -2824,8 +2824,9 @@ mod tests {
     fn txn_route_begin_store_full_matches_overloaded_wire_frame() {
         use brain_ops::error::OpError;
 
-        let refused = error_frame_from_op_error(7, &OpError::TxnStoreFull);
+        let refused = error_frame_from_op_error(Opcode::TxnBegin, 7, &OpError::TxnStoreFull);
         let overloaded = error_frame_from_op_error(
+            Opcode::TxnBegin,
             7,
             &OpError::Overloaded("transaction store capacity reached".into()),
         );
@@ -2978,10 +2979,66 @@ mod tests {
             org_id: [0u8; 16],
             user_id: [0u8; 16],
             namespace: "acme".to_owned(),
+            space_name: None,
             permissions: 0,
             may_act: Vec::new(),
             key_hash: [0u8; 32],
         }
+    }
+
+    #[test]
+    fn space_list_key_name_is_carried_only_for_the_bound_effective_scope() {
+        let bound_name = "service:worker";
+        let bound_id = SpaceId::derive_from_string("acme", bound_name);
+        let mut scope = test_scope();
+        scope.space_id = bound_id;
+        scope.space_name = Some(bound_name.to_owned());
+
+        let same_scope = scope
+            .to_effective_caller(
+                &brain_protocol::ActAs {
+                    namespace: "acme".into(),
+                    space: String::new(),
+                    subject: String::new(),
+                    grant: 0,
+                },
+                [1; 16],
+            )
+            .expect("empty selector retains same-namespace bound scope");
+        assert_eq!(same_scope.space_id, bound_id);
+        assert_eq!(same_scope.space_string, bound_name);
+
+        let mut opaque_scope = scope.clone();
+        opaque_scope.space_name = None;
+        assert!(opaque_scope.to_caller([1; 16]).space_string.is_empty());
+
+        let other_namespace = scope
+            .to_effective_caller(
+                &brain_protocol::ActAs {
+                    namespace: "other".into(),
+                    space: String::new(),
+                    subject: String::new(),
+                    grant: 0,
+                },
+                [1; 16],
+            )
+            .expect("valid explicit namespace");
+        assert_eq!(other_namespace.namespace, "other");
+        assert!(other_namespace.space_string.is_empty());
+
+        let explicit_other_space = scope
+            .to_effective_caller(
+                &brain_protocol::ActAs {
+                    namespace: "other".into(),
+                    space: "target:space".into(),
+                    subject: String::new(),
+                    grant: 0,
+                },
+                [1; 16],
+            )
+            .expect("valid explicit target space");
+        assert_eq!(explicit_other_space.space_string, "target:space");
+        assert_ne!(explicit_other_space.space_string, bound_name);
     }
 
     /// Dispatching a `TXN_COMMIT` must NOT demote the route at dispatch time.
@@ -3189,11 +3246,198 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn all_ops_error_codes_reach_the_wire() {
+        use brain_planner::executor::writer::WriteRefusal;
+
+        let missing = |what| OpError::NotFound {
+            what,
+            detail: "missing row".into(),
+        };
+        let cases = [
+            (
+                OpError::InvalidRequest("bad field".into()),
+                ErrorCodeWire::InvalidArgument,
+            ),
+            (missing("relation"), ErrorCodeWire::InvalidArgument),
+            (missing("memory"), ErrorCodeWire::MemoryNotFound),
+            (missing("entity"), ErrorCodeWire::EntityNotFound),
+            (missing("statement"), ErrorCodeWire::StatementNotFound),
+            (missing("subscription"), ErrorCodeWire::SubscriptionNotFound),
+            (
+                OpError::Refused(WriteRefusal::EntityMergeConflict("merged".into())),
+                ErrorCodeWire::EntityMergeConflict,
+            ),
+            (
+                OpError::Refused(WriteRefusal::EntityTypeMismatch("different types".into())),
+                ErrorCodeWire::EntityTypeMismatch,
+            ),
+            (
+                OpError::Refused(WriteRefusal::StatementObjectTypeMismatch(
+                    "wrong type".into(),
+                )),
+                ErrorCodeWire::StatementObjectTypeMismatch,
+            ),
+            (
+                OpError::Refused(WriteRefusal::StatementContradictsExisting(
+                    "contested".into(),
+                )),
+                ErrorCodeWire::StatementContradictsExisting,
+            ),
+            (
+                OpError::Refused(WriteRefusal::NameTaken("duplicate name".into())),
+                ErrorCodeWire::TransactionConflict,
+            ),
+            (
+                OpError::QuotaExceeded("limit".into()),
+                ErrorCodeWire::RateLimited,
+            ),
+            (
+                OpError::Unauthorized("denied".into()),
+                ErrorCodeWire::PermissionDenied,
+            ),
+            (
+                OpError::Conflict("different request body for request id".into()),
+                ErrorCodeWire::IdempotencyConflict,
+            ),
+            (OpError::TxnExpired, ErrorCodeWire::TransactionTimeout),
+            (OpError::TxnNotFound, ErrorCodeWire::TxnNotFound),
+            (
+                OpError::TransactionTooLarge { ops: 2, cap: 1 },
+                ErrorCodeWire::TransactionTooLarge,
+            ),
+            (
+                OpError::PredicateNotInSchema {
+                    predicate: "acme:x".into(),
+                    namespace: "acme".into(),
+                    version: 1,
+                },
+                ErrorCodeWire::PredicateNotInSchema,
+            ),
+            (
+                OpError::RelationTypeNotInSchema {
+                    type_name: "acme:knows".into(),
+                    namespace: "acme".into(),
+                    version: 1,
+                },
+                ErrorCodeWire::RelationTypeNotInSchema,
+            ),
+            (
+                OpError::CardinalityViolation {
+                    relation_type: "acme:knows".into(),
+                    kind: "OneToOne",
+                    existing: 2,
+                    limit: 1,
+                },
+                ErrorCodeWire::CardinalityViolation,
+            ),
+            (
+                OpError::LlmCredentialMissing {
+                    namespace: "acme".into(),
+                    detail: "no credential".into(),
+                },
+                ErrorCodeWire::LlmCredentialMissing,
+            ),
+            (OpError::TxnStoreFull, ErrorCodeWire::Overloaded),
+            (
+                OpError::ShardStorageFaulted {
+                    detail: "WAL fault".into(),
+                },
+                ErrorCodeWire::ShardStorageFaulted,
+            ),
+            (
+                OpError::PermanentFault("corrupt row".into()),
+                ErrorCodeWire::UnrecoverableInternal,
+            ),
+            (
+                OpError::Internal("read failed".into()),
+                ErrorCodeWire::Internal,
+            ),
+        ];
+
+        for (op_error, expected) in cases {
+            let frame = error_frame_from_op_error(Opcode::TxnCommit, 7, &op_error);
+            assert_eq!(frame.header.stream_id_u32(), 7);
+            let ResponseBody::Error(error) =
+                ResponseBody::decode(Opcode::Error, &frame.payload).unwrap()
+            else {
+                panic!("expected an error response");
+            };
+            assert_eq!(error.code, expected as u16, "{op_error}");
+            assert_eq!(error.message, op_error.to_string());
+            if expected == ErrorCodeWire::TransactionConflict {
+                assert_eq!(error.category, ErrorCategoryWire::Conflict as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn op_faults_emit_one_warn_each_with_request_context() {
+        use std::io::{self, Write};
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .finish();
+
+        let faults = [
+            (
+                OpError::Internal("read failed".into()),
+                ErrorCodeWire::Internal,
+            ),
+            (
+                OpError::PermanentFault("corrupt row".into()),
+                ErrorCodeWire::UnrecoverableInternal,
+            ),
+        ];
+        tracing::subscriber::with_default(subscriber, || {
+            for (fault, _) in &faults {
+                let _frame = error_frame_from_op_error(Opcode::TxnCommit, 7, fault);
+            }
+            let _frame = error_frame_from_op_error(Opcode::TxnCommit, 7, &OpError::TxnNotFound);
+        });
+
+        let bytes = log.0.lock().unwrap();
+        let events: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(events.len(), faults.len());
+        for (event, (fault, expected)) in events.iter().zip(&faults) {
+            assert_eq!(event["level"], "WARN");
+            let fields = &event["fields"];
+            assert_eq!(fields["opcode"], "0x0041");
+            assert_eq!(fields["stream_id"], 7);
+            assert_eq!(fields["code"], *expected as u16);
+            assert_eq!(fields["error"], fault.to_string());
+        }
+    }
+
     /// A corrupt row has no useful retry delay: the wire category must tell
     /// clients and HTTP proxies to stop immediately.
     #[test]
     fn permanent_fault_error_frame_is_operator_intervention() {
         let frame = error_frame_from_op_error(
+            Opcode::RecallReq,
             7,
             &brain_ops::error::OpError::PermanentFault("chain dangling at 7".into()),
         );

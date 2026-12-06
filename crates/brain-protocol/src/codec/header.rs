@@ -28,7 +28,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::codec::crc::header_crc;
 use crate::error::ProtocolError;
-use crate::{MAGIC, MAX_PAYLOAD_BYTES};
+use crate::{HEADER_SIZE, MAGIC, MAX_PAYLOAD_BYTES};
 
 /// Wire protocol version.
 ///
@@ -108,6 +108,13 @@ impl PartialEq for Header {
 impl Eq for Header {}
 
 impl Header {
+    /// Decode and validate a fixed-size wire header.
+    pub fn decode(bytes: &[u8; HEADER_SIZE]) -> Result<Self, ProtocolError> {
+        let header: Self = bytemuck::cast(*bytes);
+        header.validate()?;
+        Ok(header)
+    }
+
     /// Build a new header for the given opcode/flags/stream/payload, computing
     /// and storing the header CRC32C.
     ///

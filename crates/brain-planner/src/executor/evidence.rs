@@ -2,7 +2,8 @@ use brain_core::{
     EntityId, MemoryId, Statement, StatementId, StatementObject, StatementValue, SubjectRef,
 };
 use brain_metadata::entity::ops::{
-    entity_get, entity_identity_get, entity_mentions, rendered_name_from, MentionResidency,
+    entity_get, entity_identity_get, entity_mention_views, entity_mentions_for_session,
+    rendered_name_from, MentionResidency,
 };
 use brain_metadata::statement::statement_get;
 use brain_metadata::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
@@ -73,11 +74,16 @@ fn render_entity(
             .and_then(|entity| entity.canonical_name);
     };
     let identity = entity_identity_get(rtxn, id).ok()??;
-    let mentions: Vec<_> = entity_mentions(rtxn, id)
-        .ok()?
-        .into_iter()
-        .filter(|mention| sessions.contains(mention.session_id.into()))
-        .collect();
+    let mut mentions = Vec::new();
+    if sessions.0.is_empty() {
+        mentions = entity_mention_views(rtxn, keys, id).ok()?;
+    } else {
+        for session in &sessions.0 {
+            mentions.extend(
+                entity_mentions_for_session(rtxn, keys, identity.scope(), id, *session).ok()?,
+            );
+        }
+    }
     rendered_name_from(identity.scope(), keys, &mentions, MentionResidency::Live)
         .map(|name| name.canonical_name)
 }
@@ -116,5 +122,96 @@ fn render_value(value: &StatementValue) -> String {
         StatementValue::Bool(b) => b.to_string(),
         StatementValue::UnixNanos(t) => t.to_string(),
         StatementValue::Blob(b) => format!("<{} bytes>", b.len()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::common::SessionScope;
+    use brain_core::{EntityId, MemoryId, NamespaceId, SessionId, SpaceId};
+    use brain_metadata::entity::ops::{entity_mention_record, entity_put, MentionWrite};
+    use brain_metadata::entity::types::entity_type_intern;
+    use brain_metadata::tables::entity_mention::fixture_entity_keys;
+    use brain_metadata::{MetadataDb, TypeScope};
+    use std::sync::Arc;
+
+    #[test]
+    fn evidence_mentions_require_a_live_citation_in_the_requested_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .expect("metadata")
+            .with_entity_keys(Arc::new(fixture_entity_keys()));
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::from([7; 16]));
+        let keys = db.entity_keys().expect("entity keys");
+        let entity = EntityId::new();
+        let wtxn = db.write_txn().expect("write txn");
+        let entity_type = entity_type_intern(
+            &wtxn,
+            TypeScope::base(NamespaceId::SYSTEM.raw()),
+            "brain:Person",
+            Vec::new(),
+            0,
+        )
+        .expect("entity type");
+        entity_put(
+            &wtxn,
+            keys,
+            scope,
+            entity,
+            entity_type,
+            &MentionWrite::named(
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId(7),
+                MemoryId::from_raw(701),
+                1,
+                "Acme",
+            ),
+        )
+        .expect("first spelling");
+        entity_mention_record(
+            &wtxn,
+            keys,
+            entity,
+            &MentionWrite::named(
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId(8),
+                MemoryId::from_raw(801),
+                2,
+                "Acme Corporation",
+            ),
+        )
+        .expect("second session spelling");
+        wtxn.commit().expect("commit");
+
+        let rtxn = db.read_txn().expect("read txn");
+        let keys = db.entity_keys().expect("entity keys");
+        assert_eq!(
+            render_subject(
+                &rtxn,
+                keys,
+                &SubjectRef::Entity(entity),
+                Some(&SessionScope(vec![SessionId(7)])),
+            )
+            .as_deref(),
+            Some("Acme")
+        );
+        assert_eq!(
+            render_subject(
+                &rtxn,
+                keys,
+                &SubjectRef::Entity(entity),
+                Some(&SessionScope(vec![SessionId(8)])),
+            )
+            .as_deref(),
+            Some("Acme Corporation")
+        );
+        assert!(render_subject(
+            &rtxn,
+            keys,
+            &SubjectRef::Entity(entity),
+            Some(&SessionScope(vec![SessionId(99)])),
+        )
+        .is_none());
     }
 }

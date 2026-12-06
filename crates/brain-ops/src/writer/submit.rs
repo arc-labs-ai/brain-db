@@ -36,10 +36,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use brain_core::{MemoryId, MemoryKind, NodeRef, SessionId, SubjectId, VECTOR_DIM};
+use brain_core::edges::edge::EdgeWeight;
+use brain_core::{EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId, SubjectId, VECTOR_DIM};
 use brain_index::{PendingAdmissionError, PendingMutation};
 use brain_metadata::frame_crypto::FrameCrypto;
 use brain_metadata::{memory_vector_pointer_put, SealedUnder, VectorPointer};
+use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::WriterError;
 use brain_protocol::EventType;
 use brain_storage::frames::pipeline::FrameAppender;
@@ -471,8 +473,10 @@ impl RealWriterHandle {
     ///
     /// # Errors
     /// - [`WriterError::NotFound`] for missing rows.
+    /// - [`WriterError::Refused`] when a write violates a domain rule.
     /// - [`WriterError::PendingIndexFull`] when publication must free pending slots.
-    /// - [`WriterError::InvalidRequest`] when the memory batch exceeds total capacity.
+    /// - [`WriterError::InvalidRequest`] for an invalid LINK weight or a memory
+    ///   batch that exceeds total capacity.
     /// - [`WriterError::Internal`] for storage / apply failures (the
     ///   wtxn auto-rolls-back on drop).
     /// - [`WriterError::StorageFaulted`] when the shard WAL is terminally
@@ -483,7 +487,14 @@ impl RealWriterHandle {
         let start = Instant::now();
         let metrics = self.writer_metrics().clone();
 
-        // 0. Embedding-model gate. A vector produced by a model other
+        // 0a. An out-of-range built-in LINK weight refuses the whole write
+        //     before WAL append, leaving no record for recovery.
+        if let Err(e) = refuse_invalid_link_weight(&write) {
+            record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+            return Err(e);
+        }
+
+        // 0b. Embedding-model gate. A vector produced by a model other
         //    than the one this shard's arena holds is refused
         //    here — ahead of the WAL append, so no record survives for
         //    recovery to replay, and ahead of the HNSW side effects and
@@ -1195,6 +1206,21 @@ fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), Write
     Ok(())
 }
 
+fn refuse_invalid_link_weight(write: &Write) -> Result<(), WriterError> {
+    for phase in &write.phases {
+        if let Phase::Link {
+            kind: EdgeKindRef::Builtin(kind),
+            weight,
+            ..
+        } = phase
+        {
+            EdgeWeight::new(*weight, *kind)
+                .map_err(|err| WriterError::InvalidRequest(format!("LINK {err}")))?;
+        }
+    }
+    Ok(())
+}
+
 fn pending_index_mutation(phase: &Phase) -> Option<PendingMutation<'_>> {
     match phase {
         Phase::UpsertMemory { id, vector, .. } => {
@@ -1541,10 +1567,8 @@ fn map_apply_err(e: ApplyError) -> WriterError {
         ApplyError::NotFound { what, detail } => WriterError::NotFound { what, detail },
         ApplyError::Invariant(s) => WriterError::Internal(format!("invariant: {s}")),
         ApplyError::SchemaAdmission(s) => WriterError::InvalidRequest(format!("schema: {s}")),
-        // The one apply error that is the caller's, not ours. `WriterError::
-        // Conflict` already maps to `ErrorCode::Conflict` on the wire, which
-        // the edge renders as 409 — a status clients do not retry.
-        ApplyError::Conflict(s) => WriterError::Conflict(s),
+        ApplyError::Conflict(s) => WriterError::Refused(WriteRefusal::StateConflict(s)),
+        ApplyError::Refused(refusal) => WriterError::Refused(refusal),
         ApplyError::InvalidRequest(s) => WriterError::InvalidRequest(s),
         ApplyError::Metadata(s) => WriterError::Internal(format!("metadata: {s}")),
         ApplyError::PhaseMisShape(s) => WriterError::Internal(format!("phase mis-shape: {s}")),
@@ -1557,24 +1581,56 @@ mod tests {
     use crate::apply::StorageFault;
     use redb::ReadableTable;
 
-    /// A duplicate canonical name is the caller's doing, so it must leave the
-    /// writer as a conflict — not an internal error.
-    ///
-    /// Flattening it into `ApplyError::Metadata` maps it to
-    /// `WriterError::Internal`, which reaches a client as 500/502. A client
-    /// that reads the status then retries a write the engine refuses every
-    /// time: observed live as `create_entity` returning 502 with
-    /// `brain Internal: writer rejected: ... duplicate canonical_name "ada"`,
-    /// which tells the agent the failure might be transient.
     #[test]
-    fn a_duplicate_canonical_name_leaves_the_writer_as_a_conflict() {
-        let err = map_apply_err(ApplyError::Conflict(
-            r#"entity_put: duplicate canonical_name "ada""#.into(),
-        ));
-        match err {
-            WriterError::Conflict(detail) => assert!(detail.contains("duplicate canonical_name")),
-            other => panic!("expected WriterError::Conflict, got {other:?}"),
+    fn typed_refusals_keep_their_detail_and_ops_code() {
+        use crate::error::{ErrorCode, OpError};
+        use brain_planner::ExecError;
+
+        let detail = "refusal detail";
+        let cases = [
+            (
+                WriteRefusal::EntityMergeConflict(detail.into()),
+                ErrorCode::EntityMergeConflict,
+            ),
+            (
+                WriteRefusal::EntityTypeMismatch(detail.into()),
+                ErrorCode::EntityTypeMismatch,
+            ),
+            (
+                WriteRefusal::NameTaken(detail.into()),
+                ErrorCode::StateConflict,
+            ),
+            (
+                WriteRefusal::StatementObjectTypeMismatch(detail.into()),
+                ErrorCode::StatementObjectTypeMismatch,
+            ),
+            (
+                WriteRefusal::StatementContradictsExisting(detail.into()),
+                ErrorCode::StatementContradictsExisting,
+            ),
+            (
+                WriteRefusal::StateConflict(detail.into()),
+                ErrorCode::StateConflict,
+            ),
+        ];
+        for (refusal, expected) in cases {
+            let error = map_apply_err(ApplyError::Refused(refusal));
+            assert!(matches!(&error, WriterError::Refused(_)));
+            assert_eq!(error.to_string(), detail);
+            assert_eq!(
+                OpError::from(ExecError::WriterFailed(error)).error_code(),
+                expected
+            );
         }
+    }
+
+    #[test]
+    fn apply_conflict_is_a_state_refusal() {
+        let error = map_apply_err(ApplyError::Conflict("duplicate name".into()));
+        assert!(matches!(
+            error,
+            WriterError::Refused(WriteRefusal::StateConflict(detail)) if detail == "duplicate name"
+        ));
     }
 
     /// A client that reads a retryable status retries a write the engine
@@ -3561,6 +3617,8 @@ mod tests {
             matches!(err, WriterError::Conflict(_)),
             "expected Conflict, got {err:?}"
         );
+        let error = crate::error::OpError::from(brain_planner::ExecError::WriterFailed(err));
+        assert_eq!(error.error_code(), crate::error::ErrorCode::Conflict);
     }
 
     /// Test C. An entry whose `created_at + 24h` is in the past reads

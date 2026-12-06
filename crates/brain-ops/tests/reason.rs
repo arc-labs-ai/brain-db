@@ -1,7 +1,10 @@
 //! Integration tests for `handle_reason`. Edges are inserted via
 //! wire LINK.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use brain_core::{
     EdgeKind, Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
@@ -13,6 +16,7 @@ use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
+use brain_ops::handlers::limits::REASONING_TEXT_MAX_BYTES;
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
@@ -45,6 +49,25 @@ impl Dispatcher for NopDispatcher {
     }
 }
 
+struct CountingDispatcher(Arc<AtomicUsize>);
+
+impl Dispatcher for CountingDispatcher {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
+    }
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        self.0.fetch_add(texts.len(), Ordering::SeqCst);
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    fn fingerprint(&self) -> [u8; 16] {
+        [0; 16]
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fixture.
 // ---------------------------------------------------------------------------
@@ -62,6 +85,14 @@ fn make_id(i: u64) -> MemoryId {
 }
 
 async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) -> Fixture {
+    build_fixture_with_dispatcher(n_memories, edges, Arc::new(NopDispatcher)).await
+}
+
+async fn build_fixture_with_dispatcher(
+    n_memories: usize,
+    edges: &[(usize, EdgeKind, usize)],
+    dispatcher: Arc<dyn Dispatcher>,
+) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let db_path = tempdir.path().join("metadata.redb");
     let metadata = MetadataDb::open(&db_path).unwrap();
@@ -72,7 +103,7 @@ async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) ->
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let metadata: SharedMetadataDb = Arc::new(metadata);
     let executor = brain_ops::test_support::keyed_executor_for_tests(
-        Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
+        dispatcher,
         shared,
         hnsw_writer,
         metadata.clone(),
@@ -361,7 +392,78 @@ fn reason_by_text_preserves_claim() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. trace = false (default): terminal frame carries no trace payload.
+// 6. ByText observation: byte cap refused before planning.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reason_by_text_enforces_observation_byte_cap() {
+    run_in_glommio(|| async {
+        let fix = build_fixture(0, &[]).await;
+        let at_cap = "é".repeat(REASONING_TEXT_MAX_BYTES / "é".len());
+        let req = reason_req(ObservationInput::ByText(at_cap.clone()), 2, 5);
+        dispatch(
+            RequestBody::Reason(req),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+
+        let req = reason_req(ObservationInput::ByText(at_cap + "a"), 0, 5);
+        let err = dispatch(
+            RequestBody::Reason(req),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+        assert!(
+            matches!(&err, OpError::InvalidField { field, .. } if field == "observation"),
+            "expected InvalidField for observation, got {err:?}"
+        );
+    })
+}
+
+#[test]
+fn reason_session_filter_limit_accepts_1024_and_rejects_1025_before_planning() {
+    run_in_glommio(|| async {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fix =
+            build_fixture_with_dispatcher(1, &[], Arc::new(CountingDispatcher(calls.clone())))
+                .await;
+        let mut at_limit = reason_req(ObservationInput::ByMemoryId(fix.ids[0].into()), 2, 5);
+        at_limit.session_filter = Some((0..1024).collect());
+        assert!(dispatch(
+            RequestBody::Reason(at_limit),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .is_ok());
+        let calls_before_oversized = calls.load(Ordering::SeqCst);
+
+        let mut oversized = reason_req(ObservationInput::ByText("claim".into()), 2, 5);
+        oversized.session_filter = Some((0..1025).collect());
+        let err = dispatch(
+            RequestBody::Reason(oversized),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+        assert!(matches!(&err, OpError::InvalidField { field, .. } if field == "session_filter"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_before_oversized,
+            "oversized filter reached embedding/provider work"
+        );
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 7. trace = false (default): terminal frame carries no trace payload.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -391,7 +493,7 @@ fn reason_trace_false_omits_trace_payload() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. trace = true: terminal frame carries the full per-stage trace, with
+// 8. trace = true: terminal frame carries the full per-stage trace, with
 //    real (non-empty) text on every id-bearing entry.
 // ---------------------------------------------------------------------------
 
@@ -466,7 +568,7 @@ fn reason_trace_true_populates_walk_and_scoring() {
 }
 
 // ---------------------------------------------------------------------------
-// 8. VSA analogical inference: `analogical_fit` is a real, non-hardcoded
+// 9. VSA analogical inference: `analogical_fit` is a real, non-hardcoded
 //    trace field, and `InferenceKind::AnalogicalInference` can genuinely
 //    tag a step (not just `EvidenceAccumulation` forever).
 //

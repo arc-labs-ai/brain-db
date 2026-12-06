@@ -25,7 +25,7 @@ statement    = _{
 // Namespace + (parsed-and-discarded) `use`.
 // ────────────────────────────────────────────────────────────────────────
 
-namespace_decl = { "namespace" ~ identifier }
+namespace_decl = { "namespace" ~ namespace_name }
 
 use_decl       = { "use" ~ qualified_identifier }
 
@@ -394,7 +394,8 @@ json_string_char   = {
 // ────────────────────────────────────────────────────────────────────────
 
 identifier            = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_")* }
-qualified_identifier  = ${ identifier ~ ("." ~ identifier)* }
+namespace_name        = @{ (ASCII_ALPHA_LOWER | ASCII_DIGIT) ~ (ASCII_ALPHA_LOWER | ASCII_DIGIT | "_" | "-")* }
+qualified_identifier  = ${ namespace_name ~ ("." ~ identifier)* }
 
 // ────────────────────────────────────────────────────────────────────────
 // Implicit whitespace + comments

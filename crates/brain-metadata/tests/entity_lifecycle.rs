@@ -19,23 +19,47 @@
 //!   dangling, and that statement does not become `Unsupported`.
 
 use brain_metadata::RelationAttribution;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use brain_core::{
     Currency, EntityId, EntityType, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId,
-    MemoryId, Polarity, PredicateId, SessionId, Statement, StatementId, StatementKind,
-    StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+    MemoryId, NamespaceId, Polarity, PredicateId, RequestId, SessionId, SpaceId, Statement,
+    StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier,
+    WriterChannel,
 };
 use brain_metadata::entity::lifecycle::{
     entity_collect_orphaned, entity_erase_subject_phase1, entity_forget_grace_expire,
     entity_forget_memory, entity_forget_revert, try_collect, Collected,
 };
+use brain_metadata::entity::ops::{name_tag_of, MAX_ENTITY_MENTIONS};
+use brain_metadata::recovery::phase_bodies::{
+    encode_entity_create, encode_entity_rename, encode_entity_update, EntityCreateBody,
+    EntityRenameBody, EntityUpdateBody, MentionBody,
+};
+use brain_metadata::tables::entity::EntityMetadata;
+use brain_metadata::tables::entity_mention::{
+    citations_for_mention_bounds, AttributeIntent, MentionCitationRow, MentionPayload,
+    ENTITY_MENTION_CITATIONS_TABLE,
+};
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{
-    entity_get, entity_identity_get, entity_lookup_by_name_tag, entity_mentions, entity_put,
-    entity_recoverable_name, entity_rendered_name, entity_resolve_or_create, statement_create,
-    statement_get, InMemoryEntityKeys, MentionWrite, MetadataDb, RowScope, SubjectId,
+    entity_get, entity_identity_get, entity_lookup_by_name_tag, entity_mention_record,
+    entity_mentions, entity_put, entity_recoverable_name, entity_rename, entity_rendered_name,
+    entity_resolve_or_create, statement_create, statement_get, EntityOpError, InMemoryEntityKeys,
+    MentionWrite, MetadataDb, RowScope, SubjectId,
 };
+use brain_storage::arena::file::ArenaFile;
+use brain_storage::recovery::{
+    recover, MetadataSink, MetadataSinkError, RecoverySinks, SinkRouteError,
+};
+use brain_storage::wal::kinds::WalRecordKind;
+use brain_storage::wal::payload::{
+    ForgetMode, ForgetPayload, ForgetReason, PhaseBodyRecord, RestorePayload, WalPayload,
+};
+use brain_storage::wal::record::{Lsn, WalRecord};
+use brain_storage::wal::wal::Wal;
+use redb::ReadableTable;
 use smallvec::SmallVec;
 
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -43,6 +67,19 @@ const SEC: u64 = 1_000_000_000;
 
 fn scope() -> RowScope {
     RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+}
+
+fn citation_rows(rtxn: &redb::ReadTransaction, entity_id: EntityId) -> Vec<MentionCitationRow> {
+    let mut out = Vec::new();
+    let citations = rtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE).unwrap();
+    for spelling in entity_mentions(rtxn, entity_id).unwrap() {
+        let (lo, hi) = citations_for_mention_bounds(spelling.key());
+        for entry in citations.range(lo..=hi).unwrap() {
+            let (_, row) = entry.unwrap();
+            out.push(row.value());
+        }
+    }
+    out
 }
 
 /// A fresh store plus a key source holding `subjects`' data keys.
@@ -113,6 +150,858 @@ fn mention(subject: SubjectId, memory: u128, at: u64, spelling: &str) -> Mention
 
 fn person() -> EntityTypeId {
     EntityType::PERSON_ID
+}
+
+#[test]
+fn entity_get_returns_updated_attributes_and_the_original_name() {
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let create = MentionWrite {
+        subject: Some(alice()),
+        session: SessionId::DEFAULT,
+        memory_id: MemoryId::from_raw(0),
+        recorded_at_unix_nanos: NOW,
+        payload: MentionPayload::new("Priya Patel", AttributeIntent::Set(b"A".to_vec())),
+    };
+    let update = MentionWrite {
+        recorded_at_unix_nanos: NOW + SEC,
+        payload: MentionPayload::new("P. Patel", AttributeIntent::Set(b"B".to_vec())),
+        ..create
+    };
+    let wtxn = db.write_txn().unwrap();
+    entity_put(&wtxn, keys.as_ref(), scope(), id, person(), &create).unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    entity_mention_record(&wtxn, keys.as_ref(), id, &update).unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    let entity = entity_get(&rtxn, keys.as_ref(), id).unwrap().unwrap();
+    assert_eq!(entity.canonical_name.as_deref(), Some("Priya Patel"));
+    assert_eq!(entity.attributes.as_bytes(), b"B");
+}
+
+struct EntityReplayStore {
+    db: Arc<MetadataDb>,
+    keys: Arc<InMemoryEntityKeys>,
+}
+
+impl MetadataSink for EntityReplayStore {
+    fn durable_lsn(&self) -> u64 {
+        MetadataSink::durable_lsn(self.db.as_ref())
+    }
+
+    fn apply(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        payload: &WalPayload,
+    ) -> Result<(), MetadataSinkError> {
+        self.db.apply(lsn, timestamp_ns, payload)?;
+        // Memory WAL replay applies the tombstone or restore. Run the entity
+        // cascade at this boundary so the next sighting sees its effects.
+        match payload {
+            WalPayload::Forget(p) => {
+                let txn = self.db.write_txn().unwrap();
+                entity_forget_memory(&txn, self.keys.as_ref(), scope(), p.memory_id).unwrap();
+                txn.commit().unwrap();
+            }
+            WalPayload::RestoreMemory(p) => {
+                let txn = self.db.write_txn().unwrap();
+                entity_forget_revert(&txn, scope(), p.memory_id).unwrap();
+                txn.commit().unwrap();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl RecoverySinks for EntityReplayStore {
+    fn durable_lsn(&self) -> u64 {
+        MetadataSink::durable_lsn(self)
+    }
+
+    fn namespace_sink(
+        &self,
+        namespace: NamespaceId,
+    ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+        assert_eq!(namespace, NamespaceId::SYSTEM);
+        Ok(self.shard_sink())
+    }
+
+    fn shard_sink(&self) -> Arc<dyn MetadataSink> {
+        Arc::new(Self {
+            db: self.db.clone(),
+            keys: self.keys.clone(),
+        })
+    }
+
+    fn phase_body_namespace(&self, _: &PhaseBodyRecord) -> Result<NamespaceId, SinkRouteError> {
+        Ok(NamespaceId::SYSTEM)
+    }
+}
+
+#[test]
+fn empty_attribute_update_survives_rename_live_and_on_wal_replay() {
+    let (dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let scope = scope();
+    let at = |offset| NOW + offset * SEC;
+    let mention_body = |offset, spelling: &str, attributes: &[u8]| MentionBody {
+        subject: alice().to_bytes(),
+        session_id: SessionId::DEFAULT.raw(),
+        memory_id: MemoryId::from_raw(0).to_be_bytes(),
+        recorded_at_unix_nanos: at(offset),
+        spelling: spelling.to_owned(),
+        attributes_blob: attributes.to_vec(),
+    };
+    let create = mention_body(0, "Priya Patel", b"A");
+    let update = mention_body(1, "P. Patel", b"");
+
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope,
+        id,
+        person(),
+        &create.to_mention(AttributeIntent::Set(b"A".to_vec())),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let assert_attributes = |db: &MetadataDb, expected: &[u8]| {
+        let rtxn = db.read_txn().unwrap();
+        let entity = entity_get(&rtxn, keys.as_ref(), id).unwrap().unwrap();
+        assert_eq!(entity.attributes.as_bytes(), expected);
+    };
+    assert_attributes(&db, b"A");
+
+    let wtxn = db.write_txn().unwrap();
+    entity_mention_record(
+        &wtxn,
+        keys.as_ref(),
+        id,
+        &update.to_mention(AttributeIntent::Set(Vec::new())),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    assert_attributes(&db, b"");
+
+    let tag = name_tag_of(keys.as_ref(), person(), &create.spelling).unwrap();
+    let mut phases = vec![
+        (
+            WalRecordKind::EntityCreate,
+            encode_entity_create(&EntityCreateBody {
+                row: EntityMetadata::new_identity(id, scope, person(), tag),
+                mention: create,
+            }),
+        ),
+        (
+            WalRecordKind::EntityUpdate,
+            encode_entity_update(&EntityUpdateBody {
+                id: id.to_bytes(),
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
+                mention: update,
+            }),
+        ),
+    ];
+    // Renaming to the first spelling must preserve the clear's precedence.
+    // Renaming to the second spelling must carry the clear into its replacement row.
+    for (offset, spelling) in [(2, "Priya Patel"), (3, "P. Patel")] {
+        let rename = mention_body(offset, spelling, b"");
+        let wtxn = db.write_txn().unwrap();
+        entity_rename(
+            &wtxn,
+            keys.as_ref(),
+            id,
+            &rename.to_mention(AttributeIntent::Unchanged),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        assert_attributes(&db, b"");
+        phases.push((
+            WalRecordKind::EntityRename,
+            encode_entity_rename(&EntityRenameBody {
+                id: id.to_bytes(),
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
+                mention: rename,
+            }),
+        ));
+    }
+
+    let recovered = replay_entity_update_phases(dir.path(), keys.clone(), phases);
+    assert_attributes(&recovered, b"");
+}
+
+fn replay_entity_update_phases(
+    dir: &std::path::Path,
+    keys: Arc<InMemoryEntityKeys>,
+    phases: Vec<(WalRecordKind, Vec<u8>)>,
+) -> Arc<MetadataDb> {
+    replay_entity_phases(
+        dir,
+        keys,
+        phases
+            .into_iter()
+            .map(|(kind, body)| entity_phase(kind, body))
+            .collect(),
+    )
+}
+
+fn entity_phase(kind: WalRecordKind, body: Vec<u8>) -> WalPayload {
+    WalPayload::PhaseBody(PhaseBodyRecord::new(
+        kind,
+        SpaceId::from(scope().space_id_bytes),
+        body,
+    ))
+}
+
+fn replay_entity_phases(
+    dir: &std::path::Path,
+    keys: Arc<InMemoryEntityKeys>,
+    phases: Vec<WalPayload>,
+) -> Arc<MetadataDb> {
+    const SHARD_UUID: [u8; 16] = [0xAB; 16];
+    let expected = phases.len() as u64;
+    let wal_dir = dir.join("wal");
+    let writer_dir = wal_dir.clone();
+    glommio::LocalExecutorBuilder::default()
+        .name("entity-lifecycle-test-wal")
+        .spawn(move || async move {
+            let wal = Wal::create(&writer_dir, SHARD_UUID).await.unwrap();
+            for (offset, payload) in phases.into_iter().enumerate() {
+                let record =
+                    WalRecord::from_typed(Lsn(0), 0, NOW + offset as u64 * SEC, 0, &payload);
+                wal.append(record).await.unwrap();
+            }
+            wal.shutdown().await.unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    let recovered = EntityReplayStore {
+        db: Arc::new(
+            MetadataDb::open(dir.join("recovered.redb"))
+                .unwrap()
+                .with_entity_keys(keys.clone()),
+        ),
+        keys,
+    };
+    let mut arena = ArenaFile::open(dir.join("arena.bin"), SHARD_UUID, 64).unwrap();
+    let (report, _) = recover(&mut arena, &wal_dir, SHARD_UUID, &recovered).unwrap();
+    assert_eq!(report.records_replayed, expected);
+    recovered.db
+}
+
+#[test]
+fn repeated_subject_spelling_keeps_first_seen_order_and_latest_memory() {
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 1, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    for offset in 1..=300 {
+        let update = mention(alice(), u128::from(offset + 1), NOW + offset, "PRIYA PATEL");
+        entity_mention_record(&wtxn, keys.as_ref(), id, &update).unwrap();
+    }
+    let older = mention(alice(), 1, NOW, "Priya Patel");
+    entity_mention_record(&wtxn, keys.as_ref(), id, &older).unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    let rows = entity_mentions(&rtxn, id).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].first_seen_at(), NOW);
+    let citations = citation_rows(&rtxn, id);
+    assert_eq!(citations.len(), 301);
+    assert!(citations
+        .iter()
+        .any(|citation| citation.memory_id() == MemoryId::from_raw(301)));
+    assert_eq!(
+        entity_rendered_name(&rtxn, keys.as_ref(), id)
+            .unwrap()
+            .unwrap()
+            .canonical_name,
+        "Priya Patel"
+    );
+    drop(rtxn);
+
+    let wtxn = db.write_txn().unwrap();
+    let old = entity_forget_memory(&wtxn, keys.as_ref(), scope(), MemoryId::from_raw(1)).unwrap();
+    assert_eq!(old.archived_mentions, 1);
+    let latest =
+        entity_forget_memory(&wtxn, keys.as_ref(), scope(), MemoryId::from_raw(301)).unwrap();
+    assert_eq!(latest.archived_mentions, 1);
+    assert!(
+        latest.unnamed.is_empty(),
+        "older citations still name the entity"
+    );
+    wtxn.commit().unwrap();
+}
+
+#[test]
+fn repeated_spelling_after_an_alias_keeps_canonical_name_live_and_on_wal_replay() {
+    let (dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let scope = scope();
+    let body = |memory, offset: u64, spelling: &str| MentionBody {
+        subject: alice().to_bytes(),
+        session_id: SessionId::DEFAULT.raw(),
+        memory_id: MemoryId::from_raw(memory).to_be_bytes(),
+        recorded_at_unix_nanos: NOW + offset * SEC,
+        spelling: spelling.to_owned(),
+        attributes_blob: Vec::new(),
+    };
+    let create = body(1, 0, "Alice");
+    let tag = name_tag_of(keys.as_ref(), person(), &create.spelling).unwrap();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope,
+        id,
+        person(),
+        &create.to_mention(AttributeIntent::Set(Vec::new())),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let mut phases = vec![(
+        WalRecordKind::EntityCreate,
+        encode_entity_create(&EntityCreateBody {
+            row: EntityMetadata::new_identity(id, scope, person(), tag),
+            mention: create,
+        }),
+    )];
+    for update in [body(2, 1, "A."), body(3, 2, "ALICE")] {
+        let wtxn = db.write_txn().unwrap();
+        entity_mention_record(
+            &wtxn,
+            keys.as_ref(),
+            id,
+            &update.to_mention(AttributeIntent::Set(Vec::new())),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        phases.push((
+            WalRecordKind::EntityUpdate,
+            encode_entity_update(&EntityUpdateBody {
+                id: id.to_bytes(),
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
+                mention: update,
+            }),
+        ));
+    }
+
+    let assert_entity = |db: &MetadataDb| {
+        let rtxn = db.read_txn().unwrap();
+        let entity = entity_get(&rtxn, keys.as_ref(), id).unwrap().unwrap();
+        assert_eq!(entity.canonical_name.as_deref(), Some("Alice"));
+        assert_eq!(entity.aliases, ["A."]);
+        assert_eq!(entity.created_at_unix_nanos, Some(NOW));
+        assert_eq!(entity.updated_at_unix_nanos, Some(NOW + 2 * SEC));
+        assert_eq!(entity.mention_count, 2);
+        let rows = entity_mentions(&rtxn, id).unwrap();
+        assert_eq!(rows.len(), 2);
+        let citations = citation_rows(&rtxn, id);
+        let memories: Vec<_> = citations.iter().map(|row| row.memory_id()).collect();
+        assert_eq!(citations.len(), 3);
+        assert!(memories.contains(&MemoryId::from_raw(1)));
+        assert!(memories.contains(&MemoryId::from_raw(2)));
+        assert!(memories.contains(&MemoryId::from_raw(3)));
+    };
+    assert_entity(&db);
+    let recovered = replay_entity_update_phases(dir.path(), keys.clone(), phases);
+    assert_entity(&recovered);
+}
+
+#[test]
+fn late_attribute_write_keeps_newer_mention_provenance() {
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let set = |memory, offset, attributes: &[u8]| MentionWrite {
+        session: SessionId::from(memory as u64),
+        payload: MentionPayload::new("aLiCe", AttributeIntent::Set(attributes.to_vec())),
+        ..mention(alice(), memory, NOW + offset, "Alice")
+    };
+    let create = MentionWrite {
+        payload: MentionPayload::new("Alice", AttributeIntent::Set(b"T1".to_vec())),
+        ..mention(alice(), 1, NOW, "Alice")
+    };
+    let newest = MentionWrite {
+        session: SessionId::from(3),
+        ..mention(alice(), 3, NOW + 3, "ALICE")
+    };
+    let older = mention(alice(), 4, NOW + 2, "alice");
+    let wtxn = db.write_txn().unwrap();
+    entity_put(&wtxn, keys.as_ref(), scope(), id, person(), &create).unwrap();
+    for write in [&newest, &set(2, 1, b"T2"), &older, &set(5, 0, b"stale")] {
+        entity_mention_record(&wtxn, keys.as_ref(), id, write).unwrap();
+    }
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    let entity = entity_get(&rtxn, keys.as_ref(), id).unwrap().unwrap();
+    assert_eq!(entity.canonical_name.as_deref(), Some("Alice"));
+    assert_eq!(entity.created_at_unix_nanos, Some(NOW));
+    assert_eq!(entity.updated_at_unix_nanos, Some(NOW + 3));
+    assert_eq!(entity.attributes.as_bytes(), b"T2");
+    let rows = entity_mentions(&rtxn, id).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].first_seen_at(), NOW);
+    let citations = citation_rows(&rtxn, id);
+    assert!(citations.iter().any(|row| {
+        row.memory_id() == MemoryId::from_raw(3) && row.session() == SessionId::from(3)
+    }));
+}
+
+struct MentionHistory {
+    dir: tempfile::TempDir,
+    db: MetadataDb,
+    keys: Arc<InMemoryEntityKeys>,
+    id: EntityId,
+    records: Vec<WalPayload>,
+}
+
+impl MentionHistory {
+    fn new() -> Self {
+        let (dir, db, keys) = store(&[alice()]);
+        Self {
+            dir,
+            db,
+            keys,
+            id: EntityId::new(),
+            records: Vec::new(),
+        }
+    }
+
+    fn sight(&mut self, memory: u128, offset: u64, spelling: &str, attributes: &[u8]) {
+        self.sightings(&[(memory, offset, spelling, attributes)]);
+    }
+
+    fn sightings(&mut self, sightings: &[(u128, u64, &str, &[u8])]) {
+        let txn = self.db.write_txn().unwrap();
+        for &(memory, offset, spelling, attributes) in sightings {
+            let mention = MentionBody {
+                subject: alice().to_bytes(),
+                session_id: SessionId::DEFAULT.raw(),
+                memory_id: MemoryId::from_raw(memory).to_be_bytes(),
+                recorded_at_unix_nanos: NOW + offset,
+                spelling: spelling.to_owned(),
+                attributes_blob: attributes.to_vec(),
+            };
+            let record = if self.records.is_empty() {
+                let tag = name_tag_of(self.keys.as_ref(), person(), spelling).unwrap();
+                entity_put(
+                    &txn,
+                    self.keys.as_ref(),
+                    scope(),
+                    self.id,
+                    person(),
+                    &mention.to_mention(AttributeIntent::Unchanged),
+                )
+                .unwrap();
+                entity_phase(
+                    WalRecordKind::EntityCreate,
+                    encode_entity_create(&EntityCreateBody {
+                        row: EntityMetadata::new_identity(self.id, scope(), person(), tag),
+                        mention,
+                    }),
+                )
+            } else {
+                entity_mention_record(
+                    &txn,
+                    self.keys.as_ref(),
+                    self.id,
+                    &mention.to_mention(AttributeIntent::Set(attributes.to_vec())),
+                )
+                .unwrap();
+                entity_phase(
+                    WalRecordKind::EntityUpdate,
+                    encode_entity_update(&EntityUpdateBody {
+                        id: self.id.to_bytes(),
+                        namespace_id: scope().namespace_id,
+                        space_id: scope().space_id_bytes,
+                        mention,
+                    }),
+                )
+            };
+            self.records.push(record);
+        }
+        txn.commit().unwrap();
+    }
+
+    fn forget(&mut self, memory: u128, archived: usize) {
+        let memory_id = MemoryId::from_raw(memory);
+        let txn = self.db.write_txn().unwrap();
+        let report = entity_forget_memory(&txn, self.keys.as_ref(), scope(), memory_id).unwrap();
+        assert_eq!(report.archived_mentions, archived);
+        txn.commit().unwrap();
+        self.records.push(WalPayload::Forget(ForgetPayload {
+            memory_id,
+            request_id: RequestId::new(),
+            space_id: SpaceId::from(scope().space_id_bytes),
+            namespace_id: NamespaceId::SYSTEM,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        }));
+    }
+
+    fn restore(&mut self, memory: u128, restored: usize) {
+        let memory_id = MemoryId::from_raw(memory);
+        let txn = self.db.write_txn().unwrap();
+        let report = entity_forget_revert(&txn, scope(), memory_id).unwrap();
+        assert_eq!(report.archived_mentions, restored);
+        txn.commit().unwrap();
+        self.records.push(WalPayload::RestoreMemory(RestorePayload {
+            memory_id,
+            request_id: RequestId::new(),
+            space_id: SpaceId::from(scope().space_id_bytes),
+            namespace_id: NamespaceId::SYSTEM,
+        }));
+    }
+
+    fn assert_live_and_replayed(
+        &self,
+        expected: MentionView<'_>,
+        rows: &[(u64, u128, u128, bool)],
+    ) {
+        self.assert_state(&self.db, &expected, rows);
+        let replay_dir = tempfile::tempdir_in(self.dir.path()).unwrap();
+        let replayed =
+            replay_entity_phases(replay_dir.path(), self.keys.clone(), self.records.clone());
+        self.assert_state(&replayed, &expected, rows);
+    }
+
+    fn assert_state(
+        &self,
+        db: &MetadataDb,
+        expected: &MentionView<'_>,
+        rows: &[(u64, u128, u128, bool)],
+    ) {
+        let txn = db.read_txn().unwrap();
+        let entity = entity_get(&txn, self.keys.as_ref(), self.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entity.canonical_name.as_deref(), expected.canonical);
+        assert_eq!(entity.aliases.as_slice(), expected.aliases);
+        assert_eq!(
+            entity.created_at_unix_nanos,
+            expected.created.map(|at| NOW + at)
+        );
+        assert_eq!(
+            entity.updated_at_unix_nanos,
+            expected.updated.map(|at| NOW + at)
+        );
+        assert_eq!(entity.attributes.as_bytes(), expected.attributes);
+        assert_eq!(
+            entity.mention_count as usize,
+            rows.iter()
+                .filter(|row| !row.3)
+                .map(|row| row.1)
+                .collect::<BTreeSet<_>>()
+                .len()
+        );
+        let spellings = entity_mentions(&txn, self.id).unwrap();
+        let actual: Vec<_> = citation_rows(&txn, self.id)
+            .into_iter()
+            .map(|row| {
+                let spelling = spellings
+                    .iter()
+                    .find(|spelling| spelling.key() == row.stable_key())
+                    .expect("citation has its stable spelling row");
+                (
+                    spelling.first_seen_at() - NOW,
+                    u128::from_be_bytes(spelling.sequence().to_key_bytes()),
+                    u128::from_be_bytes(row.memory_id().to_be_bytes()),
+                    row.is_archived(),
+                )
+            })
+            .collect();
+        assert_eq!(actual.as_slice(), rows);
+    }
+}
+
+#[derive(Default)]
+struct MentionView<'a> {
+    canonical: Option<&'a str>,
+    aliases: &'a [&'a str],
+    created: Option<u64>,
+    updated: Option<u64>,
+    attributes: &'a [u8],
+}
+
+#[test]
+fn equal_first_seen_time_repeat_keeps_canonical_live_and_replayed() {
+    let mut history = MentionHistory::new();
+    history.sight(1, 0, "Alice", b"");
+    history.sight(2, 0, "A.", b"");
+    history.sight(3, 1, "ALICE", b"");
+    history.assert_live_and_replayed(
+        MentionView {
+            canonical: Some("A."),
+            aliases: &["Alice"],
+            created: Some(0),
+            updated: Some(1),
+            attributes: b"",
+        },
+        &[(0, 0, 1, false), (0, 0, 3, false), (0, 1, 2, false)],
+    );
+}
+
+#[test]
+fn collision_citation_follows_newest_memory_live_and_replayed() {
+    for forgotten in [1, 2] {
+        let mut history = MentionHistory::new();
+        history.sight(1, 0, "Alice", b"");
+        history.sight(2, 0, "A.", b"");
+        history.sight(2, 1, "ALICE", b"from-memory-2");
+        if forgotten == 1 {
+            history.forget(1, 1);
+            history.assert_live_and_replayed(
+                MentionView {
+                    canonical: Some("A."),
+                    aliases: &["Alice"],
+                    created: Some(0),
+                    updated: Some(1),
+                    attributes: b"from-memory-2",
+                },
+                &[(0, 0, 1, true), (0, 0, 2, false), (0, 1, 2, false)],
+            );
+        } else {
+            history.forget(2, 2);
+            history.assert_live_and_replayed(
+                MentionView {
+                    canonical: Some("Alice"),
+                    aliases: &[],
+                    created: Some(0),
+                    updated: Some(0),
+                    attributes: b"",
+                },
+                &[(0, 0, 1, false), (0, 0, 2, true), (0, 1, 2, true)],
+            );
+        }
+    }
+}
+
+#[test]
+fn one_memory_two_spellings_same_instant_keeps_both_live_and_replayed() {
+    let mut history = MentionHistory::new();
+    history.sightings(&[(1, 0, "Alice", b""), (1, 0, "A.", b"")]);
+    history.assert_live_and_replayed(
+        MentionView {
+            canonical: Some("A."),
+            aliases: &["Alice"],
+            created: Some(0),
+            updated: Some(0),
+            attributes: b"",
+        },
+        &[(0, 0, 1, false), (0, 1, 1, false)],
+    );
+    history.forget(1, 2);
+    history.assert_live_and_replayed(MentionView::default(), &[(0, 0, 1, true), (0, 1, 1, true)]);
+    history.sightings(&[(2, 1, "Al", b""), (2, 1, "ALICE", b"")]);
+    history.assert_live_and_replayed(
+        MentionView {
+            canonical: Some("Alice"),
+            aliases: &["Al"],
+            created: Some(0),
+            updated: Some(1),
+            attributes: b"",
+        },
+        &[
+            (0, 0, 1, true),
+            (0, 0, 2, false),
+            (0, 1, 1, true),
+            (1, 2, 2, false),
+        ],
+    );
+}
+
+#[test]
+fn archived_first_citation_resighted_by_live_memory_live_and_replayed() {
+    let mut history = MentionHistory::new();
+    history.sight(1, 2, "Alice", b"");
+    history.forget(1, 1);
+    history.sight(2, 1, "alice", b"");
+    history.restore(1, 1);
+    history.assert_live_and_replayed(
+        MentionView {
+            canonical: Some("Alice"),
+            aliases: &[],
+            created: Some(2),
+            updated: Some(2),
+            attributes: b"",
+        },
+        &[(2, 0, 1, false), (2, 0, 2, false)],
+    );
+    history.forget(2, 1);
+    history.assert_live_and_replayed(
+        MentionView {
+            canonical: Some("Alice"),
+            aliases: &[],
+            created: Some(2),
+            updated: Some(2),
+            attributes: b"",
+        },
+        &[(2, 0, 1, false), (2, 0, 2, true)],
+    );
+}
+
+#[test]
+fn mention_cap_is_checked_against_each_write_transaction() {
+    let (_dir, db, keys) = store(&[alice(), bob()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 1, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    for offset in 1..MAX_ENTITY_MENTIONS - 1 {
+        let spelling = format!("alias {offset}");
+        let update = mention(alice(), 1, NOW + offset as u64, &spelling);
+        entity_mention_record(&wtxn, keys.as_ref(), id, &update).unwrap();
+    }
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let last = mention(bob(), 2, NOW + SEC, "Last alias");
+    entity_mention_record(&wtxn, keys.as_ref(), id, &last).unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let overflow = mention(bob(), 3, NOW + 2 * SEC, "Overflow");
+    assert!(matches!(
+        entity_mention_record(&wtxn, keys.as_ref(), id, &overflow),
+        Err(EntityOpError::MentionCap { entity, max })
+            if entity == id && max == MAX_ENTITY_MENTIONS
+    ));
+    assert!(matches!(
+        brain_metadata::entity_rename(&wtxn, keys.as_ref(), id, &overflow),
+        Err(EntityOpError::MentionCap { entity, max })
+            if entity == id && max == MAX_ENTITY_MENTIONS
+    ));
+    let replacement = mention(bob(), 4, NOW + 3 * SEC, "LAST ALIAS");
+    entity_mention_record(&wtxn, keys.as_ref(), id, &replacement).unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    let rows = entity_mentions(&rtxn, id).unwrap();
+    assert_eq!(rows.len(), MAX_ENTITY_MENTIONS);
+    let citations = citation_rows(&rtxn, id);
+    assert!(citations
+        .iter()
+        .all(|row| row.memory_id() != MemoryId::from_raw(3)));
+    assert!(citations
+        .iter()
+        .any(|row| row.memory_id() == MemoryId::from_raw(4)));
+    let identity = entity_identity_get(&rtxn, id).unwrap().unwrap();
+    assert_eq!(
+        identity.name_tag,
+        brain_metadata::name_tag_of(keys.as_ref(), person(), "Priya Patel").unwrap()
+    );
+}
+
+#[test]
+fn tombstoned_mutations_leave_mentions_and_resolver_indexes_untouched() {
+    use brain_metadata::entity::ops::{
+        entity_lookup_by_alias, entity_retype, entity_tombstone, EntityOpError,
+    };
+    use brain_metadata::entity::trigram::candidates_for_query;
+
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    let original = mention(alice(), 1, NOW, "Priya Patel");
+    entity_put(&wtxn, keys.as_ref(), scope(), id, person(), &original).unwrap();
+    entity_tombstone(&wtxn, keys.as_ref(), id).unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let update = mention(alice(), 2, NOW + SEC, "Zelda Quartz");
+    assert!(matches!(
+        entity_mention_record(&wtxn, keys.as_ref(), id, &update),
+        Err(EntityOpError::Tombstoned(retired)) if retired == id
+    ));
+    assert!(matches!(
+        entity_retype(&wtxn, keys.as_ref(), id, person()),
+        Err(EntityOpError::Tombstoned(retired)) if retired == id
+    ));
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(entity_mentions(&rtxn, id).unwrap().len(), 1);
+    let aliases =
+        entity_lookup_by_alias(&rtxn, keys.as_ref(), scope(), person(), "Zelda Quartz").unwrap();
+    assert!(aliases.is_empty());
+    assert!(
+        candidates_for_query(&rtxn, scope(), person(), "zelda quartz")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn renaming_a_merged_entity_leaves_its_identity_tag_unchanged() {
+    use brain_metadata::entity::merge::{merge_entity, MergeActor};
+    use brain_metadata::entity::ops::{entity_rename, EntityOpError};
+
+    let (_dir, db, keys) = store(&[alice()]);
+    let source = EntityId::new();
+    let target = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    for (id, spelling) in [(source, "Priya Patel"), (target, "P. Patel")] {
+        let original = mention(alice(), 1, NOW, spelling);
+        entity_put(&wtxn, keys.as_ref(), scope(), id, person(), &original).unwrap();
+    }
+    merge_entity(
+        &wtxn,
+        target,
+        source,
+        0.95,
+        "test merge".into(),
+        MergeActor::Space(scope().space_id_bytes),
+        60,
+        NOW + SEC,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let rename = mention(alice(), 2, NOW + 2 * SEC, "Zelda Quartz");
+    assert!(matches!(
+        entity_rename(&wtxn, keys.as_ref(), source, &rename),
+        Err(EntityOpError::Merged { id, into }) if id == source && into == target
+    ));
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Zelda Quartz").unwrap(),
+        None
+    );
+    assert_eq!(entity_mentions(&rtxn, source).unwrap().len(), 1);
+    let row = entity_identity_get(&rtxn, source).unwrap().unwrap();
+    assert_eq!(row.merged_into(), Some(target));
 }
 
 // ---------------------------------------------------------------------------
@@ -511,7 +1400,7 @@ fn an_entity_whose_mentions_are_all_archived_is_still_named_and_is_not_collected
             "Priya Patel",
             "but the name is still THERE, restorable, under a live key"
         );
-        assert!(entity_mentions(&rtxn, id).unwrap()[0].is_archived());
+        assert!(citation_rows(&rtxn, id)[0].is_archived());
     }
 
     // Collection must decline. This is the rule, asserted on the

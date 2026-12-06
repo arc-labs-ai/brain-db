@@ -214,7 +214,7 @@ fn after_phase_1_a_subjects_mention_does_not_open_because_its_key_is_gone() {
             .map(|m| {
                 (
                     MentionAad::of_row(scope(), &m),
-                    m.sealed.clone(),
+                    m.sealed().clone(),
                     m.subject(),
                 )
             })

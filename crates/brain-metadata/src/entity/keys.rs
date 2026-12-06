@@ -125,6 +125,15 @@ impl<R: WriteOnceReplica> KeystoreEntityKeys<R> {
             .holds_space_key(&self.namespace, &self.space)
     }
 
+    /// Whether the bound space's key has been destroyed.
+    #[must_use]
+    pub fn space_key_retired(&self) -> bool {
+        self.keystore
+            .read()
+            .tombstone(KeyId::space_key(&self.namespace, &self.space))
+            .is_some()
+    }
+
     /// Which rotation of its key this space is on, or `None` if it has
     /// none.
     #[must_use]
@@ -753,7 +762,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::tables::entity_mention::{MentionAad, MentionPayload};
+    use crate::tables::entity_mention::{
+        MentionAad, MentionCitation, MentionIdentity, MentionPayload, MentionSequence,
+    };
     use crate::tables::scope::RowScope;
 
     const NS: &str = "acme";
@@ -856,12 +867,12 @@ mod tests {
         let f = Fixture::new();
         let k = f.minted(SPACE);
         k.mint_subject(subject()).unwrap();
-        let aad = MentionAad::new(
+        let aad = MentionAad::stable(
             scope(),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             7,
+            MentionSequence::FIRST,
         );
         let sealed = k
             .seal_mention(
@@ -943,12 +954,12 @@ mod tests {
         k.mint_subject(other).unwrap();
         assert!(k.holds_subject(subject()) && k.holds_subject(other));
 
-        let aad = MentionAad::new(
+        let aad = MentionAad::stable(
             scope(),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             7,
+            MentionSequence::FIRST,
         );
         let sealed = k
             .seal_mention(
@@ -975,16 +986,16 @@ mod tests {
 
     #[test]
     fn a_mention_does_not_open_against_another_rows_associated_data() {
-        // The seal is bound to the scope-qualified mention key, so a
-        // ciphertext relocated to another row, subject, space or instant
-        // fails to open rather than yielding a usable name.
+        // Stable spelling binds only to its immutable row identity. Citation
+        // payloads have a separate domain that additionally binds the exact
+        // memory, session and citation time.
         let f = Fixture::new();
         let k = f.minted(SPACE);
         let other_subject = SubjectId::from_bytes([9; 16]);
         k.mint_subject(subject()).unwrap();
         k.mint_subject(other_subject).unwrap();
         let eid = EntityId::new();
-        let aad = MentionAad::new(scope(), eid, Some(subject()), MemoryId::from_raw(9), 100);
+        let aad = MentionAad::stable(scope(), eid, Some(subject()), 100, MentionSequence::FIRST);
         let sealed = k
             .seal_mention(
                 Some(subject()),
@@ -994,32 +1005,65 @@ mod tests {
             .unwrap();
 
         for other in [
-            MentionAad::new(
+            MentionAad::stable(
                 scope(),
                 EntityId::new(),
                 Some(subject()),
-                MemoryId::from_raw(9),
                 100,
+                MentionSequence::FIRST,
             ),
-            MentionAad::new(
+            MentionAad::stable(
                 scope(),
                 eid,
                 Some(other_subject),
-                MemoryId::from_raw(9),
                 100,
+                MentionSequence::FIRST,
             ),
-            MentionAad::new(scope(), eid, Some(subject()), MemoryId::from_raw(10), 100),
-            MentionAad::new(scope(), eid, Some(subject()), MemoryId::from_raw(9), 101),
-            MentionAad::new(
+            MentionAad::stable(scope(), eid, Some(subject()), 101, MentionSequence::FIRST),
+            MentionAad::stable(
+                scope(),
+                eid,
+                Some(subject()),
+                100,
+                MentionSequence::FIRST.next().unwrap(),
+            ),
+            MentionAad::stable(
                 RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]),
                 eid,
                 Some(subject()),
-                MemoryId::from_raw(9),
                 100,
+                MentionSequence::FIRST,
             ),
         ] {
             assert_eq!(
                 k.open_mention(Some(subject()), &other, &sealed),
+                Err(MentionKeyError::Unreadable),
+            );
+        }
+
+        let citation = MentionAad::citation(
+            MentionIdentity::new(scope(), eid, 100, MentionSequence::FIRST, Some(subject())),
+            MentionCitation::new(MemoryId::from_raw(9), brain_core::SessionId::from(7), 101),
+        );
+        let sealed_attributes = k
+            .seal_mention(Some(subject()), &citation, b"attributes")
+            .unwrap();
+        for other in [
+            MentionAad::citation(
+                MentionIdentity::new(scope(), eid, 100, MentionSequence::FIRST, Some(subject())),
+                MentionCitation::new(MemoryId::from_raw(10), brain_core::SessionId::from(7), 101),
+            ),
+            MentionAad::citation(
+                MentionIdentity::new(scope(), eid, 100, MentionSequence::FIRST, Some(subject())),
+                MentionCitation::new(MemoryId::from_raw(9), brain_core::SessionId::from(8), 101),
+            ),
+            MentionAad::citation(
+                MentionIdentity::new(scope(), eid, 100, MentionSequence::FIRST, Some(subject())),
+                MentionCitation::new(MemoryId::from_raw(9), brain_core::SessionId::from(7), 102),
+            ),
+        ] {
+            assert_eq!(
+                k.open_mention(Some(subject()), &other, &sealed_attributes),
                 Err(MentionKeyError::Unreadable),
             );
         }
@@ -1084,12 +1128,12 @@ mod tests {
         let f = Fixture::new();
         let k = f.minted(SPACE);
         k.mint_subject(subject()).unwrap();
-        let aad = MentionAad::new(
+        let aad = MentionAad::stable(
             scope(),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             7,
+            MentionSequence::FIRST,
         );
         let sealed = k
             .seal_mention(
@@ -1155,12 +1199,12 @@ mod tests {
             "a destroyed or absent key is left out, so its mentions stay unreadable"
         );
 
-        let aad = MentionAad::new(
+        let aad = MentionAad::stable(
             scope(),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             7,
+            MentionSequence::FIRST,
         );
         let sealed = k
             .seal_mention(

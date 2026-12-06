@@ -15,11 +15,16 @@
 
 use std::sync::Arc;
 
+use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId, TrustTier};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
+use brain_metadata::tables::memory::{
+    space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+};
+use brain_metadata::tables::memory_payload::put_text_self_scoped;
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, OpsContext, RequestCaller};
+use brain_ops::{dispatch, OpError, OpsContext, RequestCaller};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{EncodeRequest, ForgetRequest, RequestBody};
 use brain_protocol::envelope::response::{EncodeResponse, ResponseBody};
@@ -275,6 +280,120 @@ fn paginates_full_corpus_without_dup_or_skip() {
     })
 }
 
+#[test]
+fn large_text_pages_fit_the_byte_budget_and_resume() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let ns = fix.intern_namespace("acme");
+        let caller = || caller_for("acme", SPACE_A);
+
+        let text = "x".repeat(1024 * 1024);
+        let tenant = brain_ops::test_support::tenant_store_for(&fix.ctx, ns);
+        let mut expected = Vec::new();
+        for slot in 1..=30 {
+            let id = MemoryId::pack(ns.raw(), slot, 1);
+            let row = MemoryMetadata::new_active(
+                id,
+                ns,
+                SpaceId::from(SPACE_A),
+                SessionId::DEFAULT,
+                slot,
+                id.version(),
+                None,
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                text.len() as u32,
+                slot,
+            );
+            let key = space_timeline_key(ns.raw(), SPACE_A, slot, 0, id.to_be_bytes());
+            let wtxn = tenant.write_txn().expect("write txn");
+            wtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(&id.to_be_bytes(), row)
+                .unwrap();
+            wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
+                .unwrap()
+                .insert(key.as_slice(), ())
+                .unwrap();
+            put_text_self_scoped(&wtxn, tenant.subject_keys(), id, text.as_bytes())
+                .expect("seed large text");
+            wtxn.commit().expect("commit");
+            expected.push(id.raw());
+        }
+
+        let budget = brain_protocol::MAX_PAYLOAD_BYTES - brain_protocol::MAX_PAYLOAD_BYTES / 4;
+        let mut req = list_req();
+        let mut seen = Vec::new();
+        let mut first_page_len = 0;
+        for page_index in 0..expected.len() {
+            let frame = list(&fix, caller(), req.clone()).await;
+            assert!(!frame.items.is_empty());
+            if page_index == 0 {
+                first_page_len = frame.items.len();
+                assert!(first_page_len < expected.len());
+                assert!(!frame.next_cursor.is_empty());
+            }
+            for item in &frame.items {
+                assert_eq!(item.text.len(), text.len());
+                seen.push(item.memory_id);
+            }
+            req.cursor.clone_from(&frame.next_cursor);
+            assert!(ResponseBody::MemoryList(frame).encode().len() <= budget);
+            if req.cursor.is_empty() {
+                break;
+            }
+        }
+
+        assert!(req.cursor.is_empty(), "pagination must terminate");
+        expected.reverse();
+        assert_eq!(seen, expected);
+
+        let first_unsent = MemoryId::from_raw(expected[first_page_len]);
+        let wtxn = tenant.write_txn().expect("write txn");
+        put_text_self_scoped(&wtxn, tenant.subject_keys(), first_unsent, &[0xff])
+            .expect("seed unreadable text");
+        wtxn.commit().expect("commit");
+
+        let first = list(&fix, caller(), list_req()).await;
+        assert_eq!(first.items.len(), first_page_len);
+        let mut resume = list_req();
+        resume.cursor = first.next_cursor;
+        let err = dispatch(RequestBody::MemoryList(resume), caller(), &fix.ctx)
+            .await
+            .expect_err("unreadable text must refuse the page that admits it");
+        assert!(matches!(err, OpError::Internal(message) if message.starts_with("text read:")));
+    })
+}
+
+#[test]
+fn small_texts_fill_the_requested_hundred_rows() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        fix.intern_namespace("acme");
+        let caller = || caller_for("acme", SPACE_A);
+
+        for i in 0..101 {
+            encode(&fix, caller(), [i + 1; 16], &format!("memory {i}")).await;
+        }
+
+        let first = list(&fix, caller(), list_req()).await;
+        assert_eq!(first.items.len(), 100);
+        assert!(!first.next_cursor.is_empty());
+
+        let mut req = list_req();
+        req.cursor = first.next_cursor;
+        let last = list(&fix, caller(), req).await;
+        assert_eq!(last.items.len(), 1);
+        assert!(last.next_cursor.is_empty());
+        assert!(first
+            .items
+            .iter()
+            .all(|item| item.memory_id != last.items[0].memory_id));
+    })
+}
+
 /// Changing a filter between the cursor mint and the resume request is
 /// rejected as a stale cursor — the resumed page would otherwise belong to
 /// a different result set.
@@ -476,6 +595,50 @@ fn salience_range_filter() {
             none.items.is_empty(),
             "ceiling below salience must be empty"
         );
+    })
+}
+
+#[test]
+fn rejects_non_finite_salience_bounds() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let _ns = fix.intern_namespace("acme");
+        let caller = || caller_for("acme", SPACE_A);
+
+        for (min, max, expected_field) in [
+            (f32::NAN, 1.0, "salience_min"),
+            (0.0, f32::NAN, "salience_max"),
+            (f32::NEG_INFINITY, 1.0, "salience_min"),
+            (0.0, f32::INFINITY, "salience_max"),
+        ] {
+            let mut req = list_req();
+            req.salience_min = min;
+            req.salience_max = max;
+            let err = dispatch(RequestBody::MemoryList(req), caller(), &fix.ctx)
+                .await
+                .expect_err("non-finite salience must be rejected");
+            assert!(matches!(err, OpError::InvalidField { field, .. } if field == expected_field));
+        }
+    })
+}
+
+#[test]
+fn kinds_filter_accepts_64_entries_and_rejects_65() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let _ns = fix.intern_namespace("acme");
+        let caller = || caller_for("acme", SPACE_A);
+
+        let mut req = list_req();
+        req.kinds = vec![brain_protocol::MemoryKindWire::Episodic; 64];
+        let frame = list(&fix, caller(), req.clone()).await;
+        assert!(frame.items.is_empty());
+
+        req.kinds.push(brain_protocol::MemoryKindWire::Episodic);
+        let err = dispatch(RequestBody::MemoryList(req), caller(), &fix.ctx)
+            .await
+            .expect_err("65 kinds must be rejected");
+        assert!(matches!(err, OpError::InvalidField { field, .. } if field == "kinds"));
     })
 }
 

@@ -26,7 +26,7 @@ use brain_core::{
     EdgeKind, EdgeOrigin, MemoryId, MemoryKind, RequestId, SessionId, SpaceId, TxnId,
 };
 use brain_metadata::tables::checkpoint::{latest as latest_checkpoint, CHECKPOINTS_TABLE};
-use brain_metadata::tables::edge::EDGES_TABLE;
+use brain_metadata::tables::edge::{zero_disambiguator, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use brain_metadata::tables::idempotency::IDEMPOTENCY_TABLE;
 use brain_metadata::tables::memory::{
@@ -50,7 +50,7 @@ use brain_storage::wal::reader::WalReader;
 use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::wal::Wal;
 use brain_storage::wal::WalConfig;
-use redb::ReadableTable;
+use redb::{ReadableTable, ReadableTableMetadata};
 
 // ---------------------------------------------------------------------------
 // Test environment.
@@ -653,6 +653,88 @@ fn scenario_a2_cross_tenant_mutations_leave_the_owners_rows_and_the_boot_complet
         1,
         "another namespace's unlink must not separate the owner's pair",
     );
+}
+
+#[test]
+fn replay_link_requires_live_endpoints_and_valid_weight() {
+    let env = Env::new();
+    let source = mid(1, 1);
+    let live_target = mid(2, 1);
+    let forgotten_target = mid(3, 1);
+    let (namespace_id, space_id) = owner_scope(1);
+    let link = |target, kind, weight| {
+        WalPayload::Link(LinkPayload {
+            source: brain_core::NodeRef::Memory(source),
+            target: brain_core::NodeRef::Memory(target),
+            edge_kind: brain_core::EdgeKindRef::Builtin(kind),
+            weight,
+            origin: EdgeOrigin::Explicit,
+            space_id,
+            namespace_id,
+        })
+    };
+    env.write_wal_records(vec![
+        record(WalPayload::Encode(encode_payload_owned_by(1, 1, 1)), T0),
+        record(WalPayload::Encode(encode_payload_owned_by(2, 2, 1)), T0 + 1),
+        record(WalPayload::Encode(encode_payload_owned_by(3, 3, 1)), T0 + 2),
+        record(link(live_target, EdgeKind::Caused, 0.9), T0 + 3),
+        record(
+            WalPayload::Forget(ForgetPayload {
+                memory_id: forgotten_target,
+                request_id: rid(0x90),
+                space_id,
+                namespace_id,
+                mode: ForgetMode::Soft,
+                reason: ForgetReason::ClientRequest,
+            }),
+            T0 + 4,
+        ),
+        record(link(live_target, EdgeKind::FollowedBy, 1.5), T0 + 5),
+        record(link(forgotten_target, EdgeKind::Caused, 0.9), T0 + 6),
+    ]);
+
+    let mut arena = env.open_arena();
+    let meta = env.open_meta();
+    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
+        .expect("refused links must not fail recovery");
+    assert_eq!(report.records_replayed, 7);
+    assert_eq!(report.records_discarded, 0);
+
+    let rtxn = meta.read_txn().unwrap();
+    let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+    assert!(memories
+        .get(forgotten_target.to_be_bytes())
+        .unwrap()
+        .unwrap()
+        .value()
+        .is_tombstoned());
+    let valid = EdgeKey {
+        from: brain_core::NodeRef::Memory(source),
+        kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
+        to: brain_core::NodeRef::Memory(live_target),
+        disambiguator: zero_disambiguator(),
+    };
+    for (table, key) in [
+        (EDGES_TABLE, valid.encode()),
+        (
+            EDGES_REVERSE_TABLE,
+            EdgeKey {
+                from: valid.to,
+                to: valid.from,
+                ..valid
+            }
+            .encode(),
+        ),
+    ] {
+        let rows = rtxn.open_table(table).unwrap();
+        assert_eq!(rows.len().unwrap(), 1);
+        assert_eq!(
+            rows.get(key.as_slice()).unwrap().unwrap().value().weight,
+            0.9
+        );
+    }
+    let next_lsn = rtxn.open_table(NEXT_LSN_TABLE).unwrap();
+    assert_eq!(next_lsn.get(&()).unwrap().unwrap().value(), 8);
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,7 +1362,7 @@ fn scenario_h_relation_link_supersede_tombstone_replays() {
     let create_a = relation_link_payload(1, 2, 3, None, r1, vec![mem_a], ty);
 
     // r2: supersedes r1, two evidence memories.
-    let mut create_b = relation_link_payload(2, 2, 4, Some(r1), r1, vec![mem_b, mem_a], ty);
+    let mut create_b = relation_link_payload(2, 2, 3, Some(r1), r1, vec![mem_b, mem_a], ty);
     create_b.extracted_at_unix_nanos = T0 + 100;
 
     // r3: fresh create that will be tombstoned at the end.

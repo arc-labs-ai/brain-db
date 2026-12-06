@@ -759,6 +759,14 @@ impl SpaceKeys for NamespaceSpaceKeys {
         self.keystore.read().holds_space_key(namespace, space)
     }
 
+    fn space_key_retired(&self, namespace: &str, space: &str) -> Result<bool, SpaceKeyError> {
+        Ok(self
+            .keystore
+            .read()
+            .tombstone(brain_crypto::KeyId::space_key(namespace, space))
+            .is_some())
+    }
+
     fn destroy_space_key(
         &self,
         namespace: &str,
@@ -966,7 +974,7 @@ mod tests {
     use super::*;
     use brain_core::{EntityId, EntityType, MemoryId, NamespaceId, SessionId};
     use brain_metadata::entity::ops::MentionWrite;
-    use brain_metadata::tables::entity_mention::{MentionAad, MentionSeal};
+    use brain_metadata::tables::entity_mention::{MentionAad, MentionSeal, MentionSequence};
     use brain_metadata::{entity_get, entity_put, entity_rendered_name, RowScope};
     use brain_planner::executor::context::NamespaceStores;
 
@@ -1650,12 +1658,12 @@ mod tests {
             !keys.holds_subject(subject()),
             "an unseen subject has no key, and asking must not give it one"
         );
-        let aad = MentionAad::new(
+        let aad = MentionAad::stable(
             scope(),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             NOW,
+            MentionSequence::FIRST,
         );
         let sealed = keys
             .seal_mention(Some(subject()), &aad, b"payload")
@@ -1808,12 +1816,12 @@ mod tests {
             .key_sources(&other.namespace("shard", NamespaceId::from(1)))
             .expect("theirs")
             .entity;
-        let aad = MentionAad::new(
+        let aad = MentionAad::stable(
             scope(),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             NOW,
+            MentionSequence::FIRST,
         );
         let sealed = mine
             .seal_mention(Some(subject()), &aad, b"Priya")
@@ -1985,12 +1993,12 @@ mod tests {
         // The subject data key. A `SubjectId` is application-supplied, so two
         // tenants keying on one external identifier name the same subject;
         // what must not be the same is the key their mentions seal under.
-        let acme_aad = MentionAad::new(
+        let acme_aad = MentionAad::stable(
             RowScope::from_bytes(acme_id.raw(), [0xAB; 16]),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             NOW,
+            MentionSequence::FIRST,
         );
         let sealed = acme
             .seal_mention(Some(subject()), &acme_aad, b"Priya Raman")
@@ -2009,12 +2017,12 @@ mod tests {
         // that tenant's subject key and records it in that tenant's own
         // chain; the other tenant's rows stay readable and its keystore still
         // opens from disk, which a shared chain would refuse.
-        let globex_aad = MentionAad::new(
+        let globex_aad = MentionAad::stable(
             RowScope::from_bytes(globex_id.raw(), [0xCD; 16]),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             NOW,
+            MentionSequence::FIRST,
         );
         let globex_sealed = globex
             .seal_mention(Some(subject()), &globex_aad, b"Priya Raman")
@@ -2071,12 +2079,12 @@ mod tests {
             brain_storage::NamespaceCatalog::reconcile(&shard_root, &[(1, "acme".to_owned())])
                 .expect("first catalog");
         let before = catalog.resolve(NamespaceId::from(1)).expect("address");
-        let aad = MentionAad::new(
+        let aad = MentionAad::stable(
             RowScope::from_bytes(1, [0xAB; 16]),
             EntityId::new(),
             Some(subject()),
-            MemoryId::from_raw(1),
             NOW,
+            MentionSequence::FIRST,
         );
         let sealed = sources
             .key_sources(&before)

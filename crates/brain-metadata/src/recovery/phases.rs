@@ -32,7 +32,7 @@ use crate::recovery::phase_bodies::{
     decode_entity_unmerge, decode_entity_update, decode_schema_update, decode_session_create,
     decode_session_delete, decode_space_create, decode_space_delete, decode_statement_create,
     decode_statement_resolve_conflict, decode_statement_retier, decode_statement_supersede,
-    decode_statement_tombstone, decode_statement_void,
+    decode_statement_tombstone, decode_statement_void, SchemaUpdateBody,
 };
 use crate::relation::types::{relation_type_drop_one, relation_type_drop_schema_declared};
 use crate::schema::apply::resolve_redeclarations;
@@ -53,13 +53,66 @@ use crate::tables::contradiction::{
     STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
 use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
+use crate::tables::entity_mention::AttributeIntent;
 use crate::tables::scope::{DeclScope, RowScope};
 use crate::tables::statement::{
     statement_flags, statement_from_metadata, StatementMetadata, STATEMENTS_TABLE,
 };
 use brain_protocol::schema::{parse_schema, validate_with};
+use brain_protocol::schema_drop_target::{PREDICATE, RELATION_TYPE};
 
-use super::{names_another_tenants_row, registry_rejection_is_replayable, transient};
+use super::{
+    names_another_tenants_row, registry_rejection_is_replayable, schema_rejection_is_replayable,
+    transient, SchemaReplayDisposition, SchemaReplayError,
+};
+
+fn replay_schema_update(
+    wtxn: &WriteTransaction,
+    b: &SchemaUpdateBody,
+) -> Result<(), SchemaReplayError> {
+    // UPLOAD and REPLACE carry DSL source. DROP carries the narrowed AST as JSON.
+    for target in &b.drops {
+        if !matches!(target.kind, PREDICATE | RELATION_TYPE) {
+            return Err(SchemaReplayError::UnknownDropKind(target.kind));
+        }
+    }
+    let parsed = if b.drops.is_empty() {
+        parse_schema(std::str::from_utf8(&b.blob)?)?
+    } else {
+        serde_json::from_slice(&b.blob)?
+    };
+    let scope = DeclScope::space(&b.namespace, b.space);
+    let (mode, context_scope) = if b.replace_all || !b.drops.is_empty() {
+        (
+            SourceMode::Replace,
+            DeclScope::base(SYSTEM_SCHEMA_NAMESPACE),
+        )
+    } else {
+        (SourceMode::Merge, scope)
+    };
+    let declared = declared_context_wtxn(wtxn, context_scope)?;
+    let validated = validate_with(&parsed, &declared).map_err(SchemaReplayError::Validation)?;
+    if b.replace_all {
+        let redeclared =
+            resolve_redeclarations(wtxn, &validated, b.space, b.created_at_unix_nanos)?;
+        predicate_drop_schema_declared(wtxn, scope, &redeclared.predicates)?;
+        relation_type_drop_schema_declared(wtxn, scope, &redeclared.relation_types)?;
+        extractor_drop_declared(wtxn, scope)?;
+    }
+    for target in &b.drops {
+        match target.kind {
+            PREDICATE => {
+                predicate_drop_one(wtxn, scope, &target.name)?;
+            }
+            RELATION_TYPE => {
+                relation_type_drop_one(wtxn, scope, &target.name)?;
+            }
+            kind => return Err(SchemaReplayError::UnknownDropKind(kind)),
+        }
+    }
+    schema_upload_with_mode(wtxn, &validated, b.space, b.created_at_unix_nanos, mode)?;
+    Ok(())
+}
 
 impl MetadataDb {
     /// Replay an `EntityCreate` body: rebuild the identity row and
@@ -77,7 +130,12 @@ impl MetadataDb {
         let scope = b.scope();
         let id = b.row.entity_id();
         let entity_type = b.row.entity_type();
-        let mention = b.mention.to_mention();
+        let attributes = if b.mention.attributes_blob.is_empty() {
+            AttributeIntent::Unchanged
+        } else {
+            AttributeIntent::Set(b.mention.attributes_blob.clone())
+        };
+        let mention = b.mention.to_mention(attributes);
         let keys = self
             .entity_keys()
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_create keys: {e}")))?;
@@ -225,7 +283,9 @@ impl MetadataDb {
                     "replayed entity update refused at write time; skipping",
                 );
             } else {
-                match entity_mention_record(&wtxn, keys, id, &b.mention.to_mention()) {
+                let attributes = AttributeIntent::Set(b.mention.attributes_blob.clone());
+                let mention = b.mention.to_mention(attributes);
+                match entity_mention_record(&wtxn, keys, id, &mention) {
                     Ok(()) => {}
                     Err(e) if entity_rejection_is_replayable(&e) => {
                         tracing::warn!(
@@ -264,131 +324,40 @@ impl MetadataDb {
         lsn: u64,
         body: &[u8],
     ) -> Result<(), MetadataSinkError> {
-        let b = decode_schema_update(body)
-            .map_err(|e| MetadataSinkError::Corruption(format!("schema_update decode: {e}")))?;
+        let b =
+            decode_schema_update(body).map_err(|e| SchemaReplayError::from(e).into_sink_error())?;
         let already = {
             let rtxn = self.read_txn().map_err(transient)?;
             schema_get(&rtxn, DeclScope::space(&b.namespace, b.space), b.version)
-                .map_err(|e| MetadataSinkError::Corruption(format!("schema_get: {e}")))?
+                .map_err(|e| SchemaReplayError::from(e).into_sink_error())?
                 .is_some()
         };
         if already {
             return self.bump_next_lsn(lsn);
         }
-        // Blob format mirrors the live apply path: UPLOAD / REPLACE carry DSL
-        // source text; targeted DROP (non-empty `drops`) carries the narrowed
-        // schema as serde_json. Both yield a `Schema` validated below.
-        let parsed = if b.drops.is_empty() {
-            let source = std::str::from_utf8(&b.blob).map_err(|e| {
-                MetadataSinkError::Corruption(format!("schema blob not UTF-8: {e}"))
-            })?;
-            parse_schema(source)
-                .map_err(|e| MetadataSinkError::Corruption(format!("schema re-parse: {e:?}")))?
-        } else {
-            serde_json::from_slice(&b.blob).map_err(|e| {
-                MetadataSinkError::Corruption(format!("schema drop blob not valid json: {e}"))
-            })?
-        };
+
         let wtxn = self.db.begin_write().map_err(transient)?;
-        // Mirror the live apply path exactly, including which context each
-        // phase validates against — a divergence here does not fail a
-        // request, it refuses to start the server.
-        //
-        // A plain UPLOAD is additive and resolves against the schema it
-        // merges into. A destructive phase (REPLACE / DROP) carries the whole
-        // new schema, so it must not see the namespace's active schema — but
-        // it must still see the system one, which declares the shared entity
-        // types (`Person`, `Organization`, …) that tenant documents reference
-        // without re-declaring.
-        //
-        // Validating destructive phases against an empty context was the bug,
-        // and this is where it was most expensive: the write was accepted and
-        // journalled, and the record only became unreplayable afterwards. The
-        // next restart failed WAL recovery with `corruption: schema
-        // re-validate` and the server would not boot — a durable record the
-        // server itself had written, which it then refused to read back.
-        //
-        // Resolved from this same wtxn so replay sees exactly the state the
-        // original write did.
-        let destructive = b.replace_all || !b.drops.is_empty();
-        let mode = if destructive {
-            SourceMode::Replace
-        } else {
-            SourceMode::Merge
-        };
-        let context_scope = if destructive {
-            DeclScope::base(SYSTEM_SCHEMA_NAMESPACE)
-        } else {
-            DeclScope::space(b.namespace.as_str(), b.space)
-        };
-        let declared = declared_context_wtxn(&wtxn, context_scope)
-            .map_err(|e| MetadataSinkError::Corruption(format!("declared context: {e}")))?;
-        let validated = validate_with(&parsed, &declared).map_err(|errs| {
-            MetadataSinkError::Corruption(format!("schema re-validate: {errs:?}"))
-        })?;
-        {
-            // Destructive delta (REPLACE / DROP) before the additive upload —
-            // the same order the live apply path uses, so replay converges on
-            // identical state. A plain UPLOAD carries an empty delta.
-            if b.replace_all {
-                // Resolve preserve lists from the same document and timestamp
-                // as the live write, so replay preserves the same ids.
-                let redeclared =
-                    resolve_redeclarations(&wtxn, &validated, b.space, b.created_at_unix_nanos)
-                        .map_err(|e| {
-                            MetadataSinkError::Corruption(format!("resolve redeclarations: {e}"))
-                        })?;
-                predicate_drop_schema_declared(
-                    &wtxn,
-                    DeclScope::space(&b.namespace, b.space),
-                    &redeclared.predicates,
-                )
-                .map_err(|e| MetadataSinkError::Corruption(format!("predicate drop-all: {e}")))?;
-                relation_type_drop_schema_declared(
-                    &wtxn,
-                    DeclScope::space(&b.namespace, b.space),
-                    &redeclared.relation_types,
-                )
-                .map_err(|e| {
-                    MetadataSinkError::Corruption(format!("relation_type drop-all: {e}"))
-                })?;
-                extractor_drop_declared(&wtxn, DeclScope::space(&b.namespace, b.space)).map_err(
-                    |e| MetadataSinkError::Corruption(format!("extractor drop-all: {e}")),
-                )?;
+        if let Err(error) = replay_schema_update(&wtxn, &b) {
+            drop(wtxn);
+            if schema_rejection_is_replayable(&error) {
+                let SchemaReplayDisposition::Refusal(refusal) = error.disposition() else {
+                    unreachable!("a replayable rejection has a refusal class");
+                };
+                self.bump_next_lsn(lsn)?;
+                tracing::warn!(
+                    target: "brain_metadata::recovery",
+                    lsn,
+                    namespace = b.namespace.as_str(),
+                    space_id = %format_args!("{:032x}", u128::from_be_bytes(b.space)),
+                    version = b.version,
+                    refusal,
+                    "replayed schema update was refused by the apply rules; skipping",
+                );
+                return Ok(());
             }
-            for drop in &b.drops {
-                match drop.kind {
-                    brain_protocol::schema_drop_target::PREDICATE => {
-                        predicate_drop_one(
-                            &wtxn,
-                            DeclScope::space(&b.namespace, b.space),
-                            &drop.name,
-                        )
-                        .map_err(|e| {
-                            MetadataSinkError::Corruption(format!("predicate drop: {e}"))
-                        })?;
-                    }
-                    brain_protocol::schema_drop_target::RELATION_TYPE => {
-                        relation_type_drop_one(
-                            &wtxn,
-                            DeclScope::space(&b.namespace, b.space),
-                            &drop.name,
-                        )
-                        .map_err(|e| {
-                            MetadataSinkError::Corruption(format!("relation_type drop: {e}"))
-                        })?;
-                    }
-                    other => {
-                        return Err(MetadataSinkError::Corruption(format!(
-                            "schema_update carried unknown drop kind {other}"
-                        )));
-                    }
-                }
-            }
-            schema_upload_with_mode(&wtxn, &validated, b.space, b.created_at_unix_nanos, mode)
-                .map_err(|e| MetadataSinkError::Corruption(format!("schema_upload: {e}")))?;
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
+            return Err(error.into_sink_error());
         }
+        self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         wtxn.commit().map_err(transient)?;
         Ok(())
     }
@@ -604,7 +573,8 @@ impl MetadataDb {
                 // `entity_rename` short-circuits to the mention write when
                 // the tag it computes is already the row's own, and the
                 // mention is keyed on `(entity, instant, subject, memory)`.
-                match entity_rename(&wtxn, keys, id, &b.mention.to_mention()) {
+                let mention = b.mention.to_mention(AttributeIntent::Unchanged);
+                match entity_rename(&wtxn, keys, id, &mention) {
                     Ok(()) => {}
                     Err(e) if entity_rejection_is_replayable(&e) => {
                         tracing::warn!(
@@ -1173,8 +1143,11 @@ fn merge_rejection_is_replayable(e: &EntityMergeOpError) -> bool {
 fn entity_rejection_is_replayable(e: &EntityOpError) -> bool {
     match e {
         EntityOpError::NotFound(_)
+        | EntityOpError::Tombstoned(_)
+        | EntityOpError::Merged { .. }
         | EntityOpError::UnknownEntityType(_)
-        | EntityOpError::DuplicateNameTag { .. } => true,
+        | EntityOpError::DuplicateNameTag { .. }
+        | EntityOpError::MentionCap { .. } => true,
         // A missing key is not a refused request: it says this space's
         // key source is absent, and replaying entity writes without it
         // would silently produce unnamed rows.
@@ -1182,6 +1155,10 @@ fn entity_rejection_is_replayable(e: &EntityOpError) -> bool {
         // Replay files the spelling its WAL body carried; it never hands
         // an unnamed entity to a write. Meeting one says the record is wrong.
         | EntityOpError::Unnamed(_)
+        // Citation rows and their secondary indexes are storage invariants,
+        // not request-level refusals. Never advance replay past damage here.
+        | EntityOpError::MentionStorage(_)
+        | EntityOpError::MentionIndexCorrupt
         | EntityOpError::Storage(_)
         | EntityOpError::Table(_)
         | EntityOpError::TrigramOp(_)
@@ -1454,7 +1431,7 @@ mod tests {
 
     use super::{entity_rejection_is_replayable, EntityOpError, MetadataSinkError};
     use crate::db::MetadataDb;
-    use crate::entity::ops::{entity_get, entity_put_named, normalize_name};
+    use crate::entity::ops::{entity_get, entity_put_named, normalize_name, MAX_ENTITY_MENTIONS};
     use crate::recovery::phase_bodies::{
         encode_entity_create, encode_entity_tombstone, EntityTombstoneBody,
     };
@@ -2268,6 +2245,15 @@ mod tests {
         }
         for refusal in [
             EntityOpError::NotFound(id),
+            EntityOpError::Tombstoned(id),
+            EntityOpError::MentionCap {
+                entity: id,
+                max: MAX_ENTITY_MENTIONS,
+            },
+            EntityOpError::Merged {
+                id,
+                into: EntityId::new(),
+            },
             EntityOpError::UnknownEntityType(brain_core::EntityTypeId::from(9_999)),
             EntityOpError::DuplicateNameTag {
                 type_id: EntityType::PERSON_ID,
@@ -2278,6 +2264,76 @@ mod tests {
                 entity_rejection_is_replayable(&refusal),
                 "{refusal} is a refusal the write path hands its caller",
             );
+        }
+    }
+
+    #[test]
+    fn entity_op_storage_faults() {
+        let id = EntityId::new();
+        for corruption in [
+            EntityOpError::MentionStorage(
+                crate::tables::entity_mention::MentionStorageError::OrphanCitation,
+            ),
+            EntityOpError::MentionIndexCorrupt,
+        ] {
+            assert!(
+                !entity_rejection_is_replayable(&corruption),
+                "{corruption} is citation storage damage, not a refused request",
+            );
+        }
+
+        assert!(entity_rejection_is_replayable(&EntityOpError::MentionCap {
+            entity: id,
+            max: MAX_ENTITY_MENTIONS,
+        }));
+    }
+
+    #[test]
+    fn earlier_mutations_replay_without_writes_after_tombstone_and_merge() {
+        use crate::entity::ops::entity_mentions;
+
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let retired = person_entity("Retired");
+        let source = person_entity("Merged");
+        let target = person_entity("Survivor");
+        let wtxn = db.write_txn().unwrap();
+        for entity in [&retired, &source, &target] {
+            entity_put_named(
+                &wtxn,
+                &keys(),
+                test_scope(),
+                entity,
+                Some(FIXTURE_SUBJECT),
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                NOW,
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
+        db.apply_entity_tombstone(20, &own_entity_tombstone(retired.id, NOW + 10))
+            .unwrap();
+        db.apply_entity_merge(
+            21,
+            &entity_merge_from(test_scope(), source.id, target.id, NOW + 11),
+        )
+        .unwrap();
+
+        db.apply_entity_update(
+            18,
+            &entity_update_from(test_scope(), retired.id, "Earlier Update", NOW + 1),
+        )
+        .unwrap();
+        db.apply_entity_rename(
+            19,
+            &entity_rename_from(test_scope(), source.id, "Earlier Rename", NOW + 2),
+        )
+        .unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        for id in [retired.id, source.id] {
+            assert_eq!(entity_mentions(&rtxn, id).unwrap().len(), 1);
         }
     }
 

@@ -52,7 +52,38 @@
 //! per-relation identity for typed edges.
 
 use brain_core::{EdgeKind, EdgeKindRef, EdgeKindRefError, MemoryId, NodeRef, NodeRefError};
-use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, Table, TableDefinition};
+use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, StorageError, Table, TableDefinition};
+
+use super::{memory::MemoryMetadata, scope::RowScope};
+
+/// The reason a memory endpoint cannot be linked.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub enum EndpointRefusal {
+    #[error("edge endpoint does not exist")]
+    NotFound,
+    #[error("edge endpoint belongs to another tenant")]
+    Foreign,
+    #[error("edge endpoint is forgotten")]
+    Forgotten,
+}
+
+/// A memory endpoint must be owned by the caller and live.
+pub fn require_live_owned_endpoint(
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    caller: RowScope,
+    id: MemoryId,
+) -> Result<Result<(), EndpointRefusal>, StorageError> {
+    Ok(
+        match memories.get(id.to_be_bytes())?.map(|guard| guard.value()) {
+            None => Err(EndpointRefusal::NotFound),
+            Some(row) if !caller.owns(row.namespace_id, row.space_id_bytes) => {
+                Err(EndpointRefusal::Foreign)
+            }
+            Some(row) if row.is_tombstoned() => Err(EndpointRefusal::Forgotten),
+            Some(_) => Ok(()),
+        },
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Tables.

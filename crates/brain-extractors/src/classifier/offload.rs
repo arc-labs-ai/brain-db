@@ -5,7 +5,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use super::model::{ClassifiedSpan, ClassifierModel};
+use super::model::{
+    ClassifiedSpan, ClassifierModel, ClassifyBudget, ClassifyOutcome, ClassifyProgress,
+};
 use crate::framework::extractor::ExtractorError;
 
 /// One batched classification: one span vector per input text, in input
@@ -17,6 +19,13 @@ pub type ClassifiedBatch = Result<Vec<Vec<ClassifiedSpan>>, ExtractorError>;
 /// `Send`, because [`crate::framework::extractor::Extractor::run_batch`]
 /// returns a `Send` future and the classifier tier is driven through it.
 pub type ClassifiedBatchFuture = Pin<Box<dyn Future<Output = ClassifiedBatch> + Send + 'static>>;
+
+/// Classification spans and per-input completion.
+pub type ClassifiedOutcome = Result<ClassifyOutcome, ExtractorError>;
+
+/// Owned future carrying a budgeted classification.
+pub type ClassifiedOutcomeFuture =
+    Pin<Box<dyn Future<Output = ClassifiedOutcome> + Send + 'static>>;
 
 /// Runs [`ClassifierModel::predict_batch`] somewhere other than the calling
 /// thread.
@@ -48,4 +57,32 @@ pub trait ClassifierOffload: Send + Sync {
         texts: Vec<String>,
         labels: Vec<String>,
     ) -> ClassifiedBatchFuture;
+
+    /// Implementors that can observe the budget override this method.
+    /// The default reports every input finished.
+    fn predict_batch_within(
+        &self,
+        model: Arc<dyn ClassifierModel>,
+        texts: Vec<String>,
+        labels: Vec<String>,
+        _budget: ClassifyBudget,
+    ) -> ClassifiedOutcomeFuture {
+        let batch = self.predict_batch(model, texts, labels);
+        Box::pin(async move {
+            batch
+                .await
+                .map(|spans| ClassifyOutcome::from_rows(spans.into_iter().map(|s| (s, true)), 0))
+        })
+    }
+
+    /// Run resumable row work off the caller. Progress remains paired with its
+    /// input row through the owned blocking task.
+    fn predict_batch_resumable_within(
+        &self,
+        model: Arc<dyn ClassifierModel>,
+        texts: Vec<String>,
+        labels: Vec<String>,
+        progress: Vec<Option<ClassifyProgress>>,
+        budget: ClassifyBudget,
+    ) -> ClassifiedOutcomeFuture;
 }

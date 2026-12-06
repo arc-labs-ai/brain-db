@@ -16,6 +16,7 @@ use std::sync::Arc;
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::{dispatch, ErrorCode, OpError, OpsContext, RequestCaller};
+use brain_planner::executor::writer::WriteRefusal;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::EntityCreateRequest;
 
@@ -82,7 +83,7 @@ fn create_request(entity_type_id: u32) -> EntityCreateRequest {
 }
 
 #[test]
-fn unknown_entity_type_is_an_invalid_argument_not_an_engine_error() {
+fn unknown_entity_type_is_an_entity_type_mismatch() {
     run_in_glommio(|| async {
         let ctx = build_ctx();
         let err = dispatch(
@@ -94,14 +95,10 @@ fn unknown_entity_type_is_an_invalid_argument_not_an_engine_error() {
         .expect_err("an unregistered entity type must be refused");
 
         assert!(
-            matches!(err, OpError::InvalidRequest(_)),
-            "expected InvalidRequest, got {err:?}"
+            matches!(err, OpError::Refused(WriteRefusal::EntityTypeMismatch(_))),
+            "expected EntityTypeMismatch refusal, got {err:?}"
         );
-        assert_eq!(
-            err.error_code(),
-            ErrorCode::InvalidRequest,
-            "the wire code decides the HTTP status; anything else reaches the caller as a 5xx"
-        );
+        assert_eq!(err.error_code(), ErrorCode::EntityTypeMismatch);
         assert!(
             err.to_string().contains("99999"),
             "the message must name the id the caller sent: {err}"

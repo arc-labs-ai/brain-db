@@ -15,13 +15,17 @@
 //! empty artifact. That is a different condition from the memory being
 //! absent, and keeping the two apart is the point.
 //!
-//! The edge view is capped per direction, and the response carries the full
-//! count and a truncation flag.
+//! The edge view is capped per direction. The response carries the full count
+//! of edges to live peers and a truncation flag.
+//! Both the view and the count exclude edges to missing or tombstoned peers.
+//! This applies at the FORGET acknowledgment, before the cascade deletes the rows.
 
 use std::num::NonZeroUsize;
 
-use brain_core::{EdgeKind, MemoryId, SubjectId};
-use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to, MemoryEdgePage};
+use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef, SubjectId};
+use brain_metadata::tables::edge::{
+    range_bounds, EdgeData, EdgeKey, EdgeOpError, MemoryEdgePage, EDGES_REVERSE_TABLE, EDGES_TABLE,
+};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::{ArtifactReader, GenerationKeyError, SubjectDataKeys, TextReader};
 use brain_planner::executor::ResidentSpaceUse;
@@ -195,6 +199,7 @@ pub async fn handle_memory_inspect(
     // Memory edges, both directions. These are the edges LINK/UNLINK write;
     // `artifact.graph` above is the extractor's write-time view and never
     // contains them, which left LINK write-only over the wire.
+    // Edges to tombstoned or absent peers are skipped.
     //
     // A storage failure here is reported, not swallowed: returning a memory
     // with `edges: []` when the edge table could not be read would be
@@ -202,9 +207,9 @@ pub async fn handle_memory_inspect(
     // caller would conclude its LINK had been lost.
     let (edges, edge_total_count, edges_truncated) = {
         let id = MemoryId::from_raw(memory_id);
-        let outgoing = list_memory_edges_from(&rtxn, id, None, MAX_EDGES_PER_DIRECTION)
+        let outgoing = live_edge_page(&rtxn, id, EDGES_TABLE)
             .map_err(|e| OpError::Internal(format!("edges_from: {e}")))?;
-        let incoming = list_memory_edges_to(&rtxn, id, None, MAX_EDGES_PER_DIRECTION)
+        let incoming = live_edge_page(&rtxn, id, EDGES_REVERSE_TABLE)
             .map_err(|e| OpError::Internal(format!("edges_to: {e}")))?;
         bounded_edges(outgoing, incoming)
     };
@@ -221,8 +226,41 @@ pub async fn handle_memory_inspect(
     })
 }
 
-/// Project capped edge reads onto the wire and report the totals counted by
-/// those reads alongside whether any admitted rows were left out.
+/// Count visible edges across the anchor's index range and retain the first page.
+fn live_edge_page(
+    rtxn: &redb::ReadTransaction,
+    id: MemoryId,
+    table: redb::TableDefinition<'_, &[u8], EdgeData>,
+) -> Result<MemoryEdgePage, EdgeOpError> {
+    let memories = rtxn.open_table(MEMORIES_TABLE)?;
+    let edges = rtxn.open_table(table)?;
+    let anchor = NodeRef::Memory(id);
+    let (lo, hi) = range_bounds(anchor, None);
+    let mut rows = Vec::new();
+    let mut total = 0;
+    for entry in edges.range(lo.as_slice()..=hi.as_slice())? {
+        let (key, data) = entry?;
+        let key = EdgeKey::decode(key.value())?;
+        let (EdgeKindRef::Builtin(kind), NodeRef::Memory(peer)) = (key.kind, key.to) else {
+            continue;
+        };
+        if key.from != anchor
+            || !memories
+                .get(peer.to_be_bytes())?
+                .is_some_and(|row| row.value().is_active())
+        {
+            continue;
+        }
+        total += 1;
+        if rows.len() < MAX_EDGES_PER_DIRECTION {
+            rows.push((kind, peer, data.value()));
+        }
+    }
+    Ok(MemoryEdgePage { rows, total })
+}
+
+/// Project capped edge reads onto the wire and report the full count of edges
+/// to live peers alongside whether any visible edges were left out.
 ///
 /// The count is of the whole set, not of what fits, so a caller reading
 /// `edges_truncated` learns both that the view is partial and how much it is
@@ -239,24 +277,24 @@ fn bounded_edges(
         outgoing.total > outgoing.rows.len() as u64 || incoming.total > incoming.rows.len() as u64;
     let mut edges = Vec::with_capacity(outgoing.rows.len() + incoming.rows.len());
 
-    for (kind, peer, data) in &outgoing.rows {
+    for (kind, peer, data) in outgoing.rows {
         edges.push(MemoryEdgeWire {
-            kind: edge_kind_to_wire(*kind),
+            kind: edge_kind_to_wire(kind),
             direction: EdgeDirectionWire::Outgoing,
             peer: peer.raw(),
             weight: data.weight,
             created_at_unix_nanos: data.created_at_unix_nanos,
-            annotation: data.annotation.clone(),
+            annotation: data.annotation,
         });
     }
-    for (kind, peer, data) in &incoming.rows {
+    for (kind, peer, data) in incoming.rows {
         edges.push(MemoryEdgeWire {
-            kind: edge_kind_to_wire(*kind),
+            kind: edge_kind_to_wire(kind),
             direction: EdgeDirectionWire::Incoming,
             peer: peer.raw(),
             weight: data.weight,
             created_at_unix_nanos: data.created_at_unix_nanos,
-            annotation: data.annotation.clone(),
+            annotation: data.annotation,
         });
     }
 
@@ -281,8 +319,6 @@ fn edge_kind_to_wire(kind: EdgeKind) -> EdgeKindWire {
 
 #[cfg(test)]
 mod tests {
-    use brain_metadata::tables::edge::EdgeData;
-
     use super::*;
 
     /// `edge_kind_to_wire` must agree with the two enums' discriminants.

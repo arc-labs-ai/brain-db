@@ -31,6 +31,8 @@ use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::cursor::PageBudget;
+use crate::handlers::limits::{check_entry_count, MEMORY_LIST_KINDS_MAX_ENTRIES};
 
 /// Cursor wire format version. A mismatch means the client echoed a
 /// cursor minted by an incompatible server build → treat as stale.
@@ -40,6 +42,10 @@ const CURSOR_VERSION: u8 = 1;
 const CURSOR_LEN: usize = 1 + 1 + 1 + 8 + SPACE_TIMELINE_KEY_LEN;
 
 const MAX_LIMIT: u32 = 100;
+
+// CBOR allowance for the item map and its field names (205 bytes),
+// fixed values (up to 118 bytes), and the text length prefix (up to 9 bytes).
+const ITEM_OVERHEAD_BYTES: usize = 205 + 118 + 9;
 
 pub async fn handle_memory_list(
     req: MemoryListRequest,
@@ -69,6 +75,19 @@ pub async fn handle_memory_list(
             "text filter not yet supported".into(),
         ));
     }
+    for (field, value) in [
+        ("salience_min", req.salience_min),
+        ("salience_max", req.salience_max),
+    ] {
+        if !value.is_finite() {
+            return Err(OpError::InvalidField {
+                field: field.into(),
+                expected: Some("finite number".into()),
+                actual: Some(value.to_string()),
+                reason: format!("{field} must be finite"),
+            });
+        }
+    }
     if req.salience_min > req.salience_max {
         return Err(OpError::InvalidRequest(
             "salience_min must be <= salience_max".into(),
@@ -80,6 +99,8 @@ pub async fn handle_memory_list(
             "from_unix_nanos must be <= to_unix_nanos".into(),
         ));
     }
+
+    check_entry_count("kinds", req.kinds.len(), MEMORY_LIST_KINDS_MAX_ENTRIES)?;
 
     let descending = matches!(req.dir, MemoryListDirWire::Desc);
     let filter = build_filter(&req);
@@ -114,7 +135,13 @@ pub async fn handle_memory_list(
         .map_err(|e| OpError::Internal(format!("open texts: {e}")))?;
 
     let mut items: Vec<MemoryListItem> = Vec::with_capacity(page.rows.len());
-    for row in &page.rows {
+    let mut fill = PageBudget::for_response(req.limit as usize).start();
+    let mut has_more = page.has_more;
+    for (_, row) in &page.rows {
+        if !fill.admit(row.text_size as usize + ITEM_OVERHEAD_BYTES) {
+            has_more = true;
+            break;
+        }
         // An unreadable text refuses the page. A listing that rendered an
         // erased subject's memory with an empty body would report the row as
         // present and contentless, which is not what a destroyed key means.
@@ -131,15 +158,13 @@ pub async fn handle_memory_list(
         items.push(item);
     }
 
-    // Resume token: the EXACT timeline index key of the last row we
-    // returned (from `page.last_key`, not reconstructed from the row's
-    // fields — the index key and the row can disagree on `created_at`).
-    // Present only when the scan proved more matching rows exist.
-    let next_cursor = if page.has_more {
-        match page.last_key {
-            Some(key) => encode_cursor(&req, &filter_sig, &key),
-            None => Vec::new(),
-        }
+    // The scan resumes exclusively after the last emitted timeline key.
+    let next_cursor = if has_more {
+        items
+            .len()
+            .checked_sub(1)
+            .map(|last| encode_cursor(&req, &filter_sig, &page.rows[last].0))
+            .unwrap_or_default()
     } else {
         Vec::new()
     };

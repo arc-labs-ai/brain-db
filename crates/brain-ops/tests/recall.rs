@@ -6,13 +6,16 @@
 //! Pre-populates the index by calling ENCODE through the dispatcher
 //! first, then runs RECALL against it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
+use brain_ops::handlers::limits::RECALL_CUE_MAX_BYTES;
+use brain_ops::recall::handle_recall;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, DispatchOutcome, OpsContext};
+use brain_ops::{dispatch, DispatchOutcome, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
     EncodeRequest, MemoryKindWire, RecallRequest, RecallScopeWire, RequestBody,
@@ -58,6 +61,31 @@ impl Dispatcher for MockDispatcher {
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
+    }
+}
+
+#[derive(Default)]
+struct CountingDispatcher {
+    calls: AtomicUsize,
+}
+
+impl Dispatcher for CountingDispatcher {
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        MockDispatcher.embed(text)
+    }
+
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        MockDispatcher.embed_batch(texts)
+    }
+
+    fn query_prefix(&self) -> &str {
+        MockDispatcher.query_prefix()
+    }
+
+    fn fingerprint(&self) -> [u8; 16] {
+        MockDispatcher.fingerprint()
     }
 }
 
@@ -169,6 +197,59 @@ fn unwrap_recall_resp(outcome: DispatchOutcome) -> RecallResponseFrame {
         ResponseBody::Recall(r) => r,
         other => panic!("expected ResponseBody::Recall, got {other:?}"),
     }
+}
+
+#[test]
+fn recall_cue_byte_cap_is_enforced_before_embedding() {
+    run_in_glommio(|| async {
+        let embedder = Arc::new(CountingDispatcher::default());
+        let fix = build_fixture_with_embedder(embedder.clone());
+        let at_cap = "é".repeat(RECALL_CUE_MAX_BYTES / 2);
+
+        for cue in [format!("{at_cap} "), " ".repeat(1024 * 1024)] {
+            let result = handle_recall(recall_req(&cue, 5), &fix.ctx).await;
+            assert!(
+                matches!(&result, Err(OpError::InvalidField { field, expected: Some(_), .. })
+                    if field == "cue_text"),
+                "expected a cue_text size refusal, got {result:?}"
+            );
+            assert_eq!(embedder.calls.load(Ordering::Relaxed), 0);
+        }
+
+        handle_recall(recall_req(&at_cap, 5), &fix.ctx)
+            .await
+            .expect("cue at the byte cap must be accepted");
+        assert!(embedder.calls.load(Ordering::Relaxed) > 0);
+    });
+}
+
+#[test]
+fn blank_recall_cue_without_anchor_or_filter_is_refused() {
+    run_in_glommio(|| async {
+        let embedder = Arc::new(CountingDispatcher::default());
+        let fix = build_fixture_with_embedder(embedder.clone());
+        for cue in ["", " \t\n"] {
+            let result = handle_recall(recall_req(cue, 5), &fix.ctx).await;
+            assert!(
+                matches!(&result, Err(OpError::InvalidField { field, reason, .. })
+                    if field == "cue_text" && reason == "an empty cue needs an anchor or a filter"),
+                "expected a blank cue refusal, got {result:?}"
+            );
+            assert_eq!(embedder.calls.load(Ordering::Relaxed), 0);
+        }
+    });
+}
+
+#[test]
+fn empty_recall_cue_with_kind_filter_is_served() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let mut req = recall_req("", 5);
+        req.kind_filter = Some(vec![MemoryKindWire::Episodic]);
+        handle_recall(req, &fix.ctx)
+            .await
+            .expect("kind-filtered recall may omit the cue");
+    });
 }
 
 // ---------------------------------------------------------------------------

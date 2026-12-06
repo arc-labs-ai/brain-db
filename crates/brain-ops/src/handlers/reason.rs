@@ -37,6 +37,9 @@ use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::state::txn_lens::build_executor_with_lens;
 
+use super::limits::{check_byte_len, check_entry_count, REASONING_TEXT_MAX_BYTES};
+use super::query::MAX_SESSION_FILTER;
+
 pub async fn handle_reason(
     req: ReasonRequest,
     ctx: &OpsContext,
@@ -45,9 +48,15 @@ pub async fn handle_reason(
     // ByMemoryId observations don't carry text — v1 leaves the claim
     // field empty.
     let claim = match &req.observation {
-        ObservationInput::ByText(t) => t.clone(),
+        ObservationInput::ByText(text) => {
+            check_byte_len("observation", text.len(), REASONING_TEXT_MAX_BYTES)?;
+            text.clone()
+        }
         ObservationInput::ByMemoryId(_) => String::new(),
     };
+    if let Some(session_filter) = &req.session_filter {
+        check_entry_count("session_filter", session_filter.len(), MAX_SESSION_FILTER)?;
+    }
     let trace_requested = req.trace;
 
     let plan = plan_reason_inner(&req, &ctx.planner_ctx)?;

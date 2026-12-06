@@ -31,6 +31,88 @@ fn assert_has_code(schema: &Schema, code: ValidationErrorCode) {
 }
 
 #[test]
+fn declared_names_are_limited_to_64_characters() {
+    let declarations = [
+        ("entity_type", "{}", 'P'),
+        ("predicate", "{ kind: Preference object: Value<text> }", 'p'),
+        (
+            "relation_type",
+            "{ from: Person to: Person cardinality: many-to-one }",
+            'r',
+        ),
+        (
+            "extractor",
+            r"{ kind: pattern target: entity Person patterns [ /Person/ ] confidence: 0.7 }",
+            'e',
+        ),
+    ];
+    for (kind, body, letter) in declarations {
+        let schema_with_name_len = |len| {
+            let name = letter.to_string().repeat(len);
+            parse_schema(&format!(
+                "namespace acme\ndefine entity_type Person {{}}\ndefine {kind} {name} {body}\n"
+            ))
+            .expect("parse declaration")
+        };
+
+        validate(&schema_with_name_len(64)).expect("accept a 64-character declaration name");
+        let errors = validate(&schema_with_name_len(65)).expect_err("refuse a 65-character name");
+        assert!(
+            errors.iter().any(|error| {
+                error.code == ValidationErrorCode::NameTooLong && error.message.contains("64")
+            }),
+            "expected a 64-character limit for {kind}, got {errors:?}",
+        );
+    }
+}
+
+#[test]
+fn invalid_relation_type_names_fail_validation() {
+    for name in ["Person", "reports-To"] {
+        let schema = s_with_items(vec![
+            person_entity(),
+            SchemaItem::RelationType(RelationTypeDef {
+                name: name.into(),
+                from_type: "Person".into(),
+                to_type: "Person".into(),
+                cardinality: CardinalityAst::ManyToOne,
+                symmetric: false,
+                hierarchy: None,
+                properties: vec![],
+                description: None,
+            }),
+        ]);
+        assert_has_code(&schema, ValidationErrorCode::NameInvalidIdentifier);
+    }
+}
+
+#[test]
+fn predicate_name_validation_preserves_unicode_and_character_rules() {
+    let schema_with_predicate_name = |name: &str| {
+        s_with_items(vec![SchemaItem::Predicate(PredicateDef {
+            subject: None,
+            name: name.into(),
+            kind: StatementKindAst::Preference,
+            object: ObjectTypeDecl::Value {
+                value_type: AttrType::Text,
+            },
+            stateful: None,
+            volatile: false,
+            description: None,
+            retention: None,
+        })])
+    };
+
+    validate(&schema_with_predicate_name("作用于")).expect("accept a Unicode predicate name");
+    for name in ["作用:于", "作用 于", "作用\u{0000}于", "_作用于", "作用.于"] {
+        assert_has_code(
+            &schema_with_predicate_name(name),
+            ValidationErrorCode::NameInvalidIdentifier,
+        );
+    }
+}
+
+#[test]
 fn missing_namespace_fails() {
     let mut s = s_with_items(vec![person_entity()]);
     s.namespace.clear();
@@ -39,9 +121,45 @@ fn missing_namespace_fails() {
 
 #[test]
 fn reserved_brain_namespace_fails() {
-    let mut s = s_with_items(vec![person_entity()]);
-    s.namespace = "brain".into();
-    assert_has_code(&s, ValidationErrorCode::NamespaceInvalidIdentifier);
+    let schema = parse_schema("namespace brain\n").expect("parse reserved namespace");
+    let errors = validate(&schema).expect_err("reserved namespace must be refused");
+    assert!(errors.iter().any(|error| {
+        error.code == ValidationErrorCode::NamespaceInvalidIdentifier
+            && error.message.contains("reserved")
+    }));
+}
+
+#[test]
+fn registry_namespace_names_parse_and_validate() {
+    let max_length = "a".repeat(64);
+    for name in ["acme-co", "1acme", max_length.as_str()] {
+        let schema =
+            parse_schema(&format!("namespace {name}\nuse {name}.Person\n")).expect("parse schema");
+        let validated = validate(&schema).expect("validate registry namespace name");
+        assert_eq!(validated.as_schema().namespace, name);
+    }
+}
+
+#[test]
+fn oversized_namespace_name_fails_validation() {
+    let name = "a".repeat(65);
+    let schema = parse_schema(&format!("namespace {name}\n")).expect("parse oversized namespace");
+    assert_has_code(&schema, ValidationErrorCode::NamespaceInvalidIdentifier);
+}
+
+#[test]
+fn invalid_namespace_characters_fail_parsing_and_ast_validation() {
+    for name in ["Acme", "-x"] {
+        assert!(parse_schema(&format!("namespace {name}\n")).is_err());
+        assert!(parse_schema(&format!("namespace acme\nuse {name}.Person\n")).is_err());
+
+        let schema = Schema {
+            namespace: name.into(),
+            ..Schema::default()
+        };
+        assert_has_code(&schema, ValidationErrorCode::NamespaceInvalidIdentifier);
+    }
+    assert!(parse_schema("namespace acme\nuse acme.1Person\n").is_err());
 }
 
 #[test]

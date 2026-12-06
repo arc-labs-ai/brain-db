@@ -17,6 +17,8 @@ use crate::codec::header::{SUPPORTED_VERSIONS, VERSION};
 use crate::envelope::request::WireUuid;
 use crate::error::ProtocolError;
 
+const CLIENT_ID_MAX_BYTES: usize = 256;
+
 // ---------------------------------------------------------------------------
 // Shared helper types.
 // ---------------------------------------------------------------------------
@@ -258,7 +260,8 @@ pub struct NegotiatedSession {
 /// more versions than this build implements still settles on a decodable one,
 /// or fails the handshake outright.
 ///
-/// Returns [`ProtocolError::BadVersion`] if no version overlaps. The
+/// Returns [`ProtocolError::MalformedPayload`] if the client identifier
+/// exceeds 256 bytes, or [`ProtocolError::BadVersion`] if no version overlaps. The
 /// over-the-wire failure path emits an `ERROR` frame with code
 /// `VersionNotSupported`; mapping `BadVersion` → that code is the
 /// connection layer's responsibility.
@@ -269,6 +272,12 @@ pub fn negotiate(
     client: &HelloPayload,
     server: &ServerCapabilities,
 ) -> Result<NegotiatedSession, ProtocolError> {
+    if client.client_id.len() > CLIENT_ID_MAX_BYTES {
+        return Err(ProtocolError::MalformedPayload(format!(
+            "HELLO client_id exceeds {CLIENT_ID_MAX_BYTES} bytes"
+        )));
+    }
+
     let chosen_version = client
         .supported_versions
         .iter()
@@ -501,6 +510,33 @@ mod tests {
         server.supported_versions = vec![1, 2];
         let session = negotiate(&client, &server).expect("overlap on 1, 2");
         assert_eq!(session.chosen_version, crate::VERSION);
+    }
+
+    #[test]
+    fn negotiate_refuses_client_id_over_256_bytes() {
+        let client = HelloPayload {
+            client_id: format!("{}x", "é".repeat(128)),
+            supported_versions: vec![crate::VERSION],
+            capabilities: v1_caps(),
+            client_connection_token: None,
+        };
+        let server = ServerCapabilities::v1_default("s", vec![AuthMethod::Token]);
+        assert!(matches!(
+            negotiate(&client, &server),
+            Err(ProtocolError::MalformedPayload(_))
+        ));
+    }
+
+    #[test]
+    fn negotiate_accepts_client_id_of_256_bytes() {
+        let client = HelloPayload {
+            client_id: "é".repeat(128),
+            supported_versions: vec![crate::VERSION],
+            capabilities: v1_caps(),
+            client_connection_token: None,
+        };
+        let server = ServerCapabilities::v1_default("s", vec![AuthMethod::Token]);
+        assert!(negotiate(&client, &server).is_ok());
     }
 
     #[test]

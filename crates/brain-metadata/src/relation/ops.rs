@@ -22,23 +22,10 @@
 //!   `(from, Typed(rel_type_id), *)` and filter on sidecar
 //!   `is_current = 1`.
 //!
-//! ## Every read here is the shape, never the payload
-//!
-//! A relation's properties are payload under the subject whose memory
-//! asserted it (§9a, §6b), and none of these read paths takes a key. So
-//! every [`Relation`] they return carries an **empty**
-//! `properties_blob`, with or without a key in reach. A caller that
-//! wants the properties opens them explicitly with
-//! [`crate::tables::relation::relation_properties`] or
-//! [`crate::tables::relation::relation_with_properties`], which refuse
-//! once the contributing subject's key is destroyed.
-//!
-//! That split is what keeps the row enumerable after an erasure: a
-//! listing of relations whose subject has been erased reads exactly like
-//! a listing of live ones, because erasure has to be able to find what
-//! to remove. A read that rendered the payload would instead have to
-//! choose between failing a whole page over one unreadable row and
-//! quietly returning it as if it had no properties.
+//! Point reads through [`relation_get_with_properties`] include properties
+//! for the caller's scope. A missing subject key leaves the relation's
+//! shape readable with empty properties. Shape reads, listings and
+//! traversal leave properties sealed.
 
 use brain_core::{canonical_pair, Relation};
 use brain_core::{
@@ -51,10 +38,11 @@ use crate::relation::types::RelationTypeOpError;
 use crate::tables::edge::{
     self, derived_by, origin, EdgeData, EdgeKeyError, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
+use crate::tables::entity_mention::{MentionKeyError, SubjectDataKeys};
 use crate::tables::relation::{
-    metadata_from_relation, relation_from_metadata, RelationAttribution, RelationMetadata,
-    RelationPropertyError, RELATIONS_BY_SESSION_TABLE, RELATION_BY_EVIDENCE_TABLE,
-    RELATION_METADATA_TABLE,
+    metadata_from_relation, relation_from_metadata, relation_with_properties, RelationAttribution,
+    RelationMetadata, RelationPropertyError, RELATIONS_BY_SESSION_TABLE,
+    RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
 };
 use crate::tables::scope::RowScope;
 
@@ -143,11 +131,7 @@ pub enum RelationOpError {
     #[error("entity op: {0}")]
     EntityOp(#[from] EntityOpError),
 
-    /// The row's properties could not be sealed. Either the write named
-    /// no contributing subject to seal them under, or that subject's
-    /// data key is absent or destroyed. Both are refusals: a relation's
-    /// properties are payload, and this layer stores no plaintext
-    /// alternative.
+    /// A relation's properties could not be sealed or opened.
     #[error("relation properties: {0}")]
     Properties(#[from] RelationPropertyError),
 }
@@ -210,6 +194,29 @@ pub fn relation_get(
     let t = rtxn.open_table(RELATION_METADATA_TABLE)?;
     let row: Option<RelationMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
     Ok(row.as_ref().map(|m| relation_from_metadata(id, m)))
+}
+
+/// Fetch one relation and open its properties within the supplied scope.
+/// An absent or foreign row returns `None`. A missing subject key leaves
+/// the properties empty.
+pub fn relation_get_with_properties(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    id: RelationId,
+    keys: &dyn SubjectDataKeys,
+) -> Result<Option<Relation>, RelationOpError> {
+    let t = rtxn.open_table(RELATION_METADATA_TABLE)?;
+    let Some(row) = t.get(&id.to_bytes())?.map(|g| g.value()) else {
+        return Ok(None);
+    };
+    if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
+        return Ok(None);
+    }
+    match relation_with_properties(keys, scope, id, &row) {
+        Ok(relation) => Ok(Some(relation)),
+        Err(MentionKeyError::NoSubjectKey) => Ok(Some(relation_from_metadata(id, &row))),
+        Err(err) => Err(RelationPropertyError::Key(err).into()),
+    }
 }
 
 /// Walk a supersession chain. Anchor may be the chain root or any
@@ -718,7 +725,7 @@ pub fn relation_create(
             )?;
             Ok(to_insert.id)
         }
-        1 => relation_supersede(
+        1 => supersede_relation(
             wtxn,
             scope,
             attribution,
@@ -726,6 +733,7 @@ pub fn relation_create(
             conflicting[0],
             &to_insert,
             now_unix_nanos,
+            Supersession::Cardinality,
         ),
         _ => Err(RelationOpError::CardinalityViolation {
             variant: cardinality,
@@ -738,6 +746,8 @@ pub fn relation_create(
 ///
 /// Both replacement endpoints must reside in the caller's exact scope;
 /// absent and non-resident endpoints return [`RelationOpError::UnknownEntity`].
+/// The replacement must connect the same entities in the same order, with
+/// either order accepted for a symmetric relation.
 ///
 /// `attribution` is the subject asserting the replacement, and the
 /// replacement's properties seal under it. The superseded row keeps its
@@ -752,6 +762,35 @@ pub fn relation_supersede(
     old_id: RelationId,
     new_relation: &Relation,
     now_unix_nanos: u64,
+) -> Result<RelationId, RelationOpError> {
+    supersede_relation(
+        wtxn,
+        scope,
+        attribution,
+        session,
+        old_id,
+        new_relation,
+        now_unix_nanos,
+        Supersession::Explicit,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Supersession {
+    Explicit,
+    Cardinality,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn supersede_relation(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    attribution: &RelationAttribution<'_>,
+    session: brain_core::SessionId,
+    old_id: RelationId,
+    new_relation: &Relation,
+    now_unix_nanos: u64,
+    supersession: Supersession,
 ) -> Result<RelationId, RelationOpError> {
     if new_relation.confidence.is_nan() || !(0.0..=1.0).contains(&new_relation.confidence) {
         return Err(RelationOpError::InvalidArgument(
@@ -789,6 +828,14 @@ pub fn relation_supersede(
             old: RelationTypeId::from(old.relation_type_id),
             new: new_relation.relation_type,
         });
+    }
+    if supersession == Supersession::Explicit {
+        let from = new_relation.from_entity;
+        let to = new_relation.to_entity;
+        let endpoints = old.entity_endpoints();
+        if endpoints != Some((from, to)) && !(old.is_symmetric() && endpoints == Some((to, from))) {
+            return Err(RelationOpError::EndpointMismatch);
+        }
     }
     {
         let t = wtxn.open_table(RELATION_METADATA_TABLE)?;
@@ -1632,6 +1679,66 @@ mod tests {
     }
 
     #[test]
+    fn get_properties_keeps_shape_after_subject_key_destruction() {
+        use crate::tables::entity_mention::{
+            fixture_entity_keys, InMemoryEntityKeys, FIXTURE_SUBJECT,
+        };
+
+        let (_dir, mut db) = open_db();
+        let a = make_entity(&mut db, "a-properties");
+        let b = make_entity(&mut db, "b-properties");
+        let ty = intern_type(&mut db, "knows_properties", Cardinality::ManyToMany, false);
+        let mut relation = fresh_rel(ty, a, b, false);
+        relation.asserted_by = Some(FIXTURE_SUBJECT);
+        relation.properties_blob = b"since=2024-03-01".to_vec();
+        let mut keys = fixture_entity_keys();
+        let scope = test_scope();
+        let wtxn = db.write_txn().unwrap();
+        let id = relation_create(
+            &wtxn,
+            scope,
+            &RelationAttribution::Subject {
+                subject: FIXTURE_SUBJECT,
+                keys: &keys,
+            },
+            brain_core::SessionId::DEFAULT,
+            &relation,
+            0,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            relation_get_with_properties(&rtxn, scope, id, &keys).unwrap(),
+            Some(relation),
+        );
+        let foreign_scope = RowScope::from_bytes(scope.namespace_id + 1, scope.space_id_bytes);
+        assert!(
+            relation_get_with_properties(&rtxn, foreign_scope, id, &keys)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut wrong_keys = InMemoryEntityKeys::new([0x5A; 32]);
+        wrong_keys.admit_subject(FIXTURE_SUBJECT, [0x22; 32]);
+        assert!(matches!(
+            relation_get_with_properties(&rtxn, scope, id, &wrong_keys),
+            Err(RelationOpError::Properties(RelationPropertyError::Key(
+                MentionKeyError::Unreadable
+            )))
+        ));
+
+        assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+        let shape = relation_get(&rtxn, id).unwrap().unwrap();
+        assert!(shape.properties_blob.is_empty());
+        assert_eq!(
+            relation_get_with_properties(&rtxn, scope, id, &keys).unwrap(),
+            Some(shape),
+        );
+    }
+
+    #[test]
     fn create_self_loop_allowed() {
         let (_dir, mut db) = open_db();
         let a = make_entity(&mut db, "self");
@@ -1966,6 +2073,95 @@ mod tests {
         wtxn.commit().unwrap();
         let rtxn = db.read_txn().unwrap();
         assert_eq!(relation_get(&rtxn, stored).unwrap(), Some(relation));
+    }
+
+    #[test]
+    fn supersede_refuses_different_target_without_writes() {
+        let (_dir, mut db) = open_db();
+        let from = make_entity(&mut db, "from");
+        let to = make_entity(&mut db, "to");
+        let other = make_entity(&mut db, "other");
+        let ty = intern_type(&mut db, "directed", Cardinality::ManyToMany, false);
+        let old = fresh_rel(ty, from, to, false);
+        let replacement = fresh_rel(ty, from, other, false);
+        let session = brain_core::SessionId::DEFAULT;
+        create_in_session(&mut db, session, &old);
+
+        let wtxn = db.write_txn().unwrap();
+        let err = relation_supersede(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            session,
+            old.id,
+            &replacement,
+            1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RelationOpError::EndpointMismatch));
+        assert_eq!(
+            wtxn.open_table(EDGES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            1
+        );
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(relation_get(&rtxn, old.id).unwrap(), Some(old));
+        assert!(relation_get(&rtxn, replacement.id).unwrap().is_none());
+    }
+
+    fn assert_supersede_preserves_chain(symmetric: bool, swap_endpoints: bool) {
+        let (_dir, mut db) = open_db();
+        let from = make_entity(&mut db, "from");
+        let to = make_entity(&mut db, "to");
+        let ty = intern_type(&mut db, "connected", Cardinality::ManyToMany, symmetric);
+        let old = fresh_rel(ty, from, to, symmetric);
+        let session = brain_core::SessionId::DEFAULT;
+        create_in_session(&mut db, session, &old);
+        let (from, to) = if swap_endpoints {
+            let (first, second) = canonical_pair(from, to);
+            (second, first)
+        } else {
+            (from, to)
+        };
+        let replacement = fresh_rel(ty, from, to, false);
+
+        let wtxn = db.write_txn().unwrap();
+        let id = relation_supersede(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            session,
+            old.id,
+            &replacement,
+            1,
+        )
+        .unwrap();
+        assert_eq!(id, replacement.id);
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        let superseded = relation_get(&rtxn, old.id).unwrap().unwrap();
+        let successor = relation_get(&rtxn, id).unwrap().unwrap();
+        assert_eq!(superseded.superseded_by, Some(id));
+        assert_eq!(successor.supersedes, Some(old.id));
+        assert_eq!(successor.chain_root, old.id);
+        assert_eq!(successor.version, 2);
+        assert_eq!(successor.is_symmetric, symmetric);
+    }
+
+    #[test]
+    fn supersede_allows_swapped_symmetric_endpoints() {
+        assert_supersede_preserves_chain(true, true);
+    }
+
+    #[test]
+    fn supersede_allows_same_endpoints() {
+        assert_supersede_preserves_chain(false, false);
     }
 
     #[test]

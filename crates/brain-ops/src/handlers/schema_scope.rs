@@ -271,6 +271,7 @@ pub fn map_schema_store_error(e: SchemaStoreError) -> OpError {
 pub fn map_writer_err(err: WriterError) -> OpError {
     match err {
         WriterError::Conflict(msg) => OpError::Conflict(msg),
+        WriterError::Refused(refusal) => OpError::Refused(refusal),
         WriterError::NotFound { what, detail } => OpError::NotFound { what, detail },
         WriterError::InvalidRequest(msg) => OpError::InvalidRequest(msg),
         err @ WriterError::PendingIndexFull { .. } => OpError::Overloaded(err.to_string()),

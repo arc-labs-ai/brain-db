@@ -1421,9 +1421,7 @@ async fn handle_encode_in_txn(
     let salience = DEFAULT_SALIENCE;
 
     // 2. Validate the txn is Active.
-    let _ = ctx
-        .txn_store
-        .validate_active(txn_id, ctx.caller_connection_id)?;
+    ctx.validate_transaction_active(txn_id)?;
 
     let embedder = crate::handlers::embed_credential::embedder_for_reactor_safe(
         ctx,
@@ -1443,26 +1441,24 @@ async fn handle_encode_in_txn(
     );
 
     // 4. Intra-txn replay check.
-    let replay = ctx
-        .txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            if let Some(prior_hash) = buf.request_hashes.get(&req.request_id) {
-                if prior_hash != &request_hash {
-                    return Err(OpError::Conflict(format!(
-                        "encode in-txn request_id replay with different params: txn={}",
-                        hex_short(&txn_id)
-                    )));
-                }
-                // Same request → return cached preview. ENCODE carries no
-                // client edges, so the replayed auto-edge count is always 0.
-                if let Some(BufferedReplay::Encode { memory_id, .. }) =
-                    buf.request_id_cache.get(&req.request_id)
-                {
-                    return Ok(Some((*memory_id, 0u32)));
-                }
+    let replay = ctx.with_transaction_buffer(txn_id, |buf| {
+        if let Some(prior_hash) = buf.request_hashes.get(&req.request_id) {
+            if prior_hash != &request_hash {
+                return Err(OpError::Conflict(format!(
+                    "encode in-txn request_id replay with different params: txn={}",
+                    hex_short(&txn_id)
+                )));
             }
-            Ok(None)
-        })?;
+            // Same request → return cached preview. ENCODE carries no
+            // client edges, so the replayed auto-edge count is always 0.
+            if let Some(BufferedReplay::Encode { memory_id, .. }) =
+                buf.request_id_cache.get(&req.request_id)
+            {
+                return Ok(Some((*memory_id, 0u32)));
+            }
+        }
+        Ok(None)
+    })?;
     if let Some((memory_id, auto_edges_added)) = replay {
         return Ok(EncodeResponse {
             memory_id: memory_id.into(),
@@ -1500,10 +1496,7 @@ async fn handle_encode_in_txn(
     //     (an idempotent re-submit against a full buffer must still
     //     replay) but before we burn embed + writer-reserve work on a
     //     doomed buffer.
-    ctx.txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            buf.check_capacity_for_push()
-        })?;
+    ctx.with_transaction_buffer(txn_id, |buf| buf.check_capacity_for_push())?;
 
     // 5. Embed, sharing a forward pass with the shard's other waiting writes.
     let vector = crate::embedding::embed_batched_reactor_safe(&embedder, &req.text)
@@ -1569,19 +1562,18 @@ async fn handle_encode_in_txn(
         tier,
     };
 
-    ctx.txn_store
-        .with_buffer(txn_id, ctx.caller_connection_id, |buf| {
-            buf.push_encode(buffered)?;
-            buf.request_hashes.insert(req.request_id, request_hash);
-            buf.request_id_cache.insert(
-                req.request_id,
-                BufferedReplay::Encode {
-                    memory_id,
-                    edge_outcomes: Vec::new(),
-                },
-            );
-            Ok(())
-        })?;
+    ctx.with_transaction_buffer(txn_id, |buf| {
+        buf.push_encode(buffered)?;
+        buf.request_hashes.insert(req.request_id, request_hash);
+        buf.request_id_cache.insert(
+            req.request_id,
+            BufferedReplay::Encode {
+                memory_id,
+                edge_outcomes: Vec::new(),
+            },
+        );
+        Ok(())
+    })?;
 
     Ok(EncodeResponse {
         memory_id: memory_id.into(),

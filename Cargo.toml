@@ -187,7 +187,7 @@ aws-lc-rs = { version = "1.18", default-features = false, features = [
 ] }
 zeroize = "1.8"
 crc32c = "0.6"
-uuid = { version = "1.7", features = ["v5", "v7", "serde"] }
+uuid = { version = "1.7", features = ["v4", "v5", "v7", "serde"] }
 
 # Errors
 thiserror = "1"

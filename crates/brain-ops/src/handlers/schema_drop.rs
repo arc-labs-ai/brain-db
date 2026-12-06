@@ -41,6 +41,7 @@ use brain_protocol::{schema_drop_target, SchemaDropRequest, SchemaDropResponse};
 
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::limits::{check_byte_len, check_printable, SCHEMA_DROP_TARGET_MAX_BYTES};
 use crate::handlers::schema_scope;
 use crate::handlers::schema_wire;
 use crate::write::{Phase, PhaseAck, Write, WriteId};
@@ -67,11 +68,12 @@ pub async fn handle_schema_drop(
             req.target_kind
         )));
     }
-    if req.target_name.is_empty() {
-        return Err(OpError::InvalidRequest(
-            "schema_drop: target_name must be non-empty".into(),
-        ));
-    }
+    check_byte_len(
+        "target_name",
+        req.target_name.len(),
+        SCHEMA_DROP_TARGET_MAX_BYTES,
+    )?;
+    check_printable("target_name", &req.target_name)?;
 
     // 2. Tenant binding. A caller may narrow schema only for their own
     //    namespace. Reject a request targeting any other namespace before
@@ -614,6 +616,62 @@ mod tests {
         let got = predicate_id_by_qname(&wtxn, DeclScope::base("acme"), name).unwrap();
         // read-only use of a wtxn; drop without commit
         got.is_some()
+    }
+
+    #[tokio::test]
+    async fn target_name_at_cap_returns_the_not_declared_response() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed(&metadata, DOC);
+        let name = "x".repeat(SCHEMA_DROP_TARGET_MAX_BYTES);
+
+        let resp = handle_schema_drop(
+            drop_req(schema_drop_target::PREDICATE, &name, false, [24u8; 16]),
+            &ctx,
+        )
+        .await
+        .expect("a target at the byte cap is accepted");
+
+        assert!(!resp.dropped);
+        assert_eq!(resp.target_name, name);
+        assert_eq!(resp.schema_version, 1);
+        assert_eq!(active(&metadata), Some(1));
+    }
+
+    #[tokio::test]
+    async fn oversized_target_name_is_rejected_without_echoing_it() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed(&metadata, DOC);
+        let name = "x".repeat(SCHEMA_DROP_TARGET_MAX_BYTES + 1);
+        let err = handle_schema_drop(
+            drop_req(schema_drop_target::PREDICATE, &name, false, [25u8; 16]),
+            &ctx,
+        )
+        .await
+        .expect_err("an oversized target must be refused");
+
+        assert!(matches!(&err, OpError::InvalidField { field, .. } if field == "target_name"));
+        assert!(!format!("{err:?}").contains(name.as_str()));
+        assert_eq!(active(&metadata), Some(1));
+        assert!(predicate_declared(&metadata, "prefers"));
+    }
+
+    #[tokio::test]
+    async fn blank_or_control_target_name_is_rejected() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed(&metadata, DOC);
+
+        for name in ["prefers\n", "", " "] {
+            let err = handle_schema_drop(
+                drop_req(schema_drop_target::PREDICATE, name, false, [26u8; 16]),
+                &ctx,
+            )
+            .await
+            .expect_err("a blank target or one containing an ASCII control must be refused");
+
+            assert!(matches!(&err, OpError::InvalidField { field, .. } if field == "target_name"));
+        }
+        assert_eq!(active(&metadata), Some(1));
+        assert!(predicate_declared(&metadata, "prefers"));
     }
 
     #[tokio::test]

@@ -35,7 +35,8 @@ pub struct RequestCaller {
     pub space_id: SpaceId,
     /// Tenant identity (reserved audit tag; currently zeroed).
     pub org_id: [u8; 16],
-    /// User identity (optional human/service). Zero when not bound.
+    /// Credential user identity. Dispatch refuses entity mention writes from
+    /// keys carrying an all-zero user ID.
     pub user_id: [u8; 16],
     /// Schema namespace the caller may address, resolved from the key.
     pub namespace: String,
@@ -172,18 +173,16 @@ impl RequestCaller {
     /// subject derived from it — the identity whose data key its rows are
     /// sealed under and whose erasure destroys them. A delegated request that
     /// named no end user answers `None` and has nothing per-subject to erase.
-    /// The all-zero id answers `None` from either side: it is the reserved
-    /// knowledge-base subject, which has no contributing end user and which
-    /// no erasure reaches, so filing a space entity's mention under it would
-    /// put a spelling beyond the reach of every erasure.
+    /// Dispatch refuses entity mention writes from keys without a user
+    /// identity. Context stamping leaves their first-party subject absent.
     #[must_use]
     pub fn mention_subject(&self) -> Option<brain_metadata::tables::entity_mention::SubjectId> {
-        let subject = if self.delegated {
-            self.delegated_subject?
-        } else {
-            brain_metadata::tables::entity_mention::SubjectId::from_bytes(self.user_id)
-        };
-        (!subject.is_knowledge_base()).then_some(subject)
+        if self.delegated {
+            return self
+                .delegated_subject
+                .filter(|subject| !subject.is_knowledge_base());
+        }
+        (self.user_id != [0; 16]).then(|| brain_core::SubjectId::from_bytes(self.user_id))
     }
 
     /// The full writer identifies the credential and delegated end user, so
@@ -414,14 +413,25 @@ pub async fn dispatch(
     caller: RequestCaller,
     ctx: &OpsContext,
 ) -> Result<DispatchOutcome, OpError> {
-    // First gate: every op carries a required-permission tag. An API
-    // key without the bit gets rejected before any work is done.
+    // Check the request's required permissions before any work is done.
     enforce_permission(&caller, &req)?;
     // Second gate: handlers that act as a specific space_id must see
     // the AUTH-bound one, not whatever the client claimed. Namespace
     // checks for schema-touching ops happen inside the namespace-bound
     // handlers (SCHEMA_UPLOAD, etc.).
     enforce_namespace(&caller, &req)?;
+    if caller.user_id == [0; 16]
+        && (matches!(
+            &req,
+            RequestBody::EntityCreate(_)
+                | RequestBody::EntityUpdate(_)
+                | RequestBody::EntityRename(_)
+        ) || matches!(&req, RequestBody::EntityResolve(r) if r.allow_create))
+    {
+        return Err(OpError::InvalidRequest(
+            "api key has no user identity; re-mint it".into(),
+        ));
+    }
     // Reads are structurally isolated to the caller's own space: RECALL no
     // longer carries any client-supplied space filter, so the handlers scope
     // to `caller.space_id` unconditionally. There is no cross-space read path
@@ -1079,10 +1089,16 @@ fn handle_list_pending_contradictions(
     ))
 }
 
-/// Map each `RequestBody` variant to the permission bit it needs and
-/// fail with `Unauthorized` when the caller's bitfield lacks it.
 fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), OpError> {
-    let (op_bit, what): (u32, &'static str) = match req {
+    if let Some((bits, label)) = required_permission(req) {
+        caller.require(bits, label)?;
+    }
+    Ok(())
+}
+
+/// Return the permissions required for the effects the request authorizes.
+fn required_permission(req: &RequestBody) -> Option<(u32, &'static str)> {
+    let permission = match req {
         // Cognitive primitives.
         RequestBody::Encode(_) => (perm_bits::ENCODE, "ENCODE"),
         RequestBody::EncodeVectorDirect(_) => (perm_bits::ENCODE, "ENCODE_VECTOR_DIRECT"),
@@ -1145,6 +1161,9 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         | RequestBody::StatementSupersede(_)
         | RequestBody::RelationCreate(_)
         | RequestBody::RelationSupersede(_) => (perm_bits::ENCODE, "GRAPH_WRITE"),
+        RequestBody::EntityResolve(r) if r.allow_create => {
+            (perm_bits::RECALL | perm_bits::ENCODE, "GRAPH_WRITE")
+        }
 
         // The four operations that move a claim's currency. Their own
         // capability bit, because excluding a claim is strictly more
@@ -1211,15 +1230,15 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         | RequestBody::Auth(_)
         | RequestBody::Bye(_)
         | RequestBody::Ping(_)
-        | RequestBody::ClientPong(_) => return Ok(()),
+        | RequestBody::ClientPong(_) => return None,
 
         // Capability introspection is open to every authenticated
         // caller — same model as the keepalive / handshake ops above.
         // Capability bits don't reveal sensitive state and clients need
         // them at session warm-up.
-        RequestBody::GetCapabilities(_) => return Ok(()),
+        RequestBody::GetCapabilities(_) => return None,
     };
-    caller.require(op_bit, what)
+    Some(permission)
 }
 
 /// Reject namespace-touching ops whose target namespace doesn't match
@@ -1249,14 +1268,14 @@ fn enforce_namespace(caller: &RequestCaller, req: &RequestBody) -> Result<(), Op
 }
 
 // ---------------------------------------------------------------------------
-// Tests (pure permission / namespace checks).
+// Tests.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use brain_protocol::EncodeRequest;
-    use brain_protocol::{SchemaGetRequest, SchemaListRequest};
+    use brain_protocol::{EntityResolveRequest, SchemaGetRequest, SchemaListRequest};
 
     fn space(byte: u8) -> SpaceId {
         let mut a = [0u8; 16];
@@ -1290,6 +1309,45 @@ mod tests {
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
         })
+    }
+
+    #[test]
+    fn first_party_mention_subject_preserves_the_user_id() {
+        let caller =
+            RequestCaller::from_scope(space(1), [0; 16], [7; 16], "acme".into(), perm_bits::ENCODE);
+        assert_eq!(
+            caller.mention_subject(),
+            Some(brain_core::SubjectId::from_bytes([7; 16]))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn entity_create_refuses_a_key_without_a_user_identity() {
+        crate::test_support::run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = crate::handlers::entity::entity_handler_test_context(dir.path());
+            let caller = RequestCaller::from_scope(
+                space(1),
+                [0; 16],
+                [0; 16],
+                "acme".into(),
+                perm_bits::ENCODE,
+            );
+            let req = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+                entity_type_id: 1,
+                canonical_name: "Priya Patel".into(),
+                aliases: Vec::new(),
+                attributes_blob: Vec::new(),
+                session_id: 0,
+                request_id: [1; 16],
+                act_as: None,
+            });
+            assert!(matches!(
+                dispatch(req, caller, &ctx).await,
+                Err(OpError::InvalidRequest(reason)) if reason == "api key has no user identity; re-mint it"
+            ));
+        });
     }
 
     fn supplied_create_selector() -> brain_protocol::ActAs {
@@ -1628,6 +1686,39 @@ mod tests {
     fn strict_caller_with_encode_passes() {
         let caller = strict(perm_bits::ENCODE | perm_bits::RECALL, "acme", space(1));
         assert!(enforce_permission(&caller, &encode_req()).is_ok());
+    }
+
+    fn entity_resolve_req(allow_create: bool) -> RequestBody {
+        RequestBody::EntityResolve(EntityResolveRequest {
+            candidate_name: "Ada".into(),
+            resolution_context: String::new(),
+            entity_type_hint: 0,
+            allow_create,
+            request_id: [1; 16],
+            act_as: None,
+        })
+    }
+
+    #[test]
+    fn recall_only_caller_cannot_resolve_with_create() {
+        let caller = strict(perm_bits::RECALL, "acme", space(1));
+        let error = enforce_permission(&caller, &entity_resolve_req(true)).unwrap_err();
+        assert!(matches!(
+            error,
+            OpError::Unauthorized(message) if message == "API key lacks permission: GRAPH_WRITE"
+        ));
+    }
+
+    #[test]
+    fn recall_only_caller_can_resolve_without_create() {
+        let caller = strict(perm_bits::RECALL, "acme", space(1));
+        assert!(enforce_permission(&caller, &entity_resolve_req(false)).is_ok());
+    }
+
+    #[test]
+    fn caller_with_recall_and_encode_can_resolve_with_create() {
+        let caller = strict(perm_bits::RECALL | perm_bits::ENCODE, "acme", space(1));
+        assert!(enforce_permission(&caller, &entity_resolve_req(true)).is_ok());
     }
 
     #[test]

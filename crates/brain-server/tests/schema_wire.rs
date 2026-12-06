@@ -408,7 +408,7 @@ async fn parse_error_rides_in_validation_errors_not_error_frame() {
         .expect("connect");
     complete_handshake(&mut client, &server.token).await;
 
-    let (opcode, body) = round_trip(&mut client, 1, upload_request("namespace 123\n")).await;
+    let (opcode, body) = round_trip(&mut client, 1, upload_request("namespace -x\n")).await;
     assert_eq!(
         opcode,
         Opcode::SchemaUploadResp.as_u16(),

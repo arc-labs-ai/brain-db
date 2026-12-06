@@ -10,6 +10,7 @@ use brain_core::ExtractorKind;
 use brain_core::Memory;
 use brain_core::MemoryId;
 
+use crate::classifier::model::{ClassifyBudget, ClassifyProgress};
 use crate::framework::item::ExtractedItem;
 use crate::framework::registry::ExtractorRegistry;
 use crate::framework::trigger::TriggerDecision;
@@ -164,6 +165,36 @@ pub trait Extractor: Send + Sync {
         })
     }
 
+    /// Run a batch with a cooperative classification budget. Results align
+    /// with input order. The default runs every input to completion.
+    fn run_batch_within<'a>(
+        &'a self,
+        ctx: &'a ExtractionContext<'a>,
+        mems: &'a [Memory],
+        _budget: &'a ClassifyBudget,
+    ) -> Pin<Box<dyn Future<Output = Vec<BatchRowOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            self.run_batch(ctx, mems)
+                .await
+                .into_iter()
+                .map(BatchRowOutcome::Finished)
+                .collect()
+        })
+    }
+
+    /// Run a budgeted batch with row-aligned classifier progress. Other
+    /// extractor tiers keep their normal budgeted behavior; the classifier
+    /// overrides this seam to resume the supplied per-memory cursors.
+    fn run_batch_with_progress<'a>(
+        &'a self,
+        ctx: &'a ExtractionContext<'a>,
+        mems: &'a [Memory],
+        budget: &'a ClassifyBudget,
+        _progress: &'a [Option<ClassifyProgress>],
+    ) -> Pin<Box<dyn Future<Output = Vec<BatchRowOutcome>> + Send + 'a>> {
+        self.run_batch_within(ctx, mems, budget)
+    }
+
     /// True iff the underlying capability is actually configured.
     /// Pattern + fully-wired classifier/LLM extractors return true;
     /// the `degraded` variants (missing API key, missing model
@@ -174,6 +205,20 @@ pub trait Extractor: Send + Sync {
     fn is_wired(&self) -> bool {
         true
     }
+}
+
+/// The outcome for one input of a budgeted extraction batch.
+pub enum BatchRowOutcome {
+    /// Extraction produced a result for the memory.
+    Finished(ExtractionResult),
+    /// The budget was spent before classification finished. The memory stays
+    /// queued and produces neither a success, a failure, nor an audit row.
+    Deferred,
+    /// The classifier budget expired after recording a resumable cursor.
+    DeferredWithProgress {
+        extractor_id: ExtractorId,
+        progress: ClassifyProgress,
+    },
 }
 
 // ---------------------------------------------------------------------------

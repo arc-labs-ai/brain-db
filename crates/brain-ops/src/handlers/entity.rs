@@ -18,19 +18,22 @@
 
 use crate::clock::now_unix_nanos;
 use redb::ReadableTable;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId, RequestId};
 use brain_index::EntityVectorIndex;
 use brain_metadata::entity::merge::MergeActor;
 use brain_metadata::entity::ops::{
-    entity_get, entity_get_resolved_with_chain, entity_list_by_type_page, entity_lookup_by_alias,
-    entity_lookup_by_name_tag, EntityListFilter,
+    entity_answers_to, entity_get, entity_get_resolved_with_chain, entity_list_by_type_page,
+    entity_lookup_by_alias, entity_lookup_by_name_tag, entity_mention_count, resolve_survivor,
+    EntityListFilter, EntityOpError, MAX_ENTITY_MENTIONS,
 };
 use brain_metadata::entity::trigram::{
     candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
 };
-use brain_metadata::tables::entity_mention::SubjectId;
+use brain_metadata::tables::entity_mention::{EntityKeys, SubjectId};
+use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::WriterError;
 use brain_protocol::envelope::response::EventType;
 use brain_protocol::{
@@ -47,8 +50,12 @@ use brain_protocol::{
 use crate::context::OpsContext;
 use crate::dispatch::RequestCaller;
 use crate::error::OpError;
+use crate::handlers::cursor::{self, PageBudget};
 use crate::handlers::events::emit_graph_event;
-use crate::handlers::limits::{check_byte_len, ENTITY_NAME_MAX_BYTES, REASON_MESSAGE_MAX_BYTES};
+use crate::handlers::limits::{
+    check_byte_len, ENTITY_NAME_MAX_BYTES, NAME_PREFIX_MAX_BYTES, REASON_MESSAGE_MAX_BYTES,
+    RESOLUTION_CONTEXT_MAX_BYTES,
+};
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::write::{Phase, PhaseAck, TombstoneTarget, Write, WriteId};
 
@@ -59,6 +66,8 @@ const DEFAULT_MERGE_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
 /// nearest and resolve to a unique candidate whose cosine clears 0.78.
 const EMBEDDING_TOP_K: usize = 5;
 const EMBEDDING_THRESHOLD: f32 = 0.78;
+/// Maximum number of resolution context characters consumed by tier-3 embedding.
+const RESOLUTION_CONTEXT_EMBED_CHARS: usize = 100;
 
 /// Lexical corroboration floor for a tier-3 embedding hit. Raw name embeddings
 /// are noisy — two unrelated short names ("Zelda", "Alice") sit close enough in
@@ -115,13 +124,6 @@ fn entity_scope_and_type(
     Some((m.namespace_id, m.space_id_bytes, m.entity_type_id))
 }
 
-/// Upper bound on the alias count of a single entity. Otherwise bounded
-/// only by the 16 MiB payload cap; an explicit cap rejects a crafted
-/// oversized alias list with a clear `InvalidRequest` instead of
-/// persisting it. The bound is generous — far above any real entity's
-/// alias set.
-pub const MAX_ENTITY_ALIASES: usize = 256;
-
 /// The subject this request's entity mentions belong to (§3c).
 ///
 /// Every spelling of an entity's name is sealed under one subject's data
@@ -154,6 +156,23 @@ fn mention_subject(ctx: &OpsContext) -> Result<Option<SubjectId>, OpError> {
                 .into(),
         )
     })
+}
+
+fn require_entity_type(ctx: &OpsContext, entity_type: EntityTypeId) -> Result<(), OpError> {
+    let rtxn = ctx
+        .executor
+        .tenant_store()?
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    if !brain_metadata::entity_type_exists_rtxn(&rtxn, entity_type)
+        .map_err(|e| OpError::Internal(format!("entity_type_exists: {e}")))?
+    {
+        return Err(OpError::Refused(WriteRefusal::EntityTypeMismatch(format!(
+            "unknown entity_type_id {}",
+            entity_type.raw()
+        ))));
+    }
+    Ok(())
 }
 
 fn validate_entity_create_request(req: &EntityCreateRequest) -> Result<(), OpError> {
@@ -203,15 +222,23 @@ fn refuse_alias_list(aliases: &[String]) -> Result<(), OpError> {
     }
 }
 
-#[allow(dead_code)]
-fn check_entity_aliases(aliases: &[String]) -> Result<(), OpError> {
-    if aliases.len() > MAX_ENTITY_ALIASES {
-        return Err(OpError::InvalidRequest(format!(
-            "aliases must have <= {MAX_ENTITY_ALIASES} entries"
-        )));
+fn refuse_new_spelling_at_cap(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+    field: &str,
+    spelling: &str,
+) -> Result<(), OpError> {
+    if entity_answers_to(rtxn, keys, id, spelling).map_err(OpError::from)? {
+        return Ok(());
     }
-    for alias in aliases {
-        check_byte_len("alias", alias.len(), ENTITY_NAME_MAX_BYTES)?;
+    if entity_mention_count(rtxn, id).map_err(OpError::from)? >= MAX_ENTITY_MENTIONS {
+        return Err(OpError::InvalidField {
+            field: field.into(),
+            expected: None,
+            actual: None,
+            reason: crate::error::mention_cap_reason(MAX_ENTITY_MENTIONS),
+        });
     }
     Ok(())
 }
@@ -227,25 +254,7 @@ pub async fn handle_entity_create(
     validate_entity_create_request(&req)?;
 
     let entity_type = EntityTypeId(req.entity_type_id);
-    // An id no registry row answers to is a bad argument, not an engine
-    // fault. Left to the writer it surfaces as `writer internal error` and
-    // reaches the caller as a 502, which reads as "the database broke"
-    // rather than "that type does not exist".
-    {
-        let rtxn = ctx
-            .executor
-            .tenant_store()?
-            .read_txn()
-            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        if !brain_metadata::entity_type_exists_rtxn(&rtxn, entity_type)
-            .map_err(|e| OpError::Internal(format!("entity_type_exists: {e}")))?
-        {
-            return Err(OpError::InvalidRequest(format!(
-                "unknown entity_type_id {}",
-                req.entity_type_id
-            )));
-        }
-    }
+    require_entity_type(ctx, entity_type)?;
     let now = now_unix_nanos();
     // Pre-allocate the id here so the request hash + cached replay both
     // see the same value across retries. (Replays still hit the writer's
@@ -368,6 +377,15 @@ pub async fn handle_entity_update(
         });
     }
 
+    {
+        let store = ctx.executor.tenant_store()?;
+        let keys = store.entity_keys()?;
+        let rtxn = store
+            .read_txn()
+            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+        refuse_new_spelling_at_cap(&rtxn, keys, id, "canonical_name", &req.canonical_name)?;
+    }
+
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
@@ -442,6 +460,21 @@ pub async fn handle_entity_rename(
             what: "entity",
             detail: format!("{id:?}"),
         });
+    }
+
+    {
+        let store = ctx.executor.tenant_store()?;
+        let keys = store.entity_keys()?;
+        let rtxn = store
+            .read_txn()
+            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+        refuse_new_spelling_at_cap(
+            &rtxn,
+            keys,
+            id,
+            "new_canonical_name",
+            &req.new_canonical_name,
+        )?;
     }
 
     let real_writer = real_writer_handle(ctx)?;
@@ -584,6 +617,14 @@ pub async fn handle_entity_merge(
     ctx: &OpsContext,
 ) -> Result<EntityMergeResponse, OpError> {
     check_byte_len("reason", req.reason.len(), REASON_MESSAGE_MAX_BYTES)?;
+    if !(0.0..=1.0).contains(&req.confidence) {
+        return Err(OpError::InvalidField {
+            field: "confidence".into(),
+            expected: Some("0..=1".into()),
+            actual: Some(req.confidence.to_string()),
+            reason: "confidence must be a finite number in [0, 1]".into(),
+        });
+    }
     let survivor = EntityId::from(req.survivor);
     let merged = EntityId::from(req.merged);
     let now = now_unix_nanos();
@@ -903,6 +944,7 @@ pub async fn handle_entity_list(
     req: EntityListRequest,
     ctx: &OpsContext,
 ) -> Result<EntityListResponseFrame, OpError> {
+    check_byte_len("name_prefix", req.name_prefix.len(), NAME_PREFIX_MAX_BYTES)?;
     if req.limit == 0 || req.limit > 1000 {
         return Err(OpError::InvalidRequest("limit must be in 1..=1000".into()));
     }
@@ -913,7 +955,8 @@ pub async fn handle_entity_list(
     }
     let scope =
         brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    let resume_after = crate::handlers::cursor::decode_opt(scope, &req.cursor)?;
+    let resume_after = cursor::decode_opt(scope, &req.cursor)?;
+    let limit = req.limit as usize;
     let type_id = EntityTypeId(req.entity_type_id);
     let filter = EntityListFilter {
         include_tombstoned: req.include_tombstoned,
@@ -938,28 +981,27 @@ pub async fn handle_entity_list(
         let rtxn = store
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        entity_list_by_type_page(
-            &rtxn,
-            keys,
-            scope,
-            type_id,
-            &filter,
-            resume_after,
-            req.limit as usize,
-        )
-        .map_err(OpError::from)?
+        entity_list_by_type_page(&rtxn, keys, scope, type_id, &filter, resume_after, limit)
+            .map_err(OpError::from)?
     };
 
-    let next_cursor = if page.has_more {
+    let (rows, byte_cursor) = cursor::paginate_within(
+        scope,
+        page.rows,
+        None,
+        PageBudget::for_response(limit),
+        |entity| entity.id.to_bytes(),
+        entity_list_item_size,
+    );
+    let next_cursor = if byte_cursor.is_empty() && page.has_more {
         page.last_id
-            .map(|id| crate::handlers::cursor::encode(scope, id))
+            .map(|id| cursor::encode(scope, id))
             .unwrap_or_default()
     } else {
-        Vec::new()
+        byte_cursor
     };
 
-    let items: Vec<EntityListItem> = page
-        .rows
+    let items: Vec<EntityListItem> = rows
         .iter()
         .map(|e| EntityListItem {
             entity: entity_to_view(e),
@@ -975,6 +1017,21 @@ pub async fn handle_entity_list(
     Ok(frame)
 }
 
+fn entity_list_item_size(entity: &Entity) -> usize {
+    const FIXED_BYTES: usize = 512;
+    const ALIAS_HEADER_BYTES: usize = 5;
+    // EntityView encodes the attribute blob as a CBOR array of integers, up to two bytes per byte.
+    FIXED_BYTES
+        + entity.canonical_name.as_ref().map_or(0, String::len)
+        + entity.normalized_name.as_ref().map_or(0, String::len)
+        + entity
+            .aliases
+            .iter()
+            .map(|alias| ALIAS_HEADER_BYTES + alias.len())
+            .sum::<usize>()
+        + 2 * entity.attributes.as_bytes().len()
+}
+
 // ---------------------------------------------------------------------------
 // ENTITY_RESOLVE — tiers 1 (exact/alias), 2 (trigram fuzzy), 3 (embedding
 // HNSW tie-break), and 5 (create fallback under allow_create). Tier 4 (LLM
@@ -987,10 +1044,44 @@ pub async fn handle_entity_list(
 // The extractor pipeline runs its own resolve-or-create primitive
 // (resolve_or_create_with_deps) separately.
 
+fn live_resolve_candidate(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<Option<EntityId>, OpError> {
+    match resolve_survivor(rtxn, keys, id) {
+        Ok(survivor) => Ok(Some(survivor)),
+        Err(EntityOpError::NotFound(_) | EntityOpError::Tombstoned(_)) => Ok(None),
+        Err(error) => Err(OpError::from(error)),
+    }
+}
+
+fn distinct_survivors(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    candidates: Vec<EntityId>,
+) -> Result<Vec<EntityId>, OpError> {
+    let mut seen = HashSet::new();
+    let mut survivors = Vec::new();
+    for id in candidates {
+        if let Some(survivor) = live_resolve_candidate(rtxn, keys, id)? {
+            if seen.insert(survivor) {
+                survivors.push(survivor);
+            }
+        }
+    }
+    Ok(survivors)
+}
+
 pub async fn handle_entity_resolve(
     req: EntityResolveRequest,
     ctx: &OpsContext,
 ) -> Result<EntityResolveResponse, OpError> {
+    check_byte_len(
+        "resolution_context",
+        req.resolution_context.len(),
+        RESOLUTION_CONTEXT_MAX_BYTES,
+    )?;
     if req.candidate_name.trim().is_empty() {
         return Err(OpError::InvalidRequest(
             "candidate_name must be non-empty".into(),
@@ -1022,21 +1113,23 @@ pub async fn handle_entity_resolve(
         let rtxn = store
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let mut ids = brain_metadata::entity_resolve_canonical_all_types(
+        let canonical_hits = brain_metadata::entity_resolve_canonical_all_types(
             &rtxn,
             keys,
             scope,
             &req.candidate_name,
         )
         .map_err(OpError::from)?;
+        let mut ids = distinct_survivors(&rtxn, keys, canonical_hits)?;
         if ids.is_empty() {
-            ids = brain_metadata::entity_resolve_alias_all_types(
+            let alias_hits = brain_metadata::entity_resolve_alias_all_types(
                 &rtxn,
                 keys,
                 scope,
                 &req.candidate_name,
             )
             .map_err(OpError::from)?;
+            ids = distinct_survivors(&rtxn, keys, alias_hits)?;
         }
         drop(rtxn);
         return Ok(match ids.as_slice() {
@@ -1078,9 +1171,13 @@ pub async fn handle_entity_resolve(
     // Tier 1: exact identity-tag match — the keyed digest of
     // `(type, normalised name)`, which is where the uniqueness constraint
     // lives now that the row carries no name.
-    if let Some(eid) = entity_lookup_by_name_tag(&rtxn, keys, scope, type_id, &req.candidate_name)
-        .map_err(OpError::from)?
-    {
+    let exact_hit = entity_lookup_by_name_tag(&rtxn, keys, scope, type_id, &req.candidate_name)
+        .map_err(OpError::from)?;
+    let exact_survivor = match exact_hit {
+        Some(id) => live_resolve_candidate(&rtxn, keys, id)?,
+        None => None,
+    };
+    if let Some(eid) = exact_survivor {
         return Ok(EntityResolveResponse {
             outcome: ResolutionOutcomeWire::Resolved,
             tier: 1,
@@ -1094,6 +1191,7 @@ pub async fn handle_entity_resolve(
     // Tier 1b: alias match.
     let alias_hits = entity_lookup_by_alias(&rtxn, keys, scope, type_id, &req.candidate_name)
         .map_err(OpError::from)?;
+    let alias_hits = distinct_survivors(&rtxn, keys, alias_hits)?;
     if alias_hits.len() == 1 {
         return Ok(EntityResolveResponse {
             outcome: ResolutionOutcomeWire::Resolved,
@@ -1110,17 +1208,26 @@ pub async fn handle_entity_resolve(
     let trigram_candidates = candidates_for_query(&rtxn, scope, type_id, &candidate_norm)
         .map_err(|e| OpError::Internal(format!("trigram lookup: {e}")))?;
 
-    let mut scored: Vec<(EntityId, f32)> = Vec::new();
+    let mut best_scores = HashMap::<EntityId, f32>::new();
     for cand_id in trigram_candidates {
         if let Some(cand_entity) = entity_get(&rtxn, keys, cand_id).map_err(OpError::from)? {
             let cand_trigrams = trigrams_of_entity(&cand_entity);
             let score = jaccard(&candidate_trigrams, &cand_trigrams);
             if score >= 0.85 {
-                scored.push((cand_id, score));
+                if let Some(survivor) = live_resolve_candidate(&rtxn, keys, cand_id)? {
+                    best_scores
+                        .entry(survivor)
+                        .and_modify(|best| *best = best.max(score))
+                        .or_insert(score);
+                }
             }
         }
     }
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut scored: Vec<_> = best_scores.into_iter().collect();
+    scored.sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.0.to_bytes().cmp(&b.0.to_bytes()))
+    });
 
     drop(rtxn);
 
@@ -1146,6 +1253,10 @@ pub async fn handle_entity_resolve(
         });
     }
 
+    if req.allow_create {
+        require_entity_type(ctx, type_id)?;
+    }
+
     // No match at tiers 1+2. Tier 3 (embedding HNSW tie-break) resolves when
     // the candidate embedding lands a unique entity above threshold; multiple
     // in-band hits are Ambiguous. Skipped when no entity vector index is wired
@@ -1160,7 +1271,7 @@ pub async fn handle_entity_resolve(
     // on a clean no-match and returns `Created`. The wire's `allow_create=false`
     // lets a caller opt out of creation, in which case we report `NotFound`.
     if req.allow_create {
-        let created = create_fallback_entity(ctx, &req).await?;
+        let created = create_fallback_entity(ctx, &req, type_id).await?;
         return Ok(EntityResolveResponse {
             outcome: ResolutionOutcomeWire::Created,
             tier: 5,
@@ -1186,10 +1297,10 @@ pub async fn handle_entity_resolve(
 async fn create_fallback_entity(
     ctx: &OpsContext,
     req: &EntityResolveRequest,
+    entity_type: EntityTypeId,
 ) -> Result<EntityId, OpError> {
     let now = now_unix_nanos();
     let id = EntityId::new();
-    let entity_type = EntityTypeId(req.entity_type_hint);
 
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
@@ -1255,12 +1366,15 @@ async fn resolve_via_embedding(
     req: &EntityResolveRequest,
     index: &Arc<dyn EntityVectorIndex>,
 ) -> Result<Option<EntityResolveResponse>, OpError> {
-    // Spec: embed "candidate + first ~100 chars of context".
-    let ctx_snippet: String = req.resolution_context.chars().take(100).collect();
-    let to_embed = if ctx_snippet.is_empty() {
-        req.candidate_name.clone()
+    let to_embed = if req.resolution_context.is_empty() {
+        std::borrow::Cow::Borrowed(req.candidate_name.as_str())
     } else {
-        format!("{} {}", req.candidate_name, ctx_snippet)
+        let context = req.resolution_context.as_str();
+        let end = context
+            .char_indices()
+            .nth(RESOLUTION_CONTEXT_EMBED_CHARS)
+            .map_or(context.len(), |(offset, _)| offset);
+        std::borrow::Cow::Owned(format!("{} {}", req.candidate_name, &context[..end]))
     };
     let embedder = crate::handlers::embed_credential::embedder_for(
         ctx,
@@ -1312,7 +1426,13 @@ async fn resolve_via_embedding(
         if jaccard(&candidate_trigrams, &cand_trigrams) < EMBEDDING_LEXICAL_CORROBORATION {
             continue;
         }
-        in_band.push((id, score));
+        let Some(survivor) = live_resolve_candidate(&rtxn, keys, id)? else {
+            continue;
+        };
+        if in_band.iter().any(|(id, _)| *id == survivor) {
+            continue;
+        }
+        in_band.push((survivor, score));
         if in_band.len() == EMBEDDING_TOP_K {
             break;
         }
@@ -1425,9 +1545,241 @@ pub async fn handle_entity_type_list(
 }
 
 #[cfg(test)]
-mod validate_entity_tests {
-    use super::{check_entity_aliases, check_entity_name, ENTITY_NAME_MAX_BYTES};
-    use crate::error::OpError;
+pub fn entity_handler_test_context(root: &std::path::Path) -> OpsContext {
+    struct UnusedEmbedder;
+
+    impl brain_embed::Dispatcher for UnusedEmbedder {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            unreachable!("these handlers must refuse before embedding")
+        }
+
+        fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            unreachable!("these handlers must refuse before embedding")
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    crate::test_support::keyed_ops_context_for_tests(Arc::new(UnusedEmbedder), root).ctx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_core::{EntityType, MemoryId, NamespaceId, SessionId};
+    use brain_metadata::entity::ops::{entity_mention_record, entity_put, MentionWrite};
+    use brain_metadata::tables::entity_mention::{
+        fixture_entity_keys, AttributeIntent, MentionPayload, FIXTURE_SUBJECT,
+    };
+    use brain_metadata::{MetadataDb, RowScope};
+
+    use crate::test_support::run_in_glommio;
+
+    #[test]
+    fn resolve_enforces_resolution_context_byte_cap() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = entity_handler_test_context(dir.path());
+            let at_cap = "é".repeat(RESOLUTION_CONTEXT_MAX_BYTES / 2);
+            let request = |resolution_context| EntityResolveRequest {
+                candidate_name: "Unknown candidate".into(),
+                resolution_context,
+                entity_type_hint: 0,
+                allow_create: false,
+                request_id: RequestId::new().into(),
+                act_as: None,
+            };
+
+            let response = handle_entity_resolve(request(at_cap.clone()), &ctx)
+                .await
+                .unwrap();
+            assert!(matches!(response.outcome, ResolutionOutcomeWire::NotFound));
+
+            let err = handle_entity_resolve(request(at_cap + "x"), &ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                OpError::InvalidField { field, .. } if field == "resolution_context"
+            ));
+            assert_no_submits(&ctx);
+        });
+    }
+
+    #[test]
+    fn list_enforces_name_prefix_byte_cap() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = entity_handler_test_context(dir.path());
+            let at_cap = "é".repeat(NAME_PREFIX_MAX_BYTES / 2);
+            let request = |name_prefix| EntityListRequest {
+                entity_type_id: EntityType::PERSON_ID.raw(),
+                name_prefix,
+                mention_count_min: 0,
+                include_tombstoned: false,
+                include_merged: false,
+                limit: 1,
+                cursor: Vec::new(),
+                act_as: None,
+            };
+
+            let response = handle_entity_list(request(at_cap.clone()), &ctx)
+                .await
+                .unwrap();
+            assert!(response.items.is_empty());
+
+            let err = handle_entity_list(request(at_cap + "x"), &ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                OpError::InvalidField { field, .. } if field == "name_prefix"
+            ));
+        });
+    }
+
+    #[test]
+    fn list_cuts_large_attribute_pages_and_resumes_without_gaps() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = entity_handler_test_context(dir.path());
+            let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+            let entity_type = EntityType::PERSON_ID;
+            let mut expected = Vec::new();
+            {
+                let store = ctx.executor.tenant_store().unwrap();
+                let keys = store.entity_keys().unwrap();
+                let wtxn = store.write_txn().unwrap();
+                for n in 0..140 {
+                    let id = EntityId::new();
+                    let mention = MentionWrite {
+                        subject: Some(FIXTURE_SUBJECT),
+                        session: SessionId::DEFAULT,
+                        memory_id: MemoryId::from_raw(1),
+                        recorded_at_unix_nanos: 1,
+                        payload: MentionPayload::new(
+                            format!("Person {n}"),
+                            AttributeIntent::Set(vec![u8::MAX; EntityAttributes::MAX_BYTES]),
+                        ),
+                    };
+                    entity_put(&wtxn, keys, scope, id, entity_type, &mention).unwrap();
+                    expected.push(id.to_bytes());
+                }
+                wtxn.commit().unwrap();
+            }
+            expected.sort_unstable();
+
+            let mut cursor = Vec::new();
+            let mut seen = Vec::new();
+            loop {
+                let request = EntityListRequest {
+                    entity_type_id: entity_type.raw(),
+                    name_prefix: String::new(),
+                    mention_count_min: 1,
+                    include_tombstoned: false,
+                    include_merged: false,
+                    limit: 1000,
+                    cursor,
+                    act_as: None,
+                };
+                let response = handle_entity_list(request, &ctx).await.unwrap();
+                if seen.is_empty() {
+                    assert!(!response.next_cursor.is_empty());
+                }
+                assert!(!response.items.is_empty());
+                assert_eq!(response.cumulative_count as usize, response.items.len());
+                for item in &response.items {
+                    assert_eq!(
+                        item.entity.attributes_blob.len(),
+                        EntityAttributes::MAX_BYTES
+                    );
+                    seen.push(item.entity.entity_id);
+                }
+                assert!(expected.starts_with(&seen));
+                cursor = response.next_cursor.clone();
+                let encoded = brain_protocol::ResponseBody::EntityList(response).encode();
+                assert!(encoded.len() <= brain_protocol::MAX_PAYLOAD_BYTES);
+                if cursor.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(seen, expected);
+        });
+    }
+
+    #[test]
+    fn resolve_create_refuses_unknown_type_before_submit() {
+        struct UnusedEntityIndex;
+
+        impl EntityVectorIndex for UnusedEntityIndex {
+            fn search(&self, _: &[f32], _: usize) -> Vec<(EntityId, f32)> {
+                unreachable!("unknown types must be refused before vector search")
+            }
+
+            fn insert(&self, _: EntityId, _: &[f32]) {
+                unreachable!("unknown types must be refused before indexing")
+            }
+        }
+
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = entity_handler_test_context(dir.path())
+                .with_entity_vector_index(Arc::new(UnusedEntityIndex));
+            let req = EntityResolveRequest {
+                candidate_name: "Unknown candidate".into(),
+                resolution_context: String::new(),
+                entity_type_hint: u32::MAX,
+                allow_create: true,
+                request_id: RequestId::new().into(),
+                act_as: None,
+            };
+            let err = handle_entity_resolve(req, &ctx).await.unwrap_err();
+            assert!(matches!(
+                err,
+                OpError::Refused(WriteRefusal::EntityTypeMismatch(_))
+            ));
+            assert_no_submits(&ctx);
+        });
+    }
+
+    #[test]
+    fn merge_refuses_invalid_confidence_before_submit() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = entity_handler_test_context(dir.path());
+            for confidence in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 7.0] {
+                let req = EntityMergeRequest {
+                    survivor: EntityId::new().to_bytes(),
+                    merged: EntityId::new().to_bytes(),
+                    confidence,
+                    reason: String::new(),
+                    request_id: RequestId::new().into(),
+                    act_as: None,
+                };
+                let err = handle_entity_merge(req, &ctx).await.unwrap_err();
+                assert!(matches!(
+                    err,
+                    OpError::InvalidField { field, expected: Some(range), .. }
+                        if field == "confidence" && range == "0..=1"
+                ));
+            }
+            assert_no_submits(&ctx);
+        });
+    }
+
+    fn assert_no_submits(ctx: &OpsContext) {
+        let metrics = real_writer_handle(ctx).unwrap().writer_metrics().snapshot();
+        assert!(metrics.by_phase.is_empty());
+        assert_eq!(metrics.idempotency_hit, 0);
+        assert_eq!(metrics.idempotency_miss, 0);
+        assert_eq!(metrics.idempotency_conflict, 0);
+    }
 
     /// A name at the cap is accepted; one byte past it is refused as a
     /// client-actionable error. The bound matches the one `ENTITY_RESOLVE`
@@ -1455,22 +1807,88 @@ mod validate_entity_tests {
         ));
     }
 
-    /// The count cap and the per-string cap are independent: a short alias
-    /// list whose entries are oversized is still refused, which is what
-    /// bounds the alias set rather than only its length.
     #[test]
-    fn oversize_alias_string_is_refused_within_the_count_cap() {
-        let aliases = vec!["x".repeat(ENTITY_NAME_MAX_BYTES + 1)];
-        let err = check_entity_aliases(&aliases).expect_err("over-cap alias must be refused");
-        let OpError::InvalidField { field, .. } = err else {
-            panic!("an over-cap alias must name the offending field");
+    fn new_spelling_is_refused_at_the_mention_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let keys = fixture_entity_keys();
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let id = EntityId::new();
+        let mention = |at, spelling: &str| {
+            MentionWrite::named(
+                FIXTURE_SUBJECT,
+                SessionId::DEFAULT,
+                MemoryId::from_raw(1),
+                at,
+                spelling,
+            )
         };
-        assert_eq!(field, "alias");
+
+        let wtxn = db.write_txn().unwrap();
+        entity_put(
+            &wtxn,
+            &keys,
+            scope,
+            id,
+            EntityType::PERSON_ID,
+            &mention(1, "Priya Patel"),
+        )
+        .unwrap();
+        for at in 2..MAX_ENTITY_MENTIONS {
+            let spelling = format!("Patel Alias {at}");
+            entity_mention_record(&wtxn, &keys, id, &mention(at as u64, &spelling)).unwrap();
+        }
+        wtxn.commit().unwrap();
+        {
+            let rtxn = db.read_txn().unwrap();
+            assert_eq!(
+                entity_mention_count(&rtxn, id).unwrap(),
+                MAX_ENTITY_MENTIONS - 1
+            );
+            refuse_new_spelling_at_cap(&rtxn, &keys, id, "canonical_name", "Patel").unwrap();
+        }
+
+        let wtxn = db.write_txn().unwrap();
+        entity_mention_record(
+            &wtxn,
+            &keys,
+            id,
+            &mention(MAX_ENTITY_MENTIONS as u64, "P. Patel"),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            entity_mention_count(&rtxn, id).unwrap(),
+            MAX_ENTITY_MENTIONS
+        );
+        let err = refuse_new_spelling_at_cap(&rtxn, &keys, id, "canonical_name", "Patel")
+            .expect_err("a new spelling must be refused at the cap");
+        let OpError::InvalidField { field, reason, .. } = err else {
+            panic!("the mention cap must name the offending field");
+        };
+        assert_eq!(field, "canonical_name");
+        assert_eq!(reason, "entity has the maximum number of mentions (256)");
+        refuse_new_spelling_at_cap(&rtxn, &keys, id, "canonical_name", "P. Patel").unwrap();
     }
 
     #[test]
-    fn aliases_at_both_caps_are_accepted() {
-        let aliases = vec!["x".repeat(ENTITY_NAME_MAX_BYTES); super::MAX_ENTITY_ALIASES];
-        assert!(check_entity_aliases(&aliases).is_ok());
+    fn create_refuses_257_aliases() {
+        let req = EntityCreateRequest {
+            entity_type_id: EntityType::PERSON_ID.raw(),
+            canonical_name: "Priya Patel".into(),
+            aliases: (0..=MAX_ENTITY_MENTIONS)
+                .map(|n| format!("Alias {n}"))
+                .collect(),
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            request_id: [0; 16],
+            act_as: None,
+        };
+        assert!(matches!(
+            validate_entity_create_request(&req),
+            Err(OpError::InvalidRequest(reason)) if reason.starts_with("aliases must be empty")
+        ));
     }
 }

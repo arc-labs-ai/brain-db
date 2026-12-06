@@ -180,7 +180,7 @@ impl Fixture {
         case: &Case,
     ) -> Result<SpaceCreateReceipt, SpacePublicationError> {
         SpacePublicationContinuation::new(
-            &mut owners.control,
+            &owners.control,
             &self.catalog,
             NamespaceId::from(LOCAL),
             &mut owners.custody,
@@ -690,7 +690,7 @@ fn stale_intent_and_foreign_control_owner_cannot_touch_the_pending_generation() 
         ),
     ] {
         let mut continuation = SpacePublicationContinuation::new(
-            &mut owners.control,
+            &owners.control,
             &fixture.catalog,
             NamespaceId::from(LOCAL),
             &mut owners.custody,
@@ -704,10 +704,10 @@ fn stale_intent_and_foreign_control_owner_cannot_touch_the_pending_generation() 
             Err(SpacePublicationError::StalePlacement)
         ));
     }
-    let mut foreign = MetadataDb::open(fixture.root.path().join("foreign-control.redb")).unwrap();
+    let foreign = MetadataDb::open(fixture.root.path().join("foreign-control.redb")).unwrap();
     assert!(matches!(
         SpacePublicationContinuation::new(
-            &mut foreign,
+            &foreign,
             &fixture.catalog,
             NamespaceId::from(LOCAL),
             &mut owners.custody,
@@ -732,7 +732,7 @@ fn stale_intent_and_foreign_control_owner_cannot_touch_the_pending_generation() 
     .mint_root()
     .unwrap();
     let mut continuation = SpacePublicationContinuation::new(
-        &mut owners.control,
+        &owners.control,
         &fixture.catalog,
         NamespaceId::from(LOCAL),
         &mut foreign_custody,
@@ -810,7 +810,7 @@ fn first(
     request: StagedSpaceRegistration,
 ) -> Result<SpaceProvisionOutcome, SpacePublicationError> {
     SpacePublicationContinuation::new(
-        &mut owners.control,
+        &owners.control,
         &fixture.catalog,
         NamespaceId::from(LOCAL),
         &mut owners.custody,
@@ -1353,7 +1353,7 @@ fn recover(
     intent: CreatePlacement,
 ) -> Result<SpaceCreateReceipt, SpacePublicationError> {
     SpacePublicationContinuation::new(
-        &mut owners.control,
+        &owners.control,
         &fixture.catalog,
         NamespaceId::from(LOCAL),
         &mut owners.custody,
@@ -1373,7 +1373,7 @@ fn assert_normal_refuses_dirty(
     let before = fs::read(paths.staged_records()).unwrap();
     let control_before = fs::read(fixture.namespace.metadata_db()).unwrap();
     let mut normal = SpacePublicationContinuation::new(
-        &mut owners.control,
+        &owners.control,
         &fixture.catalog,
         NamespaceId::from(LOCAL),
         &mut owners.custody,

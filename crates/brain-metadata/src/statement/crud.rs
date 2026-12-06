@@ -9,6 +9,7 @@ use brain_core::{
 use brain_core::{EvidenceEntry, EvidenceRef, Predicate, Statement, StatementObject, SubjectRef};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
+use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::statement::{
     cell_index_key, confidence_bucket, evidence_overflow_key, metadata_from_statement,
     statement_from_metadata, tombstone_reason, EvidenceOverflow, StatementMetadata,
@@ -97,7 +98,8 @@ pub fn allocate_evidence_overflow(
 /// Every memory subject and evidence memory must reside in `scope`, including
 /// evidence stored in overflow. Missing and non-resident memories both return
 /// [`StatementOpError::UnknownEvidenceMemory`]. Soft-forgotten resident memories
-/// remain eligible as subjects and evidence.
+/// remain eligible as subjects and evidence. Object references must also
+/// reside in `scope` and may name rows written in the same transaction.
 pub fn statement_create(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -120,8 +122,7 @@ pub fn statement_create(
         }
     };
     if let Some(e) = subject_entity {
-        let entity_rtxn_view = TxnAsRead::Write(wtxn);
-        if !entity_resides_in(entity_rtxn_view, scope, e)? {
+        if entity_type_in_scope(wtxn, scope, e)?.is_none() {
             return Err(StatementOpError::UnknownSubject(e));
         }
     }
@@ -134,7 +135,7 @@ pub fn statement_create(
     // Predicate must be registered. Validate against its constraints.
     let pred = predicate_get_via(wtxn, s.predicate)?
         .ok_or(StatementOpError::UnknownPredicate(s.predicate.raw()))?;
-    validate_against_predicate(wtxn, s, &pred)?;
+    validate_against_predicate(wtxn, scope, s, &pred)?;
 
     // ID uniqueness.
     {
@@ -284,9 +285,10 @@ pub(super) fn validate_statement_shape(s: &Statement) -> Result<(), StatementOpE
     Ok(())
 }
 
-/// Per-predicate constraint enforcement.
+/// Enforce predicate constraints and object reference residence.
 fn validate_against_predicate(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     s: &Statement,
     p: &Predicate,
 ) -> Result<(), StatementOpError> {
@@ -320,7 +322,8 @@ fn validate_against_predicate(
     // entity later) for every predicate that declares a domain.
     if p.subject_entity_type_id != 0 {
         if let SubjectRef::Entity(eid) = s.subject {
-            let actual = entity_type_of(wtxn, eid)?.ok_or(StatementOpError::UnknownSubject(eid))?;
+            let actual = entity_type_in_scope(wtxn, scope, eid)?
+                .ok_or(StatementOpError::UnknownSubject(eid))?;
             if actual.raw() != p.subject_entity_type_id {
                 return Err(StatementOpError::SubjectEntityTypeMismatch {
                     entity: eid,
@@ -330,21 +333,33 @@ fn validate_against_predicate(
             }
         }
     }
-    // A declared `object: Entity<Type>` range narrows the variant check
-    // to one entity type. `0` means the declaration was a bare `Entity`
-    // (or another variant entirely) and admits any type.
-    if p.object_entity_type_id != 0 {
-        if let StatementObject::Entity(eid) = s.object {
-            let actual =
-                entity_type_of(wtxn, eid)?.ok_or(StatementOpError::UnknownObjectEntity(eid))?;
-            if actual.raw() != p.object_entity_type_id {
+    match s.object {
+        StatementObject::Entity(id) => {
+            let actual = entity_type_in_scope(wtxn, scope, id)?
+                .ok_or(StatementOpError::UnknownObjectEntity(id))?;
+            if p.object_entity_type_id != 0 && actual.raw() != p.object_entity_type_id {
                 return Err(StatementOpError::ObjectEntityTypeMismatch {
-                    entity: eid,
+                    entity: id,
                     expected: EntityTypeId::from(p.object_entity_type_id),
                     actual,
                 });
             }
         }
+        StatementObject::Memory(id) => {
+            let memories = wtxn.open_table(MEMORIES_TABLE)?;
+            let row = memories.get(&id.to_be_bytes())?;
+            if !row.is_some_and(|row| memory_in_scope(&row.value(), scope)) {
+                return Err(StatementOpError::InvalidArgument("object memory not found"));
+            }
+        }
+        StatementObject::Statement(id) => {
+            let statements = wtxn.open_table(STATEMENTS_TABLE)?;
+            let row = statements.get(&id.to_bytes())?;
+            if !row.is_some_and(|row| row.value().scope() == scope) {
+                return Err(StatementOpError::NotFound(id));
+            }
+        }
+        StatementObject::Value(_) => {}
     }
     Ok(())
 }
@@ -1029,8 +1044,6 @@ fn require_resident_memories(
     scope: RowScope,
     statement: &Statement,
 ) -> Result<(), StatementOpError> {
-    use crate::tables::memory::MEMORIES_TABLE;
-
     let entries = resolve_evidence_entries(wtxn, scope, &statement.evidence)?;
     let subject = match statement.subject {
         SubjectRef::Memory(id) => Some(id),
@@ -1042,72 +1055,31 @@ fn require_resident_memories(
         .chain(entries.into_iter().map(|entry| entry.memory_id))
     {
         let row = memories.get(&id.to_be_bytes())?;
-        let resident = row.is_some_and(|row| {
-            let memory = row.value();
-            memory.namespace_id == scope.namespace_id
-                && memory.space_id_bytes == scope.space_id_bytes
-        });
-        if !resident {
+        if !row.is_some_and(|row| memory_in_scope(&row.value(), scope)) {
             return Err(StatementOpError::UnknownEvidenceMemory(id));
         }
     }
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers — txn abstraction.
-// ---------------------------------------------------------------------------
-
-/// `entity_get` and `predicate_get` take `&ReadTransaction`, but our
-/// validation runs inside a `WriteTransaction`. redb lets us open
-/// tables on either; we open the tables directly here.
-enum TxnAsRead<'t> {
-    Write(&'t WriteTransaction),
+fn memory_in_scope(memory: &MemoryMetadata, scope: RowScope) -> bool {
+    memory.namespace_id == scope.namespace_id && memory.space_id_bytes == scope.space_id_bytes
 }
 
-/// Whether `id` names an entity **resident in `scope`**.
-///
-/// An entity lives at a space (§3c) and crosses one only by reference to a KB
-/// entity, so a claim whose subject resides in another space is a cross-space
-/// write and is refused. The primary entity table is a flat keyspace keyed by
-/// a globally-unique `EntityId` — the scope lives on the row — so existence
-/// and residence are two different questions and only the second one decides
-/// whether this write may name that subject. Checking existence alone lets
-/// two spaces in one namespace put claims in a single
-/// `(subject, predicate)` cell, which is a cross-space write wearing a
-/// by-id disguise.
-///
-/// A non-resident subject is reported by the caller as
-/// [`StatementOpError::UnknownSubject`] — the **same** error, with the same
-/// payload, as a subject that does not exist anywhere. **I5** allows exactly
-/// one code for every authorisation-or-existence failure, and a refusal that
-/// said "wrong space" would tell the caller that an id exists in a space it
-/// cannot see, which is the oracle the single code exists to close.
-fn entity_resides_in(
-    txn: TxnAsRead<'_>,
-    scope: RowScope,
-    id: EntityId,
-) -> Result<bool, StatementOpError> {
-    match txn {
-        TxnAsRead::Write(wtxn) => {
-            use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
-            let t = wtxn.open_table(ENTITIES_TABLE)?;
-            let row: Option<EntityMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
-            Ok(row.is_some_and(|r| r.scope() == scope))
-        }
-    }
-}
-
-/// The registered entity type of `id`, or `None` when the entity row
-/// doesn't exist. Used by the declared-`Entity<Type>` object check.
-fn entity_type_of(
+/// Read through the caller's write transaction so earlier writes are visible.
+/// For each reference, a missing entity and an entity outside the writing scope
+/// both yield `None` and lead to the same refusal with the same requested ID.
+fn entity_type_in_scope(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     id: EntityId,
 ) -> Result<Option<EntityTypeId>, StatementOpError> {
     use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
     let t = wtxn.open_table(ENTITIES_TABLE)?;
     let row: Option<EntityMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
-    Ok(row.map(|r| EntityTypeId::from(r.entity_type_id)))
+    Ok(row
+        .filter(|r| r.scope() == scope)
+        .map(|r| EntityTypeId::from(r.entity_type_id)))
 }
 
 fn predicate_get_via(
@@ -1406,6 +1378,13 @@ mod tests {
     /// writing scope (§3c), so a test that writes a statement from another
     /// space has to put the subject there.
     fn make_entity_in(db: &mut crate::MetadataDb, scope: RowScope, name: &str) -> EntityId {
+        let wtxn = db.write_txn().unwrap();
+        let id = put_entity(&wtxn, scope, name);
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn put_entity(wtxn: &WriteTransaction, scope: RowScope, name: &str) -> EntityId {
         let id = EntityId::new();
         let normalized = crate::entity::ops::normalize_name(name);
         let e = Entity::new_active(
@@ -1415,9 +1394,8 @@ mod tests {
             normalized,
             1_700_000_000_000_000_000,
         );
-        let wtxn = db.write_txn().unwrap();
         crate::entity::ops::entity_put_named(
-            &wtxn,
+            wtxn,
             &crate::tables::entity_mention::fixture_entity_keys(),
             scope,
             &e,
@@ -1427,7 +1405,6 @@ mod tests {
             0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
         id
     }
 
@@ -1651,16 +1628,13 @@ mod tests {
         }
 
         let other_scope = RowScope::from_bytes(test_scope().namespace_id + 1, [0xAB; 16]);
-        // Resident in the other namespace: a claim whose subject lives
-        // elsewhere is refused (§3c), so the cross-namespace half of this
-        // property is staged with a subject that lives where the claim is
-        // written. The property under test is unchanged — a predicate's
-        // reference count spans every scope, because the predicate registry
-        // does.
+        // Both the subject and the object live in the scope where the claim is
+        // written. A predicate's reference count spans every scope.
         let other_subject = make_entity_in(&mut db, other_scope, "other-scope-subject");
+        let other_object = make_entity_in(&mut db, other_scope, "other-scope-object");
         {
             let wtxn = db.write_txn().unwrap();
-            let s = fresh_fact(other_subject, pred, obj);
+            let s = fresh_fact(other_subject, pred, other_object);
             statement_create(&wtxn, other_scope, SessionId::DEFAULT, &s, T0 + 2).unwrap();
             wtxn.commit().unwrap();
         }
@@ -2188,6 +2162,82 @@ mod tests {
         matches!(err, StatementOpError::UnknownSubject(_))
             .then_some(())
             .expect("expected UnknownSubject");
+    }
+
+    #[test]
+    fn create_rejects_missing_and_foreign_object_references() {
+        let (_dir, mut db) = open_db();
+        let scope = test_scope();
+        let foreign_scope = RowScope::from_bytes(scope.namespace_id, [0xCD; 16]);
+        let subject = make_entity(&mut db, "subject");
+        let predicate = intern_event_any_pred(&mut db, "reference");
+        let wtxn = db.write_txn().unwrap();
+        let foreign_entity = put_entity(&wtxn, foreign_scope, "foreign");
+        let foreign_memory = MemoryId::from_raw(41);
+        put_memory(&wtxn, foreign_scope, foreign_memory);
+        let foreign_statement = fresh_event(foreign_entity, predicate, T0);
+        statement_create(
+            &wtxn,
+            foreign_scope,
+            SessionId::DEFAULT,
+            &foreign_statement,
+            T0,
+        )
+        .unwrap();
+
+        let cases = [
+            StatementObject::Entity(EntityId::new()),
+            StatementObject::Entity(foreign_entity),
+            StatementObject::Memory(MemoryId::from_raw(42)),
+            StatementObject::Memory(foreign_memory),
+            StatementObject::Statement(StatementId::new()),
+            StatementObject::Statement(foreign_statement.id),
+        ];
+        let mut refused = Vec::new();
+        for object in cases {
+            let mut statement = fresh_event(subject, predicate, T0);
+            statement.object = object;
+            let err =
+                statement_create(&wtxn, scope, SessionId::DEFAULT, &statement, T0).unwrap_err();
+            match (statement.object, err) {
+                (StatementObject::Entity(id), StatementOpError::UnknownObjectEntity(found)) => {
+                    assert_eq!(found, id);
+                }
+                (
+                    StatementObject::Memory(_),
+                    StatementOpError::InvalidArgument("object memory not found"),
+                ) => {}
+                (StatementObject::Statement(id), StatementOpError::NotFound(found)) => {
+                    assert_eq!(found, id);
+                }
+                (_, err) => panic!("unexpected refusal: {err}"),
+            }
+            refused.push(statement.id);
+        }
+
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        for id in refused {
+            assert!(statement_get(&rtxn, id).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn create_accepts_object_entity_written_in_same_transaction() {
+        let (_dir, mut db) = open_db();
+        let scope = test_scope();
+        let subject = make_entity(&mut db, "subject");
+        let predicate = intern_fact_entity_pred(&mut db, "reference");
+        let wtxn = db.write_txn().unwrap();
+        let object = put_entity(&wtxn, scope, "object");
+        let statement = fresh_fact(subject, predicate, object);
+
+        let id = statement_create(&wtxn, scope, SessionId::DEFAULT, &statement, T0).unwrap();
+        assert_eq!(id, statement.id);
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        let stored = statement_get(&rtxn, id).unwrap().unwrap();
+        assert_eq!(stored.object, StatementObject::Entity(object));
     }
 
     // ----- Declared `object: Entity<Type>` range enforcement. -----

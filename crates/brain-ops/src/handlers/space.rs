@@ -6,6 +6,8 @@
 //! CREATE/DELETE ride the single `submit(Write)` path (WAL-before-ack, CRC,
 //! idempotency-by-RequestId inherited); LIST is a read.
 
+use brain_metadata::registry::keys::keystore_names;
+use brain_planner::executor::writer::WriteRefusal;
 use brain_protocol::envelope::request::{SpaceCreateRequest, SpaceDeleteRequest, SpaceListRequest};
 use brain_protocol::envelope::response::{
     SpaceCreateResponse, SpaceDeleteResponse, SpaceListResponse, SpaceView,
@@ -16,41 +18,64 @@ use crate::error::OpError;
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::write::{Phase, PhaseAck, Write, WriteId};
 
+use super::limits::{check_byte_len, SPACE_LIST_MAX_LIMIT, SPACE_METADATA_MAX_BYTES};
 use super::registry_cascade::writer_err;
 
 pub async fn handle_space_create(
     req: SpaceCreateRequest,
     ctx: &OpsContext,
 ) -> Result<SpaceCreateResponse, OpError> {
+    if let Some(metadata) = &req.metadata {
+        check_byte_len("metadata", metadata.len(), SPACE_METADATA_MAX_BYTES)?;
+    }
+
     let ns = ctx.executor.caller_namespace;
     let space = ctx.executor.caller_space;
+    let store = ctx.executor.tenant_store()?;
+    let (key_namespace, key_space) = keystore_names(ctx.executor.caller_scope());
+    if store
+        .space_keys()
+        .space_key_retired(&key_namespace, &key_space)
+        .map_err(|error| OpError::NamespaceStorageUnavailable {
+            detail: format!("space create key retirement check: {error}"),
+        })?
+    {
+        return Err(OpError::Refused(WriteRefusal::StateConflict(
+            "space name was deleted and cannot be re-created".into(),
+        )));
+    }
+
     let now = crate::clock::now_unix_nanos();
 
     let phase = Phase::SpaceCreate {
         created_at_unix_nanos: now,
         space_string: ctx.executor.caller_space_string.clone(),
-        metadata: req.metadata.clone(),
+        metadata: req.metadata,
     };
     let write = build_write(&req.request_id, ctx, phase, b"space_create");
     let writer = real_writer_handle(ctx)?;
     let ack = writer.submit(write).await.map_err(writer_err)?;
-    let created = matches!(ack.single_phase(), PhaseAck::SpaceCreated { created: true });
+    let PhaseAck::SpaceCreated { created } = ack.single_phase() else {
+        return Err(OpError::Internal(
+            "space create returned an unexpected acknowledgement".into(),
+        ));
+    };
 
     // A create answers with the registry's own row, so callers read persisted timestamps and counts.
-    let rtxn = ctx
-        .executor
-        .tenant_store()?
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("space_create read: {e}")))?;
     let meta = brain_metadata::space_get(&rtxn, ns.raw(), space.into())
         .map_err(|e| OpError::Internal(format!("space_get: {e}")))?
         .ok_or_else(|| {
-            OpError::Internal("space registry has no row for an acknowledged create".into())
+            OpError::Refused(WriteRefusal::StateConflict(
+                "space was deleted after this request was first applied".into(),
+            ))
         })?;
 
     Ok(SpaceCreateResponse {
         space: meta.space_string,
-        created,
+        created: *created,
         created_at_unix_nanos: meta.created_at_unix_nanos,
         last_active_unix_nanos: meta.last_active_unix_nanos,
         memory_count: meta.memory_count,
@@ -68,16 +93,30 @@ pub async fn handle_space_list(
         .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("space_list read: {e}")))?;
-    let rows = brain_metadata::space_list(&rtxn, ns.raw(), req.limit as usize)
+    let limit = if req.limit == 0 {
+        SPACE_LIST_MAX_LIMIT
+    } else {
+        (req.limit as usize).min(SPACE_LIST_MAX_LIMIT)
+    };
+    let rows = brain_metadata::space_list(&rtxn, ns.raw(), limit)
         .map_err(|e| OpError::Internal(format!("space_list: {e}")))?;
+    let bound_space_id: [u8; 16] = ctx.executor.caller_space.into();
+    let bound_space_name = ctx.executor.caller_space_string.clone();
     let spaces = rows
         .into_iter()
-        .map(|e| SpaceView {
-            space: e.meta.space_string,
-            created_at_unix_nanos: e.meta.created_at_unix_nanos,
-            last_active_unix_nanos: e.meta.last_active_unix_nanos,
-            memory_count: e.meta.memory_count,
-            session_count: e.meta.session_count,
+        .map(|e| {
+            let space = if e.meta.space_string.is_empty() && e.space_id == bound_space_id {
+                bound_space_name.clone()
+            } else {
+                e.meta.space_string
+            };
+            SpaceView {
+                space,
+                created_at_unix_nanos: e.meta.created_at_unix_nanos,
+                last_active_unix_nanos: e.meta.last_active_unix_nanos,
+                memory_count: e.meta.memory_count,
+                session_count: e.meta.session_count,
+            }
         })
         .collect();
     Ok(SpaceListResponse {
@@ -426,9 +465,43 @@ mod tests {
         assert_eq!(second, ["beta-one", "beta-two"]);
     }
 
-    /// A nonzero limit caps the page, while zero returns every space in the namespace.
     #[tokio::test]
-    async fn list_limit_caps_the_page_and_zero_means_every_space() {
+    async fn key_bound_space_name_fills_only_its_blank_registry_label() {
+        let (_dir, ctx, _metadata) = build_ctx();
+        let caller = as_caller(&ctx, 1, "known-key-space");
+        handle_space_create(create_req(), &caller)
+            .await
+            .expect("create key-bound space");
+        handle_space_create(create_req(), &as_caller(&ctx, 1, "named-sibling"))
+            .await
+            .expect("create sibling space");
+
+        let store = tenant_store_of(&ctx, 1);
+        let wtxn = store.write_txn().expect("space metadata txn");
+        let mut spaces = wtxn.open_table(SPACES_TABLE).expect("spaces table");
+        let mut row = spaces
+            .get_mut(&space_key(1, space_id(1, "known-key-space")))
+            .expect("key-bound row")
+            .expect("key-bound space exists");
+        let mut metadata = row.value();
+        metadata.space_string.clear();
+        row.insert(&metadata).expect("clear stored display label");
+        drop(row);
+        drop(spaces);
+        wtxn.commit().expect("commit blank display label");
+
+        let listed = handle_space_list(list_req(0), &caller)
+            .await
+            .expect("list caller spaces");
+        let labels: Vec<_> = listed.spaces.into_iter().map(|space| space.space).collect();
+        assert!(labels.iter().any(|label| label == "known-key-space"));
+        assert!(labels.iter().any(|label| label == "named-sibling"));
+        assert_eq!(labels.len(), 2);
+    }
+
+    /// A smaller explicit limit caps the page, while zero uses the default cap.
+    #[tokio::test]
+    async fn list_honors_small_limits_and_returns_small_namespaces_in_full() {
         let (_dir, ctx, _metadata) = build_ctx();
         let ctx = as_caller(&ctx, 1, "one");
         for name in ["one", "two", "three"] {
@@ -447,7 +520,7 @@ mod tests {
         assert_eq!(
             handle_space_list(list_req(0), &ctx)
                 .await
-                .expect("unlimited list")
+                .expect("default list")
                 .spaces
                 .len(),
             3

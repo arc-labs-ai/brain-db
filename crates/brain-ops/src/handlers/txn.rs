@@ -25,7 +25,9 @@ use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject};
 use brain_protocol::envelope::request::{
     ForgetMode, TxnAbortRequest, TxnBeginRequest, TxnCommitRequest,
 };
-use brain_protocol::envelope::response::{TxnAbortResponse, TxnBeginResponse, TxnCommitResponse};
+use brain_protocol::envelope::response::{
+    ForgetResponse, TxnAbortResponse, TxnBeginResponse, TxnCommitResponse,
+};
 use parking_lot::Mutex;
 
 use crate::context::OpsContext;
@@ -38,8 +40,8 @@ const MAX_TIMEOUT_SECONDS: u32 = 300;
 const DEFAULT_TIMEOUT_SECONDS: u32 = 30;
 
 /// Maximum number of buffered operations (ENCODE + FORGET + LINK +
-/// UNLINK) a single transaction may hold. The limit is 1000; beyond
-/// it, TXN_COMMIT returns `TransactionTooLarge`
+/// UNLINK), including replay-only FORGETs, a single transaction may hold.
+/// The limit is 1000. Further requests return `TransactionTooLarge`
 /// and the client splits into multiple transactions.
 ///
 /// Fixed at a compile-time constant in v1.0: the value is a protocol
@@ -79,6 +81,22 @@ pub struct TxnFinalAbort {
 pub enum TxnFinalResponse {
     Commit(TxnFinalCommit),
     Abort(TxnFinalAbort),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Admission {
+    timeout_seconds: u32,
+    started_at_unix_nanos: u64,
+}
+
+impl Admission {
+    fn into_response(self, txn_id: TxnId) -> TxnBeginResponse {
+        TxnBeginResponse {
+            txn_id,
+            timeout_seconds: self.timeout_seconds,
+            started_at_unix_nanos: self.started_at_unix_nanos,
+        }
+    }
 }
 
 /// Effective identity every write buffered in a transaction commits as.
@@ -350,10 +368,7 @@ pub enum BufferedReplay {
         memory_id: MemoryId,
         edge_outcomes: Vec<brain_planner::EdgeOutcome>,
     },
-    Forget {
-        memory_id: MemoryId,
-        outcome: brain_planner::ForgetOutcome,
-    },
+    Forget(ForgetResponse),
     Link {
         source: MemoryId,
         target: MemoryId,
@@ -378,12 +393,13 @@ pub struct TxnBuffer {
     pub unlinks: Vec<BufferedUnlink>,
     /// For RECALL/PLAN/REASON lensing.
     pub tombstoned: HashSet<MemoryId>,
-    /// Edges the txn has unlinked (canonical triple).
+    /// Edge rows scheduled for unlink, including symmetric mirrors.
     pub unlinked_edges: HashSet<(MemoryId, EdgeKind, MemoryId)>,
     /// For intra-txn replay.
     pub request_id_cache: HashMap<[u8; 16], BufferedReplay>,
     /// For request-hash conflict detection on intra-txn replay.
     pub request_hashes: HashMap<[u8; 16], [u8; 32]>,
+    replay_only_forgets: u32,
     operation_order: Vec<TxnBufferOperationIndex>,
 }
 
@@ -533,6 +549,123 @@ impl TxnBuffer {
         u32::try_from(n).unwrap_or(u32::MAX)
     }
 
+    fn capacity_used(&self) -> u32 {
+        self.ops_count().saturating_add(self.replay_only_forgets)
+    }
+
+    pub fn replay_forget(
+        &self,
+        request_id: [u8; 16],
+        request_hash: [u8; 32],
+    ) -> Result<Option<ForgetResponse>, OpError> {
+        if self
+            .request_hashes
+            .get(&request_id)
+            .is_some_and(|prior| *prior != request_hash)
+        {
+            return Err(OpError::Conflict(
+                "forget in-txn request_id replay with different params".into(),
+            ));
+        }
+        match self.request_id_cache.get(&request_id) {
+            Some(BufferedReplay::Forget(response)) => Ok(Some(*response)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn record_forget(
+        &mut self,
+        forget: BufferedForget,
+        outcome: brain_planner::ForgetOutcome,
+        edges_removed: u32,
+    ) -> ForgetResponse {
+        let tombstoned = matches!(outcome, brain_planner::ForgetOutcome::Tombstoned);
+        let response = ForgetResponse {
+            memory_id: forget.memory_id.raw(),
+            was_already_forgotten: !tombstoned,
+            edges_removed,
+        };
+        if tombstoned {
+            let index = self.forgets.len();
+            self.forgets.push(forget);
+            self.operation_order
+                .push(TxnBufferOperationIndex::Forget(index));
+            self.tombstoned.insert(forget.memory_id);
+        } else {
+            self.replay_only_forgets += 1;
+        }
+        self.request_hashes
+            .insert(forget.request_id, forget.request_hash);
+        self.request_id_cache
+            .insert(forget.request_id, BufferedReplay::Forget(response));
+        response
+    }
+
+    /// Buffered directed edge rows incident to the anchor and visible in the transaction.
+    pub fn linked_edges_at(&self, anchor: MemoryId) -> HashSet<(MemoryId, EdgeKind, MemoryId)> {
+        let mut edges = HashSet::new();
+        let mut add = |source, kind: EdgeKind, target| {
+            if (source == anchor || target == anchor)
+                && !self.edge_is_unlinked(source, kind, target)
+            {
+                edges.insert((source, kind, target));
+                if kind.is_symmetric() {
+                    edges.insert((target, kind, source));
+                }
+            }
+        };
+        for encode in &self.encodes {
+            for edge in &encode.edges {
+                add(encode.memory_id, edge.kind, edge.target);
+            }
+        }
+        for link in &self.links {
+            add(link.source, link.kind, link.target);
+        }
+        edges
+    }
+
+    /// Checks whether a buffered LINK or an inline ENCODE edge matches either orientation
+    /// for a symmetric kind or the exact (source, kind, target) triple for a directed kind.
+    pub fn has_pending_edge(&self, source: MemoryId, kind: EdgeKind, target: MemoryId) -> bool {
+        let matches = |from, edge_kind, to| {
+            edge_kind == kind
+                && ((from == source && to == target)
+                    || (kind.is_symmetric() && from == target && to == source))
+        };
+        self.links
+            .iter()
+            .any(|link| matches(link.source, link.kind, link.target))
+            || self.encodes.iter().any(|encode| {
+                encode
+                    .edges
+                    .iter()
+                    .any(|edge| matches(encode.memory_id, edge.kind, edge.target))
+            })
+    }
+
+    /// Marks both orientations for a symmetric kind or the exact (source, kind, target)
+    /// triple for a directed kind. The mark survives later LINKs because commit applies
+    /// every UNLINK after every LINK.
+    pub fn mark_edge_unlinked(&mut self, source: MemoryId, kind: EdgeKind, target: MemoryId) {
+        self.unlinked_edges.insert((source, kind, target));
+        if kind.is_symmetric() {
+            self.unlinked_edges.insert((target, kind, source));
+        }
+    }
+
+    pub fn edge_is_unlinked(&self, source: MemoryId, kind: EdgeKind, target: MemoryId) -> bool {
+        self.unlinked_edges.contains(&(source, kind, target))
+            || (kind.is_symmetric() && self.unlinked_edges.contains(&(target, kind, source)))
+    }
+
+    /// Checks whether this transaction has buffered an ENCODE for the memory in the given space.
+    pub fn encodes_memory_in(&self, id: MemoryId, space: brain_core::SpaceId) -> bool {
+        self.encodes
+            .iter()
+            .any(|encode| encode.memory_id == id && encode.space_id == space)
+    }
+
     /// Reject a buffer mutation that would push past the per-transaction
     /// op cap. Called at the top of every buffer-mutating in-txn handler
     /// so the 1001st op fails fast — the space learns about the cap
@@ -540,7 +673,7 @@ impl TxnBuffer {
     /// be rejected at TXN_COMMIT. `handle_txn_commit` runs the same
     /// check on the taken buffer as defense-in-depth.
     pub fn check_capacity_for_push(&self) -> Result<(), OpError> {
-        let current = self.ops_count();
+        let current = self.capacity_used();
         if current >= MAX_TXN_OPS {
             return Err(OpError::TransactionTooLarge {
                 ops: current,
@@ -556,6 +689,7 @@ impl TxnBuffer {
 // ---------------------------------------------------------------------------
 
 const MAX_TXN_ENTRIES: usize = 4096;
+const MAX_OPEN_TXNS_PER_NAMESPACE: u32 = MAX_TXN_ENTRIES as u32 / 8;
 
 /// A bounded transaction store with monotonic idle and replay deadlines.
 /// Deadlines saturate at the platform's last representable Instant. Idle expiry
@@ -576,14 +710,14 @@ impl Default for TxnStore {
     }
 }
 
-use entries::TxnEntries;
+use entries::{AdmissionRequest, TxnEntries};
 
 mod entries {
     use super::{
-        DelegatedIdentity, HashMap, OpError, TxnAuthority, TxnEntry, TxnId, TxnState,
-        MAX_TXN_ENTRIES,
+        Admission, DelegatedIdentity, HashMap, NamespaceId, OpError, TxnAuthority, TxnEntry, TxnId,
+        TxnState, MAX_OPEN_TXNS_PER_NAMESPACE, MAX_TXN_ENTRIES,
     };
-    use std::collections::BTreeSet;
+    use std::collections::{hash_map::Entry, BTreeSet};
     use std::time::Instant;
 
     type DeadlineKey = (Instant, TxnId);
@@ -609,24 +743,24 @@ mod entries {
         }
     }
 
-    pub struct Admission {
-        timeout_seconds: u32,
-        started_at_unix_nanos: u64,
+    struct StoredTxn {
+        namespace: NamespaceId,
+        entry: TxnEntry,
     }
 
-    impl Admission {
-        pub fn into_response(self, txn_id: TxnId) -> super::TxnBeginResponse {
-            super::TxnBeginResponse {
-                txn_id,
-                timeout_seconds: self.timeout_seconds,
-                started_at_unix_nanos: self.started_at_unix_nanos,
-            }
-        }
+    pub struct AdmissionRequest {
+        pub id: TxnId,
+        pub namespace: NamespaceId,
+        pub connection_id: [u8; 16],
+        pub now: Instant,
+        pub timeout_seconds: u32,
+        pub authority: Option<TxnAuthority>,
     }
 
     #[derive(Default)]
     pub struct TxnEntries {
-        by_id: HashMap<TxnId, TxnEntry>,
+        by_id: HashMap<TxnId, StoredTxn>,
+        open_by_namespace: HashMap<NamespaceId, u32>,
         deadlines: BTreeSet<DeadlineKey>,
         terminal: BTreeSet<DeadlineKey>,
     }
@@ -656,21 +790,35 @@ mod entries {
 
         pub fn admit(
             &mut self,
-            id: TxnId,
-            connection_id: [u8; 16],
-            now: Instant,
+            request: AdmissionRequest,
             started_at_unix_nanos: impl FnOnce() -> u64,
-            timeout_seconds: u32,
             delegated: impl FnOnce() -> Option<DelegatedIdentity>,
-            authority: Option<TxnAuthority>,
         ) -> Result<Admission, OpError> {
-            if let Some(entry) = self.by_id.get(&id) {
-                if entry.authority() != authority.as_ref() {
+            let AdmissionRequest {
+                id,
+                namespace,
+                connection_id,
+                now,
+                timeout_seconds,
+                authority,
+            } = request;
+            if let Some(stored) = self.by_id.get(&id) {
+                if stored.namespace != namespace
+                    || stored.entry.connection_id() != connection_id
+                    || stored.entry.authority() != authority.as_ref()
+                {
                     return Err(OpError::TxnNotFound);
                 }
                 return Ok(Admission {
-                    timeout_seconds: entry.timeout_seconds(),
-                    started_at_unix_nanos: entry.started_at_unix_nanos(),
+                    timeout_seconds: stored.entry.timeout_seconds(),
+                    started_at_unix_nanos: stored.entry.started_at_unix_nanos(),
+                });
+            }
+            let count = self.open_by_namespace.get(&namespace).copied().unwrap_or(0);
+            if count >= MAX_OPEN_TXNS_PER_NAMESPACE {
+                return Err(OpError::NamespaceTxnQuota {
+                    namespace,
+                    limit: MAX_OPEN_TXNS_PER_NAMESPACE,
                 });
             }
 
@@ -698,7 +846,8 @@ mod entries {
                 Schedule::Unscheduled,
                 Schedule::of(&entry),
             );
-            self.by_id.insert(id, entry);
+            self.by_id.insert(id, StoredTxn { namespace, entry });
+            self.open_by_namespace.insert(namespace, count + 1);
             Ok(Admission {
                 timeout_seconds,
                 started_at_unix_nanos,
@@ -710,21 +859,18 @@ mod entries {
             connection_id: [u8; 16],
             now: Instant,
         ) -> Vec<TxnId> {
-            let mut aborted = Vec::new();
-            for (&id, entry) in &mut self.by_id {
-                if entry.connection_id() != connection_id || entry.state() != TxnState::Active {
-                    continue;
-                }
-                let before = Schedule::of(entry);
-                entry.abort(now).expect("active transaction can abort");
-                Self::reschedule(
-                    &mut self.deadlines,
-                    &mut self.terminal,
-                    id,
-                    before,
-                    Schedule::of(entry),
-                );
-                aborted.push(id);
+            let aborted: Vec<_> = self
+                .by_id
+                .iter()
+                .filter_map(|(&id, stored)| {
+                    let entry = &stored.entry;
+                    (entry.connection_id() == connection_id && entry.state() == TxnState::Active)
+                        .then_some(id)
+                })
+                .collect();
+            for &id in &aborted {
+                self.update(id, |entry| entry.abort(now))
+                    .expect("active transaction can abort");
             }
             aborted
         }
@@ -734,16 +880,22 @@ mod entries {
             id: TxnId,
             f: impl FnOnce(&mut TxnEntry) -> Result<R, OpError>,
         ) -> Result<R, OpError> {
-            let entry = self.by_id.get_mut(&id).ok_or(OpError::TxnNotFound)?;
-            let before = Schedule::of(entry);
-            let result = f(entry);
-            Self::reschedule(
-                &mut self.deadlines,
-                &mut self.terminal,
-                id,
-                before,
-                Schedule::of(entry),
-            );
+            let stored = self.by_id.get_mut(&id).ok_or(OpError::TxnNotFound)?;
+            let before = Schedule::of(&stored.entry);
+            let result = f(&mut stored.entry);
+            let after = Schedule::of(&stored.entry);
+            if !matches!(before, Schedule::Terminal(_)) && matches!(after, Schedule::Terminal(_)) {
+                let Entry::Occupied(mut count) = self.open_by_namespace.entry(stored.namespace)
+                else {
+                    unreachable!("open transaction must have a namespace count");
+                };
+                if *count.get() == 1 {
+                    count.remove();
+                } else {
+                    *count.get_mut() -= 1;
+                }
+            }
+            Self::reschedule(&mut self.deadlines, &mut self.terminal, id, before, after);
             result
         }
 
@@ -787,7 +939,7 @@ mod entries {
 
         #[cfg(test)]
         pub fn get(&self, id: &TxnId) -> Option<&TxnEntry> {
-            self.by_id.get(id)
+            self.by_id.get(id).map(|stored| &stored.entry)
         }
 
         #[cfg(test)]
@@ -1265,6 +1417,7 @@ impl TxnStore {
         txn_id: TxnId,
         timeout_seconds: u32,
         connection_id: [u8; 16],
+        namespace: NamespaceId,
         delegated: impl FnOnce() -> Option<DelegatedIdentity>,
     ) -> Result<TxnBeginResponse, OpError> {
         let mut entries = self.entries.lock();
@@ -1273,13 +1426,16 @@ impl TxnStore {
 
         entries
             .admit(
-                txn_id,
-                connection_id,
-                now,
+                AdmissionRequest {
+                    id: txn_id,
+                    namespace,
+                    connection_id,
+                    now,
+                    timeout_seconds,
+                    authority: None,
+                },
                 || self.clock.unix_nanos(),
-                timeout_seconds,
                 delegated,
-                None,
             )
             .map(|admission| admission.into_response(txn_id))
     }
@@ -1296,13 +1452,16 @@ impl TxnStore {
         entries.sweep(now);
         entries
             .admit(
-                txn_id,
-                authority.connection_id(),
-                now,
+                AdmissionRequest {
+                    id: txn_id,
+                    namespace: authority.namespace(),
+                    connection_id: authority.connection_id(),
+                    now,
+                    timeout_seconds,
+                    authority: Some(authority),
+                },
                 || self.clock.unix_nanos(),
-                timeout_seconds,
                 || None,
-                Some(authority),
             )
             .map(|admission| admission.into_response(txn_id))
     }
@@ -1371,15 +1530,20 @@ pub async fn handle_txn_begin(
     ctx: &OpsContext,
 ) -> Result<TxnBeginResponse, OpError> {
     let timeout_seconds = clamp_timeout(req.timeout_seconds);
-    ctx.txn_store
-        .begin(req.txn_id, timeout_seconds, connection_id, || {
+    ctx.txn_store.begin(
+        req.txn_id,
+        timeout_seconds,
+        connection_id,
+        ctx.executor.caller_namespace,
+        || {
             // Commit uses the authorized identity captured at begin.
             req.act_as.as_ref().map(|_| DelegatedIdentity {
                 space_id: ctx.executor.caller_space,
                 namespace: ctx.executor.caller_namespace,
                 space_string: ctx.executor.caller_space_string.clone(),
             })
-        })
+        },
+    )
 }
 
 /// Admit a transaction whose exact-generation authority was resolved by the
@@ -1448,10 +1612,11 @@ where
     // would breach `MAX_TXN_OPS`, but a future code path that extends
     // the buffer through a different route would slip past it. Reject
     // an oversized buffer here too, before we touch the writer.
-    if ops_applied > MAX_TXN_OPS {
+    let capacity_used = buffer.capacity_used();
+    if capacity_used > MAX_TXN_OPS {
         record_commit_bookkeeping("abort", store.abort_commit(req.txn_id, ops_applied));
         return Err(OpError::TransactionTooLarge {
-            ops: ops_applied,
+            ops: capacity_used,
             cap: MAX_TXN_OPS,
         });
     }
@@ -2285,7 +2450,13 @@ mod tests {
         let txn_id = [0xD1; 16];
         let store = TxnStore::new();
         store
-            .begin(txn_id, DEFAULT_TIMEOUT_SECONDS, [1; 16], || None)
+            .begin(
+                txn_id,
+                DEFAULT_TIMEOUT_SECONDS,
+                [1; 16],
+                NamespaceId::SYSTEM,
+                || None,
+            )
             .unwrap();
         assert!(matches!(
             store.begin_scoped(
@@ -2305,7 +2476,13 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            other.begin(txn_id, DEFAULT_TIMEOUT_SECONDS, [1; 16], || None),
+            other.begin(
+                txn_id,
+                DEFAULT_TIMEOUT_SECONDS,
+                [1; 16],
+                NamespaceId::SYSTEM,
+                || None,
+            ),
             Err(OpError::TxnNotFound)
         ));
     }
@@ -2601,7 +2778,13 @@ mod tests {
         let store = TxnStore::new();
         let id = [1u8; 16];
         store
-            .begin(id, DEFAULT_TIMEOUT_SECONDS, [0u8; 16], || None)
+            .begin(
+                id,
+                DEFAULT_TIMEOUT_SECONDS,
+                [0u8; 16],
+                NamespaceId::SYSTEM,
+                || None,
+            )
             .unwrap();
         store
             .with_buffer(id, [0u8; 16], |buffer| {
@@ -2634,7 +2817,13 @@ mod tests {
         let store = TxnStore::new();
         let id = [2u8; 16];
         store
-            .begin(id, DEFAULT_TIMEOUT_SECONDS, [0u8; 16], || None)
+            .begin(
+                id,
+                DEFAULT_TIMEOUT_SECONDS,
+                [0u8; 16],
+                NamespaceId::SYSTEM,
+                || None,
+            )
             .unwrap();
         store
             .with_buffer(id, [0u8; 16], |buffer| {
@@ -2780,7 +2969,13 @@ mod tests {
                 }
                 let id = (i as u128).to_be_bytes();
                 store
-                    .begin(id, MAX_TIMEOUT_SECONDS, [0; 16], || None)
+                    .begin(
+                        id,
+                        MAX_TIMEOUT_SECONDS,
+                        [0; 16],
+                        NamespaceId::SYSTEM,
+                        || None,
+                    )
                     .unwrap();
                 assert!(matches!(
                     store.claim_for_commit(id, [0; 16]).unwrap(),
@@ -2914,13 +3109,15 @@ mod tests {
         let store = TxnStore::with_clock(clock.clone());
         let id = [1; 16];
         let conn = [2; 16];
-        let begin = store.begin(id, MAX_TIMEOUT_SECONDS, conn, || None).unwrap();
+        let begin = store
+            .begin(id, MAX_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || None)
+            .unwrap();
         let initial_deadline =
             clock.monotonic_now() + Duration::from_secs(u64::from(MAX_TIMEOUT_SECONDS));
         let active_keys = |deadline| (vec![(deadline, id)], vec![]);
         assert_eq!(store.entries.lock().keys(), active_keys(initial_deadline));
         let replay = store
-            .begin(id, MIN_TIMEOUT_SECONDS, conn, || {
+            .begin(id, MIN_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || {
                 panic!("replay must reuse the entry")
             })
             .unwrap();
@@ -2961,7 +3158,7 @@ mod tests {
         let claimed_id = [5; 16];
         for (id, owner) in [(owned_id, conn), (foreign_id, other), (claimed_id, conn)] {
             store
-                .begin(id, MAX_TIMEOUT_SECONDS, owner, || None)
+                .begin(id, MAX_TIMEOUT_SECONDS, owner, NamespaceId::SYSTEM, || None)
                 .unwrap();
         }
         assert!(matches!(
@@ -3025,7 +3222,13 @@ mod tests {
                     ((i - 1) as u128).to_be_bytes()
                 };
                 store
-                    .begin(id, MAX_TIMEOUT_SECONDS, [0; 16], || None)
+                    .begin(
+                        id,
+                        MAX_TIMEOUT_SECONDS,
+                        [0; 16],
+                        NamespaceId::SYSTEM,
+                        || None,
+                    )
                     .unwrap();
                 assert!(matches!(
                     store.claim_for_commit(id, [0; 16]).unwrap(),
@@ -3080,10 +3283,136 @@ mod tests {
         });
     }
 
+    fn in_namespace(ctx: &OpsContext, namespace: u32) -> OpsContext {
+        let mut ctx = ctx.clone();
+        ctx.executor = ctx
+            .executor
+            .with_caller_namespace(NamespaceId::from(namespace));
+        ctx
+    }
+
+    async fn begin_numbered(
+        i: u32,
+        timeout_seconds: u32,
+        ctx: &OpsContext,
+    ) -> Result<TxnBeginResponse, OpError> {
+        handle_txn_begin(
+            TxnBeginRequest {
+                timeout_seconds,
+                ..test_begin_request(u128::from(i).to_be_bytes())
+            },
+            [0; 16],
+            ctx,
+        )
+        .await
+    }
+
+    #[test]
+    fn txn_namespace_quota_refuses_one_namespace_and_releases_one_slot_per_terminal_txn() {
+        run_in_glommio(|| async {
+            let (_dir, ctx, clock) = clock_context();
+            let a = in_namespace(&ctx, 1);
+            let b = in_namespace(&ctx, 2);
+            let store = &*ctx.txn_store;
+            let quota = MAX_OPEN_TXNS_PER_NAMESPACE;
+            let expiring = begin_numbered(0, MIN_TIMEOUT_SECONDS, &a).await.unwrap();
+            let committing = begin_numbered(1, MAX_TIMEOUT_SECONDS, &a).await.unwrap();
+            let aborting = begin_numbered(2, MAX_TIMEOUT_SECONDS, &a).await.unwrap();
+            for i in 3..quota {
+                begin_numbered(i, MAX_TIMEOUT_SECONDS, &a).await.unwrap();
+            }
+
+            let before = store.entries.lock().keys();
+            let reads = clock.unix_reads();
+            let replay = begin_numbered(0, MAX_TIMEOUT_SECONDS, &a).await.unwrap();
+            assert_eq!(replay.timeout_seconds, expiring.timeout_seconds);
+            let error = begin_numbered(quota, MAX_TIMEOUT_SECONDS, &a)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                &error,
+                OpError::NamespaceTxnQuota { namespace, limit }
+                    if *namespace == a.executor.caller_namespace && *limit == quota
+            ));
+            assert_eq!(error.error_code(), crate::error::ErrorCode::Overloaded);
+            assert_eq!(clock.unix_reads(), reads);
+            assert_eq!(store.entries.lock().keys(), before);
+            assert!(store
+                .entries
+                .lock()
+                .get(&u128::from(quota).to_be_bytes())
+                .is_none());
+            begin_numbered(quota + 3, MAX_TIMEOUT_SECONDS, &b)
+                .await
+                .unwrap();
+
+            let commit = TxnCommitRequest {
+                txn_id: committing.txn_id,
+            };
+            let commit_ctx = &a;
+            commit_with_submit(commit, commit_ctx, |_| async move {
+                assert!(matches!(
+                    begin_numbered(quota, MAX_TIMEOUT_SECONDS, commit_ctx).await,
+                    Err(OpError::NamespaceTxnQuota { .. })
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                store.mark_committed(
+                    committing.txn_id,
+                    TxnFinalCommit {
+                        committed_at_unix_nanos: 1,
+                        operations_applied: 0,
+                    },
+                    None,
+                ),
+                Err(OpError::TxnExpired)
+            ));
+            begin_numbered(quota, MAX_TIMEOUT_SECONDS, &a)
+                .await
+                .unwrap();
+            assert!(matches!(
+                begin_numbered(quota + 1, MAX_TIMEOUT_SECONDS, &a).await,
+                Err(OpError::NamespaceTxnQuota { .. })
+            ));
+
+            let abort = TxnAbortRequest {
+                txn_id: aborting.txn_id,
+            };
+            handle_txn_abort(abort, &a).await.unwrap();
+            handle_txn_abort(abort, &a).await.unwrap();
+            begin_numbered(quota + 1, MAX_TIMEOUT_SECONDS, &a)
+                .await
+                .unwrap();
+            assert!(matches!(
+                begin_numbered(quota + 2, MAX_TIMEOUT_SECONDS, &a).await,
+                Err(OpError::NamespaceTxnQuota { .. })
+            ));
+
+            clock.advance(Duration::from_secs(u64::from(MIN_TIMEOUT_SECONDS)));
+            begin_numbered(quota + 2, MAX_TIMEOUT_SECONDS, &a)
+                .await
+                .unwrap();
+            clock.advance(Duration::from_secs(30));
+            assert!(matches!(
+                begin_numbered(quota + 4, MAX_TIMEOUT_SECONDS, &a).await,
+                Err(OpError::NamespaceTxnQuota { .. })
+            ));
+            assert!(store.entries.lock().get(&expiring.txn_id).is_none());
+        });
+    }
+
     #[test]
     fn txn_retention_capacity_rejects_all_live_and_admits_after_abort() {
         run_in_glommio(|| async {
             let (_dir, ctx) = txn_test_context();
+            let ctx = in_namespace(&ctx, 1);
+            let overflow_ctx = in_namespace(
+                &ctx,
+                MAX_TXN_ENTRIES as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1,
+            );
             let store = &*ctx.txn_store;
             let first_id = [0; 16];
             let fresh_id = [255; 16];
@@ -3095,9 +3424,13 @@ mod tests {
                 .await
                 .unwrap();
             for i in 1..MAX_TXN_ENTRIES {
-                handle_txn_begin(begin((i as u128).to_be_bytes()), [0; 16], &ctx)
-                    .await
-                    .unwrap();
+                handle_txn_begin(
+                    begin((i as u128).to_be_bytes()),
+                    [0; 16],
+                    &in_namespace(&ctx, i as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1),
+                )
+                .await
+                .unwrap();
             }
 
             let before = store.entries.lock().keys();
@@ -3105,7 +3438,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(replay.started_at_unix_nanos, first.started_at_unix_nanos);
-            let Err(error) = handle_txn_begin(begin(fresh_id), [0; 16], &ctx).await else {
+            let Err(error) = handle_txn_begin(begin(fresh_id), [0; 16], &overflow_ctx).await else {
                 panic!("all-live store must reject fresh BEGIN");
             };
             assert!(matches!(error, OpError::TxnStoreFull));
@@ -3142,7 +3475,9 @@ mod tests {
         let store = TxnStore::with_clock(clock.clone());
         let id = [1; 16];
         let conn = [2; 16];
-        store.begin(id, MAX_TIMEOUT_SECONDS, conn, || None).unwrap();
+        store
+            .begin(id, MAX_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || None)
+            .unwrap();
         assert_eq!(store.entries.lock().keys(), (vec![(horizon, id)], vec![]));
         clock.set_instant(horizon.checked_sub(Duration::from_secs(1)).unwrap());
         assert_eq!(store.validate_active(id, conn).unwrap(), horizon);
@@ -3172,10 +3507,18 @@ mod tests {
         let clock = TestClock::new();
         clock.set_instant(horizon.checked_sub(Duration::from_secs(1)).unwrap());
         let store = TxnStore::with_clock(clock.clone());
-        store.begin(id, MAX_TIMEOUT_SECONDS, conn, || None).unwrap();
+        store
+            .begin(id, MAX_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || None)
+            .unwrap();
         let other = [3; 16];
         store
-            .begin(other, MAX_TIMEOUT_SECONDS, [4; 16], || None)
+            .begin(
+                other,
+                MAX_TIMEOUT_SECONDS,
+                [4; 16],
+                NamespaceId::SYSTEM,
+                || None,
+            )
             .unwrap();
         assert_eq!(store.abort_orphaned_for_connection(conn), [id]);
         assert_eq!(
@@ -3200,6 +3543,7 @@ mod tests {
                     (number as u128).to_be_bytes(),
                     MIN_TIMEOUT_SECONDS,
                     conn,
+                    NamespaceId::SYSTEM,
                     || None,
                 )
                 .unwrap();
@@ -3214,7 +3558,13 @@ mod tests {
         );
         let fresh = [255; 16];
         store
-            .begin(fresh, MIN_TIMEOUT_SECONDS, conn, || None)
+            .begin(
+                fresh,
+                MIN_TIMEOUT_SECONDS,
+                conn,
+                NamespaceId::SYSTEM,
+                || None,
+            )
             .unwrap();
         let entries = store.entries.lock();
         assert!(entries.get(&[0; 16]).is_none());
@@ -3226,6 +3576,11 @@ mod tests {
     fn txn_begin_samples_unix_time_only_on_admission() {
         run_in_glommio(|| async {
             let (_dir, ctx, clock) = clock_context();
+            let ctx = in_namespace(&ctx, 1);
+            let overflow_ctx = in_namespace(
+                &ctx,
+                MAX_TXN_ENTRIES as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1,
+            );
             let store = &*ctx.txn_store;
             let first_id = [0; 16];
             let fresh_id = [255; 16];
@@ -3250,13 +3605,17 @@ mod tests {
             assert_eq!(clock.unix_reads(), 1);
 
             for i in 1..MAX_TXN_ENTRIES {
-                handle_txn_begin(begin((i as u128).to_be_bytes()), [0; 16], &ctx)
-                    .await
-                    .unwrap();
+                handle_txn_begin(
+                    begin((i as u128).to_be_bytes()),
+                    [0; 16],
+                    &in_namespace(&ctx, i as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1),
+                )
+                .await
+                .unwrap();
             }
             let reads = clock.unix_reads();
             assert_eq!(reads, MAX_TXN_ENTRIES as u64);
-            let Err(error) = handle_txn_begin(begin(fresh_id), [0; 16], &ctx).await else {
+            let Err(error) = handle_txn_begin(begin(fresh_id), [0; 16], &overflow_ctx).await else {
                 panic!("all-live store must reject fresh BEGIN");
             };
             assert!(matches!(error, OpError::TxnStoreFull));

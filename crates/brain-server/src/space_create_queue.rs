@@ -57,7 +57,7 @@ impl SpaceCreateJob {
         if label
             .len()
             .checked_add(request.metadata.as_ref().map_or(0, Vec::len))
-            .is_none_or(|bytes| bytes > MAX_PAYLOAD_BYTES as usize)
+            .is_none_or(|bytes| bytes > MAX_PAYLOAD_BYTES)
         {
             return Err(SpaceCreateInputError::InputTooLarge);
         }
@@ -110,7 +110,7 @@ pub enum SpaceCreateSubmitError {
 /// A refusal returns input ownership without retaining a queued job or waiter.
 pub struct RefusedSpaceCreateJob {
     reason: SpaceCreateSubmitError,
-    job: SpaceCreateJob,
+    job: Box<SpaceCreateJob>,
 }
 
 impl RefusedSpaceCreateJob {
@@ -120,7 +120,7 @@ impl RefusedSpaceCreateJob {
     }
 
     pub fn into_parts(self) -> (SpaceCreateSubmitError, SpaceCreateJob) {
-        (self.reason, self.job)
+        (self.reason, *self.job)
     }
 }
 
@@ -137,7 +137,7 @@ pub enum SpaceCreateResultError {
     #[error("create deadline expired before execution started")]
     ExpiredBeforeStart,
     #[error(transparent)]
-    Create(#[from] SpaceCreateError),
+    Create(Box<SpaceCreateError>),
     #[error("create worker stopped without a result")]
     WorkerStopped,
 }
@@ -221,7 +221,7 @@ impl SpaceCreateSubmitter {
                 SpaceCreateResultError::WorkerStopped => OpError::NamespaceStorageUnavailable {
                     detail: "space create worker stopped before returning a result".into(),
                 },
-                SpaceCreateResultError::Create(error) => native_create_failure(error),
+                SpaceCreateResultError::Create(error) => native_create_failure(*error),
             })
         }
     }
@@ -236,7 +236,7 @@ impl SpaceCreateSubmitter {
             if matches!(*state, SubmissionState::Stopped) {
                 return Err(RefusedSpaceCreateJob {
                     reason: SpaceCreateSubmitError::Stopping,
-                    job,
+                    job: Box::new(job),
                 });
             }
             self.sender.try_send(Queued { job, reply })
@@ -245,11 +245,11 @@ impl SpaceCreateSubmitter {
             Ok(()) => Ok(SpaceCreateObservation { reply: observation }),
             Err(flume::TrySendError::Full(queued)) => Err(RefusedSpaceCreateJob {
                 reason: SpaceCreateSubmitError::Full,
-                job: queued.job,
+                job: Box::new(queued.job),
             }),
             Err(flume::TrySendError::Disconnected(queued)) => Err(RefusedSpaceCreateJob {
                 reason: SpaceCreateSubmitError::Stopping,
-                job: queued.job,
+                job: Box::new(queued.job),
             }),
         }
     }
@@ -347,7 +347,8 @@ impl SpaceCreateReceiver {
             let result = if clock() >= queued.job.deadline {
                 Err(SpaceCreateResultError::ExpiredBeforeStart)
             } else {
-                operation(queued.job).map_err(SpaceCreateResultError::Create)
+                operation(queued.job)
+                    .map_err(|error| SpaceCreateResultError::Create(Box::new(error)))
             };
             let _ = queued.reply.try_send(result);
         }
@@ -731,7 +732,7 @@ mod native_create_dispatch_tests {
     fn native_create_dispatch_oversized_input_refuses_before_queueing() {
         let now = Instant::now();
         let mut input = request();
-        input.metadata = Some(vec![0; MAX_PAYLOAD_BYTES as usize]);
+        input.metadata = Some(vec![0; MAX_PAYLOAD_BYTES]);
         let error = run(
             caller(bits::ENCODE),
             input,

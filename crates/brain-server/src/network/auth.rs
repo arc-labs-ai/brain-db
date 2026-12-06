@@ -21,10 +21,13 @@ use std::sync::Arc;
 
 use brain_core::SpaceId;
 use brain_metadata::api_keys::{bits, hash_secret, ResolvedScope};
+use brain_metadata::tables::api_keys::API_KEYS_TABLE;
 use brain_metadata::{
     api_key_create, api_key_list_for_space, api_key_lookup_by_hash, api_key_lookup_by_secret,
     api_key_revoke, ApiKeyDb, ApiKeyError,
 };
+use brain_ops::error::OpError;
+use brain_ops::handlers::limits::{check_byte_len, check_printable, SPACE_STRING_MAX_BYTES};
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, SpacePermissions,
 };
@@ -41,6 +44,9 @@ pub struct RequestScope {
     pub org_id: [u8; 16],
     pub user_id: [u8; 16],
     pub namespace: String,
+    /// Optional structured selector retained only for this key's exact
+    /// bound `(namespace, space_id)`.
+    pub space_name: Option<String>,
     pub permissions: u32,
     /// Allowlist of namespaces this connection principal may act *for*
     /// under the `ACT_AS` grant. A request's `act_as.namespace` is
@@ -56,12 +62,13 @@ pub struct RequestScope {
 impl RequestScope {
     /// Project a resolved row onto the connection scope.
     #[must_use]
-    pub fn from_resolved(resolved: ResolvedScope) -> Self {
+    pub fn from_resolved(resolved: ResolvedScope, space_name: Option<String>) -> Self {
         Self {
             space_id: SpaceId(uuid::Uuid::from_bytes(resolved.space_id)),
             org_id: resolved.org_id,
             user_id: resolved.user_id,
             namespace: resolved.namespace,
+            space_name,
             permissions: resolved.permissions,
             may_act: resolved.may_act,
             key_hash: resolved.key_hash,
@@ -101,6 +108,7 @@ impl RequestScope {
             self.permissions,
         )
         .with_session_id(connection_id)
+        .with_space_string(self.space_name.clone().unwrap_or_default())
     }
 
     /// Materialize the EFFECTIVE `brain_ops::RequestCaller` for an
@@ -141,16 +149,25 @@ impl RequestScope {
         act_as: &brain_protocol::ActAs,
         connection_id: [u8; 16],
     ) -> Result<brain_ops::RequestCaller, String> {
+        act_as_namespace_violation(&act_as.namespace).map_err(|error| error.to_string())?;
         // Ingress hashing: the wire carries a structured opaque space
         // string; the 16-byte storage id is a deterministic UUIDv5 of it,
         // with the namespace folded into the seed so equal strings under
         // different namespaces diverge at the id level. An empty selector
         // means "use the connection's key-bound space" (single-space keys,
         // zero ceremony) — there is no human string for that space.
-        let space_id = if act_as.space.is_empty() {
-            self.space_id
+        let (space_id, space_name) = if act_as.space.is_empty() {
+            let name = if act_as.namespace == self.namespace {
+                self.space_name.clone().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (self.space_id, name)
         } else {
-            SpaceId::derive_from_string(&act_as.namespace, &act_as.space)
+            (
+                SpaceId::derive_from_string(&act_as.namespace, &act_as.space),
+                act_as.space.clone(),
+            )
         };
         // Derived inside the effective `(namespace, space)`, so one tenant's
         // subject string can never name another tenant's subject.
@@ -174,7 +191,7 @@ impl RequestScope {
             bits::delegated_permissions(self.permissions, act_as.grant),
         )
         .with_session_id(connection_id)
-        .with_space_string(act_as.space.clone())
+        .with_space_string(space_name)
         .delegated(subject))
     }
 }
@@ -190,6 +207,28 @@ pub fn act_as_grant_violation(delegator_permissions: u32, grant: u32) -> Option<
         return Some("act_as: grant exceeds the connection principal's own permissions");
     }
     None
+}
+
+/// Validate a named space. An empty selector selects the key-bound space.
+pub fn act_as_space_violation(space: &str) -> Result<(), OpError> {
+    if space.is_empty() {
+        return Ok(());
+    }
+    check_byte_len("act_as.space", space.len(), SPACE_STRING_MAX_BYTES)?;
+    check_printable("act_as.space", space)
+}
+
+/// Validate the namespace selected by ACT_AS before it is routed or interned.
+pub fn act_as_namespace_violation(namespace: &str) -> Result<(), OpError> {
+    brain_core::validate_namespace_name(namespace).map_err(|error| OpError::InvalidField {
+        field: "act_as.namespace".to_owned(),
+        expected: Some(format!(
+            "a namespace name of at most {} bytes",
+            brain_core::NAMESPACE_NAME_MAX_LEN
+        )),
+        actual: None,
+        reason: error.to_string(),
+    })
 }
 
 /// Auth-time failure modes. Each maps to a specific wire error.
@@ -264,6 +303,32 @@ impl AuthStore {
         may_act: Vec<String>,
         now_unix_nanos: u64,
     ) -> Result<MintedKey, ApiKeyError> {
+        self.mint_with_space_name(
+            org_id,
+            user_id,
+            namespace,
+            space_id,
+            None,
+            permissions,
+            may_act,
+            now_unix_nanos,
+        )
+    }
+
+    /// Mint a key and retain `space_name` only when it derives the exact
+    /// bound namespace and space identity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_with_space_name(
+        &self,
+        org_id: [u8; 16],
+        user_id: [u8; 16],
+        namespace: String,
+        space_id: [u8; 16],
+        space_name: Option<String>,
+        permissions: u32,
+        may_act: Vec<String>,
+        now_unix_nanos: u64,
+    ) -> Result<MintedKey, ApiKeyError> {
         // 32 bytes of CSPRNG output. Concatenate two v7 UUIDs and run
         // them through BLAKE3 to bleach the embedded timestamp and
         // version bits out of the secret.
@@ -284,6 +349,11 @@ impl AuthStore {
             may_act,
             now_unix_nanos,
         )?;
+        let row = row.with_space_name(space_name);
+        if row.space_name().is_some() {
+            let mut table = wtxn.open_table(API_KEYS_TABLE)?;
+            table.insert(&row.key_hash, &row)?;
+        }
         wtxn.commit()?;
         Ok(MintedKey {
             secret_bytes: Zeroizing::new(secret.to_vec()),
@@ -416,7 +486,10 @@ pub fn derive_scope_from_handshake(
         "AUTH resolved scope from API key",
     );
     let _ = hash_secret(secret); // exercise the import in release builds
-    Ok(RequestScope::from_resolved(ResolvedScope::from_row(&row)))
+    Ok(RequestScope::from_resolved(
+        ResolvedScope::from_row(&row),
+        row.space_name().map(str::to_owned),
+    ))
 }
 
 /// Lowercase-hex of a 32-byte hash; used for log fields.
@@ -499,10 +572,67 @@ mod tests {
         let scope = derive_scope_from_handshake(&payload, &store).expect("accepts");
         assert_eq!(scope.namespace, "acme");
         assert_eq!(scope.space_id, SpaceId(uuid::Uuid::from_bytes(space(7))));
+        assert_eq!(scope.space_name, None);
+        assert_eq!(scope.to_caller([0u8; 16]).space_string, "");
         assert!(scope.permissions & bits::ENCODE != 0);
         assert!(scope.permissions & bits::ADMIN == 0);
         // The caller inherits the key's namespace; identity is the credential.
         assert_eq!(scope.to_caller([0u8; 16]).namespace, "acme");
+    }
+
+    #[test]
+    fn api_keys_keep_only_a_name_that_derives_the_bound_scope() {
+        let (_dir, store) = store();
+        let name = "acme:worker";
+        let bound_space: [u8; 16] = SpaceId::derive_from_string("acme", name).into();
+        let named = store
+            .mint_with_space_name(
+                space(2),
+                [0u8; 16],
+                "acme".into(),
+                bound_space,
+                Some(name.into()),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let named_scope =
+            derive_scope_from_handshake(&auth_token(named.secret_bytes.to_vec()), &store).unwrap();
+        assert_eq!(named_scope.space_name.as_deref(), Some(name));
+        assert_eq!(named_scope.to_caller([0u8; 16]).space_string, name);
+
+        let opaque = store
+            .mint(
+                space(2),
+                [0u8; 16],
+                "acme".into(),
+                space(8),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                2,
+            )
+            .unwrap();
+        let opaque_scope =
+            derive_scope_from_handshake(&auth_token(opaque.secret_bytes.to_vec()), &store).unwrap();
+        assert_eq!(opaque_scope.space_name, None);
+
+        let mismatched = store
+            .mint_with_space_name(
+                space(2),
+                [0u8; 16],
+                "acme".into(),
+                space(9),
+                Some(name.into()),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                3,
+            )
+            .unwrap();
+        let mismatched_scope =
+            derive_scope_from_handshake(&auth_token(mismatched.secret_bytes.to_vec()), &store)
+                .unwrap();
+        assert_eq!(mismatched_scope.space_name, None);
     }
 
     #[test]
@@ -666,6 +796,7 @@ mod tests {
             org_id: [0u8; 16],
             user_id: [0u8; 16],
             namespace: "svc".into(),
+            space_name: None,
             permissions,
             may_act: vec!["*".into()],
             key_hash: [0u8; 32],
@@ -679,6 +810,40 @@ mod tests {
             subject: String::new(),
             grant,
         }
+    }
+
+    #[test]
+    fn effective_caller_refuses_invalid_namespace_names() {
+        let svc = delegator(bits::ACT_AS | bits::STANDARD_SPACE);
+        let too_long = "a".repeat(65);
+        for namespace in ["", "Upper", "tenant/escape", "line\nbreak", &too_long] {
+            let mut selected = selector(bits::STANDARD_SPACE);
+            selected.namespace = namespace.to_owned();
+            let error = svc
+                .to_effective_caller(&selected, [0u8; 16])
+                .expect_err("invalid namespace must not be materialized");
+            assert!(error.contains("namespace"), "{namespace:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn auth_scope_act_as_carries_a_bound_name_only_for_the_same_effective_scope() {
+        let mut scope = delegator(bits::ACT_AS | bits::STANDARD_SPACE);
+        scope.space_name = Some("svc:worker".into());
+        let mut same = selector(bits::STANDARD_SPACE);
+        same.namespace = "svc".into();
+        same.space.clear();
+        let inherited = scope
+            .to_effective_caller(&same, [0u8; 16])
+            .expect("valid same-namespace selector");
+        assert_eq!(inherited.space_string, "svc:worker");
+
+        let mut other = same;
+        other.namespace = "other".into();
+        let delegated = scope
+            .to_effective_caller(&other, [0u8; 16])
+            .expect("valid other-namespace selector");
+        assert!(delegated.space_string.is_empty());
     }
 
     /// A selector naming an end user yields a caller whose rows belong to
@@ -927,15 +1092,18 @@ mod tests {
 
     #[test]
     fn permissions_project_onto_wire_shape() {
-        let scope = RequestScope::from_resolved(ResolvedScope {
-            key_hash: [0u8; 32],
-            org_id: [0u8; 16],
-            user_id: [0u8; 16],
-            namespace: "n".into(),
-            space_id: space(1),
-            permissions: bits::ENCODE | bits::RECALL,
-            may_act: Vec::new(),
-        });
+        let scope = RequestScope::from_resolved(
+            ResolvedScope {
+                key_hash: [0u8; 32],
+                org_id: [0u8; 16],
+                user_id: [0u8; 16],
+                namespace: "n".into(),
+                space_id: space(1),
+                permissions: bits::ENCODE | bits::RECALL,
+                may_act: Vec::new(),
+            },
+            None,
+        );
         let p = scope.to_space_permissions();
         assert!(p.can_encode);
         assert!(p.can_recall);
@@ -945,15 +1113,18 @@ mod tests {
         assert!(!p.can_admin);
         assert!(!p.can_resolve);
 
-        let resolver = RequestScope::from_resolved(ResolvedScope {
-            key_hash: [0u8; 32],
-            org_id: [0u8; 16],
-            user_id: [0u8; 16],
-            namespace: "n".into(),
-            space_id: space(1),
-            permissions: bits::RECALL | bits::RESOLVE,
-            may_act: Vec::new(),
-        });
+        let resolver = RequestScope::from_resolved(
+            ResolvedScope {
+                key_hash: [0u8; 32],
+                org_id: [0u8; 16],
+                user_id: [0u8; 16],
+                namespace: "n".into(),
+                space_id: space(1),
+                permissions: bits::RECALL | bits::RESOLVE,
+                may_act: Vec::new(),
+            },
+            None,
+        );
         assert!(
             resolver.to_space_permissions().can_resolve,
             "AUTH_OK must report RESOLVE, or a client cannot tell it may move a claim's currency"

@@ -530,7 +530,7 @@ mod tests {
             let space = SpaceId::from([number; 16]);
             let request = RequestId::from([4; 16]);
             let memory = self.memory();
-            let mut control = MetadataDb::open(self.paths.metadata_db()).unwrap();
+            let control = MetadataDb::open(self.paths.metadata_db()).unwrap();
             let mut generation = if self.paths.spaces_keystore().is_file() {
                 self.custody.open_generation_custody_existing(&self.paths)
             } else {
@@ -539,7 +539,7 @@ mod tests {
             .unwrap();
             let (keystore, ring) = generation.parts_mut();
             let mut publication = SpacePublicationContinuation::new(
-                &mut control,
+                &control,
                 &self.catalog,
                 self.namespace,
                 keystore,

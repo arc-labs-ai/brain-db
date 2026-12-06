@@ -387,7 +387,7 @@ impl Fixture {
             .unwrap();
         drop(stage.sync_and_pin().unwrap());
         SpacePublicationContinuation::new(
-            &mut self.control,
+            &self.control,
             &self.catalog,
             LOCAL,
             &mut self.custody,

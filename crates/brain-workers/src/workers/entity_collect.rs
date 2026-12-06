@@ -101,7 +101,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use brain_core::{EntityId, MemoryId};
 use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::entity_mention::{
+    citation_key_of_by_memory, citations_for_mention_bounds, mentions_of_entity_bounds,
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
+    ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
     RELATIONS_BY_SUBJECT_TABLE,
 };
 use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -424,9 +426,18 @@ fn grace_candidates(
     let by_memory = rtxn
         .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)
         .map_err(|e| WorkerError::Ops(format!("open entity_mentions_by_memory: {e}")))?;
-    let mentions = rtxn
+    let citations = rtxn
+        .open_table(ENTITY_MENTION_CITATIONS_TABLE)
+        .map_err(|e| WorkerError::Ops(format!("open entity_mention_citations: {e}")))?;
+    let spellings = rtxn
         .open_table(ENTITY_MENTIONS_TABLE)
         .map_err(|e| WorkerError::Ops(format!("open entity_mentions: {e}")))?;
+    let by_session = rtxn
+        .open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)
+        .map_err(|e| WorkerError::Ops(format!("open entity_mention_citations_by_session: {e}")))?;
+    let by_subject = rtxn
+        .open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)
+        .map_err(|e| WorkerError::Ops(format!("open entity_mentions_by_subject: {e}")))?;
 
     // Keyed on (namespace, space, memory) so one memory's mentions fold
     // into one candidate however many entities it named.
@@ -436,13 +447,42 @@ fn grace_candidates(
         .map_err(|e| WorkerError::Ops(format!("iter entity_mentions_by_memory: {e}")))?
     {
         let (k, _) = entry.map_err(|e| WorkerError::Ops(format!("mention index row: {e}")))?;
-        let (namespace_id, space_id_bytes, memory_bytes, entity_bytes, at, subject_bytes) =
-            k.value();
+        let key = k.value();
+        let (namespace_id, space_id_bytes, memory_bytes, entity_bytes, _, _) = key;
         let group = (namespace_id, space_id_bytes, memory_bytes);
-        let archived = mentions
-            .get(&(entity_bytes, at, subject_bytes, memory_bytes))
-            .map_err(|e| WorkerError::Ops(format!("mention get: {e}")))?
-            .is_some_and(|g| g.value().is_archived());
+        let citation_key = citation_key_of_by_memory(key);
+        let citation = citations
+            .get(&citation_key)
+            .map_err(|e| WorkerError::Ops(format!("citation get: {e}")))?
+            .map(|g| g.value())
+            .ok_or_else(|| WorkerError::Ops("missing citation for memory index".into()))?;
+        let scope = RowScope::from_bytes(namespace_id, space_id_bytes);
+        let spelling = spellings
+            .get(&citation.stable_key())
+            .map_err(|e| WorkerError::Ops(format!("stable spelling get: {e}")))?
+            .map(|g| g.value())
+            .ok_or_else(|| WorkerError::Ops("missing stable spelling for citation".into()))?;
+        if citation.key() != citation_key
+            || citation.by_memory_key() != key
+            || citation.scope() != scope
+            || citation.memory_id() != MemoryId::from_be_bytes(memory_bytes)
+            || spelling.scope() != scope
+            || spelling.key() != citation.stable_key()
+            || by_session
+                .get(&citation.by_session_key())
+                .map_err(|e| WorkerError::Ops(format!("citation session index get: {e}")))?
+                .is_none()
+        {
+            return Err(WorkerError::Ops("citation index invariant failed".into()));
+        }
+        if by_subject
+            .get(&spelling.by_subject_key())
+            .map_err(|e| WorkerError::Ops(format!("stable subject index get: {e}")))?
+            .is_none()
+        {
+            return Err(WorkerError::Ops("missing stable subject index".into()));
+        }
+        let archived = citation.is_archived();
         // The cap bounds returned candidates, not scanned mention rows.
         // FORGET archives all mentions of a memory together; completeness
         // of the entity list requires this uniform archival, since live
@@ -493,15 +533,15 @@ fn grace_has_closed(
     }
 }
 
-/// How an entity row that survived a collection test is named.
+/// Citation-backed residency of an entity row after a collection test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Residency {
-    /// At least one mention is live.
+    /// At least one citation is live.
     Live,
-    /// Mentions remain and every one of them is archived — a restorable
+    /// Citations remain and every one of them is archived — a restorable
     /// name, so the row is correctly still named.
     ArchivedOnly,
-    /// No mention row remains at all.
+    /// No citation remains.
     None,
 }
 
@@ -509,25 +549,82 @@ enum Residency {
 ///
 /// Read inside the collection transaction so the answer is the one the
 /// collection test saw, not a later state.
-fn residency_of(wtxn: &redb::WriteTransaction, entity: EntityId) -> Result<Residency, WorkerError> {
-    let table = wtxn
+fn residency_of(
+    wtxn: &redb::WriteTransaction,
+    scope: RowScope,
+    entity: EntityId,
+) -> Result<Residency, WorkerError> {
+    let spellings = wtxn
         .open_table(ENTITY_MENTIONS_TABLE)
         .map_err(|e| WorkerError::Ops(format!("open entity_mentions: {e}")))?;
-    let id = entity.to_bytes();
-    let lo = (id, 0u64, [0u8; 16], [0u8; 16]);
-    let hi = (id, u64::MAX, [0xFFu8; 16], [0xFFu8; 16]);
-    let mut any = false;
-    for entry in table
+    let citations = wtxn
+        .open_table(ENTITY_MENTION_CITATIONS_TABLE)
+        .map_err(|e| WorkerError::Ops(format!("open entity_mention_citations: {e}")))?;
+    let by_session = wtxn
+        .open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)
+        .map_err(|e| WorkerError::Ops(format!("open entity_mention_citations_by_session: {e}")))?;
+    let by_memory = wtxn
+        .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)
+        .map_err(|e| WorkerError::Ops(format!("open entity_mentions_by_memory: {e}")))?;
+    let by_subject = wtxn
+        .open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)
+        .map_err(|e| WorkerError::Ops(format!("open entity_mentions_by_subject: {e}")))?;
+    let (lo, hi) = mentions_of_entity_bounds(scope, entity);
+    let mut any_citation = false;
+    for entry in spellings
         .range(lo..=hi)
         .map_err(|e| WorkerError::Ops(format!("range entity_mentions: {e}")))?
     {
-        let (_, v) = entry.map_err(|e| WorkerError::Ops(format!("mention row: {e}")))?;
-        any = true;
-        if !v.value().is_archived() {
-            return Ok(Residency::Live);
+        let (stable_key, spelling) =
+            entry.map_err(|e| WorkerError::Ops(format!("stable spelling row: {e}")))?;
+        let spelling = spelling.value();
+        if spelling.scope() != scope
+            || spelling.key() != stable_key.value()
+            || by_subject
+                .get(&spelling.by_subject_key())
+                .map_err(|e| WorkerError::Ops(format!("stable subject index get: {e}")))?
+                .is_none()
+        {
+            return Err(WorkerError::Ops(
+                "stable spelling scope/key mismatch".into(),
+            ));
+        }
+        let (c_lo, c_hi) = citations_for_mention_bounds(spelling.key());
+        let mut spelling_has_citation = false;
+        for cite_entry in citations
+            .range(c_lo..=c_hi)
+            .map_err(|e| WorkerError::Ops(format!("range entity citations: {e}")))?
+        {
+            let (key, row) =
+                cite_entry.map_err(|e| WorkerError::Ops(format!("entity citation row: {e}")))?;
+            let citation = row.value();
+            if citation.key() != key.value()
+                || citation.scope() != scope
+                || citation.stable_key() != spelling.key()
+                || by_memory
+                    .get(&citation.by_memory_key())
+                    .map_err(|e| WorkerError::Ops(format!("citation memory index get: {e}")))?
+                    .is_none()
+                || by_session
+                    .get(&citation.by_session_key())
+                    .map_err(|e| WorkerError::Ops(format!("citation session index get: {e}")))?
+                    .is_none()
+            {
+                return Err(WorkerError::Ops(
+                    "entity citation index invariant failed".into(),
+                ));
+            }
+            spelling_has_citation = true;
+            any_citation = true;
+            if !citation.is_archived() {
+                return Ok(Residency::Live);
+            }
+        }
+        if !spelling_has_citation {
+            return Err(WorkerError::Ops("stable spelling has no citation".into()));
         }
     }
-    Ok(if any {
+    Ok(if any_citation {
         Residency::ArchivedOnly
     } else {
         Residency::None
@@ -582,7 +679,7 @@ pub fn forget_grace_expire_pass(
             if pass.collected.contains(entity) || pass.kept_unnamed.contains(entity) {
                 continue;
             }
-            match residency_of(&wtxn, *entity)? {
+            match residency_of(&wtxn, candidate.scope, *entity)? {
                 Residency::ArchivedOnly => report.kept_named_archived += 1,
                 Residency::Live => report.kept_named_live += 1,
                 // Named by nothing yet neither collected nor kept: the

@@ -1539,13 +1539,13 @@ impl MetadataDb {
                 t.insert(&key, &mem).map_err(transient)?;
                 if was_active {
                     crate::registry::tombstone_space_memory(
-                        &wtxn,
+                        wtxn,
                         mem.namespace_id,
                         mem.space_id_bytes,
                     )
                     .map_err(transient)?;
                     crate::registry::tombstone_session_memory(
-                        &wtxn,
+                        wtxn,
                         mem.namespace_id,
                         mem.space_id_bytes,
                         mem.session_id,
@@ -1613,7 +1613,7 @@ impl MetadataDb {
                     let mut t = wtxn.open_table(MEMORY_ARTIFACTS_TABLE).map_err(transient)?;
                     let _ = t.remove(&key).map_err(transient)?;
                 }
-                memory_vector_pointer_remove(&wtxn, p.memory_id).map_err(transient)?;
+                memory_vector_pointer_remove(wtxn, p.memory_id).map_err(transient)?;
             }
         }
 

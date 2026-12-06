@@ -28,9 +28,11 @@ use brain_metadata::DeclScope;
 use brain_metadata::schema::apply::{declared_object_entity_type, object_type_constraint_byte};
 use brain_metadata::schema::predicate::predicate_lookup_by_qname;
 use brain_metadata::schema::store::{
-    active_source_covers, declaring_scope, schema_active, schema_get, schema_list_resolved,
+    active_source_covers, declaring_scope, effective_schema, schema_active, schema_get,
+    schema_list, EffectiveSchemaError,
 };
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
+use brain_metadata::tables::scope::SPACE_BASE;
 use brain_protocol::envelope::response::EventType;
 use brain_protocol::schema::render::render_schema_verified;
 use brain_protocol::schema::{parse_schema, validate_located_with, validate_namespace, ParseError};
@@ -273,6 +275,10 @@ pub async fn handle_schema_upload(
 // SCHEMA_GET
 // ---------------------------------------------------------------------------
 
+/// Version 0 returns the effective document, merging the base with the space's
+/// overlay. The overlay wins on the same kind and name. The reported version
+/// is the space's active version, or the base's when the space declares nothing.
+/// An explicit version returns that stored version from the declaring scope.
 pub async fn handle_schema_get(
     req: SchemaGetRequest,
     ctx: &OpsContext,
@@ -307,36 +313,40 @@ pub async fn handle_schema_get(
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
-    // The caller reads the schema it is operating under: its own space's
-    // document when that space declares one, otherwise the namespace's.
-    // Resolve the scope once and read both the version and the row from it,
-    // or an explicit version would be looked up in a scope that never
-    // declared it.
     let caller_space: [u8; 16] = ctx.executor.caller_space.into();
-    let read_space = declaring_scope(&rtxn, DeclScope::space(&req.namespace, caller_space))
-        .map_err(schema_scope::map_schema_store_error)?
-        .unwrap_or(caller_space);
-
-    let resolved_version = if req.version == 0 {
-        schema_active(&rtxn, DeclScope::space(&req.namespace, read_space))
-            .map_err(schema_scope::map_schema_store_error)?
+    let scope = DeclScope::space(&req.namespace, caller_space);
+    if req.version == 0 {
+        let effective = effective_schema(&rtxn, scope)
+            .map_err(map_effective_schema_error)?
             .ok_or_else(|| OpError::NotFound {
                 what: "schema",
                 detail: format!("no active schema for namespace {:?}", req.namespace),
-            })?
-    } else {
-        req.version
-    };
+            })?;
+        let row = effective.reported_row();
+        let schema_document = render_schema_verified(effective.schema())
+            .or_else(|| row.source_text.clone())
+            .unwrap_or_default();
+        return Ok(SchemaGetResponse {
+            namespace: req.namespace,
+            schema_version: row.version,
+            schema_document,
+            uploaded_at_unix_nanos: row.uploaded_at_unix_nanos,
+            validator_version: row.validator_version,
+        });
+    }
 
+    let read_space = declaring_scope(&rtxn, scope)
+        .map_err(schema_scope::map_schema_store_error)?
+        .unwrap_or(caller_space);
     let row = schema_get(
         &rtxn,
         DeclScope::space(&req.namespace, read_space),
-        resolved_version,
+        req.version,
     )
     .map_err(schema_scope::map_schema_store_error)?
     .ok_or_else(|| OpError::NotFound {
         what: "schema",
-        detail: format!("namespace={:?} version={resolved_version}", req.namespace),
+        detail: format!("namespace={:?} version={}", req.namespace, req.version),
     })?;
 
     // `source_text` is the single document uploaded for this version. Since
@@ -361,10 +371,21 @@ pub async fn handle_schema_get(
     })
 }
 
+fn map_effective_schema_error(err: EffectiveSchemaError) -> OpError {
+    match err {
+        EffectiveSchemaError::Store(err) => schema_scope::map_schema_store_error(err),
+        EffectiveSchemaError::Decode { .. } | EffectiveSchemaError::ForeignNamespace { .. } => {
+            OpError::Internal(err.to_string())
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SCHEMA_LIST
 // ---------------------------------------------------------------------------
 
+/// Lists the space's history followed by the base's, newest first within
+/// each scope. A base caller sees only the base history.
 pub async fn handle_schema_list(
     req: SchemaListRequest,
     ctx: &OpsContext,
@@ -385,6 +406,8 @@ pub async fn handle_schema_list(
         },
         ..req
     };
+    let scope = DeclScope::space(&req.namespace, ctx.executor.caller_space.into());
+    let resume_after = decode_schema_cursor(scope, &req.cursor)?;
     if !caller_may_read_namespace(&caller_name, &req.namespace) {
         return Ok(SchemaListResponseFrame {
             namespace: req.namespace,
@@ -394,43 +417,134 @@ pub async fn handle_schema_list(
             is_final: true,
         });
     }
-    let rows = {
+    let (space_rows, base_rows) = {
         let rtxn = ctx
             .executor
             .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let caller_space: [u8; 16] = ctx.executor.caller_space.into();
-        schema_list_resolved(&rtxn, DeclScope::space(&req.namespace, caller_space))
-            .map_err(schema_scope::map_schema_store_error)?
+        let space_rows = if scope.space_id() == SPACE_BASE {
+            Vec::new()
+        } else {
+            schema_list(&rtxn, scope).map_err(schema_scope::map_schema_store_error)?
+        };
+        let base_rows = schema_list(&rtxn, DeclScope::base(&req.namespace))
+            .map_err(schema_scope::map_schema_store_error)?;
+        (space_rows, base_rows)
     };
-    let items: Vec<SchemaListItemWire> = if req.limit == 0 {
-        rows.iter()
-            .map(|r| SchemaListItemWire {
-                schema_version: r.version,
-                uploaded_at_unix_nanos: r.uploaded_at_unix_nanos,
-                validator_version: r.validator_version,
-                has_source_text: r.source_text.is_some(),
-            })
-            .collect()
+    let total = (space_rows.len() + base_rows.len()) as u32;
+    let (space_start, base_start) = match resume_after {
+        Some((SchemaCursorSegment::Base, version)) => (
+            space_rows.len(),
+            base_rows.partition_point(|row| row.version >= version),
+        ),
+        Some((SchemaCursorSegment::Overlay, version)) => {
+            (space_rows.partition_point(|row| row.version >= version), 0)
+        }
+        None => (0, 0),
+    };
+    let space_remaining = &space_rows[space_start..];
+    let base_remaining = &base_rows[base_start..];
+    let remaining_len = space_remaining.len() + base_remaining.len();
+    let page_len = if req.limit == 0 {
+        remaining_len
     } else {
-        rows.iter()
-            .take(req.limit as usize)
-            .map(|r| SchemaListItemWire {
-                schema_version: r.version,
-                uploaded_at_unix_nanos: r.uploaded_at_unix_nanos,
-                validator_version: r.validator_version,
-                has_source_text: r.source_text.is_some(),
-            })
-            .collect()
+        remaining_len.min(req.limit as usize)
     };
-    let total = items.len() as u32;
+    let is_final = page_len == remaining_len;
+    let next_cursor = if is_final {
+        Vec::new()
+    } else if page_len <= space_remaining.len() {
+        encode_schema_cursor(
+            scope,
+            SchemaCursorSegment::Overlay,
+            space_remaining[page_len - 1].version,
+        )
+    } else {
+        let row = &base_remaining[page_len - space_remaining.len() - 1];
+        encode_schema_cursor(scope, SchemaCursorSegment::Base, row.version)
+    };
+    let items = space_remaining
+        .iter()
+        .chain(base_remaining)
+        .take(page_len)
+        .map(|row| SchemaListItemWire {
+            schema_version: row.version,
+            uploaded_at_unix_nanos: row.uploaded_at_unix_nanos,
+            validator_version: row.validator_version,
+            has_source_text: row.source_text.is_some(),
+        })
+        .collect();
     Ok(SchemaListResponseFrame {
         namespace: req.namespace,
         items,
         total,
-        next_cursor: Vec::new(),
-        is_final: true,
+        next_cursor,
+        is_final,
+    })
+}
+
+const SCHEMA_CURSOR_TAG: u8 = 2;
+const SCHEMA_CURSOR_HEADER_LEN: usize = 1 + 1 + 16 + 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchemaCursorSegment {
+    Overlay = 0,
+    Base = 1,
+}
+
+impl SchemaCursorSegment {
+    fn to_byte(self) -> u8 {
+        self as u8
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        const OVERLAY: u8 = SchemaCursorSegment::Overlay as u8;
+        const BASE: u8 = SchemaCursorSegment::Base as u8;
+        match byte {
+            OVERLAY => Some(Self::Overlay),
+            BASE => Some(Self::Base),
+            _ => None,
+        }
+    }
+}
+
+fn encode_schema_cursor(
+    scope: DeclScope<'_>,
+    segment: SchemaCursorSegment,
+    version: u32,
+) -> Vec<u8> {
+    let namespace = scope.namespace().as_bytes();
+    let mut cursor = Vec::with_capacity(SCHEMA_CURSOR_HEADER_LEN + namespace.len());
+    cursor.push(SCHEMA_CURSOR_TAG);
+    cursor.push(segment.to_byte());
+    cursor.extend_from_slice(&scope.space_id());
+    cursor.extend_from_slice(&version.to_le_bytes());
+    cursor.extend_from_slice(namespace);
+    cursor
+}
+
+fn decode_schema_cursor(
+    scope: DeclScope<'_>,
+    cursor: &[u8],
+) -> Result<Option<(SchemaCursorSegment, u32)>, OpError> {
+    if cursor.is_empty() {
+        return Ok(None);
+    }
+    let resume_after = match cursor.split_first_chunk::<SCHEMA_CURSOR_HEADER_LEN>() {
+        Some(([SCHEMA_CURSOR_TAG, segment, space @ .., a, b, c, d], namespace))
+            if *space == scope.space_id() && namespace == scope.namespace().as_bytes() =>
+        {
+            SchemaCursorSegment::from_byte(*segment)
+                .map(|segment| (segment, u32::from_le_bytes([*a, *b, *c, *d])))
+        }
+        _ => None,
+    };
+    resume_after.map(Some).ok_or_else(|| OpError::InvalidField {
+        field: "cursor".into(),
+        expected: None,
+        actual: None,
+        reason: "malformed cursor or cursor for another schema scope".into(),
     })
 }
 
@@ -1288,6 +1402,85 @@ mod tests {
             .await
             .expect("own-namespace list");
             assert!(listed.total >= 1, "own namespace lists its schema versions");
+        }
+
+        fn schema_page_request(cursor: Vec<u8>) -> SchemaListRequest {
+            SchemaListRequest {
+                namespace: String::new(),
+                limit: 2,
+                cursor,
+                act_as: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn schema_list_pages_newest_first_with_scope_total() {
+            let (_dir, ctx, metadata) = build_ctx_for("acme");
+            for _ in 0..5 {
+                seed_schema(&metadata, ACME_V1);
+            }
+            let mut cursor = Vec::new();
+            for (expected, is_final) in
+                [(&[5, 4][..], false), (&[3, 2][..], false), (&[1][..], true)]
+            {
+                let page = handle_schema_list(schema_page_request(cursor), &ctx)
+                    .await
+                    .unwrap();
+                let versions: Vec<_> = page.items.iter().map(|item| item.schema_version).collect();
+                assert_eq!(versions.as_slice(), expected);
+                assert_eq!(page.total, 5);
+                assert_eq!(page.is_final, is_final);
+                assert_eq!(page.next_cursor.is_empty(), is_final);
+                cursor = page.next_cursor;
+            }
+        }
+
+        #[tokio::test]
+        async fn schema_list_refuses_malformed_and_foreign_cursors() {
+            let (_dir, ctx, _metadata) = build_ctx_for("acme");
+            let caller_space: [u8; 16] = ctx.executor.caller_space.into();
+            let mut foreign_space = caller_space;
+            foreign_space[0] ^= 1;
+            let mut unknown_segment = encode_schema_cursor(
+                DeclScope::space("acme", caller_space),
+                SchemaCursorSegment::Base,
+                1,
+            );
+            unknown_segment[1] = u8::MAX;
+            for cursor in [
+                vec![SCHEMA_CURSOR_TAG],
+                unknown_segment,
+                encode_schema_cursor(
+                    DeclScope::space("other", caller_space),
+                    SchemaCursorSegment::Base,
+                    1,
+                ),
+                encode_schema_cursor(
+                    DeclScope::space("acme", foreign_space),
+                    SchemaCursorSegment::Overlay,
+                    1,
+                ),
+            ] {
+                let result = handle_schema_list(schema_page_request(cursor), &ctx).await;
+                assert!(
+                    matches!(result, Err(OpError::InvalidField { field, .. }) if field == "cursor")
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn schema_list_cursor_at_last_version_returns_empty_final_page() {
+            let (_dir, ctx, metadata) = build_ctx_for("acme");
+            seed_schema(&metadata, ACME_V1);
+            let scope = DeclScope::space("acme", ctx.executor.caller_space.into());
+            let cursor = encode_schema_cursor(scope, SchemaCursorSegment::Base, 1);
+            let page = handle_schema_list(schema_page_request(cursor), &ctx)
+                .await
+                .unwrap();
+            assert!(page.items.is_empty());
+            assert_eq!(page.total, 1);
+            assert!(page.is_final);
+            assert!(page.next_cursor.is_empty());
         }
 
         #[tokio::test]

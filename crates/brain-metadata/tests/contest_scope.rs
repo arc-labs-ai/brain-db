@@ -34,14 +34,16 @@
 //! it staged cannot occur, so it was replaced by the two below.
 
 use brain_core::{
-    AuditId, Entity, EntityId, EntityType, EvidenceRef, ExtractorId, MemoryId, NamespaceId,
-    Polarity, PredicateId, SessionId, Statement, StatementId, StatementKind, StatementObject,
-    StatementValue, SubjectRef, TrustTier, WriterChannel,
+    AuditId, Currency, Entity, EntityId, EntityType, EvidenceRef, ExtractorId, MemoryId,
+    NamespaceId, Polarity, PredicateId, SessionId, Statement, StatementId, StatementKind,
+    StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_metadata::entity::ops::{entity_put_named, normalize_name};
 use brain_metadata::schema::predicate::predicate_intern;
-use brain_metadata::statement::resolve::{contest_audit_id, contest_claims, contest_record};
-use brain_metadata::statement::{statement_create, statements_contesting};
+use brain_metadata::statement::resolve::{
+    contest_audit_id, contest_claims, contest_record, contest_resolve,
+};
+use brain_metadata::statement::{statement_create, statement_get, statements_contesting};
 use brain_metadata::tables::contradiction::{
     contest_index_key, contradiction_outcome, ContradictionAudit,
     STATEMENT_CONTRADICTION_AUDIT_TABLE,
@@ -269,4 +271,63 @@ fn a_contest_in_another_space_is_not_this_cells_contest() {
     assert!(statements_contesting(&rtxn, space_b(), subject, predicate)
         .unwrap()
         .is_empty(),);
+}
+
+#[test]
+fn a_single_valued_cell_takes_new_claims_into_its_open_dispute_until_resolution() {
+    let (_dir, db) = open_db();
+    let scope = space_a();
+    let subject = make_subject(&db, scope, "ada");
+    let predicate = intern_single(&db, "role");
+    let (a, b) = contest_the_cell(&db, scope, subject, predicate, ("engineer", "designer"));
+    let opening = contest_row(&db, scope, subject, predicate).unwrap();
+    let c = claim(subject, predicate, "manager", 3);
+
+    let wtxn = db.write_txn().unwrap();
+    assert_eq!(
+        statement_create(&wtxn, scope, SessionId::DEFAULT, &c, T0 + 2).unwrap(),
+        c.id
+    );
+    wtxn.commit().unwrap();
+
+    let joined = contest_row(&db, scope, subject, predicate).unwrap();
+    assert_eq!(joined.audit_id_bytes, opening.audit_id_bytes);
+    assert_eq!(joined.outcome, contradiction_outcome::PENDING);
+    let rtxn = db.read_txn().unwrap();
+    let contested = statements_contesting(&rtxn, scope, subject, predicate).unwrap();
+    assert_eq!(
+        contested.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![a, b, c.id]
+    );
+    for row in contested {
+        assert_eq!(row.currency, Currency::Contested);
+        assert!(!row.is_current(T0 + 2));
+    }
+    drop(rtxn);
+
+    let wtxn = db.write_txn().unwrap();
+    contest_resolve(&wtxn, scope, subject, predicate, c.id, T0 + 3).unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    let survivor = statement_get(&rtxn, c.id).unwrap().unwrap();
+    assert!(survivor.is_current(T0 + 3));
+    drop(rtxn);
+
+    let mut next = claim(subject, predicate, "director", 3);
+    next.tier = TrustTier::Asserted;
+    let wtxn = db.write_txn().unwrap();
+    assert_eq!(
+        statement_create(&wtxn, scope, SessionId::DEFAULT, &next, T0 + 4).unwrap(),
+        next.id
+    );
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    let next_row = statement_get(&rtxn, next.id).unwrap().unwrap();
+    assert_eq!(next_row.currency, Currency::Current);
+    assert!(next_row.is_current(T0 + 4));
+    assert!(statements_contesting(&rtxn, scope, subject, predicate)
+        .unwrap()
+        .is_empty());
 }

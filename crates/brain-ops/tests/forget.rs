@@ -20,11 +20,13 @@ use brain_ops::test_support::{run_in_glommio, single_body};
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
-    EncodeRequest, ForgetMode, ForgetRequest, RequestBody, TxnBeginRequest, TxnCommitRequest,
+    EncodeRequest, ForgetMode, ForgetRequest, LinkRequest, MemoryInspectRequest, RequestBody,
+    TxnBeginRequest, TxnCommitRequest,
 };
 use brain_protocol::envelope::response::{
     EncodeResponse, ForgetResponse, ResponseBody, TxnCommitResponse,
 };
+use brain_protocol::shared::primitives::EdgeKindWire;
 
 // ---------------------------------------------------------------------------
 // Mock dispatcher.
@@ -74,16 +76,28 @@ fn build_fixture() -> Fixture {
 }
 
 fn build_fixture_with_index(shared: SharedHnsw, hnsw_writer: Writer) -> Fixture {
+    build_fixture_with_cascade(shared, hnsw_writer, None)
+}
+
+fn build_fixture_with_cascade(
+    shared: SharedHnsw,
+    hnsw_writer: Writer,
+    cascade: Option<flume::Sender<brain_ops::ForgetCascadeJob>>,
+) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
-    let executor = brain_ops::test_support::keyed_executor_for_tests(
-        Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
+    let stores = brain_ops::test_support::keyed_stores_for_tests(metadata, tempdir.path());
+    let mut writer = brain_ops::RealWriterHandle::new(stores.clone(), hnsw_writer);
+    if let Some(sender) = cascade {
+        writer.set_forget_cascade_sender(sender);
+    }
+    let executor = brain_ops::test_support::executor_sharing_stores(
+        Arc::new(MockDispatcher),
         shared,
-        hnsw_writer,
-        metadata.clone(),
-        tempdir.path(),
+        stores,
+        Arc::new(writer),
     );
 
     Fixture {
@@ -214,6 +228,285 @@ fn forget_already_tombstoned_returns_flag() {
         );
         assert!(second.was_already_forgotten);
         assert_eq!(second.memory_id, memory_id);
+        assert!(has_stored_text(&fix, memory_id));
+    })
+}
+
+fn has_stored_text(fix: &Fixture, memory_id: u128) -> bool {
+    let id = brain_core::MemoryId::from(memory_id);
+    let store = brain_ops::test_support::store_of_memory(&fix.ctx, id);
+    let rtxn = store.read_txn().unwrap();
+    let texts = rtxn
+        .open_table(brain_metadata::tables::text::TEXTS_TABLE)
+        .unwrap();
+    let payload = texts.get(id.to_be_bytes()).unwrap();
+    payload.is_some()
+}
+
+async fn assert_hard_forgotten(fix: &Fixture, memory_id: u128) {
+    let row = memory_row(fix, memory_id);
+    assert!(!row.is_active());
+    assert_ne!(
+        row.flags & brain_metadata::tables::memory::flags::HARD_FORGOTTEN,
+        0
+    );
+    assert!(!has_stored_text(fix, memory_id));
+    let err = dispatch(
+        RequestBody::MemoryInspect(MemoryInspectRequest {
+            memory_id,
+            act_as: None,
+        }),
+        brain_ops::RequestCaller::for_tests(),
+        &fix.ctx,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, OpError::NotFound { what: "memory", .. }),
+        "{err:?}"
+    );
+
+    let tombstoned_at = row.tombstoned_at_unix_nanos.unwrap();
+    let outcome = brain_ops::handle_admin_restore(
+        &fix.ctx,
+        brain_core::MemoryId::from(memory_id),
+        brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE,
+        1,
+        tombstoned_at,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, brain_ops::AdminRestoreOutcome::HardForgotten);
+}
+
+#[test]
+fn hard_forget_after_soft_erases_text_and_refuses_restore() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let memory_id = encode(&fix, [90; 16], "erase after soft forget").await;
+        dispatch_forget(fix.ctx.clone(), memory_id, [91; 16]).await;
+        assert!(has_stored_text(&fix, memory_id));
+
+        let mut request = forget_req(memory_id, [92; 16]);
+        request.mode = ForgetMode::Hard;
+        let response = brain_ops::forget::handle_forget(request, &fix.ctx)
+            .await
+            .unwrap();
+        assert!(!response.was_already_forgotten);
+        assert_hard_forgotten(&fix, memory_id).await;
+    })
+}
+
+#[test]
+fn hard_forget_after_hard_is_noop() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let memory_id = encode(&fix, [93; 16], "forget twice").await;
+        let mut request = forget_req(memory_id, [94; 16]);
+        request.mode = ForgetMode::Hard;
+        let first = brain_ops::forget::handle_forget(request.clone(), &fix.ctx)
+            .await
+            .unwrap();
+        assert!(!first.was_already_forgotten);
+        let first_row = memory_row(&fix, memory_id);
+
+        request.request_id = [95; 16];
+        let second = brain_ops::forget::handle_forget(request, &fix.ctx)
+            .await
+            .unwrap();
+        assert!(second.was_already_forgotten);
+        assert_eq!(
+            memory_row(&fix, memory_id).tombstoned_at_unix_nanos,
+            first_row.tombstoned_at_unix_nanos
+        );
+    })
+}
+
+#[test]
+fn txn_hard_forget_after_soft_erases_text_at_commit() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let memory_id = encode(&fix, [96; 16], "erase at commit").await;
+        dispatch_forget(fix.ctx.clone(), memory_id, [97; 16]).await;
+        let txn_id = [98; 16];
+        let caller = brain_ops::RequestCaller::for_tests().with_session_id([99; 16]);
+        let begin = dispatch(
+            RequestBody::TxnBegin(TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 60,
+                act_as: None,
+            }),
+            caller.clone(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(single_body(begin), ResponseBody::TxnBegin(_)));
+
+        let mut request = forget_req(memory_id, [100; 16]);
+        request.txn_id = Some(txn_id);
+        let soft = dispatch(
+            RequestBody::Forget(request.clone()),
+            caller.clone(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        assert!(unwrap_forget_resp(soft).was_already_forgotten);
+
+        request.request_id = [101; 16];
+        request.mode = ForgetMode::Hard;
+        let hard = dispatch(
+            RequestBody::Forget(request.clone()),
+            caller.clone(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!unwrap_forget_resp(hard).was_already_forgotten);
+        assert!(has_stored_text(&fix, memory_id));
+
+        request.request_id = [102; 16];
+        let repeat = dispatch(RequestBody::Forget(request), caller.clone(), &fix.ctx)
+            .await
+            .unwrap();
+        assert!(unwrap_forget_resp(repeat).was_already_forgotten);
+
+        let commit = dispatch(
+            RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+            caller,
+            &fix.ctx,
+        )
+        .await
+        .unwrap();
+        let ResponseBody::TxnCommit(commit) = single_body(commit) else {
+            panic!("expected TxnCommit response");
+        };
+        assert_eq!(commit.operations_applied, 1);
+        assert_hard_forgotten(&fix, memory_id).await;
+    })
+}
+
+#[test]
+fn forget_counts_live_edges_and_hides_them_when_cascade_is_full() {
+    run_in_glommio(|| async {
+        for transactional in [false, true] {
+            let (sender, receiver) = flume::bounded(0);
+            let (index, writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+            let fix = build_fixture_with_cascade(index, writer, Some(sender));
+            let caller = brain_ops::RequestCaller::for_tests().with_session_id([110; 16]);
+            let memory = encode(&fix, [111; 16], "memory to forget").await;
+            let peer = encode(&fix, [112; 16], "memory to inspect").await;
+
+            for (request_id, source, target, kind) in [
+                ([113; 16], memory, peer, EdgeKindWire::Caused),
+                ([114; 16], peer, memory, EdgeKindWire::References),
+                ([115; 16], peer, memory, EdgeKindWire::Supports),
+            ] {
+                let reply = dispatch(
+                    RequestBody::Link(LinkRequest {
+                        source,
+                        target,
+                        kind,
+                        weight: 0.5,
+                        request_id,
+                        txn_id: None,
+                        act_as: None,
+                    }),
+                    caller.clone(),
+                    &fix.ctx,
+                )
+                .await
+                .unwrap();
+                assert!(matches!(single_body(reply), ResponseBody::Link(_)));
+            }
+
+            let inspect = || {
+                dispatch(
+                    RequestBody::MemoryInspect(MemoryInspectRequest {
+                        memory_id: peer,
+                        act_as: None,
+                    }),
+                    caller.clone(),
+                    &fix.ctx,
+                )
+            };
+            let ResponseBody::MemoryInspect(before) = single_body(inspect().await.unwrap()) else {
+                panic!("expected MemoryInspect");
+            };
+            assert_eq!(before.edges.len(), 3);
+
+            let txn_id = [116; 16];
+            let mut request = forget_req(memory, [117; 16]);
+            if transactional {
+                let begin = dispatch(
+                    RequestBody::TxnBegin(TxnBeginRequest {
+                        txn_id,
+                        timeout_seconds: 60,
+                        act_as: None,
+                    }),
+                    caller.clone(),
+                    &fix.ctx,
+                )
+                .await
+                .unwrap();
+                assert!(matches!(single_body(begin), ResponseBody::TxnBegin(_)));
+                request.txn_id = Some(txn_id);
+            }
+
+            let forget = |request| async {
+                unwrap_forget_resp(
+                    dispatch(RequestBody::Forget(request), caller.clone(), &fix.ctx)
+                        .await
+                        .unwrap(),
+                )
+            };
+            let first = forget(request.clone()).await;
+            assert!(!first.was_already_forgotten);
+            assert_eq!(first.edges_removed, 3);
+            let retry = forget(request).await;
+            if transactional {
+                // A transactional retry replays the stored first reply; a direct retry
+                // answers from the writer's ack, which carries no edge count.
+                assert_eq!(retry.edges_removed, first.edges_removed);
+            } else {
+                assert_eq!(retry.edges_removed, 0);
+            }
+
+            if transactional {
+                assert!(memory_row(&fix, memory).is_active());
+                let commit = dispatch(
+                    RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+                    caller.clone(),
+                    &fix.ctx,
+                )
+                .await
+                .unwrap();
+                assert!(matches!(single_body(commit), ResponseBody::TxnCommit(_)));
+            }
+            let ResponseBody::MemoryInspect(after) = single_body(inspect().await.unwrap()) else {
+                panic!("expected MemoryInspect");
+            };
+            assert!(after.edges.is_empty());
+            assert_eq!(after.edge_total_count, Some(0));
+            assert!(!after.edges_truncated);
+
+            let repeat = forget(forget_req(memory, [118; 16])).await;
+            assert!(repeat.was_already_forgotten);
+            assert_eq!(repeat.edges_removed, 0);
+            assert!(receiver.is_empty());
+
+            let store = fix.ctx.executor.tenant_store().unwrap();
+            let rtxn = store.read_txn().unwrap();
+            let memory = brain_core::MemoryId::from(memory);
+            let outgoing =
+                brain_metadata::tables::edge::list_memory_edges_from(&rtxn, memory, None, 1)
+                    .unwrap();
+            let incoming =
+                brain_metadata::tables::edge::list_memory_edges_to(&rtxn, memory, None, 1).unwrap();
+            assert_eq!(outgoing.total, 1);
+            assert_eq!(incoming.total, 2);
+        }
     })
 }
 

@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+// These fixtures retain concrete create errors to assert exact refusal variants.
+#![allow(clippy::result_large_err)]
 
 use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -283,7 +285,7 @@ impl Fixture {
         )
         .unwrap();
         let mut coordinator = SpacePublicationContinuation::new(
-            &mut self.control,
+            &self.control,
             &self.catalog,
             NamespaceId::from(LOCAL_NAMESPACE),
             &mut custody,
@@ -1590,7 +1592,7 @@ fn create_queue_validates_current_payload_and_namespace_before_admission() {
         request_id: [77; 16],
         act_as: None,
     };
-    let limit = brain_protocol::MAX_PAYLOAD_BYTES as usize;
+    let limit = brain_protocol::MAX_PAYLOAD_BYTES;
     assert!(SpaceCreateJob::new(
         "fixture".into(),
         SpaceId::from([2; 16]),
@@ -1760,9 +1762,8 @@ fn create_queue_checks_absolute_deadline_at_actual_start_including_equality() {
     }
     assert!(matches!(
         futures_lite::future::block_on(future.result()),
-        Err(SpaceCreateResultError::Create(
-            SpaceCreateError::UnknownNamespace
-        ))
+        Err(SpaceCreateResultError::Create(error))
+            if matches!(*error, SpaceCreateError::UnknownNamespace)
     ));
 }
 
@@ -1925,11 +1926,12 @@ fn create_queue_preserves_real_conflict_and_expires_before_storage_mutation() {
     drop(operation);
     assert!(matches!(
         futures_lite::future::block_on(conflict.result()),
-        Err(SpaceCreateResultError::Create(
-            SpaceCreateError::Publication(brain_metadata::SpacePublicationError::Placement(
-                brain_metadata::PlacementError::RequestConflict
+        Err(SpaceCreateResultError::Create(error))
+            if matches!(*error, SpaceCreateError::Publication(
+                brain_metadata::SpacePublicationError::Placement(
+                    brain_metadata::PlacementError::RequestConflict
+                )
             ))
-        ))
     ));
     assert!(matches!(
         futures_lite::future::block_on(expired.result()),
@@ -2154,7 +2156,6 @@ fn native_create_owner_bounds_cache_from_actual_open_config_and_keeps_published_
             ))
         ))
     ));
-    drop(owner);
     assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
     let published = active_paths(&fixture, 2);
     let generation = published.identity();
@@ -2479,7 +2480,7 @@ fn native_create_owner_pin_and_clean_open_failures_release_only_failed_open_cred
 
 #[test]
 fn publication_disposition_requires_full_exact_current_active_receipt_intent() {
-    let mut fixture = Fixture::new();
+    let fixture = Fixture::new();
     let mut custody = GenerationKeystore::create(
         &fixture.root.path().join("fixture-custody"),
         Arc::clone(&fixture.replica),
@@ -2492,7 +2493,7 @@ fn publication_disposition_requires_full_exact_current_active_receipt_intent() {
         .unwrap();
     let receipt = {
         let mut publication = SpacePublicationContinuation::new(
-            &mut fixture.control,
+            &fixture.control,
             &fixture.catalog,
             NamespaceId::from(LOCAL_NAMESPACE),
             &mut custody,
@@ -2538,7 +2539,7 @@ fn publication_disposition_requires_full_exact_current_active_receipt_intent() {
     txn.commit().unwrap();
     let before = fs::read(fixture.control.path()).unwrap();
     let publication = SpacePublicationContinuation::new(
-        &mut fixture.control,
+        &fixture.control,
         &fixture.catalog,
         NamespaceId::from(LOCAL_NAMESPACE),
         &mut custody,

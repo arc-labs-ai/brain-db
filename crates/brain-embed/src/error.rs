@@ -88,3 +88,95 @@ pub enum EmbedError {
     #[error("shared embedding batch failed: {0}")]
     BatchFailed(String),
 }
+
+impl EmbedError {
+    /// Whether this failure warrants isolating inputs and retiring an input
+    /// that fails on its own.
+    #[must_use]
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            Self::ProviderError { status, .. } => {
+                (400..500).contains(status) && !matches!(status, 408 | 429)
+            }
+            Self::NumericFailure(_)
+            | Self::OutputDimMismatch { .. }
+            | Self::ProviderDecode { .. } => true,
+            Self::ProviderTimeout { .. }
+            | Self::ProviderTransport { .. }
+            | Self::ProviderRateLimit { .. }
+            | Self::ProviderAuth { .. }
+            | Self::ProviderRowCountMismatch { .. }
+            | Self::ProviderRuntimeUnavailable { .. }
+            | Self::BatchFailed(_) => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_permanent_embedding_failures() {
+        let provider = "test";
+        for (status, permanent) in [
+            (400, true),
+            (413, true),
+            (408, false),
+            (429, false),
+            (500, false),
+        ] {
+            let error = EmbedError::ProviderError {
+                provider,
+                status,
+                message: String::new(),
+            };
+            assert_eq!(error.is_permanent(), permanent, "{error}");
+        }
+        for (error, permanent) in [
+            (EmbedError::NumericFailure(String::new()), true),
+            (
+                EmbedError::OutputDimMismatch {
+                    expected: 2,
+                    got: 3,
+                },
+                true,
+            ),
+            (
+                EmbedError::ProviderDecode {
+                    provider,
+                    detail: String::new(),
+                },
+                true,
+            ),
+            (EmbedError::ProviderTimeout { provider }, false),
+            (
+                EmbedError::ProviderTransport {
+                    provider,
+                    detail: String::new(),
+                },
+                false,
+            ),
+            (
+                EmbedError::ProviderRateLimit {
+                    provider,
+                    retry_after_ms: 0,
+                },
+                false,
+            ),
+            (EmbedError::ProviderAuth { provider }, false),
+            (
+                EmbedError::ProviderRowCountMismatch {
+                    provider,
+                    expected: 2,
+                    got: 3,
+                },
+                false,
+            ),
+            (EmbedError::ProviderRuntimeUnavailable { provider }, false),
+            (EmbedError::BatchFailed(String::new()), false),
+        ] {
+            assert_eq!(error.is_permanent(), permanent, "{error}");
+        }
+    }
+}

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use brain_core::RelationType;
 use brain_core::{Cardinality, EdgeKindRef, EntityTypeId, NodeRef, RelationTypeId};
+use brain_protocol::schema::validator::validate_relation_type_name;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::edge::EDGES_TABLE;
@@ -66,7 +67,9 @@ pub enum RelationTypeOpError {
     Table(#[from] redb::TableError),
 
     #[error("invalid relation-type identifier: {reason}")]
-    InvalidIdentifier { reason: &'static str },
+    InvalidIdentifier {
+        reason: std::borrow::Cow<'static, str>,
+    },
 
     #[error(
         "relation type {qname:?} already exists with id {existing_id:?} but constraints differ"
@@ -81,64 +84,16 @@ pub enum RelationTypeOpError {
 // Identifier validation.
 // ---------------------------------------------------------------------------
 
-pub const NAMESPACE_MAX_LEN: usize = 32;
-pub const NAME_MAX_LEN: usize = 64;
-
 fn validate_namespace(s: &str) -> Result<(), RelationTypeOpError> {
-    validate_identifier(s, NAMESPACE_MAX_LEN, "namespace")
+    brain_core::validate_namespace_name(s).map_err(|err| RelationTypeOpError::InvalidIdentifier {
+        reason: err.to_string().into(),
+    })
 }
 
 fn validate_name(s: &str) -> Result<(), RelationTypeOpError> {
-    validate_identifier(s, NAME_MAX_LEN, "name")
-}
-
-fn validate_identifier(
-    s: &str,
-    max: usize,
-    label: &'static str,
-) -> Result<(), RelationTypeOpError> {
-    if s.is_empty() {
-        return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace must not be empty",
-                _ => "name must not be empty",
-            },
-        });
-    }
-    // Bounded by Unicode code points, not bytes, so a multibyte name
-    // (作用于, wirkt_gegen) isn't clipped far below the stated char limit —
-    // matching the predicate-name validator. 64 code points is ≤ 256 bytes,
-    // so it stays within the wire identifier bound.
-    if s.chars().count() > max {
-        return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace exceeds 32 chars",
-                _ => "name exceeds 64 chars",
-            },
-        });
-    }
-    let mut chars = s.chars();
-    let first = chars.next().expect("non-empty checked above");
-    if !first.is_ascii_lowercase() {
-        return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace must start with [a-z]",
-                _ => "name must start with [a-z]",
-            },
-        });
-    }
-    for c in std::iter::once(first).chain(chars) {
-        let ok = c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
-        if !ok {
-            return Err(RelationTypeOpError::InvalidIdentifier {
-                reason: match label {
-                    "namespace" => "namespace must match [a-z][a-z0-9_]*",
-                    _ => "name must match [a-z][a-z0-9_]*",
-                },
-            });
-        }
-    }
-    Ok(())
+    validate_relation_type_name(s).map_err(|err| RelationTypeOpError::InvalidIdentifier {
+        reason: format!("name {err}").into(),
+    })
 }
 
 #[must_use]
@@ -299,45 +254,18 @@ pub fn relation_types_active_for_schema_wtxn(
     scope: DeclScope<'_>,
     version: u32,
 ) -> Result<HashSet<RelationTypeId>, RelationTypeOpError> {
-    let (namespace, space) = (scope.namespace(), scope.space_id());
-    validate_namespace(namespace)?;
-    let resolved = {
-        let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-        let mut out: HashMap<String, u32> = HashMap::new();
-        for sp in [SPACE_BASE, space] {
-            for entry in idx.range((sp, "")..)? {
-                let (k, v) = entry?;
-                let (ksp, qname) = k.value();
-                if ksp != sp {
-                    break;
-                }
-                out.insert(qname.to_string(), v.value());
-            }
-        }
-        out
-    };
-    let t = wtxn.open_table(RELATION_TYPES_TABLE)?;
-    let mut out = HashSet::new();
-    for id in resolved.into_values() {
-        let Some(row) = t.get(&id)?.map(|g| g.value()) else {
-            continue;
-        };
-        if row.namespace != namespace {
-            continue;
-        }
-        if let RelationTypeOrigin::SchemaDeclared { version: v_decl } = row.origin() {
-            if v_decl == version {
-                out.insert(RelationTypeId::from(row.relation_type_id));
-            }
-        }
-    }
-    Ok(out)
+    validate_namespace(scope.namespace())?;
+    active_relation_type_ids(
+        &wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?,
+        &wtxn.open_table(RELATION_TYPES_TABLE)?,
+        scope,
+        version,
+    )
 }
 
-/// The relation-type ids `space` resolves that version `version` declares.
-///
-/// Membership is judged over what the scope RESOLVES, for the reason given
-/// on [`crate::schema::predicate::predicates_active_for_schema`].
+/// The schema-declared relation types resolved by the scope.
+/// Local declarations are active through the requested version. A space
+/// inherits its base declarations independently of the space's version.
 ///
 /// # Errors
 /// `InvalidIdentifier` for a malformed namespace, and redb storage failures.
@@ -346,46 +274,49 @@ pub fn relation_types_active_for_schema(
     scope: DeclScope<'_>,
     version: u32,
 ) -> Result<HashSet<RelationTypeId>, RelationTypeOpError> {
+    validate_namespace(scope.namespace())?;
+    active_relation_type_ids(
+        &rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?,
+        &rtxn.open_table(RELATION_TYPES_TABLE)?,
+        scope,
+        version,
+    )
+}
+
+fn active_relation_type_ids(
+    index: &impl ReadableTable<([u8; 16], &'static str), u32>,
+    rows: &impl ReadableTable<u32, RelationTypeDefinition>,
+    scope: DeclScope<'_>,
+    version: u32,
+) -> Result<HashSet<RelationTypeId>, RelationTypeOpError> {
     let (namespace, space) = (scope.namespace(), scope.space_id());
-    validate_namespace(namespace)?;
-    let resolved = resolved_relation_type_ids(rtxn, space)?;
-    let t = rtxn.open_table(RELATION_TYPES_TABLE)?;
-    let mut out = HashSet::new();
-    for id in resolved.into_values() {
-        let Some(row) = t.get(&id)?.map(|g| g.value()) else {
+    let mut resolved = HashMap::new();
+    for sp in [SPACE_BASE, space] {
+        for entry in index.range((sp, "")..)? {
+            let (k, v) = entry?;
+            let (ksp, qname) = k.value();
+            if ksp != sp {
+                break;
+            }
+            resolved.insert(qname.to_string(), (v.value(), sp));
+        }
+    }
+
+    let mut active = HashSet::new();
+    for (id, declaring_space) in resolved.into_values() {
+        let Some(row) = rows.get(&id)?.map(|g| g.value()) else {
             continue;
         };
         if row.namespace != namespace {
             continue;
         }
         if let RelationTypeOrigin::SchemaDeclared { version: v_decl } = row.origin() {
-            if v_decl == version {
-                out.insert(RelationTypeId::from(row.relation_type_id));
+            if declaring_space != space || v_decl <= version {
+                active.insert(RelationTypeId::from(row.relation_type_id));
             }
         }
     }
-    Ok(out)
-}
-
-/// Every qname `space` resolves, mapped to the id it resolves to. The
-/// namespace base fills first and the space overlay replaces it.
-fn resolved_relation_type_ids(
-    rtxn: &ReadTransaction,
-    space: [u8; 16],
-) -> Result<HashMap<String, u32>, RelationTypeOpError> {
-    let idx = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-    let mut out: HashMap<String, u32> = HashMap::new();
-    for sp in [SPACE_BASE, space] {
-        for entry in idx.range((sp, "")..)? {
-            let (k, v) = entry?;
-            let (ksp, qname) = k.value();
-            if ksp != sp {
-                break;
-            }
-            out.insert(qname.to_string(), v.value());
-        }
-    }
-    Ok(out)
+    Ok(active)
 }
 
 /// List relation types. `None` → all; `Some(ns)` → filtered.
@@ -958,6 +889,56 @@ mod tests {
         let got = scope_get_exact_wtxn(&wtxn, qname(ns, name).as_str(), space).unwrap();
         wtxn.commit().unwrap();
         got
+    }
+
+    #[test]
+    fn intern_obeys_namespace_name_rule() {
+        let (_dir, db) = open_db();
+        let wtxn = db.begin_write().unwrap();
+        let err = relation_type_intern(
+            &wtxn,
+            DeclScope::base("Acme"),
+            "related_to",
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RelationTypeOpError::InvalidIdentifier { .. }));
+        let id = relation_type_intern(
+            &wtxn,
+            DeclScope::base("acme-co"),
+            "related_to",
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            0,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        assert_eq!(id.raw(), 1);
+
+        let rtxn = db.begin_read().unwrap();
+        let invalid_scope = DeclScope::base("Acme");
+        assert!(scope_get_rtxn(
+            &rtxn,
+            &qname("Acme", "related_to"),
+            invalid_scope.space_id()
+        )
+        .unwrap()
+        .is_none());
+        assert!(
+            relation_type_lookup_by_qname(&rtxn, DeclScope::base("acme-co"), "related_to")
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Without this preservation probe, replacing an unchanged relation type
@@ -1642,6 +1623,98 @@ mod tests {
         matches!(err, RelationTypeOpError::AlreadyExists { .. })
             .then_some(())
             .expect("expected AlreadyExists");
+    }
+
+    #[test]
+    fn relation_types_remain_active_after_later_declarations() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        let first = rt_at(&db, SPACE_BASE, "acme", "first");
+        let wtxn = db.begin_write().unwrap();
+        let declare = |name, version| {
+            relation_type_intern(
+                &wtxn,
+                scope,
+                name,
+                None,
+                None,
+                Cardinality::ManyToMany,
+                false,
+                version,
+                "",
+                RT_NOW,
+            )
+            .unwrap()
+        };
+        let second = declare("second", 2);
+        let third = declare("third", 3);
+        assert_eq!(
+            relation_types_active_for_schema_wtxn(&wtxn, scope, 2).unwrap(),
+            HashSet::from([first, second]),
+        );
+        wtxn.commit().unwrap();
+        let overlay = rt_at(&db, SP_A, "acme", "overlay");
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(
+            relation_types_active_for_schema(&rtxn, scope, 2).unwrap(),
+            HashSet::from([first, second]),
+        );
+        let overlay_scope = DeclScope::space("acme", SP_A);
+        let inherited = HashSet::from([first, second, third, overlay]);
+        assert_eq!(
+            relation_types_active_for_schema(&rtxn, overlay_scope, 1).unwrap(),
+            inherited,
+        );
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            relation_types_active_for_schema_wtxn(&wtxn, overlay_scope, 1).unwrap(),
+            inherited,
+        );
+    }
+
+    #[test]
+    fn single_drop_removes_relation_type_from_active_schema() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        let id = rt_at(&db, SPACE_BASE, "acme", "retired");
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            relation_type_drop_one(&wtxn, scope, "retired").unwrap(),
+            Some(id)
+        );
+
+        assert!(relation_types_active_for_schema_wtxn(&wtxn, scope, 2)
+            .unwrap()
+            .is_empty());
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert!(relation_types_active_for_schema(&rtxn, scope, 2)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn replace_removes_relation_type_from_active_schema() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        rt_at(&db, SPACE_BASE, "acme", "retired");
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            relation_type_drop_schema_declared(&wtxn, scope, &[]).unwrap(),
+            1
+        );
+
+        assert!(relation_types_active_for_schema_wtxn(&wtxn, scope, 2)
+            .unwrap()
+            .is_empty());
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert!(relation_types_active_for_schema(&rtxn, scope, 2)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
