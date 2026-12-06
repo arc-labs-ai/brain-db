@@ -160,14 +160,12 @@ pub enum StorageFault {
 }
 
 impl StorageFault {
-    /// Whether retrying the failed work can ever produce a different outcome.
-    ///
-    /// Callers that permanently abandon work — rather than re-queueing it —
-    /// gate on this. Only `Transient` is retryable, which makes every
-    /// unclassified failure retryable by construction.
+    /// Whether the fault warrants permanently abandoning the failed work.
+    /// Transient faults and faults that require reopening the store leave the
+    /// work eligible for retry.
     #[must_use]
     pub fn is_deterministic(self) -> bool {
-        !matches!(self, Self::Transient)
+        !matches!(self, Self::Transient | Self::ReopenRequired(_))
     }
 }
 
@@ -552,7 +550,7 @@ mod tests {
                     panic!("expected Storage, got {error:?}");
                 };
                 assert_eq!(fault, StorageFault::ReopenRequired(cause));
-                assert!(fault.is_deterministic());
+                assert!(!fault.is_deterministic());
                 assert!(detail.starts_with("metadata operation: "), "{detail}");
             }
         }

@@ -16140,6 +16140,8 @@ mod registry_refresh_tests {
 
     #[test]
     fn apply_failure_determinism_reads_the_storage_fault() {
+        use brain_metadata::db::MetadataReopenCause;
+
         for fault in [
             super::StorageFault::Corrupted,
             super::StorageFault::ValueTooLarge,
@@ -16152,15 +16154,43 @@ mod registry_refresh_tests {
                 }
             ));
         }
-        assert!(!super::apply_failure_is_deterministic(
-            &super::ApplyError::Storage {
-                fault: super::StorageFault::Transient,
-                detail: "write: Io(...)".into(),
-            }
-        ));
+        for fault in [
+            super::StorageFault::Transient,
+            super::StorageFault::ReopenRequired(MetadataReopenCause::PreviousIo),
+            super::StorageFault::ReopenRequired(MetadataReopenCause::DatabaseClosed),
+        ] {
+            assert!(!super::apply_failure_is_deterministic(
+                &super::ApplyError::Storage {
+                    fault,
+                    detail: "commit: ...".into(),
+                }
+            ));
+        }
         assert!(!super::apply_failure_is_deterministic(
             &super::ApplyError::Edge("edge failure".into())
         ));
+    }
+
+    #[test]
+    fn reopen_required_apply_failure_retries_instead_of_abandoning() {
+        use brain_metadata::db::MetadataReopenCause;
+
+        let id = test_memory_id(1);
+        for cause in [
+            MetadataReopenCause::PreviousIo,
+            MetadataReopenCause::DatabaseClosed,
+        ] {
+            let mut state = std::collections::HashMap::new();
+            let error = super::ApplyError::Storage {
+                fault: super::StorageFault::ReopenRequired(cause),
+                detail: "commit: metadata store must be reopened".into(),
+            };
+            let deterministic = super::apply_failure_is_deterministic(&error);
+            assert!(matches!(
+                super::note_apply_failure(&mut state, id, 0, deterministic, 2),
+                super::ApplyRetryVerdict::Retry { attempts: 1, .. }
+            ));
+        }
     }
 
     #[test]

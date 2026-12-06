@@ -224,12 +224,84 @@ pub enum CacheLookup {
 
 #[derive(Debug, thiserror::Error)]
 enum IdempotencyLookupError {
+    #[error("begin idempotency read transaction")]
+    ReadTxn(#[source] redb::Error),
     #[error("read idempotency table")]
     Redb(#[source] redb::Error),
     #[error("decode durable idempotency row")]
     Row(#[source] rkyv::rancor::Error),
     #[error("decode durable write acknowledgement")]
     Ack(#[source] ack_codec::CodecError),
+}
+
+/// Operator fields safe to record for a typed writer failure.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WriterFaultDiagnostic {
+    cause_kind: &'static str,
+    os_errno: Option<i32>,
+    ack_offset: Option<usize>,
+}
+
+impl WriterFaultDiagnostic {
+    fn new(cause_kind: &'static str, os_errno: Option<i32>, ack_offset: Option<usize>) -> Self {
+        Self {
+            cause_kind,
+            os_errno,
+            ack_offset,
+        }
+    }
+
+    pub fn from_writer_error(error: &WriterError) -> Option<Self> {
+        match error {
+            WriterError::MetadataCommit(redb::CommitError::Storage(redb::StorageError::Io(io))) => {
+                Some(Self::new("redb_io", io.raw_os_error(), None))
+            }
+            WriterError::MetadataCommit(_) => Some(Self::new("redb_other", None, None)),
+            WriterError::IdempotencyLookup(source) => source
+                .downcast_ref::<IdempotencyLookupError>()
+                .map(IdempotencyLookupError::diagnostic),
+            _ => None,
+        }
+    }
+
+    pub fn cause_kind(&self) -> &'static str {
+        self.cause_kind
+    }
+
+    pub fn os_errno(&self) -> Option<i32> {
+        self.os_errno
+    }
+
+    pub fn ack_offset(&self) -> Option<usize> {
+        self.ack_offset
+    }
+}
+
+impl IdempotencyLookupError {
+    fn diagnostic(&self) -> WriterFaultDiagnostic {
+        use redb::Error;
+
+        let (cause_kind, os_errno, ack_offset) = match self {
+            Self::ReadTxn(Error::Io(io)) => ("read_txn", io.raw_os_error(), None),
+            Self::ReadTxn(_) => ("read_txn", None, None),
+            Self::Redb(Error::Io(io)) => ("redb_io", io.raw_os_error(), None),
+            Self::Redb(
+                Error::TableDoesNotExist(_)
+                | Error::TableTypeMismatch(_)
+                | Error::TableIsMultimap(_)
+                | Error::TableIsNotMultimap(_)
+                | Error::TypeDefinitionChanged(_)
+                | Error::TableAlreadyOpen(..),
+            ) => ("table_open", None, None),
+            Self::Redb(_) => ("redb_other", None, None),
+            Self::Row(_) => ("archived_row_validation", None, None),
+            Self::Ack(ack_codec::CodecError::Underrun(offset)) => {
+                ("ack_decode", None, Some(*offset))
+            }
+            Self::Ack(_) => ("ack_decode", None, None),
+        };
+        WriterFaultDiagnostic::new(cause_kind, os_errno, ack_offset)
+    }
 }
 
 impl Default for WriteIdempotencyCache {
@@ -277,7 +349,17 @@ impl WriteIdempotencyCache {
         request_hash: Option<[u8; 32]>,
     ) -> CacheLookup {
         self.lookup_for_submit(metadata, id, request_hash)
-            .unwrap_or(CacheLookup::Miss)
+            .unwrap_or_else(|error| {
+                let diagnostic = error.diagnostic();
+                tracing::warn!(
+                    write_id = %id,
+                    cause_kind = diagnostic.cause_kind(),
+                    os_errno = diagnostic.os_errno(),
+                    ack_offset = diagnostic.ack_offset(),
+                    "idempotency preflight lookup failed; treating as miss"
+                );
+                CacheLookup::Miss
+            })
     }
 
     fn lookup_for_submit(
@@ -302,7 +384,7 @@ impl WriteIdempotencyCache {
         let (decoded, stored_hash, created_at) = {
             let rtxn = metadata
                 .read_txn()
-                .map_err(|error| IdempotencyLookupError::Redb(error.into()))?;
+                .map_err(|error| IdempotencyLookupError::ReadTxn(error.into()))?;
             let Some(entry) = read_entry(&rtxn, id.to_bytes()).map_err(|error| match error {
                 ReadEntryError::Redb(source) => IdempotencyLookupError::Redb(source),
                 ReadEntryError::Decode(source) => IdempotencyLookupError::Row(source),
@@ -571,7 +653,9 @@ impl RealWriterHandle {
             Ok(CacheLookup::Miss) => metrics.record_idempotency(IdempotencyOutcome::Miss),
             Err(error) => {
                 record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
-                if let IdempotencyLookupError::Redb(source) = &error {
+                if let IdempotencyLookupError::Redb(source)
+                | IdempotencyLookupError::ReadTxn(source) = &error
+                {
                     if let Some(error) = latch_reopen_required(&store, source.storage_fault()) {
                         return Err(error);
                     }
@@ -1641,6 +1725,114 @@ fn latch_reopen_required(
 mod tests {
     use super::*;
     use redb::ReadableTable;
+
+    #[test]
+    fn writer_fault_diagnostic_classifies_typed_sources() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        use tracing::field::Field;
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        let io = || std::io::Error::from_raw_os_error(5);
+        let commit =
+            WriterError::MetadataCommit(redb::CommitError::Storage(redb::StorageError::Io(io())));
+        assert_eq!(
+            WriterFaultDiagnostic::from_writer_error(&commit),
+            Some(WriterFaultDiagnostic::new("redb_io", Some(5), None))
+        );
+        let archive = rkyv::from_bytes::<IdempotencyEntry, rkyv::rancor::Error>(&[])
+            .err()
+            .expect("empty archive must fail validation");
+        for (source, expected) in [
+            (
+                IdempotencyLookupError::Redb(redb::Error::Io(io())),
+                WriterFaultDiagnostic::new("redb_io", Some(5), None),
+            ),
+            (
+                IdempotencyLookupError::Redb(redb::Error::DatabaseClosed),
+                WriterFaultDiagnostic::new("redb_other", None, None),
+            ),
+            (
+                IdempotencyLookupError::ReadTxn(redb::Error::Io(io())),
+                WriterFaultDiagnostic::new("read_txn", Some(5), None),
+            ),
+            (
+                IdempotencyLookupError::Redb(redb::Error::TableDoesNotExist("idempotency".into())),
+                WriterFaultDiagnostic::new("table_open", None, None),
+            ),
+            (
+                IdempotencyLookupError::Row(archive),
+                WriterFaultDiagnostic::new("archived_row_validation", None, None),
+            ),
+            (
+                IdempotencyLookupError::Ack(ack_codec::CodecError::Underrun(0)),
+                WriterFaultDiagnostic::new("ack_decode", None, Some(0)),
+            ),
+        ] {
+            let error = WriterError::IdempotencyLookup(Box::new(source));
+            assert_eq!(
+                WriterFaultDiagnostic::from_writer_error(&error),
+                Some(expected)
+            );
+        }
+
+        #[derive(Clone, Default)]
+        struct Warnings(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+        impl Subscriber for Warnings {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.is_event()
+                    && metadata.target() == module_path!().trim_end_matches("::tests")
+                    && *metadata.level() == Level::WARN
+            }
+
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = BTreeMap::new();
+                event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+                    fields.insert(field.name().to_owned(), format!("{value:?}"));
+                });
+                self.0.lock().unwrap().push(fields);
+            }
+
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let (_dir, writer) = build_writer();
+        let store = writer.store_for(brain_core::NamespaceId::SYSTEM).unwrap();
+        let id = WriteId::new();
+        let empty_ack =
+            IdempotencyEntry::new(response_kind::UNKNOWN, None, Vec::new(), [0; 32], 1, 0);
+        let wtxn = store.write_txn().unwrap();
+        wtxn.open_table(IDEMPOTENCY_TABLE)
+            .unwrap()
+            .insert(id.to_bytes(), &empty_ack)
+            .unwrap();
+        wtxn.commit().unwrap();
+
+        let warnings = Warnings::default();
+        tracing::subscriber::with_default(warnings.clone(), || {
+            let cache = WriteIdempotencyCache::with_clock(|| 1);
+            assert!(matches!(
+                cache.lookup_with_hash(&store, id, None),
+                CacheLookup::Miss
+            ));
+        });
+        let events = warnings.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["write_id"], id.to_string());
+        assert_eq!(events[0]["cause_kind"], "\"ack_decode\"");
+        assert_eq!(events[0]["ack_offset"], "0");
+        assert!(!events[0].contains_key("os_errno"));
+    }
 
     #[test]
     fn typed_refusals_keep_their_detail_and_ops_code() {

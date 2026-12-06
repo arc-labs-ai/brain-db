@@ -24,7 +24,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use brain_core::SpaceId;
 use brain_metadata::api_keys::bits;
 use brain_ops::error::OpError;
-use brain_planner::PlanError;
+use brain_ops::writer::submit::WriterFaultDiagnostic;
+use brain_planner::{ExecError, PlanError};
 use brain_protocol::connection::handshake::{
     AuthOkPayload, AuthPayload, HelloPayload, ServerCapabilities, WelcomePayload,
 };
@@ -1400,11 +1401,20 @@ fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Fra
     };
     let wire_code = ErrorCodeWire::from(code) as u16;
     if matches!(op_code, OpCode::InternalError | OpCode::PermanentFault) {
+        let diagnostic = match e {
+            OpError::ExecError(ExecError::WriterFailed(source)) => {
+                WriterFaultDiagnostic::from_writer_error(source)
+            }
+            _ => None,
+        };
         tracing::warn!(
             opcode = %format_args!("{:#06x}", opcode.as_u16()),
             stream_id,
             code = wire_code,
             error = %e,
+            cause_kind = diagnostic.as_ref().map(WriterFaultDiagnostic::cause_kind),
+            os_errno = diagnostic.as_ref().and_then(WriterFaultDiagnostic::os_errno),
+            ack_offset = diagnostic.as_ref().and_then(WriterFaultDiagnostic::ack_offset),
             "operation failed"
         );
     }
@@ -3430,24 +3440,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn op_faults_emit_one_warn_each_with_request_context() {
-        use std::io::{self, Write};
-        use std::sync::Mutex;
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
 
-        #[derive(Clone, Default)]
-        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-        impl Write for LogBuffer {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().write(bytes)
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
         }
 
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn op_faults_emit_one_warn_each_with_request_context() {
         let log = LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .json()
@@ -3489,6 +3496,56 @@ mod tests {
             assert_eq!(fields["code"], *expected as u16);
             assert_eq!(fields["error"], fault.to_string());
         }
+    }
+
+    #[test]
+    fn writer_fault_warn_keeps_cause_off_the_wire() {
+        let log = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .finish();
+        let fault = OpError::from(ExecError::WriterFailed(
+            brain_planner::WriterError::MetadataCommit(redb::CommitError::Storage(
+                redb::StorageError::Io(std::io::Error::from_raw_os_error(5)),
+            )),
+        ));
+        let frame = tracing::subscriber::with_default(subscriber, || {
+            error_frame_from_op_error(Opcode::TxnCommit, 7, &fault)
+        });
+
+        let message = "writer rejected: metadata transaction could not be committed";
+        let expected = build_response_frame(
+            7,
+            true,
+            ResponseBody::Error(ErrorResponse {
+                code: 0x0080,
+                category: ErrorCategoryWire::from(ErrorCode::Internal.category()) as u8,
+                message: message.into(),
+                details: None,
+                retry_after_ms: None,
+            }),
+        );
+        assert_eq!(frame.encode(), expected.encode());
+        let ResponseBody::Error(error) =
+            ResponseBody::decode(Opcode::Error, &frame.payload).unwrap()
+        else {
+            panic!("expected native error response");
+        };
+        assert_eq!(error.code, 0x0080);
+        assert_eq!(error.message, message);
+        assert!(error.details.is_none());
+
+        let event: serde_json::Value = serde_json::from_slice(&log.0.lock().unwrap()).unwrap();
+        assert_eq!(event["level"], "WARN");
+        assert_eq!(event["fields"]["message"], "operation failed");
+        assert_eq!(event["fields"]["cause_kind"], "redb_io");
+        assert_eq!(event["fields"]["os_errno"], 5);
+        assert!(event["fields"].get("ack_offset").is_none());
     }
 
     /// A corrupt row has no useful retry delay: the wire category must tell
