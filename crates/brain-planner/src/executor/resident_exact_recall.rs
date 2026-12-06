@@ -95,7 +95,6 @@ pub struct ExactRecallMetrics {
     limit: Option<OperatorMetrics>,
     hydration: Option<OperatorMetrics>,
     fusion_details: Vec<FusedItem>,
-    before_limit: Vec<RankedItemId>,
     dropped_by_limit: Vec<RankedItemId>,
 }
 
@@ -120,9 +119,6 @@ impl ExactRecallMetrics {
     }
     pub fn fusion_details(&self) -> &[FusedItem] {
         &self.fusion_details
-    }
-    pub fn before_limit(&self) -> &[RankedItemId] {
-        &self.before_limit
     }
     pub fn dropped_by_limit(&self) -> &[RankedItemId] {
         &self.dropped_by_limit
@@ -467,25 +463,29 @@ impl ResidentSpaceUse {
                             OperatorBudget::new(0, fused, 0, 0),
                             start.elapsed(),
                         )?);
-                        metrics.fusion_details = ranks.iter().take(TRACE_SAMPLE).cloned().collect();
                     }
 
                     let limit_start = metrics.is_some().then(Instant::now);
-                    let limit = pipeline.limit.get();
+                    let survivors = ranks.len().min(pipeline.limit.get());
                     if let Some(metrics) = &mut metrics {
-                        metrics.before_limit = ranks
-                            .iter()
-                            .take(TRACE_SAMPLE)
-                            .map(|item| item.id)
-                            .collect();
-                        metrics.dropped_by_limit = ranks
-                            .iter()
-                            .skip(limit)
-                            .take(TRACE_SAMPLE)
-                            .map(|item| item.id)
-                            .collect();
+                        let (kept, dropped) = ranks.split_at(survivors);
+                        let mut kept_ranks = Vec::with_capacity(kept.len());
+                        for batch in kept.chunks(CHECKPOINT_INTERVAL) {
+                            context.check()?;
+                            kept_ranks.extend_from_slice(batch);
+                        }
+                        metrics.dropped_by_limit = Vec::with_capacity(dropped.len());
+                        for batch in dropped.chunks(CHECKPOINT_INTERVAL) {
+                            context.check()?;
+                            metrics
+                                .dropped_by_limit
+                                .extend(batch.iter().map(|item| item.id));
+                        }
+                        context.check()?;
+                        metrics.fusion_details = std::mem::replace(&mut ranks, kept_ranks);
+                    } else {
+                        ranks.truncate(survivors);
                     }
-                    ranks.truncate(limit);
                     if let (Some(metrics), Some(start)) = (&mut metrics, limit_start) {
                         metrics.limit = Some(OperatorMetrics::new(
                             pipeline.limit_budget,

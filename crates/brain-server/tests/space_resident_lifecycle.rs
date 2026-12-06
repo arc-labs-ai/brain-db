@@ -1369,6 +1369,98 @@ fn assert_recall_refusal(
 }
 
 #[test]
+fn exact_recall_trace_detail_covers_all_fused_items() {
+    for unrelated_rows in [0, 128] {
+        assert_exact_recall_trace_detail(unrelated_rows);
+    }
+}
+
+fn assert_exact_recall_trace_detail(unrelated_rows: u64) {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let keys = recall_keys(None).unwrap();
+    let vector = recall_unit_vector();
+    let mut weak = [0.0; brain_core::VECTOR_DIM];
+    weak[1] = 1.0;
+    let rejected = recall_id(81);
+    seed_recall_documents(&fixture, &published, 3..=80, "orchard");
+    for (slot, text, embedding) in [
+        (1, "orchard", vector),
+        (2, "orchard", vector),
+        (81, "orchard", vector),
+        (82, "ocean", weak),
+    ] {
+        put_generation_content(
+            &fixture,
+            &published,
+            &keys,
+            recall_id(slot),
+            None,
+            Some(text),
+            Some(embedding),
+        );
+    }
+
+    seed_recall_documents(&fixture, &published, 83..=82 + unrelated_rows, "meadow");
+
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let query = RecallFixtureQuery {
+        vector: Some(([20; 16], &vector)),
+        limit: 4,
+        threshold: 0.9,
+        predicate: RowPredicateSummary::Filtered,
+        ..RecallFixtureQuery::lexical("orchard")
+    };
+    let plan = query.plan(identity);
+    let expected: Vec<_> = (1..=80)
+        .map(|slot| RankedItemId::Memory(recall_id(slot)))
+        .collect();
+    for capture_trace in [true, false] {
+        let (hits, metrics) = operation
+            .execute_exact_recall(
+                &plan,
+                QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+                query.inputs(),
+                |row| row.memory_id() != rejected,
+                recall_keys,
+                capture_trace,
+            )
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            hits.into_iter()
+                .map(|hit| hit.into_parts().2.id)
+                .collect::<Vec<_>>(),
+            expected[..query.limit],
+        );
+        assert_eq!(metrics.is_some(), capture_trace);
+        if let Some(metrics) = metrics {
+            let lexical = metrics.lexical().unwrap();
+            assert_eq!(lexical.predicate_rejections(), 1);
+            assert_eq!(lexical.candidates().len(), 64);
+            let semantic = metrics.semantic().unwrap();
+            assert_eq!(semantic.predicate_rejections(), 1);
+            assert_eq!(semantic.confidence_rejections(), 1);
+            assert_eq!(metrics.fusion().unwrap().counts().candidates(), 80);
+            assert_eq!(metrics.limit().unwrap().counts().candidates(), 4);
+            assert_eq!(metrics.dropped_by_limit(), &expected[query.limit..]);
+            assert_eq!(metrics.fusion_details().len(), expected.len());
+            for (index, (item, id)) in metrics.fusion_details().iter().zip(&expected).enumerate() {
+                assert_eq!(item.id, *id);
+                let rank = index as u32 + 1;
+                let mut contributions = vec![(Retriever::Lexical, rank, 1.0)];
+                if rank <= 2 {
+                    contributions.insert(0, (Retriever::Semantic, rank, 1.0));
+                }
+                assert_eq!(recall_contributions(item), contributions);
+            }
+        }
+    }
+}
+
+#[test]
 fn exact_recall_refuses_missing_key_and_foreign_edge_peer() {
     let fixture = Fixture::new();
     let published = fixture.publish(2);

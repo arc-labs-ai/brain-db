@@ -528,7 +528,6 @@ struct ResidentTraceStages<'a> {
     fusion: Option<OperatorMetrics>,
     limit: Option<OperatorMetrics>,
     fusion_details: &'a [FusedItem],
-    before_limit: &'a [RankedItemId],
     dropped_by_limit: &'a [RankedItemId],
     elapsed: Duration,
 }
@@ -541,7 +540,6 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
             fusion: metrics.fusion(),
             limit: metrics.limit(),
             fusion_details: metrics.fusion_details(),
-            before_limit: metrics.before_limit(),
             dropped_by_limit: metrics.dropped_by_limit(),
             elapsed: metrics.elapsed(),
         }
@@ -611,7 +609,6 @@ fn resident_recall_trace(
     let after_limit = stages
         .limit
         .map_or(0, |operator| operator.counts().candidates() as u32);
-    let rerank_order = memory_ids_wire(stages.before_limit);
     let fusion = (!stages.fusion_details.is_empty()).then(|| RecallTraceFusion {
         items: stages
             .fusion_details
@@ -674,8 +671,8 @@ fn resident_recall_trace(
             applied: false,
             candidates: 0,
             latency_ms: 0.0,
-            before_order: rerank_order.clone(),
-            after_order: rerank_order,
+            before_order: Vec::new(),
+            after_order: Vec::new(),
         }),
         total_latency_ms: stages.elapsed.as_secs_f64() * 1000.0 + embed_ms,
         fusion,
@@ -4046,54 +4043,79 @@ mod tests {
         use brain_planner::retrieval::fusion::RetrieverContribution;
 
         let space = brain_core::SpaceId(uuid::Uuid::from_u128(7));
-        let first = MemoryId::pack(1, 1, 1);
-        let second = MemoryId::pack(1, 2, 1);
-        let before_limit = [first, second].map(RankedItemId::Memory);
-        let ids = &before_limit[..1];
-        let dropped = &before_limit[1..];
+        let memory_ids: Vec<_> = (1..=80).map(|slot| MemoryId::pack(1, slot, 1)).collect();
+        let expected: Vec<_> = memory_ids.iter().map(|id| id.raw()).collect();
+        let fused_ids: Vec<_> = memory_ids.into_iter().map(RankedItemId::Memory).collect();
+        let ids = &fused_ids[..1];
+        let dropped = &fused_ids[1..];
         let answer = crate::resolution::resolve_passages(ids, Some(1), 0, &[]).unwrap();
         let measured = |rows, candidates, millis| {
             let counts = OperatorBudget::new(rows, candidates, 0, 0);
             OperatorMetrics::new(counts, counts, Duration::from_millis(millis)).unwrap()
         };
-        let candidates = before_limit.map(|id| brain_index::RankedItem {
-            id,
-            rank: 1,
-            score: 0.875,
-            snippet: None,
-        });
-        let fusion_details = before_limit.map(|id| FusedItem {
-            id,
-            fused_score: 0.125,
-            contributing: vec![RetrieverContribution {
-                retriever: Retriever::Semantic,
+        let candidates: Vec<_> = fused_ids
+            .iter()
+            .take(64)
+            .map(|&id| brain_index::RankedItem {
+                id,
                 rank: 1,
-                raw_score: 0.875,
-            }],
-            rerank_score: None,
-        });
+                score: 0.875,
+                snippet: None,
+            })
+            .collect();
+        let fusion_details: Vec<_> = fused_ids
+            .iter()
+            .map(|&id| FusedItem {
+                id,
+                fused_score: 0.125,
+                contributing: vec![RetrieverContribution {
+                    retriever: Retriever::Semantic,
+                    rank: 1,
+                    raw_score: 0.875,
+                }],
+                rerank_score: None,
+            })
+            .collect();
         let stages = ResidentTraceStages {
             lexical: None,
             semantic: Some(ResidentTraceLane {
-                operator: measured(6, 2, 4),
+                operator: measured(84, 80, 4),
                 candidates: &candidates,
-                predicate_evaluations: 5,
+                predicate_evaluations: 83,
                 predicate_rejections: 1,
                 confidence_rejections: 1,
-                frame_opens: 3,
-                rows_scored: 3,
+                frame_opens: 81,
+                rows_scored: 81,
                 dead_rows: 1,
             }),
-            fusion: Some(measured(0, 2, 1)),
+            fusion: Some(measured(0, 80, 1)),
             limit: Some(measured(0, 1, 0)),
             fusion_details: &fusion_details,
-            before_limit: &before_limit,
             dropped_by_limit: dropped,
             elapsed: Duration::from_millis(10),
         };
 
-        assert!(resident_recall_trace(None, space, 2.0, ids, &answer).is_none());
-        let trace = resident_recall_trace(Some(stages), space, 2.0, ids, &answer).unwrap();
+        use brain_protocol::ResponseBody;
+
+        let untraced = resident_recall_trace(None, space, 2.0, ids, &answer);
+        assert!(untraced.is_none());
+        let payload =
+            ResponseBody::Recall(recall_frame(Vec::new(), &answer, None, untraced)).encode();
+        let fields: ciborium::Value = ciborium::from_reader(payload.as_slice()).unwrap();
+        assert!(fields
+            .as_map()
+            .unwrap()
+            .iter()
+            .all(|(key, _)| key.as_text() != Some("trace")));
+
+        let trace = resident_recall_trace(Some(stages), space, 2.0, ids, &answer);
+        let payload = ResponseBody::Recall(recall_frame(Vec::new(), &answer, None, trace)).encode();
+        let ResponseBody::Recall(decoded) =
+            ResponseBody::decode(brain_protocol::Opcode::RecallResp, &payload).unwrap()
+        else {
+            panic!("expected a native RECALL response");
+        };
+        let trace = decoded.trace.unwrap();
         let [lexical, semantic] = trace.retrievers.as_slice() else {
             panic!("expected lexical and semantic retrievers");
         };
@@ -4102,10 +4124,10 @@ mod tests {
         assert_eq!(semantic.status, RecallTraceRetrieverStatus::Success);
         assert_eq!(
             semantic.status_detail,
-            "predicate_evaluations=5 predicate_rejections=1 confidence_rejections=1",
+            "predicate_evaluations=83 predicate_rejections=1 confidence_rejections=1",
         );
-        assert_eq!(semantic.candidate_count, 2);
-        assert_eq!(semantic.candidates[0].item_id, first.raw());
+        assert_eq!(semantic.candidate_count, 80);
+        assert_eq!(semantic.candidates[0].item_id, expected[0]);
         assert_eq!(semantic.candidates[0].score, 0.875);
         assert_eq!(semantic.latency_ms, 4.0);
         assert_eq!(
@@ -4115,39 +4137,145 @@ mod tests {
                 tip: None,
                 coverage: RecallTraceCoverage::Unknown,
                 strategy: RecallTraceReadStrategy::Rescore,
-                frames_opened: Some(3),
-                rows_scored: Some(3),
+                frames_opened: Some(81),
+                rows_scored: Some(81),
                 rows_dropped_dead: Some(1),
-                hits: 2,
+                hits: 80,
                 latency_micros: 4000,
             }],
         );
-        assert_eq!(trace.filter_chain.before, 2);
-        assert_eq!(trace.filter_chain.after_confidence, 2);
-        assert_eq!(trace.filter_chain.after_as_of, 2);
+        assert_eq!(trace.filter_chain.before, 80);
+        assert_eq!(trace.filter_chain.after_type, 80);
+        assert_eq!(trace.filter_chain.after_temporal, 80);
+        assert_eq!(trace.filter_chain.after_confidence, 80);
+        assert_eq!(trace.filter_chain.after_tombstone, 80);
+        assert_eq!(trace.filter_chain.after_supersession, 80);
+        assert!(trace.filter_chain.dropped_by_confidence.is_empty());
+        assert_eq!(trace.filter_chain.after_as_of, 80);
         assert_eq!(trace.filter_chain.after_limit, 1);
-        assert_eq!(trace.filter_chain.dropped_by_limit.len(), 1);
         assert_eq!(
-            trace.filter_chain.dropped_by_limit[0].kind,
-            RankedItemKindWire::Memory
+            trace.filter_chain.dropped_by_limit,
+            expected[1..]
+                .iter()
+                .map(|&id| RecallTraceDroppedId {
+                    kind: RankedItemKindWire::Memory,
+                    id,
+                })
+                .collect::<Vec<_>>(),
         );
-        assert_eq!(trace.filter_chain.dropped_by_limit[0].id, second.raw());
+        assert_resident_trace_fits_native_response(&trace);
         let rerank = trace.rerank.unwrap();
         assert!(!rerank.applied);
         assert_eq!(rerank.candidates, 0);
         assert_eq!(rerank.latency_ms, 0.0);
-        assert_eq!(rerank.before_order, vec![first.raw(), second.raw()]);
-        assert_eq!(rerank.after_order, rerank.before_order);
+        assert!(rerank.before_order.is_empty());
+        assert!(rerank.after_order.is_empty());
         let fusion = trace.fusion.unwrap();
-        assert_eq!(fusion.items.len(), 2);
-        assert_eq!(fusion.items[0].rrf_score, 0.125);
-        assert_eq!(
-            fusion.items[0].lane_scores,
-            vec![(retriever_to_wire_name(Retriever::Semantic), 0.875)],
-        );
+        assert_eq!(fusion.items.len(), expected.len());
+        for (item, id) in fusion.items.iter().zip(expected) {
+            assert_eq!(item.memory_id, id);
+            assert_eq!(item.rrf_score, 0.125);
+            assert_eq!(
+                item.lane_scores,
+                vec![(retriever_to_wire_name(Retriever::Semantic), 0.875)],
+            );
+        }
         assert_eq!(trace.embed.cue_latency_ms, 0.0);
         assert_eq!(trace.embed.query_latency_ms, 2.0);
         assert_eq!(trace.total_latency_ms, 12.0);
+    }
+
+    fn assert_resident_trace_fits_native_response(sample: &RecallTrace) {
+        use brain_protocol::envelope::response::EdgeView;
+        use brain_protocol::shared::primitives::EdgeKindWire;
+
+        // Resident ceilings from brain-planner/src/executor/resident_exact_recall.rs:19–23.
+        // The frame reserves space for all hydrated text and edges at MAX_RECALL_RESULTS.
+        const FUSED_CEILING: usize = 65_536 + 4096;
+        const TEXT_BUDGET: usize = 8 * 1024 * 1024;
+        const EDGE_BUDGET: usize = 4096;
+        const ENVELOPE_RESERVE: usize = 64 * 1024;
+        let hit_count = MAX_RECALL_RESULTS as usize;
+        let lanes = [
+            retriever_to_wire_name(Retriever::Semantic),
+            retriever_to_wire_name(Retriever::Lexical),
+        ];
+        let score = f32::from_bits(0x3f00_0001);
+        let mut trace = sample.clone();
+        trace.fusion = Some(RecallTraceFusion {
+            items: vec![
+                RecallTraceFusionItem {
+                    memory_id: u128::MAX,
+                    rrf_score: score,
+                    lane_scores: lanes.into_iter().map(|lane| (lane, score)).collect(),
+                };
+                FUSED_CEILING
+            ],
+        });
+        trace.filter_chain.dropped_by_limit = vec![
+            RecallTraceDroppedId {
+                kind: RankedItemKindWire::Memory,
+                id: u128::MAX
+            };
+            FUSED_CEILING
+        ];
+        for lane in &mut trace.retrievers {
+            lane.candidates = vec![
+                RecallTraceCandidate {
+                    item_id: u128::MAX,
+                    kind: brain_protocol::ops::memory::RecallCandidateKind::Memory,
+                    text: String::new(),
+                    score,
+                };
+                64
+            ];
+        }
+        trace.assembly.order_into_resolution = vec![u128::MAX; hit_count];
+
+        let memories = (0..hit_count)
+            .map(|index| MemoryResult {
+                text: "x"
+                    .repeat(TEXT_BUDGET / hit_count + usize::from(index < TEXT_BUDGET % hit_count)),
+                similarity_score: score,
+                confidence: score,
+                salience: score,
+                session_id: u64::MAX,
+                created_at_unix_nanos: u64::MAX,
+                last_accessed_at_unix_nanos: u64::MAX,
+                edges: Some(if index == 0 {
+                    vec![
+                        EdgeView {
+                            target: u128::MAX,
+                            kind: EdgeKindWire::References,
+                            weight: score
+                        };
+                        EDGE_BUDGET
+                    ]
+                } else {
+                    Vec::new()
+                }),
+                contributing_retrievers: lanes.to_vec(),
+                fused_score: score,
+                salience_initial: score,
+                access_count: u32::MAX,
+                lsn: u64::MAX,
+                flags: u32::MAX,
+                consolidated_at_unix_nanos: Some(u64::MAX),
+                occurred_at_unix_nanos: Some(u64::MAX),
+                edges_out_count: u32::MAX,
+                edges_in_count: u32::MAX,
+                ..mr_min(u128::MAX)
+            })
+            .collect();
+        let ids = [RankedItemId::Memory(MemoryId::pack(1, 1, 1))];
+        let answer = crate::resolution::resolve_passages(&ids, Some(1), 0, &[]).unwrap();
+        let response = recall_frame(memories, &answer, None, Some(Box::new(trace)));
+        let encoded = brain_protocol::ResponseBody::Recall(response).encode();
+        assert!(
+            encoded.len() + ENVELOPE_RESERVE <= brain_protocol::MAX_PAYLOAD_BYTES,
+            "resident RECALL ceiling encoded to {} bytes plus {ENVELOPE_RESERVE} bytes of reserve",
+            encoded.len(),
+        );
     }
 
     #[test]

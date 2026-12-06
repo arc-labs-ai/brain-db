@@ -101,6 +101,23 @@ the effective identity; the namespace-wide span is over the *effective* namespac
 additionally bounded to a per-shard top-K during fan-out so the merge cost stays
 proportional to one shard's work, not the whole corpus.
 
+### Exact-space resident RECALL trace
+
+The resident trace reports two populations. Retriever diagnostics count
+predicate evaluations and rejections before fusion, and the semantic lane
+also counts confidence rejections. Each lane reports its full candidate count
+and samples up to 64 candidates in lane rank order, with IDs and scores and
+empty text. Semantic space reads report the measured frame and row counts.
+
+The filter chain starts with the fused population. Exact-space execution
+applies no post-fusion predicates, so the six filter stages report the fused
+count and empty drop lists. Limit reports its measured survivor count and
+every dropped ID in fused order, tagged with its item kind. Fusion reports
+every fused ID in that same order with its RRF score and raw contributing
+lane scores. Both lists are bounded by the admitted candidate ceilings.
+Rerank is explicitly unapplied with zero candidates, zero latency and empty
+orders. With tracing disabled the response omits the trace.
+
 ### Exact-space resident RECALL deadline
 
 The resident RECALL execution deadline is 30 seconds from the start of query
