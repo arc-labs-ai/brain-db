@@ -39,9 +39,9 @@ use brain_planner::executor::{
     ExactRecallInputs, ExactRecallOutput, ExecutionContext, FailedSpaceOpenCleanup, QueryDeadline,
     QueryExecutionError, QueryInterrupted, ResidentMemoryLifecycle, ResidentSpaceAdmission,
     ResidentSpaceClose, ResidentSpaceDirectory, ResidentSpaceDirectoryError, ResidentSpaceRecords,
-    ResidentSpaceRecordsError, ResidentSpaceUse, SpaceMemoryQuery, SpaceStoreAdmission,
-    SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError, SpaceStoreCapacity,
-    SpaceStoreCharge, SpaceStoreOpenAttempt, SpaceStoreResource, SpaceUsePermitError,
+    ResidentSpaceRecordsError, ResidentSpaceUse, SpaceStoreAdmission, SpaceStoreAdmissionClass,
+    SpaceStoreBudget, SpaceStoreBudgetError, SpaceStoreCapacity, SpaceStoreCharge,
+    SpaceStoreOpenAttempt, SpaceStoreResource, SpaceUsePermitError,
 };
 use brain_planner::query::{
     AccessStrategy, AnnTopK, BoundQuery, Estimate, ExactRecallPlan, Filter, Fuse, Hydrate,
@@ -1064,16 +1064,6 @@ impl<'a> RecallFixtureQuery<'a> {
         ExactRecallInputs::new(self.cue, self.vector, self.threshold)
     }
 
-    fn legacy(self) -> SpaceMemoryQuery<'a> {
-        SpaceMemoryQuery::new(
-            self.cue,
-            self.vector,
-            NonZeroUsize::new(self.limit).unwrap(),
-            self.threshold,
-            self.include_edges,
-        )
-    }
-
     fn execute(
         self,
         operation: &ResidentSpaceUse,
@@ -1151,7 +1141,7 @@ fn seed_recall_edges(
 }
 
 #[test]
-fn exact_recall_matches_resident_search() {
+fn exact_recall_returns_expected_hits_from_pinned_generation() {
     use Retriever::{Lexical, Semantic};
 
     let fixture = Fixture::new();
@@ -1253,9 +1243,6 @@ fn exact_recall_matches_resident_search() {
                 vec![(first, "orchard first", vec![(Lexical, 1, 1.0)])],
             )
         };
-        lexical
-            .execute(&operation, &lexical.plan(identity), accepts, keys)
-            .unwrap();
         for (query, expected) in [
             (lexical, lexical_hits),
             (semantic, semantic_hits),
@@ -1271,30 +1258,14 @@ fn exact_recall_matches_resident_search() {
                 );
                 keys(owner)
             };
-            let old = operation
-                .search_memories(query.legacy(), accepts, keys)
-                .unwrap();
             let (hits, metrics) = query
                 .execute(&operation, &plan, accepts, keys)
                 .unwrap()
                 .into_parts();
-            assert_eq!(old.len(), hits.len());
             assert_eq!(hits.len(), expected.len());
-            for ((old, hit), (id, expected_text, expected_contributions)) in
-                old.into_iter().zip(hits).zip(expected)
+            for (hit, (id, expected_text, expected_contributions)) in hits.into_iter().zip(expected)
             {
                 let (row, text, rank, edges) = hit.into_parts();
-                let (old_row, old_text, old_rank, old_edges) = old.into_parts();
-                assert_eq!(row, old_row);
-                assert_eq!(text, old_text);
-                assert_eq!(rank.id, old_rank.id);
-                assert_eq!(rank.fused_score, old_rank.fused_score);
-                assert_eq!(rank.rerank_score, old_rank.rerank_score);
-                assert_eq!(recall_contributions(&rank), recall_contributions(&old_rank));
-                assert_eq!(
-                    edges.as_ref().map(|page| (page.total, &page.rows)),
-                    old_edges.as_ref().map(|page| (page.total, &page.rows)),
-                );
                 assert_eq!(row.memory_id(), id);
                 assert_eq!(row.space_id(), identity.space());
                 assert_eq!(text, expected_text);
@@ -1387,13 +1358,10 @@ fn assert_recall_refusal(
     operation: &ResidentSpaceUse,
     identity: SpaceIdentity,
     query: RecallFixtureQuery<'_>,
-    keys: impl FnMut(Option<SubjectId>) -> Result<InMemoryEntityKeys, GenerationKeyError> + Clone,
-    check: impl Fn(ResidentSpaceRecordsError),
+    keys: impl FnMut(Option<SubjectId>) -> Result<InMemoryEntityKeys, GenerationKeyError>,
+    check: impl FnOnce(ResidentSpaceRecordsError),
 ) {
-    let old = operation.search_memories(query.legacy(), |_| true, keys.clone());
-    let new = query.execute(operation, &query.plan(identity), |_| true, keys);
-    check(old.err().expect("legacy search returned results"));
-    match new {
+    match query.execute(operation, &query.plan(identity), |_| true, keys) {
         Err(QueryExecutionError::Records(error)) => check(error),
         Err(error) => panic!("expected records refusal, got {error:?}"),
         Ok(_) => panic!("physical search returned results"),
@@ -1469,7 +1437,7 @@ fn exact_recall_refuses_missing_key_and_foreign_edge_peer() {
 }
 
 #[test]
-fn exact_recall_refuses_legacy_budget_overflows() {
+fn exact_recall_refuses_budget_overflows() {
     const TEXT_CAP: u32 = 8 * 1024 * 1024;
     let fixture = Fixture::new();
     let vector = recall_unit_vector();
@@ -1489,10 +1457,6 @@ fn exact_recall_refuses_legacy_budget_overflows() {
         let operation = resident.try_acquire(identity).unwrap();
         let no_keys = |_| panic!("row budget or model exclusion must precede key lookup");
         if rows == 4096 {
-            assert!(operation
-                .search_memories(semantic.legacy(), |_| true, no_keys)
-                .unwrap()
-                .is_empty());
             let (hits, metrics) = semantic
                 .execute(&operation, &semantic.plan(identity), |_| true, no_keys)
                 .unwrap()
@@ -1542,7 +1506,7 @@ fn exact_recall_refuses_legacy_budget_overflows() {
             },
             |error| assert_recall_budget(error, "response text byte", u64::from(TEXT_CAP)),
         );
-        assert_eq!(lookups.get(), 2);
+        assert_eq!(lookups.get(), 1);
     }
 
     let published = fixture.publish(8);
@@ -1795,12 +1759,10 @@ fn exact_recall_warm_postings_work_is_independent_of_unrelated_rows() {
 
 #[test]
 fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
-    use brain_planner::executor::SpaceMemoryQuery;
-
     let fixture = Fixture::new();
-    for (number, rows, text_size, resource) in [
-        (2, 4097, 0, "row"),
-        (4, 1, 8 * 1024 * 1024 + 1, "text byte"),
+    for (number, rows, text_size, resource, ceiling) in [
+        (2, 4097, 0, "row", 4096),
+        (4, 1, 8 * 1024 * 1024 + 1, "text byte", 8 * 1024 * 1024),
     ] {
         let published = fixture.publish(number);
         let (db, pin) = fixture.pin(&published).open_clean_pinned(cache()).unwrap();
@@ -1819,30 +1781,26 @@ fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
         drop(pin);
 
         let resident = fixture.open(&published);
-        let operation = resident.try_acquire(published.paths.identity()).unwrap();
+        let identity = published.paths.identity();
+        let operation = resident.try_acquire(identity).unwrap();
         let vector = [0.25; brain_core::VECTOR_DIM];
-        let semantic = (resource == "row").then_some(([0; 16], &vector));
-        let query = SpaceMemoryQuery::new("known term", semantic, NonZeroUsize::MIN, 0.0, false);
-        let result = operation.search_memories(
+        let query = RecallFixtureQuery {
+            vector: (resource == "row").then_some(([0; 16], &vector)),
+            limit: 1,
+            ..RecallFixtureQuery::lexical("known term")
+        };
+        assert_recall_refusal(
+            &operation,
+            identity,
             query,
-            |_| true,
-            |_| -> Result<brain_metadata::InMemoryEntityKeys, _> {
-                panic!("over-budget rows must never ask for payload keys")
-            },
+            |_| panic!("over-budget rows must never ask for payload keys"),
+            |error| assert_recall_budget(error, resource, ceiling),
         );
-        assert!(matches!(
-            result,
-            Err(ResidentSpaceRecordsError::SearchBudget { resource: actual, .. }) if actual == resource
-        ));
     }
 }
 
 #[test]
 fn generation_postings_survive_reopen_and_refresh_when_source_changes() {
-    use brain_planner::executor::SpaceMemoryQuery;
-    use std::cell::Cell;
-    use std::num::NonZeroUsize;
-
     let fixture = Fixture::new();
     let space = fixture.publish(2);
     let (db, pin) = fixture.pin(&space).open_clean_pinned(cache()).unwrap();
@@ -1883,20 +1841,22 @@ fn generation_postings_survive_reopen_and_refresh_when_source_changes() {
     );
     let search = |expected, requested_keys| {
         let resident = fixture.open(&space);
-        let op = resident.try_acquire(space.paths.identity()).unwrap();
+        let identity = space.paths.identity();
+        let op = resident.try_acquire(identity).unwrap();
         let calls = Cell::new(0);
-        let query =
-            SpaceMemoryQuery::new("orchard", None, NonZeroUsize::new(4).unwrap(), 0.0, false);
-        let hits = op
-            .search_memories(
-                query,
+        let query = RecallFixtureQuery::lexical("orchard");
+        let (hits, _) = query
+            .execute(
+                &op,
+                &query.plan(identity),
                 |_| true,
                 |_| {
                     calls.set(calls.get() + 1);
                     Ok(key())
                 },
             )
-            .unwrap();
+            .unwrap()
+            .into_parts();
         let ids: Vec<_> = hits
             .into_iter()
             .map(|hit| hit.into_parts().0.memory_id())

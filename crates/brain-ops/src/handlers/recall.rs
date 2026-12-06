@@ -41,6 +41,7 @@
 
 use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
+use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
 
 use brain_core::{EntityId, MemoryId, SessionId};
@@ -48,9 +49,13 @@ use brain_index::RankedItemId;
 use brain_index::SemanticQuery;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::TextReader;
+use brain_planner::executor::{
+    ExactRecallInputs, ExactRecallMetrics, QueryDeadline, QueryExecutionError, RecallLaneMetrics,
+    ResidentSpaceRecordsError, ResidentSpaceUse,
+};
 use brain_planner::query::{
     AnnTopK, BoundQuery, Filter, Fuse, Hydrate, LexicalTopK, Limit, LogicalPlan, LogicalPlanError,
-    QueryScope, RowPredicateSummary, ScopeScan,
+    OperatorMetrics, PhysicalPlan, QueryScope, RowPredicateSummary, ScopeScan,
 };
 use brain_planner::retrieval::executor::{
     execute as retrieval_execute, ExecutionError, QueryMetadata, QueryResult, RerankOutcome,
@@ -66,11 +71,11 @@ use brain_protocol::envelope::request::{MemoryKindWire, RecallRequest, RecallSco
 use brain_protocol::envelope::response::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EmptyReasonWire, MemoryResult, RankedItemKindWire,
     RecallResponseFrame, RecallTrace, RecallTraceAssembly, RecallTraceCandidate,
-    RecallTraceDropReason, RecallTraceDroppedId, RecallTraceEmbed, RecallTraceFilterChain,
-    RecallTraceFusion, RecallTraceFusionItem, RecallTraceGap, RecallTraceProjectorDrop,
-    RecallTraceProjectorDropCause, RecallTraceRerank, RecallTraceResolution,
-    RecallTraceResolutionOutcome, RecallTraceRetriever, RecallTraceRetrieverStatus,
-    RecallTraceStatementSource,
+    RecallTraceCoverage, RecallTraceDropReason, RecallTraceDroppedId, RecallTraceEmbed,
+    RecallTraceFilterChain, RecallTraceFusion, RecallTraceFusionItem, RecallTraceGap,
+    RecallTraceProjectorDrop, RecallTraceProjectorDropCause, RecallTraceReadStrategy,
+    RecallTraceRerank, RecallTraceResolution, RecallTraceResolutionOutcome, RecallTraceRetriever,
+    RecallTraceRetrieverStatus, RecallTraceSpaceRead, RecallTraceStatementSource,
 };
 use brain_protocol::RetrieverNameWire;
 
@@ -347,31 +352,33 @@ impl ResidentRecall {
 
     pub fn execute<K: brain_metadata::SubjectDataKeys>(
         self,
-        resident: &brain_planner::executor::ResidentSpaceUse,
+        resident: &ResidentSpaceUse,
+        cancel: Arc<AtomicBool>,
         keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
     ) -> Result<RecallResponseFrame, OpError> {
-        use brain_planner::executor::{ResidentSpaceRecordsError, SpaceMemoryQuery};
-
-        let _plan = bind_resident_recall(
+        let (bound, logical) = bind_resident_recall(
             &self.request,
             self.query_vector.as_ref().map(|(_, vector)| vector.len()),
             resident.identity(),
             Instant::now() + RESIDENT_RECALL_DEADLINE,
         )?;
         let req = self.request;
-        let limit = std::num::NonZeroUsize::new(req.max_results as usize).unwrap();
-        let query = SpaceMemoryQuery::new(
+        let limit = bound.limit();
+        let plan = PhysicalPlan::lower_exact_recall(&bound, &logical)
+            .map_err(|error| OpError::Internal(error.to_string()))?;
+        let deadline = QueryDeadline::new(bound.deadline(), cancel);
+        let inputs = ExactRecallInputs::new(
             &req.cue_text,
             self.query_vector
                 .as_ref()
                 .map(|(model, vector)| (*model, vector)),
-            limit,
             req.confidence_threshold,
-            req.include_edges,
         );
-        let (matches, search_trace) = resident
-            .search_memories_with_trace(
-                query,
+        let (matches, metrics) = resident
+            .execute_exact_recall(
+                &plan,
+                deadline,
+                inputs,
                 |row| {
                     row.salience >= req.salience_floor
                         && passes_age_bound(
@@ -395,13 +402,17 @@ impl ResidentRecall {
                 req.trace,
             )
             .map_err(|error| match error {
-                ResidentSpaceRecordsError::SearchBudget { .. } => {
-                    OpError::QuotaExceeded(error.to_string())
+                QueryExecutionError::Records(
+                    error @ ResidentSpaceRecordsError::SearchBudget { .. },
+                ) => OpError::QuotaExceeded(error.to_string()),
+                QueryExecutionError::InvalidRecallPlan | QueryExecutionError::Budget(_) => {
+                    OpError::Internal(error.to_string())
                 }
                 _ => OpError::NamespaceStorageUnavailable {
                     detail: error.to_string(),
                 },
-            })?;
+            })?
+            .into_parts();
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
         for hit in matches {
@@ -462,104 +473,216 @@ impl ResidentRecall {
             crate::clock::now_unix_nanos(),
             &[],
         )?;
-        let trace = search_trace.map(|search| {
-            let lane = |retriever,
-                        active,
-                        (latency, count, candidates): (
-                std::time::Duration,
-                usize,
-                &[brain_index::RankedItem],
-            )| {
-                let candidates = candidates
-                    .iter()
-                    .map(|candidate| {
-                        let RankedItemId::Memory(id) = candidate.id else {
-                            unreachable!("space memory lane returned another item kind");
-                        };
-                        RecallTraceCandidate {
-                            item_id: id.raw(),
-                            kind: brain_protocol::ops::memory::RecallCandidateKind::Memory,
-                            text: String::new(),
-                            score: candidate.score,
-                        }
-                    })
-                    .collect();
-                RecallTraceRetriever {
-                    name: retriever_to_wire_name(retriever),
-                    status: if active {
-                        RecallTraceRetrieverStatus::Success
-                    } else {
-                        RecallTraceRetrieverStatus::Skipped
-                    },
-                    status_detail: if active {
-                        String::new()
-                    } else {
-                        "no query signal".into()
-                    },
-                    latency_ms: if active {
-                        latency.as_secs_f64() * 1000.0
-                    } else {
-                        0.0
-                    },
-                    candidate_count: count as u32,
-                    candidates,
-                }
-            };
-            let before = search.fused_count() as u32;
-            let after_limit = ids.len() as u32;
-            Box::new(RecallTrace {
-                retrievers: vec![
-                    lane(
-                        Retriever::Lexical,
-                        !req.cue_text.is_empty(),
-                        search.lexical(),
-                    ),
-                    lane(
-                        Retriever::Semantic,
-                        self.query_vector.is_some(),
-                        search.semantic(),
-                    ),
-                ],
-                space_reads: Vec::new(),
-                filter_chain: RecallTraceFilterChain {
-                    before,
-                    after_type: before,
-                    after_temporal: before,
-                    after_confidence: before,
-                    after_tombstone: before,
-                    after_supersession: before,
-                    after_as_of: before,
-                    after_limit,
-                    dropped_by_type: Vec::new(),
-                    dropped_by_temporal: Vec::new(),
-                    dropped_by_confidence: Vec::new(),
-                    dropped_by_tombstone: Vec::new(),
-                    dropped_by_supersession: Vec::new(),
-                    dropped_by_as_of: Vec::new(),
-                    dropped_by_limit: Vec::new(),
-                },
-                rerank: None,
-                total_latency_ms: search.elapsed().as_secs_f64() * 1000.0 + self.embed_ms,
-                fusion: None,
-                assembly: RecallTraceAssembly {
-                    graph_only_demoted: Vec::new(),
-                    statement_sourced: Vec::new(),
-                    projector_dropped: Vec::new(),
-                    order_into_resolution: memory_ids_wire(&ids),
-                },
-                resolution: RecallTraceResolution {
-                    outcome: resolution_outcome_wire(answer.reason.outcome),
-                    gaps: answer.gaps.iter().map(gap_wire).collect(),
-                },
-                embed: RecallTraceEmbed {
-                    cue_latency_ms: 0.0,
-                    query_latency_ms: self.embed_ms,
-                    query_reused_cue: false,
-                },
-            })
-        });
+        let trace = resident_recall_trace(
+            metrics.as_ref().map(ResidentTraceStages::from),
+            bound.scope().identity().space(),
+            self.embed_ms,
+            &ids,
+            &answer,
+        );
         Ok(recall_frame(memories, &answer, None, trace))
     }
+}
+
+struct ResidentTraceLane<'a> {
+    operator: OperatorMetrics,
+    candidates: &'a [brain_index::RankedItem],
+    predicate_evaluations: u64,
+    predicate_rejections: u64,
+    confidence_rejections: u64,
+    frame_opens: u64,
+    rows_scored: u64,
+    dead_rows: u64,
+}
+
+impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
+    fn from(lane: &'a RecallLaneMetrics) -> Self {
+        Self {
+            operator: lane.operator(),
+            candidates: lane.candidates(),
+            predicate_evaluations: lane.predicate_evaluations(),
+            predicate_rejections: lane.predicate_rejections(),
+            confidence_rejections: lane.confidence_rejections(),
+            frame_opens: lane.frame_opens(),
+            rows_scored: lane.rows_scored(),
+            dead_rows: lane.dead_rows(),
+        }
+    }
+}
+
+struct ResidentTraceStages<'a> {
+    lexical: Option<ResidentTraceLane<'a>>,
+    semantic: Option<ResidentTraceLane<'a>>,
+    fusion: Option<OperatorMetrics>,
+    limit: Option<OperatorMetrics>,
+    fusion_details: &'a [FusedItem],
+    before_limit: &'a [RankedItemId],
+    dropped_by_limit: &'a [RankedItemId],
+    elapsed: Duration,
+}
+
+impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
+    fn from(metrics: &'a ExactRecallMetrics) -> Self {
+        Self {
+            lexical: metrics.lexical().map(ResidentTraceLane::from),
+            semantic: metrics.semantic().map(ResidentTraceLane::from),
+            fusion: metrics.fusion(),
+            limit: metrics.limit(),
+            fusion_details: metrics.fusion_details(),
+            before_limit: metrics.before_limit(),
+            dropped_by_limit: metrics.dropped_by_limit(),
+            elapsed: metrics.elapsed(),
+        }
+    }
+}
+
+fn resident_trace_retriever(
+    retriever: Retriever,
+    lane: Option<&ResidentTraceLane<'_>>,
+) -> RecallTraceRetriever {
+    let name = retriever_to_wire_name(retriever);
+    let Some(lane) = lane else {
+        return RecallTraceRetriever {
+            name,
+            status: RecallTraceRetrieverStatus::Skipped,
+            status_detail: "no query signal".into(),
+            latency_ms: 0.0,
+            candidate_count: 0,
+            candidates: Vec::new(),
+        };
+    };
+    let mut status_detail = format!(
+        "predicate_evaluations={} predicate_rejections={}",
+        lane.predicate_evaluations, lane.predicate_rejections,
+    );
+    if retriever == Retriever::Semantic {
+        status_detail.push_str(&format!(
+            " confidence_rejections={}",
+            lane.confidence_rejections
+        ));
+    }
+    RecallTraceRetriever {
+        name,
+        status: RecallTraceRetrieverStatus::Success,
+        status_detail,
+        latency_ms: lane.operator.elapsed().as_secs_f64() * 1000.0,
+        candidate_count: lane.operator.counts().candidates() as u32,
+        candidates: lane
+            .candidates
+            .iter()
+            .filter_map(|candidate| {
+                let RankedItemId::Memory(id) = candidate.id else {
+                    return None;
+                };
+                Some(RecallTraceCandidate {
+                    item_id: id.raw(),
+                    kind: brain_protocol::ops::memory::RecallCandidateKind::Memory,
+                    text: String::new(),
+                    score: candidate.score,
+                })
+            })
+            .collect(),
+    }
+}
+
+fn resident_recall_trace(
+    stages: Option<ResidentTraceStages<'_>>,
+    space: brain_core::SpaceId,
+    embed_ms: f64,
+    ids: &[RankedItemId],
+    answer: &brain_planner::resolution::Answer,
+) -> Option<Box<RecallTrace>> {
+    let stages = stages?;
+    let before = stages
+        .fusion
+        .map_or(0, |operator| operator.counts().candidates() as u32);
+    let after_limit = stages
+        .limit
+        .map_or(0, |operator| operator.counts().candidates() as u32);
+    let rerank_order = memory_ids_wire(stages.before_limit);
+    let fusion = (!stages.fusion_details.is_empty()).then(|| RecallTraceFusion {
+        items: stages
+            .fusion_details
+            .iter()
+            .filter_map(|item| {
+                let RankedItemId::Memory(id) = item.id else {
+                    return None;
+                };
+                Some(RecallTraceFusionItem {
+                    memory_id: id.raw(),
+                    rrf_score: item.fused_score as f32,
+                    lane_scores: item
+                        .contributing
+                        .iter()
+                        .map(|entry| (retriever_name_wire(entry.retriever), entry.raw_score))
+                        .collect(),
+                })
+            })
+            .collect(),
+    });
+    Some(Box::new(RecallTrace {
+        retrievers: vec![
+            resident_trace_retriever(Retriever::Lexical, stages.lexical.as_ref()),
+            resident_trace_retriever(Retriever::Semantic, stages.semantic.as_ref()),
+        ],
+        space_reads: stages
+            .semantic
+            .iter()
+            .map(|lane| RecallTraceSpaceRead {
+                space: *space.0.as_bytes(),
+                tip: None,
+                coverage: RecallTraceCoverage::Unknown,
+                strategy: RecallTraceReadStrategy::Rescore,
+                frames_opened: Some(lane.frame_opens),
+                rows_scored: Some(lane.rows_scored),
+                rows_dropped_dead: Some(lane.dead_rows),
+                hits: lane.operator.counts().candidates(),
+                latency_micros: u64::try_from(lane.operator.elapsed().as_micros())
+                    .unwrap_or(u64::MAX),
+            })
+            .collect(),
+        filter_chain: RecallTraceFilterChain {
+            before,
+            after_type: before,
+            after_temporal: before,
+            after_confidence: before,
+            after_tombstone: before,
+            after_supersession: before,
+            after_as_of: before,
+            after_limit,
+            dropped_by_type: Vec::new(),
+            dropped_by_temporal: Vec::new(),
+            dropped_by_confidence: Vec::new(),
+            dropped_by_tombstone: Vec::new(),
+            dropped_by_supersession: Vec::new(),
+            dropped_by_as_of: Vec::new(),
+            dropped_by_limit: dropped_ids_wire(stages.dropped_by_limit),
+        },
+        rerank: Some(RecallTraceRerank {
+            applied: false,
+            candidates: 0,
+            latency_ms: 0.0,
+            before_order: rerank_order.clone(),
+            after_order: rerank_order,
+        }),
+        total_latency_ms: stages.elapsed.as_secs_f64() * 1000.0 + embed_ms,
+        fusion,
+        assembly: RecallTraceAssembly {
+            graph_only_demoted: Vec::new(),
+            statement_sourced: Vec::new(),
+            projector_dropped: Vec::new(),
+            order_into_resolution: memory_ids_wire(ids),
+        },
+        resolution: RecallTraceResolution {
+            outcome: resolution_outcome_wire(answer.reason.outcome),
+            gaps: answer.gaps.iter().map(gap_wire).collect(),
+        },
+        embed: RecallTraceEmbed {
+            cue_latency_ms: 0.0,
+            query_latency_ms: embed_ms,
+            query_reused_cue: false,
+        },
+    }))
 }
 
 /// The raw candidate pool a single shard produced for a recall.
@@ -3712,6 +3835,116 @@ mod tests {
             resolved_cell: None,
             claims_cursor: Vec::new(),
         }
+    }
+
+    #[test]
+    fn resident_recall_trace_projects_measured_stages() {
+        use brain_planner::query::OperatorBudget;
+        use brain_planner::retrieval::fusion::RetrieverContribution;
+
+        let space = brain_core::SpaceId(uuid::Uuid::from_u128(7));
+        let first = MemoryId::pack(1, 1, 1);
+        let second = MemoryId::pack(1, 2, 1);
+        let before_limit = [first, second].map(RankedItemId::Memory);
+        let ids = &before_limit[..1];
+        let dropped = &before_limit[1..];
+        let answer = crate::resolution::resolve_passages(ids, Some(1), 0, &[]).unwrap();
+        let measured = |rows, candidates, millis| {
+            let counts = OperatorBudget::new(rows, candidates, 0, 0);
+            OperatorMetrics::new(counts, counts, Duration::from_millis(millis)).unwrap()
+        };
+        let candidates = before_limit.map(|id| brain_index::RankedItem {
+            id,
+            rank: 1,
+            score: 0.875,
+            snippet: None,
+        });
+        let fusion_details = before_limit.map(|id| FusedItem {
+            id,
+            fused_score: 0.125,
+            contributing: vec![RetrieverContribution {
+                retriever: Retriever::Semantic,
+                rank: 1,
+                raw_score: 0.875,
+            }],
+            rerank_score: None,
+        });
+        let stages = ResidentTraceStages {
+            lexical: None,
+            semantic: Some(ResidentTraceLane {
+                operator: measured(6, 2, 4),
+                candidates: &candidates,
+                predicate_evaluations: 5,
+                predicate_rejections: 1,
+                confidence_rejections: 1,
+                frame_opens: 3,
+                rows_scored: 3,
+                dead_rows: 1,
+            }),
+            fusion: Some(measured(0, 2, 1)),
+            limit: Some(measured(0, 1, 0)),
+            fusion_details: &fusion_details,
+            before_limit: &before_limit,
+            dropped_by_limit: dropped,
+            elapsed: Duration::from_millis(10),
+        };
+
+        assert!(resident_recall_trace(None, space, 2.0, ids, &answer).is_none());
+        let trace = resident_recall_trace(Some(stages), space, 2.0, ids, &answer).unwrap();
+        let [lexical, semantic] = trace.retrievers.as_slice() else {
+            panic!("expected lexical and semantic retrievers");
+        };
+        assert_eq!(lexical.status, RecallTraceRetrieverStatus::Skipped);
+        assert_eq!(lexical.status_detail, "no query signal");
+        assert_eq!(semantic.status, RecallTraceRetrieverStatus::Success);
+        assert_eq!(
+            semantic.status_detail,
+            "predicate_evaluations=5 predicate_rejections=1 confidence_rejections=1",
+        );
+        assert_eq!(semantic.candidate_count, 2);
+        assert_eq!(semantic.candidates[0].item_id, first.raw());
+        assert_eq!(semantic.candidates[0].score, 0.875);
+        assert_eq!(semantic.latency_ms, 4.0);
+        assert_eq!(
+            trace.space_reads,
+            vec![RecallTraceSpaceRead {
+                space: *space.0.as_bytes(),
+                tip: None,
+                coverage: RecallTraceCoverage::Unknown,
+                strategy: RecallTraceReadStrategy::Rescore,
+                frames_opened: Some(3),
+                rows_scored: Some(3),
+                rows_dropped_dead: Some(1),
+                hits: 2,
+                latency_micros: 4000,
+            }],
+        );
+        assert_eq!(trace.filter_chain.before, 2);
+        assert_eq!(trace.filter_chain.after_confidence, 2);
+        assert_eq!(trace.filter_chain.after_as_of, 2);
+        assert_eq!(trace.filter_chain.after_limit, 1);
+        assert_eq!(trace.filter_chain.dropped_by_limit.len(), 1);
+        assert_eq!(
+            trace.filter_chain.dropped_by_limit[0].kind,
+            RankedItemKindWire::Memory
+        );
+        assert_eq!(trace.filter_chain.dropped_by_limit[0].id, second.raw());
+        let rerank = trace.rerank.unwrap();
+        assert!(!rerank.applied);
+        assert_eq!(rerank.candidates, 0);
+        assert_eq!(rerank.latency_ms, 0.0);
+        assert_eq!(rerank.before_order, vec![first.raw(), second.raw()]);
+        assert_eq!(rerank.after_order, rerank.before_order);
+        let fusion = trace.fusion.unwrap();
+        assert_eq!(fusion.items.len(), 2);
+        assert_eq!(fusion.items[0].rrf_score, 0.125);
+        assert_eq!(
+            fusion.items[0].lane_scores,
+            vec![(retriever_to_wire_name(Retriever::Semantic), 0.875)],
+        );
+        assert_eq!(trace.embed.cue_latency_ms, 0.0);
+        assert_eq!(trace.embed.query_latency_ms, 2.0);
+        assert_eq!(trace.total_latency_ms, 12.0);
     }
 
     #[test]

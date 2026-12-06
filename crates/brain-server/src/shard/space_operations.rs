@@ -3,6 +3,7 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 #[cfg(feature = "wal-crash-test-hooks")]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use brain_core::{
@@ -59,6 +60,28 @@ pub struct SpaceOperations {
     owner: Mutex<SpaceOwner>,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
+}
+
+struct RecallCancellation {
+    token: Arc<AtomicBool>,
+}
+
+impl RecallCancellation {
+    fn new() -> Self {
+        Self {
+            token: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.token)
+    }
+}
+
+impl Drop for RecallCancellation {
+    fn drop(&mut self) {
+        self.token.store(true, Ordering::Relaxed);
+    }
 }
 
 struct SpaceOwner {
@@ -1254,11 +1277,16 @@ impl SpaceOperations {
         require_scope(&caller)?;
         let query =
             brain_ops::handlers::recall::ResidentRecall::prepare(request, &caller, ctx).await?;
+        let cancellation = RecallCancellation::new();
+        let cancel = cancellation.token();
+        let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
-                self.with_resident(&caller, |resident, scope, binding| {
-                    query.execute(resident, |subject| {
-                        scope.replay_payload_key(binding, subject)
+                span.in_scope(|| {
+                    self.with_resident(&caller, |resident, scope, binding| {
+                        query.execute(resident, cancel, |subject| {
+                            scope.replay_payload_key(binding, subject)
+                        })
                     })
                 })
             })

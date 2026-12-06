@@ -15,6 +15,28 @@ use brain_storage::{NamespacePaths, ShardPaths, SpaceGenerationPaths, SpaceIdent
 use super::super::{admit_and_spawn, dispatch_permit_channel, WalReplyDisposition};
 use super::*;
 
+#[test]
+fn recall_cancellation_signals_worker_on_drop() {
+    let guard = RecallCancellation::new();
+    let token = guard.token();
+    let observed = std::sync::Barrier::new(2);
+    let dropped = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let observed_by_worker = &observed;
+        let dropped_by_owner = &dropped;
+        let worker = scope.spawn(move || {
+            let before = token.load(Ordering::Relaxed);
+            observed_by_worker.wait();
+            dropped_by_owner.wait();
+            (before, token.load(Ordering::Relaxed))
+        });
+        observed.wait();
+        drop(guard);
+        dropped.wait();
+        assert_eq!(worker.join().unwrap(), (false, true));
+    });
+}
+
 const CACHE: NonZeroUsize = NonZeroUsize::new(4 * 1024 * 1024).unwrap();
 const LIMIT: NonZeroU64 = NonZeroU64::new(2).unwrap();
 const NAMESPACE: &str = "resident_fixture";
