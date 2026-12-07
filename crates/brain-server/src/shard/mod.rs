@@ -6391,6 +6391,21 @@ async fn shard_main_loop(
                                         brain_protocol::envelope::response::ResponseBody::StatementCreate(response),
                                     ))
                             }
+                            RequestBody::StatementGet(_) => Err(
+                                space_operations::SpaceOperations::refuse_statement_operation(
+                                    "STATEMENT_GET",
+                                ),
+                            ),
+                            RequestBody::StatementSupersede(_) => Err(
+                                space_operations::SpaceOperations::refuse_statement_operation(
+                                    "STATEMENT_SUPERSEDE",
+                                ),
+                            ),
+                            RequestBody::StatementTombstone(_) => Err(
+                                space_operations::SpaceOperations::refuse_statement_operation(
+                                    "STATEMENT_TOMBSTONE",
+                                ),
+                            ),
                             RequestBody::Encode(request) => space_operations
                                 .encode(caller, request, &ops, writer)
                                 .await

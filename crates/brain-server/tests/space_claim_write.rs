@@ -686,3 +686,57 @@ async fn claim_write_stores_the_authenticated_writer() {
         "the conflicting repeat wrote no record"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statement_ops_refused_on_exact_space() {
+    let fixture = Fixture::start().await;
+    let space = [0xB0u8; 16];
+    let mut client = fixture.client(space, true).await;
+    let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
+    let request_id = *uuid::Uuid::now_v7().as_bytes();
+    let id = created(create_claim(&mut client, 5, claim_request(memory, request_id)).await);
+
+    let get = RequestBody::StatementGet(brain_protocol::StatementGetRequest {
+        statement_id: id,
+        follow_supersession: false,
+        act_as: None,
+    });
+    let supersede = RequestBody::StatementSupersede(brain_protocol::StatementSupersedeRequest {
+        old_statement_id: id,
+        new_statement: claim_request(memory, *uuid::Uuid::now_v7().as_bytes()),
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    let tombstone = RequestBody::StatementTombstone(brain_protocol::StatementTombstoneRequest {
+        statement_id: id,
+        reason: 0,
+        reason_message: String::new(),
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    for (stream_id, operation, body) in [
+        (7, "STATEMENT_GET", get),
+        (9, "STATEMENT_SUPERSEDE", supersede),
+        (11, "STATEMENT_TOMBSTONE", tombstone),
+    ] {
+        let error = error_of(round_trip(&mut client, stream_id, body).await);
+        assert_eq!(
+            error.code,
+            ErrorCodeWire::InvalidArgument as u16,
+            "{error:?}"
+        );
+        assert!(error.message.contains(operation), "{error:?}");
+        assert!(error.message.contains("RECALL"), "{error:?}");
+    }
+
+    drop(client);
+    let data_dir = fixture.data_dir;
+    fixture.server.stop().await;
+    let (_, records) = generation_records(data_dir.path(), space);
+    assert_eq!(claim_rows(&records), vec![id], "the refusals wrote no row");
+    assert_eq!(
+        claim_records(&data_dir.path().join("0")).len(),
+        1,
+        "the refusals wrote no record"
+    );
+}

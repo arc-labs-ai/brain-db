@@ -1798,6 +1798,15 @@ impl SpaceOperations {
         }
     }
 
+    /// Refuse a statement operation that would address a claim by id. A claim lives in its
+    /// generation and is readable only through RECALL; no statement-store operation reaches it.
+    #[must_use]
+    pub fn refuse_statement_operation(operation: &'static str) -> OpError {
+        OpError::InvalidRequest(format!(
+            "{operation} is not supported on an exact space: its statements are readable only through RECALL"
+        ))
+    }
+
     /// Serve a STATEMENT_CREATE as a claim of the caller's generation. The WAL record is durable
     /// before the response, and a failed apply faults the owner until replay reconciles it.
     /// A claim is read only through its declared cell, so it has no keyword-index document.

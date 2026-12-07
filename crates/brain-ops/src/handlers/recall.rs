@@ -745,7 +745,13 @@ impl ResidentRecall {
                     Some(limit.get()),
                     now,
                 )?;
-                page_claims(&mut answer, claim.after.as_ref(), identity, limit.get());
+                page_claims(
+                    &mut answer,
+                    outcome.reading(),
+                    claim.after.as_ref(),
+                    identity,
+                    limit.get(),
+                );
                 answer
             }
             _ => crate::resolution::resolve_passages(&ids, Some(limit.get()), now, &[])?,
@@ -768,9 +774,11 @@ impl ResidentRecall {
 }
 
 /// Cuts a `SET` answer to the page after `after`, in statement-id order, and
-/// issues the cursor for the next page when claims remain.
+/// issues the cursor for the next page when claims remain. The answer's
+/// evidence, completeness and gaps then describe only the claims on the page.
 fn page_claims(
     answer: &mut brain_planner::resolution::Answer,
+    reading: &CellReading,
     after: Option<&ClaimCursor>,
     identity: brain_storage::SpaceIdentity,
     page: usize,
@@ -788,6 +796,7 @@ fn page_claims(
             .last()
             .map(|last| ClaimCursor::new(identity.generation(), last.id.to_bytes()).encode());
     }
+    brain_planner::resolution::narrow_evidence(answer, reading);
 }
 
 /// Fills each returned claim's evidence from the memories the cell cites and
@@ -5066,6 +5075,109 @@ mod tests {
             req,
             "recall: want Scalar is not served by space recall; \
              ask Singular or Set with resolved_cell, or Passages",
+        );
+    }
+
+    fn page_identity() -> brain_storage::SpaceIdentity {
+        brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::allocate(),
+            brain_core::SpaceId(uuid::Uuid::from_u128(1)),
+            uuid::Uuid::from_u128(2),
+        )
+        .expect("valid test identity")
+    }
+
+    /// Two claims in statement-id order, the first citing memory 1 and the
+    /// second citing memory 2.
+    fn two_claim_cell() -> CellReading {
+        use brain_core::{
+            EntityId, ExtractorId, KindCardinality, MemoryId, Polarity, PredicateId, Statement,
+            StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier,
+            WriterChannel,
+        };
+        let subject = EntityId::from_bytes([0x7A; 16]);
+        let predicate = PredicateId::from(42);
+        let mut ids = [StatementId::new(), StatementId::new()];
+        ids.sort_by_key(|id| id.to_bytes());
+        let claim = |id: StatementId, memory: u128| brain_planner::resolution::CellClaim {
+            statement: Statement::new_root(
+                id,
+                StatementKind::Attribute,
+                SubjectRef::Entity(subject),
+                predicate,
+                StatementObject::Value(StatementValue::Text(format!("value {memory}"))),
+                Polarity::Affirmed,
+                TrustTier::Asserted,
+                WriterChannel::first_party(1),
+                0.95,
+                brain_core::EvidenceRef::default(),
+                ExtractorId::from(0),
+                1,
+                1,
+            ),
+            cites: vec![MemoryId::from_raw(memory)],
+        };
+        CellReading {
+            cell: brain_planner::resolution::DeclaredCell::new(subject, predicate),
+            claims: vec![claim(ids[1], 2), claim(ids[0], 1)],
+            contesting: Vec::new(),
+            cardinality: Some(KindCardinality::Set),
+            index_rows_visited: 2,
+            truncated: false,
+        }
+    }
+
+    fn paged_answer(
+        reading: &CellReading,
+        after: Option<&ClaimCursor>,
+        candidates: &[brain_index::RankedItemId],
+    ) -> brain_planner::resolution::Answer {
+        let mut answer = crate::resolution::resolve_cell(reading, Want::Set, candidates, None, 1)
+            .expect("set resolves");
+        page_claims(&mut answer, reading, after, page_identity(), 1);
+        answer
+    }
+
+    #[test]
+    fn claim_page_evidence_ignores_later_pages() {
+        let reading = two_claim_cell();
+        // Only the first claim's memory was returned; the second page's claim
+        // cites a memory no candidate carries.
+        let candidates = [brain_index::RankedItemId::Memory(
+            brain_core::MemoryId::from_raw(1),
+        )];
+        let answer = paged_answer(&reading, None, &candidates);
+        let Shape::Set { claims, cursor } = &answer.shape else {
+            panic!("a set stays a set");
+        };
+        assert_eq!(claims.len(), 1);
+        assert!(cursor.is_some(), "a later page exists");
+        assert!(answer.evidence_complete);
+        assert!(answer.gaps.is_empty());
+    }
+
+    #[test]
+    fn claim_page_evidence_reports_own_gap() {
+        let reading = two_claim_cell();
+        let candidates = [brain_index::RankedItemId::Memory(
+            brain_core::MemoryId::from_raw(1),
+        )];
+        let first = paged_answer(&reading, None, &candidates);
+        let Shape::Set { claims, .. } = &first.shape else {
+            panic!("a set stays a set");
+        };
+        let after = ClaimCursor::new(page_identity().generation(), claims[0].id.to_bytes());
+        let second = paged_answer(&reading, Some(&after), &candidates);
+        let Shape::Set { claims, cursor } = &second.shape else {
+            panic!("a set stays a set");
+        };
+        assert_eq!(claims.len(), 1);
+        assert!(cursor.is_none());
+        assert!(!second.evidence_complete);
+        assert_eq!(second.gaps.len(), 1);
+        assert_eq!(
+            second.gaps[0].item,
+            brain_index::RankedItemId::Memory(brain_core::MemoryId::from_raw(2))
         );
     }
 
