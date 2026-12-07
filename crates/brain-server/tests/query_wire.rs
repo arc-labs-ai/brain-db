@@ -329,50 +329,56 @@ async fn query_explain_returns_plan_text_without_execution() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn query_explain_refuses_unsupported_recall_shape() {
+async fn query_explain_plans_graph_lane_and_refuses_statement_filters() {
     let data = tempfile::tempdir().expect("test data directory");
     let (server, mut client) = start_active_space(data.path()).await;
     let cue = "private-graph-cue";
     let mut query = text_only_query(cue);
     query.entity_anchor = Some([7; 16]);
 
-    let explained = expect_error(
-        round_trip(&mut client, 3, explain(query, None)).await,
-        ErrorCodeWire::InvalidArgument,
-    );
-    let recalled = expect_error(
-        round_trip(
-            &mut client,
-            5,
-            RequestBody::Recall(RecallRequest {
-                cue_text: cue.into(),
-                subject_name: String::new(),
-                max_results: 10,
-                confidence_threshold: 0.0,
-                session_filter: None,
-                age_bound_unix_nanos: None,
-                as_of_record_time_unix_nanos: None,
-                kind_filter: None,
-                salience_floor: 0.0,
-                include_edges: false,
-                include_graph: true,
-                include_text: true,
-                request_id: Some(sample_request_id()),
-                txn_id: None,
-                trace: false,
-                act_as: None,
-                scope: Default::default(),
-                want: None,
-                resolved_cell: None,
-                claims_cursor: Vec::new(),
-            }),
-        )
-        .await,
-        ErrorCodeWire::InvalidArgument,
-    );
-    assert_eq!(explained.message, recalled.message);
-    assert!(explained.message.contains("graph or claim options"));
-    assert!(!explained.message.contains(cue));
+    let (opcode, body) = round_trip(&mut client, 3, explain(query, None)).await;
+    assert_eq!(opcode, Opcode::QueryExplainResp.as_u16(), "{body:?}");
+    let ResponseBody::QueryExplain(explained) = body else {
+        panic!("expected plan text, got {body:?}");
+    };
+    let plan = explained.plan_text;
+    for expected in [
+        "Fuse rrf_k=",
+        "Access strategy=GenerationPostings",
+        "Access strategy=Graph",
+    ] {
+        assert!(plan.contains(expected), "missing {expected:?} in {plan}");
+    }
+    assert!(!plan.contains(cue));
+
+    let (opcode, body) = round_trip(
+        &mut client,
+        5,
+        RequestBody::Recall(RecallRequest {
+            cue_text: cue.into(),
+            subject_name: String::new(),
+            max_results: 10,
+            confidence_threshold: 0.0,
+            session_filter: None,
+            age_bound_unix_nanos: None,
+            as_of_record_time_unix_nanos: None,
+            kind_filter: None,
+            salience_floor: 0.0,
+            include_edges: false,
+            include_graph: true,
+            include_text: true,
+            request_id: Some(sample_request_id()),
+            txn_id: None,
+            trace: false,
+            act_as: None,
+            scope: Default::default(),
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::RecallResp.as_u16(), "{body:?}");
 
     let mut query = text_only_query(cue);
     query.predicate_filter = vec!["test:claim".into()];

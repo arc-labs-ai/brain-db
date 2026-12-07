@@ -7,10 +7,72 @@
 
 use std::sync::Arc;
 
+use brain_planner::executor::{ExactRecallInputs, QueryExecutionError};
 use brain_planner::{ExecutorContext, PendingMemorySnapshot, TxnSnapshot};
 
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::txn::{TxnAuthority, TxnStore};
+
+/// Copies the authorized transaction's buffered writes into a bounded RECALL input.
+/// Refuses with the transaction error when the txn is not active for this authority.
+/// On any refusal `inputs` may hold a partial overlay, and the caller discards it.
+pub fn attach_recall_overlay(
+    store: &TxnStore,
+    authority: &TxnAuthority,
+    txn_id: [u8; 16],
+    inputs: &mut ExactRecallInputs<'_>,
+) -> Result<(), OpError> {
+    store.with_scoped_buffer(txn_id, authority, |buf| {
+        inputs.attach_txn_overlay();
+        let mut encodes: Vec<_> = buf.encodes.iter().collect();
+        encodes.sort_by_key(|encode| encode.memory_id);
+        for encode in encodes {
+            let edges = encode
+                .edges
+                .iter()
+                .map(|edge| (edge.kind, edge.target, edge.weight))
+                .collect();
+            inputs
+                .overlay_encode(
+                    encode.metadata.clone(),
+                    encode.text.clone(),
+                    encode.vector,
+                    edges,
+                )
+                .map_err(map_overlay_error)?;
+        }
+        let mut links: Vec<_> = buf.links.iter().collect();
+        links.sort_by_key(|link| (link.source, link.kind, link.target));
+        for link in links {
+            inputs
+                .overlay_link(link.source, link.kind, link.target, link.weight)
+                .map_err(map_overlay_error)?;
+        }
+        let mut unlinks: Vec<_> = buf.unlinked_edges.iter().copied().collect();
+        unlinks.sort_unstable();
+        for (source, kind, target) in unlinks {
+            inputs
+                .overlay_unlink(source, kind, target)
+                .map_err(map_overlay_error)?;
+        }
+        let mut tombstones: Vec<_> = buf.tombstoned.iter().copied().collect();
+        tombstones.sort_unstable();
+        for id in tombstones {
+            inputs.overlay_tombstone(id).map_err(map_overlay_error)?;
+        }
+        Ok(())
+    })
+}
+
+fn map_overlay_error(error: QueryExecutionError) -> OpError {
+    match error {
+        QueryExecutionError::Records(
+            cause @ brain_planner::executor::ResidentSpaceRecordsError::SearchBudget { .. },
+        ) => OpError::RecallQuota(cause),
+        error => OpError::RecallPlan(error),
+    }
+}
 
 /// Build a clone of `ctx.executor` with a snapshot of the txn's
 /// buffer attached. Returns the original executor if `txn_id` is

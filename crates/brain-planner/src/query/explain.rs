@@ -28,17 +28,23 @@ impl PhysicalPlan {
 
 impl ExactRecallPlan {
     /// Render the known plan and the physical outcome contingent on an embedding.
+    /// A claim lane is rendered beside the ranked pipeline, never inside it.
     #[must_use]
     pub fn explain(&self, limit: NonZeroUsize, if_embedded: Option<&Self>) -> String {
         let mut output = scope_header("PhysicalPlan", self.scope());
         writeln!(output, "  effective_limit={limit} cost=unknown")
             .expect("writing to a String cannot fail");
-        match self {
-            Self::Empty(_) => output.push_str("  Empty estimate=exact(0)\n"),
-            Self::Pipeline(plan) => render_physical(&mut output, plan, 1, false)
+        match self.pipeline() {
+            None => output.push_str("  Empty estimate=exact(0)\n"),
+            Some(plan) => render_physical(&mut output, plan, 1, false)
                 .expect("writing to a String cannot fail"),
         }
-        if let Some(Self::Pipeline(plan)) = if_embedded {
+        if let Some(claim) = self.claim() {
+            output.push_str("  ClaimLookup beside=ranked\n");
+            render_physical(&mut output, claim.leaf(), 2, false)
+                .expect("writing to a String cannot fail");
+        }
+        if let Some(plan) = if_embedded.and_then(Self::pipeline) {
             output.push_str("  If embedding is available choice=estimated/deferred\n");
             render_physical(&mut output, plan, 2, true).expect("writing to a String cannot fail");
         }
@@ -157,6 +163,7 @@ fn render_physical(
             UnaryOperator::Hydrate { include_edges } => {
                 write!(output, "Hydrate include_edges={include_edges}")?;
             }
+            UnaryOperator::TxnOverlay => write!(output, "TxnOverlay")?,
         },
         PhysicalPlan::Fuse(node) => write!(output, "Fuse rrf_k={}", node.rrf_k())?,
     }

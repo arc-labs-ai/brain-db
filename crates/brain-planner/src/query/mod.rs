@@ -8,8 +8,9 @@ mod scope;
 
 pub use budget::{Estimate, OperatorBudget, OperatorMetrics, QueryBudget, QueryBudgetError};
 pub use logical::*;
+pub use physical::UnsupportedShape;
 pub use physical::{
-    AccessStrategy, ExactRecallLoweringError, ExactRecallPlan, PhysicalAccess, PhysicalFuse,
-    PhysicalPlan, PhysicalPlanError, PhysicalUnary, UnaryOperator,
+    AccessStrategy, ClaimLane, ClaimedRecall, ExactRecallLoweringError, ExactRecallPlan,
+    PhysicalAccess, PhysicalFuse, PhysicalPlan, PhysicalPlanError, PhysicalUnary, UnaryOperator,
 };
 pub use scope::*;

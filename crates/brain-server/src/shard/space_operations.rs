@@ -1365,6 +1365,25 @@ impl SpaceOperations {
         let deadline =
             brain_planner::executor::QueryDeadline::new(deadline_at, cancellation.token());
         deadline.check().map_err(OpError::RecallInterrupted)?;
+        let (pinned_reader, txn_context) = if let Some(txn_id) = request.txn_id {
+            let authority = ctx
+                .transaction_authority()
+                .cloned()
+                .ok_or(OpError::TxnNotFound)?;
+            let reader = ctx
+                .transaction_space_reader(txn_id)?
+                .ok_or(OpError::TxnNotFound)?;
+            (
+                Some(Arc::new(reader.share_for_blocking())),
+                Some(brain_ops::handlers::recall::RecallTxnContext::new(
+                    txn_id,
+                    authority,
+                    Arc::clone(&ctx.txn_store),
+                )),
+            )
+        } else {
+            (None, None)
+        };
         let query = glommio::timer::timeout(
             deadline_at.saturating_duration_since(std::time::Instant::now()),
             async {
@@ -1384,24 +1403,28 @@ impl SpaceOperations {
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     deadline.check().map_err(OpError::RecallInterrupted)?;
-                    self.with_resident(&caller, |resident, scope, binding| {
-                        let result = query.execute(resident, deadline, |subject| {
+                    self.with_recall_resident(
+                        &caller,
+                        pinned_reader.as_deref(),
+                        |reader, scope, binding| {
+                            let result = query.execute(reader, deadline, txn_context, |subject| {
+                                #[cfg(feature = "wal-crash-test-hooks")]
+                                tracing::debug!("recall worker key lookup");
+                                scope.replay_payload_key(binding, subject)
+                            });
                             #[cfg(feature = "wal-crash-test-hooks")]
-                            tracing::debug!("recall worker key lookup");
-                            scope.replay_payload_key(binding, subject)
-                        });
-                        #[cfg(feature = "wal-crash-test-hooks")]
-                        tracing::debug!(
-                            cancelled = matches!(
-                                &result,
-                                Err(OpError::RecallInterrupted(
-                                    brain_planner::executor::QueryInterrupted::Cancelled
-                                ))
-                            ),
-                            "recall worker finished"
-                        );
-                        result
-                    })
+                            tracing::debug!(
+                                cancelled = matches!(
+                                    &result,
+                                    Err(OpError::RecallInterrupted(
+                                        brain_planner::executor::QueryInterrupted::Cancelled
+                                    ))
+                                ),
+                                "recall worker finished"
+                            );
+                            result
+                        },
+                    )
                 })
             })
             .await
@@ -1598,9 +1621,10 @@ impl SpaceOperations {
         }
     }
 
-    fn with_resident<T>(
+    fn with_recall_resident<T>(
         &self,
         caller: &RequestCaller,
+        pinned: Option<&ResidentSpaceUse>,
         read: impl FnOnce(
             &ResidentSpaceUse,
             &GenerationRootKeys<'_, Arc<FileReplica>>,
@@ -1612,10 +1636,32 @@ impl SpaceOperations {
         let namespace = self.authenticated_namespace(&owner, caller)?;
         let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
         let identity = ready.resident.identity();
-        let operation = ready.resident.try_acquire(identity).map_err(unavailable)?;
+        if pinned.is_some_and(|pinned| pinned.identity() != identity) {
+            return Err(OpError::TxnNotFound);
+        }
+        let owned_operation = if pinned.is_none() {
+            Some(ready.resident.try_acquire(identity).map_err(unavailable)?)
+        } else {
+            None
+        };
+        let operation = pinned
+            .or(owned_operation.as_ref())
+            .expect("reader selected");
         let (keystore, ring) = ready.custody.parts_mut();
         let keys = GenerationRootKeys::new(identity, keystore, ring).map_err(unavailable)?;
-        read(&operation, &keys, ready.binding)
+        read(operation, &keys, ready.binding)
+    }
+
+    fn with_resident<T>(
+        &self,
+        caller: &RequestCaller,
+        read: impl FnOnce(
+            &ResidentSpaceUse,
+            &GenerationRootKeys<'_, Arc<FileReplica>>,
+            GenerationBindingId,
+        ) -> Result<T, OpError>,
+    ) -> Result<T, OpError> {
+        self.with_recall_resident(caller, None, read)
     }
 
     fn authenticated_namespace(

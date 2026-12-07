@@ -40,6 +40,7 @@ pub mod registry;
 pub mod relation;
 pub mod schema;
 pub mod space;
+mod space_claim;
 mod space_encode_receipt;
 mod space_placement;
 mod space_repair_journal;
@@ -216,6 +217,10 @@ pub use schema::store::{
 };
 pub use space::purge::{space_purge, SpacePurgeError, SpacePurgeReport};
 pub use space::{space_set_activity, SpaceOpError};
+pub use space_claim::{
+    apply_space_claim_in_txn, read_space_claim_receipt, SpaceClaim, SpaceClaimCorruption,
+    SpaceClaimError, SpaceClaimInvalid, SpaceClaimOutcome, SpaceClaimReceipt,
+};
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
     SpaceEncodeReceiptError, SpaceEncodeReceiptInsert,

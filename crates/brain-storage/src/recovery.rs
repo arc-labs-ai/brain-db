@@ -178,6 +178,17 @@ pub trait RecoverySinks {
         ))
     }
 
+    /// Commit a standalone claim through its exact generation owner.
+    fn apply_space_claim(
+        &self,
+        _lsn: crate::wal::record::Lsn,
+        _record: &crate::wal::payload::SpaceClaimPayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "exact space claim recovery owner is unavailable".into(),
+        ))
+    }
+
     /// The store that owns `namespace`'s rows — the one a tenant read of that
     /// namespace resolves through.
     ///
@@ -515,6 +526,16 @@ pub enum RecoveryError {
         source: crate::wal::payload::SpaceTransactionPayloadError,
     },
 
+    #[error("space claim at LSN {lsn} has an invalid WAL envelope")]
+    InvalidSpaceClaimEnvelope { lsn: u64 },
+
+    #[error("space claim decode error at LSN {lsn}: {source}")]
+    SpaceClaimDecode {
+        lsn: u64,
+        #[source]
+        source: crate::wal::payload::SpaceClaimPayloadError,
+    },
+
     #[error("WAL starts at LSN {found}, past the first unresolved LSN {expected}")]
     MissingReplayPrefix { expected: u64, found: u64 },
 
@@ -811,6 +832,31 @@ pub fn recover(
             }
             sinks
                 .apply_space_transaction(record.lsn, &payload)
+                .map_err(|source| RecoveryError::SinkError { lsn, source })?;
+            records_replayed += 1;
+            advance_tail(
+                &reader,
+                lsn,
+                &mut last_good_lsn,
+                &mut good_tail_offset,
+                &mut good_tail_segment_seq,
+            );
+            continue;
+        }
+
+        if record.kind == crate::wal::kinds::WalRecordKind::SpaceClaim {
+            use crate::wal::payload::SpaceClaimPayload;
+
+            if active_txn.is_some() || record.flags != 0 {
+                return Err(RecoveryError::InvalidSpaceClaimEnvelope { lsn });
+            }
+            let payload = SpaceClaimPayload::decode(&record.payload)
+                .map_err(|source| RecoveryError::SpaceClaimDecode { lsn, source })?;
+            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64 {
+                return Err(RecoveryError::InvalidSpaceClaimEnvelope { lsn });
+            }
+            sinks
+                .apply_space_claim(record.lsn, &payload)
                 .map_err(|source| RecoveryError::SinkError { lsn, source })?;
             records_replayed += 1;
             advance_tail(
@@ -1397,6 +1443,7 @@ mod tests {
         unavailable_tenant: bool,
         exact: std::cell::RefCell<Vec<u64>>,
         exact_transactions: std::cell::RefCell<Vec<(u64, usize)>>,
+        exact_claims: std::cell::RefCell<Vec<(u64, brain_core::StatementId)>>,
         unresolved: Option<u64>,
     }
 
@@ -1410,6 +1457,7 @@ mod tests {
                 unavailable_tenant: false,
                 exact: std::cell::RefCell::new(Vec::new()),
                 exact_transactions: std::cell::RefCell::new(Vec::new()),
+                exact_claims: std::cell::RefCell::new(Vec::new()),
                 unresolved: None,
             }
         }
@@ -1485,6 +1533,17 @@ mod tests {
             self.exact_transactions
                 .borrow_mut()
                 .push((lsn.raw(), record.operations().len()));
+            Ok(())
+        }
+
+        fn apply_space_claim(
+            &self,
+            lsn: Lsn,
+            record: &crate::wal::payload::SpaceClaimPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.exact_claims
+                .borrow_mut()
+                .push((lsn.raw(), record.claim().statement_id()));
             Ok(())
         }
 
@@ -1581,6 +1640,128 @@ mod tests {
         SpaceTransactionPayload::new(first.identity(), tid(9), vec![first, second])
             .unwrap()
             .wal_record()
+    }
+
+    fn exact_claim_record() -> WalRecord {
+        let identity = crate::SpaceIdentity::new(
+            crate::NamespaceUuid::from_bytes(uuid(1)),
+            aid(2),
+            uuid::Uuid::from_bytes(uuid(2)),
+        )
+        .unwrap();
+        let claim = crate::wal::payload::SpaceClaim::new(
+            brain_core::StatementId::from_bytes(uuid(9)),
+            brain_core::StatementKind::Fact,
+            [11; 16],
+            "ns:predicate".into(),
+            brain_core::StatementObject::Value(brain_core::StatementValue::Text("value".into())),
+            0.9,
+            1,
+            1,
+            0,
+            None,
+            None,
+            None,
+            vec![MemoryId::pack(1, 9, 1)],
+        )
+        .unwrap();
+        crate::wal::payload::SpaceClaimPayload::new(identity, rid(8), [9; 32], 10, claim)
+            .unwrap()
+            .wal_record()
+    }
+
+    #[test]
+    fn space_claim_recovery_dispatches_to_exact_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        write_via_wal(&wal, vec![exact_claim_record()]);
+        let sinks = Sinks::new();
+        let (report, _) = recover(&mut arena, &wal, uuid(1), &sinks).unwrap();
+        assert_eq!(
+            *sinks.exact_claims.borrow(),
+            [(1, brain_core::StatementId::from_bytes(uuid(9)))]
+        );
+        assert!(sinks.applied().is_empty());
+        assert_eq!(report.records_replayed, 1);
+    }
+
+    #[test]
+    fn recovery_rejects_space_claim_identity_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let mut record = exact_claim_record();
+        record.space_id_lo64 ^= 1;
+        write_via_wal(&wal, vec![record]);
+        let sinks = Sinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::InvalidSpaceClaimEnvelope { lsn: 1 })
+        ));
+        assert!(sinks.exact_claims.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
+    }
+
+    #[test]
+    fn recovery_rejects_space_claim_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let mut record = exact_claim_record();
+        record.flags = FLAG_SUBSCRIBE_EVENT;
+        write_via_wal(&wal, vec![record]);
+        let sinks = Sinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::InvalidSpaceClaimEnvelope { lsn: 1 })
+        ));
+        assert!(sinks.exact_claims.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
+    }
+
+    #[test]
+    fn recovery_rejects_space_claim_inside_legacy_txn() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let begin = WalRecord::from_typed(
+            Lsn(1),
+            0,
+            10,
+            0xCAFE,
+            &WalPayload::TxnBegin(TxnBeginPayload {
+                txn_id: tid(88),
+                expected_record_count: 1,
+            }),
+        );
+        let mut claim = exact_claim_record();
+        claim.lsn = Lsn(2);
+        write_via_segment(&wal, &[begin, claim]);
+        let sinks = Sinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::InvalidSpaceClaimEnvelope { lsn: 2 })
+        ));
+        assert!(sinks.exact_claims.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
+    }
+
+    #[test]
+    fn recovery_rejects_space_claim_undecodable_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let mut record = exact_claim_record();
+        record.payload = vec![0; 5];
+        write_via_wal(&wal, vec![record]);
+        let sinks = Sinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::SpaceClaimDecode { lsn: 1, .. })
+        ));
+        assert!(sinks.exact_claims.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
     }
 
     #[test]

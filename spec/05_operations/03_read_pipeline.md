@@ -22,32 +22,28 @@ RECALL(cue_text, space_id, filter, max_results, ...) → RecallAnswer
 Brain runs a single pipeline on every request:
 
 ```
-RECALL → validate → embed cue → fan out to three retrievers
-       (semantic / lexical / graph, all always-wired)
-       → RRF fusion (adaptive k: 15 / 30 / 60 by pool size)
-       → filter chain (type, temporal, confidence, tombstone,
-         supersession, as-of) — six steps, then the limit cut
-       → recency boost, when the query carries a temporal signal
-       → cross-encoder rerank, when a model is loaded
-       → metadata enrichment from redb
+RECALL → validate → embed cue → lexical + ANN retrieval
+       → memory-to-memory graph expansion when `include_graph` is set
+         (seeded from top direct hits)
+       → claim lookup when `resolved_cell` declares a cell
+       → overlay the transaction's buffered writes when `txn_id` is set
+       → RRF fusion (k=30) → filter chain → limit
+       → hydrate from the pinned generation
        → membership: keep the answer set inside a relevance band,
          shape by cardinality → Single / Many / None
        → wire response
 ```
 
-**Exactly three retrievers**, and they are mandatory shard wiring — never
-`None`. Semantic, Lexical, Graph. There is **no temporal retriever**: the
-`PerRetrieverWeights` struct carries a fourth `temporal` field, but it is
-reserved for a future lane and the only thing reading it today is the recency
-boost's scale factor (§10). Time enters the read as a filter and a ranking term,
-not as a lane.
+Exact-space RECALL runs lexical and ANN lanes by default. The memory-to-memory
+edge graph lane runs only when `include_graph` is true. Claim lookup uses the
+caller-declared `resolved_cell`; the engine does not infer subjects or cells
+from cue text. A request using `scope = Namespace` is refused: exact-space
+RECALL is pinned to one `(namespace, space, generation)` snapshot.
 
-**RRF's smoothing constant is adaptive, not 60.** `adaptive_k` picks 15 for a
-candidate pool under 200, 30 under 2 000, and the textbook 60 above that
-(`crates/brain-planner/src/retrieval/fusion/logic.rs:29-43`). Brain's per-shard
-pools are small, so 15 is the common case — a smaller `k` emphasises the top of
-each lane's list. The fixed `DEFAULT_K = 60` survives as that function's
-large-pool bucket and as the cross-shard second pass (§12), nowhere else.
+Graph-reached memories that no direct lane found rank after direct hits; their
+ids appear in `trace.assembly.graph_only_demoted`. Claim results are returned in
+`claims`, not as a retriever lane. RRF uses the exact-space plan's fixed k=30.
+The default request runs lexical and ANN lanes only.
 
 **The rerank is a load gate, not a request flag.** There is no rerank field on
 `RecallRequest`, so there is nothing for a caller to opt into and no
@@ -69,37 +65,11 @@ a fixed top-K window. The relevance band (not a count) decides which memories
 belong to the answer; `max_results` is only a safety ceiling on how many members
 are returned, never the criterion that shapes the answer.
 
-### Recall scope — space (default) vs namespace-wide
+### Recall scope — exact space only
 
-RECALL carries a `scope` selector:
-
-```rust
-enum RecallScope { Space, Namespace }   // wire default: Space
-```
-
-- **`Space`** (default, unchanged): the request is served by the single shard the
-  caller's `(namespace, space)` hashes to (`shard_for_space`), and the pipeline
-  above runs once on that shard.
-- **`Namespace`**: the request spans **every space in the caller's own namespace**.
-  Because a namespace's spaces hash across shards (shared-nothing shards, each with
-  its own indexes), the connection layer **fans the RECALL out to all shards in
-  parallel**; each shard runs the retrieval pipeline with its scope filter widened
-  from `(namespace, space)` to `namespace_id` only (all spaces it holds), and
-  returns **raw scored candidates** (per-lane scores, not yet shaped). The router
-  then **globally merges** the per-shard pools (RRF), and the membership / precision
-  shaping runs **once over the merged pool** — so `Single`/`Many`/`None` and the
-  precision decision are computed globally, not per shard.
-
-Authorization reuses the existing `RECALL` permission: a key that may RECALL may
-request `scope = Namespace`. **Tenant-isolation invariant (non-negotiable):** a
-namespace-wide RECALL returns only rows of the caller's own `namespace_id`. Each
-shard's filter pins `namespace_id`, and the router never merges across namespaces —
-`scope = Namespace` can never surface another tenant's data. `act_as` still selects
-the effective identity; the namespace-wide span is over the *effective* namespace.
-
-`max_results` remains a global safety ceiling on the merged answer; each shard is
-additionally bounded to a per-shard top-K during fan-out so the merge cost stays
-proportional to one shard's work, not the whole corpus.
+RECALL reads one exact `(namespace, space, generation)` snapshot. `Space` is
+the wire default. `Namespace` scope is refused because this read path never
+widens its snapshot across spaces.
 
 ### Exact-space resident RECALL trace
 
@@ -119,9 +89,16 @@ The estimate is the physical plan's row estimate, written as `exact(N)`,
 `estimated(N)` or `unknown`.
 
 Records appear in lexical access, lexical filter, semantic access, semantic
-filter, rank, limit and hydrate order, omitting operators absent from the plan.
-Their names are `lexical-access`, `lexical-filter`, `semantic-access`,
-`semantic-filter`, `single-lane-rrf` or `fuse`, `limit` and `hydrate`.
+filter, graph expansion, rank, transaction overlay, limit, hydrate and claim
+lookup order, omitting operators absent from the plan. Their names are
+`lexical-access`, `lexical-filter`, `semantic-access`, `semantic-filter`,
+`graph-expand`, `single-lane-rrf` or `fuse`, `txn-overlay`, `limit`, `hydrate`
+and `claim-lookup`. `fuse` covers every ranked lane, the graph lane included.
+Graph expansion reports edge entries read and memories reached. The
+transaction overlay reports buffered entries and the fused candidates it
+covered, and its elapsed time is the overlay work inside the lexical and
+semantic lanes. A claim lane is planned beside the ranked pipeline; the
+exact-space executor does not run it, so its record is `skipped`.
 Access reports inspected work and emitted candidates. Lexical access rows
 combine the source rows inspected for postings rebuild and the posting
 entries visited during lookup, also listed individually as `source_rows`
@@ -336,13 +313,9 @@ opts into.
 
 #### subject_name
 
-An optional explicit subject hint for the precise grounded overlay, by name,
-resolved server-side across types. When empty (the default) the server mines
-subjects from the cue itself.
-
-This is **not a mode switch**. RECALL always runs the episodic associative path
-and overlays a precise grounded value when one is named exactly; this field only
-adds an explicit subject candidate to that overlay.
+An optional explicit subject hint. It does not select or resolve a claim cell;
+claim lookup uses only the caller-declared `resolved_cell`. The server never
+mines subjects from the cue.
 
 #### include_text
 
@@ -359,14 +332,10 @@ Whether each result carries its memory edges. Default false.
 
 #### include_graph
 
-Whether each result carries a typed-graph side-channel: the entities the memory
-mentions, the statements sourced from it, and the relations incident to those
-entities. Default false.
-
-If the memory was never extracted — no matching predicates declared, or a
-mention-less memory — the field stays absent even with the flag set. An empty
-enrichment and an un-requested one are therefore the same observation from the
-client's side, which is why the flag is explicit rather than inferred.
+Opt-in memory-to-memory edge expansion, seeded from direct lexical and ANN hits
+and bounded by the exact-space graph limits. Default false; when false, graph
+work does not run. This flag does not request entity, statement, or relation
+enrichment.
 
 #### trace
 
@@ -376,19 +345,14 @@ the data either way but discards it unless asked.
 
 #### txn_id
 
-When set, RECALL reads against a snapshot that includes the transaction's
-pending writes — read-your-writes.
-
-This is also the **only** path selector in RECALL, and it is not a mode the
-client chooses on relevance grounds: a request carrying a `txn_id` runs the txn
-path because read-your-writes requires the per-txn buffer overlay, which the
-lexical and graph retrievers do not see. Every other request runs the full
-retrieval path. There is no `consistency` argument — a read is either inside a
-transaction or it is not.
+When set, RECALL overlays that transaction's buffered writes on the pinned
+snapshot. Lexical, ANN, graph, and claim reads observe the transaction's own
+pending encodes, links, and forgets. Without `txn_id`, RECALL reads only the
+pinned generation snapshot.
 
 #### scope
 
-`Space` (the default) or `Namespace` — see "Recall scope" above.
+`Space` (the default). `Namespace` is refused; see "Recall scope" above.
 
 ### 3. The response
 
@@ -438,25 +402,18 @@ struct MemoryResult {
     fused_score: f32,                 // the post-fusion score it was ranked on
     rerank_score: Option<f32>,        // None unless a cross-encoder scored this hit
     edges: Option<Vec<EdgeView>>,     // if include_edges
-    graph: Option<GraphEnrichment>,   // if include_graph, and the memory was extracted
+    graph: Option<GraphEnrichment>,   // typed-graph enrichment; exact-space RECALL leaves it None
 }
 ```
 
 The response is a **frame**, not a single struct: the shape is shared with
 PLAN's and REASON's streamed replies, and a RECALL's answer arrives in one frame
 with `is_final: true`. There is no `partial` flag and no `total_candidates` on
-the wire — a namespace-wide fan-out that lost a shard reports it through the
-shard's own error, and the pre-filter pool size is visible only in
+the wire; the pre-filter pool size is visible only in
 `RecallTrace.filter_chain.before` under `trace: true`.
 
-`contributing_retrievers` and `fused_score` are empty / `0.0` inside a
-transaction and on a no-schema deployment, where the read runs the txn overlay
-rather than the retrieval engine.
-
-`GraphEnrichment`'s three lists are capped server-side so a heavily-mentioned
-memory cannot unbound the response: 16 entities (by mention recency), 5
-statements (by confidence, `is_current` only), 5 relations (by creation time,
-both directions).
+With `txn_id`, lexical, ANN, and optional graph lanes run over the pinned
+snapshot plus that transaction's buffered writes.
 
 #### The membership band (how the shape is decided)
 
@@ -605,10 +562,8 @@ Recency **is** a ranking term, but a deliberately small and conditional one.
   `temporal_weight = 0.5` the freshest possible memory earns at most *half of
   one* top-rank vote. It is a tie-breaker, never a signal that overrides
   genuine relevance.
-- **It uses the same `k` the fusion used** — `adaptive_k` for RRF, so typically
-  15 on Brain's small pools (half a top-rank vote ≈ 0.031), not the textbook 60.
-  Sizing the term to a fixed 60 while RRF fused at 15 would make it four to
-  seven times weaker than the contributions it exists to tie-break against.
+- **It uses the same `k` the fusion used** — k=30 for exact-space RRF, so a
+  half top-rank vote is `0.5 / 31 ≈ 0.016`.
   `temporal_weight` is the `temporal` field of `PerRetrieverWeights` — the
   reserved fourth weight. This boost is the only thing that reads it; there is
   no temporal retriever for it to weight.
@@ -640,17 +595,10 @@ RECALL with explicit `session_filter: Some([current])` — the filter chain scop
 the candidate pool before membership runs. The agent does not merge or re-rank result
 lists in its own layer; the DB returns the answer.
 
-### 12. The "across-shard" recall
+### 12. Exact-space routing
 
-For agents whose data spans multiple shards (rare), RECALL fans out:
-
-- Each shard runs its sub-recall in parallel, returning raw scored candidates (not shaped).
-- The router merges the per-shard pools with a **second RRF pass** over each hit's within-shard rank. That pass is a separate constant — `CROSS_SHARD_RRF_K = 60.0` (`crates/brain-ops/src/handlers/recall.rs:414,589`) — and it is **unweighted**: no per-retriever weight applies, because the inputs are whole shard results, not lanes. It is not the adaptive `k` of §1, and the two never interact.
-- See the "Recall scope — space vs namespace-wide" section above and [`../13_retrievers/01_rrf_fusion.md`](../13_retrievers/01_rrf_fusion.md).
-
-The membership answer is computed over the merged global candidate pool.
-
-This is transparent to the agent — it sees a single answer.
+RECALL is served by the one shard owning the exact space and never fans out
+across shards. `Namespace` scope is refused.
 
 ### 13. Latency
 
@@ -659,7 +607,6 @@ percentile has been measured:
 
 - p50 target: ~10 ms.
 - p99 target: ~25 ms.
-- cross-shard (2-3 shards) p99 target: ~30-50 ms.
 
 Latency scales with the candidate pool each lane fans out over and with filter
 complexity, not with a caller-chosen result count — there isn't one.
@@ -679,7 +626,8 @@ chooses only between the 200 and 400 ceilings. A larger answer set (a broad
 Target, not a measurement: ~5K-20K RECALLs per second per shard. Bounded by
 
 - embedder throughput for the cue (much higher on a cache hit — see [`02_write_pipeline.md`](02_write_pipeline.md) §11 for the reference embedding costs), and
-- the three lanes' own search cost over a 200-wide (or 400-wide) pool each.
+- the lexical and ANN search cost over their bounded candidate pools; optional
+graph and claim work is governed by its request-specific limits.
 
 Shards are the unit of parallelism, so higher throughput means more shards.
 
@@ -694,14 +642,9 @@ For very large texts (~MB each), the response size grows correspondingly.
 
 ### 16. The "include_graph=true" cost
 
-Including the typed-graph side-channel runs server-side lookups per result:
-the entities the memory mentions, the statements sourced from it, and the
-relations incident to those entities. It is the alternative to the client
-issuing `ENTITY_GET` / `STATEMENT_LIST` / `RELATION_LIST_FROM` per hit, which is
-strictly more round trips for the same data.
-
-Cost scales with the memory's graph fan-out, not with its text size. A
-mention-less memory costs nothing extra and comes back with the field absent.
+Setting `include_graph` runs bounded memory-to-memory edge expansion from the
+direct ranked hits. Its work is bounded by the configured graph seed, depth,
+fanout, and edge-entry limits; without the flag, this lane does not run.
 
 ### 17. The "include_edges=true" cost
 
@@ -711,7 +654,7 @@ memories; proportional to fan-out for a heavily-linked one.
 ### 18. The "ids-only" default
 
 A client that wants just ids and scores does nothing: `include_text`,
-`include_edges` and `include_graph` all default to false, so the default
+`include_edges` and `include_graph` default to false, so the default
 response is small and fast. Every payload the response can carry is opt-in.
 
 ### 19. The `None` semantics
@@ -767,9 +710,12 @@ struct RecallTrace {
 
 #### 21a. Per-retriever candidates
 
-Each of the three always-wired lanes (semantic / lexical / graph) already
-reported its terminal status, latency, and an aggregate `candidate_count`. It
-now also reports the candidates themselves:
+Each lane that runs reports its terminal status, latency, candidate count, and
+configured work limit. The trace includes lexical and semantic (ANN) lanes,
+plus Graph when `include_graph` is set. Claim results are reported in `claims`,
+not as a retriever lane. Assembly records graph-only demotions and
+statement-sourced results where applicable. It also reports sampled candidates
+for lanes that produce ranked items:
 
 ```rust
 struct RecallTraceRetriever {
@@ -848,12 +794,11 @@ between knowing "confidence filtering went from 26 to 25" and knowing
 "confidence filtering dropped memory `<id>`" — the latter is what turns "why
 didn't memory X make the answer" from a guess into a lookup.
 
-**Why the split.** The filter chain (`crates/brain-planner/src/retrieval/filters/logic.rs`)
-runs over the fused set produced by RECALL's three retriever lanes, and that
-set is not Memory-only — the graph lane can surface `Statement`- and
-`Relation`-backed candidates alongside the semantic/lexical lanes' `Memory`
-hits, so every filter step is written generically over the full
-`RankedItemId` union (`Memory` / `Statement` / `Entity` / `Relation`).
+**Why the split.** Exact-space RECALL lanes are lexical, semantic (ANN), and,
+when `include_graph` is set, graph. Graph-reached memories that no direct lane
+found rank after direct hits and their ids are recorded in
+`trace.assembly.graph_only_demoted`. Claim results addressed by `resolved_cell`
+are reported in the response's `claims`, not as a retriever lane.
 `dropped_by_type` / `dropped_by_temporal` / `dropped_by_confidence` /
 `dropped_by_tombstone` stay plain `Vec<WireMemoryId>` because, for RECALL,
 these four steps only ever drop `Memory` items in practice. The remaining
@@ -911,11 +856,10 @@ struct RecallTraceFusionItem {
 `RecallTrace.fusion` has no aggregate-count precedent — nothing in the
 `trace: false`-equivalent counts summarized fusion below the per-retriever
 level at all. On `trace: true`, for each item RRF admitted to the candidate
-pool, `lane_scores` lists which of the three lanes contributed to it and that
-lane's own raw score, so a caller can see that a given fused item was surfaced
-by both semantic (0.81) and graph (0.65) but not lexical, and how that
-combination produced its `rrf_score`. `fusion` is `None` when tracing wasn't
-requested or when fusion produced no items.
+pool, `lane_scores` lists the lanes that contributed and each lane's raw score.
+The trace also reports lane candidate counts and limits, graph-only demotions,
+and statement-sourced items. `fusion` is `None` when tracing was not requested
+or when fusion produced no items.
 
 #### 21e. Why full detail, not counts-only or id-only
 

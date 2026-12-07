@@ -2,10 +2,14 @@
 //!
 //! RECALL is one verb, one code path: every request walks the same
 //! plan → fan-out → fuse → filter → enrich → project pipeline, and then
-//! hands the pool to `brain_planner::resolution::resolve`. Shards always wire
-//! all three retrievers (semantic + lexical + graph) at spawn — there is no
-//! "substrate-only" fallback. A schema upload does not gate retrieval; it only
-//! narrows what STATEMENT_CREATE / RELATION_CREATE / predicate filters accept.
+//! hands the pool to `brain_planner::resolution::resolve`. A space recall
+//! plans a semantic lane and a lexical lane, plus a one-hop graph lane when
+//! the caller sets `include_graph`; memories only the graph reaches rank
+//! behind every direct hit and are listed in the trace's `graph_only_demoted`.
+//! Claim options (`subject_name`, `resolved_cell`, `claims_cursor`) and
+//! `scope=Namespace` are refused with the field named. A schema upload does
+//! not gate retrieval; it only narrows what STATEMENT_CREATE / RELATION_CREATE
+//! / predicate filters accept.
 //!
 //! **Retrieval produces candidates; it does not produce an answer.** Nothing
 //! in this file decides a shape. The pool reaches
@@ -33,16 +37,14 @@
 //! key, while attribution decides which subject WITHIN that scope a readable
 //! row is about.
 //!
-//! In-txn reads: when the caller passes `req.txn_id`, the per-txn
-//! buffer is overlaid on the committed result so RECALL inside a
-//! transaction sees its own pending ENCODE writes (read-your-writes).
-//! Tombstoned ids from the txn buffer are dropped from the committed
-//! side before the merge.
+//! In-txn reads: when the caller passes `req.txn_id`, the transaction's
+//! pending writes are overlaid on the committed result, so RECALL inside a
+//! transaction sees its own writes (read-your-writes) and never a row the
+//! transaction deleted.
 
 use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-#[cfg(test)]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -56,9 +58,9 @@ use brain_planner::executor::{
     ResidentSpaceRecordsError, ResidentSpaceUse,
 };
 use brain_planner::query::{
-    AnnTopK, BoundQuery, Estimate, ExactRecallPlan, Filter, Fuse, Hydrate, LexicalTopK, Limit,
-    LogicalPlan, LogicalPlanError, OperatorMetrics, PhysicalPlan, QueryScope, RowPredicateSummary,
-    ScopeScan,
+    AnnTopK, BoundQuery, Estimate, ExactRecallPlan, Filter, Fuse, GraphExpand, Hydrate,
+    LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorMetrics, PhysicalPlan, QueryScope,
+    RowPredicateSummary, ScopeScan,
 };
 use brain_planner::retrieval::executor::{
     execute as retrieval_execute, ExecutionError, QueryMetadata, QueryResult, RerankOutcome,
@@ -228,6 +230,10 @@ pub async fn handle_recall(
     resolve_gathered(gathered, &req, ctx, recall_started)
 }
 
+// Graph expansion walks one hop and reads at most this many edges per seed.
+const GRAPH_DEPTH: usize = 1;
+const GRAPH_FANOUT: usize = 200;
+
 fn refuse_unsupported_resident_recall(req: &mut RecallRequest) -> Result<(), OpError> {
     if req.scope != RecallScopeWire::Space {
         return Err(OpError::InvalidRequest(
@@ -239,19 +245,19 @@ fn refuse_unsupported_resident_recall(req: &mut RecallRequest) -> Result<(), OpE
         .take()
         .filter(|sessions| !sessions.is_empty());
     normalize_recall_request(req)?;
-    if req.txn_id.is_some() {
-        return Err(OpError::InvalidRequest(
-            "space recall requires committed records".into(),
-        ));
-    }
-    if req.include_graph
-        || !req.subject_name.is_empty()
-        || req.resolved_cell.is_some()
-        || !req.claims_cursor.is_empty()
-    {
-        return Err(OpError::InvalidRequest(
-            "space passage recall requires a cue without graph or claim options".into(),
-        ));
+    let unsupported = if !req.subject_name.is_empty() {
+        Some("subject_name")
+    } else if req.resolved_cell.is_some() {
+        Some("resolved_cell")
+    } else if !req.claims_cursor.is_empty() {
+        Some("claims_cursor")
+    } else {
+        None
+    };
+    if let Some(field) = unsupported {
+        return Err(OpError::InvalidRequest(format!(
+            "recall: {field} needs claim recall, which space recall does not serve"
+        )));
     }
     Ok(())
 }
@@ -282,14 +288,21 @@ fn bind_resident_recall(
     )
     .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
 
-    let plan = resident_recall_plan(&bound, req.include_edges)
-        .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
+    let plan = resident_recall_plan(
+        &bound,
+        req.include_edges,
+        req.include_graph,
+        req.txn_id.is_some(),
+    )
+    .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
     Ok((bound, plan))
 }
 
 fn resident_recall_plan(
     bound: &BoundQuery,
     include_edges: bool,
+    include_graph: bool,
+    include_txn_overlay: bool,
 ) -> Result<LogicalPlan, LogicalPlanError> {
     let limit = bound.limit().get();
     let filter_lane = |lane| {
@@ -299,15 +312,19 @@ fn resident_recall_plan(
             Ok(lane)
         }
     };
-    let mut lanes = Vec::new();
-    if let Some(dimension) = bound.vector_dimension() {
-        let ann = AnnTopK::new(bound, dimension, limit)?;
-        lanes.push(filter_lane(LogicalPlan::AnnTopK(ann))?);
-    }
-    if bound.has_cue() {
-        let lexical = LexicalTopK::new(bound, limit)?;
-        lanes.push(filter_lane(LogicalPlan::LexicalTopK(lexical))?);
-    }
+    let direct_lanes = || -> Result<Vec<LogicalPlan>, LogicalPlanError> {
+        let mut lanes = Vec::new();
+        if let Some(dimension) = bound.vector_dimension() {
+            let ann = AnnTopK::new(bound, dimension, limit)?;
+            lanes.push(filter_lane(LogicalPlan::AnnTopK(ann))?);
+        }
+        if bound.has_cue() {
+            let lexical = LexicalTopK::new(bound, limit)?;
+            lanes.push(filter_lane(LogicalPlan::LexicalTopK(lexical))?);
+        }
+        Ok(lanes)
+    };
+    let mut lanes = direct_lanes()?;
     if lanes.is_empty() {
         // Without a retrieval lane, no row can enter the candidate set.
         let scan = LogicalPlan::ScopeScan(ScopeScan::new(bound)?);
@@ -315,8 +332,19 @@ fn resident_recall_plan(
         return Ok(LogicalPlan::Filter(empty).rewrite(std::num::NonZeroUsize::MIN));
     }
 
+    if include_graph {
+        // The graph lane expands from the direct lanes' fused hits, one hop.
+        let seeds = LogicalPlan::Fuse(Fuse::new(direct_lanes()?)?);
+        let graph = GraphExpand::new(seeds, GRAPH_DEPTH, GRAPH_FANOUT)?;
+        lanes.push(LogicalPlan::GraphExpand(graph));
+    }
     let fused = LogicalPlan::Fuse(Fuse::new(lanes)?);
-    let limited = LogicalPlan::Limit(Limit::new(fused, limit)?);
+    let ranked = if include_txn_overlay {
+        LogicalPlan::TxnOverlay(brain_planner::query::TxnOverlay::new(fused)?)
+    } else {
+        fused
+    };
+    let limited = LogicalPlan::Limit(Limit::new(ranked, limit)?);
     Ok(LogicalPlan::Hydrate(Hydrate::new(limited, include_edges)?))
 }
 
@@ -368,6 +396,28 @@ pub fn explain_resident_recall(
         plan_text: known.explain(limit, if_embedded.as_ref()),
         estimated_cost_ms: 0.0,
     })
+}
+
+/// Authorized transaction context used to attach its bounded read overlay.
+pub struct RecallTxnContext {
+    txn_id: [u8; 16],
+    authority: crate::handlers::txn::TxnAuthority,
+    store: Arc<crate::TxnStore>,
+}
+
+impl RecallTxnContext {
+    #[must_use]
+    pub fn new(
+        txn_id: [u8; 16],
+        authority: crate::handlers::txn::TxnAuthority,
+        store: Arc<crate::TxnStore>,
+    ) -> Self {
+        Self {
+            txn_id,
+            authority,
+            store,
+        }
+    }
 }
 
 fn lower_resident_recall(
@@ -430,6 +480,7 @@ impl ResidentRecall {
         self,
         resident: &ResidentSpaceUse,
         deadline: QueryDeadline,
+        txn_context: Option<RecallTxnContext>,
         keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
     ) -> Result<RecallResponseFrame, OpError> {
         deadline.check().map_err(OpError::RecallInterrupted)?;
@@ -446,13 +497,21 @@ impl ResidentRecall {
         )?;
         let identity = plan.scope().identity();
         let req = self.request;
-        let inputs = ExactRecallInputs::new(
+        let mut inputs = ExactRecallInputs::new(
             &req.cue_text,
             self.query_vector
                 .as_ref()
                 .map(|(model, vector)| (*model, vector)),
             req.confidence_threshold,
         );
+        if let Some(txn) = txn_context {
+            crate::state::txn_lens::attach_recall_overlay(
+                &txn.store,
+                &txn.authority,
+                txn.txn_id,
+                &mut inputs,
+            )?;
+        }
         let (matches, metrics) = resident
             .execute_exact_recall(
                 &plan,
@@ -556,6 +615,7 @@ impl ResidentRecall {
 
 struct ResidentTraceLane<'a> {
     operator: OperatorMetrics,
+    candidate_limit: u64,
     candidates: &'a [brain_index::RankedItem],
     predicate_evaluations: u64,
     predicate_rejections: u64,
@@ -571,6 +631,7 @@ impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
     fn from(lane: &'a RecallLaneMetrics) -> Self {
         Self {
             operator: lane.operator(),
+            candidate_limit: lane.limit().candidates(),
             candidates: lane.candidates(),
             predicate_evaluations: lane.predicate_evaluations(),
             predicate_rejections: lane.predicate_rejections(),
@@ -587,6 +648,8 @@ impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
 struct ResidentTraceStages<'a> {
     lexical: Option<ResidentTraceLane<'a>>,
     semantic: Option<ResidentTraceLane<'a>>,
+    graph: Option<ResidentTraceLane<'a>>,
+    graph_only: &'a [RankedItemId],
     fusion: Option<OperatorMetrics>,
     limit: Option<OperatorMetrics>,
     fusion_details: &'a [FusedItem],
@@ -597,9 +660,15 @@ struct ResidentTraceStages<'a> {
 
 impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
     fn from(metrics: &'a ExactRecallMetrics) -> Self {
+        let graph = metrics
+            .lanes()
+            .find(|(retriever, _)| *retriever == Retriever::Graph)
+            .map(|(_, lane)| ResidentTraceLane::from(lane));
         Self {
             lexical: metrics.lexical().map(ResidentTraceLane::from),
             semantic: metrics.semantic().map(ResidentTraceLane::from),
+            graph,
+            graph_only: metrics.graph_only(),
             fusion: metrics.fusion(),
             limit: metrics.limit(),
             fusion_details: metrics.fusion_details(),
@@ -661,25 +730,23 @@ fn resident_trace_retriever(
             candidates: Vec::new(),
         };
     };
-    let mut status_detail = format!(
-        "predicate_evaluations={} predicate_rejections={}",
-        lane.predicate_evaluations, lane.predicate_rejections,
-    );
-    if retriever == Retriever::Semantic {
-        write!(
-            status_detail,
-            " confidence_rejections={}",
-            lane.confidence_rejections
-        )
-        .expect("writing to String");
-    } else {
-        write!(
-            status_detail,
-            " source_rows={} posting_entries={}",
-            lane.source_rows, lane.posting_entries
-        )
-        .expect("writing to String");
-    }
+    let status_detail = match retriever {
+        Retriever::Graph => format!(
+            "limit={} edge_entries_read={}",
+            lane.candidate_limit, lane.source_rows,
+        ),
+        Retriever::Semantic => format!(
+            "predicate_evaluations={} predicate_rejections={} confidence_rejections={}",
+            lane.predicate_evaluations, lane.predicate_rejections, lane.confidence_rejections,
+        ),
+        Retriever::Lexical => format!(
+            "predicate_evaluations={} predicate_rejections={} source_rows={} posting_entries={}",
+            lane.predicate_evaluations,
+            lane.predicate_rejections,
+            lane.source_rows,
+            lane.posting_entries,
+        ),
+    };
     RecallTraceRetriever {
         name,
         status: RecallTraceRetrieverStatus::Success,
@@ -741,11 +808,18 @@ fn resident_recall_trace(
     let mut lexical = resident_trace_retriever(Retriever::Lexical, stages.lexical.as_ref());
     lexical.status_detail.push_str(" | ");
     lexical.status_detail.push_str(&stages.operators);
+    let mut retrievers = vec![
+        lexical,
+        resident_trace_retriever(Retriever::Semantic, stages.semantic.as_ref()),
+    ];
+    if stages.graph.is_some() {
+        retrievers.push(resident_trace_retriever(
+            Retriever::Graph,
+            stages.graph.as_ref(),
+        ));
+    }
     Some(Box::new(RecallTrace {
-        retrievers: vec![
-            lexical,
-            resident_trace_retriever(Retriever::Semantic, stages.semantic.as_ref()),
-        ],
+        retrievers,
         space_reads: stages
             .semantic
             .iter()
@@ -789,7 +863,7 @@ fn resident_recall_trace(
         total_latency_ms: stages.elapsed.as_secs_f64() * 1000.0 + embed_ms,
         fusion,
         assembly: RecallTraceAssembly {
-            graph_only_demoted: Vec::new(),
+            graph_only_demoted: memory_ids_wire(stages.graph_only),
             statement_sourced: Vec::new(),
             projector_dropped: Vec::new(),
             order_into_resolution: memory_ids_wire(ids),
@@ -3313,7 +3387,7 @@ mod tests {
     #[test]
     fn resident_recall_lowering_keeps_typed_cause() {
         use crate::error::ErrorCode;
-        use brain_planner::query::ExactRecallLoweringError;
+        use brain_planner::query::{ExactRecallLoweringError, UnsupportedShape};
         use std::error::Error as _;
 
         let identity = brain_storage::SpaceIdentity::new(
@@ -3334,19 +3408,17 @@ mod tests {
         let bare_lane = LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 1).unwrap());
 
         let error = lower_resident_recall(&bound, &bare_lane).expect_err("bare lane must refuse");
+        let expected = ExactRecallLoweringError::InvalidShape {
+            operator: "LexicalTopK",
+            cause: UnsupportedShape::ExpectedHydrate,
+        };
         assert!(matches!(
             &error,
-            OpError::RecallLowering(ExactRecallLoweringError::InvalidShape)
+            OpError::RecallLowering(cause) if *cause == expected
         ));
         assert_eq!(error.error_code(), ErrorCode::InternalError);
-        assert_eq!(
-            error.to_string(),
-            format!("internal error: {}", ExactRecallLoweringError::InvalidShape)
-        );
-        assert_eq!(
-            error.source().unwrap().downcast_ref(),
-            Some(&ExactRecallLoweringError::InvalidShape)
-        );
+        assert_eq!(error.to_string(), format!("internal error: {expected}"));
+        assert_eq!(error.source().unwrap().downcast_ref(), Some(&expected));
     }
 
     #[test]
@@ -4211,6 +4283,78 @@ mod tests {
     }
 
     #[test]
+    fn resident_recall_trace_lists_graph_lane() {
+        use brain_planner::query::OperatorBudget;
+
+        let space = brain_core::SpaceId(uuid::Uuid::from_u128(7));
+        let direct = RankedItemId::Memory(MemoryId::pack(1, 1, 1));
+        let reached = RankedItemId::Memory(MemoryId::pack(1, 2, 1));
+        let ids = [direct, reached];
+        let answer = crate::resolution::resolve_passages(&ids, Some(2), 0, &[]).unwrap();
+        let counts = OperatorBudget::new(5, 1, 0, 0);
+        let operator = OperatorMetrics::new(counts, counts, Duration::from_millis(3)).unwrap();
+        let candidates = [brain_index::RankedItem {
+            id: reached,
+            rank: 1,
+            score: 0.5,
+            snippet: None,
+        }];
+        let stages = ResidentTraceStages {
+            lexical: None,
+            semantic: None,
+            graph: Some(ResidentTraceLane {
+                operator,
+                candidate_limit: 4096,
+                candidates: &candidates,
+                predicate_evaluations: 0,
+                predicate_rejections: 0,
+                confidence_rejections: 0,
+                frame_opens: 0,
+                rows_scored: 0,
+                dead_rows: 0,
+                source_rows: 5,
+                posting_entries: 0,
+            }),
+            graph_only: &[reached],
+            fusion: None,
+            limit: None,
+            fusion_details: &[],
+            dropped_by_limit: &[],
+            operators: String::new(),
+            elapsed: Duration::from_millis(4),
+        };
+        let trace = resident_recall_trace(Some(stages), space, 0.0, &ids, &answer).unwrap();
+        let [_, _, graph] = trace.retrievers.as_slice() else {
+            panic!("expected lexical, semantic and graph retrievers");
+        };
+        assert_eq!(graph.name, RetrieverNameWire::Graph);
+        assert_eq!(graph.status, RecallTraceRetrieverStatus::Success);
+        assert_eq!(graph.status_detail, "limit=4096 edge_entries_read=5");
+        assert_eq!(graph.candidate_count, 1);
+        assert_eq!(graph.candidates[0].item_id, MemoryId::pack(1, 2, 1).raw());
+        assert_eq!(
+            trace.assembly.graph_only_demoted,
+            vec![MemoryId::pack(1, 2, 1).raw()]
+        );
+
+        let untraced_graph = ResidentTraceStages {
+            lexical: None,
+            semantic: None,
+            graph: None,
+            graph_only: &[],
+            fusion: None,
+            limit: None,
+            fusion_details: &[],
+            dropped_by_limit: &[],
+            operators: String::new(),
+            elapsed: Duration::ZERO,
+        };
+        let trace = resident_recall_trace(Some(untraced_graph), space, 0.0, &ids, &answer).unwrap();
+        assert_eq!(trace.retrievers.len(), 2);
+        assert!(trace.assembly.graph_only_demoted.is_empty());
+    }
+
+    #[test]
     fn resident_recall_trace_projects_measured_stages() {
         use brain_planner::query::OperatorBudget;
         use brain_planner::retrieval::fusion::RetrieverContribution;
@@ -4252,8 +4396,11 @@ mod tests {
         let over_wire_count = u64::from(u32::MAX) + 1;
         let stages = ResidentTraceStages {
             lexical: None,
+            graph: None,
+            graph_only: &[],
             semantic: Some(ResidentTraceLane {
                 operator: measured(84, over_wire_count, 4),
+                candidate_limit: 80,
                 candidates: &candidates,
                 predicate_evaluations: 83,
                 predicate_rejections: 1,
@@ -4580,6 +4727,21 @@ mod tests {
 
         req.cue_text = cue.into();
         req.include_graph = true;
+        req.txn_id = Some([1; 16]);
+        let expanded = explain_resident_recall(req.clone(), identity, deadline).unwrap();
+        let (known, conditional) = expanded
+            .plan_text
+            .split_once("  If embedding is available choice=estimated/deferred\n")
+            .unwrap();
+        for plan in [known, conditional] {
+            assert!(plan.contains("TxnOverlay"));
+            assert!(plan.contains("Fuse rrf_k="));
+            assert!(plan.contains("Access strategy=Graph"));
+            assert!(plan.contains("Access strategy=GenerationPostings"));
+        }
+        assert!(conditional.contains("ExactVectorScan row_cap="));
+
+        req.subject_name = "subject".into();
         let expected = refuse_unsupported_resident_recall(&mut req).unwrap_err();
         let actual = explain_resident_recall(req, identity, deadline).unwrap_err();
         assert!(matches!(&actual, OpError::InvalidRequest(_)));
@@ -4602,27 +4764,29 @@ mod tests {
 
         let mut req = req_with_max(10);
         req.txn_id = Some([1; 16]);
-        assert_refusal(req, "space recall requires committed records");
+        assert!(refuse_unsupported_resident_recall(&mut req).is_ok());
 
-        let graph_or_claim = "space passage recall requires a cue without graph or claim options";
         let mut req = req_with_max(10);
         req.include_graph = true;
-        assert_refusal(req, graph_or_claim);
+        assert!(refuse_unsupported_resident_recall(&mut req).is_ok());
 
+        let claim = |field: &str| {
+            format!("recall: {field} needs claim recall, which space recall does not serve")
+        };
         let mut req = req_with_max(10);
         req.subject_name = "subject".into();
-        assert_refusal(req, graph_or_claim);
+        assert_refusal(req, &claim("subject_name"));
 
         let mut req = req_with_max(10);
         req.resolved_cell = Some(brain_protocol::ResolvedCell {
             subject: [1; 16],
             predicate: "test:predicate".into(),
         });
-        assert_refusal(req, graph_or_claim);
+        assert_refusal(req, &claim("resolved_cell"));
 
         let mut req = req_with_max(10);
         req.claims_cursor = vec![1];
-        assert_refusal(req, graph_or_claim);
+        assert_refusal(req, &claim("claims_cursor"));
 
         let mut req = req_with_max(10);
         req.want = Some(brain_protocol::WantWire::Singular);

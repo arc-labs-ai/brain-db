@@ -5,7 +5,10 @@ use brain_core::SpaceId;
 use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
-use super::super::{AnnTopK, BoundQuery, Fuse, LexicalTopK, OperatorBudget};
+use super::super::{
+    AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Fuse, GraphExpand, Hydrate, LexicalTopK, Limit,
+    OperatorBudget, TxnOverlay,
+};
 use super::*;
 
 fn bound(cue: &str, vector: &[f32]) -> BoundQuery {
@@ -32,11 +35,13 @@ fn physical(bound: &BoundQuery) -> PhysicalPlan {
         PhysicalPlan::leaf(bound, bound.scope(), strategy, budget, estimate).expect("valid access")
     };
     let fuse = PhysicalPlan::fuse(
-        leaf(
-            AccessStrategy::ExactVectorScan { row_cap: 6 },
-            Estimate::Estimated(4),
-        ),
-        leaf(AccessStrategy::GenerationPostings, Estimate::Exact(0)),
+        vec![
+            leaf(
+                AccessStrategy::ExactVectorScan { row_cap: 6 },
+                Estimate::Estimated(4),
+            ),
+            leaf(AccessStrategy::GenerationPostings, Estimate::Exact(0)),
+        ],
         NonZeroU32::new(60).unwrap(),
         budget,
         Estimate::Unknown,
@@ -99,6 +104,106 @@ fn exact_recall_explain_marks_conditional_access_and_rank() {
     for component in vector {
         assert!(!rendered.contains(&component.to_string()));
     }
+}
+
+#[test]
+fn explain_renders_four_lane_fuse() {
+    let bound = bound("cue", &[1.0]);
+    let budget = OperatorBudget::new(8, 4, 256, 2);
+    let leaf = |strategy| {
+        PhysicalPlan::leaf(&bound, bound.scope(), strategy, budget, Estimate::Unknown)
+            .expect("valid access")
+    };
+    let plan = PhysicalPlan::fuse(
+        vec![
+            leaf(AccessStrategy::GenerationPostings),
+            leaf(AccessStrategy::ExactVectorScan { row_cap: 6 }),
+            leaf(AccessStrategy::Graph),
+            leaf(AccessStrategy::Claim),
+        ],
+        NonZeroU32::new(60).unwrap(),
+        budget,
+        Estimate::Unknown,
+    )
+    .expect("valid four-lane fusion");
+
+    let rendered = plan.explain();
+    let lines = rendered.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 6);
+    for (line, prefix) in lines.iter().skip(1).zip([
+        "  Fuse rrf_k=60 ",
+        "    Access strategy=GenerationPostings ",
+        "    Access strategy=ExactVectorScan row_cap=6 ",
+        "    Access strategy=Graph ",
+        "    Access strategy=Claim ",
+    ]) {
+        assert!(
+            line.starts_with(prefix),
+            "expected {prefix:?}, got {line:?}"
+        );
+    }
+}
+
+#[test]
+fn explain_renders_txn_overlay() {
+    let bound = bound("cue", &[1.0]);
+    let budget = OperatorBudget::default();
+    let input = PhysicalPlan::leaf(
+        &bound,
+        bound.scope(),
+        AccessStrategy::GenerationPostings,
+        budget,
+        Estimate::Unknown,
+    )
+    .unwrap();
+    let plan = PhysicalPlan::unary(input, UnaryOperator::TxnOverlay, budget, Estimate::Unknown);
+
+    let lines = plan
+        .explain()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[1].starts_with("  TxnOverlay budget("));
+    assert!(lines[2].starts_with("    Access strategy=GenerationPostings"));
+}
+
+#[test]
+fn exact_recall_explain_renders_graph_overlay_and_claim_lane() {
+    let bound = bound("cue", &[1.0]);
+    let ann = LogicalPlan::AnnTopK(AnnTopK::new(&bound, 1, 4).unwrap());
+    let lexical = || LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 4).unwrap());
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(lexical(), 1, 1).unwrap());
+    let fused = LogicalPlan::Fuse(Fuse::new(vec![ann, lexical(), graph]).unwrap());
+    let overlay = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
+    let limited = LogicalPlan::Limit(Limit::new(overlay, 1).unwrap());
+    let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+    let cell = ClaimCell::new([7; 16], "ns:private-predicate").unwrap();
+    let claim = ClaimLookup::new(&bound, cell).unwrap();
+    let plan = PhysicalPlan::lower_exact_recall_with_claims(&bound, &logical, Some(&claim))
+        .expect("valid claimed plan");
+
+    let rendered = plan.explain(bound.limit(), None);
+    let operators = rendered
+        .lines()
+        .skip(2)
+        .map(|line| line.split(" budget(").next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        operators,
+        [
+            "  Hydrate include_edges=false",
+            "    Limit limit=1",
+            "      TxnOverlay",
+            "        Fuse rrf_k=30",
+            "          Access strategy=ExactVectorScan row_cap=4096",
+            "          Access strategy=GenerationPostings",
+            "          Access strategy=Graph",
+            "  ClaimLookup beside=ranked",
+            "    Access strategy=Claim",
+        ],
+    );
+    assert!(!rendered.contains("private-predicate"));
 }
 
 #[test]

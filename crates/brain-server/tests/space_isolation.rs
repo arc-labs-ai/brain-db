@@ -21,7 +21,6 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-#[cfg(feature = "wal-crash-test-hooks")]
 use brain_protocol::envelope::error::ErrorResponse;
 use brain_protocol::envelope::request::{
     EncodeRequest, MemoryInspectRequest, RecallRequest, RequestBody, SpaceCreateRequest,
@@ -1088,7 +1087,6 @@ fn preview_requests(
     ]
 }
 
-#[cfg(feature = "wal-crash-test-hooks")]
 fn preview_error(response: (u16, ResponseBody), code: ErrorCodeWire) -> ErrorResponse {
     let (opcode, body) = response;
     assert_eq!(opcode, Opcode::Error.as_u16(), "{body:?}");
@@ -1631,6 +1629,15 @@ fn generation_data_snapshot(
 /// Recall the caller's own memories; returns the `memory_id`s in the result
 /// set. Scope is always the caller's own space — there is no client filter.
 async fn recall_ids(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u128> {
+    recall_ids_with_txn(client, stream_id, cue, None).await
+}
+
+async fn recall_ids_with_txn(
+    client: &mut TcpStream,
+    stream_id: u32,
+    cue: &str,
+    txn_id: Option<[u8; 16]>,
+) -> Vec<u128> {
     let req = RecallRequest {
         scope: Default::default(),
         trace: false,
@@ -1647,7 +1654,7 @@ async fn recall_ids(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u1
         include_graph: false,
         include_text: false,
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
-        txn_id: None,
+        txn_id,
         act_as: None,
         // No shape declared and no cell addressed: the answer is PASSAGES,
         // which is the honest shape for a question the engine was not given an
@@ -1669,6 +1676,374 @@ async fn recall_ids(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u1
         }
         other => panic!("expected RecallResp, got {other:?}"),
     }
+}
+
+struct TxnRecallFixture {
+    _data_dir: tempfile::TempDir,
+    server: Option<support_harness::Server>,
+    client: TcpStream,
+    foreign: TcpStream,
+    sibling: TcpStream,
+    first: [u8; 16],
+    space: [u8; 16],
+    second: [u8; 16],
+    cue: &'static str,
+}
+
+impl TxnRecallFixture {
+    async fn start() -> Self {
+        let data_dir = tempfile::tempdir().expect("isolated txn recall directory");
+        seed_test_namespace(data_dir.path());
+        let space = [0xB1u8; 16];
+        let sibling_space = [0xB2u8; 16];
+        let server = start_with_real_keystore(data_dir.path()).await;
+        let token = server.mint("test", space, brain_metadata::api_keys::bits::FULL);
+        let sibling_token =
+            server.mint("test", sibling_space, brain_metadata::api_keys::bits::FULL);
+        let mut client = TcpStream::connect(server.data_plane_addr)
+            .await
+            .expect("connect client");
+        let mut foreign = TcpStream::connect(server.data_plane_addr)
+            .await
+            .expect("connect foreign client");
+        let mut sibling = TcpStream::connect(server.data_plane_addr)
+            .await
+            .expect("connect sibling");
+        handshake_as(&mut client, &token).await;
+        handshake_as(&mut foreign, &token).await;
+        handshake_as(&mut sibling, &sibling_token).await;
+        create_space(&mut client, 1).await;
+        create_space(&mut sibling, 1).await;
+        Self {
+            _data_dir: data_dir,
+            server: Some(server),
+            client,
+            foreign,
+            sibling,
+            first: [0xB3; 16],
+            space,
+            second: [0xB4; 16],
+            cue: "buffered transaction recall marker",
+        }
+    }
+
+    async fn begin(client: &mut TcpStream, stream_id: u32, txn_id: [u8; 16]) {
+        let response = round_trip(
+            client,
+            stream_id,
+            RequestBody::TxnBegin(TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 30,
+                act_as: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            response.0,
+            Opcode::TxnBeginResp.as_u16(),
+            "{:?}",
+            response.1
+        );
+    }
+
+    async fn abort(client: &mut TcpStream, stream_id: u32, txn_id: [u8; 16]) {
+        let response = round_trip(
+            client,
+            stream_id,
+            RequestBody::TxnAbort(TxnAbortRequest { txn_id }),
+        )
+        .await;
+        assert_eq!(
+            response.0,
+            Opcode::TxnAbortResp.as_u16(),
+            "{:?}",
+            response.1
+        );
+    }
+
+    async fn finish(mut self) {
+        self.server.take().expect("server is running").stop().await;
+    }
+}
+
+async fn txn_recall_response(
+    client: &mut TcpStream,
+    stream_id: u32,
+    cue: &str,
+    txn_id: Option<[u8; 16]>,
+) -> (u16, ResponseBody) {
+    round_trip(
+        client,
+        stream_id,
+        RequestBody::Recall(RecallRequest {
+            txn_id,
+            ..recall_request_for_test(cue)
+        }),
+    )
+    .await
+}
+
+fn recall_memory_ids(response: (u16, ResponseBody)) -> Vec<u128> {
+    assert_eq!(response.0, Opcode::RecallResp.as_u16(), "{:?}", response.1);
+    let ResponseBody::Recall(result) = response.1 else {
+        panic!("expected RECALL response")
+    };
+    result
+        .memories
+        .iter()
+        .map(|memory| memory.memory_id)
+        .collect()
+}
+
+fn recall_request_for_test(cue: &str) -> RecallRequest {
+    RecallRequest {
+        scope: Default::default(),
+        trace: false,
+        cue_text: cue.into(),
+        subject_name: String::new(),
+        max_results: 50,
+        confidence_threshold: 0.0,
+        session_filter: None,
+        age_bound_unix_nanos: None,
+        as_of_record_time_unix_nanos: None,
+        kind_filter: None,
+        salience_floor: 0.0,
+        include_edges: false,
+        include_graph: false,
+        include_text: false,
+        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
+        txn_id: None,
+        act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_sees_buffered_writes() {
+    let mut fixture = TxnRecallFixture::start().await;
+    TxnRecallFixture::begin(&mut fixture.client, 3, fixture.first).await;
+    let (memory_id, _) = encode_in_transaction(
+        &mut fixture.client,
+        5,
+        fixture.cue,
+        [0xB5; 16],
+        fixture.first,
+    )
+    .await;
+    let pending =
+        txn_recall_response(&mut fixture.client, 7, fixture.cue, Some(fixture.first)).await;
+    assert_eq!(pending.0, Opcode::RecallResp.as_u16(), "{:?}", pending.1);
+    let ResponseBody::Recall(result) = pending.1 else {
+        panic!("expected RECALL response")
+    };
+    let memory = result
+        .memories
+        .iter()
+        .find(|memory| memory.memory_id == memory_id)
+        .expect("pending encode is recalled");
+    assert_eq!(memory.space_id, fixture.space);
+    assert_eq!(
+        memory.kind,
+        brain_protocol::shared::primitives::MemoryKindWire::Episodic
+    );
+    assert_eq!(memory.lsn, 0);
+    assert_eq!(memory.access_count, 0);
+    assert_eq!(memory.edges_out_count, 0);
+    assert_eq!(memory.edges_in_count, 0);
+    assert!(!recall_memory_ids(
+        txn_recall_response(&mut fixture.client, 9, fixture.cue, None).await
+    )
+    .contains(&memory_id));
+    TxnRecallFixture::abort(&mut fixture.client, 11, fixture.first).await;
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_never_sees_other_txn_or_space() {
+    let mut fixture = TxnRecallFixture::start().await;
+    TxnRecallFixture::begin(&mut fixture.client, 3, fixture.first).await;
+    TxnRecallFixture::begin(&mut fixture.client, 5, fixture.second).await;
+    let (memory_id, _) = encode_in_transaction(
+        &mut fixture.client,
+        7,
+        fixture.cue,
+        [0xB5; 16],
+        fixture.first,
+    )
+    .await;
+    assert!(!recall_memory_ids(
+        txn_recall_response(&mut fixture.client, 9, fixture.cue, Some(fixture.second)).await
+    )
+    .contains(&memory_id));
+    let foreign =
+        txn_recall_response(&mut fixture.foreign, 3, fixture.cue, Some(fixture.first)).await;
+    preview_error(foreign, ErrorCodeWire::TxnNotFound);
+    assert!(recall_memory_ids(
+        txn_recall_response(&mut fixture.foreign, 5, fixture.cue, None).await
+    )
+    .is_empty());
+    let sibling =
+        txn_recall_response(&mut fixture.sibling, 3, fixture.cue, Some(fixture.first)).await;
+    preview_error(sibling, ErrorCodeWire::TxnNotFound);
+    assert!(recall_memory_ids(
+        txn_recall_response(&mut fixture.sibling, 5, fixture.cue, None).await
+    )
+    .is_empty());
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_after_abort_sees_nothing() {
+    let mut fixture = TxnRecallFixture::start().await;
+    TxnRecallFixture::begin(&mut fixture.client, 3, fixture.first).await;
+    let (memory_id, _) = encode_in_transaction(
+        &mut fixture.client,
+        5,
+        fixture.cue,
+        [0xB5; 16],
+        fixture.first,
+    )
+    .await;
+    TxnRecallFixture::abort(&mut fixture.client, 7, fixture.first).await;
+    assert!(!recall_memory_ids(
+        txn_recall_response(&mut fixture.client, 9, fixture.cue, None).await
+    )
+    .contains(&memory_id));
+    preview_error(
+        txn_recall_response(&mut fixture.client, 11, fixture.cue, Some(fixture.first)).await,
+        ErrorCodeWire::TransactionTimeout,
+    );
+    assert!(recall_memory_ids(
+        txn_recall_response(&mut fixture.client, 13, fixture.cue, None).await
+    )
+    .is_empty());
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_rejects_bad_txn_id() {
+    let mut fixture = TxnRecallFixture::start().await;
+    preview_error(
+        txn_recall_response(&mut fixture.client, 3, fixture.cue, Some([0xBF; 16])).await,
+        ErrorCodeWire::TxnNotFound,
+    );
+    assert!(recall_memory_ids(
+        txn_recall_response(&mut fixture.client, 5, fixture.cue, None).await
+    )
+    .is_empty());
+    fixture.finish().await;
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_write_still_refused_while_pending_child() {
+    use tracing::Instrument as _;
+
+    let Some(data_dir) = std::env::var_os(TXN_PENDING_RECALL_CHILD_DATA_ENV) else {
+        return;
+    };
+    let data_dir = std::path::PathBuf::from(data_dir);
+    let space = [0xCD; 16];
+    let marker = data_dir.join("post-sync-transaction.marker");
+    let server = start_with_real_keystore_paused_after_sync(&data_dir, &marker).await;
+    let token = server.mint("test", space, brain_metadata::api_keys::bits::FULL);
+    let mut a = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect txn owner");
+    let mut b = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect writer peer");
+    handshake_as(&mut a, &token).await;
+    handshake_as(&mut b, &token).await;
+    create_space(&mut a, 1).await;
+    let txn_id = [0xCE; 16];
+    let (opcode, response) = round_trip(
+        &mut a,
+        3,
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 30,
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnBeginResp.as_u16());
+    assert!(matches!(response, ResponseBody::TxnBegin(_)));
+    encode_in_transaction(&mut a, 5, "pending transaction encode", [0xCF; 16], txn_id).await;
+    let _commit = tokio::spawn(
+        async move {
+            round_trip(
+                &mut a,
+                7,
+                RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+            )
+            .await
+        }
+        .instrument(tracing::Span::current()),
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    while !marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pending transaction marker"
+        );
+        sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (opcode, response) = round_trip(
+        &mut b,
+        1,
+        encode_request("write during pending", [0xD0; 16]),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    let ResponseBody::Error(error) = response else {
+        panic!("expected pending owner refusal")
+    };
+    assert_eq!(error.code, ErrorCodeWire::Overloaded as u16);
+    println!("pending transaction write refusal verified");
+    std::process::exit(0);
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_write_still_refused_while_pending() {
+    let data_dir = tempfile::tempdir().expect("isolated pending transaction directory");
+    seed_test_namespace(data_dir.path());
+    let child_exe = std::env::current_exe().expect("integration test executable");
+    let mut child = KillOnDrop(
+        std::process::Command::new(child_exe)
+            .arg("--exact")
+            .arg("txn_recall_write_still_refused_while_pending_child")
+            .arg("--nocapture")
+            .env(TXN_PENDING_RECALL_CHILD_DATA_ENV, data_dir.path())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start pending transaction child"),
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(45);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("poll pending transaction child") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pending transaction child"
+        );
+        sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert!(
+        status.success(),
+        "pending transaction child exited with {status}"
+    );
+    let mut output = String::new();
+    let mut stdout = child.0.stdout.take().expect("child stdout is captured");
+    std::io::Read::read_to_string(&mut stdout, &mut output).expect("read child output");
+    assert!(
+        output.contains("pending transaction write refusal verified"),
+        "{output}"
+    );
 }
 
 async fn inspect(client: &mut TcpStream, stream_id: u32, memory_id: u128) -> ResponseBody {
@@ -2156,6 +2531,9 @@ const SIBLING_REQUEST_ID: [u8; 16] = [0x88; 16];
 
 #[cfg(feature = "wal-crash-test-hooks")]
 const CRASH_TXN_CHILD_DATA_ENV: &str = "BRAIN_NATIVE_TXN_CRASH_CHILD_DATA";
+
+#[cfg(feature = "wal-crash-test-hooks")]
+const TXN_PENDING_RECALL_CHILD_DATA_ENV: &str = "BRAIN_TXN_PENDING_RECALL_CHILD_DATA";
 
 #[cfg(feature = "wal-crash-test-hooks")]
 const CRASH_FORGET_ONLY_CHILD_DATA_ENV: &str = "BRAIN_NATIVE_FORGET_ONLY_CRASH_CHILD_DATA";

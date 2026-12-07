@@ -109,6 +109,8 @@ pub enum WalRecordKind {
     SpaceEncode = 0x65,
     /// A bounded transaction group scoped to a physical generation.
     SpaceTransaction = 0x66,
+    /// A caller-declared claim scoped to one physical generation.
+    SpaceClaim = 0x67,
 }
 
 impl WalRecordKind {
@@ -158,6 +160,7 @@ impl WalRecordKind {
             0x64 => Self::RestoreMemory,
             0x65 => Self::SpaceEncode,
             0x66 => Self::SpaceTransaction,
+            0x67 => Self::SpaceClaim,
             _ => return None,
         })
     }
@@ -223,6 +226,7 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::RestoreMemory,
     WalRecordKind::SpaceEncode,
     WalRecordKind::SpaceTransaction,
+    WalRecordKind::SpaceClaim,
 ];
 
 #[cfg(test)]
@@ -275,6 +279,7 @@ mod tests {
         assert_eq!(WalRecordKind::RestoreMemory.as_u8(), 0x64);
         assert_eq!(WalRecordKind::SpaceEncode.as_u8(), 0x65);
         assert_eq!(WalRecordKind::SpaceTransaction.as_u8(), 0x66);
+        assert_eq!(WalRecordKind::SpaceClaim.as_u8(), 0x67);
     }
 
     #[test]
@@ -293,7 +298,7 @@ mod tests {
         assert_eq!(WalRecordKind::from_u8(0x26), None);
         assert_eq!(WalRecordKind::from_u8(0x41), None); // extractor toggle removed
         assert_eq!(WalRecordKind::from_u8(0x52), None); // beyond 0x51 stage-completed
-        assert_eq!(WalRecordKind::from_u8(0x66), None);
+        assert_eq!(WalRecordKind::from_u8(0x68), None);
         assert_eq!(WalRecordKind::from_u8(128), None); // reserved for v2+
         assert_eq!(WalRecordKind::from_u8(255), None);
     }
@@ -305,8 +310,8 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            38,
-            "14 substrate + 18 graph + 4 registry + 2 typed memory kinds"
+            40,
+            "14 substrate + 18 graph + 4 registry + 3 typed memory kinds"
         );
         for v in [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             assert!(
@@ -316,7 +321,7 @@ mod tests {
         }
         for v in [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31,
-            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65,
+            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67,
         ] {
             assert!(
                 seen.contains(&v),
