@@ -4,7 +4,7 @@
 
 use brain_core::{
     EntityId, MemoryId, RequestId, SpaceId, StatementId, StatementKind, StatementObject,
-    StatementValue,
+    StatementValue, TrustTier,
 };
 use uuid::Uuid;
 
@@ -16,6 +16,64 @@ use super::super::record::{Lsn, WalRecord, MAX_PAYLOAD};
 const MARKER: &[u8] = b"space-native-claim\0";
 const SCHEMA: u8 = 1;
 pub const MAX_SPACE_CLAIM_EVIDENCE: usize = 8;
+const WRITER_FIXED_LEN: usize = 1 + 8 + 8;
+
+/// The authenticated writer of a claim. Its tier is one a credential can hold, so it is never
+/// `Curated`; replay applies the claim under this writer, not the replaying process's identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaimWriter {
+    tier: TrustTier,
+    key_id: u64,
+    source_group_id: u64,
+    acts_as: Option<[u8; 16]>,
+    asserted_by: Option<[u8; 16]>,
+}
+
+impl ClaimWriter {
+    pub fn new(
+        tier: u8,
+        key_id: u64,
+        source_group_id: u64,
+        acts_as: Option<[u8; 16]>,
+        asserted_by: Option<[u8; 16]>,
+    ) -> Result<Self, SpaceClaimPayloadError> {
+        let tier = match tier {
+            0 => TrustTier::Reported,
+            1 => TrustTier::Observed,
+            2 => TrustTier::Asserted,
+            3 => return Err(SpaceClaimPayloadError::CuratedTier),
+            n => return Err(SpaceClaimPayloadError::UnknownTier(n)),
+        };
+        Ok(Self {
+            tier,
+            key_id,
+            source_group_id,
+            acts_as,
+            asserted_by,
+        })
+    }
+    pub fn tier(&self) -> TrustTier {
+        self.tier
+    }
+    pub fn key_id(&self) -> u64 {
+        self.key_id
+    }
+    pub fn source_group_id(&self) -> u64 {
+        self.source_group_id
+    }
+    pub fn acts_as(&self) -> Option<[u8; 16]> {
+        self.acts_as
+    }
+    pub fn asserted_by(&self) -> Option<[u8; 16]> {
+        self.asserted_by
+    }
+    fn tier_byte(&self) -> u8 {
+        self.tier as u8
+    }
+    fn encoded_len(&self) -> usize {
+        WRITER_FIXED_LEN + subject_len(self.acts_as) + subject_len(self.asserted_by)
+    }
+}
 
 /// A claim guarantees validated fields and unique evidence memories.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +91,7 @@ pub struct SpaceClaim {
     valid_to_unix_nanos: Option<u64>,
     event_at_unix_nanos: Option<u64>,
     evidence: Vec<MemoryId>,
+    writer: ClaimWriter,
 }
 
 impl SpaceClaim {
@@ -51,6 +110,7 @@ impl SpaceClaim {
         valid_to_unix_nanos: Option<u64>,
         event_at_unix_nanos: Option<u64>,
         evidence: Vec<MemoryId>,
+        writer: ClaimWriter,
     ) -> Result<Self, SpaceClaimPayloadError> {
         if StatementKind::from_u8(kind.as_u8()) != kind {
             return Err(SpaceClaimPayloadError::NonCanonicalKind(kind.as_u8()));
@@ -93,6 +153,7 @@ impl SpaceClaim {
             valid_to_unix_nanos,
             event_at_unix_nanos,
             evidence,
+            writer,
         })
     }
     pub fn statement_id(&self) -> StatementId {
@@ -133,6 +194,9 @@ impl SpaceClaim {
     }
     pub fn evidence(&self) -> &[MemoryId] {
         &self.evidence
+    }
+    pub fn writer(&self) -> ClaimWriter {
+        self.writer
     }
 }
 
@@ -205,6 +269,7 @@ impl SpaceClaimPayload {
             + 4
             + 4
             + 8
+            + self.claim.writer.encoded_len()
             + option_len(self.claim.valid_from_unix_nanos)
             + option_len(self.claim.valid_to_unix_nanos)
             + option_len(self.claim.event_at_unix_nanos)
@@ -247,6 +312,11 @@ impl SpaceClaimPayload {
         out.extend_from_slice(&c.extractor_id.to_le_bytes());
         out.extend_from_slice(&c.schema_version.to_le_bytes());
         out.extend_from_slice(&c.session_id.to_le_bytes());
+        out.push(c.writer.tier_byte());
+        out.extend_from_slice(&c.writer.key_id.to_le_bytes());
+        out.extend_from_slice(&c.writer.source_group_id.to_le_bytes());
+        put_subject(&mut out, c.writer.acts_as);
+        put_subject(&mut out, c.writer.asserted_by);
         put_option(&mut out, c.valid_from_unix_nanos);
         put_option(&mut out, c.valid_to_unix_nanos);
         put_option(&mut out, c.event_at_unix_nanos);
@@ -287,6 +357,12 @@ impl SpaceClaimPayload {
         let extractor = r.u32()?;
         let version = r.u32()?;
         let session = r.u64()?;
+        let tier = r.u8()?;
+        let key_id = r.u64()?;
+        let source_group_id = r.u64()?;
+        let acts_as = r.subject()?;
+        let asserted_by = r.subject()?;
+        let writer = ClaimWriter::new(tier, key_id, source_group_id, acts_as, asserted_by)?;
         let from = r.option()?;
         let to = r.option()?;
         let event = r.option()?;
@@ -303,7 +379,7 @@ impl SpaceClaimPayload {
         }
         let claim = SpaceClaim::new(
             id, kind, subject, predicate, object, confidence, extractor, version, session, from,
-            to, event, evidence,
+            to, event, evidence, writer,
         )?;
         Self::new(identity, request_id, hash, created, claim)
     }
@@ -326,6 +402,15 @@ fn put_string(o: &mut Vec<u8>, s: &str) {
 }
 fn option_len(v: Option<u64>) -> usize {
     1 + if v.is_some() { 8 } else { 0 }
+}
+fn subject_len(v: Option<[u8; 16]>) -> usize {
+    1 + if v.is_some() { 16 } else { 0 }
+}
+fn put_subject(o: &mut Vec<u8>, v: Option<[u8; 16]>) {
+    o.push(u8::from(v.is_some()));
+    if let Some(s) = v {
+        o.extend_from_slice(&s)
+    }
 }
 fn put_option(o: &mut Vec<u8>, v: Option<u64>) {
     o.push(u8::from(v.is_some()));
@@ -466,6 +551,13 @@ impl<'a> Reader<'a> {
             n => Err(SpaceClaimPayloadError::InvalidPresence(n)),
         }
     }
+    fn subject(&mut self) -> Result<Option<[u8; 16]>, SpaceClaimPayloadError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.a16()?)),
+            n => Err(SpaceClaimPayloadError::InvalidPresence(n)),
+        }
+    }
     fn end(&self) -> bool {
         self.p == self.b.len()
     }
@@ -496,6 +588,10 @@ pub enum SpaceClaimPayloadError {
     InvalidBool(u8),
     #[error("invalid optional-field presence byte {0}")]
     InvalidPresence(u8),
+    #[error("unknown trust tier byte {0}")]
+    UnknownTier(u8),
+    #[error("a claim writer cannot hold the curated tier")]
+    CuratedTier,
     #[error("invalid confidence")]
     InvalidConfidence,
     #[error("invalid validity interval")]
@@ -532,6 +628,9 @@ mod tests {
     fn mem(n: u64) -> MemoryId {
         MemoryId::pack(NamespaceId::from(1).raw(), n, 1)
     }
+    fn writer() -> ClaimWriter {
+        ClaimWriter::new(2, 11, 12, None, Some([13; 16])).unwrap()
+    }
     fn claim(kind: StatementKind, object: StatementObject, event: Option<u64>) -> SpaceClaim {
         SpaceClaim::new(
             StatementId::from_bytes([4; 16]),
@@ -547,6 +646,7 @@ mod tests {
             Some(20),
             event,
             vec![mem(8)],
+            writer(),
         )
         .unwrap()
     }
@@ -636,6 +736,89 @@ mod tests {
         }
     }
     #[test]
+    fn space_claim_writer_round_trips_each_tier() {
+        let tiers = [
+            (0, TrustTier::Reported),
+            (1, TrustTier::Observed),
+            (2, TrustTier::Asserted),
+        ];
+        for (byte, tier) in tiers {
+            for (acts_as, asserted_by) in [(None, None), (Some([14; 16]), Some([15; 16]))] {
+                let writer = ClaimWriter::new(byte, 21, 22, acts_as, asserted_by).unwrap();
+                let mut c = claim(
+                    StatementKind::Fact,
+                    StatementObject::Value(StatementValue::Text("tea".into())),
+                    None,
+                );
+                c.writer = writer;
+                let p = payload(c);
+                let decoded = SpaceClaimPayload::decode(&p.encode_to_bytes()).unwrap();
+                let w = decoded.claim().writer();
+                assert_eq!(w.tier(), tier);
+                assert_eq!(w.key_id(), 21);
+                assert_eq!(w.source_group_id(), 22);
+                assert_eq!(w.acts_as(), acts_as);
+                assert_eq!(w.asserted_by(), asserted_by);
+                assert_eq!(decoded, p);
+            }
+        }
+    }
+    #[test]
+    fn space_claim_writer_refuses_curated_and_unknown_tiers() {
+        assert!(matches!(
+            ClaimWriter::new(3, 1, 1, None, None),
+            Err(SpaceClaimPayloadError::CuratedTier)
+        ));
+        assert!(matches!(
+            ClaimWriter::new(4, 1, 1, None, None),
+            Err(SpaceClaimPayloadError::UnknownTier(4))
+        ));
+        let bytes = fixture().encode_to_bytes();
+        let tier_at = MARKER.len()
+            + 1
+            + 48
+            + 16
+            + 32
+            + 8
+            + 16
+            + 1
+            + 16
+            + 4
+            + "ns:likes".len()
+            + 1
+            + 1
+            + 4
+            + 3
+            + 4
+            + 4
+            + 4
+            + 8;
+        assert_eq!(bytes[tier_at], 2);
+        for (byte, expect_curated) in [(3u8, true), (9u8, false)] {
+            let mut bad = bytes.clone();
+            bad[tier_at] = byte;
+            let err = SpaceClaimPayload::decode(&bad).unwrap_err();
+            if expect_curated {
+                assert!(matches!(err, SpaceClaimPayloadError::CuratedTier));
+            } else {
+                assert!(matches!(err, SpaceClaimPayloadError::UnknownTier(9)));
+            }
+        }
+        let presence_at = tier_at + 1 + 8 + 8;
+        let mut bad = bytes.clone();
+        bad[presence_at] = 7;
+        assert!(matches!(
+            SpaceClaimPayload::decode(&bad),
+            Err(SpaceClaimPayloadError::InvalidPresence(7))
+        ));
+        for n in [tier_at, tier_at + 5, presence_at + 1, presence_at + 1 + 8] {
+            assert!(matches!(
+                SpaceClaimPayload::decode(&bytes[..n]),
+                Err(SpaceClaimPayloadError::Truncated)
+            ));
+        }
+    }
+    #[test]
     fn space_claim_frame_crc_refuses_corruption() {
         let p = fixture();
         let mut record = p.wal_record();
@@ -705,6 +888,7 @@ mod tests {
             Some(20),
             None,
             vec![mem(8), mem(8)],
+            writer(),
         );
         assert!(matches!(
             duplicate_claim,
@@ -725,6 +909,7 @@ mod tests {
                 Some(20),
                 None,
                 vec![mem(8), mem(9)],
+                writer(),
             )
             .unwrap(),
         )
@@ -754,7 +939,8 @@ mod tests {
                 Some(10),
                 Some(20),
                 None,
-                vec![mem(8)]
+                vec![mem(8)],
+                writer(),
             ),
             Err(SpaceClaimPayloadError::NonCanonicalKind(2))
         ));

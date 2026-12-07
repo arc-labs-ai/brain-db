@@ -485,3 +485,204 @@ async fn claim_write_refuses_missing_space() {
     fixture.server.stop().await;
     assert!(claim_records(&data_dir.path().join("0")).is_empty());
 }
+
+/// The user id every harness key carries.
+const HARNESS_USER: [u8; 16] = [0x11; 16];
+
+fn stored_claim(records_path: &std::path::Path, id: [u8; 16]) -> brain_core::Statement {
+    let db = brain_metadata::MetadataDb::open(records_path).expect("open exact records store");
+    let txn = db.read_txn().expect("begin exact records read");
+    brain_metadata::statement::statement_get(&txn, brain_core::StatementId::from(id))
+        .expect("read claim row")
+        .expect("claim row exists")
+}
+
+fn created(response: (u16, ResponseBody)) -> [u8; 16] {
+    match response {
+        (opcode, ResponseBody::StatementCreate(created))
+            if opcode == Opcode::StatementCreateResp.as_u16() =>
+        {
+            created.statement_id
+        }
+        (opcode, body) => panic!("claim write failed: opcode={opcode} body={body:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claim_write_refuses_a_value_over_the_statement_cap() {
+    let fixture = Fixture::start().await;
+    let space = [0xADu8; 16];
+    let mut client = fixture.client(space, true).await;
+    let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
+    let cap = brain_ops::handlers::limits::STATEMENT_VALUE_MAX_BYTES;
+    let with_value = |value: StatementValueWire| {
+        let mut request = claim_request(memory, *uuid::Uuid::now_v7().as_bytes());
+        request.object = StatementObjectWire::Value(value);
+        request
+    };
+    let mut stream = 5;
+    for (field, over) in [
+        (
+            "statement text value",
+            StatementValueWire::Text("x".repeat(cap + 1)),
+        ),
+        (
+            "statement blob value",
+            StatementValueWire::Blob(vec![7; cap + 1]),
+        ),
+    ] {
+        let refused = error_of(create_claim(&mut client, stream, with_value(over)).await);
+        stream += 2;
+        assert_eq!(
+            refused.category,
+            brain_protocol::shared::enums::ErrorCategoryWire::Validation as u8,
+            "{refused:?}"
+        );
+        assert!(
+            refused.message.contains(field)
+                || refused
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.field.as_deref())
+                    == Some(field),
+            "the refusal names {field}: {refused:?}"
+        );
+    }
+    let mut stored = Vec::new();
+    for at_cap in [
+        StatementValueWire::Text("x".repeat(cap)),
+        StatementValueWire::Blob(vec![7; cap]),
+    ] {
+        stored.push(created(
+            create_claim(&mut client, stream, with_value(at_cap)).await,
+        ));
+        stream += 2;
+    }
+
+    drop(client);
+    let data_dir = fixture.data_dir;
+    fixture.server.stop().await;
+    let (_, records) = generation_records(data_dir.path(), space);
+    let mut rows = claim_rows(&records);
+    rows.sort_unstable();
+    stored.sort_unstable();
+    assert_eq!(rows, stored, "only the values at the cap are stored");
+    assert_eq!(
+        claim_records(&data_dir.path().join("0")).len(),
+        2,
+        "a refused value never reaches the WAL"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claim_write_keeps_the_requested_schema_version() {
+    let fixture = Fixture::start().await;
+    let space = [0xAEu8; 16];
+    let mut client = fixture.client(space, true).await;
+    let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
+    let mut request = claim_request(memory, *uuid::Uuid::now_v7().as_bytes());
+    request.schema_version = 5;
+    let versioned = created(create_claim(&mut client, 5, request).await);
+    let defaulted = created(
+        create_claim(
+            &mut client,
+            7,
+            claim_request(memory, *uuid::Uuid::now_v7().as_bytes()),
+        )
+        .await,
+    );
+    drop(client);
+    let data_dir = fixture.data_dir;
+    fixture.server.stop().await;
+    let (_, records) = generation_records(data_dir.path(), space);
+    assert_eq!(stored_claim(&records, versioned).schema_version, 5);
+    assert_eq!(stored_claim(&records, defaulted).schema_version, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claim_write_stores_the_authenticated_writer() {
+    let fixture = Fixture::start().await;
+    let space = [0xAFu8; 16];
+    let mut first = fixture.client(space, true).await;
+    let memory = encode(&mut first, 3, "the user drinks tea every morning").await;
+    let request_id = *uuid::Uuid::now_v7().as_bytes();
+    let id = created(create_claim(&mut first, 5, claim_request(memory, request_id)).await);
+
+    let other_user = [0x22; 16];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos() as u64;
+    let other_key = fixture
+        .server
+        .auth_store
+        .mint(
+            [0; 16],
+            other_user,
+            "test".into(),
+            space,
+            brain_metadata::api_keys::bits::FULL,
+            Vec::new(),
+            now,
+        )
+        .expect("mint a second credential")
+        .secret_bytes
+        .to_vec();
+    let mut second = TcpStream::connect(fixture.server.data_plane_addr)
+        .await
+        .expect("connect");
+    handshake_as(&mut second, &other_key).await;
+    let conflict = error_of(create_claim(&mut second, 3, claim_request(memory, request_id)).await);
+    assert_eq!(
+        conflict.category,
+        brain_protocol::shared::enums::ErrorCategoryWire::Conflict as u8,
+        "a request id reused by another credential is a conflict: {conflict:?}"
+    );
+    let other_id = created(
+        create_claim(
+            &mut second,
+            5,
+            claim_request(memory, *uuid::Uuid::now_v7().as_bytes()),
+        )
+        .await,
+    );
+
+    drop((first, second));
+    let data_dir = fixture.data_dir;
+    fixture.server.stop().await;
+    let (_, records) = generation_records(data_dir.path(), space);
+    let caller = |user: [u8; 16]| {
+        brain_ops::RequestCaller::from_scope(
+            brain_core::SpaceId::from(space),
+            [0; 16],
+            user,
+            "test".into(),
+            brain_metadata::api_keys::bits::FULL,
+        )
+    };
+    for (row, user) in [(id, HARNESS_USER), (other_id, other_user)] {
+        let stored = stored_claim(&records, row);
+        let writer = caller(user).writer_channel();
+        assert_eq!(stored.tier, brain_core::TrustTier::Asserted);
+        assert_eq!(stored.writer, writer);
+        assert_eq!(
+            stored.asserted_by,
+            Some(brain_core::SubjectId::from_bytes(user))
+        );
+        let brain_core::EvidenceRef::Inline(entries) = &stored.evidence else {
+            panic!("a single-evidence claim keeps its evidence inline");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source_group, writer.source_group());
+    }
+    assert_ne!(
+        stored_claim(&records, id).writer,
+        stored_claim(&records, other_id).writer,
+        "two credentials are two writers"
+    );
+    assert_eq!(
+        claim_records(&data_dir.path().join("0")).len(),
+        2,
+        "the conflicting repeat wrote no record"
+    );
+}

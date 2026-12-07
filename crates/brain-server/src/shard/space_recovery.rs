@@ -416,7 +416,12 @@ impl ReplayGeneration {
         match error {
             SpaceClaimError::Table(_)
             | SpaceClaimError::Storage(_)
-            | SpaceClaimError::Commit(_) => MetadataSinkError::Transient(detail),
+            | SpaceClaimError::Commit(_)
+            | SpaceClaimError::Statement(
+                brain_metadata::statement::StatementOpError::Storage(_)
+                | brain_metadata::statement::StatementOpError::Table(_),
+            ) => MetadataSinkError::Transient(detail),
+            SpaceClaimError::Statement(_) => MetadataSinkError::Corruption(detail),
             SpaceClaimError::Corruption(
                 SpaceClaimCorruption::ConflictingRepeat
                 | SpaceClaimCorruption::StatementIdTaken
@@ -1887,6 +1892,7 @@ mod tests {
             None,
             None,
             vec![fixture.memory()],
+            brain_storage::wal::payload::ClaimWriter::new(2, 7, 9, None, None).unwrap(),
         )
         .unwrap();
         SpaceClaimPayload::new(identity, CLAIM_REQUEST, digest, 12, claim).unwrap()

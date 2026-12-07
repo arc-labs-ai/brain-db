@@ -1663,6 +1663,7 @@ mod tests {
             None,
             None,
             vec![MemoryId::pack(1, 9, 1)],
+            crate::wal::payload::ClaimWriter::new(2, 7, 7, None, None).unwrap(),
         )
         .unwrap();
         crate::wal::payload::SpaceClaimPayload::new(identity, rid(8), [9; 32], 10, claim)

@@ -239,6 +239,31 @@ impl RequestCaller {
         }
     }
 
+    /// The writer an exact-space claim is stored and replayed under: the same tier, writer
+    /// channel and asserting subject a STATEMENT_CREATE through the shared store records.
+    ///
+    /// # Errors
+    /// `PermanentFault` when the caller's tier is one no claim may carry.
+    pub fn claim_writer(&self) -> Result<brain_storage::wal::payload::ClaimWriter, OpError> {
+        let writer = self.writer_channel();
+        brain_storage::wal::payload::ClaimWriter::new(
+            self.trust_tier() as u8,
+            writer.key_id,
+            writer.source_group_id,
+            writer
+                .acts_as
+                .map(|subject| match subject {
+                    brain_core::SubjectRef::Entity(entity) => Ok(entity.to_bytes()),
+                    other => Err(OpError::PermanentFault(format!(
+                        "a claim writer acts for an entity subject, not {other:?}"
+                    ))),
+                })
+                .transpose()?,
+            self.mention_subject().map(|subject| subject.to_bytes()),
+        )
+        .map_err(|error| OpError::PermanentFault(format!("claim writer: {error}")))
+    }
+
     /// Stamp the wire-level session id minted at HELLO/WELCOME. The
     /// connection layer calls this after `to_caller()` so the txn store
     /// can link buffered work back to the originating connection.
@@ -1553,6 +1578,40 @@ mod tests {
                 other.writer_channel().source_group()
             );
         }
+    }
+
+    /// An exact-space claim stores the writer a shared-store STATEMENT_CREATE stores.
+    #[test]
+    fn statement_claim_writer_of_a_first_party_key_is_asserted_under_its_own_writer() {
+        let mut caller = full_caller();
+        caller.user_id = [0x42; 16];
+        let writer = caller.claim_writer().expect("first-party claim writer");
+        let channel = caller.writer_channel();
+        assert_eq!(writer.tier(), brain_core::TrustTier::Asserted);
+        assert_eq!(writer.key_id(), channel.key_id);
+        assert_eq!(writer.source_group_id(), channel.source_group_id);
+        assert_eq!(writer.acts_as(), None);
+        assert_eq!(writer.asserted_by(), Some(caller.user_id));
+    }
+
+    #[test]
+    fn statement_claim_writer_of_a_delegated_caller_is_observed_for_its_subject() {
+        let subject = brain_core::SubjectId::derive_from_string("acme", space(1), "alice").unwrap();
+        let caller = full_caller().delegated(Some(subject));
+        let writer = caller.claim_writer().expect("delegated claim writer");
+        let channel = caller.writer_channel();
+        assert_eq!(writer.tier(), brain_core::TrustTier::Observed);
+        assert_eq!(writer.key_id(), channel.key_id);
+        assert_eq!(writer.source_group_id(), channel.source_group_id);
+        assert_eq!(writer.acts_as(), Some(subject.to_bytes()));
+        assert_eq!(writer.asserted_by(), Some(subject.to_bytes()));
+        assert_ne!(
+            writer,
+            full_caller()
+                .claim_writer()
+                .expect("first-party claim writer"),
+            "a delegated claim is not the principal's own claim"
+        );
     }
 
     #[test]

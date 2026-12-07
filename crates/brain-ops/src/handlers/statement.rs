@@ -1331,7 +1331,13 @@ fn validate_predicate_qname(q: &str) -> Result<(), OpError> {
     Ok(())
 }
 
-fn validate_statement_create_request(req: &StatementCreateRequest) -> Result<(), OpError> {
+/// The request checks every STATEMENT_CREATE passes, whichever store it writes to: a
+/// `namespace:name` predicate within `QNAME_MAX_BYTES`, a confidence in `[0, 1]`, and a text or
+/// blob value within `STATEMENT_VALUE_MAX_BYTES`.
+///
+/// # Errors
+/// `InvalidRequest` naming the first check the request fails.
+pub fn validate_statement_create_request(req: &StatementCreateRequest) -> Result<(), OpError> {
     validate_predicate_qname(&req.predicate)?;
     if req.confidence.is_nan() || !(0.0..=1.0).contains(&req.confidence) {
         return Err(OpError::InvalidRequest(
@@ -1517,11 +1523,7 @@ fn build_statement_from_create(
         // below; conflating the two would mis-pin a later supersede's
         // `old.valid_to = new.extracted_at` to a historical date.
         now,
-        if req.schema_version == 0 {
-            1
-        } else {
-            req.schema_version
-        },
+        brain_metadata::statement::statement_schema_version(req.schema_version),
     );
     // Object-time validity bounds, distinct from `extracted_at` (record
     // time). Events are point-in-time and carry neither (rejected above),
@@ -1961,6 +1963,43 @@ mod build_statement_tests {
             panic!("an over-cap value must name the offending field");
         };
         assert_eq!(field, "statement text value");
+    }
+
+    #[test]
+    fn oversize_blob_is_invalid_and_values_at_the_cap_pass() {
+        let cap = super::STATEMENT_VALUE_MAX_BYTES;
+        let mut r = req(StatementKindWire::Fact);
+        r.object = StatementObjectWire::Value(StatementValueWire::Blob(vec![0; cap + 1]));
+        let err = validate_statement_create_request(&r).expect_err("over-cap blob must be refused");
+        let crate::error::OpError::InvalidField { field, .. } = err else {
+            panic!("an over-cap blob must name the offending field");
+        };
+        assert_eq!(field, "statement blob value");
+
+        r.object = StatementObjectWire::Value(StatementValueWire::Blob(vec![0; cap]));
+        validate_statement_create_request(&r).expect("a blob at the cap is accepted");
+        r.object = StatementObjectWire::Value(StatementValueWire::Text("x".repeat(cap)));
+        validate_statement_create_request(&r).expect("text at the cap is accepted");
+    }
+
+    #[test]
+    fn requested_schema_version_is_stored_and_zero_is_one() {
+        let build = |schema_version: u32| {
+            let mut r = req(StatementKindWire::Fact);
+            r.schema_version = schema_version;
+            build_statement_from_create(
+                &r,
+                PredicateId::from(1),
+                NOW,
+                StatementKind::Fact,
+                brain_core::TrustTier::Asserted,
+                brain_core::WriterChannel::first_party(1),
+            )
+            .expect("build statement")
+            .schema_version
+        };
+        assert_eq!(build(5), 5);
+        assert_eq!(build(0), 1);
     }
 
     #[test]

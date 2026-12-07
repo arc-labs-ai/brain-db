@@ -34,7 +34,8 @@ pub use crud::{
     add_to_predicate_index, allocate_evidence_overflow, cell_index_insert, cell_index_remove,
     cell_index_resubject, cell_index_set_current, evidence_overflow_load,
     flip_by_subject_to_current, rekey_predicate_index, remove_from_predicate_index,
-    remove_from_session_index, statement_create, statement_get,
+    remove_from_session_index, statement_create, statement_get, statement_schema_version,
+    write_statement_rows,
 };
 pub use embed_queue::{
     statement_embed_queue_len, statement_embed_queue_peek, statement_embed_queue_remove,

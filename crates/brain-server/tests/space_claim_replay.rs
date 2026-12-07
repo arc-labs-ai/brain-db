@@ -469,6 +469,7 @@ async fn claim_replay_refuses_corrupt_record() {
         source.valid_to_unix_nanos(),
         source.event_at_unix_nanos(),
         vec![missing],
+        source.writer(),
     )
     .expect("forged claim is well formed");
     let forged = SpaceClaimPayload::new(

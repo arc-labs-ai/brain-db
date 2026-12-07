@@ -20,6 +20,7 @@ use brain_metadata::{
     SpaceRepairJournalError, SpaceRepairTarget, StagedSpaceRegistration,
 };
 use brain_ops::handlers::encode::{encode_ack, PreparedNativeEncode, ValidatedNativeEncode};
+use brain_ops::handlers::statement::validate_statement_create_request;
 use brain_ops::handlers::txn::TxnAuthority;
 use brain_ops::index::text_indexer::{LexicalChange, LexicalUpdates};
 use brain_ops::write::{Phase, SpaceEncodeIntent, SpaceEncodeRequestKey, Write, WriteId};
@@ -43,9 +44,9 @@ use brain_protocol::{
 use brain_protocol::{TxnBeginRequest, TxnBeginResponse};
 use brain_storage::wal::{
     payload::{
-        ForgetPayload, ForgetReason, LinkPayload, SpaceClaim as WalClaim, SpaceClaimPayload,
-        SpaceEncodeEffects, SpaceEncodePayload, SpaceTransactionOperation, SpaceTransactionPayload,
-        UnlinkPayload,
+        ClaimWriter, ForgetPayload, ForgetReason, LinkPayload, SpaceClaim as WalClaim,
+        SpaceClaimPayload, SpaceEncodeEffects, SpaceEncodePayload, SpaceTransactionOperation,
+        SpaceTransactionPayload, UnlinkPayload,
     },
     Lsn, WalRecord,
 };
@@ -1841,6 +1842,8 @@ impl SpaceOperations {
         caller: &RequestCaller,
         request: StatementCreateRequest,
     ) -> Result<PreparedClaim, OpError> {
+        validate_statement_create_request(&request)?;
+        let writer = caller.claim_writer()?;
         let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
         let namespace = self.authenticated_namespace(&owner, caller)?;
         let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
@@ -1852,7 +1855,7 @@ impl SpaceOperations {
                 "STATEMENT_CREATE requires a nonzero request_id".into(),
             ));
         }
-        let digest = claim_request_digest(&request);
+        let digest = claim_request_digest(&request, &writer);
         if let Some(receipt) = operation.claim_receipt(request_id).map_err(unavailable)? {
             if receipt.request_digest() == digest {
                 return Ok(PreparedClaim::Repeat(claim_response(
@@ -1871,6 +1874,7 @@ impl SpaceOperations {
             digest,
             statement_id,
             now_unix_nanos()?,
+            writer,
         )?;
         operation.check_claim(&claim).map_err(claim_error)?;
         let admission = owner
@@ -2626,6 +2630,7 @@ fn claim_error(error: ResidentSpaceRecordsError) -> OpError {
         )) => {
             OpError::Conflict("STATEMENT_CREATE request_id was used with different inputs".into())
         }
+        ResidentSpaceRecordsError::Claim(SpaceClaimError::Statement(error)) => OpError::from(error),
         other => unavailable(other),
     }
 }
@@ -2638,6 +2643,7 @@ fn claim_from_request(
     digest: [u8; 32],
     statement_id: StatementId,
     created_at_unix_nanos: u64,
+    writer: ClaimWriter,
 ) -> Result<(SpaceClaimPayload, GenerationClaim), OpError> {
     let invalid = |field: &str, detail: &dyn std::fmt::Display| {
         OpError::InvalidRequest(format!("STATEMENT_CREATE {field}: {detail}"))
@@ -2669,6 +2675,7 @@ fn claim_from_request(
         optional(request.valid_to_unix_nanos),
         None,
         evidence,
+        writer,
     )
     .map_err(|error| invalid("claim", &error))?;
     let payload = SpaceClaimPayload::new(
@@ -2684,11 +2691,26 @@ fn claim_from_request(
     Ok((payload, claim))
 }
 
-/// Digest of the request content that a repeated request id must reproduce; the minted
-/// statement id is not part of it.
-fn claim_request_digest(request: &StatementCreateRequest) -> [u8; 32] {
+/// Digest of the request content and the authenticated writer that a repeated request id must
+/// reproduce, so a request id reused by another credential is a conflict; the minted statement
+/// id is not part of it.
+fn claim_request_digest(request: &StatementCreateRequest, writer: &ClaimWriter) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"space_claim:");
+    hasher.update(&[writer.tier() as u8]);
+    hasher.update(&writer.key_id().to_le_bytes());
+    hasher.update(&writer.source_group_id().to_le_bytes());
+    for subject in [writer.acts_as(), writer.asserted_by()] {
+        match subject {
+            Some(subject) => {
+                hasher.update(&[1]);
+                hasher.update(&subject);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+    }
     hasher.update(&[request.kind.as_storage_byte()]);
     hasher.update(&request.subject);
     hasher.update(&(request.predicate.len() as u32).to_le_bytes());
