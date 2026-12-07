@@ -187,6 +187,8 @@ services:
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      # Grafana loads only the datasources provisioned here: prometheus, tempo, loki, grafana-pyroscope-datasource.
+      GF_PLUGINS_DISABLE_PLUGINS: "cloudwatch,elasticsearch,grafana-postgresql-datasource,influxdb,jaeger,mssql,mysql,opentsdb,stackdriver,zipkin"
     ports:
       - "127.0.0.1:3030:3000"
     volumes:
