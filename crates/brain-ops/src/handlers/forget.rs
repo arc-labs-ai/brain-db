@@ -283,12 +283,7 @@ impl ForgetOverlay {
                 .map(|encode| encode.memory_id)
                 .collect(),
             linked: buffer.linked_edges_at(id),
-            unlinked: buffer
-                .unlinked_edges
-                .iter()
-                .copied()
-                .filter(|(source, _, target)| *source == id || *target == id)
-                .collect(),
+            unlinked: buffer.unlinked_edges_at(id),
         }
     }
 
