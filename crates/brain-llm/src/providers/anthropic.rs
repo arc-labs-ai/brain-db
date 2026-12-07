@@ -53,10 +53,12 @@
 //! ```
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::call_metrics::{self, CallKind, CallOutcome, Provider};
 use crate::client::{model_id_hash, LlmClient, LlmFuture};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
@@ -237,7 +239,8 @@ impl LlmClient for AnthropicClient {
         let url = self.messages_url();
         let tenant_gate = self.tenant_gate.clone();
 
-        Box::pin(run_on_provider_runtime(
+        let metrics = call_metrics::global();
+        let call = run_on_provider_runtime(
             request.timeout,
             async move {
                 if api_key.is_empty() {
@@ -267,6 +270,7 @@ impl LlmClient for AnthropicClient {
                 // deadline bounds both the tenant wait and the byte wait.
                 let _admitted = crate::admission::global().admit_bytes(weight).await;
                 let call = MessagesCall { http, url, api_key };
+                metrics.record_bytes(CallKind::Llm, weight, 0);
                 let mut body = build_request_body(&request);
                 // Ask for every feature the model has yet to refuse and drop
                 // only the features it refuses on this call. Pass any other
@@ -274,6 +278,9 @@ impl LlmClient for AnthropicClient {
                 let negotiated =
                     negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
                 let resp = negotiated.response;
+                if let Some(received) = resp.content_length() {
+                    metrics.record_bytes(CallKind::Llm, 0, received);
+                }
 
                 let status = resp.status();
                 if status == 401 || status == 403 {
@@ -309,7 +316,28 @@ impl LlmClient for AnthropicClient {
             |e| LlmError::RequestTaskFailed {
                 reason: format!("anthropic completion task failed: {e}"),
             },
-        ))
+        );
+        Box::pin(async move {
+            let started = Instant::now();
+            let result = call.await;
+            metrics.record_call(
+                CallKind::Llm,
+                Provider::Anthropic,
+                result
+                    .as_ref()
+                    .err()
+                    .map_or(CallOutcome::Ok, call_metrics::outcome_of_llm),
+                started.elapsed(),
+            );
+            if let Ok(response)
+            | Err(LlmError::EmptyContent {
+                billed: response, ..
+            }) = &result
+            {
+                metrics.record_tokens(CallKind::Llm, response.tokens_in, response.tokens_out);
+            }
+            result
+        })
     }
 
     fn model(&self) -> &str {

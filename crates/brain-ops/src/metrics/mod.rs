@@ -25,6 +25,7 @@ pub mod ambiguity_resolver;
 pub mod auto_edge;
 pub mod causal_edge;
 pub mod confidence_sweep;
+mod cpu_work;
 mod encode_stage;
 pub mod extractor;
 pub mod forget_cascade;
@@ -45,6 +46,10 @@ pub use ambiguity_resolver::{AmbiguityResolverMetrics, AmbiguityResolverMetricsS
 pub use auto_edge::{AutoEdgeMetrics, AutoEdgeMetricsSnapshot};
 pub use causal_edge::{CausalEdgeMetrics, CausalEdgeMetricsSnapshot, CausalSkipReason};
 pub use confidence_sweep::{ConfidenceSweepMetrics, ConfidenceSweepMetricsSnapshot};
+pub use cpu_work::{
+    CpuTimed, CpuWork, CpuWorkLabel, CpuWorkMetrics, CpuWorkMetricsSnapshot, WorkerCpuIndex,
+    CPU_WORKER_COUNT,
+};
 pub use encode_stage::{
     EncodeStage, EncodeStageMetrics, EncodeStageMetricsSnapshot, EncodeStageTimer,
     ENCODE_STAGE_LABELS,

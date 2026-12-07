@@ -14,9 +14,17 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use brain_core::ShardId;
+use brain_llm::call_metrics::{
+    self, CallMetricsSnapshot, BYTE_DIR_LABELS, CALL_DURATION_BUCKETS_MS, CALL_KIND_LABELS,
+    CALL_OUTCOME_LABELS, PROVIDER_LABELS, TOKEN_DIR_LABELS,
+};
 use brain_ops::metrics::{
     RecallStageMetricsSnapshot, RefusalReason, ENCODE_STAGE_LABELS, RECALL_STAGE_LABELS,
     REFUSAL_OP_LABELS, REFUSAL_REASON_LABELS,
+};
+use brain_storage::{
+    io_metrics_snapshot, IoMetricsSnapshot, COMMIT_CLASS_LABELS, DISK_CLASS_LABELS,
+    DISK_DIRECTION_LABELS, IO_DURATION_BUCKETS_MS,
 };
 use tracing::warn;
 
@@ -27,7 +35,8 @@ use super::process::ProcessSnapshot;
 use super::request::{RequestMetrics, OP_LABELS, STATUS_LABELS};
 use crate::config::Config;
 use crate::connection::ConnectionMetrics;
-use crate::shard::ShardHandle;
+use crate::residency::cost::BYTES_PER_RESIDENT_VECTOR;
+use crate::shard::{HnswCounts, ShardHandle, StorageStatsSnapshot};
 
 /// Compile-time build identifiers exposed via `brain_build_info`.
 #[derive(Clone, Copy, Debug)]
@@ -67,8 +76,18 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_process_uptime(&mut s, snap.started_at, snap.started_at_unix_secs);
     emit_process_resource(&mut s);
     emit_worker_counters(&mut s, snap.shards).await;
-    emit_hnsw_counts(&mut s, snap.shards).await;
-    emit_storage_gauges(&mut s, snap.shards).await;
+    let hnsw_counts = emit_hnsw_counts(&mut s, snap.shards).await;
+    let redb_cache_bytes = emit_storage_gauges(&mut s, snap.shards).await;
+    let embed_cache = brain_embed::cache_meter();
+    emit_embed_cache_metrics(&mut s, &embed_cache);
+    emit_memory_bytes(
+        &mut s,
+        embed_cache.bytes(),
+        redb_cache_bytes,
+        crate::classifier_weight_bytes(),
+        brain_rerank::CrossEncoder::weight_bytes(),
+        hnsw_counts,
+    );
     emit_extraction_queue_gauges(&mut s, snap.shards).await;
     emit_request_metrics(&mut s, snap.request_metrics);
     emit_auto_edge_metrics(&mut s, snap.shards);
@@ -100,6 +119,18 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_shard_dispatch_wait_ms(&mut s, snap.shards);
     emit_shard_admission_wait_ms(&mut s, snap.shards);
     emit_tracing_metrics(&mut s);
+    emit_cpu_seconds_total(&mut s, snap.shards);
+    let io = io_metrics_snapshot();
+    emit_disk_bytes_total(&mut s, &io);
+    emit_disk_page_bytes_total(&mut s, &io);
+    emit_fsync_total(&mut s, &io);
+    emit_fsync_duration_ms(&mut s, &io);
+    emit_storage_commit_duration_ms(&mut s, &io);
+    let provider = call_metrics::global().snapshot();
+    emit_provider_calls_total(&mut s, &provider);
+    emit_provider_call_duration_ms(&mut s, &provider);
+    emit_provider_tokens_total(&mut s, &provider);
+    emit_provider_bytes_total(&mut s, &provider);
 
     s
 }
@@ -442,6 +473,37 @@ fn emit_process_resource(out: &mut String) {
         emit_header(out, "process_open_fds", "Open file descriptors.", "gauge");
         emit_scalar(out, "process_open_fds", count);
     }
+    emit_process_rss_split(out, &snap);
+}
+
+fn emit_process_rss_split(out: &mut String, snap: &ProcessSnapshot) {
+    if let Some(bytes) = snap.memory_rss_anon_bytes {
+        emit_header(
+            out,
+            "process_memory_rss_anon_bytes",
+            "Anonymous resident memory in bytes.",
+            "gauge",
+        );
+        emit_scalar(out, "process_memory_rss_anon_bytes", bytes);
+    }
+    if let Some(bytes) = snap.memory_rss_file_bytes {
+        emit_header(
+            out,
+            "process_memory_rss_file_bytes",
+            "File-backed resident memory in bytes.",
+            "gauge",
+        );
+        emit_scalar(out, "process_memory_rss_file_bytes", bytes);
+    }
+    if let Some(bytes) = snap.memory_rss_shmem_bytes {
+        emit_header(
+            out,
+            "process_memory_rss_shmem_bytes",
+            "Shared resident memory in bytes.",
+            "gauge",
+        );
+        emit_scalar(out, "process_memory_rss_shmem_bytes", bytes);
+    }
 }
 
 fn emit_process_uptime(out: &mut String, started_at: Instant, started_at_unix_secs: u64) {
@@ -562,7 +624,7 @@ async fn emit_worker_counters(out: &mut String, shards: &[ShardHandle]) {
 /// tombstone_ratio). Sampled per-shard via
 /// `ShardHandle::hnsw_snapshot`. The richer families
 /// (search_visits, recall_estimate, rebuild_*) stay deferred.
-async fn emit_hnsw_counts(out: &mut String, shards: &[ShardHandle]) {
+async fn emit_hnsw_counts(out: &mut String, shards: &[ShardHandle]) -> HnswCounts {
     emit_header(
         out,
         "brain_hnsw_node_count",
@@ -581,6 +643,7 @@ async fn emit_hnsw_counts(out: &mut String, shards: &[ShardHandle]) {
         "Tombstoned / active+tombstoned ratio (0..1).",
         "gauge",
     );
+    let mut totals = HnswCounts::default();
     for shard in shards.iter() {
         let shard_id = shard.shard_id();
         match shard.hnsw_snapshot().await {
@@ -600,19 +663,35 @@ async fn emit_hnsw_counts(out: &mut String, shards: &[ShardHandle]) {
                     "brain_hnsw_tombstone_ratio{{shard=\"{shard_id}\"}} {}",
                     c.tombstone_ratio()
                 );
+                totals = HnswCounts {
+                    node_count: totals.node_count.saturating_add(c.node_count),
+                    tombstone_count: totals.tombstone_count.saturating_add(c.tombstone_count),
+                    entity_node_count: totals.entity_node_count.saturating_add(c.entity_node_count),
+                    statement_node_count: totals
+                        .statement_node_count
+                        .saturating_add(c.statement_node_count),
+                    hype_node_count: totals.hype_node_count.saturating_add(c.hype_node_count),
+                    question_node_count: totals
+                        .question_node_count
+                        .saturating_add(c.question_node_count),
+                    space_graph_node_count: totals
+                        .space_graph_node_count
+                        .saturating_add(c.space_graph_node_count),
+                };
             }
             Err(e) => {
                 warn!(shard_id, error = %e, "hnsw_snapshot failed");
             }
         }
     }
+    totals
 }
 
 /// Per-shard storage-footprint gauges. Sampled per-shard via
 /// [`ShardHandle::storage_stats`], which stats the WAL directory and
 /// `metadata.redb` and reads the live arena occupancy. Operators watch
 /// these for "approaching capacity".
-async fn emit_storage_gauges(out: &mut String, shards: &[ShardHandle]) {
+async fn emit_storage_gauges(out: &mut String, shards: &[ShardHandle]) -> u64 {
     emit_header(
         out,
         "brain_wal_size_bytes",
@@ -655,6 +734,8 @@ async fn emit_storage_gauges(out: &mut String, shards: &[ShardHandle]) {
         "Reclaimed arena slots on the free list, ready to reuse.",
         "gauge",
     );
+    emit_storage_memory_headers(out);
+    let mut redb_cache_bytes = 0_u64;
     for shard in shards.iter() {
         let shard_id = shard.shard_id();
         match shard.storage_stats().await {
@@ -694,11 +775,147 @@ async fn emit_storage_gauges(out: &mut String, shards: &[ShardHandle]) {
                     "brain_arena_slots_free{{shard=\"{shard_id}\"}} {}",
                     st.arena_slots_free
                 );
+                redb_cache_bytes = redb_cache_bytes.saturating_add(st.redb_cache_used_bytes);
+                emit_storage_memory_samples(out, shard_id, &st);
             }
             Err(e) => {
                 warn!(shard_id, error = %e, "storage_stats failed");
             }
         }
+    }
+    redb_cache_bytes
+}
+
+fn emit_storage_memory_headers(out: &mut String) {
+    emit_header(
+        out,
+        "brain_redb_cache_hits_total",
+        "Redb page-cache read hits across sampled stores.",
+        "counter",
+    );
+    emit_header(
+        out,
+        "brain_redb_cache_misses_total",
+        "Redb page-cache read misses across sampled stores.",
+        "counter",
+    );
+    emit_header(
+        out,
+        "brain_redb_cache_evictions_total",
+        "Redb page-cache evictions across sampled stores.",
+        "counter",
+    );
+    emit_header(
+        out,
+        "brain_lexical_resident_spaces",
+        "Spaces with resident lexical indexes.",
+        "gauge",
+    );
+    emit_header(
+        out,
+        "brain_lexical_writers_in_use",
+        "Lexical writer permits currently checked out.",
+        "gauge",
+    );
+}
+
+fn emit_storage_memory_samples(out: &mut String, shard_id: ShardId, stats: &StorageStatsSnapshot) {
+    let _ = writeln!(
+        out,
+        "brain_redb_cache_hits_total{{shard=\"{shard_id}\"}} {}",
+        stats.redb_cache_read_hits
+    );
+    let _ = writeln!(
+        out,
+        "brain_redb_cache_misses_total{{shard=\"{shard_id}\"}} {}",
+        stats.redb_cache_read_misses
+    );
+    let _ = writeln!(
+        out,
+        "brain_redb_cache_evictions_total{{shard=\"{shard_id}\"}} {}",
+        stats.redb_cache_evictions
+    );
+    let _ = writeln!(
+        out,
+        "brain_lexical_resident_spaces{{shard=\"{shard_id}\"}} {}",
+        stats.lexical_resident_spaces as u64
+    );
+    let _ = writeln!(
+        out,
+        "brain_lexical_writers_in_use{{shard=\"{shard_id}\"}} {}",
+        stats.lexical_writers_in_use as u64
+    );
+}
+
+fn emit_embed_cache_metrics(out: &mut String, cache: &brain_embed::CacheMeterSnapshot) {
+    emit_header(
+        out,
+        "brain_embed_cache_entries",
+        "Entries in the shared embedding cache.",
+        "gauge",
+    );
+    emit_scalar(out, "brain_embed_cache_entries", cache.entries());
+    emit_header(
+        out,
+        "brain_embed_cache_hits_total",
+        "Shared embedding cache hits.",
+        "counter",
+    );
+    emit_scalar(out, "brain_embed_cache_hits_total", cache.hits());
+    emit_header(
+        out,
+        "brain_embed_cache_misses_total",
+        "Shared embedding cache misses.",
+        "counter",
+    );
+    emit_scalar(out, "brain_embed_cache_misses_total", cache.misses());
+    emit_header(
+        out,
+        "brain_embed_cache_evictions_total",
+        "Shared embedding cache evictions.",
+        "counter",
+    );
+    emit_scalar(out, "brain_embed_cache_evictions_total", cache.evictions());
+}
+
+fn emit_memory_bytes(
+    out: &mut String,
+    embed_cache: u64,
+    redb_cache: u64,
+    classifier_weights: u64,
+    rerank_weights: u64,
+    hnsw_counts: HnswCounts,
+) {
+    emit_header(
+        out,
+        "brain_memory_bytes",
+        "Memory attributed to Brain structures in bytes.",
+        "gauge",
+    );
+    for (structure, bytes) in [
+        ("embed_cache", embed_cache),
+        ("redb_cache", redb_cache),
+        ("classifier_weights", classifier_weights),
+        ("rerank_weights", rerank_weights),
+    ] {
+        let _ = writeln!(
+            out,
+            "brain_memory_bytes{{structure=\"{structure}\"}} {bytes}"
+        );
+    }
+    for (structure, nodes) in [
+        ("hnsw_memory", hnsw_counts.node_count),
+        ("hnsw_entity", hnsw_counts.entity_node_count),
+        ("hnsw_statement", hnsw_counts.statement_node_count),
+        ("hnsw_hype", hnsw_counts.hype_node_count),
+        ("hnsw_question", hnsw_counts.question_node_count),
+        ("space_graphs", hnsw_counts.space_graph_node_count),
+    ] {
+        let bytes = nodes.saturating_mul(BYTES_PER_RESIDENT_VECTOR);
+        let _ = writeln!(
+            out,
+            "brain_memory_bytes{{structure=\"{structure}\"}} {bytes}"
+        );
     }
 }
 
@@ -1586,6 +1803,207 @@ fn emit_refusals_total(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
+fn emit_cpu_seconds_total(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_cpu_seconds_total",
+        "Shard thread CPU time in seconds by work.",
+        "counter",
+    );
+    for shard in shards {
+        let shard_id = shard.shard_id();
+        let snap = shard.cpu_work_metrics().snapshot();
+        for (work, seconds) in snap.iter() {
+            let _ = writeln!(
+                out,
+                "brain_cpu_seconds_total{{shard=\"{shard_id}\",work=\"{work}\"}} {seconds}"
+            );
+        }
+    }
+}
+
+fn emit_disk_bytes_total(out: &mut String, snap: &IoMetricsSnapshot) {
+    emit_header(
+        out,
+        "brain_disk_bytes_total",
+        "Logical disk I/O bytes by file class and direction.",
+        "counter",
+    );
+    for (class, totals) in DISK_CLASS_LABELS.into_iter().zip(snap.bytes()) {
+        for (dir, total) in DISK_DIRECTION_LABELS.into_iter().zip(totals) {
+            let _ = writeln!(
+                out,
+                "brain_disk_bytes_total{{class=\"{class}\",dir=\"{dir}\"}} {total}"
+            );
+        }
+    }
+}
+
+fn emit_disk_page_bytes_total(out: &mut String, snap: &IoMetricsSnapshot) {
+    emit_header(
+        out,
+        "brain_disk_page_bytes_total",
+        "Disk I/O bytes rounded up to 4096-byte pages per operation.",
+        "counter",
+    );
+    for (class, totals) in DISK_CLASS_LABELS.into_iter().zip(snap.page_bytes()) {
+        for (dir, total) in DISK_DIRECTION_LABELS.into_iter().zip(totals) {
+            let _ = writeln!(
+                out,
+                "brain_disk_page_bytes_total{{class=\"{class}\",dir=\"{dir}\"}} {total}"
+            );
+        }
+    }
+}
+
+fn emit_provider_tokens_total(out: &mut String, snap: &CallMetricsSnapshot) {
+    emit_header(
+        out,
+        "brain_provider_tokens_total",
+        "Provider tokens by call kind and direction.",
+        "counter",
+    );
+    for (kind, totals) in CALL_KIND_LABELS.into_iter().zip(snap.tokens()) {
+        for (dir, total) in TOKEN_DIR_LABELS.into_iter().zip(totals) {
+            let _ = writeln!(
+                out,
+                "brain_provider_tokens_total{{kind=\"{kind}\",dir=\"{dir}\"}} {total}"
+            );
+        }
+    }
+}
+
+fn emit_provider_bytes_total(out: &mut String, snap: &CallMetricsSnapshot) {
+    emit_header(
+        out,
+        "brain_provider_bytes_total",
+        "Provider payload bytes by call kind and direction.",
+        "counter",
+    );
+    for (kind, totals) in CALL_KIND_LABELS.into_iter().zip(snap.bytes()) {
+        for (dir, total) in BYTE_DIR_LABELS.into_iter().zip(totals) {
+            let _ = writeln!(
+                out,
+                "brain_provider_bytes_total{{kind=\"{kind}\",dir=\"{dir}\"}} {total}"
+            );
+        }
+    }
+}
+
+fn emit_fsync_total(out: &mut String, snap: &IoMetricsSnapshot) {
+    emit_header(
+        out,
+        "brain_fsync_total",
+        "Successful file sync operations by file class.",
+        "counter",
+    );
+    for (class, duration) in DISK_CLASS_LABELS.into_iter().zip(snap.fsync_duration()) {
+        let total = duration.count();
+        let _ = writeln!(out, "brain_fsync_total{{class=\"{class}\"}} {total}");
+    }
+}
+
+fn emit_fsync_duration_ms(out: &mut String, snap: &IoMetricsSnapshot) {
+    emit_header(
+        out,
+        "brain_fsync_duration_ms",
+        "Successful file sync duration in milliseconds by file class.",
+        "histogram",
+    );
+    for (class, duration) in DISK_CLASS_LABELS.into_iter().zip(snap.fsync_duration()) {
+        let labels = format!("class=\"{class}\"");
+        let histogram = duration_histogram(
+            IO_DURATION_BUCKETS_MS,
+            duration.buckets(),
+            duration.count(),
+            duration.sum_ms(),
+        );
+        emit_worker_histogram(out, "brain_fsync_duration_ms", &labels, &histogram);
+    }
+}
+
+fn emit_storage_commit_duration_ms(out: &mut String, snap: &IoMetricsSnapshot) {
+    emit_header(
+        out,
+        "brain_storage_commit_duration_ms",
+        "Successful storage commit duration in milliseconds by commit class.",
+        "histogram",
+    );
+    for (class, duration) in COMMIT_CLASS_LABELS.into_iter().zip(snap.commit_duration()) {
+        let labels = format!("class=\"{class}\"");
+        let histogram = duration_histogram(
+            IO_DURATION_BUCKETS_MS,
+            duration.buckets(),
+            duration.count(),
+            duration.sum_ms(),
+        );
+        emit_worker_histogram(out, "brain_storage_commit_duration_ms", &labels, &histogram);
+    }
+}
+
+fn emit_provider_calls_total(out: &mut String, snap: &CallMetricsSnapshot) {
+    emit_header(
+        out,
+        "brain_provider_calls_total",
+        "Provider calls by call kind, provider and outcome.",
+        "counter",
+    );
+    for (kind, providers) in CALL_KIND_LABELS.into_iter().zip(snap.calls()) {
+        for (provider, totals) in PROVIDER_LABELS.into_iter().zip(providers) {
+            for (outcome, total) in CALL_OUTCOME_LABELS.into_iter().zip(totals) {
+                let _ = writeln!(out, "brain_provider_calls_total{{kind=\"{kind}\",provider=\"{provider}\",outcome=\"{outcome}\"}} {total}");
+            }
+        }
+    }
+}
+
+fn emit_provider_call_duration_ms(out: &mut String, snap: &CallMetricsSnapshot) {
+    emit_header(
+        out,
+        "brain_provider_call_duration_ms",
+        "Provider call duration in milliseconds by call kind and provider.",
+        "histogram",
+    );
+    for (kind, providers) in CALL_KIND_LABELS.into_iter().zip(snap.durations()) {
+        for (provider, duration) in PROVIDER_LABELS.into_iter().zip(providers) {
+            let buckets = duration.cumulative_buckets();
+            let count = buckets[CALL_DURATION_BUCKETS_MS.len()];
+            let labels = format!("kind=\"{kind}\",provider=\"{provider}\"");
+            let histogram = duration_histogram(
+                CALL_DURATION_BUCKETS_MS.map(|bound| bound as f64),
+                buckets,
+                count,
+                duration.sum_ms(),
+            );
+            emit_worker_histogram(out, "brain_provider_call_duration_ms", &labels, &histogram);
+        }
+    }
+}
+
+fn duration_histogram<const N: usize>(
+    bounds: [f64; N],
+    buckets: &[u64],
+    count: u64,
+    sum: f64,
+) -> brain_ops::WorkerHistogramSnapshot {
+    let mut samples = Vec::with_capacity(N + 1);
+    for (bound, &cumulative_count) in bounds.into_iter().zip(buckets) {
+        samples.push(brain_ops::WorkerBucketSnapshot {
+            le: Some(bound),
+            cumulative_count,
+        });
+    }
+    samples.push(brain_ops::WorkerBucketSnapshot {
+        le: None,
+        cumulative_count: count,
+    });
+    brain_ops::WorkerHistogramSnapshot {
+        buckets: samples,
+        sum,
+        count,
+    }
+}
+
 fn emit_connection_refusals_total(out: &mut String, connections: &ConnectionMetrics) {
     emit_header(
         out,
@@ -2079,6 +2497,200 @@ mod tests {
     use crate::shard::ShardRequest;
     use brain_ops::{SubmitOutcome, WriteStage};
     use std::time::Duration;
+
+    #[test]
+    fn memory_metric_families_render_sample_values() {
+        let mut out = String::new();
+        let process = ProcessSnapshot {
+            memory_rss_anon_bytes: Some(8_192),
+            memory_rss_file_bytes: Some(4_096),
+            memory_rss_shmem_bytes: Some(0),
+            ..ProcessSnapshot::default()
+        };
+        emit_process_rss_split(&mut out, &process);
+        emit_storage_memory_headers(&mut out);
+        emit_storage_memory_samples(
+            &mut out,
+            7,
+            &StorageStatsSnapshot {
+                redb_cache_read_hits: 11,
+                redb_cache_read_misses: 2,
+                lexical_resident_spaces: 3,
+                lexical_writers_in_use: 1,
+                ..StorageStatsSnapshot::default()
+            },
+        );
+        let embed_cache = brain_embed::cache_meter();
+        emit_embed_cache_metrics(&mut out, &embed_cache);
+        emit_memory_bytes(
+            &mut out,
+            embed_cache.bytes(),
+            16_384,
+            32_768,
+            0,
+            HnswCounts {
+                node_count: 2,
+                entity_node_count: 3,
+                statement_node_count: 5,
+                hype_node_count: 7,
+                question_node_count: 11,
+                space_graph_node_count: 13,
+                ..HnswCounts::default()
+            },
+        );
+
+        for (family, kind) in [
+            ("process_memory_rss_anon_bytes", "gauge"),
+            ("process_memory_rss_file_bytes", "gauge"),
+            ("process_memory_rss_shmem_bytes", "gauge"),
+            ("brain_redb_cache_hits_total", "counter"),
+            ("brain_redb_cache_misses_total", "counter"),
+            ("brain_redb_cache_evictions_total", "counter"),
+            ("brain_lexical_resident_spaces", "gauge"),
+            ("brain_lexical_writers_in_use", "gauge"),
+            ("brain_embed_cache_entries", "gauge"),
+            ("brain_embed_cache_hits_total", "counter"),
+            ("brain_embed_cache_misses_total", "counter"),
+            ("brain_embed_cache_evictions_total", "counter"),
+            ("brain_memory_bytes", "gauge"),
+        ] {
+            let help = format!("# HELP {family} ");
+            assert_eq!(
+                out.lines().filter(|line| line.starts_with(&help)).count(),
+                1
+            );
+            let type_line = format!("# TYPE {family} {kind}");
+            assert_eq!(out.lines().filter(|line| *line == type_line).count(), 1);
+        }
+        for sample in [
+            "process_memory_rss_anon_bytes 8192",
+            "process_memory_rss_file_bytes 4096",
+            "process_memory_rss_shmem_bytes 0",
+            "brain_redb_cache_hits_total{shard=\"7\"} 11",
+            "brain_redb_cache_misses_total{shard=\"7\"} 2",
+            "brain_redb_cache_evictions_total{shard=\"7\"} 0",
+            "brain_lexical_resident_spaces{shard=\"7\"} 3",
+            "brain_lexical_writers_in_use{shard=\"7\"} 1",
+            "brain_memory_bytes{structure=\"redb_cache\"} 16384",
+            "brain_memory_bytes{structure=\"classifier_weights\"} 32768",
+            "brain_memory_bytes{structure=\"rerank_weights\"} 0",
+        ] {
+            assert!(out.lines().any(|line| line == sample), "{sample}");
+        }
+        for (family, value) in [
+            ("brain_embed_cache_entries", embed_cache.entries()),
+            ("brain_embed_cache_hits_total", embed_cache.hits()),
+            ("brain_embed_cache_misses_total", embed_cache.misses()),
+            ("brain_embed_cache_evictions_total", embed_cache.evictions()),
+            (
+                "brain_memory_bytes{structure=\"embed_cache\"}",
+                embed_cache.bytes(),
+            ),
+        ] {
+            let sample = format!("{family} {value}");
+            assert!(out.lines().any(|line| line == sample), "{sample}");
+        }
+        for (structure, nodes) in [
+            ("hnsw_memory", 2),
+            ("hnsw_entity", 3),
+            ("hnsw_statement", 5),
+            ("hnsw_hype", 7),
+            ("hnsw_question", 11),
+            ("space_graphs", 13),
+        ] {
+            let bytes = nodes * BYTES_PER_RESIDENT_VECTOR;
+            let sample = format!("brain_memory_bytes{{structure=\"{structure}\"}} {bytes}");
+            assert!(out.lines().any(|line| line == sample), "{sample}");
+        }
+        assert_eq!(
+            out.lines()
+                .filter(|line| line.starts_with("brain_memory_bytes{"))
+                .count(),
+            10
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnected_hnsw_shard_returns_zero_counts() {
+        let (tx, rx) = flume::unbounded::<ShardRequest>();
+        drop(rx);
+        let shards = [ShardHandle::new_for_test(0, tx)];
+        let mut out = String::new();
+        let totals = emit_hnsw_counts(&mut out, &shards).await;
+
+        assert_eq!(totals.node_count, 0);
+        assert_eq!(totals.tombstone_count, 0);
+        assert_eq!(totals.entity_node_count, 0);
+        assert_eq!(totals.statement_node_count, 0);
+        assert_eq!(totals.hype_node_count, 0);
+        assert_eq!(totals.question_node_count, 0);
+        assert_eq!(totals.space_graph_node_count, 0);
+    }
+
+    #[test]
+    fn unavailable_rss_fields_are_omitted() {
+        let mut out = String::new();
+        emit_process_rss_split(
+            &mut out,
+            &ProcessSnapshot {
+                memory_rss_file_bytes: Some(0),
+                ..ProcessSnapshot::default()
+            },
+        );
+        assert!(out
+            .lines()
+            .any(|line| line == "process_memory_rss_file_bytes 0"));
+        assert!(!out.contains("process_memory_rss_anon_bytes"));
+        assert!(!out.contains("process_memory_rss_shmem_bytes"));
+    }
+
+    #[test]
+    fn resource_metric_families_have_one_help_and_type_header() {
+        let (tx, _rx) = flume::unbounded::<ShardRequest>();
+        let shards = [ShardHandle::new_for_test(0, tx)];
+        let mut out = String::new();
+        emit_cpu_seconds_total(&mut out, &shards);
+        let io = io_metrics_snapshot();
+        emit_disk_bytes_total(&mut out, &io);
+        emit_disk_page_bytes_total(&mut out, &io);
+        emit_fsync_total(&mut out, &io);
+        emit_fsync_duration_ms(&mut out, &io);
+        emit_storage_commit_duration_ms(&mut out, &io);
+        let provider = call_metrics::global().snapshot();
+        emit_provider_calls_total(&mut out, &provider);
+        emit_provider_call_duration_ms(&mut out, &provider);
+        emit_provider_tokens_total(&mut out, &provider);
+        emit_provider_bytes_total(&mut out, &provider);
+
+        for (family, kind) in [
+            ("brain_cpu_seconds_total", "counter"),
+            ("brain_disk_bytes_total", "counter"),
+            ("brain_disk_page_bytes_total", "counter"),
+            ("brain_fsync_total", "counter"),
+            ("brain_fsync_duration_ms", "histogram"),
+            ("brain_storage_commit_duration_ms", "histogram"),
+            ("brain_provider_calls_total", "counter"),
+            ("brain_provider_call_duration_ms", "histogram"),
+            ("brain_provider_tokens_total", "counter"),
+            ("brain_provider_bytes_total", "counter"),
+        ] {
+            let help = format!("# HELP {family} ");
+            let type_prefix = format!("# TYPE {family} ");
+            let mut type_lines = out.lines().filter(|line| line.starts_with(&type_prefix));
+            assert_eq!(
+                out.lines().filter(|line| line.starts_with(&help)).count(),
+                1,
+                "{family}"
+            );
+            let expected_type = format!("{type_prefix}{kind}");
+            assert_eq!(type_lines.next(), Some(expected_type.as_str()));
+            assert_eq!(type_lines.next(), None, "{family}");
+        }
+
+        assert!(out
+            .lines()
+            .any(|line| line == "brain_cpu_seconds_total{shard=\"0\",work=\"op:encode\"} 0"));
+    }
 
     /// Build a handle whose writer family already carries one of
     /// everything the ack path records, so the exposition has real

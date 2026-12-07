@@ -17,6 +17,7 @@ use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use brain_metadata::MetadataDb;
 use brain_metadata::TextReader;
+use brain_storage::{record_commit, timed_commit, CommitClass};
 use flume::{bounded, Receiver, Sender};
 use tantivy::index::SegmentId;
 use tantivy::schema::Field;
@@ -741,10 +742,12 @@ fn commit_with_retry(writer: &mut IndexWriter, commit_gen: &AtomicU64) -> Result
 }
 
 fn attempt_commit(writer: &mut IndexWriter) -> Result<(), TantivyError> {
-    let mut prepared = writer.prepare_commit()?;
-    prepared.set_payload(&schema_payload_json());
-    prepared.commit()?;
-    Ok(())
+    timed_commit(CommitClass::Lexical, || {
+        let mut prepared = writer.prepare_commit()?;
+        prepared.set_payload(&schema_payload_json());
+        prepared.commit()?;
+        Ok(())
+    })
 }
 
 /// Physically evict deleted docs after a hard forget.
@@ -813,6 +816,7 @@ async fn purge_merged_deletes(writer: &mut IndexWriter) {
         return;
     }
 
+    let merge_started = Instant::now();
     if let Err(err) = writer.merge(&with_deletes).await {
         warn!(
             target: "brain_ops::text_indexer",
@@ -822,12 +826,17 @@ async fn purge_merged_deletes(writer: &mut IndexWriter) {
         return;
     }
 
+    record_commit(CommitClass::LexicalMerge, merge_started.elapsed());
+
+    let gc_started = Instant::now();
     if let Err(err) = writer.garbage_collect_files().await {
         warn!(
             target: "brain_ops::text_indexer",
             error = %err,
             "hard forget: garbage collect failed; superseded segment files linger until next GC",
         );
+    } else {
+        record_commit(CommitClass::LexicalMerge, gc_started.elapsed());
     }
 }
 

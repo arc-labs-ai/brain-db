@@ -58,6 +58,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use brain_crypto::{SIGNATURE_LEN, SIGNING_SEED_LEN};
+use brain_storage::DiskClass;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 const DOMAIN_REGISTER: &[u8] = b"brain/erasure-receipt/not-reached/v1\0";
@@ -517,7 +518,8 @@ impl ReceiptLog {
                 source,
             })?;
         }
-        let db = Database::create(&path).map_err(|e| storage("opening database", e))?;
+        let db = crate::create_counted(&Database::builder(), &path, DiskClass::Control)
+            .map_err(|e| storage("opening database", e))?;
         let stamped = {
             let txn = db.begin_read().map_err(|e| storage("beginning read", e))?;
             match txn.open_table(RECEIPT_META_TABLE) {

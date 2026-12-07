@@ -4,6 +4,8 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use brain_index::{tantivy_shard::tokenizer::lexical_terms, RankedItem};
+use brain_metadata::CountingBackend;
+use brain_storage::DiskClass;
 use redb::{
     MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
     ReadableTableMetadata, TableDefinition,
@@ -157,7 +159,10 @@ impl ResidentSpaceUse {
             .map_err(index_error)?;
         let index = redb::Database::builder()
             .set_cache_size(4 * 1024 * 1024)
-            .create_with_backend(redb::backends::FileBackend::new(file))
+            .create_with_backend(CountingBackend::new(
+                redb::backends::FileBackend::new(file),
+                DiskClass::Postings,
+            ))
             .map_err(index_error)?;
         let rows = memories.len().map_err(ResidentSpaceRecordsError::from)?;
         let epoch = self.postings_epoch(source, rows)?;

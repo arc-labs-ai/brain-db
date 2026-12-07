@@ -47,6 +47,7 @@ use crate::wal::segment::{
     WAL_SEGMENT_FORMAT_VERSION, WAL_SEGMENT_HEADER_CRC_COVERAGE_END, WAL_SEGMENT_HEADER_LEN,
     WAL_SEGMENT_MAGIC,
 };
+use crate::{record_read, DiskClass};
 
 // ---------------------------------------------------------------------------
 // Public types.
@@ -374,6 +375,7 @@ impl Iterator for WalReader {
                         return Some(Err(e.into()));
                     }
                 };
+                record_read(DiskClass::Wal, bytes.len());
                 self.current = Some(LoadedSegment {
                     bytes,
                     cursor: WAL_SEGMENT_HEADER_LEN,
@@ -669,6 +671,7 @@ fn read_first_n_bytes(path: &Path, n: usize) -> std::io::Result<Vec<u8>> {
     let mut file = fs::File::open(path)?;
     let mut buf = vec![0u8; n];
     file.read_exact(&mut buf)?;
+    record_read(DiskClass::Wal, buf.len());
     Ok(buf)
 }
 

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use brain_core::{SpaceId, Statement, StatementObject, StatementValue, SubjectRef};
 use brain_core::{StatementId, StatementKind};
 use brain_index::{schema_payload_json, IndexHandle};
+use brain_storage::{timed_commit, CommitClass};
 use flume::{bounded, Receiver, Sender};
 use tantivy::schema::Field;
 use tantivy::{IndexWriter, TantivyDocument, TantivyError, Term};
@@ -562,10 +563,12 @@ fn commit_with_retry(writer: &mut IndexWriter, commit_gen: &AtomicU64) -> Result
 }
 
 fn attempt_commit(writer: &mut IndexWriter) -> Result<(), TantivyError> {
-    let mut prepared = writer.prepare_commit()?;
-    prepared.set_payload(&schema_payload_json());
-    prepared.commit()?;
-    Ok(())
+    timed_commit(CommitClass::Lexical, || {
+        let mut prepared = writer.prepare_commit()?;
+        prepared.set_payload(&schema_payload_json());
+        prepared.commit()?;
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------

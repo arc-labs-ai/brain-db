@@ -1,6 +1,7 @@
 //! Space records construction on a blocking owner. Publication, key custody,
 //! and the lifecycle lease are supplied by the coordinator.
 
+use std::fs::OpenOptions;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -8,14 +9,16 @@ use std::path::PathBuf;
 use brain_core::NamespaceId;
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::{
-    GenerationFileIdentity, GenerationIoError, NewSpaceRecords, PinnedSpaceGeneration,
+    DiskClass, GenerationFileIdentity, GenerationIoError, NewSpaceRecords, PinnedSpaceGeneration,
     SpaceGenerationPaths, SpaceIdentity,
 };
+use redb::backends::FileBackend;
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
 
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
+use crate::counting_backend::CountingBackend;
 use crate::storage_version::{
     require_existing_space_stamps, SchemaError, SpaceRecordsOwnerStamp,
     SpaceRecordsOwnerStampError, CURRENT_SCHEMA_VERSION, CURRENT_SEALED_FORMAT, SCHEMA_META_TABLE,
@@ -89,7 +92,10 @@ impl MetadataDb {
         }
         let db = Database::builder()
             .set_cache_size(cache_bytes.get())
-            .create_with_backend(redb::backends::FileBackend::new(file))
+            .create_with_backend(CountingBackend::new(
+                FileBackend::new(file),
+                DiskClass::RedbRecords,
+            ))
             .map_err(engine_error)?;
         initialize_space_schema(&db, &owner)?;
         Ok(Self::from_opened(
@@ -273,8 +279,16 @@ impl PublishedSpaceRecords {
             .set_cache_size(cache_bytes.get())
             .set_repair_callback(|repair| repair.abort());
         let durable_lsn = {
+            let file = OpenOptions::new()
+                .read(true)
+                .open(&descriptor_path)
+                .map_err(redb::DatabaseError::from)
+                .map_err(engine_error)?;
             let reader = builder
-                .open_read_only(&descriptor_path)
+                .open_read_only_with_backend(CountingBackend::new(
+                    FileBackend::new(file),
+                    DiskClass::RedbRecords,
+                ))
                 .map_err(engine_error)?;
             validate_space_schema(&reader, &self.owner)?;
             load_durable_lsn(&reader)?

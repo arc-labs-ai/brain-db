@@ -17,6 +17,7 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
@@ -30,6 +31,8 @@ use tokenizers::{PaddingParams, Tokenizer, TruncationParams};
 const CONFIG_FILE: &str = "config.json";
 const TOKENIZER_FILE: &str = "tokenizer.json";
 const WEIGHTS_FILE: &str = "model.safetensors";
+
+static RERANK_WEIGHT_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Default per-pair token cap. bge-reranker-base was trained
 /// with a 512-token cap; we mirror that.
@@ -193,6 +196,12 @@ pub struct CrossEncoder {
 }
 
 impl CrossEncoder {
+    /// Size of the reranker weight artifact, or zero when unavailable.
+    #[must_use]
+    pub fn weight_bytes() -> u64 {
+        RERANK_WEIGHT_BYTES.load(Ordering::Relaxed)
+    }
+
     /// Load the model directory: config → tokenizer → safetensors
     /// weights → classifier build. Refuses pickle (`.bin`) weights.
     pub fn load(dir: &Path) -> Result<Self, RerankError> {
@@ -267,6 +276,8 @@ impl CrossEncoder {
             XLMRobertaForSequenceClassification::new(1, &model_config, vb).map_err(|e| {
                 RerankError::WeightsLoad(format!("XLMRobertaForSequenceClassification::new: {e}"))
             })?;
+        let weight_bytes = std::fs::metadata(&weights_path).map_or(0, |metadata| metadata.len());
+        RERANK_WEIGHT_BYTES.store(weight_bytes, Ordering::Relaxed);
 
         tracing::info!(
             target: "brain_rerank",

@@ -49,6 +49,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admission;
+pub mod call_metrics;
 pub mod client;
 pub mod egress;
 pub mod embedding;

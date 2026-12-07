@@ -49,9 +49,11 @@
 //! ```
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::call_metrics::{self, CallKind, CallOutcome, Provider};
 use crate::client::{model_id_hash, LlmClient, LlmFuture};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
@@ -160,7 +162,8 @@ impl LlmClient for OpenAIClient {
         let url = self.chat_url();
         let tenant_gate = self.tenant_gate.clone();
 
-        Box::pin(run_on_provider_runtime(
+        let metrics = call_metrics::global();
+        let call = run_on_provider_runtime(
             request.timeout,
             async move {
                 if api_key.is_empty() {
@@ -190,6 +193,7 @@ impl LlmClient for OpenAIClient {
                 // deadline bounds both the tenant wait and the byte wait.
                 let _admitted = crate::admission::global().admit_bytes(weight).await;
                 let call = ChatCall { http, url, api_key };
+                metrics.record_bytes(CallKind::Llm, weight, 0);
                 let mut body = OpenAIRequestBody::from(&request);
                 // Ask for every feature the model has yet to refuse and drop
                 // only the features it refuses on this call. Pass any other
@@ -197,6 +201,9 @@ impl LlmClient for OpenAIClient {
                 let negotiated =
                     negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
                 let resp = negotiated.response;
+                if let Some(received) = resp.content_length() {
+                    metrics.record_bytes(CallKind::Llm, 0, received);
+                }
 
                 let status = resp.status();
                 if status == 401 || status == 403 {
@@ -230,7 +237,28 @@ impl LlmClient for OpenAIClient {
             |e| LlmError::RequestTaskFailed {
                 reason: format!("openai completion task failed: {e}"),
             },
-        ))
+        );
+        Box::pin(async move {
+            let started = Instant::now();
+            let result = call.await;
+            metrics.record_call(
+                CallKind::Llm,
+                Provider::OpenAi,
+                result
+                    .as_ref()
+                    .err()
+                    .map_or(CallOutcome::Ok, call_metrics::outcome_of_llm),
+                started.elapsed(),
+            );
+            if let Ok(response)
+            | Err(LlmError::EmptyContent {
+                billed: response, ..
+            }) = &result
+            {
+                metrics.record_tokens(CallKind::Llm, response.tokens_in, response.tokens_out);
+            }
+            result
+        })
     }
 
     fn model(&self) -> &str {
@@ -731,6 +759,7 @@ mod tests {
 
     async fn reasoning_refusal_endpoint(
         case: &str,
+        initial_status: u16,
         refusal: String,
     ) -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
         const ANSWER: &str = r#"{"model":"gpt-6-luna","choices":[{"message":{"content":"{\"entities\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
@@ -754,7 +783,7 @@ mod tests {
                             let mut seen = seen.lock();
                             seen.push(body);
                             let (status, body) = if seen.len() == 1 {
-                                (400, refusal)
+                                (initial_status, refusal)
                             } else {
                                 (200, Bytes::from_static(ANSWER.as_bytes()))
                             };
@@ -803,7 +832,7 @@ mod tests {
             ),
         ] {
             let (base, seen, server) =
-                reasoning_refusal_endpoint(code, reasoning_error(code)).await;
+                reasoning_refusal_endpoint(code, 400, reasoning_error(code)).await;
             let model = "gpt-6-luna";
             let client = OpenAIClient::with_endpoint(model, "sk-test", base);
             let mut request = LlmRequest::new(model, "extract this");
@@ -841,7 +870,8 @@ mod tests {
         ] {
             let refusal = reasoning_error(code);
             let case = format!("terminal-{model}-{code}");
-            let (base, seen, server) = reasoning_refusal_endpoint(&case, refusal.clone()).await;
+            let (base, seen, server) =
+                reasoning_refusal_endpoint(&case, 400, refusal.clone()).await;
             let client = OpenAIClient::with_endpoint(model, "sk-test", base);
             let mut request = LlmRequest::new(model, "extract this");
             request.timeout = Duration::from_secs(5);
@@ -857,6 +887,56 @@ mod tests {
             assert_eq!(seen[0].get("reasoning_effort"), expected_effort.as_ref());
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn completion_records_one_outcome_per_call() {
+        // The counters are process-wide and other provider tests run concurrently.
+        const CHILD: &str = "BRAIN_TEST_COMPLETION_METRICS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args(["--exact", name.name().unwrap()])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let (base, _, server) =
+            reasoning_refusal_endpoint("provider-metrics", 429, "{}".into()).await;
+        let model = "gpt-4o-mini";
+        let client = OpenAIClient::with_endpoint(model, "sk-test", base);
+        let request = LlmRequest::new(model, "hello");
+        let kind = CallKind::Llm as usize;
+        let provider = Provider::OpenAi as usize;
+        let metrics = call_metrics::global();
+        let before = metrics.snapshot();
+
+        let limited = client.complete(request.clone()).await.unwrap_err();
+        assert!(matches!(limited, LlmError::RateLimit { .. }));
+        let mut expected = before.calls()[kind][provider];
+        expected[CallOutcome::RateLimit as usize] += 1;
+        assert_eq!(metrics.snapshot().calls()[kind][provider], expected);
+
+        let reply = client.complete(request.clone()).await.unwrap();
+        expected[CallOutcome::Ok as usize] += 1;
+        let after_ok = metrics.snapshot();
+        assert_eq!(after_ok.calls()[kind][provider], expected);
+        let [input, output] = before.tokens()[kind];
+        assert_eq!(
+            after_ok.tokens()[kind],
+            [input + reply.tokens_in, output + reply.tokens_out],
+        );
+
+        let mut expired = request;
+        expired.timeout = Duration::ZERO;
+        let timed_out = client.complete(expired).await.unwrap_err();
+        assert!(matches!(timed_out, LlmError::Timeout));
+        expected[CallOutcome::Timeout as usize] += 1;
+        assert_eq!(metrics.snapshot().calls()[kind][provider], expected);
+        server.abort();
     }
 
     #[test]

@@ -11,10 +11,11 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use brain_embed::EmbedError;
 
+use crate::call_metrics::{self, CallKind, CallOutcome, Provider};
 use crate::embedding::endpoint::AuthScheme;
 use crate::providers::openai::parse_retry_after;
 use crate::providers::runtime::run_on_provider_runtime;
@@ -141,7 +142,8 @@ impl EmbedTransport for ReqwestTransport {
         let auth_value = self.auth.render(&request.api_key);
         // The whole exchange runs on the provider runtime. A reqwest::Response
         // holds a connection owned by the runtime that created it.
-        Box::pin(run_on_provider_runtime(
+        let metrics = call_metrics::global();
+        let call = run_on_provider_runtime(
             request.timeout,
             async move {
                 // Literal addresses bypass the resolver, so the URL check is
@@ -152,6 +154,7 @@ impl EmbedTransport for ReqwestTransport {
                         detail: denied.to_string(),
                     });
                 }
+                metrics.record_bytes(CallKind::Embed, request.body.len() as u64, 0);
                 let response = http
                     .post(&request.url)
                     .header(auth_header, auth_value)
@@ -173,6 +176,7 @@ impl EmbedTransport for ReqwestTransport {
                         detail: e.to_string(),
                     })?
                     .to_vec();
+                metrics.record_bytes(CallKind::Embed, 0, body.len() as u64);
                 Ok(EmbedHttpResponse {
                     status,
                     retry_after_ms,
@@ -185,7 +189,27 @@ impl EmbedTransport for ReqwestTransport {
                 provider,
                 detail: format!("embedding request task failed: {e}"),
             },
-        ))
+        );
+        Box::pin(async move {
+            let started = Instant::now();
+            let result = call.await;
+            let outcome = match &result {
+                Ok(response) => match response.status {
+                    200..=299 => CallOutcome::Ok,
+                    401 | 403 => CallOutcome::Auth,
+                    429 => CallOutcome::RateLimit,
+                    _ => CallOutcome::ProviderError,
+                },
+                Err(error) => call_metrics::outcome_of_embed(error),
+            };
+            metrics.record_call(
+                CallKind::Embed,
+                Provider::from_name(provider),
+                outcome,
+                started.elapsed(),
+            );
+            result
+        })
     }
 }
 
@@ -275,6 +299,7 @@ mod client_rules {
     use hyper::service::service_fn;
     use hyper::{Request, Response};
     use hyper_util::rt::TokioIo;
+    use tracing::Instrument;
 
     use crate::embedding::endpoint::AuthScheme;
 
@@ -331,6 +356,109 @@ mod client_rules {
             }
         });
         (format!("http://{addr}"), log)
+    }
+
+    const EXCHANGE_RESPONSE_BODY: &[u8] = b"{\"data\":[]}";
+
+    async fn exchange_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let addr = listener.local_addr().expect("the bound address");
+        let server = tokio::spawn(
+            async move {
+                loop {
+                    let (stream, _) = listener.accept().await.expect("a loopback connection");
+                    tokio::spawn(
+                        async move {
+                            let service = service_fn(|request: Request<Incoming>| async move {
+                                let status = match request.uri().path() {
+                                    "/ok" => 200,
+                                    "/limited" => 429,
+                                    "/slow" => {
+                                        tokio::time::sleep(Duration::from_secs(1)).await;
+                                        200
+                                    }
+                                    _ => 404,
+                                };
+                                let response = Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::from_static(EXCHANGE_RESPONSE_BODY)))
+                                    .expect("a response");
+                                Ok::<_, Infallible>(response)
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await;
+                        }
+                        .in_current_span(),
+                    );
+                }
+            }
+            .in_current_span(),
+        );
+        (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_exchange_records_one_outcome() {
+        const CHILD: &str = "BRAIN_TEST_EMBED_EXCHANGE_METRICS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args(["--exact", thread.name().unwrap()])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let (base, server) = exchange_server().await;
+        let transport = ReqwestTransport::new("openai", AuthScheme::BEARER);
+        let body = b"{\"input\":\"x\"}";
+        let post = |path, timeout| {
+            transport.post(EmbedHttpRequest {
+                url: format!("{base}{path}"),
+                api_key: "sk-test".into(),
+                body: body.to_vec(),
+                timeout,
+            })
+        };
+        let kind = CallKind::Embed as usize;
+        let provider = Provider::OpenAi as usize;
+        let metrics = call_metrics::global();
+        let before = metrics.snapshot();
+        let mut expected = before.calls()[kind][provider];
+
+        let ok = post("/ok", Duration::from_secs(10)).await.unwrap();
+        assert_eq!(ok.status, 200);
+        expected[CallOutcome::Ok as usize] += 1;
+        let after_ok = metrics.snapshot();
+        assert_eq!(after_ok.calls()[kind][provider], expected);
+        let [sent, received] = before.bytes()[kind];
+        assert_eq!(
+            after_ok.bytes()[kind],
+            [
+                sent + body.len() as u64,
+                received + EXCHANGE_RESPONSE_BODY.len() as u64,
+            ],
+        );
+
+        let limited = post("/limited", Duration::from_secs(10)).await.unwrap();
+        assert_eq!(limited.status, 429);
+        expected[CallOutcome::RateLimit as usize] += 1;
+        assert_eq!(metrics.snapshot().calls()[kind][provider], expected);
+
+        let timed_out = post("/slow", Duration::from_millis(50)).await.unwrap_err();
+        assert!(matches!(timed_out, EmbedError::ProviderTimeout { .. }));
+        assert_eq!(
+            call_metrics::outcome_of_embed(&timed_out),
+            CallOutcome::Timeout,
+        );
+        expected[CallOutcome::Timeout as usize] += 1;
+        assert_eq!(metrics.snapshot().calls()[kind][provider], expected);
+        server.abort();
     }
 
     /// A 30x must come back as a status rather than be followed. Following one

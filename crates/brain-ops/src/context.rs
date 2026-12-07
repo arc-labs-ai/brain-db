@@ -30,6 +30,7 @@ use crate::embed_credential::{
 };
 use crate::handlers::HypeCleanup;
 use crate::index::text_indexer::LexicalUpdates;
+use crate::metrics::CpuWorkMetrics;
 use crate::metrics::{QueryMetrics, RetrieverMetrics};
 use crate::metrics::{RecallStageMetrics, RefusalMetrics};
 use crate::state::access_buffer::AccessBuffer;
@@ -308,6 +309,7 @@ pub struct OpsContext {
     pub query_metrics: Arc<QueryMetrics>,
     recall_stage_metrics: Option<Arc<RecallStageMetrics>>,
     refusal_metrics: Option<Arc<RefusalMetrics>>,
+    cpu_work_metrics: Option<Arc<CpuWorkMetrics>>,
 }
 
 impl OpsContext {
@@ -507,6 +509,7 @@ impl OpsContext {
             query_metrics: Arc::new(QueryMetrics::new()),
             recall_stage_metrics: None,
             refusal_metrics: None,
+            cpu_work_metrics: None,
         }
     }
 
@@ -758,6 +761,17 @@ impl OpsContext {
     pub fn with_refusal_metrics(mut self, metrics: Arc<RefusalMetrics>) -> Self {
         self.refusal_metrics = Some(metrics);
         self
+    }
+
+    #[must_use]
+    pub fn with_cpu_work_metrics(mut self, metrics: Arc<CpuWorkMetrics>) -> Self {
+        self.cpu_work_metrics = Some(metrics);
+        self
+    }
+
+    #[must_use]
+    pub fn cpu_work_metrics(&self) -> Option<&Arc<CpuWorkMetrics>> {
+        self.cpu_work_metrics.as_ref()
     }
 
     pub fn recall_stage_metrics(&self) -> Option<&Arc<RecallStageMetrics>> {

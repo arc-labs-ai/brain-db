@@ -18,8 +18,10 @@
 
 use std::path::{Path, PathBuf};
 
+use brain_storage::DiskClass;
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 
+use crate::create_counted;
 use crate::tables::api_keys::{ApiKeyRow, API_KEYS_BY_SPACE_TABLE, API_KEYS_TABLE};
 
 pub use crate::tables::api_keys::permissions as bits;
@@ -69,9 +71,12 @@ pub struct ApiKeyDb {
 impl ApiKeyDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ApiKeyError> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::create(&path).map_err(|source| ApiKeyError::Open {
-            path: path.clone(),
-            source,
+        let builder = Database::builder();
+        let db = create_counted(&builder, &path, DiskClass::Control).map_err(|source| {
+            ApiKeyError::Open {
+                path: path.clone(),
+                source,
+            }
         })?;
         // Ensure both tables exist (creating empty ones on a fresh file).
         let wtxn = db.begin_write()?;

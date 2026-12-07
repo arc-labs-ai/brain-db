@@ -48,6 +48,7 @@ use brain_storage::wal::reader::WalReader;
 use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::CheckpointFuture as WalCheckpointFuture;
 use brain_storage::wal::Wal;
+use brain_storage::{record_write, timed_sync, DiskClass};
 use brain_workers::hnsw_maint::{RebuildScan, RebuildSource, RebuildSourceError};
 use brain_workers::snapshot::{
     DeleteFuture as SnapshotDeleteFuture, ListFuture as SnapshotListFuture, SnapshotDesc,
@@ -621,7 +622,7 @@ fn persist_snapshot_high_water(root: &std::path::Path, id: u64) -> std::io::Resu
     let temporary = root.join(format!("{SNAPSHOT_ID_HIGH_WATER_FILE}.tmp"));
     let mut file = std::fs::File::create(&temporary)?;
     writeln!(file, "{id}")?;
-    file.sync_all()?;
+    timed_sync(DiskClass::Snapshot, || file.sync_all())?;
     std::fs::rename(&temporary, path)?;
     sync_path(root)?;
     if let Some(parent) = root.parent() {
@@ -631,7 +632,16 @@ fn persist_snapshot_high_water(root: &std::path::Path, id: u64) -> std::io::Resu
 }
 
 fn sync_path(path: &std::path::Path) -> std::io::Result<()> {
-    std::fs::File::open(path)?.sync_all()
+    let file = std::fs::File::open(path)?;
+    timed_sync(DiskClass::Snapshot, || file.sync_all())
+}
+
+fn record_snapshot_copy(path: &std::path::Path) {
+    if let Ok(metadata) = path.metadata() {
+        if let Ok(len) = usize::try_from(metadata.len()) {
+            record_write(DiskClass::Snapshot, len);
+        }
+    }
 }
 
 /// Sync the staged files and nested directories before writing the manifest.
@@ -876,6 +886,8 @@ impl SnapshotSource for ShardSnapshotSource {
                 ))
             })?;
 
+            record_snapshot_copy(&arena_dst);
+
             // 6. Reflink metadata.redb. Take a read txn first to flush
             //    any in-memory state to disk; release it before copying
             //    so redb's file lock is dropped. (redb's read txns are
@@ -895,6 +907,7 @@ impl SnapshotSource for ShardSnapshotSource {
                         ))
                     },
                 )?;
+                record_snapshot_copy(&metadata_dst);
             }
 
             // 6a. Copy shard.uuid so the bundle is self-describing and a
@@ -914,6 +927,8 @@ impl SnapshotSource for ShardSnapshotSource {
                             error = %e,
                             "snapshot: copying shard.uuid into bundle failed (non-fatal)"
                         );
+                    } else {
+                        record_snapshot_copy(&uuid_dst);
                     }
                 }
             }
@@ -954,6 +969,7 @@ impl SnapshotSource for ShardSnapshotSource {
                             dst.display()
                         ))
                     })?;
+                    record_snapshot_copy(&dst);
                     wal_segment_rel_paths.push(format!("wal/{name}"));
                 }
             }
@@ -1909,7 +1925,13 @@ mod tests {
                     crate::shard::rebuild::DerivedIndexes::empty(),
                 );
 
+                let snapshot_fsyncs = || {
+                    let metrics = brain_storage::io_metrics_snapshot();
+                    metrics.fsync_duration()[DiskClass::Snapshot as usize].count()
+                };
+                let before = snapshot_fsyncs();
                 let id = src.take_snapshot().await.expect("take_snapshot");
+                assert!(snapshot_fsyncs() > before);
                 assert_eq!(id.0, 1);
 
                 let listed = src.list_snapshots().await.expect("list_snapshots");

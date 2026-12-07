@@ -31,7 +31,10 @@
 
 use std::path::{Path, PathBuf};
 
+use brain_storage::DiskClass;
 use redb::{Database, ReadTransaction, ReadableDatabase, TableHandle, WriteTransaction};
+
+use crate::create_counted;
 
 /// The scoped, sealed cache: `(namespace, space, subject, row, keyed digest,
 /// …)` keys over ciphertext values.
@@ -81,13 +84,12 @@ pub enum LlmCacheError {
 /// the same process-wide decision as the metadata file, at the smaller share a
 /// response cache earns.
 fn create(path: &Path) -> Result<Database, LlmCacheError> {
-    Database::builder()
-        .set_cache_size(crate::page_cache::llm_cache_bytes())
-        .create(path)
-        .map_err(|source| LlmCacheError::Open {
-            path: path.to_path_buf(),
-            source,
-        })
+    let mut builder = Database::builder();
+    builder.set_cache_size(crate::page_cache::llm_cache_bytes());
+    create_counted(&builder, path, DiskClass::Control).map_err(|source| LlmCacheError::Open {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Whether the file still lists a table an earlier build wrote in plaintext.

@@ -111,6 +111,81 @@ impl CacheStats {
     }
 }
 
+/// A scrape of the cue cache's occupancy, budget, and counters.
+#[derive(Debug, Clone, Copy)]
+pub struct CacheMeterSnapshot {
+    entries: u64,
+    limit_bytes: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl CacheMeterSnapshot {
+    pub fn entries(&self) -> u64 {
+        self.entries
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.entries * ENTRY_BYTES as u64
+    }
+
+    pub fn limit_bytes(&self) -> u64 {
+        self.limit_bytes
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+}
+
+struct CacheMeter {
+    entries: AtomicU64,
+    limit_bytes: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl CacheMeter {
+    const fn new() -> Self {
+        Self {
+            entries: AtomicU64::new(0),
+            limit_bytes: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> CacheMeterSnapshot {
+        CacheMeterSnapshot {
+            entries: self.entries.load(Ordering::Relaxed),
+            limit_bytes: self.limit_bytes.load(Ordering::Relaxed),
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+        }
+    }
+}
+
+static CACHE_METER: CacheMeter = CacheMeter::new();
+
+/// Read the process-wide cue cache meter without taking the cache lock.
+/// Each field is sampled independently.
+#[must_use]
+pub fn cache_meter() -> CacheMeterSnapshot {
+    CACHE_METER.snapshot()
+}
+
 /// LRU-cached wrapper around any [`Dispatcher`]. Generic so the inner
 /// dispatcher's methods inline into the miss path.
 pub struct CachingDispatcher<D: Dispatcher> {
@@ -122,6 +197,8 @@ pub struct CachingDispatcher<D: Dispatcher> {
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
+    #[cfg(test)]
+    meter: CacheMeter,
 }
 
 impl<D: Dispatcher> CachingDispatcher<D> {
@@ -134,13 +211,30 @@ impl<D: Dispatcher> CachingDispatcher<D> {
     pub fn new(inner: D, capacity_bytes: u64) -> Self {
         let state = NonZeroUsize::new(entries_for_bytes(capacity_bytes))
             .map(|cap| Arc::new(Mutex::new(LruCache::new(cap))));
-        Self {
+        let cache = Self {
             inner,
             state,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
-        }
+            #[cfg(test)]
+            meter: CacheMeter::new(),
+        };
+        cache
+            .meter()
+            .limit_bytes
+            .store(capacity_bytes, Ordering::Relaxed);
+        cache
+    }
+
+    #[cfg(not(test))]
+    fn meter(&self) -> &CacheMeter {
+        &CACHE_METER
+    }
+
+    #[cfg(test)]
+    fn meter(&self) -> &CacheMeter {
+        &self.meter
     }
 
     /// Read the current counters. Atomic load; does not contend the
@@ -160,7 +254,9 @@ impl<D: Dispatcher> CachingDispatcher<D> {
     /// Has no effect when the cache is disabled.
     pub fn clear(&self) {
         if let Some(state) = &self.state {
-            state.lock().clear();
+            let mut guard = state.lock();
+            guard.clear();
+            self.meter().entries.store(0, Ordering::Relaxed);
         }
     }
 
@@ -206,6 +302,7 @@ impl<D: Dispatcher> CachingDispatcher<D> {
                             guard.get(&key);
                             drop(guard);
                             self.hits.fetch_add(1, Ordering::Relaxed);
+                            self.meter().hits.fetch_add(1, Ordering::Relaxed);
                             return Ok(vector);
                         }
                         // Fingerprint mismatch: fall through as miss. Don't
@@ -217,6 +314,7 @@ impl<D: Dispatcher> CachingDispatcher<D> {
                 // into the inner dispatcher, which may reach a model over
                 // the network.
                 self.misses.fetch_add(1, Ordering::Relaxed);
+                self.meter().misses.fetch_add(1, Ordering::Relaxed);
                 let vector = self.dispatch(role, text).await?;
                 let entry = CachedEmbedding {
                     vector,
@@ -234,8 +332,12 @@ impl<D: Dispatcher> CachingDispatcher<D> {
                         // it as an eviction.
                         if evicted_key != key {
                             self.evictions.fetch_add(1, Ordering::Relaxed);
+                            self.meter().evictions.fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                    self.meter()
+                        .entries
+                        .store(guard.len() as u64, Ordering::Relaxed);
                 }
                 Ok(vector)
             }
@@ -960,5 +1062,28 @@ mod tests {
         }
         assert_eq!(cache.stats().size, 5);
         assert_eq!(cache.stats().evictions, 1);
+    }
+
+    #[test]
+    fn cache_meter_tracks_occupancy_and_counters() {
+        for capacity in [1, 4] {
+            let limit_bytes = room_for(capacity) + 1;
+            let cache = CachingDispatcher::new(CountingMock::new(fp(0x88)), limit_bytes);
+            for text in ["a", "a", "b", "c", "d", "e"] {
+                block_on(cache.embed(text)).unwrap();
+                let stats = cache.stats();
+                let meter = cache.meter().snapshot();
+                assert_eq!(meter.entries(), stats.size);
+                assert_eq!(meter.bytes(), stats.size * ENTRY_BYTES as u64);
+                assert_eq!(meter.limit_bytes(), limit_bytes);
+                assert!(meter.bytes() <= meter.limit_bytes());
+                assert_eq!(meter.hits(), stats.hits);
+                assert_eq!(meter.misses(), stats.misses);
+                assert_eq!(meter.evictions(), stats.evictions);
+            }
+            assert_eq!(cache.stats().evictions, 5 - capacity);
+            cache.clear();
+            assert_eq!(cache.meter().snapshot().bytes(), 0);
+        }
     }
 }

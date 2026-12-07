@@ -55,6 +55,8 @@ tantivy = { workspace = true }
 # (matches the pattern in `brain-storage::wal::group_commit`).
 # Same Linux-only constraint as brain-storage.
 [target.'cfg(target_os = "linux")'.dependencies]
+# Fallible thread CPU clock for work attribution.
+cpu-time = "1.0.0"
 glommio = { workspace = true }
 futures-lite = { workspace = true }
 

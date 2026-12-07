@@ -26,7 +26,13 @@ const EXPECTED_DASHBOARDS: &[&str] = &[
     "errors",
     "capacity",
     "pipeline",
+    "resources",
 ];
+
+const EXTERNAL_FAMILIES: &[(&str, &[&str])] = &[(
+    "namedprocess_namegroup_thread_cpu_seconds_total",
+    &["job", "instance", "groupname", "threadname", "mode"],
+)];
 
 fn dashboards_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -165,8 +171,13 @@ fn every_dashboard_selector_label_exists() {
     let mut violations = Vec::new();
     for (dashboard, panel, title, expr) in dashboard_exprs() {
         for (metric, labels) in expr_selector_labels(&expr) {
+            let allowed = EXTERNAL_FAMILIES
+                .iter()
+                .find(|&&(name, _)| name == metric)
+                .map(|&(_, labels)| labels.iter().map(|&label| label.to_owned()).collect())
+                .or_else(|| catalog.allowed_labels(&metric));
             for label in labels {
-                match catalog.allowed_labels(&metric) {
+                match &allowed {
                     Some(allowed) if allowed.contains(&label) => {}
                     Some(allowed) => violations.push(context(
                         &dashboard,
@@ -174,7 +185,7 @@ fn every_dashboard_selector_label_exists() {
                         &title,
                         &expr,
                         &format!(
-                            "`{metric}` does not allow selector label `{label}`; catalog allows {allowed:?}"
+                            "`{metric}` does not allow selector label `{label}`; allowed labels are {allowed:?}"
                         ),
                     )),
                     None => violations.push(context(

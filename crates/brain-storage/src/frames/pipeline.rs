@@ -16,6 +16,7 @@ use super::segment::{read_tip, write_tip, SegmentError, SegmentReadContext, Vect
 use super::writer::{FrameKey, FrameWriter, WriterError};
 use super::{Tip, FRAME_LEN_BYTES, FRAME_MAX_ROWS, FRAME_NONCE_BYTES};
 use crate::layout::SpacePaths;
+use crate::{timed_sync, DiskClass::Frames};
 
 /// The destination authenticated with a sealed frame.
 ///
@@ -438,7 +439,7 @@ fn truncate_unpublished_frames(
         .write(true)
         .open(paths.vector_segment(sequence.0))?;
     file.set_len(published_end)?;
-    file.sync_all()?;
+    timed_sync(Frames, || file.sync_all())?;
     Ok(())
 }
 

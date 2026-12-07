@@ -15,6 +15,7 @@ use brain_core::SpaceId;
 use super::format::{FormatError, SegmentHeader, SEGMENT_HEADER_BYTES};
 use super::{FrameError, Tip, FRAME_LEN_BYTES, FRAME_NONCE_BYTES, TIP_BYTES};
 use crate::layout::SpacePaths;
+use crate::{record_read, record_write, timed_sync, DiskClass::Frames};
 
 const FRAME_HEADER_BYTES: usize = FRAME_NONCE_BYTES.saturating_add(FRAME_LEN_BYTES);
 
@@ -245,6 +246,7 @@ impl SegmentReadContext {
         let frame = read_header(&mut file, addressable_length(frame_offset)?, length)?;
         let mut sealed = vec![0; frame.sealed_length];
         file.read_exact(&mut sealed)?;
+        record_read(Frames, sealed.len());
         let after = file.metadata()?;
         if before.len() != after.len() || change != FileChange::from_metadata(&after) {
             return Err(io::Error::new(
@@ -307,7 +309,7 @@ impl VectorSegment {
         space: SpaceId,
         sequence: u64,
     ) -> Result<Self, SegmentError> {
-        Self::create_exclusive_with_sync(paths, space, sequence, File::sync_all)
+        Self::create_exclusive_with_sync(paths, space, sequence, sync_frame_file)
     }
 
     fn create_exclusive_with_sync(
@@ -335,8 +337,9 @@ impl VectorSegment {
             u64::try_from(nanos).map_err(|_| SegmentError::CreationTimeOverflow { nanos })?;
         let header = SegmentHeader::new(*space.0.as_bytes(), sequence, created_at);
         file.write_all(&header.to_bytes())?;
+        record_write(Frames, SEGMENT_HEADER_BYTES);
         sync(&file)?;
-        File::open(paths.vectors())?.sync_all()?;
+        sync_frame_file(&File::open(paths.vectors())?)?;
         Ok(Self {
             file,
             path,
@@ -365,7 +368,7 @@ impl VectorSegment {
             Err(error) => return Err(error.into()),
         };
         match File::open(paths.vectors()) {
-            Ok(directory) => directory.sync_all()?,
+            Ok(directory) => sync_frame_file(&directory)?,
             Err(error) if !removed && error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -394,7 +397,8 @@ impl VectorSegment {
                 u64::try_from(nanos).map_err(|_| SegmentError::CreationTimeOverflow { nanos })?;
             let header = SegmentHeader::new(*space.0.as_bytes(), sequence, created_at);
             file.write_all(&header.to_bytes())?;
-            file.sync_all()?;
+            record_write(Frames, SEGMENT_HEADER_BYTES);
+            sync_frame_file(&file)?;
             bytes_written = SEGMENT_HEADER_BYTES as u64;
             header
         } else {
@@ -406,6 +410,7 @@ impl VectorSegment {
             }
             let mut raw = [0; SEGMENT_HEADER_BYTES];
             file.read_exact(&mut raw)?;
+            record_read(Frames, raw.len());
             let header = SegmentHeader::from_bytes(&raw)?;
             header.accept(*space.0.as_bytes())?;
             if header.sequence != sequence {
@@ -426,8 +431,8 @@ impl VectorSegment {
                 .ok_or(SegmentError::FrameCountOverflow { frames })?;
             offset = header.next;
         }
-        file.sync_all()?;
-        File::open(paths.vectors())?.sync_all()?;
+        sync_frame_file(&file)?;
+        sync_frame_file(&File::open(paths.vectors())?)?;
         Ok(Self {
             file,
             path,
@@ -473,7 +478,7 @@ impl VectorSegment {
         nonce: &[u8; FRAME_NONCE_BYTES],
         sealed: &[u8],
     ) -> Result<u64, SegmentError> {
-        self.append_with_sync(nonce, sealed, File::sync_all)
+        self.append_with_sync(nonce, sealed, sync_frame_file)
     }
 
     fn append_with_sync(
@@ -524,8 +529,11 @@ impl VectorSegment {
 
         self.append_state = AppendState::RecoveryRequired;
         self.file.write_all(nonce)?;
+        record_write(Frames, nonce.len());
         self.file.write_all(&sealed_length.to_le_bytes())?;
+        record_write(Frames, FRAME_LEN_BYTES);
         self.file.write_all(sealed)?;
+        record_write(Frames, sealed.len());
         sync(&self.file)?;
         self.bytes_written = bytes_written;
         self.frames = frames;
@@ -552,6 +560,7 @@ impl VectorSegment {
         let header = read_header(&mut file, offset, length)?;
         let mut sealed = vec![0; header.sealed_length];
         file.read_exact(&mut sealed)?;
+        record_read(Frames, sealed.len());
         Ok((header.nonce, sealed))
     }
 
@@ -603,6 +612,7 @@ impl VectorSegment {
             let header = read_header(&mut file, offset, length)?;
             let mut sealed = vec![0; header.sealed_length];
             file.read_exact(&mut sealed)?;
+            record_read(Frames, sealed.len());
             frames.push(SegmentFrame {
                 frame_index,
                 offset: offset as u64,
@@ -653,6 +663,7 @@ fn read_segment_header(
     let mut raw = [0; SEGMENT_HEADER_BYTES];
     file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut raw)?;
+    record_read(Frames, raw.len());
     let header = SegmentHeader::from_bytes(&raw)?;
     header.accept(*space.0.as_bytes())?;
     if header.sequence != sequence {
@@ -709,7 +720,9 @@ fn read_header(file: &mut File, offset: usize, length: usize) -> Result<FrameHea
     let mut nonce = [0; FRAME_NONCE_BYTES];
     let mut sealed_length = [0; FRAME_LEN_BYTES];
     file.read_exact(&mut nonce)?;
+    record_read(Frames, nonce.len());
     file.read_exact(&mut sealed_length)?;
+    record_read(Frames, sealed_length.len());
     let claimed = u32::from_le_bytes(sealed_length) as usize;
     let available = length.saturating_sub(header_end);
     let truncated_payload = || FrameError::FramingTruncated {
@@ -750,6 +763,7 @@ pub fn read_tip(paths: &SpacePaths) -> Result<Tip, SegmentError> {
     }
     let mut bytes = [0; TIP_BYTES];
     file.read_exact(&mut bytes)?;
+    record_read(Frames, bytes.len());
     Ok(Tip::from_bytes(bytes))
 }
 
@@ -763,7 +777,7 @@ pub fn read_tip(paths: &SpacePaths) -> Result<Tip, SegmentError> {
 /// The caller serializes tip writers and supplies only counts of frames whose
 /// appends have already succeeded; publication does not inspect sealed bodies.
 pub fn write_tip(paths: &SpacePaths, tip: Tip) -> Result<(), SegmentError> {
-    write_tip_with_sync(paths, tip, File::sync_all)
+    write_tip_with_sync(paths, tip, sync_frame_file)
 }
 
 fn write_tip_with_sync(
@@ -779,7 +793,10 @@ fn write_tip_with_sync(
         .create_new(true)
         .write(true)
         .open(&temporary)?;
-    let staged = file.write_all(&tip.to_bytes()).and_then(|()| sync(&file));
+    let staged = file.write_all(&tip.to_bytes()).and_then(|()| {
+        record_write(Frames, TIP_BYTES);
+        sync(&file)
+    });
     if let Err(error) = staged {
         drop(file);
         fs::remove_file(&temporary)?;
@@ -792,6 +809,10 @@ fn write_tip_with_sync(
     }
     sync(&File::open(paths.root())?)?;
     Ok(())
+}
+
+fn sync_frame_file(file: &File) -> io::Result<()> {
+    timed_sync(Frames, || file.sync_all())
 }
 
 /// Newly created directories and their parent entries are durable on return.
@@ -824,8 +845,8 @@ fn ensure_durable_directory(path: &Path) -> io::Result<()> {
         }
         Err(error) => return Err(error),
     }
-    File::open(path)?.sync_all()?;
-    File::open(parent)?.sync_all()
+    sync_frame_file(&File::open(path)?)?;
+    sync_frame_file(&File::open(parent)?)
 }
 
 // Miri cannot fsync a directory, which every segment open does.
@@ -1568,6 +1589,52 @@ mod tests {
         assert_eq!(
             reopened.read_at(third).unwrap(),
             ([3; FRAME_NONCE_BYTES], Vec::new())
+        );
+    }
+
+    #[test]
+    fn append_records_frame_bytes_and_one_fsync() {
+        const ISOLATED: &str = "BRAIN_TEST_ISOLATED_FRAME_APPEND_METRICS";
+        if std::env::var_os(ISOLATED).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(module_path!(), "::append_records_frame_bytes_and_one_fsync")
+                        .split_once("::")
+                        .unwrap()
+                        .1,
+                ])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
+        let sealed = b"sealed";
+        let before = crate::io_metrics_snapshot();
+        segment
+            .append_sealed(&[9; FRAME_NONCE_BYTES], sealed)
+            .unwrap();
+        let after = crate::io_metrics_snapshot();
+
+        let class = Frames as usize;
+        assert_eq!(
+            after.fsync_duration()[class].count() - before.fsync_duration()[class].count(),
+            1
+        );
+        assert_eq!(
+            after.bytes()[class][1] - before.bytes()[class][1],
+            (FRAME_HEADER_BYTES + sealed.len()) as u64
         );
     }
 

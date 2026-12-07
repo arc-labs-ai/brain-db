@@ -2,13 +2,15 @@
 //! No control publication, retry adoption, authentication or key minting lives here.
 //! The low-level MetadataDb fixture constructor is not an admitted first-create entry.
 
+use std::fs::OpenOptions;
 use std::num::NonZeroUsize;
 
 use brain_core::{NamespaceId, SpaceId};
 use brain_storage::{
-    GenerationFileIdentity, NamespaceCatalog, NamespaceUuid, NewSpaceRecords,
+    DiskClass, GenerationFileIdentity, NamespaceCatalog, NamespaceUuid, NewSpaceRecords,
     PinnedSpaceGeneration, SpaceGenerationPaths, SpaceIdentity,
 };
+use redb::backends::FileBackend;
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
@@ -19,8 +21,8 @@ use crate::{
     registry,
     storage_version::{require_existing_space_stamps, SchemaError, SpaceRecordsOwnerStamp},
     tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE},
-    CreatePlacement, GenerationKeySnapshot, MetadataDb, PlacementError, PlacementState,
-    RecordsEvidence, SpacePlacement, SpacePlacements, SpaceRecordsError,
+    CountingBackend, CreatePlacement, GenerationKeySnapshot, MetadataDb, PlacementError,
+    PlacementState, RecordsEvidence, SpacePlacement, SpacePlacements, SpaceRecordsError,
 };
 
 const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_create_receipts");
@@ -574,8 +576,16 @@ pub fn verify_registration_read_only(
     builder
         .set_cache_size(cache_bytes.get())
         .set_repair_callback(|repair| repair.abort());
+    let file = OpenOptions::new()
+        .read(true)
+        .open(pin.records_path())
+        .map_err(redb::DatabaseError::from)
+        .map_err(engine_error)?;
     let reader = builder
-        .open_read_only(pin.records_path())
+        .open_read_only_with_backend(CountingBackend::new(
+            FileBackend::new(file),
+            DiskClass::RedbRecords,
+        ))
         .map_err(engine_error)?;
     let result = {
         let txn = reader.begin_read()?;

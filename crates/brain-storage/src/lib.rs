@@ -50,6 +50,7 @@ compile_error!(
 
 pub mod arena;
 pub mod frames;
+mod io_metrics;
 pub mod layout;
 pub mod namespace_catalog;
 pub mod recovery;
@@ -59,6 +60,11 @@ mod space_generation_io;
 mod space_stage;
 pub mod wal;
 
+pub use io_metrics::{
+    record_commit, record_read, record_sync, record_write, snapshot as io_metrics_snapshot,
+    timed_commit, timed_sync, CommitClass, DiskClass, IoDurationSnapshot, IoMetricsSnapshot,
+    COMMIT_CLASS_LABELS, DISK_CLASS_LABELS, DISK_DIRECTION_LABELS, IO_DURATION_BUCKETS_MS,
+};
 pub use layout::{
     ensure_dirs, ensure_namespace_dirs_at, wal_segment_stats, NamespacePaths, ShardPaths,
     SpaceGenerationPaths, SpaceIdentity, SpaceLayoutError, NAMESPACE_CATALOG_FILE, NS_DIR,

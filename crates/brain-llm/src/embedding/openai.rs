@@ -81,6 +81,7 @@ use serde::{Deserialize, Serialize};
 
 use brain_embed::EmbedError;
 
+use crate::call_metrics::{self, CallKind};
 use crate::embedding::dispatcher::EmbeddingProvider;
 use crate::embedding::endpoint::{AuthScheme, EmbedEndpoint};
 use crate::router::PROVIDER_OPENAI;
@@ -192,6 +193,9 @@ impl EmbeddingProvider for OpenAiEmbeddings {
                 provider: PROVIDER_OPENAI,
                 detail: format!("embeddings response JSON decode: {e}"),
             })?;
+        if let Some(usage) = payload.usage {
+            call_metrics::global().record_tokens(CallKind::Embed, usage.prompt_tokens, 0);
+        }
         let mut data = payload.data;
         data.sort_unstable_by_key(|row| row.index);
         data.into_iter()
@@ -258,6 +262,29 @@ struct EmbeddingsRequest<'a> {
 #[derive(Deserialize, Debug)]
 struct EmbeddingsResponse {
     data: Vec<EmbeddingRow>,
+    #[serde(default, deserialize_with = "decode_usage")]
+    usage: Option<EmbeddingsUsage>,
+}
+
+#[derive(Deserialize, Debug)]
+struct EmbeddingsUsage {
+    prompt_tokens: u64,
+}
+
+fn decode_usage<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<EmbeddingsUsage>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Usage {
+        Counts(EmbeddingsUsage),
+        Ignored(serde::de::IgnoredAny),
+    }
+
+    Ok(match Usage::deserialize(deserializer)? {
+        Usage::Counts(usage) => Some(usage),
+        Usage::Ignored(_) => None,
+    })
 }
 
 #[derive(Deserialize, Debug)]
@@ -317,6 +344,42 @@ mod tests {
             "usage": {"prompt_tokens": 8, "total_tokens": 8},
         }))
         .expect("a response body")
+    }
+
+    #[test]
+    fn embeddings_record_prompt_tokens_when_usage_is_available() {
+        // The counters are process-wide and other embedding fixtures decode usage.
+        const CHILD: &str = "BRAIN_TEST_EMBEDDING_USAGE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args(["--exact", name.name().unwrap()])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let client = client();
+        let fixture = response(&[(0, vec![0.25])]);
+        let metrics = call_metrics::global();
+        let kind = CallKind::Embed as usize;
+        let [input, output] = metrics.snapshot().tokens()[kind];
+        assert_eq!(client.decode(&fixture).unwrap(), vec![vec![0.25]]);
+        let expected = [input + 8, output];
+        assert_eq!(metrics.snapshot().tokens()[kind], expected);
+
+        let mut fixture: serde_json::Value = serde_json::from_slice(&fixture).unwrap();
+        fixture.as_object_mut().unwrap().remove("usage");
+        let body = serde_json::to_vec(&fixture).unwrap();
+        assert_eq!(client.decode(&body).unwrap(), vec![vec![0.25]]);
+        assert_eq!(metrics.snapshot().tokens()[kind], expected);
+
+        fixture["usage"] = serde_json::json!({"prompt_tokens": "unavailable"});
+        let body = serde_json::to_vec(&fixture).unwrap();
+        assert_eq!(client.decode(&body).unwrap(), vec![vec![0.25]]);
+        assert_eq!(metrics.snapshot().tokens()[kind], expected);
     }
 
     /// The width asked for is what preserves every layer below the

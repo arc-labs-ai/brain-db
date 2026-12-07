@@ -31,6 +31,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::recovery::WalTail;
 use crate::wal::group_commit::{
@@ -39,7 +40,7 @@ use crate::wal::group_commit::{
 use crate::wal::reader::{WalReadError, WalReader};
 use crate::wal::record::{Lsn, WalRecord};
 use crate::wal::segment::{WalSegment, WalSegmentError, WAL_SEGMENT_HEADER_LEN};
-use crate::WAL_SEGMENT_SIZE_BYTES;
+use crate::{record_sync, timed_sync, DiskClass, WAL_SEGMENT_SIZE_BYTES};
 
 // ---------------------------------------------------------------------------
 // Public types.
@@ -370,7 +371,7 @@ impl Wal {
         if tail.offset < file_size {
             let f = std::fs::OpenOptions::new().write(true).open(&tail_path)?;
             f.set_len(tail.offset)?;
-            f.sync_all()?;
+            timed_sync(DiskClass::Wal, || f.sync_all())?;
         }
         let tail_starting_lsn = tail_segment.starting_lsn;
         for segment in segments
@@ -944,11 +945,13 @@ fn fsync_dir(dir: &Path) -> Result<(), WalError> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    let sync_started = Instant::now();
     // SAFETY: `fd` is a valid open fd until `libc::close`.
     let rc = unsafe { libc::fsync(fd) };
     let fsync_err = if rc != 0 {
         Some(std::io::Error::last_os_error())
     } else {
+        record_sync(DiskClass::Wal, sync_started.elapsed());
         None
     };
     // SAFETY: `fd` was obtained from `libc::open` and not yet closed.

@@ -56,9 +56,12 @@
 
 use std::path::{Path, PathBuf};
 
+use brain_storage::DiskClass;
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
+
+use crate::create_counted;
 
 pub mod budget;
 pub mod hype;
@@ -191,7 +194,7 @@ impl AidsCache {
                 source,
             })?;
         }
-        let db = Database::create(&path)?;
+        let db = create_counted(&Database::builder(), &path, DiskClass::Control)?;
         {
             let wtxn = AidWrite(db.begin_write()?);
             {

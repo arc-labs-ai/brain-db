@@ -36,9 +36,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
+use brain_storage::DiskClass;
 use parking_lot::Mutex;
 use redb::{Database, ReadTransaction, ReadableDatabase, TransactionError, WriteTransaction};
 
+use crate::create_counted;
 use crate::entity::ops::EntityOpError;
 use crate::registry::keys::{RefuseSpaceKeys, SpaceKeys};
 use crate::storage_version::{open_or_init_schema, SchemaError};
@@ -225,9 +227,9 @@ impl MetadataDb {
         // Every shard opens one of these, so the default is not a gibibyte of
         // cache intent but a gibibyte per shard, and nothing would evict until
         // the kernel did.
-        let db = Database::builder()
-            .set_cache_size(crate::page_cache::metadata_bytes())
-            .create(&path)?;
+        let mut builder = Database::builder();
+        builder.set_cache_size(crate::page_cache::metadata_bytes());
+        let db = create_counted(&builder, &path, DiskClass::RedbMetadata)?;
         let schema_version = open_or_init_schema(&db)?;
 
         // Seed the durable point so a reopen never reports below one a
@@ -260,6 +262,11 @@ impl MetadataDb {
 
     pub fn legacy_write_fault(&self) -> Option<MetadataReopenCause> {
         self.legacy_write_fault.get().copied()
+    }
+
+    #[must_use]
+    pub fn cache_stats(&self) -> redb::CacheStats {
+        self.db.cache_stats()
     }
 
     pub fn latch_legacy_write_fault(&self, cause: MetadataReopenCause) -> MetadataReopenCause {

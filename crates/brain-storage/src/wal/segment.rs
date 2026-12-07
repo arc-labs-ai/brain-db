@@ -20,11 +20,12 @@
 //!   `is_full()`; `Wal` decides when to create the next segment.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use glommio::io::{BufferedFile, OpenOptions};
 
 use crate::wal::record::WalRecord;
+use crate::{record_sync, record_write, DiskClass};
 
 // Test-only counter: every successful call to `flush_durable` bumps this.
 // The group-commit batching test reads it to verify that N concurrent
@@ -227,8 +228,11 @@ impl WalSegment {
         if got != wanted {
             return Err(WalSegmentError::ShortWrite { wanted, got });
         }
+        record_write(DiskClass::Wal, got);
         // Durable header (step 3).
+        let sync_started = Instant::now();
         file.fdatasync().await?;
+        record_sync(DiskClass::Wal, sync_started.elapsed());
 
         Ok(Self {
             file,
@@ -330,7 +334,10 @@ impl WalSegment {
         if got != wanted {
             return Err(WalSegmentError::ShortWrite { wanted, got });
         }
+        record_write(DiskClass::Wal, got);
+        let sync_started = Instant::now();
         self.file.fdatasync().await?;
+        record_sync(DiskClass::Wal, sync_started.elapsed());
 
         self.bytes_on_disk += got;
 
@@ -581,6 +588,27 @@ mod tests {
             }
         }
         assert_eq!(cursor, on_disk, "all bytes after header consumed");
+    }
+
+    #[test]
+    fn durable_flush_counts_wal_write_bytes_and_fsync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("0000000000.wal");
+        glommio_run(move || async move {
+            let mut seg = WalSegment::create_new(&path, 0, 1, uuid(2)).await.unwrap();
+            let wal = DiskClass::Wal as usize;
+            let before = crate::io_metrics_snapshot();
+            let r1 = sample(1, WalRecordKind::Encode, vec![1; 16]);
+            let r2 = sample(2, WalRecordKind::Forget, vec![2; 8]);
+            let written = r1.encoded_len() + r2.encoded_len();
+            seg.append_record(&r1).unwrap();
+            seg.append_record(&r2).unwrap();
+            seg.flush_durable().await.unwrap();
+            let after = crate::io_metrics_snapshot();
+            assert!(after.bytes()[wal][1] >= before.bytes()[wal][1] + written as u64);
+            assert!(after.fsync_duration()[wal].count() > before.fsync_duration()[wal].count());
+            seg.close().await.unwrap();
+        });
     }
 
     #[test]

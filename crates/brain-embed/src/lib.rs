@@ -39,6 +39,7 @@ pub mod fingerprint;
 pub mod passes;
 pub mod vector;
 
+pub use dispatcher::cache::{cache_meter, CacheMeterSnapshot};
 pub use dispatcher::{
     entries_for_bytes, CacheStats, CachingDispatcher, Dispatcher, EmbedBatchFuture, EmbedFuture,
     BGE_QUERY_PREFIX, ENTRY_BYTES,

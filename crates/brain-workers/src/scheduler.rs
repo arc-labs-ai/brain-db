@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use brain_ops::metrics::{CpuTimed, CpuWork, WorkerCpuIndex, CPU_WORKER_COUNT};
 use brain_ops::OpsContext;
 use futures_lite::FutureExt;
 use futures_util::future::{join_all, FutureExt as UtilFutureExt};
@@ -33,6 +34,85 @@ use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::metrics::WorkerMetrics;
 use crate::worker::{NotifiedWork, Worker};
+
+const CPU_WORKER_KINDS: [WorkerKind; CPU_WORKER_COUNT] = [
+    WorkerKind::Decay,
+    WorkerKind::AccessBoost,
+    WorkerKind::Consolidation,
+    WorkerKind::HnswMaintenance,
+    WorkerKind::IdempotencyCleanup,
+    WorkerKind::SlotReclamation,
+    WorkerKind::WalRetention,
+    WorkerKind::EdgeScrub,
+    WorkerKind::CounterReconcile,
+    WorkerKind::EmbedderCacheEvict,
+    WorkerKind::Snapshot,
+    WorkerKind::Backfill,
+    WorkerKind::ForgetCascade,
+    WorkerKind::SchemaMigration,
+    WorkerKind::SupersessionSweeper,
+    WorkerKind::StatementReclaim,
+    WorkerKind::FrameReclaim,
+    WorkerKind::PredicateGc,
+    WorkerKind::AuditLogSweeper,
+    WorkerKind::LlmCacheSweeper,
+    WorkerKind::StaleExtractionDetector,
+    WorkerKind::EntityGc,
+    WorkerKind::EntityCollect,
+    WorkerKind::AutoEdge,
+    WorkerKind::Extractor,
+    WorkerKind::TemporalEdge,
+    WorkerKind::CausalEdge,
+    WorkerKind::StatementEmbed,
+    WorkerKind::ConfidenceSweep,
+    WorkerKind::AmbiguityResolver,
+    WorkerKind::SpaceGraphWarm,
+    WorkerKind::Residency,
+];
+const fn cpu_worker_slot(kind: WorkerKind) -> usize {
+    match kind {
+        WorkerKind::Decay
+        | WorkerKind::AccessBoost
+        | WorkerKind::Consolidation
+        | WorkerKind::HnswMaintenance
+        | WorkerKind::IdempotencyCleanup
+        | WorkerKind::SlotReclamation
+        | WorkerKind::WalRetention
+        | WorkerKind::EdgeScrub
+        | WorkerKind::CounterReconcile
+        | WorkerKind::EmbedderCacheEvict
+        | WorkerKind::Snapshot
+        | WorkerKind::Backfill
+        | WorkerKind::ForgetCascade
+        | WorkerKind::SchemaMigration
+        | WorkerKind::SupersessionSweeper
+        | WorkerKind::StatementReclaim
+        | WorkerKind::FrameReclaim
+        | WorkerKind::PredicateGc
+        | WorkerKind::AuditLogSweeper
+        | WorkerKind::LlmCacheSweeper
+        | WorkerKind::StaleExtractionDetector
+        | WorkerKind::EntityGc
+        | WorkerKind::EntityCollect
+        | WorkerKind::AutoEdge
+        | WorkerKind::Extractor
+        | WorkerKind::TemporalEdge
+        | WorkerKind::CausalEdge
+        | WorkerKind::StatementEmbed
+        | WorkerKind::ConfidenceSweep
+        | WorkerKind::AmbiguityResolver
+        | WorkerKind::SpaceGraphWarm
+        | WorkerKind::Residency => kind as usize,
+    }
+}
+
+const _: () = {
+    let mut index = 0;
+    while index < CPU_WORKER_KINDS.len() {
+        assert!(cpu_worker_slot(CPU_WORKER_KINDS[index]) == index);
+        index += 1;
+    }
+};
 
 const NOTIFIED_RETRY_DELAY: Duration = Duration::from_secs(1);
 const SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_secs(5);
@@ -291,6 +371,13 @@ const WORKER_QUEUE_LATENCY: Duration = Duration::from_millis(2);
 
 impl WorkerScheduler {
     #[must_use]
+    pub fn cpu_worker_labels() -> &'static [&'static str; CPU_WORKER_COUNT] {
+        static LABELS: std::sync::OnceLock<[&'static str; CPU_WORKER_COUNT]> =
+            std::sync::OnceLock::new();
+        LABELS.get_or_init(|| CPU_WORKER_KINDS.map(WorkerKind::name))
+    }
+
+    #[must_use]
     pub fn new() -> Self {
         Self {
             handles: HashMap::new(),
@@ -355,19 +442,30 @@ impl WorkerScheduler {
                 interval,
             })
         });
-        let task = glommio::spawn_local_into(
-            worker_loop(
-                worker.clone(),
-                ctx,
-                metrics.clone(),
-                controls.clone(),
-                cycle_in_flight.clone(),
-                live_interval,
-            )
-            .in_current_span(),
-            queue,
-        )
-        .expect("invariant: the worker task queue was created on this executor");
+        let cpu_metrics = ctx.ops.cpu_work_metrics().cloned();
+        let cpu_index = WorkerCpuIndex::new(cpu_worker_slot(kind));
+        let worker_task = {
+            let worker = worker.clone();
+            let metrics = metrics.clone();
+            let controls = controls.clone();
+            let cycle_in_flight = cycle_in_flight.clone();
+            async move {
+                let worker = std::pin::pin!(worker_loop(
+                    worker,
+                    ctx,
+                    metrics,
+                    controls,
+                    cycle_in_flight,
+                    live_interval,
+                ));
+                match cpu_index {
+                    Some(index) => CpuTimed::new(worker, cpu_metrics, CpuWork::Worker(index)).await,
+                    None => worker.await,
+                }
+            }
+        };
+        let task = glommio::spawn_local_into(worker_task.in_current_span(), queue)
+            .expect("invariant: the worker task queue was created on this executor");
         self.handles.insert(
             name,
             WorkerHandle {
@@ -973,6 +1071,15 @@ mod tests {
                     fixture.executor,
                     root.path(),
                 ));
+                let cpu_metrics = Arc::new(brain_ops::metrics::CpuWorkMetrics::new(
+                    WorkerScheduler::cpu_worker_labels(),
+                ));
+                assert!(ops.cpu_work_metrics().is_none());
+                let metered_ops = Rc::new(
+                    (*ops)
+                        .clone()
+                        .with_cpu_work_metrics(Arc::clone(&cpu_metrics)),
+                );
                 let long = Duration::from_secs(60);
                 let short = Duration::from_millis(80);
                 let initial = LiveWorkerIntervals::new(long).unwrap();
@@ -991,7 +1098,7 @@ mod tests {
                             notified: flume::bounded(1).0,
                             should_retry: Cell::new(false),
                         }),
-                        ops.clone(),
+                        metered_ops,
                     )
                     .unwrap();
                 scheduler
@@ -1010,12 +1117,23 @@ mod tests {
                 assert!(scheduler.pause(fixed_name));
                 sleep(Duration::from_millis(10)).await;
 
+                let worker_seconds = |name| {
+                    cpu_metrics
+                        .snapshot()
+                        .iter()
+                        .find(|(label, _)| label.kind() == "worker" && label.name() == name)
+                        .unwrap()
+                        .1
+                };
+                let cache_name = WorkerKind::EmbedderCacheEvict.name();
+                let cache_seconds_before = worker_seconds(cache_name);
                 let published_at = Instant::now();
                 let changed = LiveWorkerIntervals::new(short).unwrap();
                 publisher.publish(changed);
                 assert_eq!(publisher.current(), changed);
                 let first = probe_cycle(&cache_ticks).await;
                 assert!(first.duration_since(published_at) >= short);
+                assert!(worker_seconds(cache_name) > cache_seconds_before);
                 assert!(fixed_ticks.is_empty());
 
                 notify.try_send(()).unwrap();
@@ -1033,6 +1151,8 @@ mod tests {
                 assert!(scheduler.run_now(fixed_name));
                 probe_cycle(&fixed_ticks).await;
                 assert!(scheduler.shutdown().await.unwrap());
+
+                assert_eq!(worker_seconds(fixed_name), 0.0);
             })
             .unwrap()
             .join()

@@ -14,6 +14,7 @@ use brain_storage::frames::segment::{
 use brain_storage::frames::writer::FrameKey;
 use brain_storage::frames::{row_ids, FrameError, Tip, FRAME_LEN_BYTES, FRAME_NONCE_BYTES};
 use brain_storage::layout::SpacePaths;
+use brain_storage::{timed_sync, DiskClass::Frames};
 
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -27,6 +28,10 @@ use crate::{
 
 const CLASS: &str = "memory_embedding";
 const RETIREMENT_BUDGET: u64 = 64;
+
+fn sync_frame_file(file: &fs::File) -> io::Result<()> {
+    timed_sync(Frames, || file.sync_all())
+}
 
 /// A live row's id, the pointer naming where its vector sits, and the key
 /// that sealed the frame holding it.
@@ -344,8 +349,8 @@ fn reclaim_bounded_with_hook(
         cursor,
         ReclaimHooks {
             stage: hook,
-            sync_directory: fs::File::sync_all,
-            sync_replacement: &mut fs::File::sync_all,
+            sync_directory: sync_frame_file,
+            sync_replacement: &mut sync_frame_file,
         },
     )
 }
@@ -513,8 +518,8 @@ pub fn plan_and_stage(
         transaction,
         &mut ReclaimHooks {
             stage: |_| {},
-            sync_directory: fs::File::sync_all,
-            sync_replacement: &mut fs::File::sync_all,
+            sync_directory: sync_frame_file,
+            sync_replacement: &mut sync_frame_file,
         },
     )?;
     Ok(StagedReclaim {
@@ -789,7 +794,7 @@ impl CommittedReclaim {
         db: &MetadataDb,
         paths: &SpacePaths,
     ) -> Result<TrackedReclaim, ReclaimError> {
-        self.finish_with_sync(db, paths, fs::File::sync_all)
+        self.finish_with_sync(db, paths, sync_frame_file)
     }
 
     fn finish_with_sync(

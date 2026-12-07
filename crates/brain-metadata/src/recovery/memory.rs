@@ -34,6 +34,7 @@ use brain_storage::wal::payload::{
     EncodePayload, ForgetMode, ForgetPayload, RestorePayload, UpdateKindPayload,
     UpdateSessionPayload,
 };
+use brain_storage::{timed_commit, CommitClass};
 use redb::ReadableTable;
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
@@ -1378,7 +1379,7 @@ impl PublishedSpaceRecords {
             EncodeTarget::Published(self.generation(), keys),
         )?;
         db.bump_next_lsn_in_txn(&txn, lsn.raw())?;
-        txn.commit().map_err(transient)?;
+        timed_commit(CommitClass::Records, || txn.commit()).map_err(transient)?;
         Ok(receipt)
     }
 
@@ -1531,7 +1532,7 @@ impl PublishedSpaceRecords {
             }
         }
         db.bump_next_lsn_in_txn(&txn, lsn.raw())?;
-        txn.commit().map_err(transient)?;
+        timed_commit(CommitClass::Records, || txn.commit()).map_err(transient)?;
         Ok(receipts)
     }
 }

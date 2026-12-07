@@ -5,12 +5,18 @@
 //!   ticks; divided by `sysconf(_SC_CLK_TCK)`.
 //! - `process_memory_resident_bytes` — gauge, `VmRSS` from
 //!   `/proc/self/status` × 1024 (status reports kB).
+//! - `process_memory_rss_anon_bytes` — gauge, `RssAnon` from
+//!   `/proc/self/status` × 1024. The field is `None` if the kernel omits it.
+//! - `process_memory_rss_file_bytes` — gauge, `RssFile` from
+//!   `/proc/self/status` × 1024. The field is `None` if the kernel omits it.
+//! - `process_memory_rss_shmem_bytes` — gauge, `RssShmem` from
+//!   `/proc/self/status` × 1024. The field is `None` if the kernel omits it.
 //! - `process_memory_virtual_bytes` — gauge, `VmSize` from
 //!   `/proc/self/status` × 1024.
 //! - `process_open_fds` — gauge, count of entries in
 //!   `/proc/self/fd`.
 //!
-//! All four are sampled on `/metrics` scrape; no per-event tracking.
+//! All fields are sampled on `/metrics` scrape.
 //! Failures (missing /proc, parse errors) yield `None` for the
 //! relevant field and a `warn!` event — the exposition layer skips
 //! emitting that family rather than reporting `0`, which would
@@ -29,6 +35,12 @@ pub struct ProcessSnapshot {
     pub cpu_seconds: Option<f64>,
     /// Resident set size (bytes).
     pub memory_resident_bytes: Option<u64>,
+    /// Anonymous resident memory (bytes).
+    pub memory_rss_anon_bytes: Option<u64>,
+    /// File-backed resident memory (bytes).
+    pub memory_rss_file_bytes: Option<u64>,
+    /// Shared resident memory (bytes).
+    pub memory_rss_shmem_bytes: Option<u64>,
     /// Virtual memory size (bytes).
     pub memory_virtual_bytes: Option<u64>,
     /// Open file descriptor count.
@@ -36,14 +48,23 @@ pub struct ProcessSnapshot {
 }
 
 impl ProcessSnapshot {
-    /// Sample the live process. Cheap (three small reads + one
-    /// directory list).
+    /// Sample the live process using two proc file reads and one directory list.
     #[must_use]
     pub fn capture() -> Self {
+        let cpu_seconds = capture_cpu_seconds();
+        let status = capture_status();
+        let status_bytes = |prefix| {
+            status
+                .as_deref()
+                .and_then(|status| capture_vm_field(status, prefix))
+        };
         Self {
-            cpu_seconds: capture_cpu_seconds(),
-            memory_resident_bytes: capture_vm_field("VmRSS:").map(|kb| kb * 1024),
-            memory_virtual_bytes: capture_vm_field("VmSize:").map(|kb| kb * 1024),
+            cpu_seconds,
+            memory_resident_bytes: status_bytes("VmRSS:"),
+            memory_rss_anon_bytes: status_bytes("RssAnon:"),
+            memory_rss_file_bytes: status_bytes("RssFile:"),
+            memory_rss_shmem_bytes: status_bytes("RssShmem:"),
+            memory_virtual_bytes: status_bytes("VmSize:"),
             open_fds: capture_open_fds(),
         }
     }
@@ -74,20 +95,23 @@ fn capture_cpu_seconds() -> Option<f64> {
     Some(total_ticks as f64 / ticks_per_sec as f64)
 }
 
-fn capture_vm_field(prefix: &str) -> Option<u64> {
-    let status = match fs::read_to_string("/proc/self/status") {
-        Ok(s) => s,
+fn capture_status() -> Option<String> {
+    match fs::read_to_string("/proc/self/status") {
+        Ok(s) => Some(s),
         Err(e) => {
             warn!(error = %e, "read /proc/self/status failed");
-            return None;
+            None
         }
-    };
+    }
+}
+
+fn capture_vm_field(status: &str, prefix: &str) -> Option<u64> {
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix(prefix) {
             // Format: `VmRSS:\t  12345 kB`
             let mut tokens = rest.split_whitespace();
             let value: u64 = tokens.next()?.parse().ok()?;
-            return Some(value);
+            return Some(value * 1024);
         }
     }
     None
@@ -123,6 +147,22 @@ fn clock_ticks_per_sec() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_rss_breakdown_in_bytes() {
+        let status = "VmRSS:\t60 kB\nRssAnon:\t10 kB\nRssFile:\t20 kB\nRssShmem:\t30 kB\n";
+        assert_eq!(capture_vm_field(status, "RssAnon:"), Some(10 * 1024));
+        assert_eq!(capture_vm_field(status, "RssFile:"), Some(20 * 1024));
+        assert_eq!(capture_vm_field(status, "RssShmem:"), Some(30 * 1024));
+    }
+
+    #[test]
+    fn missing_rss_shmem_leaves_other_fields_available() {
+        let status = "VmRSS:\t30 kB\nRssAnon:\t10 kB\nRssFile:\t20 kB\n";
+        assert_eq!(capture_vm_field(status, "RssShmem:"), None);
+        assert_eq!(capture_vm_field(status, "RssAnon:"), Some(10 * 1024));
+        assert_eq!(capture_vm_field(status, "RssFile:"), Some(20 * 1024));
+    }
 
     #[test]
     fn capture_produces_some_fields() {

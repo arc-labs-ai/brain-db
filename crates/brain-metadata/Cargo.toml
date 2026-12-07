@@ -16,7 +16,7 @@ brain-storage = { path = "../brain-storage" }
 # encodes the AST via serde_json into the schema_versions row.
 brain-protocol = { path = "../brain-protocol" }
 serde_json = { workspace = true }
-redb.workspace = true
+redb = { workspace = true, features = ["cache_metrics"] }
 rkyv.workspace = true
 thiserror.workspace = true
 bytemuck.workspace = true
@@ -39,11 +39,6 @@ unicode-normalization = { workspace = true }
 uuid.workspace = true
 
 [dev-dependencies]
-# The page-cache test reads redb's eviction counters to prove the size this
-# crate configures is the one redb enforces. The counters are feature-gated
-# and cost atomics on every cache operation, so they are enabled for the test
-# build only — a released binary links a redb that does not count.
-redb = { workspace = true, features = ["cache_metrics"] }
 criterion.workspace = true
 proptest.workspace = true
 tempfile.workspace = true

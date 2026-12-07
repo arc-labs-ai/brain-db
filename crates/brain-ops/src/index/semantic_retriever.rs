@@ -493,6 +493,11 @@ impl BrainSemanticRetriever {
         self.space_graphs.write().drop_space(namespace_id, space)
     }
 
+    #[must_use]
+    pub fn resident_space_graph_nodes(&self) -> usize {
+        self.space_graphs.read().resident_nodes()
+    }
+
     #[cfg(test)]
     fn space_graph_nodes(&self, namespace_id: u32, space_bytes: [u8; 16]) -> Option<usize> {
         self.space_graphs

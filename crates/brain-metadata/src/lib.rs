@@ -20,6 +20,7 @@ pub mod attribution;
 pub mod audit;
 pub mod cascade;
 pub mod compaction;
+mod counting_backend;
 pub mod db;
 pub mod entity;
 pub mod erasure_receipt;
@@ -76,6 +77,7 @@ pub use audit::ops::{
     audit_by_extractor, audit_by_memory, audit_get, audit_recent, audit_recent_failures,
     audit_write, resolution_audit_write, AuditOpError,
 };
+pub use counting_backend::{create_counted, CountingBackend};
 #[cfg(target_os = "linux")]
 pub use db::{
     verify_staged_registration, SpaceCreateReceipt, SpaceRegistrationError, StagedGeneration,

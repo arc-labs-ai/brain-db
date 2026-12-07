@@ -1,0 +1,263 @@
+{
+  "title": "Brain — Resources",
+  "uid": "brain-resources",
+  "schemaVersion": 39,
+  "tags": [
+    "brain"
+  ],
+  "time": {"from":"now-6h","to":"now"},
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "label": "Instance",
+        "type": "query",
+        "datasource": {"type":"prometheus","uid":"prometheus"},
+        "query": {
+          "query": "label_values(brain_cpu_seconds_total, instance)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "definition": "label_values(brain_cpu_seconds_total, instance)",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "CPU by Work and Shard",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":0},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "description": "Unattributed CPU is the shard-thread group total, including helper pools, minus measured work for that shard. Thread CPU is selected by job and groupname because Alloy sets the process exporter instance to docker-vm (config/monitoring/alloy/metrics.alloy:122–144).",
+      "fieldConfig": {"defaults":{"unit":"suffix: cores","custom":{"fillOpacity":25,"stacking":{"mode":"normal","group":"A"}}},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (shard, work) (rate(brain_cpu_seconds_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "shard {{shard}} · {{work}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        },
+        {
+          "expr": "sum by (shard) (label_replace(rate(namedprocess_namegroup_thread_cpu_seconds_total{job=\"process\",groupname=\"brain-server\",threadname=~\"brain-shard-[0-9]+\"}[5m]), \"shard\", \"$1\", \"threadname\", \"brain-shard-([0-9]+)\")) - on(shard) sum by (shard) (rate(brain_cpu_seconds_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "shard {{shard}} unattributed (shard-thread group incl. helper pools)",
+          "refId": "B",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Blocking-Pool CPU by Shard",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":0},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "description": "Thread CPU is selected by job and groupname because Alloy sets the process exporter instance to docker-vm (config/monitoring/alloy/metrics.alloy:122–144).",
+      "fieldConfig": {"defaults":{"unit":"suffix: cores"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (shard) (label_replace(rate(namedprocess_namegroup_thread_cpu_seconds_total{job=\"process\",groupname=\"brain-server\",threadname=~\"brain-blk-[0-9]+-[0-9]+\"}[5m]), \"shard\", \"$1\", \"threadname\", \"brain-blk-([0-9]+)-[0-9]+\"))",
+          "legendFormat": "shard {{shard}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Disk Throughput by Class and Direction",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":8},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"Bps"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (class, dir) (rate(brain_disk_bytes_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{class}} · {{dir}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Fsync Rate by Class",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":8},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"suffix: fsyncs/s"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (class) (rate(brain_fsync_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{class}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Fsync Latency by Class",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":16},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"ms"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, class) (rate(brain_fsync_duration_ms_bucket{instance=~\"$instance\"}[5m])))",
+          "legendFormat": "p50 · {{class}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, class) (rate(brain_fsync_duration_ms_bucket{instance=~\"$instance\"}[5m])))",
+          "legendFormat": "p99 · {{class}}",
+          "refId": "B",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Commit Latency by Class",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":16},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"ms"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, class) (rate(brain_storage_commit_duration_ms_bucket{instance=~\"$instance\"}[5m])))",
+          "legendFormat": "p99 · {{class}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Resident Memory by Structure",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":24},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "description": "Unattributed memory is total process RSS minus the sum of measured structures.",
+      "fieldConfig": {"defaults":{"unit":"bytes","custom":{"fillOpacity":25,"stacking":{"mode":"normal","group":"A"}}},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (structure) (brain_memory_bytes{instance=~\"$instance\"})",
+          "legendFormat": "{{structure}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        },
+        {
+          "expr": "sum(process_memory_resident_bytes{instance=~\"$instance\"}) - sum(brain_memory_bytes{instance=~\"$instance\"})",
+          "legendFormat": "unattributed",
+          "refId": "B",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Anonymous and File-Backed RSS",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":24},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"bytes"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum(process_memory_rss_anon_bytes{instance=~\"$instance\"})",
+          "legendFormat": "RssAnon",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        },
+        {
+          "expr": "sum(process_memory_rss_file_bytes{instance=~\"$instance\"})",
+          "legendFormat": "RssFile",
+          "refId": "B",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Provider Call Rate by Outcome",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":32},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"suffix: calls/s"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (kind, provider, outcome) (rate(brain_provider_calls_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{kind}} · {{provider}} · {{outcome}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Provider Call Latency",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":32},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"ms"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, kind, provider) (rate(brain_provider_call_duration_ms_bucket{instance=~\"$instance\"}[5m])))",
+          "legendFormat": "p50 · {{kind}} · {{provider}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, kind, provider) (rate(brain_provider_call_duration_ms_bucket{instance=~\"$instance\"}[5m])))",
+          "legendFormat": "p99 · {{kind}} · {{provider}}",
+          "refId": "B",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Provider Token Rate",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":40},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"suffix: tokens/s"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (kind, dir) (rate(brain_provider_tokens_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{kind}} · {{dir}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Provider Byte Rate",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":40},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"Bps"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (kind, dir) (rate(brain_provider_bytes_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{kind}} · {{dir}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    }
+  ]
+}

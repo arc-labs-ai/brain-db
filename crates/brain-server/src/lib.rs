@@ -54,6 +54,8 @@ use shard::adapters as shard_adapters;
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU64;
 
 use crate::config::{Config, ConfigError};
 
@@ -61,6 +63,16 @@ const NAME: &str = env!("CARGO_PKG_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const GIT_COMMIT: &str = env!("BRAIN_BUILD_COMMIT");
 const DEFAULT_CONFIG_PATH: &str = "config/dev.toml";
+
+#[cfg(target_os = "linux")]
+static CLASSIFIER_WEIGHT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Size of the classifier weight artifact, or zero when unavailable.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn classifier_weight_bytes() -> u64 {
+    CLASSIFIER_WEIGHT_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Select the TOML path and identify the source that chose it.
 #[must_use]
@@ -1293,6 +1305,12 @@ mod linux_main {
             }
         })?;
         BootMemory::record("classifier_model_ready");
+        let weight_bytes = brain_extractors::NER_MODEL_REQUIRED_FILES
+            .iter()
+            .find(|f| f.ends_with(".safetensors"))
+            .and_then(|file| std::fs::metadata(config.model_path().join(*file)).ok())
+            .map_or(0, |metadata| metadata.len());
+        crate::CLASSIFIER_WEIGHT_BYTES.store(weight_bytes, std::sync::atomic::Ordering::Relaxed);
         Ok(crate::shard::ShardClassifier::new(config, Arc::new(model)))
     }
 

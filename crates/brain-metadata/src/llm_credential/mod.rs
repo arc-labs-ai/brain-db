@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use brain_crypto::{Binding, CryptoError, KeyRing};
-use brain_storage::{NamespacePaths, NamespaceUuid};
+use brain_storage::{DiskClass, NamespacePaths, NamespaceUuid};
 use parking_lot::{Mutex, RwLock};
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
@@ -51,6 +51,7 @@ use redb::{
 };
 use zeroize::Zeroizing;
 
+use crate::create_counted;
 use crate::storage_version::{open_or_init_sealed_format, SchemaError};
 use crate::tables::llm_credential::{
     CredentialPurpose, LlmCredentialRow, ProviderKind, LLM_CREDENTIALS_TABLE,
@@ -195,9 +196,12 @@ impl LlmCredentialDb {
     /// the file cannot be opened or initialized.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LlmCredentialError> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::create(&path).map_err(|source| LlmCredentialError::Open {
-            path: path.clone(),
-            source,
+        let builder = Database::builder();
+        let db = create_counted(&builder, &path, DiskClass::Control).map_err(|source| {
+            LlmCredentialError::Open {
+                path: path.clone(),
+                source,
+            }
         })?;
         let wtxn = db.begin_write()?;
         {
