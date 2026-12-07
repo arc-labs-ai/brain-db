@@ -922,27 +922,11 @@ pub fn build_per_request_ctx(
             });
         match read {
             Some(ns) => ns,
-            None => {
-                let wtxn = owned
-                    .executor
-                    .stores
-                    .shared()
-                    .write_txn()
-                    .map_err(|e| OpError::Internal(format!("namespace intern txn: {e}")))?;
-                let ns =
-                    brain_metadata::namespace::namespace_intern_or_get(&wtxn, &caller.namespace, 0)
-                        .map_err(|e| OpError::Internal(format!("namespace intern: {e}")))?;
-                wtxn.commit()
-                    .map_err(|e| OpError::Internal(format!("namespace intern commit: {e}")))?;
-                // The committed registry entry owns this name even if directory setup fails.
-                let address = owned.executor.stores.catalog().admit(ns, &caller.namespace);
-                if let Err(error) = address.and_then(|paths| {
-                    brain_storage::ensure_namespace_dirs_at(&paths).map_err(Into::into)
-                }) {
-                    tracing::warn!(%error, "namespace directory setup failed after metadata commit");
-                }
-                ns
-            }
+            None => owned
+                .executor
+                .stores
+                .admit_namespace(&caller.namespace)
+                .map_err(OpError::from)?,
         }
     };
     if ns == brain_core::NamespaceId::SYSTEM {

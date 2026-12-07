@@ -163,7 +163,7 @@ Admin operations are typically:
 - Privileged (require admin auth).
 - Rare (called by operators, not agents).
 
-Examples: `GET /metrics`, `POST /v1/rebuild-ann`, `DELETE /v1/spaces/{id}`. They are HTTP routes on the operator's listener, not wire opcodes — see [`06_admin.md`](06_admin.md).
+Examples: `GET /metrics`, `POST /v1/rebuild-ann`, `POST /v1/snapshots`. They are HTTP routes on the operator's listener, not wire opcodes — see [`06_admin.md`](06_admin.md).
 
 ## 11. The compositional story
 

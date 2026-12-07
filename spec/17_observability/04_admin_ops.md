@@ -42,7 +42,7 @@ Database-wide counters are exposed via `GET /metrics` on the metrics listener (P
 curl -s http://127.0.0.1:9091/metrics | grep '^brain_'
 ```
 
-The exposition includes `brain_shards_total`, `brain_wal_size_bytes`, `brain_hnsw_node_count`, `brain_hnsw_tombstone_count` / `brain_hnsw_tombstone_ratio`, and the `brain_request_*` request counters and histograms, among others. For per-shard or per-space detail, use the `GET /v1/shards` and `GET /v1/spaces` routes (see §11 and §10).
+The exposition includes `brain_shards_total`, `brain_wal_size_bytes`, `brain_hnsw_node_count`, `brain_hnsw_tombstone_count` / `brain_hnsw_tombstone_ratio`, and the `brain_request_*` request counters and histograms, among others. For per-shard detail, use the `GET /v1/shards` route (see §11). The admin plane has no per-space route (see §10).
 
 ### Health
 
@@ -446,24 +446,17 @@ For deep debugging, paired with `perf` from outside the process.
 
 ## 10. Space operations
 
-### List spaces / space stats — not implemented
+### List spaces / space stats — not routed
 
 ```bash
-$ curl -s http://127.0.0.1:9092/v1/spaces               # → 501
-$ curl -s http://127.0.0.1:9092/v1/spaces/<space-id>    # → 501
+$ curl -s http://127.0.0.1:9092/v1/spaces               # → 404
+$ curl -s http://127.0.0.1:9092/v1/spaces/<space-id>    # → 404
 ```
 
-Both reads answer `501` with a `phase-11/space-index` marker
-(`crates/brain-server/src/admin/handlers/space/list.rs`, and the `GET` arm of
-`.../space/by_id.rs:58-61`). They need a `space_id` secondary index that does
-not exist: every table key is already space-prefixed, which is what makes
-isolation structural, but a prefix lets you scan *within* one space, not
-enumerate the set of them.
-
-That is the cost of the key layout, and it is the right trade — the alternative
-is a second index on the write path for a read only an operator makes. Until
-it exists, per-space numbers come from the tenant's own wire reads
-(`SPACE_*`, `MEMORY_LIST`) rather than from the admin plane.
+The admin plane registers no `/v1/spaces` route: `GET` and `DELETE` on both
+paths answer `404` (test `admin_space_routes_are_absent`,
+`crates/brain-server/tests/admin.rs`). Per-space numbers come from the tenant's
+own wire reads (`SPACE_LIST`, `MEMORY_LIST`) rather than from the admin plane.
 
 A space's own identity is still one-way: `space_id` is the `UUIDv5` derived
 from the structured string, so the registry row is the only place the string
@@ -471,29 +464,27 @@ survives.
 
 ### Delete a space
 
-```bash
-# By derived space id (the UUIDv5 that routing and every table key use):
-curl -s -X DELETE 'http://127.0.0.1:9092/v1/spaces/<space-uuid>?namespace=acme'
+Space deletion is the native data-plane operation `SPACE_DELETE` (opcode
+`0x0072`, handled by `handle_space_delete` in
+`crates/brain-ops/src/handlers/space.rs`). It takes no space name: it erases
+the caller's *own* space, resolved from the API key or `act_as`. It needs a
+data-plane key with the `FORGET` permission and no admin secret.
 
-# By the external string ingress hashes, in its canonical hyphenated form:
-curl -s -X DELETE 'http://127.0.0.1:9092/v1/spaces/<external-uuid>?namespace=acme&by=external'
+```python
+# Python SDK; the key selects the space.
+client.delete_space(SpaceDeleteRequest(request_id=new_id()))
 ```
 
-Deletes every row under that space — the GDPR-erasure path.
+brain-edge exposes the same operation as `DELETE /v1/spaces`, with no id in the
+path: it deletes the caller's own space.
 
-**`?namespace=` is required**, and the call is a `400` without it
-(`crates/brain-server/src/admin/handlers/space/by_id.rs:99-107`). The namespace
-is the outer half of the `(namespace, space)` scope key, and the wire path takes
-it from the caller's key — the admin plane has no key to take it from, so it has
-to be named. Add `?by=external` when the path segment is the external string
-rather than the derived id.
+The erase is a hard erase, committed through the writer (WAL before ack). The
+response is `{space, existed, memories_forgotten}`, where `existed` is false
+when the space had no registry row to remove. `SPACE_CREATE` refuses to re-create a deleted name with
+`StateConflict`.
 
-There is **no confirmation field and no dry run**: the route takes no body, and
-the only guard is possession of the admin secret. Treat the call itself as the
+There is **no confirmation field and no dry run**. Treat the call itself as the
 point of no return.
-
-The tenant-facing equivalent is the `SPACE_DELETE` opcode (`0x0072`), which acts
-on the caller's *own* effective space and needs no admin secret.
 
 There is no agent-level admin surface. "Agent" names the client application, not a storage scope; the thing an operator lists, inspects and deletes is a **space**.
 
@@ -717,10 +708,10 @@ operator UX for key rotation rides on the `/v1/api-keys` routes.
 
 ## 13. Dry runs
 
-**The destructive admin routes have no dry-run mode.** `DELETE /v1/spaces/{id}`
-takes no body and no `dry_run` parameter; it deletes. Possession of the admin
-secret is the whole of the authorization, which is the other reason the listener
-stays on loopback.
+**The destructive operations have no dry-run mode.** `SPACE_DELETE` carries no
+`dry_run` field; it deletes. It is a data-plane operation authorised by a key
+with `FORGET`, not an admin route, and the admin listener stays on loopback
+because its secret guards the destructive admin routes.
 
 Where a dry run does exist, it is a worker control, not an HTTP flag. Two
 sweepers take `dry_run` in their config sections and log what they would reclaim
@@ -774,8 +765,8 @@ for w in idempotency_cleanup wal_retention slot_reclamation; do
 done
 ```
 
-Fan-out over spaces is not scriptable from here: the space listing is `501`
-(§10), so there is no id list to pipe. Per-space numbers come from the tenant's
+Fan-out over spaces is not scriptable from here: the admin plane has no space
+listing (§10), so there is no id list to pipe. Per-space numbers come from the tenant's
 own wire reads.
 
 ## 16. The "background ops" tracking

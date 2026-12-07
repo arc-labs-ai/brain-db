@@ -938,3 +938,27 @@ impl From<brain_metadata::MetadataDbError> for OpError {
         }
     }
 }
+
+/// A namespace that cannot be admitted refuses the request: an unnamed or
+/// reserved scope is unauthorized, a registry failure is internal, and an
+/// address or directory failure leaves the namespace's storage unavailable.
+impl From<brain_planner::executor::context::NamespaceAdmissionError> for OpError {
+    fn from(error: brain_planner::executor::context::NamespaceAdmissionError) -> Self {
+        use brain_planner::executor::context::NamespaceAdmissionError as E;
+        match error {
+            E::Unnamed => Self::Unauthorized(
+                "authenticated connection has no namespace; the API key must be bound to one"
+                    .into(),
+            ),
+            E::Reserved => Self::Unauthorized(
+                "namespace resolved to the reserved system namespace; user data requires a real \
+                 namespace"
+                    .into(),
+            ),
+            error @ (E::Transaction(_) | E::Registry(_)) => Self::Internal(error.to_string()),
+            error @ E::Address(_) => Self::NamespaceStorageUnavailable {
+                detail: error.to_string(),
+            },
+        }
+    }
+}
