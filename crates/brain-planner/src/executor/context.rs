@@ -208,7 +208,7 @@ pub struct NamespaceStores {
     shared: SharedMetadataDb,
     per_namespace: Arc<std::sync::RwLock<BTreeMap<brain_core::NamespaceId, OpenNamespaceStore>>>,
     catalog: Arc<brain_storage::NamespaceCatalog>,
-    open: Arc<std::sync::Mutex<()>>,
+    open: Arc<OpenSlots>,
     /// What supplies each namespace's key sources, injected by whoever holds
     /// the deployment key material.
     ///
@@ -218,6 +218,27 @@ pub struct NamespaceStores {
     /// store that was handed none — a name tag is only an index key for as long
     /// as every write in the space computes the same one.
     keys: Option<Arc<dyn NamespaceKeySources>>,
+}
+
+/// One open slot per namespace: callers of the same namespace queue behind a
+/// single open, and callers of another namespace never wait on it.
+///
+/// The slot map is locked only to fetch or insert a slot, never across an open.
+/// A slot holds no outcome, so a failed open leaves nothing behind and the next
+/// caller opens afresh.
+#[derive(Default)]
+struct OpenSlots {
+    slots: std::sync::Mutex<BTreeMap<brain_core::NamespaceId, Arc<std::sync::Mutex<()>>>>,
+}
+
+impl OpenSlots {
+    fn slot(&self, namespace: brain_core::NamespaceId) -> Arc<std::sync::Mutex<()>> {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(slots.entry(namespace).or_default())
+    }
 }
 
 struct OpenNamespaceStore {
@@ -372,7 +393,7 @@ impl NamespaceStores {
             shared,
             per_namespace: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             catalog,
-            open: Arc::new(std::sync::Mutex::new(())),
+            open: Arc::new(OpenSlots::default()),
             keys: None,
         }
     }
@@ -433,8 +454,8 @@ impl NamespaceStores {
         if let Some(store) = self.open_store(namespace) {
             return Ok(store);
         }
-        let _guard = self
-            .open
+        let slot = self.open.slot(namespace);
+        let _opening = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(store) = self.open_store(namespace) {
@@ -1132,7 +1153,9 @@ mod namespace_stores_tests {
         let targets = stores.sweep_targets();
         assert_eq!(targets.len(), 1);
         assert!(Arc::ptr_eq(&targets[0], &opened));
-        assert_eq!(stores.unopened(), [NamespaceId::SYSTEM, ids[1], ids[2]]);
+        // The reserved system namespace is never cataloged, so it is never
+        // among the cataloged-but-unopened namespaces.
+        assert_eq!(stores.unopened(), [ids[1], ids[2]]);
 
         let second = stores.get(ids[1]).unwrap();
         let system = stores.get(NamespaceId::SYSTEM).unwrap();
@@ -1204,6 +1227,84 @@ mod namespace_stores_tests {
             assert!(Arc::ptr_eq(&opened, &published));
             assert_eq!(opened.path(), paths.metadata_db().as_path());
         }
+    }
+
+    #[test]
+    fn first_access_of_another_namespace_is_not_blocked_by_an_open() {
+        use std::sync::{mpsc, Barrier};
+        use std::time::Duration;
+
+        struct BlockOn {
+            blocked: Option<brain_storage::NamespacePaths>,
+            entered: Barrier,
+            release: Barrier,
+        }
+        impl NamespaceKeySources for BlockOn {
+            fn key_sources(
+                &self,
+                namespace: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                if self.blocked.as_ref().map(|paths| paths.uuid()) == Some(namespace.uuid()) {
+                    self.entered.wait();
+                    self.release.wait();
+                }
+                FixtureKeySources.key_sources(namespace)
+            }
+        }
+
+        let (_dir, stores, _shared, ids) = shard(&["acme", "globex"]);
+        let blocked = stores.catalog().resolve(ids[0]).expect("resolve acme");
+        let gate = Arc::new(BlockOn {
+            blocked: Some(blocked),
+            entered: Barrier::new(2),
+            release: Barrier::new(2),
+        });
+        let stores = stores.with_key_sources(Arc::clone(&gate) as Arc<dyn NamespaceKeySources>);
+
+        std::thread::scope(|scope| {
+            let acme = scope.spawn(|| stores.get(ids[0]));
+            gate.entered.wait();
+            let (done, other) = mpsc::channel();
+            let (stores, globex_id) = (&stores, ids[1]);
+            let globex = scope.spawn(move || {
+                let opened = stores.get(globex_id);
+                done.send(()).expect("receiver alive");
+                opened
+            });
+            let globex_returned = other.recv_timeout(Duration::from_secs(10)).is_ok();
+            gate.release.wait();
+            assert!(
+                globex_returned,
+                "another namespace waited on an unrelated open"
+            );
+            let acme = acme.join().expect("acme thread").expect("open acme");
+            let globex = globex.join().expect("globex thread").expect("open globex");
+            assert!(!Arc::ptr_eq(&acme, &globex));
+        });
+    }
+
+    #[test]
+    fn a_failed_open_is_retried() {
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
+        let paths = stores.catalog().resolve(ids[0]).expect("resolve acme");
+        let dir = paths
+            .metadata_db()
+            .parent()
+            .expect("namespace dir")
+            .to_path_buf();
+        std::fs::create_dir_all(dir.parent().expect("ns root")).expect("namespace root");
+        std::fs::write(&dir, b"not a directory").expect("block namespace dir");
+        assert!(
+            stores.get(ids[0]).is_err(),
+            "a blocked directory refuses the open"
+        );
+        assert!(
+            stores.open_store(ids[0]).is_none(),
+            "a failed open publishes nothing"
+        );
+
+        std::fs::remove_file(&dir).expect("unblock namespace dir");
+        stores.get(ids[0]).expect("the next caller opens afresh");
     }
 
     /// A namespace the shard has never seen gets its own empty store — never

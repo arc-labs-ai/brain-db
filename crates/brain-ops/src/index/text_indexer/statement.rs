@@ -313,6 +313,7 @@ async fn run_loop(
                 {
                     return;
                 }
+                writers.release_idle();
                 last_commit = Instant::now();
             }
             NextOp::Control(super::IndexerControl::Quiesce { space, ack }) => {

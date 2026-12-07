@@ -212,6 +212,7 @@ impl SingleOperationPreview {
 }
 
 const TRANSACTION_ID_CONTEXT: &str = "brain native single operation transaction id v1";
+const NOOP_UNLINK_CONTEXT: &str = "brain native single operation no-op unlink v1";
 
 impl NativeSingleOperation {
     /// Authorize `body` for the effective caller and validate its arguments.
@@ -327,7 +328,25 @@ impl NativeSingleOperation {
     /// The member this request commits, stamped `at_unix_nanos`.
     #[must_use]
     pub fn member_at(&self, at_unix_nanos: u64) -> SingleOperationMember {
+        self.build_member(at_unix_nanos, false)
+    }
+
+    /// The member an UNLINK that found no edge commits so its answer is
+    /// durable: the same removal, marked in its request hash as having
+    /// removed nothing. Only an UNLINK has one.
+    #[must_use]
+    pub fn noop_member_at(&self, at_unix_nanos: u64) -> Option<SingleOperationMember> {
+        matches!(self.request, SingleRequest::Unlink { .. })
+            .then(|| self.build_member(at_unix_nanos, true))
+    }
+
+    fn build_member(&self, at_unix_nanos: u64, noop: bool) -> SingleOperationMember {
         let (request_id, request_hash, space_id) = (self.request_id, self.request_hash, self.space);
+        let unlink_hash = if noop {
+            blake3::derive_key(NOOP_UNLINK_CONTEXT, &request_hash)
+        } else {
+            request_hash
+        };
         SingleOperationMember(match self.request {
             SingleRequest::Forget { memory_id, mode } => Member::Forget(BufferedForget {
                 memory_id,
@@ -361,7 +380,7 @@ impl NativeSingleOperation {
                 target,
                 kind,
                 request_id,
-                request_hash,
+                request_hash: unlink_hash,
                 created_at_unix_nanos: at_unix_nanos,
                 space_id,
             }),
@@ -376,7 +395,7 @@ impl NativeSingleOperation {
     /// generation does not hold (unknown, another space or namespace) is
     /// NotFound. LINK requires two live memories of the generation. UNLINK of
     /// an edge the generation does not hold answers `removed: false` and
-    /// commits nothing.
+    /// commits its no-op member, so a retry replays that answer.
     pub fn preview(
         &self,
         reader: &ResidentSpaceUse,
@@ -437,7 +456,11 @@ impl NativeSingleOperation {
                         kind: EdgeKindWire::from(kind),
                         removed,
                     }),
-                    member: member.filter(|_| removed),
+                    member: if removed {
+                        member
+                    } else {
+                        self.noop_member_at(at_unix_nanos)
+                    },
                 }
             }
         })
@@ -445,8 +468,9 @@ impl NativeSingleOperation {
 
     /// The answer to a retry of a request whose transaction already
     /// committed: the change it made, without counting its effects again.
+    /// `noop` is true when the committed member is the no-op UNLINK.
     #[must_use]
-    pub fn replay_response(&self, committed_at_unix_nanos: u64) -> ResponseBody {
+    pub fn replay_response(&self, committed_at_unix_nanos: u64, noop: bool) -> ResponseBody {
         match self.request {
             SingleRequest::Forget { memory_id, .. } => ResponseBody::Forget(ForgetResponse {
                 memory_id: memory_id.raw(),
@@ -474,7 +498,7 @@ impl NativeSingleOperation {
                 source: source.into(),
                 target: target.into(),
                 kind: EdgeKindWire::from(kind),
-                removed: true,
+                removed: !noop,
             }),
         }
     }

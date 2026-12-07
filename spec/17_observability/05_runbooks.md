@@ -255,9 +255,8 @@ Memory growth is unexplained. Likely a Brain bug worth investigation.
    See [§17.04](04_admin_ops.md) for the generic
    `POST /v1/workers/<name>/<action>` control plane.
 
-3. Rank per-shard footprint. **`GET /v1/spaces` answers `501`** — it needs a
-   `space_id` secondary index that does not exist — so there is no per-space
-   listing to sort. Use the per-shard gauges and the filesystem:
+3. Rank per-shard footprint. **`GET /v1/spaces` is not routed (404)** — the admin plane
+   has no per-space listing — so there is nothing to sort. Use the per-shard gauges and the filesystem:
    ```promql
    topk(3, brain_arena_used_bytes)
    topk(3, brain_wal_size_bytes)

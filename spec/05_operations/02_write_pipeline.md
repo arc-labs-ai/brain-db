@@ -602,8 +602,8 @@ FORGET(memory_id, mode, request_id, txn_id?, act_as?) → ForgetResponse
 **One memory per call.** `FORGET` names a single `MemoryId`; there is no id
 list, no filter form and no bulk mode. A caller forgetting many memories issues
 many calls. The two bulk teardowns that do exist are different operations:
-`SESSION_DELETE` (cascades one session's memories and their graph rows) and the
-admin `DELETE /v1/spaces/{id}` (cascades a whole space).
+`SESSION_DELETE` (cascades one session's memories and their graph rows) and
+`SPACE_DELETE` (cascades a whole space).
 
 Brain:
 
@@ -742,19 +742,22 @@ and nothing on the admin plane that deletes a session.
 
 ### 10. The "agent delete" pattern
 
-Deleting a space is an admin HTTP route, not a wire op:
+Deleting a space is the wire op `SPACE_DELETE` (0x0072), not an admin HTTP
+route; the admin plane registers no `/v1/spaces` route and answers 404.
 
 ```
-DELETE /v1/spaces/{id}
+SPACE_DELETE(request_id, act_as?) → { space, existed, memories_forgotten }
 ```
 
-It hard-tombstones every memory under `(namespace, space)`, tears down the
-backing entity / statement / relation rows through the FORGET cascade, and drops
-the space registry row. It reuses the `SPACE_DELETE` wire path rather than
-reimplementing it. The cascade runs **before** the response — minutes for a
-large space — and there is no `force` flag and nothing to poll.
-
-The data-plane equivalent a tenant can call for itself is `SPACE_DELETE`.
+The request carries no space name: it erases the caller's own space, resolved
+from the API key or from `act_as`. The key needs the `FORGET` permission; no
+admin secret is involved. The erase is hard and is committed through the shard's
+writer, with the WAL record durable before the ack. The response echoes the
+space string, `existed` (false when the space had no registry row to remove)
+and the number of memories forgotten. The response is sent after the erase is
+committed, and the request has only `request_id` and `act_as`, so there is no
+`force` flag. `SPACE_CREATE` refuses to re-create a
+deleted space name with `StateConflict`.
 
 ### 11. Latency
 
@@ -887,7 +890,7 @@ and the engine's shed condition surfaces as `RateLimited` (0x0073).
 
 What bounds a bulk deletion is therefore the caller's own call rate, plus the two
 cascade ops that delete a whole session (`SESSION_DELETE`) or a whole space
-(`SPACE_DELETE` / `DELETE /v1/spaces/{id}`) in one request.
+(`SPACE_DELETE`) in one request.
 
 ## LINK and UNLINK
 

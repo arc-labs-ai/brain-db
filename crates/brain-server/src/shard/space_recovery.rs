@@ -7,7 +7,9 @@ use std::sync::Arc;
 use brain_core::{NamespaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    commit_space_claim, read_space_claim_receipt, read_space_encode_receipt, select_active_space,
+    commit_space_claim, read_space_claim_receipt, read_space_encode_receipt,
+    recovery::memory::{SpaceRangeRefusal, SpaceTransactionEffects},
+    select_active_space,
     tables::{memory::MEMORIES_TABLE, statement::STATEMENTS_TABLE},
     GenerationRootKeys, MetadataDb, PlacementState, PublishedSpaceRecords, SpaceClaim,
     SpaceClaimCorruption, SpaceClaimError, SpaceEncodeReceipt, SpacePlacement, SpaceRepairIntent,
@@ -71,6 +73,9 @@ impl ReconciledSpaceWal {
             let sinks =
                 ShardRecoverySinks::new(stores.clone()).with_space_custody(custody, pending);
             let (report, allocator) = recover(arena, &wal_dir, shard_uuid, &sinks)?;
+            if let Some(space) = sinks.space.as_ref() {
+                space.verify_repair_range(stores)?;
+            }
             (Some(report), allocator)
         } else {
             if durable != 0 {
@@ -129,6 +134,39 @@ pub struct SpaceRecovery {
     current: RefCell<Option<ReplayGeneration>>,
     cache_bytes: NonZeroUsize,
     pending_repair: Option<SpaceRepairIntent>,
+    repair_range: RefCell<Option<RepairRange>>,
+}
+
+/// The WAL transactions a pending repair covers for its target space, in LSN
+/// order. A transaction's saved state is judged against what every later
+/// transaction in the range did, so the range is verified once, after the last
+/// of them, and each transaction is held in its WAL encoding until then.
+struct RepairRange {
+    identity: brain_storage::SpaceIdentity,
+    namespace: NamespaceId,
+    effects: SpaceTransactionEffects,
+    transactions: Vec<(Lsn, Vec<u8>)>,
+}
+
+impl RepairRange {
+    fn new(identity: brain_storage::SpaceIdentity, namespace: NamespaceId) -> Self {
+        Self {
+            identity,
+            namespace,
+            effects: SpaceTransactionEffects::new(identity, namespace),
+            transactions: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        lsn: Lsn,
+        transaction: &SpaceTransactionPayload,
+    ) -> Result<(), MetadataSinkError> {
+        self.effects.fold(lsn, transaction)?;
+        self.transactions.push((lsn, transaction.encode_to_bytes()));
+        Ok(())
+    }
 }
 
 struct ReplayGeneration {
@@ -152,6 +190,7 @@ impl SpaceRecovery {
             cache_bytes: NonZeroUsize::new(brain_metadata::page_cache::metadata_bytes())
                 .unwrap_or(NonZeroUsize::MIN),
             pending_repair,
+            repair_range: RefCell::new(None),
         }
     }
 
@@ -196,10 +235,43 @@ impl SpaceRecovery {
         }
         self.ensure_owner(stores, identity, namespace, lsn)?;
         let mut current = self.current.borrow_mut();
+        let generation = current
+            .as_mut()
+            .expect("ensure_owner installs the exact generation");
+        if let Some(ceiling) = generation.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+            return self
+                .repair_range
+                .borrow_mut()
+                .get_or_insert_with(|| RepairRange::new(identity, namespace))
+                .push(lsn, transaction);
+        }
+        generation.apply_transaction(lsn, transaction)
+    }
+
+    /// Verifies the transactions a pending repair covers against the saved
+    /// state at the repair ceiling. Called once, after the WAL replay.
+    pub fn verify_repair_range(&self, stores: &NamespaceStores) -> Result<(), RecoveryError> {
+        let Some(range) = self.repair_range.borrow_mut().take() else {
+            return Ok(());
+        };
+        let Some(&(last, _)) = range.transactions.last() else {
+            return Ok(());
+        };
+        let refused = |lsn: Lsn, source| RecoveryError::SinkError {
+            lsn: lsn.raw(),
+            source,
+        };
+        self.ensure_owner(stores, range.identity, range.namespace, last)
+            .map_err(|source| refused(last, source))?;
+        let mut current = self.current.borrow_mut();
         current
             .as_mut()
             .expect("ensure_owner installs the exact generation")
-            .apply_transaction(lsn, transaction)
+            .verify_range(&range)
+            .map_err(|refusal| refused(refusal.lsn(), refusal.into_source()))
     }
 
     /// Replays one standalone claim into the generation that owns it. The
@@ -439,47 +511,14 @@ impl ReplayGeneration {
         lsn: Lsn,
         transaction: &SpaceTransactionPayload,
     ) -> Result<(), MetadataSinkError> {
-        if let Some(ceiling) = self.verify_through {
-            if lsn.raw() > ceiling.raw() {
-                return Err(scope("WAL record exceeds its pending space repair ceiling"));
-            }
-        }
-        let effects = if self.verify_through.is_some() {
-            Some(brain_metadata::recovery::memory::project_space_transaction(
-                transaction,
-                self.pin.identity(),
-                self.namespace,
-            )?)
-        } else {
-            None
-        };
-        let surviving_encode = effects
-            .as_ref()
-            .and_then(|effects| effects.surviving_encode_memory());
-        let mut encode_subject = None;
-        for member in transaction.members() {
-            let SpaceTransactionOperationPayload::Encode(record) = member.payload() else {
-                continue;
-            };
-            // Pending proof selects an ENCODE retained by the ordered
-            // projection. Normal replay retains its original first-ENCODE
-            // key lookup behavior.
-            let needed = match (self.verify_through, surviving_encode) {
-                (None, _) => true,
-                (Some(_), Some(memory_id)) => {
-                    record
-                        .body_for(self.pin.identity(), self.namespace)
-                        .map_err(scope)?
-                        .memory_id
-                        == memory_id
-                }
-                (Some(_), None) => false,
-            };
-            if needed {
-                encode_subject = Some(record);
-                break;
-            }
-        }
+        let encode_subject =
+            transaction
+                .members()
+                .iter()
+                .find_map(|member| match member.payload() {
+                    SpaceTransactionOperationPayload::Encode(record) => Some(record),
+                    _ => None,
+                });
         let keys = if let Some(record) = encode_subject {
             let body = record
                 .body_for(self.pin.identity(), self.namespace)
@@ -498,19 +537,6 @@ impl ReplayGeneration {
         } else {
             None
         };
-        if self.verify_through.is_some() {
-            self.pin.verify_space_transaction(
-                &self.db,
-                self.namespace,
-                lsn,
-                transaction,
-                effects.as_ref().ok_or_else(|| {
-                    scope("pending transaction proof is missing its projected effects")
-                })?,
-                keys.as_ref().map(|keys| keys as &dyn SubjectDataKeys),
-            )?;
-            return Ok(());
-        }
         match keys.as_ref() {
             Some(keys) => self.pin.commit_space_transaction_with_keys(
                 &self.db,
@@ -529,6 +555,39 @@ impl ReplayGeneration {
             )?,
         };
         Ok(())
+    }
+
+    fn verify_range(&mut self, range: &RepairRange) -> Result<(), SpaceRangeRefusal> {
+        let identity = self.pin.identity();
+        let namespace = self.namespace;
+        let binding = self.binding;
+        let effects = &range.effects;
+        let custody = &mut self.custody;
+        let transactions = range
+            .transactions
+            .iter()
+            .map(|(lsn, bytes)| (*lsn, SpaceTransactionPayload::decode(bytes).map_err(scope)));
+        self.pin
+            .verify_space_range(&self.db, namespace, effects, transactions, |transaction| {
+                let survivor = transaction.members().iter().find_map(|member| {
+                    let SpaceTransactionOperationPayload::Encode(record) = member.payload() else {
+                        return None;
+                    };
+                    let body = record.body_for(identity, namespace).ok()?;
+                    effects.encode_survives(body.memory_id).then_some(body)
+                });
+                let Some(body) = survivor else {
+                    return Ok(None);
+                };
+                let (keystore, ring) = custody.parts_mut();
+                let keys = GenerationRootKeys::new(identity, keystore, ring)
+                    .and_then(|keys| {
+                        keys.replay_payload_key(binding, body.subject.map(SubjectId::from_bytes))
+                    })
+                    .map_err(scope)?;
+                let keys: Box<dyn SubjectDataKeys> = Box::new(keys);
+                Ok(Some(keys))
+            })
     }
 
     fn verify_committed(
@@ -2181,6 +2240,202 @@ mod tests {
         assert_eq!(row.tombstoned_at_unix_nanos, Some(32));
         drop(db);
         drop(pin);
+    }
+
+    fn edge_transaction(
+        fixture: &Fixture,
+        identity: SpaceIdentity,
+        txn: u8,
+        weight: Option<f32>,
+    ) -> SpaceTransactionPayload {
+        let memory = NodeRef::Memory(fixture.memory());
+        let space = SpaceId::from([DIRTY_TARGET; 16]);
+        let request = RequestId::from([txn; 16]);
+        let member = match weight {
+            Some(weight) => SpaceTransactionOperation::link(
+                LinkPayload {
+                    source: memory,
+                    target: memory,
+                    edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+                    weight,
+                    origin: EdgeOrigin::Explicit,
+                    space_id: space,
+                    namespace_id: fixture.namespace,
+                },
+                request,
+                [txn; 32],
+                u64::from(txn),
+            ),
+            None => SpaceTransactionOperation::unlink(
+                UnlinkPayload {
+                    source: memory,
+                    target: memory,
+                    edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+                    edge_seq: 0,
+                    space_id: space,
+                    namespace_id: fixture.namespace,
+                },
+                request,
+                [txn; 32],
+                u64::from(txn),
+            ),
+        }
+        .unwrap();
+        SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([txn; 16])),
+            u64::from(txn) + 1,
+            vec![member],
+        )
+        .unwrap()
+    }
+
+    /// Commits the ENCODE at LSN 1 and each transaction at the following LSNs,
+    /// the saved state of a repair that was interrupted after its ceiling.
+    fn seed_transactions_after_encode(
+        fixture: &Fixture,
+        encode: &SpaceEncodePayload,
+        transactions: &[&SpaceTransactionPayload],
+    ) -> (MetadataDb, PublishedSpaceRecords) {
+        let (selected, placement, keys) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        pin.commit_space_encode_with_keys(&db, fixture.namespace, placement, Lsn(1), encode, &keys)
+            .unwrap();
+        for (offset, transaction) in transactions.iter().enumerate() {
+            pin.commit_space_transaction_without_keys(
+                &db,
+                fixture.namespace,
+                placement,
+                Lsn(2 + offset as u64),
+                transaction,
+            )
+            .unwrap();
+        }
+        (db, pin)
+    }
+
+    #[tokio::test]
+    async fn pending_repair_link_then_unlink_verifies() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let link = edge_transaction(&fixture, encode.identity(), 0x61, Some(0.7));
+        let unlink = edge_transaction(&fixture, encode.identity(), 0x62, None);
+        fixture.write_wal(vec![
+            preceding_abort(),
+            link.wal_record(),
+            unlink.wal_record(),
+        ]);
+        drop(seed_transactions_after_encode(
+            &fixture,
+            &encode,
+            &[&link, &unlink],
+        ));
+        record_intent(&fixture, Lsn(3));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture, 1).await;
+    }
+
+    #[tokio::test]
+    async fn pending_repair_relink_with_new_weight_verifies() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let first = edge_transaction(&fixture, encode.identity(), 0x63, Some(0.7));
+        let second = edge_transaction(&fixture, encode.identity(), 0x64, Some(0.9));
+        fixture.write_wal(vec![
+            preceding_abort(),
+            first.wal_record(),
+            second.wal_record(),
+        ]);
+        drop(seed_transactions_after_encode(
+            &fixture,
+            &encode,
+            &[&first, &second],
+        ));
+        record_intent(&fixture, Lsn(3));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture, 1).await;
+    }
+
+    #[tokio::test]
+    async fn pending_repair_encode_then_forget_verifies() {
+        let fixture = Fixture::new();
+        let encode = encode_only_transaction(&fixture);
+        let forget = forget_only_transaction(&fixture, encode.identity());
+        fixture.write_wal(vec![
+            preceding_abort(),
+            encode.wal_record(),
+            forget.wal_record(),
+        ]);
+        let (selected, placement, keys) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        pin.commit_space_transaction_with_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(2),
+            &encode,
+            &keys,
+        )
+        .unwrap();
+        pin.commit_space_transaction_without_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(3),
+            &forget,
+        )
+        .unwrap();
+        drop(db);
+        drop(pin);
+        record_intent(&fixture, Lsn(3));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture, 0).await;
+    }
+
+    #[test]
+    fn pending_repair_refuses_edge_state_that_differs_from_folded_effects() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let first = edge_transaction(&fixture, encode.identity(), 0x65, Some(0.7));
+        let second = edge_transaction(&fixture, encode.identity(), 0x66, Some(0.9));
+        fixture.write_wal(vec![
+            preceding_abort(),
+            first.wal_record(),
+            second.wal_record(),
+        ]);
+        let (db, pin) = seed_transactions_after_encode(&fixture, &encode, &[&first, &second]);
+        let write = db.write_txn().unwrap();
+        {
+            let node = NodeRef::Memory(fixture.memory());
+            let kind = EdgeKindRef::Builtin(EdgeKind::Caused);
+            let mut forward = write.open_table(edge::EDGES_TABLE).unwrap();
+            let mut reverse = write.open_table(edge::EDGES_REVERSE_TABLE).unwrap();
+            let stale = edge::client_edge_data(0.7, edge::origin::EXPLICIT, 0x65);
+            edge::link(
+                &mut forward,
+                &mut reverse,
+                node,
+                kind,
+                node,
+                edge::zero_disambiguator(),
+                &stale,
+            )
+            .unwrap();
+        }
+        write.commit().unwrap();
+        drop(db);
+        drop(pin);
+        assert_pending_transaction_refused(
+            &fixture,
+            "saved edge keeps the first LINK's weight",
+            Lsn(3),
+            Lsn(3),
+            PendingFailure::Corruption(
+                "pending repair requires exact committed LINK and UNLINK effects",
+            ),
+        );
     }
 
     const TRANSACTION_RECEIPTS: redb::TableDefinition<&[u8; 16], &[u8]> =

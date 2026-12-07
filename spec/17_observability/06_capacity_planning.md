@@ -187,8 +187,8 @@ and nothing reclaims it without an explicit `forget` first.
 
 A **live** count comes from `GET /v1/diagnostics/debug-snapshot?shard=N`, whose
 in-memory state summary carries the HNSW and storage stats for that shard.
-**Not** from `GET /v1/spaces`, which answers `501` — it needs a `space_id`
-secondary index that does not exist (see §14).
+**Not** from `GET /v1/spaces`, which is not routed (404) on the admin plane
+(see §14).
 
 Both gauges rise monotonically between reclamation passes, which is what makes
 `predict_linear` meaningful on them — it fits a straight line and extrapolates,
@@ -283,11 +283,9 @@ attributed from the logs and the audit trail rather than from metrics. A
 front-door gateway is the natural place to put a rate limit, since it already
 holds the per-tenant identity.
 
-**There is no per-space footprint surface on the admin plane.** Both
-`GET /v1/spaces` and `GET /v1/spaces/{id}` answer `501` with a
-`phase-11/space-index` marker — they need a `space_id` secondary index that
-does not exist, because a space-prefixed key lets you scan *within* a space,
-not enumerate the set of them. Per-space numbers come from the tenant's own
+**There is no per-space footprint surface on the admin plane.** The admin
+plane registers no `/v1/spaces` route: `GET /v1/spaces` and
+`GET /v1/spaces/{id}` answer `404`. Per-space numbers come from the tenant's own
 wire reads (`SPACE_LIST`, `MEMORY_LIST`), from the request logs (every
 dispatched request's span carries `brain.space_id`), and from the audit trail,
 whose rows carry the namespace they are billed to.

@@ -496,6 +496,84 @@ async fn plain_link_and_unlink_commit_in_the_space() {
     server.stop().await;
 }
 
+fn unlink_with(source: u128, target: u128, request_id: [u8; 16]) -> RequestBody {
+    RequestBody::Unlink(UnlinkRequest {
+        source,
+        target,
+        kind: EdgeKindWire::Supports,
+        request_id,
+        txn_id: None,
+        act_as: None,
+    })
+}
+
+fn removed_flag(response: (u16, ResponseBody)) -> bool {
+    match response.1 {
+        ResponseBody::Unlink(r) => r.removed,
+        other => panic!("expected UnlinkResp, got {other:?}"),
+    }
+}
+
+fn already_existed_flag(response: (u16, ResponseBody)) -> bool {
+    match response.1 {
+        ResponseBody::Link(r) => r.already_existed,
+        other => panic!("expected LinkResp, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unlink_noop_retry_does_not_delete_a_later_edge() {
+    let data_dir = TempDir::new().expect("tmp");
+    let (server, mut client) = start_active_space(data_dir.path()).await;
+    let source = encode(&mut client, 1, "noop unlink source").await;
+    let target = encode(&mut client, 3, "noop unlink target").await;
+    let first = request_id();
+
+    assert!(!removed_flag(
+        round_trip(&mut client, 5, unlink_with(source, target, first)).await
+    ));
+    assert!(!already_existed_flag(
+        round_trip(&mut client, 7, link_request(source, target)).await
+    ));
+    assert!(
+        !removed_flag(round_trip(&mut client, 9, unlink_with(source, target, first)).await),
+        "a retry of the no-op replays removed:false"
+    );
+    assert!(
+        already_existed_flag(round_trip(&mut client, 11, link_request(source, target)).await),
+        "the later edge survives the retry"
+    );
+
+    let other_target = encode(&mut client, 13, "noop unlink other target").await;
+    let response = round_trip(&mut client, 15, unlink_with(source, other_target, first)).await;
+    assert_eq!(
+        error_code(response),
+        ErrorCodeWire::IdempotencyConflict as u16
+    );
+
+    let space = server.default_space;
+    drop(client);
+    server.stop().await;
+
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let token = server.mint("test", space, brain_metadata::api_keys::bits::FULL);
+    let mut client = connect(&server, &token).await;
+    assert!(
+        !removed_flag(round_trip(&mut client, 1, unlink_with(source, target, first)).await),
+        "the no-op answer survives a restart"
+    );
+    assert!(
+        already_existed_flag(round_trip(&mut client, 3, link_request(source, target)).await),
+        "the later edge survives the restarted retry"
+    );
+    let response = round_trip(&mut client, 5, unlink_with(source, other_target, first)).await;
+    assert_eq!(
+        error_code(response),
+        ErrorCodeWire::IdempotencyConflict as u16
+    );
+    server.stop().await;
+}
+
 #[cfg(feature = "wal-crash-test-hooks")]
 const CRASH_CHILD_DATA_ENV: &str = "BRAIN_PLAIN_FORGET_CRASH_DATA";
 #[cfg(feature = "wal-crash-test-hooks")]

@@ -7,6 +7,10 @@ admin_addr = "127.0.0.1:9092"
 listen_addr = "127.0.0.1:9090"
 metrics_addr = "127.0.0.1:9091"
 
+# The dev stack's BYOK shim connects from loopback, so a loopback peer may
+# register a provider key here.
+loopback_confidential = true
+
 # TLS terminates the data-plane listener itself. cert and key are PEM paths and
 # both are required: `enabled = true` without them is refused at boot rather than
 # quietly serving plaintext. Off here because every listener is bound to
