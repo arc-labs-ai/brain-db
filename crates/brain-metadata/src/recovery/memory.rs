@@ -82,38 +82,75 @@ use super::{edge_payload_to_data, names_another_tenants_row, transient};
 
 #[cfg(target_os = "linux")]
 impl PublishedSpaceRecords {
-    /// Verify a transaction's durable redb result before pending repair accepts its WAL LSN.
-    pub fn verify_space_transaction(
+    /// Verify the durable redb result of the WAL transactions in a pending
+    /// repair range, in LSN order, against the state saved at the range's
+    /// ceiling. `effects` is the fold of exactly these transactions.
+    ///
+    /// `keys_for` supplies the scoped payload key a transaction's surviving
+    /// ENCODE is read under.
+    pub fn verify_space_range<I, F>(
         &self,
         db: &MetadataDb,
         namespace: NamespaceId,
-        lsn: Lsn,
-        transaction: &SpaceTransactionPayload,
         effects: &SpaceTransactionEffects,
-        keys: Option<&dyn SubjectDataKeys>,
-    ) -> Result<(), MetadataSinkError> {
+        transactions: I,
+        keys_for: F,
+    ) -> Result<(), SpaceRangeRefusal>
+    where
+        I: IntoIterator<Item = (Lsn, Result<SpaceTransactionPayload, MetadataSinkError>)>,
+        F: FnMut(
+            &SpaceTransactionPayload,
+        ) -> Result<Option<Box<dyn SubjectDataKeys>>, MetadataSinkError>,
+    {
         let identity = self.identity();
-        if transaction.identity() != identity
-            || transaction.local_namespace() != namespace
+        let last = effects.last_lsn.unwrap_or(Lsn::ZERO);
+        if effects.identity != identity
+            || effects.namespace != namespace
             || db.path() != self.generation().records_path()
         {
-            return Err(MetadataSinkError::ScopeMismatch(
-                "transaction proof does not match the pinned space generation".into(),
+            return Err(SpaceRangeRefusal::new(
+                last,
+                MetadataSinkError::ScopeMismatch(
+                    "transaction proof does not match the pinned space generation".into(),
+                ),
             ));
         }
-        let read = db.read_txn().map_err(transient)?;
-        verify_space_transaction_state_with_effects(
-            TransactionProof {
-                read: &read,
-                generation: Some(self.generation()),
-                identity,
-                namespace,
-                lsn,
-                keys,
-            },
-            transaction,
+        let read = db
+            .read_txn()
+            .map_err(|error| SpaceRangeRefusal::new(last, transient(error)))?;
+        verify_space_range_state(
+            &read,
+            Some(self.generation()),
             effects,
+            transactions,
+            keys_for,
         )
+    }
+}
+
+/// A pending repair range that its saved state does not satisfy, and the
+/// LSN at which the proof failed.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct SpaceRangeRefusal {
+    lsn: Lsn,
+    source: MetadataSinkError,
+}
+
+#[cfg(target_os = "linux")]
+impl SpaceRangeRefusal {
+    fn new(lsn: Lsn, source: MetadataSinkError) -> Self {
+        Self { lsn, source }
+    }
+
+    #[must_use]
+    pub fn lsn(&self) -> Lsn {
+        self.lsn
+    }
+
+    #[must_use]
+    pub fn into_source(self) -> MetadataSinkError {
+        self.source
     }
 }
 
@@ -130,7 +167,7 @@ struct TransactionProof<'a> {
     keys: Option<&'a dyn SubjectDataKeys>,
 }
 
-/// What later members of the same transaction did to an ENCODE's memory.
+/// What the rest of the repair range did to an ENCODE's memory.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 enum EncodeFate {
@@ -167,28 +204,85 @@ fn verify_space_transaction_state(
     namespace: NamespaceId,
     lsn: Lsn,
     transaction: &SpaceTransactionPayload,
-    keys: Option<&dyn SubjectDataKeys>,
+    keys: Option<Box<dyn SubjectDataKeys>>,
 ) -> Result<(), MetadataSinkError> {
-    let effects = project_space_transaction(transaction, identity, namespace)?;
-    verify_space_transaction_state_with_effects(
-        TransactionProof {
-            read,
-            generation,
-            identity,
-            namespace,
-            lsn,
-            keys,
-        },
-        transaction,
+    let effects = project_space_transaction(lsn, transaction, identity, namespace)?;
+    let mut keys = Some(keys);
+    verify_space_range_state(
+        read,
+        generation,
         &effects,
+        [(
+            lsn,
+            Ok(SpaceTransactionPayload::decode(&transaction.encode_to_bytes()).unwrap()),
+        )],
+        |_| Ok(keys.take().flatten()),
     )
+    .map_err(SpaceRangeRefusal::into_source)
+}
+
+/// Verifies receipts and per-ENCODE rows transaction by transaction, then the
+/// edges, forgets and fingerprints once, against the state at the ceiling.
+#[cfg(target_os = "linux")]
+fn verify_space_range_state<I, F>(
+    read: &redb::ReadTransaction,
+    generation: Option<&PinnedSpaceGeneration>,
+    effects: &SpaceTransactionEffects,
+    transactions: I,
+    mut keys_for: F,
+) -> Result<(), SpaceRangeRefusal>
+where
+    I: IntoIterator<Item = (Lsn, Result<SpaceTransactionPayload, MetadataSinkError>)>,
+    F: FnMut(
+        &SpaceTransactionPayload,
+    ) -> Result<Option<Box<dyn SubjectDataKeys>>, MetadataSinkError>,
+{
+    let identity = effects.identity;
+    let namespace = effects.namespace;
+    let mut fingerprints = FingerprintLedger::default();
+    let mut last = Lsn::ZERO;
+    for (lsn, transaction) in transactions {
+        last = lsn;
+        let refuse = |source| SpaceRangeRefusal::new(lsn, source);
+        let transaction = transaction.map_err(refuse)?;
+        let keys = keys_for(&transaction).map_err(refuse)?;
+        let keys = keys.as_deref();
+        verify_range_transaction(
+            TransactionProof {
+                read,
+                generation,
+                identity,
+                namespace,
+                lsn,
+                keys,
+            },
+            &transaction,
+            effects,
+            &mut fingerprints,
+        )
+        .map_err(refuse)?;
+    }
+    let refuse = |source| SpaceRangeRefusal::new(last, source);
+    fingerprints.verify(read).map_err(refuse)?;
+    verify_transaction_edges(read, &effects.edges).map_err(refuse)?;
+    verify_transaction_forgets(
+        read,
+        namespace,
+        identity,
+        &effects.forgotten,
+        &effects.forget_idempotency,
+        &effects.surviving_encode_payloads,
+    )
+    .map_err(refuse)?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn verify_space_transaction_state_with_effects(
+fn verify_range_transaction(
     proof: TransactionProof<'_>,
     transaction: &SpaceTransactionPayload,
     effects: &SpaceTransactionEffects,
+    fingerprints: &mut FingerprintLedger,
 ) -> Result<(), MetadataSinkError> {
     let TransactionProof {
         read,
@@ -198,6 +292,11 @@ fn verify_space_transaction_state_with_effects(
         lsn,
         keys,
     } = proof;
+    if transaction.identity() != identity || transaction.local_namespace() != namespace {
+        return Err(MetadataSinkError::ScopeMismatch(
+            "transaction proof effects do not match the exact WAL group".into(),
+        ));
+    }
     let expected_receipt = SpaceTxnReceipt::from_transaction(identity, lsn, transaction)
         .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
     let receipt = read_space_txn_receipt_for_repair(read, identity, transaction.transaction_id())
@@ -208,15 +307,6 @@ fn verify_space_transaction_state_with_effects(
         ));
     }
 
-    if effects.identity != identity
-        || effects.namespace != namespace
-        || effects.transaction_id != transaction.transaction_id()
-        || effects.payload_digest != expected_receipt.payload_digest()
-    {
-        return Err(MetadataSinkError::ScopeMismatch(
-            "transaction proof effects do not match the exact WAL group".into(),
-        ));
-    }
     for member in transaction.members() {
         match member.payload() {
             SpaceTransactionOperationPayload::Encode(record) => {
@@ -237,141 +327,146 @@ fn verify_space_transaction_state_with_effects(
         }
     }
 
-    verify_transaction_fingerprints(read, identity, namespace, transaction, effects, keys)?;
-    verify_transaction_edges(read, &effects.edges)?;
-    verify_transaction_forgets(
-        read,
-        namespace,
-        identity,
-        lsn,
-        &effects.forgotten,
-        &effects.forget_idempotency,
-        &effects.surviving_encode_payloads,
-    )?;
-    Ok(())
+    fingerprints.fold(read, identity, namespace, transaction, effects, keys)
 }
 
+/// The net effect of WAL transactions folded in LSN order: the last operation
+/// on an edge, a memory's lifecycle or a FORGET request wins.
 #[cfg(target_os = "linux")]
 pub struct SpaceTransactionEffects {
     identity: brain_storage::SpaceIdentity,
     namespace: NamespaceId,
-    transaction_id: brain_core::TxnId,
-    payload_digest: [u8; 32],
+    last_lsn: Option<Lsn>,
     edges: HashMap<edge::EdgeKey, Option<edge::EdgeData>>,
     forgotten: HashMap<MemoryId, (u64, Option<u64>)>,
-    forget_idempotency: HashMap<[u8; 16], (MemoryId, u64)>,
+    forget_idempotency: HashMap<[u8; 16], (MemoryId, u64, Lsn)>,
     surviving_encode_payloads: HashSet<MemoryId>,
-    surviving_encode_memory: Option<MemoryId>,
 }
 
 #[cfg(target_os = "linux")]
 impl SpaceTransactionEffects {
     #[must_use]
-    pub fn surviving_encode_memory(&self) -> Option<MemoryId> {
-        self.surviving_encode_memory
+    pub fn new(identity: brain_storage::SpaceIdentity, namespace: NamespaceId) -> Self {
+        Self {
+            identity,
+            namespace,
+            last_lsn: None,
+            edges: HashMap::new(),
+            forgotten: HashMap::new(),
+            forget_idempotency: HashMap::new(),
+            surviving_encode_payloads: HashSet::new(),
+        }
+    }
+
+    /// Whether the memory's payload outlives every folded operation.
+    #[must_use]
+    pub fn encode_survives(&self, memory_id: MemoryId) -> bool {
+        self.surviving_encode_payloads.contains(&memory_id)
+    }
+
+    /// Fold one transaction after every transaction already folded.
+    ///
+    /// # Errors
+    /// Refuses a transaction owned by another space generation, and one whose
+    /// LSN does not follow the last folded LSN.
+    pub fn fold(
+        &mut self,
+        lsn: Lsn,
+        transaction: &SpaceTransactionPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let (identity, namespace) = (self.identity, self.namespace);
+        if transaction.identity() != identity || transaction.local_namespace() != namespace {
+            return Err(MetadataSinkError::ScopeMismatch(
+                "space transaction projection has the wrong exact owner".into(),
+            ));
+        }
+        if self.last_lsn.is_some_and(|last| lsn <= last) {
+            return Err(MetadataSinkError::ScopeMismatch(
+                "space transactions must be folded in increasing LSN order".into(),
+            ));
+        }
+        self.last_lsn = Some(lsn);
+        for member in transaction.members() {
+            match member.payload() {
+                SpaceTransactionOperationPayload::Encode(record) => {
+                    let body = record
+                        .body_for(identity, namespace)
+                        .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
+                    self.forgotten.remove(&body.memory_id);
+                    self.surviving_encode_payloads.insert(body.memory_id);
+                    for edge_payload in &body.edges {
+                        let data = edge_payload_to_data(edge_payload, body.created_at_unix_nanos);
+                        for pair in edge::link_key_pairs(
+                            edge_payload.source,
+                            edge_payload.kind,
+                            edge_payload.target,
+                            zero_disambiguator(),
+                        ) {
+                            self.edges.insert(pair.forward(), Some(data.clone()));
+                        }
+                    }
+                }
+                SpaceTransactionOperationPayload::Link(payload) => {
+                    let data = edge::client_edge_data(
+                        payload.weight,
+                        payload.origin as u8,
+                        member.created_at_unix_nanos(),
+                    );
+                    for pair in edge::link_key_pairs(
+                        payload.source,
+                        payload.edge_kind,
+                        payload.target,
+                        zero_disambiguator(),
+                    ) {
+                        self.edges.insert(pair.forward(), Some(data.clone()));
+                    }
+                }
+                SpaceTransactionOperationPayload::Unlink(payload) => {
+                    for pair in edge::link_key_pairs(
+                        payload.source,
+                        payload.edge_kind,
+                        payload.target,
+                        zero_disambiguator(),
+                    ) {
+                        self.edges.insert(pair.forward(), None);
+                    }
+                }
+                SpaceTransactionOperationPayload::Forget(payload) => {
+                    let transition = ForgetTransition {
+                        timestamp_ns: member.created_at_unix_nanos(),
+                        mode: payload.mode,
+                    };
+                    let expected = self
+                        .forgotten
+                        .entry(payload.memory_id)
+                        .or_insert((transition.timestamp_ns, None));
+                    expected.0 = transition.timestamp_ns;
+                    expected.1 = transition.hard_at(expected.1);
+                    if transition.erases_payload() {
+                        self.surviving_encode_payloads.remove(&payload.memory_id);
+                    }
+                    self.forget_idempotency.insert(
+                        <[u8; 16]>::from(payload.request_id),
+                        (payload.memory_id, transition.timestamp_ns, lsn),
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
+/// The effects of one transaction alone.
 #[cfg(target_os = "linux")]
-pub fn project_space_transaction(
+#[cfg(test)]
+fn project_space_transaction(
+    lsn: Lsn,
     transaction: &SpaceTransactionPayload,
     identity: brain_storage::SpaceIdentity,
     namespace: NamespaceId,
 ) -> Result<SpaceTransactionEffects, MetadataSinkError> {
-    if transaction.identity() != identity || transaction.local_namespace() != namespace {
-        return Err(MetadataSinkError::ScopeMismatch(
-            "space transaction projection has the wrong exact owner".into(),
-        ));
-    }
-    let mut effects = SpaceTransactionEffects {
-        identity,
-        namespace,
-        transaction_id: transaction.transaction_id(),
-        payload_digest: *blake3::hash(&transaction.encode_to_bytes()).as_bytes(),
-        edges: HashMap::new(),
-        forgotten: HashMap::new(),
-        forget_idempotency: HashMap::new(),
-        surviving_encode_payloads: HashSet::new(),
-        surviving_encode_memory: None,
-    };
-    for member in transaction.members() {
-        match member.payload() {
-            SpaceTransactionOperationPayload::Encode(record) => {
-                let body = record
-                    .body_for(identity, namespace)
-                    .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
-                effects.forgotten.remove(&body.memory_id);
-                effects.surviving_encode_payloads.insert(body.memory_id);
-                for edge_payload in &body.edges {
-                    let data = edge_payload_to_data(edge_payload, body.created_at_unix_nanos);
-                    for pair in edge::link_key_pairs(
-                        edge_payload.source,
-                        edge_payload.kind,
-                        edge_payload.target,
-                        zero_disambiguator(),
-                    ) {
-                        effects.edges.insert(pair.forward(), Some(data.clone()));
-                    }
-                }
-            }
-            SpaceTransactionOperationPayload::Link(payload) => {
-                let data = edge::client_edge_data(
-                    payload.weight,
-                    payload.origin as u8,
-                    member.created_at_unix_nanos(),
-                );
-                for pair in edge::link_key_pairs(
-                    payload.source,
-                    payload.edge_kind,
-                    payload.target,
-                    zero_disambiguator(),
-                ) {
-                    effects.edges.insert(pair.forward(), Some(data.clone()));
-                }
-            }
-            SpaceTransactionOperationPayload::Unlink(payload) => {
-                for pair in edge::link_key_pairs(
-                    payload.source,
-                    payload.edge_kind,
-                    payload.target,
-                    zero_disambiguator(),
-                ) {
-                    effects.edges.insert(pair.forward(), None);
-                }
-            }
-            SpaceTransactionOperationPayload::Forget(payload) => {
-                let transition = ForgetTransition {
-                    timestamp_ns: member.created_at_unix_nanos(),
-                    mode: payload.mode,
-                };
-                let expected = effects
-                    .forgotten
-                    .entry(payload.memory_id)
-                    .or_insert((transition.timestamp_ns, None));
-                expected.0 = transition.timestamp_ns;
-                expected.1 = transition.hard_at(expected.1);
-                if transition.erases_payload() {
-                    effects.surviving_encode_payloads.remove(&payload.memory_id);
-                }
-                effects.forget_idempotency.insert(
-                    <[u8; 16]>::from(payload.request_id),
-                    (payload.memory_id, transition.timestamp_ns),
-                );
-            }
-        }
-    }
-    for member in transaction.members() {
-        let SpaceTransactionOperationPayload::Encode(record) = member.payload() else {
-            continue;
-        };
-        let body = record
-            .body_for(identity, namespace)
-            .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
-        if effects.surviving_encode_payloads.contains(&body.memory_id) {
-            effects.surviving_encode_memory = Some(body.memory_id);
-            break;
-        }
-    }
+    let mut effects = SpaceTransactionEffects::new(identity, namespace);
+    effects.fold(lsn, transaction)?;
     Ok(effects)
 }
 
@@ -758,146 +853,165 @@ impl FingerprintChange {
     }
 }
 
+/// The fingerprint index entries a repair range leaves behind, built across
+/// its transactions in LSN order.
 #[cfg(target_os = "linux")]
-fn verify_transaction_fingerprints(
-    read: &redb::ReadTransaction,
-    identity: brain_storage::SpaceIdentity,
-    namespace: NamespaceId,
-    transaction: &SpaceTransactionPayload,
-    effects: &SpaceTransactionEffects,
-    keys: Option<&dyn SubjectDataKeys>,
-) -> Result<(), MetadataSinkError> {
-    let rows = read.open_table(MEMORIES_TABLE).map_err(transient)?;
-    let mut memory_keys: HashMap<MemoryId, [u8; 64]> = HashMap::new();
-    let mut expected: HashMap<[u8; 64], Option<FingerprintEntry>> = HashMap::new();
+#[derive(Default)]
+struct FingerprintLedger {
+    memory_keys: HashMap<MemoryId, [u8; 64]>,
+    expected: HashMap<[u8; 64], Option<FingerprintEntry>>,
+}
 
-    for member in transaction.members() {
-        match member.payload() {
-            SpaceTransactionOperationPayload::Encode(record) => {
-                let body = record
-                    .body_for(identity, namespace)
-                    .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
-                let row = rows
-                    .get(body.memory_id.to_be_bytes())
-                    .map_err(transient)?
-                    .map(|row| row.value())
-                    .ok_or_else(|| {
-                        MetadataSinkError::Corruption(
-                            "pending repair fingerprint proof requires the ENCODE row".into(),
-                        )
-                    })?;
-                let preimage = match EncodeFingerprint::select(body) {
-                    EncodeFingerprint::Disabled => {
-                        if row.content_hash.is_some() {
+#[cfg(target_os = "linux")]
+impl FingerprintLedger {
+    fn fold(
+        &mut self,
+        read: &redb::ReadTransaction,
+        identity: brain_storage::SpaceIdentity,
+        namespace: NamespaceId,
+        transaction: &SpaceTransactionPayload,
+        effects: &SpaceTransactionEffects,
+        keys: Option<&dyn SubjectDataKeys>,
+    ) -> Result<(), MetadataSinkError> {
+        let Self {
+            memory_keys,
+            expected,
+        } = self;
+        let rows = read.open_table(MEMORIES_TABLE).map_err(transient)?;
+        for member in transaction.members() {
+            match member.payload() {
+                SpaceTransactionOperationPayload::Encode(record) => {
+                    let body = record
+                        .body_for(identity, namespace)
+                        .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
+                    let row = rows
+                        .get(body.memory_id.to_be_bytes())
+                        .map_err(transient)?
+                        .map(|row| row.value())
+                        .ok_or_else(|| {
+                            MetadataSinkError::Corruption(
+                                "pending repair fingerprint proof requires the ENCODE row".into(),
+                            )
+                        })?;
+                    let preimage = match EncodeFingerprint::select(body) {
+                        EncodeFingerprint::Disabled => {
+                            if row.content_hash.is_some() {
+                                return Err(MetadataSinkError::Corruption(
+                                    "non-deduplicated ENCODE has a fingerprint back-reference"
+                                        .into(),
+                                ));
+                            }
+                            memory_keys.remove(&body.memory_id);
+                            continue;
+                        }
+                        EncodeFingerprint::MissingPreimage => {
                             return Err(MetadataSinkError::Corruption(
-                                "non-deduplicated ENCODE has a fingerprint back-reference".into(),
+                                "deduplicated ENCODE is missing its WAL content hash".into(),
                             ));
                         }
-                        memory_keys.remove(&body.memory_id);
-                        continue;
-                    }
-                    EncodeFingerprint::MissingPreimage => {
-                        return Err(MetadataSinkError::Corruption(
-                            "deduplicated ENCODE is missing its WAL content hash".into(),
-                        ));
-                    }
-                    EncodeFingerprint::Keyed(preimage) => preimage,
-                };
-                let erased = effects
-                    .forgotten
-                    .get(&body.memory_id)
-                    .is_some_and(|(_, hard_at)| hard_at.is_some());
-                let change = if erased {
-                    let digest = row.content_hash.ok_or_else(|| {
+                        EncodeFingerprint::Keyed(preimage) => preimage,
+                    };
+                    let erased = effects
+                        .forgotten
+                        .get(&body.memory_id)
+                        .is_some_and(|(_, hard_at)| hard_at.is_some());
+                    let change = if erased {
+                        let digest = row.content_hash.ok_or_else(|| {
                         MetadataSinkError::Corruption(
                             "hard-erased deduplicated ENCODE is missing its retained fingerprint coordinate".into(),
                         )
                     })?;
-                    FingerprintChange::insert(body, body.created_at_unix_nanos, digest)
-                } else {
-                    let mac = dedup_mac(
-                        read,
-                        keys,
-                        body.namespace_id.raw(),
-                        body.space_id,
-                        body.subject.map(SubjectId::from_bytes),
-                    )
-                    .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?
-                    .ok_or_else(|| {
-                        MetadataSinkError::Corruption(
-                            "pending repair deduplicated ENCODE is missing its scoped MAC key"
-                                .into(),
+                        FingerprintChange::insert(body, body.created_at_unix_nanos, digest)
+                    } else {
+                        let mac = dedup_mac(
+                            read,
+                            keys,
+                            body.namespace_id.raw(),
+                            body.space_id,
+                            body.subject.map(SubjectId::from_bytes),
                         )
-                    })?;
-                    let (digest, change) = FingerprintChange::encode(
-                        body,
-                        body.created_at_unix_nanos,
-                        &preimage,
-                        &mac,
-                    );
-                    if row.content_hash != Some(digest) {
-                        return Err(MetadataSinkError::Corruption(
-                            "pending repair requires the keyed ENCODE fingerprint digest".into(),
-                        ));
-                    }
-                    change
-                };
-                memory_keys.insert(body.memory_id, change.key);
-                expected.insert(change.key, change.value);
-            }
-            SpaceTransactionOperationPayload::Forget(payload) => {
-                let change = if let Some(key) = memory_keys.remove(&payload.memory_id) {
-                    FingerprintChange::remove(key)
-                } else {
-                    let row = rows
-                        .get(payload.memory_id.to_be_bytes())
-                        .map_err(transient)?
-                        .map(|row| row.value());
-                    let Some(row) = row else {
-                        continue;
+                        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?
+                        .ok_or_else(|| {
+                            MetadataSinkError::Corruption(
+                                "pending repair deduplicated ENCODE is missing its scoped MAC key"
+                                    .into(),
+                            )
+                        })?;
+                        let (digest, change) = FingerprintChange::encode(
+                            body,
+                            body.created_at_unix_nanos,
+                            &preimage,
+                            &mac,
+                        );
+                        if row.content_hash != Some(digest) {
+                            return Err(MetadataSinkError::Corruption(
+                                "pending repair requires the keyed ENCODE fingerprint digest"
+                                    .into(),
+                            ));
+                        }
+                        change
                     };
-                    if row.namespace_id != namespace.raw()
-                        || row.space_id_bytes != <[u8; 16]>::from(identity.space())
-                        || row.memory_id_bytes != payload.memory_id.to_be_bytes()
-                    {
-                        return Err(MetadataSinkError::ScopeMismatch(
-                            "pending repair fingerprint FORGET row has the wrong owner".into(),
-                        ));
-                    }
-                    let Some(change) = FingerprintChange::forget(&row) else {
-                        continue;
+                    memory_keys.insert(body.memory_id, change.key);
+                    expected.insert(change.key, change.value);
+                }
+                SpaceTransactionOperationPayload::Forget(payload) => {
+                    let change = if let Some(key) = memory_keys.remove(&payload.memory_id) {
+                        FingerprintChange::remove(key)
+                    } else {
+                        let row = rows
+                            .get(payload.memory_id.to_be_bytes())
+                            .map_err(transient)?
+                            .map(|row| row.value());
+                        let Some(row) = row else {
+                            continue;
+                        };
+                        if row.namespace_id != namespace.raw()
+                            || row.space_id_bytes != <[u8; 16]>::from(identity.space())
+                            || row.memory_id_bytes != payload.memory_id.to_be_bytes()
+                        {
+                            return Err(MetadataSinkError::ScopeMismatch(
+                                "pending repair fingerprint FORGET row has the wrong owner".into(),
+                            ));
+                        }
+                        let Some(change) = FingerprintChange::forget(&row) else {
+                            continue;
+                        };
+                        change
                     };
-                    change
-                };
-                expected.insert(change.key, change.value);
+                    expected.insert(change.key, change.value);
+                }
+                SpaceTransactionOperationPayload::Link(_)
+                | SpaceTransactionOperationPayload::Unlink(_) => {}
             }
-            SpaceTransactionOperationPayload::Link(_)
-            | SpaceTransactionOperationPayload::Unlink(_) => {}
         }
+        Ok(())
     }
 
-    if expected.is_empty() {
-        return Ok(());
-    }
-    let fingerprints = match read.open_table(FINGERPRINTS_TABLE) {
-        Ok(table) => Some(table),
-        Err(redb::TableError::TableDoesNotExist(_)) => None,
-        Err(error) => return Err(transient(error)),
-    };
-    for (key, expected_entry) in expected {
-        let actual = fingerprints
-            .as_ref()
-            .map(|table| table.get(&key).map_err(transient))
-            .transpose()?
-            .flatten()
-            .map(|entry| entry.value());
-        if actual != expected_entry {
-            return Err(MetadataSinkError::Corruption(
-                "pending repair requires the ordered final fingerprint index".into(),
-            ));
+    fn verify(self, read: &redb::ReadTransaction) -> Result<(), MetadataSinkError> {
+        let expected = self.expected;
+        if expected.is_empty() {
+            return Ok(());
         }
+        let fingerprints = match read.open_table(FINGERPRINTS_TABLE) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(error) => return Err(transient(error)),
+        };
+        for (key, expected_entry) in expected {
+            let actual = fingerprints
+                .as_ref()
+                .map(|table| table.get(&key).map_err(transient))
+                .transpose()?
+                .flatten()
+                .map(|entry| entry.value());
+            if actual != expected_entry {
+                return Err(MetadataSinkError::Corruption(
+                    "pending repair requires the ordered final fingerprint index".into(),
+                ));
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -905,9 +1019,8 @@ fn verify_transaction_forgets(
     read: &redb::ReadTransaction,
     namespace: NamespaceId,
     identity: brain_storage::SpaceIdentity,
-    lsn: Lsn,
     expected: &HashMap<MemoryId, (u64, Option<u64>)>,
-    expected_idempotency: &HashMap<[u8; 16], (MemoryId, u64)>,
+    expected_idempotency: &HashMap<[u8; 16], (MemoryId, u64, Lsn)>,
     encoded_in_group: &HashSet<MemoryId>,
 ) -> Result<(), MetadataSinkError> {
     let rows = read.open_table(MEMORIES_TABLE).map_err(transient)?;
@@ -969,7 +1082,7 @@ fn verify_transaction_forgets(
     }
     if !expected_idempotency.is_empty() {
         let entries = read.open_table(IDEMPOTENCY_TABLE).map_err(transient)?;
-        for (request_id, (memory_id, timestamp)) in expected_idempotency {
+        for (request_id, (memory_id, timestamp, lsn)) in expected_idempotency {
             let expected_entry = forget_idempotency_entry(*memory_id, *timestamp, lsn.raw());
             let actual = entries
                 .get(request_id)
@@ -2752,15 +2865,11 @@ mod tests {
         transaction: &SpaceTransactionPayload,
         keys: Option<&dyn SubjectDataKeys>,
     ) -> Result<(), MetadataSinkError> {
-        let effects = project_space_transaction(transaction, identity, namespace)?;
-        verify_transaction_fingerprints(
-            &db.read_txn().unwrap(),
-            identity,
-            namespace,
-            transaction,
-            &effects,
-            keys,
-        )
+        let effects = project_space_transaction(Lsn(1), transaction, identity, namespace)?;
+        let read = db.read_txn().unwrap();
+        let mut ledger = FingerprintLedger::default();
+        ledger.fold(&read, identity, namespace, transaction, &effects, keys)?;
+        ledger.verify(&read)
     }
 
     #[test]
@@ -3363,11 +3472,10 @@ mod tests {
         };
 
         let forgotten_after_encode = transaction(vec![encode, forget()]);
-        assert_eq!(
-            project_space_transaction(&forgotten_after_encode, identity, namespace,)
+        assert!(
+            !project_space_transaction(Lsn(1), &forgotten_after_encode, identity, namespace)
                 .unwrap()
-                .surviving_encode_memory(),
-            None
+                .encode_survives(memory_id)
         );
 
         let later_encode = SpaceTransactionOperation::encode(
@@ -3402,11 +3510,10 @@ mod tests {
         )
         .unwrap();
         let encode_after_forget = transaction(vec![forget(), later_encode]);
-        assert_eq!(
-            project_space_transaction(&encode_after_forget, identity, namespace)
+        assert!(
+            project_space_transaction(Lsn(1), &encode_after_forget, identity, namespace)
                 .unwrap()
-                .surviving_encode_memory(),
-            Some(memory_id)
+                .encode_survives(memory_id)
         );
     }
 
