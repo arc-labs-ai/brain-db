@@ -2470,23 +2470,11 @@ fn overlay_recall_graph_budget_refuses() {
     drop(operation);
     drop(resident);
 
-    let keys = recall_keys(None).unwrap();
-    for slot in 2..=4001 {
-        put_generation_content(
-            &fixture,
-            &published,
-            &keys,
-            recall_id(slot),
-            None,
-            Some("peer"),
-            None,
-        );
-    }
     seed_recall_edges(
         &fixture,
         &published,
         seed,
-        (2..=4001).map(|slot| NodeRef::Memory(recall_id(slot))),
+        (2..=4).map(|slot| NodeRef::Memory(recall_id(slot))),
     );
     let edge_query = RecallFixtureQuery {
         include_edges: true,
@@ -2494,8 +2482,8 @@ fn overlay_recall_graph_budget_refuses() {
         limit: 8,
         ..RecallFixtureQuery::lexical("orchard")
     };
-    let mut edge_inputs = edge_query.inputs();
-    for slot in 4002..=4098 {
+    let mut edge_inputs = edge_query.inputs().with_returned_edges(5);
+    for slot in 300..=302 {
         let id = recall_id(slot);
         let mut row = resident_memory_row(&published, id, 20);
         row.text_size = 4;
@@ -2511,9 +2499,154 @@ fn overlay_recall_graph_budget_refuses() {
     let result =
         edge_query.execute_with_inputs(&operation, &edge_query.plan(identity), edge_inputs);
     assert_records_refusal(result, |error| {
-        assert!(
-            matches!(error, ResidentSpaceRecordsError::SearchBudget { resource: "response edge", limit } if limit == 4096)
+        assert!(matches!(
+            error,
+            ResidentSpaceRecordsError::SearchBudget {
+                resource: "response edge",
+                limit: 5
+            }
+        ));
+    });
+}
+
+#[test]
+fn overlay_recall_refuses_committed_id() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let committed = recall_id(1);
+    put_generation_content(
+        &fixture,
+        &published,
+        &recall_keys(None).unwrap(),
+        committed,
+        None,
+        Some("orchard direct"),
+        None,
+    );
+    let query = RecallFixtureQuery {
+        overlay: true,
+        ..RecallFixtureQuery::lexical("orchard")
+    };
+    let mut inputs = query.inputs();
+    let mut row = resident_memory_row(&published, committed, 20);
+    row.text_size = "orchard again".len() as u32;
+    inputs
+        .overlay_encode(
+            row,
+            "orchard again".into(),
+            recall_unit_vector(),
+            Vec::new(),
+        )
+        .unwrap();
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let result = query.execute_with_inputs(&operation, &query.plan(identity), inputs);
+    assert!(matches!(
+        result,
+        Err(QueryExecutionError::InvalidRecallPlan)
+    ));
+}
+
+#[test]
+fn overlay_recall_pending_link_duplicate_counts_once() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let seed = recall_id(1);
+    let keys = recall_keys(None).unwrap();
+    put_generation_content(
+        &fixture,
+        &published,
+        &keys,
+        seed,
+        None,
+        Some("orchard direct"),
+        None,
+    );
+    let last = GRAPH_FANOUT as u64 + 1;
+    for slot in 2..=last {
+        put_generation_content(
+            &fixture,
+            &published,
+            &keys,
+            recall_id(slot),
+            None,
+            Some("unmatched peer"),
+            None,
         );
+    }
+    seed_recall_edges(
+        &fixture,
+        &published,
+        seed,
+        (2..=last).map(|slot| NodeRef::Memory(recall_id(slot))),
+    );
+    let query = RecallFixtureQuery {
+        include_graph: true,
+        overlay: true,
+        limit: 8,
+        ..RecallFixtureQuery::lexical("orchard")
+    };
+    let mut inputs = query.inputs();
+    inputs
+        .overlay_link(seed, EdgeKind::References, recall_id(2), 0.5)
+        .unwrap();
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let metrics = query
+        .execute_with_inputs(&operation, &query.plan(identity), inputs)
+        .unwrap()
+        .into_parts()
+        .1
+        .unwrap();
+    assert_eq!(metrics.graph_only().len(), GRAPH_FANOUT);
+}
+
+#[test]
+fn overlay_recall_graph_edge_entry_limit_refuses() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let seed = recall_id(1);
+    put_generation_content(
+        &fixture,
+        &published,
+        &recall_keys(None).unwrap(),
+        seed,
+        None,
+        Some("orchard direct"),
+        None,
+    );
+    let query = RecallFixtureQuery {
+        include_graph: true,
+        overlay: true,
+        limit: 8,
+        ..RecallFixtureQuery::lexical("orchard")
+    };
+    let mut inputs = query.inputs().with_graph_edge_entries(2);
+    for slot in 2..=4 {
+        let id = recall_id(slot);
+        let mut row = resident_memory_row(&published, id, 20);
+        row.text_size = 4;
+        inputs
+            .overlay_encode(row, "peer".into(), recall_unit_vector(), Vec::new())
+            .unwrap();
+        inputs
+            .overlay_link(seed, EdgeKind::References, id, 0.5)
+            .unwrap();
+    }
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let result = query.execute_with_inputs(&operation, &query.plan(identity), inputs);
+    assert_records_refusal(result, |error| {
+        assert!(matches!(
+            error,
+            ResidentSpaceRecordsError::SearchBudget {
+                resource: "graph edge entry",
+                limit: 2
+            }
+        ));
     });
 }
 

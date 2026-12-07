@@ -1717,17 +1717,15 @@ impl SpaceOperations {
         let namespace = self.authenticated_namespace(&owner, caller)?;
         let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
         let identity = ready.resident.identity();
-        if pinned.is_some_and(|pinned| pinned.identity() != identity) {
-            return Err(OpError::TxnNotFound);
-        }
-        let owned_operation = if pinned.is_none() {
-            Some(ready.resident.try_acquire(identity).map_err(unavailable)?)
-        } else {
-            None
+        let owned;
+        let operation = match pinned {
+            Some(pinned) if pinned.identity() == identity => pinned,
+            Some(_) => return Err(OpError::TxnNotFound),
+            None => {
+                owned = ready.resident.try_acquire(identity).map_err(unavailable)?;
+                &owned
+            }
         };
-        let operation = pinned
-            .or(owned_operation.as_ref())
-            .expect("reader selected");
         let (keystore, ring) = ready.custody.parts_mut();
         let keys = GenerationRootKeys::new(identity, keystore, ring).map_err(unavailable)?;
         read(operation, &keys, ready.binding)

@@ -37,20 +37,44 @@ pub struct ExactRecallInputs<'a> {
     vector: Option<QueryVector<'a>>,
     threshold: f32,
     overlay: Option<RecallTxnOverlay>,
+    limits: RecallLimits,
+}
+
+/// Limits resolved once per recall; a caller may only lower them.
+#[derive(Clone, Copy)]
+struct RecallLimits {
+    graph_edge_entries: usize,
+    returned_edges: u64,
+}
+
+impl Default for RecallLimits {
+    fn default() -> Self {
+        Self {
+            graph_edge_entries: GRAPH_EDGE_ENTRIES,
+            returned_edges: RETURNED_EDGES,
+        }
+    }
+}
+
+struct PendingEncode {
+    row: MemoryMetadata,
+    text: String,
+    vector: [f32; VECTOR_DIM],
+    terms: HashSet<String>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingEdge {
+    from: MemoryId,
+    kind: EdgeKind,
+    to: MemoryId,
+    weight: f32,
 }
 
 #[derive(Default)]
 struct RecallTxnOverlay {
-    encodes: HashMap<
-        MemoryId,
-        (
-            MemoryMetadata,
-            String,
-            [f32; VECTOR_DIM],
-            Vec<(EdgeKind, MemoryId, f32)>,
-        ),
-    >,
-    links: Vec<(MemoryId, EdgeKind, MemoryId, f32)>,
+    encodes: HashMap<MemoryId, PendingEncode>,
+    edges_by_endpoint: HashMap<MemoryId, Vec<PendingEdge>>,
     unlinks: HashSet<(MemoryId, EdgeKind, MemoryId)>,
     tombstones: HashSet<MemoryId>,
     entries: usize,
@@ -67,7 +91,22 @@ impl<'a> ExactRecallInputs<'a> {
             vector,
             threshold,
             overlay: None,
+            limits: RecallLimits::default(),
         }
+    }
+
+    /// Lowers the number of edge entries one graph walk may visit; it cannot exceed the plan ceiling.
+    #[must_use]
+    pub fn with_graph_edge_entries(mut self, limit: usize) -> Self {
+        self.limits.graph_edge_entries = limit.min(GRAPH_EDGE_ENTRIES);
+        self
+    }
+
+    /// Lowers the number of edges one recall may return; it cannot exceed the plan ceiling.
+    #[must_use]
+    pub fn with_returned_edges(mut self, limit: u64) -> Self {
+        self.limits.returned_edges = limit.min(RETURNED_EDGES);
+        self
     }
 
     /// Marks the input as belonging to a transaction, even while its buffer holds no entries.
@@ -102,9 +141,25 @@ impl<'a> ExactRecallInputs<'a> {
     ) -> RecallResult<()> {
         let id = metadata.memory_id();
         self.reserve_overlay_entries(1 + edges.len())?;
-        self.overlay_mut()
-            .encodes
-            .insert(id, (metadata, text, vector, edges));
+        let overlay = self.overlay_mut();
+        for (kind, to, weight) in edges {
+            overlay.index_edge(PendingEdge {
+                from: id,
+                kind,
+                to,
+                weight,
+            });
+        }
+        let terms = lexical_terms(&text).into_iter().collect();
+        overlay.encodes.insert(
+            id,
+            PendingEncode {
+                row: metadata,
+                text,
+                vector,
+                terms,
+            },
+        );
         Ok(())
     }
 
@@ -116,9 +171,12 @@ impl<'a> ExactRecallInputs<'a> {
         weight: f32,
     ) -> RecallResult<()> {
         self.reserve_overlay_entries(1)?;
-        self.overlay_mut()
-            .links
-            .push((source, kind, target, weight));
+        self.overlay_mut().index_edge(PendingEdge {
+            from: source,
+            kind,
+            to: target,
+            weight,
+        });
         Ok(())
     }
 
@@ -146,24 +204,22 @@ impl RecallTxnOverlay {
             || (kind.is_symmetric() && self.unlinks.contains(&(to, kind, from)))
     }
 
-    fn visit_pending_edges<E>(
-        &self,
-        id: MemoryId,
-        mut visit: impl FnMut(MemoryId, EdgeKind, MemoryId, f32) -> Result<(), E>,
-    ) -> Result<(), E> {
-        for (from, (_, _, _, inline)) in &self.encodes {
-            for (kind, to, weight) in inline {
-                if *from == id || *to == id {
-                    visit(*from, *kind, *to, *weight)?;
-                }
-            }
+    fn index_edge(&mut self, edge: PendingEdge) {
+        self.edges_by_endpoint
+            .entry(edge.from)
+            .or_default()
+            .push(edge);
+        if edge.to != edge.from {
+            self.edges_by_endpoint
+                .entry(edge.to)
+                .or_default()
+                .push(edge);
         }
-        for (from, kind, to, weight) in &self.links {
-            if *from == id || *to == id {
-                visit(*from, *kind, *to, *weight)?;
-            }
-        }
-        Ok(())
+    }
+
+    /// Pending links and inline encode edges that have `id` at either end.
+    fn edges_at(&self, id: MemoryId) -> &[PendingEdge] {
+        self.edges_by_endpoint.get(&id).map_or(&[], Vec::as_slice)
     }
 
     fn is_tombstoned(&self, id: MemoryId) -> bool {
@@ -180,7 +236,7 @@ impl RecallTxnOverlay {
     fn pending(&self, id: MemoryId) -> Option<(&MemoryMetadata, &str)> {
         self.encodes
             .get(&id)
-            .map(|(row, text, _, _)| (row, text.as_str()))
+            .map(|pending| (&pending.row, pending.text.as_str()))
     }
 
     fn lexical_candidates(
@@ -195,7 +251,9 @@ impl RecallTxnOverlay {
         if terms.is_empty() {
             return Ok(());
         }
-        for (id, (row, text, _, _)) in &self.encodes {
+        let mut present: HashSet<RankedItemId> = out.iter().map(|item| item.id).collect();
+        for (id, pending) in &self.encodes {
+            let row = &pending.row;
             context.check()?;
             if let Some(work) = work.as_deref_mut() {
                 work.rows_visited += 1;
@@ -221,20 +279,15 @@ impl RecallTxnOverlay {
             if !accepted {
                 continue;
             }
-            let encoded_terms: HashSet<_> = lexical_terms(text).into_iter().collect();
             let overlap = terms
                 .iter()
-                .filter(|term| encoded_terms.contains(*term))
+                .filter(|term| pending.terms.contains(*term))
                 .count();
             if let Some(work) = work.as_deref_mut() {
                 work.rows_scored += 1;
             }
             if overlap > 0 {
-                if !out
-                    .iter()
-                    .any(|candidate| candidate.id == RankedItemId::Memory(*id))
-                    && out.len() as u64 >= ceiling
-                {
+                if present.insert(RankedItemId::Memory(*id)) && out.len() as u64 >= ceiling {
                     return Err(ResidentSpaceRecordsError::SearchBudget {
                         resource: "lexical candidate",
                         limit: ceiling,
@@ -257,11 +310,10 @@ impl RecallTxnOverlay {
         ceiling: u64,
         out: &mut Vec<RankedItem>,
         mut work: Option<&mut LaneWork>,
-    ) -> RecallResult<u64> {
-        let mut rows = 0;
-        for (id, (row, _, vector, _)) in &self.encodes {
+    ) -> RecallResult<()> {
+        for (id, pending) in &self.encodes {
+            let (row, vector) = (&pending.row, &pending.vector);
             context.check()?;
-            rows += 1;
             if let Some(work) = work.as_deref_mut() {
                 work.rows_visited += 1;
             }
@@ -287,7 +339,23 @@ impl RecallTxnOverlay {
                 out.push(ranked(*id, score.min(1.0)));
             }
         }
-        Ok(rows)
+        Ok(())
+    }
+
+    /// A pending encode must carry an identifier the generation has never held.
+    fn refuse_committed_ids(
+        &self,
+        context: &ExecutionContext<'_>,
+        resident: &ResidentSpaceUse,
+        table: &MemoryTable,
+    ) -> RecallResult<()> {
+        for id in self.encodes.keys() {
+            context.check()?;
+            if resident.read_memory_row_from(table, *id)?.is_some() {
+                return Err(QueryExecutionError::InvalidRecallPlan);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -834,8 +902,8 @@ impl ResidentSpaceUse {
             let mut next = Vec::new();
             for seed in frontier {
                 let mut fanout = 0usize;
-                let mut visit_committed =
-                    |incoming: bool, kind: EdgeKind, peer: MemoryId| -> RecallResult<()> {
+                let mut visit =
+                    |from: MemoryId, kind: EdgeKind, to: MemoryId| -> RecallResult<()> {
                         entries += 1;
                         if entries > edge_limit {
                             return Err(ResidentSpaceRecordsError::SearchBudget {
@@ -853,13 +921,10 @@ impl ResidentSpaceUse {
                             .into());
                         }
                         context.check()?;
-                        let edge_from = if incoming { peer } else { seed };
-                        let edge_to = if incoming { seed } else { peer };
-                        if overlay
-                            .is_some_and(|overlay| overlay.unlink_matches(edge_from, kind, edge_to))
-                        {
+                        if overlay.is_some_and(|overlay| overlay.unlink_matches(from, kind, to)) {
                             return Ok(());
                         }
+                        let peer = if from == seed { to } else { from };
                         if overlay.is_some_and(|overlay| overlay.is_tombstoned(peer)) {
                             return Ok(());
                         }
@@ -878,60 +943,31 @@ impl ResidentSpaceUse {
                         }
                         Ok(())
                     };
+                let pending = overlay.map_or(&[][..], |overlay| overlay.edges_at(seed));
+                let mut committed_seen = HashSet::new();
                 visit_memory_incident_edges(
                     txn,
                     seed,
                     |error| QueryExecutionError::from(ResidentSpaceRecordsError::from(error)),
                     || context.check().map_err(QueryExecutionError::from),
-                    |incoming, kind, peer, _| visit_committed(incoming, kind, peer),
+                    |incoming, kind, peer, _| {
+                        let (from, to) = if incoming { (peer, seed) } else { (seed, peer) };
+                        if !pending.is_empty() {
+                            committed_seen.insert((from, kind, to));
+                        }
+                        visit(from, kind, to)
+                    },
                 )?;
-                if let Some(overlay) = overlay {
-                    overlay.visit_pending_edges::<QueryExecutionError>(
-                        seed,
-                        |from, kind, to, _| {
-                            if !overlay_edges_seen.insert((from, kind, to)) {
-                                return Ok(());
-                            }
-                            entries += 1;
-                            if entries > edge_limit {
-                                return Err(ResidentSpaceRecordsError::SearchBudget {
-                                    resource: "graph edge entry",
-                                    limit: edge_limit as u64,
-                                }
-                                .into());
-                            }
-                            fanout += 1;
-                            if fanout > GRAPH_FANOUT {
-                                return Err(ResidentSpaceRecordsError::SearchBudget {
-                                    resource: "graph fanout",
-                                    limit: GRAPH_FANOUT as u64,
-                                }
-                                .into());
-                            }
-                            context.check()?;
-                            if overlay.unlink_matches(from, kind, to) {
-                                return Ok(());
-                            }
-                            let peer = if from == seed { to } else { from };
-                            if overlay.is_tombstoned(peer) {
-                                return Ok(());
-                            }
-                            let row = match overlay.pending(peer) {
-                                Some((row, _)) => row.clone(),
-                                None => self.read_edge_peer(table, peer)?,
-                            };
-                            if row.is_active()
-                                && !row.is_tombstoned()
-                                && accepts(&row)
-                                && !direct_ids.contains(&peer)
-                                && !reached.contains_key(&peer)
-                            {
-                                reached.insert(peer, depth);
-                                next.push(peer);
-                            }
-                            Ok(())
-                        },
-                    )?;
+                for edge in pending {
+                    let key = (edge.from, edge.kind, edge.to);
+                    if committed_seen.contains(&key)
+                        || (edge.kind.is_symmetric()
+                            && committed_seen.contains(&(edge.to, edge.kind, edge.from)))
+                        || !overlay_edges_seen.insert(key)
+                    {
+                        continue;
+                    }
+                    visit(edge.from, edge.kind, edge.to)?;
                 }
             }
             next.sort_unstable();
@@ -992,6 +1028,9 @@ impl ResidentSpaceUse {
                     let table = txn
                         .open_table(MEMORIES_TABLE)
                         .map_err(ResidentSpaceRecordsError::from)?;
+                    if let Some(overlay) = inputs.overlay.as_ref() {
+                        overlay.refuse_committed_ids(&context, self, &table)?;
+                    }
                     if let Some(lane) = &pipeline.semantic {
                         let rows = table.len().map_err(ResidentSpaceRecordsError::from)?;
                         if rows > lane.row_cap {
@@ -1125,8 +1164,12 @@ impl ResidentSpaceUse {
                             &table,
                             &ranks,
                             &accepts,
-                            graph_budget.fanout() as usize,
+                            inputs.limits.graph_edge_entries,
                             inputs.overlay.as_ref(),
+                        )?;
+                        enforce_ceiling(
+                            (ranks.len() + graph_items.len()) as u64,
+                            pipeline.fusion.candidates(),
                         )?;
                         let last_direct_score = ranks.last().map_or(0.0, |item| item.fused_score);
                         // Graph-only raw scores are inverse hop distance; fused scores stay behind direct hits.
@@ -1210,6 +1253,7 @@ impl ResidentSpaceUse {
                         &table,
                         &pipeline,
                         inputs.overlay.as_ref(),
+                        inputs.limits,
                         ranks,
                         &mut keys,
                         &mut last_key,
@@ -1371,6 +1415,7 @@ impl ResidentSpaceUse {
         table: &MemoryTable,
         pipeline: &RecallPipeline<'_>,
         overlay: Option<&RecallTxnOverlay>,
+        limits: RecallLimits,
         ranks: Vec<FusedItem>,
         keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
         last_key: &mut Option<(Option<SubjectId>, K)>,
@@ -1382,7 +1427,8 @@ impl ResidentSpaceUse {
         enforce_ceiling(count, budget.rows().min(budget.candidates()))?;
         let mut hits = Vec::with_capacity(ranks.len());
         let mut text_allowance = budget.bytes();
-        let mut edge_allowance = budget.fanout();
+        let edge_limit = budget.fanout().min(limits.returned_edges);
+        let mut edge_allowance = edge_limit;
         const EDGE_ENTRY_LIMIT: u64 = 16_384;
         let mut edge_entries_left = EDGE_ENTRY_LIMIT;
         let mut hydrated_bytes = 0;
@@ -1445,7 +1491,7 @@ impl ResidentSpaceUse {
                 edge_allowance = edge_allowance.checked_sub(edges.total).ok_or(
                     ResidentSpaceRecordsError::SearchBudget {
                         resource: "response edge",
-                        limit: budget.fanout(),
+                        limit: edge_limit,
                     },
                 )?;
                 for (offset, (_, peer, _)) in edges.rows.iter().enumerate() {
@@ -1455,51 +1501,52 @@ impl ResidentSpaceUse {
                     self.read_edge_peer(table, *peer)?;
                 }
                 if let Some(overlay) = overlay {
-                    let mut overlay_edge_keys = HashSet::new();
-                    overlay.visit_pending_edges::<QueryExecutionError>(
-                        id,
-                        |from, kind, peer, weight| {
-                            if from != id
-                                || !overlay_edge_keys.insert((from, kind, peer))
-                                || overlay.unlink_matches(from, kind, peer)
-                                || overlay.is_tombstoned(peer)
-                            {
-                                return Ok(());
-                            }
-                            if edges.rows.iter().any(|(existing_kind, existing_peer, _)| {
-                                *existing_kind == kind && *existing_peer == peer
-                            }) {
-                                return Ok(());
-                            }
-                            let peer_is_live = if let Some((row, _)) = overlay.pending(peer) {
-                                row.is_active() && !row.is_tombstoned()
-                            } else {
-                                let row = self.read_edge_peer(table, peer)?;
-                                row.is_active() && !row.is_tombstoned()
-                            };
-                            if !peer_is_live {
-                                return Ok(());
-                            }
-                            edge_allowance = edge_allowance.checked_sub(1).ok_or(
-                                ResidentSpaceRecordsError::SearchBudget {
-                                    resource: "response edge",
-                                    limit: budget.fanout(),
-                                },
-                            )?;
-                            edges.total += 1;
-                            edges.rows.push((
-                                kind,
-                                peer,
-                                brain_metadata::tables::edge::EdgeData::new(
-                                    weight,
-                                    brain_metadata::tables::edge::origin::EXPLICIT,
-                                    brain_metadata::tables::edge::derived_by::CLIENT,
-                                    0,
-                                ),
-                            ));
-                            Ok(())
-                        },
-                    )?;
+                    let pending = overlay.edges_at(id);
+                    let mut seen: HashSet<(EdgeKind, MemoryId)> = if pending.is_empty() {
+                        HashSet::new()
+                    } else {
+                        edges
+                            .rows
+                            .iter()
+                            .map(|(kind, peer, _)| (*kind, *peer))
+                            .collect()
+                    };
+                    for edge in pending {
+                        let (kind, peer) = (edge.kind, edge.to);
+                        if edge.from != id
+                            || overlay.unlink_matches(id, kind, peer)
+                            || overlay.is_tombstoned(peer)
+                            || !seen.insert((kind, peer))
+                        {
+                            continue;
+                        }
+                        let peer_is_live = if let Some((row, _)) = overlay.pending(peer) {
+                            row.is_active() && !row.is_tombstoned()
+                        } else {
+                            let row = self.read_edge_peer(table, peer)?;
+                            row.is_active() && !row.is_tombstoned()
+                        };
+                        if !peer_is_live {
+                            continue;
+                        }
+                        edge_allowance = edge_allowance.checked_sub(1).ok_or(
+                            ResidentSpaceRecordsError::SearchBudget {
+                                resource: "response edge",
+                                limit: edge_limit,
+                            },
+                        )?;
+                        edges.total += 1;
+                        edges.rows.push((
+                            kind,
+                            peer,
+                            brain_metadata::tables::edge::EdgeData::new(
+                                edge.weight,
+                                brain_metadata::tables::edge::origin::EXPLICIT,
+                                brain_metadata::tables::edge::derived_by::CLIENT,
+                                0,
+                            ),
+                        ));
+                    }
                 }
                 context.check()?;
                 Some(edges)
@@ -1511,12 +1558,7 @@ impl ResidentSpaceUse {
         if let (Some(metrics), Some(start)) = (metrics, started) {
             metrics.hydration = Some(OperatorMetrics::new(
                 budget,
-                OperatorBudget::new(
-                    count,
-                    count,
-                    hydrated_bytes,
-                    budget.fanout() - edge_allowance,
-                ),
+                OperatorBudget::new(count, count, hydrated_bytes, edge_limit - edge_allowance),
                 start.elapsed(),
             )?);
         }
@@ -1724,9 +1766,9 @@ mod tests {
             .unwrap();
         inputs.overlay_tombstone(target).unwrap();
         let overlay = inputs.overlay.expect("overlay attached");
-        assert!(overlay
-            .links
-            .contains(&(source, brain_core::EdgeKind::References, target, 1.0)));
+        assert_eq!(overlay.edges_at(source).len(), 1);
+        assert_eq!(overlay.edges_at(target).len(), 1);
+        assert!(overlay.encodes[&source].terms.contains("cue"));
         assert!(overlay
             .unlinks
             .contains(&(source, brain_core::EdgeKind::References, target)));

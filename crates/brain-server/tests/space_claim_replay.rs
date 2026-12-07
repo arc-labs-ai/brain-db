@@ -540,3 +540,54 @@ async fn claim_replay_refuses_corrupt_record() {
         "the refused record wrote no row"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claim_replay_never_applies_byte_corrupt_record() {
+    const MARKER: &[u8] = b"space-native-claim\0";
+
+    let written = write_one_claim([0xB4u8; 16]).await;
+
+    // A later acknowledged record keeps the corrupt claim away from the WAL tail,
+    // where a bad checksum is a torn write rather than corruption.
+    let server = restart(written.data_dir.path()).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    handshake_as(
+        &mut client,
+        &server.mint("test", written.space, brain_metadata::api_keys::bits::FULL),
+    )
+    .await;
+    encode(&mut client, 7, "a later memory after the claim").await;
+    drop(client);
+    server.stop().await;
+
+    let (identity, records) = rewind_generation(&written);
+    let namespace = brain_core::MemoryId::from_raw(written.memory).namespace();
+    let wal_dir = written.data_dir.path().join("0").join("wal");
+
+    // Flip one byte inside the claim record's payload, as stored on disk.
+    let mut flipped = 0;
+    for entry in std::fs::read_dir(&wal_dir).expect("list WAL segments") {
+        let path = entry.expect("read WAL entry").path();
+        let mut bytes = std::fs::read(&path).expect("read WAL segment");
+        let Some(at) = bytes.windows(MARKER.len()).position(|w| w == MARKER) else {
+            continue;
+        };
+        bytes[at + MARKER.len() + 2] ^= 0xFF;
+        std::fs::write(&path, bytes).expect("write corrupted WAL segment");
+        flipped += 1;
+    }
+    assert_eq!(flipped, 1, "exactly one segment holds the claim record");
+
+    restart(written.data_dir.path()).await.stop().await;
+
+    assert!(
+        claim_rows(&records).is_empty(),
+        "a record failing its frame checksum is never applied"
+    );
+    assert!(
+        receipt_of(&records, identity, namespace, written.request_id).is_none(),
+        "no receipt is committed for the corrupt record"
+    );
+}

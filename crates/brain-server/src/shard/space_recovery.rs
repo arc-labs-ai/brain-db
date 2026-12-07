@@ -1863,6 +1863,125 @@ mod tests {
         assert_eq!(pending_intent(&fixture), None);
     }
 
+    const CLAIM_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([0x31; 16]));
+    const CLAIM_DIGEST: [u8; 32] = [0x32; 32];
+    const CLAIM_LSN: Lsn = Lsn(2);
+
+    fn claim_payload(
+        fixture: &Fixture,
+        identity: SpaceIdentity,
+        statement_id: brain_core::StatementId,
+        digest: [u8; 32],
+    ) -> SpaceClaimPayload {
+        let claim = brain_storage::wal::payload::SpaceClaim::new(
+            statement_id,
+            brain_core::StatementKind::Fact,
+            [0x33; 16],
+            "facts:likes".into(),
+            brain_core::StatementObject::Value(brain_core::StatementValue::Text("tea".into())),
+            0.8,
+            0,
+            0,
+            2,
+            None,
+            None,
+            None,
+            vec![fixture.memory()],
+        )
+        .unwrap();
+        SpaceClaimPayload::new(identity, CLAIM_REQUEST, digest, 12, claim).unwrap()
+    }
+
+    fn commit_claim(db: &MetadataDb, fixture: &Fixture, payload: &SpaceClaimPayload, lsn: Lsn) {
+        let claim = SpaceClaim::from_wal(payload.identity(), fixture.namespace, payload).unwrap();
+        commit_space_claim(db.write_txn().unwrap(), &claim, lsn).unwrap();
+    }
+
+    fn committed_claim_state(
+        fixture: &Fixture,
+        identity: SpaceIdentity,
+    ) -> (Vec<[u8; 16]>, Option<brain_metadata::SpaceClaimReceipt>) {
+        let (pin, _, _) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+        let txn = db.read_txn().unwrap();
+        let rows = txn
+            .open_table(STATEMENTS_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|row| row.unwrap().0.value())
+            .collect();
+        let receipt =
+            read_space_claim_receipt(&txn, identity, fixture.namespace, CLAIM_REQUEST).unwrap();
+        (rows, receipt)
+    }
+
+    #[tokio::test]
+    async fn claim_replay_verifies_pending_repair() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+        let identity = encode.identity();
+        let statement = brain_core::StatementId::new();
+        let claim = claim_payload(&fixture, identity, statement, CLAIM_DIGEST);
+        let (db, pin) = seed_fixture_target(&fixture, &encode);
+        commit_claim(&db, &fixture, &claim, CLAIM_LSN);
+        drop((db, pin));
+        fixture.write_wal(vec![encode.wal_record(), claim.wal_record()]);
+        let before = committed_claim_state(&fixture, identity);
+        assert_eq!(before.0, vec![statement.to_bytes()]);
+        record_intent(&fixture, CLAIM_LSN);
+        kill_with_open_records(&fixture, None);
+
+        assert_pending_transaction_resolved(&fixture, 1).await;
+
+        assert_eq!(
+            committed_claim_state(&fixture, identity),
+            before,
+            "verification applies nothing again"
+        );
+    }
+
+    #[test]
+    fn claim_replay_refuses_pending_repair_receipt_mismatches() {
+        let digest = [0x34; 32];
+        let cases: [(&str, bool, [u8; 32], Lsn); 3] = [
+            ("request digest differs", false, digest, CLAIM_LSN),
+            ("statement id differs", true, CLAIM_DIGEST, CLAIM_LSN),
+            ("receipt lsn differs", false, CLAIM_DIGEST, Lsn(1)),
+        ];
+        for (case, other_statement, committed_digest, committed_lsn) in cases {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let identity = encode.identity();
+            let statement = brain_core::StatementId::new();
+            let wal_claim = claim_payload(&fixture, identity, statement, CLAIM_DIGEST);
+            let committed_statement = if other_statement {
+                brain_core::StatementId::new()
+            } else {
+                statement
+            };
+            let committed =
+                claim_payload(&fixture, identity, committed_statement, committed_digest);
+            let (db, pin) = seed_fixture_target(&fixture, &encode);
+            commit_claim(&db, &fixture, &committed, committed_lsn);
+            drop((db, pin));
+            fixture.write_wal(vec![encode.wal_record(), wal_claim.wal_record()]);
+            let expected = format!(
+                "pending repair requires exact committed claim evidence in generation {} at lsn {}",
+                identity.generation(),
+                CLAIM_LSN.raw()
+            );
+            assert_pending_transaction_refused(
+                &fixture,
+                case,
+                CLAIM_LSN,
+                CLAIM_LSN,
+                PendingFailure::ScopeMismatch(&expected),
+            );
+        }
+    }
+
     #[tokio::test]
     async fn pending_repair_transaction_accepts_exact_mixed_effects() {
         let fixture = Fixture::new();
