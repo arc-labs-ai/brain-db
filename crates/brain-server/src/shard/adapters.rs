@@ -716,14 +716,13 @@ fn publish_snapshot_bundle(
     staging.publish(final_dir).map_err(|e| {
         SnapshotSourceError::Failed(format!("publish snapshot {}: {e}", final_dir.display()))
     })?;
-    if let Err(error) = sync_root(snapshots_root) {
-        tracing::warn!(
-            snapshot_id = snap_id.0,
-            %error,
-            "published snapshot root sync failed"
-        );
-    }
-    Ok(())
+    sync_root(snapshots_root).map_err(|e| {
+        SnapshotSourceError::Failed(format!(
+            "sync snapshots root {} after publishing snapshot {}: {e}",
+            snapshots_root.display(),
+            snap_id.0
+        ))
+    })
 }
 
 fn now_unix_nanos() -> u64 {
@@ -1721,7 +1720,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_publish_succeeds_when_root_sync_fails_after_rename() {
+    fn snapshot_publish_fails_when_root_sync_fails_after_rename() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let snap_id = SnapshotId(1);
@@ -1739,13 +1738,20 @@ mod tests {
         let manifest = SnapshotManifest::new(1, snap_id.0, hex_lower(&[0; 16]), 1, files, false);
         let manifest_path = final_dir.join(MANIFEST_FILE);
 
-        publish_snapshot_bundle(staging, &manifest, &final_dir, root, snap_id, |path| {
+        let err = publish_snapshot_bundle(staging, &manifest, &final_dir, root, snap_id, |path| {
             assert_eq!(path, root);
             assert!(manifest_path.is_file());
             Err(std::io::Error::other("injected"))
         })
-        .expect("published snapshot remains selectable");
+        .expect_err("unsynced snapshot root is not a confirmed publish");
 
+        match err {
+            SnapshotSourceError::Failed(msg) => {
+                assert!(msg.contains(&root.display().to_string()), "{msg}");
+                assert!(msg.contains("injected"), "{msg}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
         assert!(manifest_path.is_file());
         assert!(std::fs::read_dir(root).unwrap().all(|entry| {
             let name = entry.unwrap().file_name();

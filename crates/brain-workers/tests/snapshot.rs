@@ -288,6 +288,63 @@ fn failed_source_propagates_as_worker_error() {
     });
 }
 
+/// Holds more snapshots than retention allows, fails every take, and records
+/// every delete it is asked to perform.
+struct FailingTakeSource {
+    snapshots: Vec<SnapshotDesc>,
+    deleted: Arc<Mutex<Vec<SnapshotId>>>,
+}
+
+impl SnapshotSource for FailingTakeSource {
+    fn take_snapshot(&self) -> TakeFuture<'_> {
+        Box::pin(async {
+            Err(SnapshotSourceError::Failed(
+                "sync snapshots root: injected".into(),
+            ))
+        })
+    }
+    fn list_snapshots(&self) -> ListFuture<'_> {
+        let snaps = self.snapshots.clone();
+        Box::pin(async move { Ok(snaps) })
+    }
+    fn delete_snapshot(&self, id: SnapshotId) -> DeleteFuture<'_> {
+        self.deleted.lock().push(id);
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+#[test]
+fn failed_take_never_deletes_older_snapshots() {
+    glommio_run(|| async {
+        let (ops, _td) = make_ops_context();
+        let now = now_unix_nanos();
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let source = Rc::new(FailingTakeSource {
+            snapshots: (1..=9u64)
+                .map(|i| snap(i, now.saturating_sub(i * DAY_NS)))
+                .collect(),
+            deleted: deleted.clone(),
+        });
+        let mut cfg = WorkerConfig::defaults_for(WorkerKind::Snapshot);
+        cfg.enabled = true;
+        let worker = SnapshotWorker::new(source as Rc<dyn SnapshotSource>)
+            .with_config(cfg)
+            .with_retention(RetentionPolicy {
+                max_count: 2,
+                max_age: Duration::from_secs(24 * 3600),
+            });
+        let r = run_one(&worker, ops).await;
+        assert!(
+            matches!(r, Err(brain_workers::WorkerError::Ops(_))),
+            "failed take must surface, got {r:?}"
+        );
+        assert!(
+            deleted.lock().is_empty(),
+            "older snapshots must be kept after a failed take"
+        );
+    });
+}
+
 // ===========================================================================
 // Cycle (3).
 // ===========================================================================
