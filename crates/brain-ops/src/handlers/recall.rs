@@ -234,6 +234,10 @@ fn refuse_unsupported_resident_recall(req: &mut RecallRequest) -> Result<(), OpE
             "recall requires exactly one space".into(),
         ));
     }
+    req.session_filter = req
+        .session_filter
+        .take()
+        .filter(|sessions| !sessions.is_empty());
     normalize_recall_request(req)?;
     if req.txn_id.is_some() {
         return Err(OpError::InvalidRequest(

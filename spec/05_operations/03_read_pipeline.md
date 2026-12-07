@@ -556,7 +556,13 @@ The response is an empty list, not an error.
 
 ### 7. Filter semantics
 
-Filters are AND-combined:
+For exact-space passage RECALL and QUERY_EXPLAIN, an explicit empty
+`session_filter` is normalized to an omitted filter before cue validation.
+Both forms span all sessions in the effective space. A blank cue still
+requires another supported selector. Nonempty session lists restrict
+matches to the listed sessions and are subject to the existing entry cap.
+
+After request normalization, filters are AND-combined:
 
 ```
 result matches filter ⇔

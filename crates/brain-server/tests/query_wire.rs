@@ -114,9 +114,16 @@ async fn round_trip(
     stream_id: u32,
     req: RequestBody,
 ) -> (u16, ResponseBody) {
-    let opcode = req.opcode().as_u16();
-    let payload = req.encode();
-    send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
+    round_trip_frame(
+        client,
+        Frame::new(req.opcode().as_u16(), FLAG_EOS, stream_id, req.encode()),
+    )
+    .await
+}
+
+async fn round_trip_frame(client: &mut TcpStream, request: Frame) -> (u16, ResponseBody) {
+    let stream_id = request.header.stream_id_u32();
+    send_frame(client, request).await;
     let resp = read_one_frame(client).await;
     assert_eq!(resp.header.stream_id_u32(), stream_id);
     assert_eq!(resp.header.flags_u8() & FLAG_EOS, FLAG_EOS);
@@ -373,6 +380,151 @@ async fn query_explain_refuses_unsupported_recall_shape() {
         round_trip(&mut client, 7, explain(query, None)).await,
         ErrorCodeWire::InvalidArgument,
     );
+
+    drop(client);
+    server.stop().await;
+}
+
+async fn session_filter_round_trip(
+    client: &mut TcpStream,
+    stream_id: u32,
+    request: RequestBody,
+    sessions: Option<&[u64]>,
+) -> (u16, ResponseBody) {
+    let opcode = request.opcode();
+    let frame = Frame::new(opcode.as_u16(), FLAG_EOS, stream_id, request.encode());
+    let decoded = RequestBody::decode(opcode, &frame.payload).expect("decode outgoing request");
+    let encoded_sessions = match decoded {
+        RequestBody::QueryExplain(request) => request.query.session_filter,
+        RequestBody::Recall(request) => request.session_filter,
+        other => panic!("unexpected request: {other:?}"),
+    };
+    assert_eq!(encoded_sessions.as_deref(), sessions, "outgoing {opcode:?}");
+    round_trip_frame(client, frame).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn query_explain_and_recall_agree_on_session_filters() {
+    let data = tempfile::tempdir().expect("test data directory");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let mut seeded = Vec::new();
+    let mut stream_ids = (3..).step_by(2);
+    for (session_id, text) in [
+        (73, "Orchard apples ripen in autumn"),
+        (74, "Orchard apples grow on trees"),
+    ] {
+        let (opcode, body) = round_trip(
+            &mut client,
+            stream_ids.next().unwrap(),
+            RequestBody::Encode(EncodeRequest {
+                text: text.into(),
+                session_id,
+                request_id: sample_request_id(),
+                txn_id: None,
+                occurred_at_unix_nanos: None,
+                act_as: None,
+                wait: WaitMode::Ack,
+                allow_duplicates: false,
+            }),
+        )
+        .await;
+        assert_eq!(opcode, Opcode::EncodeResp.as_u16(), "{body:?}");
+        let ResponseBody::Encode(row) = body else {
+            panic!("expected ENCODE response, got {body:?}");
+        };
+        assert_eq!(row.session_id, session_id);
+        seeded.push(row.memory_id);
+    }
+
+    let mut outcomes = Vec::new();
+    for (cue, sessions) in [
+        ("orchard apples", None),
+        ("orchard apples", Some(&[][..])),
+        ("orchard apples", Some(&[73][..])),
+        (" ", None),
+        (" ", Some(&[][..])),
+    ] {
+        let mut query = text_only_query(cue);
+        query.session_filter = sessions.map(<[u64]>::to_vec);
+        let recall = RequestBody::Recall(RecallRequest {
+            cue_text: cue.into(),
+            subject_name: String::new(),
+            max_results: query.limit,
+            confidence_threshold: 0.0,
+            session_filter: query.session_filter.clone(),
+            age_bound_unix_nanos: None,
+            as_of_record_time_unix_nanos: None,
+            kind_filter: None,
+            salience_floor: 0.0,
+            include_edges: false,
+            include_graph: false,
+            include_text: true,
+            request_id: Some(sample_request_id()),
+            txn_id: None,
+            trace: false,
+            act_as: None,
+            scope: Default::default(),
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
+        });
+        let explained = session_filter_round_trip(
+            &mut client,
+            stream_ids.next().unwrap(),
+            explain(query, None),
+            sessions,
+        )
+        .await;
+        let recalled =
+            session_filter_round_trip(&mut client, stream_ids.next().unwrap(), recall, sessions)
+                .await;
+
+        if cue.trim().is_empty() {
+            let errors = [explained, recalled].map(|response| {
+                let error = expect_error(response, ErrorCodeWire::InvalidArgument);
+                assert_eq!(error.code, 0x0040);
+                assert_eq!(
+                    error.details.and_then(|details| details.field).as_deref(),
+                    Some("cue_text")
+                );
+                error.message
+            });
+            assert_eq!(errors[0], errors[1]);
+            continue;
+        }
+
+        let (opcode, body) = explained;
+        assert_eq!(opcode, Opcode::QueryExplainResp.as_u16(), "{body:?}");
+        let ResponseBody::QueryExplain(plan) = body else {
+            panic!("expected plan text, got {body:?}");
+        };
+        let (opcode, body) = recalled;
+        assert_eq!(opcode, Opcode::RecallResp.as_u16(), "{body:?}");
+        let ResponseBody::Recall(rows) = body else {
+            panic!("expected RECALL response, got {body:?}");
+        };
+        assert!(rows.is_final);
+        outcomes.push((
+            plan.plan_text,
+            rows.memories
+                .iter()
+                .map(|row| row.memory_id)
+                .collect::<Vec<_>>(),
+        ));
+    }
+
+    let [omitted, empty, filtered] = outcomes.as_slice() else {
+        panic!("expected three successful selector cases");
+    };
+    assert_eq!(
+        omitted, empty,
+        "explicit empty sessions must match omitted sessions"
+    );
+    assert!(!omitted.0.contains("Filter predicate=filtered"));
+    assert_eq!(omitted.1.len(), seeded.len());
+    assert!(seeded.iter().all(|id| omitted.1.contains(id)));
+    assert!(filtered.0.contains("Filter predicate=filtered"));
+    assert_eq!(filtered.1, seeded[..1]);
 
     drop(client);
     server.stop().await;

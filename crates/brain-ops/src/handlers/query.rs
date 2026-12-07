@@ -106,7 +106,7 @@ pub fn handle_query_explain(
         subject_name: String::new(),
         max_results: query.limit,
         confidence_threshold: 0.0,
-        session_filter: query.session_filter.filter(|sessions| !sessions.is_empty()),
+        session_filter: query.session_filter,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
         kind_filter: None,
