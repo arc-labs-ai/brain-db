@@ -895,12 +895,15 @@ impl SpaceOperations {
         now_unix_nanos: u64,
     ) -> Result<SpaceCreateResponse, OpError> {
         let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let namespace = self.authenticated_namespace(&owner, &caller)?;
+        owner_serves(&owner)?;
         if caller.namespace != namespace_name || caller.space_id != space {
             return Err(OpError::Unauthorized(
                 "SPACE_CREATE effective scope changed after validation".into(),
             ));
         }
+        // SPACE_CREATE is the one operation that brings the caller's namespace
+        // into existence; every other operation refuses an unknown namespace.
+        let namespace = self.stores.admit_namespace(&caller.namespace)?;
         let sources = self
             .custody
             .as_ref()
@@ -2035,13 +2038,7 @@ impl SpaceOperations {
         owner: &SpaceOwner,
         caller: &RequestCaller,
     ) -> Result<NamespaceId, OpError> {
-        match &owner.state {
-            ResidentState::Pending(_)
-            | ResidentState::PendingTransaction(_)
-            | ResidentState::PendingClaim(_) => return Err(owner_busy()),
-            ResidentState::Faulted(_) | ResidentState::RepairFaulted => return Err(owner_faulted()),
-            ResidentState::Empty | ResidentState::Ready(_) => {}
-        }
+        owner_serves(owner)?;
         self.resolve_authenticated_namespace(caller)
     }
 
@@ -2827,6 +2824,17 @@ fn space_not_created() -> OpError {
     OpError::NotFound {
         what: "space",
         detail: "this space was never created; create it with SPACE_CREATE first".into(),
+    }
+}
+
+/// An owner that is mid-operation or faulted serves no new request.
+fn owner_serves(owner: &SpaceOwner) -> Result<(), OpError> {
+    match &owner.state {
+        ResidentState::Pending(_)
+        | ResidentState::PendingTransaction(_)
+        | ResidentState::PendingClaim(_) => Err(owner_busy()),
+        ResidentState::Faulted(_) | ResidentState::RepairFaulted => Err(owner_faulted()),
+        ResidentState::Empty | ResidentState::Ready(_) => Ok(()),
     }
 }
 

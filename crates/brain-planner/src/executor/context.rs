@@ -249,7 +249,79 @@ pub enum NamespaceStoresError {
     Catalog(#[source] brain_storage::NamespaceCatalogError),
 }
 
+/// Why a namespace could not be admitted on this shard.
+#[derive(Debug, thiserror::Error)]
+pub enum NamespaceAdmissionError {
+    /// An authenticated scope names no namespace.
+    #[error("an authenticated scope must name a namespace")]
+    Unnamed,
+    /// The name resolves to the reserved system namespace, which holds no
+    /// tenant data.
+    #[error("the reserved system namespace holds no tenant data")]
+    Reserved,
+    #[error("namespace registry transaction: {0}")]
+    Transaction(#[source] redb::Error),
+    #[error("namespace registry: {0}")]
+    Registry(#[source] brain_metadata::namespace::NamespaceOpError),
+    #[error("namespace address: {0}")]
+    Address(#[source] brain_storage::NamespaceCatalogError),
+}
+
 impl NamespaceStores {
+    /// Bring the namespace called `name` into existence on this shard, or
+    /// return it when it already exists.
+    ///
+    /// Admission is complete only when the name is interned in the shared
+    /// registry, the shard catalog records its address under that name, and
+    /// its directories exist. Every step is idempotent, so a retry after any
+    /// partial failure completes the admission. The reserved system namespace
+    /// is refused.
+    ///
+    /// # Errors
+    /// [`NamespaceAdmissionError`] when the name is empty or reserved, or when
+    /// the registry, catalog or directories cannot be written.
+    pub fn admit_namespace(
+        &self,
+        name: &str,
+    ) -> Result<brain_core::NamespaceId, NamespaceAdmissionError> {
+        use brain_metadata::namespace::{namespace_intern_or_get, namespace_lookup_by_name};
+
+        if name.is_empty() {
+            return Err(NamespaceAdmissionError::Unnamed);
+        }
+        let interned = {
+            let rtxn = self
+                .shared
+                .read_txn()
+                .map_err(|error| NamespaceAdmissionError::Transaction(error.into()))?;
+            namespace_lookup_by_name(&rtxn, name).map_err(NamespaceAdmissionError::Registry)?
+        };
+        let namespace = match interned {
+            Some(namespace) => namespace,
+            None => {
+                let wtxn = self
+                    .shared
+                    .write_txn()
+                    .map_err(|error| NamespaceAdmissionError::Transaction(error.into()))?;
+                let namespace = namespace_intern_or_get(&wtxn, name, 0)
+                    .map_err(NamespaceAdmissionError::Registry)?;
+                wtxn.commit()
+                    .map_err(|error| NamespaceAdmissionError::Transaction(error.into()))?;
+                namespace
+            }
+        };
+        if namespace.is_system() {
+            return Err(NamespaceAdmissionError::Reserved);
+        }
+        let paths = self
+            .catalog
+            .admit(namespace, name)
+            .map_err(NamespaceAdmissionError::Address)?;
+        brain_storage::ensure_namespace_dirs_at(&paths)
+            .map_err(|error| NamespaceAdmissionError::Address(error.into()))?;
+        Ok(namespace)
+    }
+
     /// `shared` keeps the namespace registry and anything else a boot must read
     /// before it knows which namespaces exist; `shard_root` is the shard
     /// directory whose per-namespace layout `brain_storage` defines.
