@@ -140,7 +140,7 @@ RAM usage exceeds capacity.
 
 ### Operator mistake (data deletion)
 
-The deletion verbs are `SPACE_DELETE` and `SESSION_DELETE` on the data plane, and `DELETE /v1/spaces/<id>` on the admin plane. `SPACE_DELETE` is always **hard** — a GDPR-erasure deviation from the 7-day grace window — so there is nothing to undo.
+The deletion verbs are `SPACE_DELETE` and `SESSION_DELETE`, both on the data plane; the admin plane has no space-deletion route. `SPACE_DELETE` is always **hard** — a GDPR-erasure deviation from the 7-day grace window — so there is nothing to undo.
 
 The sharp edge is that `SpaceDeleteRequest` carries **no space name**: only `request_id` and `act_as` (`crates/brain-protocol/src/ops/space.rs:85-90`). The target is always the connection's *effective* space, resolved from the API key or from `act_as.space_id`. A caller who believes they are naming some other space is deleting their own, and the response reports `existed: true` because their own space does have a registry row. See [`../20_tenancy/00_purpose.md`](../20_tenancy/00_purpose.md) §4.
 

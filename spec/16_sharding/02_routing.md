@@ -380,18 +380,19 @@ entity or statement (`crates/brain-protocol/src/shared/enums.rs:537-584`).
 
 ## 29. The "delete space" operation
 
-`DELETE /v1/spaces/{id}` removes a space and all its data:
+The wire op `SPACE_DELETE` (0x0072) removes a space and all its data. The
+request names no space: it targets the caller's own space, resolved from the API
+key or `act_as`, so it is routed like any other data-plane op to the shard that
+space's hash names. That shard's handler (`handle_space_delete`) commits a hard
+erase through the shard's writer, WAL before ack, and answers
+`{space, existed, memories_forgotten}`. The admin plane has no space route.
 
-- Tombstones all the space's memories.
-- Removes the space's metadata.
-- Removes session records.
-- Schedules edge cleanup.
-
-This is irreversible. Brain logs the operation for audit.
+This is irreversible. `existed` is false when the space had no registry row to remove, and `SPACE_CREATE`
+refuses to re-create the deleted name.
 
 ## 30. There is no "transfer space" operation
 
-Nothing moves a space between shards: no admin route, no wire verb, no worker.
+Nothing moves a space between shards: no wire verb, no admin route, no worker.
 A space's shard is a function of its id, and its memories' ids encode that
 shard, so a transfer would be an id rewrite across the whole typed graph rather
 than a file copy — see
