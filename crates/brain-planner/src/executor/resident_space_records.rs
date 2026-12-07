@@ -9,6 +9,7 @@ pub use exact_recall::{
 
 #[path = "resident_space_postings.rs"]
 mod postings;
+pub use postings::ProcessLexicalAnalyzer;
 
 #[cfg(test)]
 #[path = "resident_space_records_tests.rs"]
@@ -35,10 +36,11 @@ use brain_metadata::{
     tables::slot_version::{version_for_next_occupant, SlotVersionError},
     tables::space::SpaceMetadata,
     ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, ContentHitRequest,
-    GenerationKeyError, MemoryPayloadError, MetadataDb, MetadataDbError, PublishedSpaceRecords,
-    RowScope, SpaceClaim, SpaceClaimError, SpaceClaimReceipt, SpaceEncodeReceipt,
-    SpaceEncodeReceiptError, SpacePlacement, SpaceRecordsError, SpaceRegistrationError,
-    SpaceTxnReceipt, SpaceTxnReceiptError, SubjectDataKeys, SubjectId, TextReader,
+    GenerationKeyError, LexicalIndexing, LexicalPostingsError, MemoryPayloadError, MetadataDb,
+    MetadataDbError, PublishedSpaceRecords, RowScope, SpaceClaim, SpaceClaimError,
+    SpaceClaimReceipt, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpacePlacement,
+    SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError,
+    SubjectDataKeys, SubjectId, TextReader,
 };
 use brain_storage::frames::SegmentHandles;
 use brain_storage::layout::SpacePaths;
@@ -127,6 +129,8 @@ pub enum ResidentSpaceRecordsError {
     ZeroMemoryEdgeLimit,
     #[error("space search index: {0}")]
     SearchIndex(String),
+    #[error("lexical postings: {0}")]
+    LexicalPostings(#[from] LexicalPostingsError),
 }
 
 impl From<RegistryError> for ResidentSpaceRecordsError {
@@ -199,12 +203,12 @@ impl FrameHandles {
     ) -> (Result<T, E>, FrameReadWork) {
         let mut handles = self.0.lock();
         let opens_before = handles.opens();
-        let mut scan = handles.scan();
-        let mut reader = GenerationFrameReader::new(&mut scan, rtxn, scope, cache_budget_bytes);
-        let result = read(&mut reader);
-        let (decodes, hits) = (reader.decodes(), reader.hits());
-        drop(reader);
-        drop(scan);
+        let (result, decodes, hits) = {
+            let mut scan = handles.scan();
+            let mut reader = GenerationFrameReader::new(&mut scan, rtxn, scope, cache_budget_bytes);
+            let result = read(&mut reader);
+            (result, reader.decodes(), reader.hits())
+        };
         let work = FrameReadWork {
             segment_opens: handles.opens() - opens_before,
             frame_decodes: decodes,
@@ -727,13 +731,16 @@ impl ResidentSpaceUse {
         payload: &SpaceEncodePayload,
         keys: &dyn SubjectDataKeys,
     ) -> Result<SpaceEncodeReceipt, ResidentSpaceRecordsError> {
-        Ok(self.records.pin.commit_space_encode_with_keys(
+        let analyzer = postings::ProcessLexicalAnalyzer;
+        let lexical = LexicalIndexing::new(&analyzer, keys);
+        Ok(self.records.pin.commit_space_encode_indexed(
             &self.records.db,
             self.records.namespace,
             active,
             lsn,
             payload,
             keys,
+            Some(&lexical),
         )?)
     }
 
@@ -747,14 +754,19 @@ impl ResidentSpaceUse {
         keys: Option<&dyn SubjectDataKeys>,
     ) -> Result<Vec<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
         let receipts = match keys {
-            Some(keys) => self.records.pin.commit_space_transaction_with_keys(
-                &self.records.db,
-                self.records.namespace,
-                active,
-                lsn,
-                transaction,
-                keys,
-            )?,
+            Some(keys) => {
+                let analyzer = postings::ProcessLexicalAnalyzer;
+                let lexical = LexicalIndexing::new(&analyzer, keys);
+                self.records.pin.commit_space_transaction_indexed(
+                    &self.records.db,
+                    self.records.namespace,
+                    active,
+                    lsn,
+                    transaction,
+                    keys,
+                    Some(&lexical),
+                )?
+            }
             None => self.records.pin.commit_space_transaction_without_keys(
                 &self.records.db,
                 self.records.namespace,

@@ -36,12 +36,13 @@ use brain_ops::test_support::{keyed_ops_context_for_tests, run_in_glommio};
 use brain_ops::txn::TxnAuthority;
 use brain_ops::{OpError, TxnId, TxnStore};
 use brain_planner::executor::{
-    ExactRecallInputs, ExactRecallOutput, ExecutionContext, FailedSpaceOpenCleanup, QueryDeadline,
-    QueryExecutionError, QueryInterrupted, ResidentMemoryLifecycle, ResidentSpaceAdmission,
-    ResidentSpaceClose, ResidentSpaceDirectory, ResidentSpaceDirectoryError, ResidentSpaceRecords,
-    ResidentSpaceRecordsError, ResidentSpaceUse, SpaceStoreAdmission, SpaceStoreAdmissionClass,
-    SpaceStoreBudget, SpaceStoreBudgetError, SpaceStoreCapacity, SpaceStoreCharge,
-    SpaceStoreOpenAttempt, SpaceStoreResource, SpaceUsePermitError,
+    ExactRecallInputs, ExactRecallOutput, ExecutionContext, FailedSpaceOpenCleanup,
+    ProcessLexicalAnalyzer, QueryDeadline, QueryExecutionError, QueryInterrupted,
+    ResidentMemoryLifecycle, ResidentSpaceAdmission, ResidentSpaceClose, ResidentSpaceDirectory,
+    ResidentSpaceDirectoryError, ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse,
+    SpaceStoreAdmission, SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError,
+    SpaceStoreCapacity, SpaceStoreCharge, SpaceStoreOpenAttempt, SpaceStoreResource,
+    SpaceUsePermitError,
 };
 use brain_planner::query::{
     AccessStrategy, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, ExactRecallPlan, Filter,
@@ -985,6 +986,7 @@ fn put_generation_content(
         let keying = MemoryKeying::of_row(scope, &row).unwrap();
         put_text_keyed(&txn, Some(keys), &keying, id, text.as_bytes()).unwrap();
     }
+    file_fixture_postings(&txn, published, keys, id, text.unwrap_or(""));
     if let Some(vector) = vector {
         append_memory_frame_at(
             &txn,
@@ -1248,6 +1250,16 @@ fn seed_claim_memories(fixture: &Fixture, published: &Published, slots: &[u64]) 
         })
         .collect();
     populate_resident_memories(fixture, published, &rows);
+    let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    file_fixture_postings(
+        &txn,
+        published,
+        &recall_keys(None).unwrap(),
+        recall_id(0),
+        "",
+    );
+    txn.commit().unwrap();
 }
 
 fn forget_claim_memory(fixture: &Fixture, published: &Published, slot: u64) {
@@ -1784,9 +1796,32 @@ fn seed_recall_document_rows<'a>(
                 let keying = MemoryKeying::of_row(scope, &row).unwrap();
                 put_text_keyed(&txn, Some(&keys), &keying, id, text.as_bytes()).unwrap();
             }
+            let keys = postings_fixture_keys(subject).unwrap();
+            file_fixture_postings(&txn, published, &keys, id, text);
         }
     }
     txn.commit().unwrap();
+}
+
+/// Files `text` under `id` as a committed write would: the generation's term
+/// key and stamp are minted on the first call, sealed under the space ring of
+/// `keys`, which RECALL must then be given for the space.
+fn file_fixture_postings(
+    txn: &redb::WriteTransaction,
+    published: &Published,
+    keys: &dyn SubjectDataKeys,
+    id: MemoryId,
+    text: &str,
+) {
+    brain_metadata::LexicalIndexing::new(&ProcessLexicalAnalyzer, keys)
+        .file(
+            txn,
+            LOCAL_NAMESPACE,
+            published.paths.identity().space(),
+            id,
+            text,
+        )
+        .unwrap();
 }
 
 fn postings_fixture_keys(
@@ -3160,7 +3195,7 @@ fn exact_recall_refuses_budget_overflows() {
         &recall_keys(None).unwrap(),
         anchor,
         None,
-        None,
+        Some("orchard"),
         Some(vector),
     );
     let mut oversized = resident_memory_row(&published, anchor, 20);
@@ -3173,8 +3208,11 @@ fn exact_recall_refuses_budget_overflows() {
             &operation,
             identity,
             RecallFixtureQuery::lexical("orchard"),
-            |_| panic!("document size must be checked before the key lookup"),
-            |error| assert_recall_budget(error, "text byte", u64::from(TEXT_CAP)),
+            |owner| {
+                assert_eq!(owner, None, "document size must precede payload keys");
+                recall_keys(owner)
+            },
+            |error| assert_recall_budget(error, "response text byte", u64::from(TEXT_CAP)),
         );
         let plan = semantic.plan(identity);
         for trace in [false, true] {
@@ -3295,22 +3333,6 @@ fn assert_recall_budget(error: ResidentSpaceRecordsError, resource: &str, limit:
     );
 }
 
-fn assert_postings_unpublished(published: &Published) {
-    let index =
-        redb::Database::open(published.paths.derived().join("recall-postings.redb")).unwrap();
-    let read = index.begin_read().unwrap();
-    let coverage = TableDefinition::<(), [u8; 32]>::new("coverage");
-    assert!(matches!(
-        read.open_table(coverage),
-        Err(redb::TableError::TableDoesNotExist(_))
-    ));
-    let postings = redb::MultimapTableDefinition::<[u8; 32], [u8; 16]>::new("memory_terms");
-    assert!(matches!(
-        read.open_multimap_table(postings),
-        Err(redb::TableError::TableDoesNotExist(_))
-    ));
-}
-
 fn postings_fixture_terms(count: usize) -> String {
     let text = (0..count)
         .map(|term| format!("orchard{term}"))
@@ -3353,106 +3375,262 @@ fn assert_postings_read(
     assert_eq!(lexical.rows_visited(), rows);
 }
 
-#[test]
-fn exact_recall_postings_rebuild_is_bounded() {
-    const MIB: usize = 1024 * 1024;
-    let fixture = Fixture::new();
-    let insert_text = postings_fixture_terms(4096);
-    let mut byte_text = String::from("orchard0");
-    byte_text.extend(std::iter::repeat_n(' ', 4 * MIB - byte_text.len()));
-    let query = RecallFixtureQuery::lexical("orchard0");
+type PostingsDump = (Vec<([u8; 32], [u8; 16])>, Vec<([u8; 16], [u8; 32])>);
 
-    for (number, rows, text, resource, ceiling, expected_keys) in [
-        (2, 131_073, "", "postings source row", 131_072, 0),
-        (4, 262_144, "", "postings source row", 131_072, 0),
-        (
-            6,
-            17,
-            byte_text.as_str(),
-            "postings rebuild text byte",
-            64 * MIB as u64,
-            16,
-        ),
-        (
-            8,
-            18,
-            byte_text.as_str(),
-            "postings rebuild text byte",
-            64 * MIB as u64,
-            16,
-        ),
-        (
-            10,
-            257,
-            insert_text.as_str(),
-            "postings rebuild insert",
-            1_048_576,
-            257,
-        ),
-        (
-            12,
-            513,
-            insert_text.as_str(),
-            "postings rebuild insert",
-            1_048_576,
-            257,
-        ),
-    ] {
-        let published = fixture.publish(number);
-        let seeded_rows = if resource == "postings rebuild insert" {
-            256
-        } else {
-            rows
-        };
-        seed_recall_document_rows(
-            &fixture,
-            &published,
-            (1..=seeded_rows)
-                .map(|slot| (slot, text))
-                .chain((seeded_rows + 1..=rows).map(|slot| (slot, "orchard0"))),
-            postings_fixture_subject,
-        );
+/// Every (digest, memory) pair of the postings table and every (memory,
+/// digest) pair of the forward table, read from a closed generation.
+fn postings_dump(fixture: &Fixture, published: &Published) -> PostingsDump {
+    use brain_metadata::tables::lexical_postings::{LEXICAL_FORWARD_TABLE, LEXICAL_POSTINGS_TABLE};
+    use redb::ReadableMultimapTable;
+
+    let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let txn = db.read_txn().unwrap();
+    let mut postings = Vec::new();
+    for entry in txn
+        .open_multimap_table(LEXICAL_POSTINGS_TABLE)
+        .unwrap()
+        .iter()
+        .unwrap()
+    {
+        let (digest, ids) = entry.unwrap();
+        for id in ids {
+            postings.push((digest.value(), id.unwrap().value()));
+        }
+    }
+    let mut forward = Vec::new();
+    for entry in txn
+        .open_multimap_table(LEXICAL_FORWARD_TABLE)
+        .unwrap()
+        .iter()
+        .unwrap()
+    {
+        let (id, digests) = entry.unwrap();
+        for digest in digests {
+            forward.push((id.value(), digest.unwrap().value()));
+        }
+    }
+    (postings, forward)
+}
+
+fn recall_ids_and_rows(
+    operation: &ResidentSpaceUse,
+    query: RecallFixtureQuery<'_>,
+) -> (Vec<MemoryId>, u64) {
+    let (hits, metrics) = query
+        .execute(
+            operation,
+            &query.plan(operation.identity()),
+            |_| true,
+            recall_keys,
+        )
+        .unwrap()
+        .into_parts();
+    let ids = hits
+        .into_iter()
+        .map(|hit| hit.into_parts().0.memory_id())
+        .collect();
+    (ids, metrics.unwrap().lexical().unwrap().rows_visited())
+}
+
+#[test]
+fn exact_recall_postings_write_then_recall_visits_no_source_rows() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let query = RecallFixtureQuery::lexical("orchard");
+    seed_recall_documents(&fixture, &published, 1..=64, "orchard");
+    seed_recall_documents(&fixture, &published, 65..=200, "ocean");
+
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let (ids, rows) = recall_ids_and_rows(&operation, query);
+    assert_eq!(ids, (1..=4).map(recall_id).collect::<Vec<_>>());
+    assert_eq!(rows, 0);
+    drop(operation);
+    assert!(resident.begin_close().try_close().is_ok());
+
+    let keys = recall_keys(None).unwrap();
+    put_generation_content(
+        &fixture,
+        &published,
+        &keys,
+        recall_id(201),
+        None,
+        Some("ocean orchard"),
+        None,
+    );
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let query = RecallFixtureQuery {
+        limit: 100,
+        ..query
+    };
+    let (ids, rows) = recall_ids_and_rows(&operation, query);
+    assert_eq!(ids.len(), 65);
+    assert!(ids.contains(&recall_id(201)));
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn exact_recall_postings_forget_removes_entries() {
+    use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+
+    let fixture = Fixture::new();
+    let query = RecallFixtureQuery::lexical("orchard");
+    for (number, mode) in [(2, ForgetMode::Soft), (4, ForgetMode::Hard)] {
+        let published = fixture.publish_fresh(number);
         let identity = published.paths.identity();
+        seed_recall_documents(&fixture, &published, 1..=3, "orchard pear");
+        let forgotten = recall_id(2);
         let resident = fixture.open(&published);
         let operation = resident.try_acquire(identity).unwrap();
-        let calls = Cell::new(0);
-        let result = query.execute_with_deadline(
-            &operation,
-            &query.plan(identity),
-            postings_work_deadline(),
-            |_| true,
-            |owner| {
-                assert_ne!(expected_keys, 0, "row ceiling must precede key lookup");
-                calls.set(calls.get() + 1);
-                postings_fixture_keys(owner)
-            },
+        assert_eq!(
+            recall_ids_and_rows(&operation, query).0,
+            (1..=3).map(recall_id).collect::<Vec<_>>()
         );
-        assert_records_refusal(result, |error| {
-            assert_recall_budget(error, resource, ceiling)
-        });
-        assert_eq!(calls.get(), expected_keys);
-        assert_postings_unpublished(&published);
+        let forget = SpaceTransactionOperation::forget(
+            ForgetPayload {
+                memory_id: forgotten,
+                request_id: RequestId::from([0x71; 16]),
+                space_id: identity.space(),
+                namespace_id: NamespaceId::from(LOCAL_NAMESPACE),
+                mode,
+                reason: ForgetReason::ClientRequest,
+            },
+            [0x72; 32],
+            1,
+        )
+        .unwrap();
+        let transaction = SpaceTransactionPayload::new_group(
+            identity,
+            brain_core::TxnId(Uuid::from_bytes([0x73; 16])),
+            1,
+            vec![forget],
+        )
+        .unwrap();
+        operation
+            .commit_transaction(published.active, Lsn(100), &transaction, None)
+            .unwrap();
+        let (ids, rows) = recall_ids_and_rows(&operation, query);
+        assert_eq!(ids, vec![recall_id(1), recall_id(3)]);
+        assert_eq!(rows, 0);
         drop(operation);
         assert!(resident.begin_close().try_close().is_ok());
 
-        let db = fixture.pin(&published).open_clean(cache()).unwrap();
-        let txn = db.write_txn().unwrap();
-        {
-            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
-            for slot in 2..=rows {
-                memories.remove(recall_id(slot).to_be_bytes()).unwrap();
-            }
+        let (postings, forward) = postings_dump(&fixture, &published);
+        let forgotten_bytes = forgotten.to_be_bytes();
+        assert!(postings.iter().all(|(_, id)| *id != forgotten_bytes));
+        assert!(forward.iter().all(|(id, _)| *id != forgotten_bytes));
+        for survivor in [recall_id(1), recall_id(3)] {
+            assert_eq!(
+                forward
+                    .iter()
+                    .filter(|(id, _)| *id == survivor.to_be_bytes())
+                    .count(),
+                2
+            );
         }
-        txn.commit().unwrap();
-        drop(db);
-        if text.is_empty() {
-            seed_recall_documents(&fixture, &published, 1..=1, "orchard0");
-        }
+    }
+}
+
+struct OtherLanguageAnalyzer;
+
+impl brain_metadata::LexicalAnalyzer for OtherLanguageAnalyzer {
+    fn stamp(&self) -> brain_metadata::LexicalAnalyzerStamp {
+        brain_metadata::LexicalAnalyzerStamp::new("zz-other", 99)
+    }
+
+    fn terms(&self, text: &str, out: &mut Vec<String>) {
+        out.extend(text.split_whitespace().map(str::to_owned));
+    }
+}
+
+#[test]
+fn exact_recall_postings_stamp_mismatch_is_refused() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let db = fixture.pin(&published).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    {
+        let id = recall_id(1);
+        let mut row = resident_memory_row(&published, id, 20);
+        row.text_size = 7;
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(id.to_be_bytes(), &row)
+            .unwrap();
+        let keys = recall_keys(None).unwrap();
+        brain_metadata::LexicalIndexing::new(&OtherLanguageAnalyzer, &keys)
+            .file(&txn, LOCAL_NAMESPACE, identity.space(), id, "orchard")
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let query = RecallFixtureQuery::lexical("orchard");
+    assert_recall_refusal(&operation, identity, query, recall_keys, |error| {
+        assert!(
+            matches!(
+                error,
+                ResidentSpaceRecordsError::LexicalPostings(
+                    brain_metadata::LexicalPostingsError::StampMismatch {
+                        ref found_language,
+                        found_version: 99,
+                        ..
+                    }
+                ) if found_language == "zz-other"
+            ),
+            "{error:?}"
+        );
+    });
+}
+
+#[test]
+fn exact_recall_postings_survive_reopen_unchanged() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let query = RecallFixtureQuery {
+        limit: 100,
+        ..RecallFixtureQuery::lexical("orchard")
+    };
+    seed_recall_documents(&fixture, &published, 1..=8, "orchard apple");
+    seed_recall_documents(&fixture, &published, 9..=12, "ocean pearl");
+    let before = postings_dump(&fixture, &published);
+    assert!(!before.0.is_empty());
+
+    let expected: Vec<_> = (1..=8).map(recall_id).collect();
+    for _ in 0..2 {
         let resident = fixture.open(&published);
         let operation = resident.try_acquire(identity).unwrap();
-        assert_postings_read(&operation, query, 1, 1, postings_work_deadline());
-        assert_postings_read(&operation, query, 0, 1, postings_work_deadline());
+        assert_eq!(
+            recall_ids_and_rows(&operation, query),
+            (expected.clone(), 0)
+        );
+        drop(operation);
+        assert!(resident.begin_close().try_close().is_ok());
+        assert_eq!(postings_dump(&fixture, &published), before);
     }
+
+    let keys = recall_keys(None).unwrap();
+    let added = recall_id(13);
+    put_generation_content(
+        &fixture,
+        &published,
+        &keys,
+        added,
+        None,
+        Some("orchard pear"),
+        None,
+    );
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let mut expected = expected;
+    expected.push(added);
+    assert_eq!(recall_ids_and_rows(&operation, query), (expected, 0));
 }
 
 #[test]
@@ -3469,7 +3647,7 @@ fn exact_recall_postings_lookup_is_bounded() {
         let identity = published.paths.identity();
         let resident = fixture.open(&published);
         let operation = resident.try_acquire(identity).unwrap();
-        assert_postings_read(&operation, warm, size as u64, 4, postings_work_deadline());
+        assert_postings_read(&operation, warm, 0, 4, postings_work_deadline());
 
         let predicates = Cell::new(0);
         let result = all.execute_with_deadline(
@@ -3480,7 +3658,7 @@ fn exact_recall_postings_lookup_is_bounded() {
                 predicates.set(predicates.get() + 1);
                 false
             },
-            |_| panic!("covered lookup requires no rebuild or hydration keys"),
+            recall_keys,
         );
         match result {
             Err(QueryExecutionError::Records(error)) => {
@@ -3836,11 +4014,10 @@ fn exact_recall_interrupts_without_partial_results() {
             QueryInterrupted::Cancelled
         ))
     ));
-    assert_postings_unpublished(&published);
     drop(operation);
 
     let operation = resident.try_acquire(identity).unwrap();
-    assert_postings_read(&operation, query, 129, 4, recall_fixture_deadline());
+    assert_postings_read(&operation, query, 0, 4, recall_fixture_deadline());
 
     cancelled.store(false, Ordering::Relaxed);
     let predicates = Cell::new(0);
@@ -3855,8 +4032,9 @@ fn exact_recall_interrupts_without_partial_results() {
             }
             true
         },
-        |_| -> Result<InMemoryEntityKeys, GenerationKeyError> {
-            panic!("warm scan cancellation must precede hydration")
+        |owner| {
+            assert_eq!(owner, None, "warm scan cancellation must precede hydration");
+            postings_fixture_keys(owner)
         },
         true,
     );
@@ -3883,8 +4061,9 @@ fn exact_recall_interrupts_without_partial_results() {
             }
             true
         },
-        |_| -> Result<InMemoryEntityKeys, GenerationKeyError> {
-            panic!("expired warm scan must stop before hydration")
+        |owner| {
+            assert_eq!(owner, None, "expired warm scan must stop before hydration");
+            postings_fixture_keys(owner)
         },
         true,
     );
@@ -3937,7 +4116,7 @@ fn exact_recall_interrupts_without_partial_results() {
 }
 
 #[test]
-fn exact_recall_warm_postings_work_is_independent_of_unrelated_rows() {
+fn exact_recall_postings_work_is_independent_of_unrelated_rows() {
     let fixture = Fixture::new();
     let query = RecallFixtureQuery::lexical("orchard");
     let mut counts = Vec::new();
@@ -3953,7 +4132,7 @@ fn exact_recall_warm_postings_work_is_independent_of_unrelated_rows() {
             .execute(&operation, &plan, |_| true, recall_keys)
             .unwrap()
             .into_parts();
-        assert_eq!(metrics.unwrap().lexical().unwrap().rows_visited(), rows);
+        assert_eq!(metrics.unwrap().lexical().unwrap().rows_visited(), 0);
         drop(operation);
         assert!(resident.begin_close().try_close().is_ok());
 
@@ -3981,7 +4160,7 @@ fn exact_recall_warm_postings_work_is_independent_of_unrelated_rows() {
         let lane = metrics.lexical().unwrap();
         counts.push((lane.posting_entries(), lane.rows_visited(), calls.get()));
     }
-    assert_eq!(counts, vec![(2, 0, 1), (2, 0, 1)]);
+    assert_eq!(counts, vec![(2, 0, 2), (2, 0, 2)]);
 }
 
 #[test]
@@ -4024,87 +4203,6 @@ fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
             |error| assert_recall_budget(error, resource, ceiling),
         );
     }
-}
-
-#[test]
-fn generation_postings_survive_reopen_and_refresh_when_source_changes() {
-    let fixture = Fixture::new();
-    let space = fixture.publish(2);
-    let (db, pin) = fixture.pin(&space).open_clean_pinned(cache()).unwrap();
-    let txn = db.write_txn().unwrap();
-    {
-        let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
-        for slot in 1..=4097 {
-            let id = MemoryId::pack(LOCAL_NAMESPACE, slot, 1);
-            let mut row = resident_memory_row(&space, id, 20);
-            row.text_size = 0;
-            table.insert(id.to_be_bytes(), &row).unwrap();
-        }
-    }
-    txn.commit().unwrap();
-    drop(db);
-    drop(pin);
-
-    let first = MemoryId::pack(LOCAL_NAMESPACE, 4098, 1);
-    let other = MemoryId::pack(LOCAL_NAMESPACE, 4099, 1);
-    let key = || brain_metadata::InMemoryEntityKeys::new([8; 32]);
-    put_generation_content(
-        &fixture,
-        &space,
-        &key(),
-        first,
-        None,
-        Some("orchard apple"),
-        None,
-    );
-    put_generation_content(
-        &fixture,
-        &space,
-        &key(),
-        other,
-        None,
-        Some("ocean pearl"),
-        None,
-    );
-    let search = |expected, requested_keys| {
-        let resident = fixture.open(&space);
-        let identity = space.paths.identity();
-        let op = resident.try_acquire(identity).unwrap();
-        let calls = Cell::new(0);
-        let query = RecallFixtureQuery::lexical("orchard");
-        let (hits, _) = query
-            .execute(
-                &op,
-                &query.plan(identity),
-                |_| true,
-                |_| {
-                    calls.set(calls.get() + 1);
-                    Ok(key())
-                },
-            )
-            .unwrap()
-            .into_parts();
-        let ids: Vec<_> = hits
-            .into_iter()
-            .map(|hit| hit.into_parts().0.memory_id())
-            .collect();
-        assert_eq!(ids, expected);
-        assert_eq!(calls.get(), requested_keys);
-    };
-    search(vec![first], 2);
-    search(vec![first], 1);
-    let added = MemoryId::pack(LOCAL_NAMESPACE, 4100, 1);
-    put_generation_content(
-        &fixture,
-        &space,
-        &key(),
-        added,
-        None,
-        Some("orchard pear"),
-        None,
-    );
-    search(vec![first, added], 2);
-    search(vec![first, added], 1);
 }
 
 #[test]

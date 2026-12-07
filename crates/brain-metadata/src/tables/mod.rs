@@ -26,6 +26,7 @@ pub mod forget_undo;
 pub mod id_cursor;
 pub mod idempotency;
 pub mod kind;
+pub mod lexical_postings;
 pub mod llm_credential;
 pub mod llm_spend;
 pub mod memory;
@@ -223,6 +224,10 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)?;
     let _ = wtxn.open_table(FINGERPRINTS_TABLE)?;
     let _ = wtxn.open_table(DEDUP_MAC_KEYS_TABLE)?;
+    let _ = wtxn.open_multimap_table(lexical_postings::LEXICAL_POSTINGS_TABLE)?;
+    let _ = wtxn.open_multimap_table(lexical_postings::LEXICAL_FORWARD_TABLE)?;
+    let _ = wtxn.open_table(lexical_postings::LEXICAL_KEY_TABLE)?;
+    let _ = wtxn.open_table(lexical_postings::LEXICAL_STAMP_TABLE)?;
     let _ = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
     let _ = wtxn.open_table(IDEMPOTENCY_TABLE)?;
     let _ = wtxn.open_table(crate::legal_hold::LEGAL_HOLDS_TABLE)?;

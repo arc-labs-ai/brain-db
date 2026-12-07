@@ -1,22 +1,27 @@
 //! A published exact-space generation seeded with deterministic text rows.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier, VECTOR_DIM};
+use brain_core::{
+    MemoryId, MemoryKind, NamespaceId, RequestId, Salience, SessionId, SpaceId, TrustTier,
+    VECTOR_DIM,
+};
 use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
 use brain_index::lexical_terms;
 use brain_metadata::memory_frames::append_memory_frame_at;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
 use brain_metadata::{
-    GenerationKeyState, GenerationRootKeys, InMemoryEntityKeys, MetadataDb, PublishedSpaceRecords,
-    RowScope, SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation,
-    StagedSpaceRegistration,
+    ensure_lexical_key, insert_terms, GenerationKeyState, GenerationRootKeys, InMemoryEntityKeys,
+    LexicalAnalyzer, MetadataDb, PublishedSpaceRecords, RowScope, SpacePlacement, SpacePlacements,
+    SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
 };
-use brain_planner::executor::{ResidentSpaceRecords, ResidentSpaceUse};
+use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
+use brain_planner::executor::{ProcessLexicalAnalyzer, ResidentSpaceRecords, ResidentSpaceUse};
+use brain_storage::wal::Lsn;
 use brain_storage::{NamespaceCatalog, SpaceGenerationPaths, SpaceIdentity};
 use tempfile::TempDir;
 
@@ -87,7 +92,9 @@ pub struct SeededSpace {
     _root: TempDir,
     resident: ResidentSpaceRecords,
     identity: SpaceIdentity,
-    postings: PathBuf,
+    catalog: Arc<NamespaceCatalog>,
+    active: SpacePlacement,
+    next_commit: Cell<u64>,
     rows: u64,
     cue_rows: u64,
     text_bytes: u64,
@@ -167,7 +174,9 @@ impl SeededSpace {
             _root: root,
             resident,
             identity,
-            postings: paths.derived().join("recall-postings.redb"),
+            catalog,
+            active,
+            next_commit: Cell::new(1),
             rows,
             cue_rows,
             text_bytes,
@@ -178,13 +187,45 @@ impl SeededSpace {
         self.resident.try_acquire(self.identity).unwrap()
     }
 
-    /// Deletes the lexical coverage file so the next RECALL rebuilds it.
-    pub fn discard_postings(&self) {
-        match std::fs::remove_file(&self.postings) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!("cannot delete {}: {error}", self.postings.display()),
-        }
+    /// Commits one new ENCODE through the production commit path, so the
+    /// space has taken a write since the last RECALL. Each call uses a fresh
+    /// LSN, request and memory slot, under the caller's held `operation`.
+    pub fn commit_encode(&self, operation: &ResidentSpaceUse) {
+        let step = self.next_commit.get();
+        self.next_commit.set(step + 1);
+        let slot = self.rows + step;
+        let id = memory_id(slot);
+        let space = self.identity.space();
+        let request = RequestId::from(u128::from(step).to_be_bytes());
+        let keys = recall_keys(None).unwrap();
+        let write = Write::single(
+            WriteId::from_request(request, space),
+            space,
+            Phase::UpsertMemory {
+                id,
+                text: row_text(slot),
+                vector: Box::new(unit_vector()),
+                kind: MemoryKind::Episodic,
+                salience: Salience::default(),
+                session_id: SessionId::DEFAULT,
+                subject: None,
+                tier: TrustTier::Observed,
+                created_at_unix_nanos: 11 + step,
+                occurred_at_unix_nanos: None,
+                arena_slot: id.slot(),
+                embedding_model_fp: [20; 16],
+                content_hash: None,
+                deduplicate: false,
+            },
+        )
+        .with_namespace(NamespaceId(NAMESPACE))
+        .with_request_hash([6; 32]);
+        let intent = SpaceEncodeIntent::new(self.identity, &self.catalog, request, write).unwrap();
+        let payload =
+            brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, &keys).unwrap();
+        operation
+            .commit_encode(self.active, Lsn(step), &payload, &keys)
+            .unwrap();
     }
 
     pub fn identity(&self) -> SpaceIdentity {
@@ -219,6 +260,7 @@ fn seed(
     let frame_paths = with_frames.then(|| pin.generation().frame_paths().unwrap());
     let vector = unit_vector();
     let cue_term = lexical_terms(CUE).remove(0);
+    let stamp = ProcessLexicalAnalyzer.stamp();
     let (mut cue_rows, mut text_bytes) = (0, 0);
 
     let mut next = 1;
@@ -259,6 +301,11 @@ fn seed(
                     .unwrap();
                 let keying = MemoryKeying::of_row(scope, &row).unwrap();
                 put_text_keyed(&txn, Some(&keys), &keying, id, text.as_bytes()).unwrap();
+                let term_key =
+                    ensure_lexical_key(&txn, Some(&keys), NAMESPACE, identity.space(), &stamp)
+                        .unwrap();
+                let digests: Vec<_> = terms.iter().map(|term| term_key.digest(term)).collect();
+                insert_terms(&txn, id, &digests).unwrap();
                 if let Some(paths) = &frame_paths {
                     append_memory_frame_at(&txn, paths, scope, &keys, id, &vector).unwrap();
                 }

@@ -34,7 +34,7 @@ mod linux {
     const DEFAULT_SAMPLES: usize = 30;
     /// A vectored RECALL above this many rows is refused.
     const SCAN_ROWS: u64 = 4_096;
-    /// Cold samples rebuild the postings each time, so there are fewer of them.
+    /// Cold samples each follow a committed write, so there are fewer of them.
     const COLD_SAMPLES: usize = 5;
     const MAX_RESULTS: u32 = 10;
     const DEADLINE: Duration = Duration::from_secs(300);
@@ -136,8 +136,8 @@ mod linux {
         }
     }
 
-    /// Rows the lexical lane read to rebuild its coverage in a traced RECALL.
-    fn rebuilt_rows(trace: Option<&brain_protocol::ops::memory::RecallTrace>) -> u64 {
+    /// A `key=value` count the lexical lane reported in a traced RECALL.
+    fn lexical_count(trace: Option<&brain_protocol::ops::memory::RecallTrace>, key: &str) -> u64 {
         trace
             .and_then(|trace| {
                 trace
@@ -148,7 +148,7 @@ mod linux {
             .and_then(|lane| {
                 lane.status_detail
                     .split_whitespace()
-                    .find_map(|pair| pair.strip_prefix("source_rows=")?.parse().ok())
+                    .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
             })
             .unwrap_or(0)
     }
@@ -156,9 +156,9 @@ mod linux {
     /// What one arm does to the space and the embedder.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
-        /// Lexical lane only; postings coverage built before timing.
+        /// Lexical lane only; no write between RECALLs.
         LexicalWarm,
-        /// Lexical lane only; postings coverage deleted before every RECALL.
+        /// Lexical lane only; the first RECALL after a committed write.
         LexicalCold,
         /// Lexical and semantic lanes.
         Hybrid,
@@ -211,15 +211,15 @@ mod linux {
     }
 
     /// One arm: RECALL against `space` once untimed, then `samples` timed times, each answer
-    /// asserted non-empty, then one traced RECALL for the lane work. A cold arm deletes the
-    /// postings coverage before every RECALL, timed or not. Prints one report line.
+    /// asserted non-empty, then one traced RECALL for the lane work. A cold arm commits one
+    /// new ENCODE before every RECALL, timed or not. Prints one report line.
     fn run_arm(mode: Mode, space: &SeededSpace, samples: usize) {
         let (_root, fixture) = context(mode == Mode::Hybrid);
         let caller = caller(space);
         let operation = space.acquire();
         let recall = |trace: bool| {
             if mode == Mode::LexicalCold {
-                space.discard_postings();
+                space.commit_encode(&operation);
             }
             let response = recall_once(&fixture, &caller, &operation, trace).unwrap();
             assert!(
@@ -238,7 +238,7 @@ mod linux {
         let mut tally = SyscallTally::default();
         for _ in 0..samples {
             if mode == Mode::LexicalCold {
-                space.discard_postings();
+                space.commit_encode(&operation);
             }
             let io_before = ThreadIo::read();
             let started = Instant::now();
@@ -257,9 +257,16 @@ mod linux {
         let traced = recall(true);
         let lanes = TracedLanes::from_trace(traced.trace.as_deref());
         if mode == Mode::LexicalCold {
+            let trace = traced.trace.as_deref();
+            assert_eq!(
+                lexical_count(trace, "source_rows"),
+                0,
+                "lexical-cold at {} rows read source rows: RECALL rebuilt postings",
+                space.rows()
+            );
             assert!(
-                rebuilt_rows(traced.trace.as_deref()) > 0,
-                "lexical-cold at {} rows reported no source_rows: coverage was not rebuilt",
+                lexical_count(trace, "posting_entries") > 0,
+                "lexical-cold at {} rows visited no posting entries",
                 space.rows()
             );
         }
