@@ -1849,6 +1849,57 @@ fn effective_memory_subject_commits_knowledge_writes_with_only_a_space_key() {
 }
 
 #[test]
+fn never_created_space_is_refused_as_not_found_not_as_retryable_storage() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let never_created = RequestCaller::from_scope(
+            SpaceId::from([9; 16]),
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE | brain_metadata::api_keys::bits::RECALL,
+        );
+        let reader = owner.clone();
+        let error = glommio::executor()
+            .spawn_blocking(move || reader.with_resident(&never_created, |_, _, _| Ok(())))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, OpError::NotFound { what: "space", .. }),
+            "{error:?}"
+        );
+        assert_eq!(error.error_code(), brain_ops::error::ErrorCode::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "space not found: this space was never created; create it with SPACE_CREATE first"
+        );
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        owner.close().await;
+    });
+}
+
+#[test]
+fn only_a_missing_placement_is_refused_as_a_space_that_was_never_created() {
+    use brain_metadata::ActiveSpaceSelectionError as Selection;
+    assert!(matches!(
+        selection_failure(Selection::MissingPlacement),
+        OpError::NotFound { what: "space", .. }
+    ));
+    for retryable in [
+        Selection::PendingPlacement,
+        Selection::ControlLocatorMismatch,
+        Selection::KeyAbsent,
+    ] {
+        let expected = retryable.to_string();
+        assert!(matches!(
+            selection_failure(retryable),
+            OpError::NamespaceStorageUnavailable { detail } if detail == expected
+        ));
+    }
+}
+
+#[test]
 fn effective_memory_subject_refuses_registered_foreign_namespace_before_keys_or_wal() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {

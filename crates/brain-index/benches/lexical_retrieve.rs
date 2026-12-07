@@ -26,8 +26,8 @@ use brain_core::StatementKind;
 use brain_core::{MemoryId, MemoryKind, SpaceId, StatementId};
 use brain_index::{
     LexicalDirs, LexicalFilters, LexicalIndexes, LexicalQuery, LexicalRetriever,
-    LexicalRetrieverConfig, LexicalScope, NamespaceLexical, TantivyLexicalRetriever, WriterPermits,
-    DEFAULT_RESIDENT_NAMESPACES, DEFAULT_WRITER_PERMITS,
+    LexicalRetrieverConfig, LexicalScope, SpaceAddress, SpaceLexical, TantivyLexicalRetriever,
+    WriterPermits, DEFAULT_RESIDENT_SPACES, DEFAULT_WRITER_PERMITS,
 };
 use criterion::{black_box, criterion_group, Criterion};
 use tantivy::TantivyDocument;
@@ -35,6 +35,14 @@ use tempfile::TempDir;
 
 const CORPUS: usize = 10_000;
 const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+
+fn home() -> SpaceId {
+    SpaceId::from([1u8; 16])
+}
+
+fn home_address() -> SpaceAddress {
+    SpaceAddress::new(NS, home())
+}
 
 #[derive(Debug)]
 struct TestDirs {
@@ -44,14 +52,18 @@ struct TestDirs {
 impl LexicalDirs for TestDirs {
     fn dir(
         &self,
-        namespace: brain_core::NamespaceId,
+        space: SpaceAddress,
         scope: LexicalScope,
     ) -> Result<PathBuf, brain_index::LexicalOpenError> {
         let leaf = match scope {
             LexicalScope::MemoryText => "memory-text",
             LexicalScope::StatementText => "statement-text",
         };
-        Ok(self.root.join(namespace.raw().to_string()).join(leaf))
+        Ok(self
+            .root
+            .join(space.namespace().raw().to_string())
+            .join(space.space().0.to_string())
+            .join(leaf))
     }
 }
 
@@ -60,10 +72,10 @@ fn registry(root: &Path) -> Arc<LexicalIndexes> {
         Arc::new(TestDirs {
             root: root.to_path_buf(),
         }),
-        // Above the namespaces this bench touches, so no index is ever closed
+        // Above the spaces this bench touches, so no index is ever closed
         // and reopened mid-run: a reopen hands the retriever fresh readers and
         // shows up as a latency step the bench itself caused.
-        DEFAULT_RESIDENT_NAMESPACES,
+        DEFAULT_RESIDENT_SPACES,
         WriterPermits::new(DEFAULT_WRITER_PERMITS),
     ))
 }
@@ -72,14 +84,13 @@ fn registry(root: &Path) -> Arc<LexicalIndexes> {
 // Corpus builders. Reused across bench groups so setup is amortised.
 // ---------------------------------------------------------------------------
 
-fn build_memory_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<NamespaceLexical>) {
+fn build_memory_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<SpaceLexical>) {
     let dir = TempDir::new().expect("tempdir");
     let indexes = registry(dir.path());
-    let lexical = indexes.get(NS).expect("open");
+    let lexical = indexes.get(home_address()).expect("open");
     let schema = lexical.memory_text.index.schema();
     let mem_id = schema.get_field("memory_id").unwrap();
     let text = schema.get_field("text").unwrap();
-    let space = schema.get_field("space_id").unwrap();
     let kind = schema.get_field("kind").unwrap();
     let created = schema.get_field("created_at").unwrap();
 
@@ -88,7 +99,6 @@ fn build_memory_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<NamespaceLexical>
         .index
         .writer_with_num_threads(1, 200_000_000)
         .expect("writer");
-    let space_bytes: [u8; 16] = SpaceId::new().into();
 
     for i in 0..CORPUS {
         let mut doc = TantivyDocument::default();
@@ -101,7 +111,6 @@ fn build_memory_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<NamespaceLexical>
             i
         );
         doc.add_text(text, &body);
-        doc.add_bytes(space, &space_bytes);
         doc.add_u64(kind, 0);
         doc.add_u64(created, (i as u64) * 1000);
         writer.add_document(doc).expect("add");
@@ -110,10 +119,10 @@ fn build_memory_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<NamespaceLexical>
     (dir, indexes, lexical)
 }
 
-fn build_statement_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<NamespaceLexical>) {
+fn build_statement_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<SpaceLexical>) {
     let dir = TempDir::new().expect("tempdir");
     let indexes = registry(dir.path());
-    let lexical = indexes.get(NS).expect("open");
+    let lexical = indexes.get(home_address()).expect("open");
     let schema = lexical.statements.index.schema();
     let stmt_id = schema.get_field("statement_id").unwrap();
     let subj = schema.get_field("subject_name").unwrap();
@@ -167,7 +176,13 @@ fn bench_memory_single_term(c: &mut Criterion) {
     c.bench_function("lexical memory single-term @ 10K", |b| {
         b.iter(|| {
             let r = retriever
-                .retrieve(NS, black_box(&query), LexicalScope::MemoryText, &config)
+                .retrieve(
+                    NS,
+                    &[home()],
+                    black_box(&query),
+                    LexicalScope::MemoryText,
+                    &config,
+                )
                 .expect("retrieve");
             black_box(r);
         });
@@ -191,7 +206,13 @@ fn bench_memory_multi_term_filter(c: &mut Criterion) {
     c.bench_function("lexical memory multi-term + filter @ 10K", |b| {
         b.iter(|| {
             let r = retriever
-                .retrieve(NS, black_box(&query), LexicalScope::MemoryText, &config)
+                .retrieve(
+                    NS,
+                    &[home()],
+                    black_box(&query),
+                    LexicalScope::MemoryText,
+                    &config,
+                )
                 .expect("retrieve");
             black_box(r);
         });
@@ -210,7 +231,13 @@ fn bench_statement_single_term(c: &mut Criterion) {
     c.bench_function("lexical statement single-term @ 10K", |b| {
         b.iter(|| {
             let r = retriever
-                .retrieve(NS, black_box(&query), LexicalScope::StatementText, &config)
+                .retrieve(
+                    NS,
+                    &[home()],
+                    black_box(&query),
+                    LexicalScope::StatementText,
+                    &config,
+                )
                 .expect("retrieve");
             black_box(r);
         });

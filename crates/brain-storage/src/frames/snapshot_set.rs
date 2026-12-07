@@ -4,8 +4,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::layout::{
     AIDS_CACHE_FILE, ENTITY_HNSW_FILE, ENTITY_KEYSTORE_FILE, KEYSTORE_DIR, LLM_CACHE_DB_FILE,
-    MEMORY_TEXT_TANTIVY_DIR, METADATA_DB_FILE, REGISTRY_SPACES_KEYSTORE_FILE, SPACES_KEYSTORE_FILE,
-    SPACE_DERIVED_DIR, STATEMENTS_TANTIVY_DIR, STATEMENT_HNSW_FILE,
+    METADATA_DB_FILE, REGISTRY_SPACES_KEYSTORE_FILE, SPACES_KEYSTORE_FILE, SPACE_DERIVED_DIR,
+    STATEMENT_HNSW_FILE,
 };
 
 /// Why a path is in a snapshot or out of it.
@@ -83,8 +83,6 @@ pub fn classify(relative: &Path) -> Membership {
     if relative.components().any(|component| {
         matches!(component, Component::Normal(name)
             if name == SPACE_DERIVED_DIR
-                || name == STATEMENTS_TANTIVY_DIR
-                || name == MEMORY_TEXT_TANTIVY_DIR
                 || name == ENTITY_HNSW_FILE
                 || name == STATEMENT_HNSW_FILE
                 || name == LLM_CACHE_DB_FILE)
@@ -238,12 +236,10 @@ mod tests {
     }
 
     #[test]
-    fn namespace_indexes_are_derived_and_arena_is_authoritative() {
+    fn lexical_and_namespace_indexes_are_derived_and_arena_is_authoritative() {
         let namespace = namespace_paths();
-        for directory in [
-            namespace.statements_tantivy(),
-            namespace.memory_text_tantivy(),
-        ] {
+        let space = namespace.space(brain_core::SpaceId(uuid::Uuid::from_u128(0xA1)));
+        for directory in [space.statements_tantivy(), space.memory_text_tantivy()] {
             let directory = relative(&namespace, directory);
             assert_eq!(classify(&directory), Membership::ExcludedDerived);
             assert_eq!(

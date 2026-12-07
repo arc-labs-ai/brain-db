@@ -983,7 +983,6 @@ impl RealWriterHandle {
                 id,
                 text,
                 vector,
-                kind,
                 session_id,
                 created_at_unix_nanos,
                 ..
@@ -1025,33 +1024,6 @@ impl RealWriterHandle {
                         memory_id: *id,
                         stage_kind: brain_protocol::StageKind::Hype,
                     });
-                }
-                // Index the memory text into tantivy so the lexical
-                // retriever can find it. Backpressures (awaits) rather
-                // than dropping on a full queue: lexical indexing is a
-                // primary recall lane, not best-effort enrichment, so a
-                // silently-dropped doc would make the memory permanently
-                // unsearchable by keyword.
-                if let Some(dispatcher) = &self.memory_text_dispatcher {
-                    // Stage timer: the hand-off, not the tantivy write
-                    // (the indexer commits off the ack path). It is on
-                    // the ack path because it backpressures, so a
-                    // saturated indexer shows up here as a real wait.
-                    let dispatch_started = Instant::now();
-                    dispatcher
-                        .dispatch(crate::index::text_indexer::MemoryTextOp::Upsert {
-                            id: *id,
-                            text: text.clone(),
-                            questions: Vec::new(),
-                            space: write.space_id,
-                            kind: *kind,
-                            created_at_unix_ms: *created_at_unix_nanos / 1_000_000,
-                            session: session_id.raw(),
-                        })
-                        .await;
-                    metrics
-                        .stages()
-                        .record(WriteStage::TantivyIndex, dispatch_started.elapsed());
                 }
             }
             // Tombstone(Memory) fans out to the FORGET cascade. Both
@@ -1149,6 +1121,22 @@ impl RealWriterHandle {
                     );
                 }
             }
+        }
+
+        // 5c. Lexical documents. Every committed phase that changes a space's
+        // lexical documents is handed to its indexer. The hand-off awaits on
+        // a full indexer queue, so a saturated indexer shows up in this
+        // stage's time; the index write itself commits off the ack path.
+        let lexical_changes = crate::index::text_indexer::LexicalChange::of_write(&write);
+        if !lexical_changes.is_empty() {
+            let started = Instant::now();
+            let records = self.store_for(write.namespace).ok();
+            self.lexical
+                .publish_all(lexical_changes, records.as_deref())
+                .await;
+            metrics
+                .stages()
+                .record(WriteStage::TantivyIndex, started.elapsed());
         }
 
         // 6. Stamp the in-memory hot cache. The durable row already
@@ -4003,7 +3991,10 @@ mod tests {
         // receiver turns the dispatch into an immediate error path
         // rather than the enqueue the stage is meant to measure.
         let (dispatcher, _text_rx) = MemoryTextDispatcher::default_channel();
-        writer.set_memory_text_dispatcher(Arc::new(dispatcher));
+        writer.set_lexical_updates(crate::index::text_indexer::LexicalUpdates::new(
+            Some(Arc::new(dispatcher)),
+            None,
+        ));
 
         // UpsertMemory is the one phase that touches all four stages:
         // it maps to a WAL payload, applies + commits through redb,
@@ -4572,7 +4563,10 @@ mod tests {
         let (_dir, mut writer) = build_writer();
         writer = writer.with_wal_sink(Arc::new(RecordingWalSink::new()));
         let (dispatcher, _text_rx) = MemoryTextDispatcher::default_channel();
-        writer.set_memory_text_dispatcher(Arc::new(dispatcher));
+        writer.set_lexical_updates(crate::index::text_indexer::LexicalUpdates::new(
+            Some(Arc::new(dispatcher)),
+            None,
+        ));
 
         let wall = std::time::Instant::now();
         for i in 0..WRITES {

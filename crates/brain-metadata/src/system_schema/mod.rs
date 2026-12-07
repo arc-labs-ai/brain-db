@@ -97,10 +97,6 @@ pub fn seed_system_schema(db: &Database) -> Result<(), SystemSchemaError> {
         .unwrap_or(0);
 
     let wtxn = db.begin_write()?;
-    // Seed the reserved `brain` system namespace at id 0 so every shard
-    // has the tenant boundary's system slot present from byte zero.
-    // Idempotent on reopen.
-    crate::namespace::seed_system_namespace(&wtxn, now)?;
     match active {
         None => {
             // SPACE_BASE: the built-ins are the whole deployment's, not any

@@ -56,17 +56,41 @@ pub fn tantivy_for_tests(
 /// shard.
 #[must_use]
 pub fn reindex_memory_lexical_for_tests(ctx: &crate::OpsContext) -> Arc<dyn LexicalRetriever> {
-    // One rebuild per namespace: an index belongs to one namespace and its
-    // swap touches that namespace's directory alone, so every namespace the
-    // fixture seeded needs its own pass.
+    // One rebuild per space: an index belongs to one space and its swap
+    // touches that space's directory alone, so every space the fixture
+    // seeded memories into needs its own pass.
     let dirs = crate::index::text_indexer::ShardLexicalDirs::from_catalog(
         ctx.executor.stores.catalog().clone(),
     );
     for (namespace, store) in ctx.executor.stores.sweep_namespaces() {
-        crate::index::text_indexer::rebuild_memory_text(&dirs, namespace, store.as_ref())
+        for space in seeded_memory_spaces(store.as_ref(), namespace) {
+            crate::index::text_indexer::rebuild_memory_text(
+                &dirs,
+                brain_index::SpaceAddress::new(namespace, space),
+                store.as_ref(),
+            )
             .expect("rebuild_memory_text on a tempdir must succeed");
+        }
     }
     tantivy_for_tests(dirs)
+}
+
+/// Every space of `namespace` that holds at least one memory row in `store`.
+fn seeded_memory_spaces(
+    store: &brain_metadata::MetadataDb,
+    namespace: brain_core::NamespaceId,
+) -> std::collections::BTreeSet<brain_core::SpaceId> {
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    use redb::ReadableTable;
+    let rtxn = store.read_txn().expect("read txn");
+    let table = rtxn.open_table(MEMORIES_TABLE).expect("memories table");
+    table
+        .iter()
+        .expect("iterate memories")
+        .map(|row| row.expect("memory row").1.value())
+        .filter(|meta| meta.namespace_id == namespace.raw())
+        .map(|meta| brain_core::SpaceId::from(meta.space_id_bytes))
+        .collect()
 }
 
 /// Build a real `SemanticRetriever` over the in-memory HNSW. The

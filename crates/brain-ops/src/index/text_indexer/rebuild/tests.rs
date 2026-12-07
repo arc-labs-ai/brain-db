@@ -32,6 +32,20 @@ const PERSON_TYPE: &str = "brain:Person";
 /// op to a different namespace's index than the test reads.
 const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
 
+/// The space every fixture row is written to, unless a test names another.
+const SPACE: [u8; 16] = [0xA1; 16];
+
+/// A second space of the same namespace.
+const OTHER_SPACE: [u8; 16] = [0xB2; 16];
+
+fn home() -> brain_index::SpaceAddress {
+    brain_index::SpaceAddress::new(NS, SpaceId::from(SPACE))
+}
+
+fn other() -> brain_index::SpaceAddress {
+    brain_index::SpaceAddress::new(NS, SpaceId::from(OTHER_SPACE))
+}
+
 fn lexical_dirs(dir: &TempDir) -> crate::index::text_indexer::ShardLexicalDirs {
     let catalog =
         brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
@@ -99,11 +113,21 @@ fn put_entity(metadata: &mut MetadataDb, name: &str, type_id: EntityTypeId) -> E
 /// Seed an active memory row in `MEMORIES_TABLE` + its text in
 /// `TEXTS_TABLE`, mirroring what the apply layer writes at ENCODE.
 fn put_memory(metadata: &mut MetadataDb, slot: u64, text: &str, kind: MemoryKind) -> MemoryId {
+    put_memory_in(metadata, SPACE, slot, text, kind)
+}
+
+fn put_memory_in(
+    metadata: &mut MetadataDb,
+    space: [u8; 16],
+    slot: u64,
+    text: &str,
+    kind: MemoryKind,
+) -> MemoryId {
     let id = MemoryId::pack(0, slot, 1);
     let meta = MemoryMetadata::new_active(
         id,
         brain_core::NamespaceId::SYSTEM,
-        SpaceId::from([7u8; 16]),
+        SpaceId::from(space),
         SessionId::from(42),
         slot,
         1,
@@ -199,11 +223,11 @@ fn rebuild_memory_text_empty_db_yields_empty_index() {
 
     // No memories seeded → zero rows, but a valid index + Ready status.
     let dirs = lexical_dirs(&dir);
-    let report = rebuild_memory_text(&dirs, NS, &metadata).expect("rebuild");
+    let report = rebuild_memory_text(&dirs, home(), &metadata).expect("rebuild");
     assert_eq!(report.scope, LexicalScope::MemoryText);
     assert_eq!(report.rows_processed, 0);
 
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open after rebuild");
+    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open after rebuild");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     assert!(
         matches!(
@@ -212,7 +236,7 @@ fn rebuild_memory_text_empty_db_yields_empty_index() {
                 reason: brain_index::TantivyRebuildReason::FreshDirectory
             }
         ),
-        "an empty lexical directory means the namespace's rows have not been indexed, which a rebuild is what settles",
+        "an empty lexical directory means the space's rows have not been indexed, which a rebuild is what settles",
     );
 }
 
@@ -235,13 +259,13 @@ fn rebuild_memory_text_round_trip() {
     );
 
     let dirs = lexical_dirs(&dir);
-    let report = rebuild_memory_text(&dirs, NS, &metadata).expect("rebuild");
+    let report = rebuild_memory_text(&dirs, home(), &metadata).expect("rebuild");
     assert_eq!(report.scope, LexicalScope::MemoryText);
     assert_eq!(report.rows_processed, 2, "both active memories indexed");
 
     // Re-open the rebuilt index and confirm each is lexically findable.
     let index = Index::open_in_dir(
-        brain_index::LexicalDirs::dir(&dirs, NS, LexicalScope::MemoryText)
+        brain_index::LexicalDirs::dir(&dirs, home(), LexicalScope::MemoryText)
             .expect("a lexical directory"),
     )
     .expect("open index");
@@ -285,9 +309,9 @@ fn rebuild_memory_text_includes_persisted_hype_questions() {
     wtxn.commit().expect("commit");
 
     let dirs = lexical_dirs(&dir);
-    rebuild_memory_text(&dirs, NS, &metadata).expect("rebuild");
+    rebuild_memory_text(&dirs, home(), &metadata).expect("rebuild");
     let index = Index::open_in_dir(
-        brain_index::LexicalDirs::dir(&dirs, NS, LexicalScope::MemoryText)
+        brain_index::LexicalDirs::dir(&dirs, home(), LexicalScope::MemoryText)
             .expect("a lexical directory"),
     )
     .expect("open index");
@@ -325,12 +349,12 @@ fn rebuild_statements_full_round_trip() {
     );
 
     let dirs = lexical_dirs(&dir);
-    let report = rebuild_statements(&dirs, NS, &metadata).expect("rebuild");
+    let report = rebuild_statements(&dirs, home(), &metadata).expect("rebuild");
     assert_eq!(report.scope, LexicalScope::StatementText);
     assert_eq!(report.rows_processed, 1);
 
-    // Read the rebuilt namespace indexes back through the lexical resolver.
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open");
+    // Read the rebuilt space indexes back through the lexical resolver.
+    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
     assert!(matches!(startup.statements_status, IndexStatus::Ready));
     let index = &startup.lexical.statements.index;
     assert_eq!(count_text_hits(index, "subject_name", "alice"), 1);
@@ -377,10 +401,10 @@ fn rebuild_statements_skips_tombstoned() {
     let _ = live;
 
     let dirs = lexical_dirs(&dir);
-    let report = rebuild_statements(&dirs, NS, &metadata).expect("rebuild");
+    let report = rebuild_statements(&dirs, home(), &metadata).expect("rebuild");
     assert_eq!(report.rows_processed, 1);
 
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
     let index = &startup.lexical.statements.index;
     assert_eq!(count_text_hits(index, "object_text", "english"), 1);
     assert_eq!(count_text_hits(index, "object_text", "skateboard"), 0);
@@ -396,8 +420,8 @@ fn repeated_text_rebuild_succeeds_without_error() {
     let metadata = fresh_metadata(dir.path());
 
     let dirs = lexical_dirs(&dir);
-    rebuild_memory_text(&dirs, NS, &metadata).expect("first");
-    rebuild_memory_text(&dirs, NS, &metadata).expect("second");
+    rebuild_memory_text(&dirs, home(), &metadata).expect("first");
+    rebuild_memory_text(&dirs, home(), &metadata).expect("second");
 }
 
 #[test]
@@ -406,8 +430,8 @@ fn atomic_swap_leaves_no_stale_dirs() {
     let metadata = fresh_metadata(dir.path());
 
     let dirs = lexical_dirs(&dir);
-    rebuild_memory_text(&dirs, NS, &metadata).expect("rebuild");
-    let live = brain_index::LexicalDirs::dir(&dirs, NS, LexicalScope::MemoryText)
+    rebuild_memory_text(&dirs, home(), &metadata).expect("rebuild");
+    let live = brain_index::LexicalDirs::dir(&dirs, home(), LexicalScope::MemoryText)
         .expect("a lexical directory");
     assert!(live.is_dir());
     assert!(!path_with_suffix(&live, ".old").exists());
@@ -421,8 +445,8 @@ fn rebuild_after_corrupt_live_replaces_it() {
 
     // First-time rebuild creates a valid live dir.
     let dirs = lexical_dirs(&dir);
-    rebuild_memory_text(&dirs, NS, &metadata).expect("first");
-    let meta_path = brain_index::LexicalDirs::dir(&dirs, NS, LexicalScope::MemoryText)
+    rebuild_memory_text(&dirs, home(), &metadata).expect("first");
+    let meta_path = brain_index::LexicalDirs::dir(&dirs, home(), LexicalScope::MemoryText)
         .expect("a lexical directory")
         .join("meta.json");
     assert!(meta_path.exists());
@@ -430,13 +454,13 @@ fn rebuild_after_corrupt_live_replaces_it() {
     // Corrupt the meta.json.
     fs::write(&meta_path, b"not-json").expect("corrupt");
 
-    // Pre-check: namespace lexical open would now report
+    // Pre-check: space lexical open would now report
     // NeedsRebuild — but we can rebuild directly without going
-    // through namespace lexical open.
-    rebuild_memory_text(&dirs, NS, &metadata).expect("second");
+    // through space lexical open.
+    rebuild_memory_text(&dirs, home(), &metadata).expect("second");
 
-    // Re-open via namespace lexical open; status must be Ready.
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open");
+    // Re-open via space lexical open; status must be Ready.
+    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
 }
 
@@ -445,17 +469,94 @@ fn rebuild_creates_payload_for_reopen() {
     let dir = TempDir::new().expect("tempdir");
     let metadata = fresh_metadata(dir.path());
     let dirs = lexical_dirs(&dir);
-    rebuild_memory_text(&dirs, NS, &metadata).expect("rebuild");
-    rebuild_statements(&dirs, NS, &metadata).expect("rebuild stmts");
+    rebuild_memory_text(&dirs, home(), &metadata).expect("rebuild");
+    rebuild_statements(&dirs, home(), &metadata).expect("rebuild stmts");
 
-    // The whole point: namespace lexical open sees Ready after a rebuild.
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open");
+    // The whole point: space lexical open sees Ready after a rebuild.
+    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     assert!(matches!(startup.statements_status, IndexStatus::Ready));
 }
 
 fn __ts() -> brain_metadata::RowScope {
-    brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
+    brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), SPACE)
+}
+
+// ---------------------------------------------------------------------------
+// Space ownership — a rebuild recreates one space's index from that space's
+// rows only.
+// ---------------------------------------------------------------------------
+
+/// A space's index directory that was removed is recreated by a rebuild from
+/// that space's rows, and none of another space's rows enter it.
+#[test]
+fn rebuild_recreates_a_space_index_from_that_space_rows_only() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut metadata = fresh_metadata(dir.path());
+    put_memory_in(
+        &mut metadata,
+        SPACE,
+        1,
+        "the harbour lighthouse keeper",
+        MemoryKind::Semantic,
+    );
+    put_memory_in(
+        &mut metadata,
+        OTHER_SPACE,
+        2,
+        "the mountain observatory keeper",
+        MemoryKind::Semantic,
+    );
+
+    let dirs = lexical_dirs(&dir);
+    let live = brain_index::LexicalDirs::dir(&dirs, home(), LexicalScope::MemoryText)
+        .expect("a lexical directory");
+    rebuild_memory_text(&dirs, home(), &metadata).expect("first rebuild");
+    fs::remove_dir_all(&live).expect("drop the space's index");
+    assert!(!live.exists());
+
+    let report = rebuild_memory_text(&dirs, home(), &metadata).expect("rebuild");
+    assert_eq!(report.rows_processed, 1, "only the space's own memory");
+    assert!(live.join("meta.json").is_file(), "the index is recreated");
+
+    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
+    assert!(matches!(startup.memory_status, IndexStatus::Ready));
+    let index = &startup.lexical.memory_text.index;
+    assert_eq!(count_text_hits(index, "text", "lighthouse"), 1);
+    assert_eq!(count_text_hits(index, "text", "observatory"), 0);
+    assert_eq!(count_text_hits(index, "text", "keeper"), 1);
+
+    let other_report = rebuild_memory_text(&dirs, other(), &metadata).expect("rebuild other");
+    assert_eq!(other_report.rows_processed, 1);
+    let other_dir = brain_index::LexicalDirs::dir(&dirs, other(), LexicalScope::MemoryText)
+        .expect("a lexical directory");
+    assert_ne!(other_dir, live);
+}
+
+/// A space's statement index holds that space's statements only.
+#[test]
+fn rebuild_statements_reads_only_the_space_rows() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut metadata = fresh_metadata(dir.path());
+    let type_id = ensure_person_type(&mut metadata);
+    let dana = put_entity(&mut metadata, "Dana", type_id);
+    let predicate = intern_predicate(&mut metadata, "brain", "speaks");
+    create_statement(
+        &mut metadata,
+        dana,
+        predicate,
+        StatementObject::Value(StatementValue::Text("Portuguese".into())),
+        StatementKind::Fact,
+        0.9,
+    );
+
+    let report = rebuild_statements(&lexical_dirs(&dir), other(), &metadata).expect("rebuild");
+    assert_eq!(
+        report.rows_processed, 0,
+        "the statement belongs to another space"
+    );
+    let report = rebuild_statements(&lexical_dirs(&dir), home(), &metadata).expect("rebuild");
+    assert_eq!(report.rows_processed, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -514,10 +615,10 @@ fn rebuild_confidence_one_lands_in_bucket_ten_matching_live() {
     );
 
     let dirs = lexical_dirs(&dir);
-    let report = rebuild_statements(&dirs, NS, &metadata).expect("rebuild");
+    let report = rebuild_statements(&dirs, home(), &metadata).expect("rebuild");
     assert_eq!(report.rows_processed, 1);
 
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
     let index = &startup.lexical.statements.index;
     assert_eq!(
         count_bucket_hits(index, 10),

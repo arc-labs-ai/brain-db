@@ -154,35 +154,6 @@ pub async fn handle_space_delete(
         }
     };
 
-    if existed {
-        if let Some(dispatcher) = ctx.memory_text_dispatcher.as_ref() {
-            let (ack_tx, ack_rx) = flume::bounded(1);
-            dispatcher
-                .dispatch(crate::index::text_indexer::MemoryTextOp::PurgeSpace {
-                    namespace: ctx.executor.caller_namespace,
-                    space: ctx.executor.caller_space,
-                    ack: ack_tx,
-                })
-                .await;
-            if ack_rx.recv_async().await.is_err() {
-                tracing::warn!(target: "brain_ops::space", "memory text indexer closed during space purge");
-            }
-        }
-        if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
-            let (ack_tx, ack_rx) = flume::bounded(1);
-            dispatcher
-                .dispatch(crate::index::text_indexer::StatementTextOp::PurgeSpace {
-                    namespace: ctx.executor.caller_namespace,
-                    space: ctx.executor.caller_space,
-                    ack: ack_tx,
-                })
-                .await;
-            if ack_rx.recv_async().await.is_err() {
-                tracing::warn!(target: "brain_ops::space", "statement text indexer closed during space purge");
-            }
-        }
-    }
-
     Ok(SpaceDeleteResponse {
         space: space_string,
         existed,

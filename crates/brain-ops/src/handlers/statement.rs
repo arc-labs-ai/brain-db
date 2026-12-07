@@ -26,7 +26,7 @@ use crate::handlers::limits::{
     check_byte_len, QNAME_MAX_BYTES, REASON_MESSAGE_MAX_BYTES, STATEMENT_VALUE_MAX_BYTES,
 };
 use crate::handlers::writer_handle::real_writer_handle;
-use crate::index::text_indexer::StatementTextOp;
+use crate::index::text_indexer::LexicalChange;
 use crate::metrics::read_degrade::{global as read_degrade_metrics, ReadDegradeReason};
 use crate::write::{
     EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, SupersedeReplacementId,
@@ -293,17 +293,10 @@ pub async fn handle_statement_create(
     // For auto-superseded Preferences we emit a Delete for the
     // old id before the Upsert for the new one (mirroring the
     // supersede = Delete + Upsert pattern).
-    if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
-        if let Some(old_id) = auto_superseded {
-            dispatcher
-                .dispatch(StatementTextOp::Delete {
-                    namespace: ctx.executor.caller_namespace,
-                    id: old_id,
-                })
-                .await;
-        }
-        dispatch_upsert_for(ctx, created_id, dispatcher).await;
+    if let Some(old_id) = auto_superseded {
+        publish_statement_removed(ctx, old_id).await;
     }
+    publish_statement_written(ctx, created_id).await;
 
     Ok(StatementCreateResponse {
         statement_id: created_id.to_bytes(),
@@ -527,15 +520,8 @@ pub async fn handle_statement_supersede(
     .await;
 
     // Lexical index: Delete old + Upsert new.
-    if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
-        dispatcher
-            .dispatch(StatementTextOp::Delete {
-                namespace: ctx.executor.caller_namespace,
-                id: old_id,
-            })
-            .await;
-        dispatch_upsert_for(ctx, new_id, dispatcher).await;
-    }
+    publish_statement_removed(ctx, old_id).await;
+    publish_statement_written(ctx, new_id).await;
 
     Ok(StatementSupersedeResponse {
         new_statement_id: new_id.to_bytes(),
@@ -609,14 +595,7 @@ pub async fn handle_statement_tombstone(
     )
     .await;
 
-    if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
-        dispatcher
-            .dispatch(StatementTextOp::Delete {
-                namespace: ctx.executor.caller_namespace,
-                id,
-            })
-            .await;
-    }
+    publish_statement_removed(ctx, id).await;
 
     Ok(StatementTombstoneResponse {
         tombstoned_at_unix_nanos,
@@ -705,14 +684,7 @@ pub async fn handle_statement_retract(
     // Retract drops the row from the lexical index (the grace
     // period only affects when the metadata is zeroed; the
     // statement is invisible to retrieval immediately).
-    if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
-        dispatcher
-            .dispatch(StatementTextOp::Delete {
-                namespace: ctx.executor.caller_namespace,
-                id,
-            })
-            .await;
-    }
+    publish_statement_removed(ctx, id).await;
 
     Ok(StatementRetractResponse {
         retracted_at_unix_nanos,
@@ -1853,30 +1825,34 @@ fn map_writer_err(err: WriterError) -> OpError {
 // Text-indexer dispatch helpers.
 // ---------------------------------------------------------------------------
 
-/// Look up the just-committed statement by id, project it to a
-/// `StatementTextOp::Upsert`, and dispatch. Returns silently on
-/// any error — text-indexer drift is reported via shard metrics,
-/// not as a statement-op failure.
-async fn dispatch_upsert_for(
-    ctx: &OpsContext,
-    id: StatementId,
-    dispatcher: &crate::index::text_indexer::StatementTextDispatcher,
-) {
-    let Ok(store) = ctx.executor.tenant_store() else {
-        tracing::warn!(
-            target: "brain_ops::statement",
-            statement_id = ?id,
-            "statement text upsert skipped: namespace store unavailable",
-        );
-        return;
-    };
-    crate::index::text_indexer::statement::dispatch_statement_text_upsert(
-        ctx.executor.caller_namespace,
-        store.as_ref(),
-        dispatcher,
-        id,
-    )
-    .await;
+/// Remove a statement that stopped being live from the caller space's
+/// statement-text index.
+async fn publish_statement_removed(ctx: &OpsContext, id: StatementId) {
+    ctx.lexical
+        .publish(
+            LexicalChange::StatementRemoved {
+                namespace: ctx.executor.caller_namespace,
+                space: ctx.executor.caller_space,
+                id,
+            },
+            None,
+        )
+        .await;
+}
+
+/// Index a just-committed statement, read back from the caller namespace's
+/// records.
+async fn publish_statement_written(ctx: &OpsContext, id: StatementId) {
+    let records = ctx.executor.tenant_store().ok();
+    ctx.lexical
+        .publish(
+            LexicalChange::StatementWritten {
+                namespace: ctx.executor.caller_namespace,
+                id,
+            },
+            records.as_deref(),
+        )
+        .await;
 }
 
 #[cfg(test)]

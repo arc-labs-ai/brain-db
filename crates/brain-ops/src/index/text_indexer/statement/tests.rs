@@ -5,8 +5,8 @@
 
 use std::time::Duration;
 
-use brain_core::{StatementId, StatementKind};
-use brain_index::{IndexStatus, NamespaceLexical};
+use brain_core::{SpaceId, StatementId, StatementKind};
+use brain_index::{IndexStatus, SpaceAddress, SpaceLexical};
 use glommio::timer::sleep;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
@@ -27,8 +27,27 @@ use crate::test_support::run_in_glommio;
 /// op to a different namespace's index than the test reads.
 const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
 
+/// The space these fixtures write into.
+fn home_space() -> SpaceId {
+    SpaceId::from([0x2Au8; 16])
+}
+
+fn home() -> SpaceAddress {
+    SpaceAddress::new(NS, home_space())
+}
+
 fn fresh_shard() -> (
     TempDir,
+    std::sync::Arc<brain_index::LexicalIndexes>,
+    brain_index::IndexHandle,
+) {
+    let (dir, _, indexes, handle) = fresh_shard_with_dirs();
+    (dir, indexes, handle)
+}
+
+fn fresh_shard_with_dirs() -> (
+    TempDir,
+    crate::index::text_indexer::ShardLexicalDirs,
     std::sync::Arc<brain_index::LexicalIndexes>,
     brain_index::IndexHandle,
 ) {
@@ -37,18 +56,18 @@ fn fresh_shard() -> (
         brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
             .expect("reconcile fresh shard catalog");
     let dirs = crate::index::text_indexer::ShardLexicalDirs::from_catalog(catalog);
-    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = SpaceLexical::open(&dirs, home()).expect("open");
     assert!(
         matches!(startup.statements_status, IndexStatus::NeedsRebuild { .. }),
-        "an empty lexical directory means the namespace's rows have not been indexed, which a rebuild is what settles",
+        "an empty lexical directory means the space's rows have not been indexed, which a rebuild is what settles",
     );
-    let indexes = crate::index::text_indexer::lexical_indexes(dirs);
+    let indexes = crate::index::text_indexer::lexical_indexes(dirs.clone());
     let handle = indexes
-        .get(NS)
-        .expect("get lexical namespace")
+        .get(home())
+        .expect("get lexical space")
         .statements
         .clone();
-    (dir, indexes, handle)
+    (dir, dirs, indexes, handle)
 }
 
 fn spawn_drain(
@@ -114,10 +133,11 @@ fn dispatch_upsert_then_query_returns_hit() {
                 kind: StatementKind::Fact,
                 confidence: 0.85,
                 extracted_at_unix_ms: 1_700_000_000_000,
-                space_id: [0u8; 16],
+                space: home_space(),
                 session_id: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
 
         drop(dispatcher);
         task.await;
@@ -160,13 +180,19 @@ fn delete_removes_doc() {
                 kind: StatementKind::Fact,
                 confidence: 0.6,
                 extracted_at_unix_ms: 0,
-                space_id: [0u8; 16],
+                space: home_space(),
                 session_id: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         dispatcher
-            .dispatch(StatementTextOp::Delete { namespace: NS, id })
-            .await;
+            .dispatch(StatementTextOp::Delete {
+                namespace: NS,
+                space: home_space(),
+                id,
+            })
+            .await
+            .expect("the indexer accepts the op");
         drop(dispatcher);
         task.await;
 
@@ -195,16 +221,19 @@ fn supersede_pattern_delete_then_upsert() {
                 kind: StatementKind::Preference,
                 confidence: 0.7,
                 extracted_at_unix_ms: 0,
-                space_id: [0u8; 16],
+                space: home_space(),
                 session_id: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         dispatcher
             .dispatch(StatementTextOp::Delete {
                 namespace: NS,
+                space: home_space(),
                 id: old_id,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         dispatcher
             .dispatch(StatementTextOp::Upsert {
                 namespace: NS,
@@ -216,10 +245,11 @@ fn supersede_pattern_delete_then_upsert() {
                 kind: StatementKind::Preference,
                 confidence: 0.9,
                 extracted_at_unix_ms: 1_000,
-                space_id: [0u8; 16],
+                space: home_space(),
                 session_id: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         drop(dispatcher);
         task.await;
 
@@ -252,10 +282,11 @@ fn commit_by_time_flushes_below_n() {
                 kind: StatementKind::Fact,
                 confidence: 0.5,
                 extracted_at_unix_ms: 0,
-                space_id: [0u8; 16],
+                space: home_space(),
                 session_id: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
 
         // The worker commits on its interval, not on a count. Poll rather
         // than sleep a fixed window: see `wait_for_count`.
@@ -291,10 +322,11 @@ fn upsert_round_trips_metadata_fields() {
                 kind: StatementKind::Event,
                 confidence: 0.65,
                 extracted_at_unix_ms: 1_700_000_000_000,
-                space_id: [0u8; 16],
+                space: home_space(),
                 session_id: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         drop(dispatcher);
         task.await;
 
@@ -365,4 +397,93 @@ async fn wait_for_count(mut probe: impl FnMut() -> usize, want: usize, budget: D
         }
         sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// A statement written in one space is indexed there and a lexical read of
+/// another space of the same namespace does not see it; erasing the space
+/// removes its statement index directory.
+#[test]
+fn a_statement_stays_in_its_space_and_leaves_with_it() {
+    run_in_glommio(|| async {
+        use brain_index::{
+            LexicalDirs, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
+            TantivyLexicalRetriever,
+        };
+
+        let (_dir, dirs, indexes, handle) = fresh_shard_with_dirs();
+        let (dispatcher, task) = spawn_drain(
+            indexes.clone(),
+            CommitPolicy::new(1, Duration::from_secs(60)),
+        );
+        let space_b = SpaceId::from([0x3Bu8; 16]);
+        dispatcher
+            .dispatch(StatementTextOp::Upsert {
+                namespace: NS,
+                id: StatementId::from([21u8; 16]),
+                subject_canonical_name: "Farah".into(),
+                predicate_id: 1,
+                predicate_name: "collects".into(),
+                object_text: "astrolabes".into(),
+                kind: StatementKind::Fact,
+                confidence: 0.8,
+                extracted_at_unix_ms: 0,
+                space: home_space(),
+                session_id: 0,
+            })
+            .await
+            .expect("the indexer accepts the op");
+        let got = wait_for_count(
+            || count_hits_on_field(&handle.index, "object_text", "astrolabes"),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(got, 1);
+
+        let retriever = TantivyLexicalRetriever::new(indexes.clone());
+        let query = LexicalQuery {
+            terms: vec!["astrolabes".into()],
+            ..Default::default()
+        };
+        let cfg = LexicalRetrieverConfig::default();
+        let in_b = retriever
+            .retrieve(NS, &[space_b], &query, LexicalScope::StatementText, &cfg)
+            .expect("read B");
+        assert!(in_b.is_empty(), "space B must not see space A's statement");
+        let in_a = retriever
+            .retrieve(
+                NS,
+                &[home_space()],
+                &query,
+                LexicalScope::StatementText,
+                &cfg,
+            )
+            .expect("read A");
+        assert_eq!(in_a.len(), 1);
+
+        let dir_a = dirs
+            .dir(home(), LexicalScope::StatementText)
+            .expect("space A's directory");
+        assert!(dir_a.is_dir());
+        let (ack_tx, ack_rx) = flume::bounded(1);
+        dispatcher
+            .dispatch(StatementTextOp::PurgeSpace {
+                namespace: NS,
+                space: home_space(),
+                ack: ack_tx,
+            })
+            .await
+            .expect("the indexer accepts the op");
+        ack_rx
+            .recv_async()
+            .await
+            .expect("the indexer acknowledges the space erase");
+        assert!(
+            !dir_a.exists(),
+            "an erased space's statement index directory is removed before the ack",
+        );
+
+        drop(dispatcher);
+        task.await;
+    })
 }

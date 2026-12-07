@@ -177,7 +177,7 @@ pub struct HypeGenerator {
     /// the id packs `namespace | space_ord | slot | version`), so resolving
     /// the store needs no registry lookup.
     stores: NamespaceStores,
-    text_dispatcher: Arc<brain_ops::index::text_indexer::MemoryTextDispatcher>,
+    lexical: brain_ops::index::text_indexer::LexicalUpdates,
     cache: Arc<Mutex<LlmCacheDb>>,
     /// How many questions to ask for per memory (clamped to
     /// [`MAX_QUESTIONS_PER_MEMORY`]).
@@ -245,7 +245,7 @@ impl HypeGenerator {
         embedder: Arc<dyn Dispatcher>,
         index: Arc<RwLock<HypeHnswIndex>>,
         stores: NamespaceStores,
-        text_dispatcher: Arc<brain_ops::index::text_indexer::MemoryTextDispatcher>,
+        lexical: brain_ops::index::text_indexer::LexicalUpdates,
         cache: Arc<Mutex<LlmCacheDb>>,
         num_questions: usize,
     ) -> Self {
@@ -254,7 +254,7 @@ impl HypeGenerator {
             embedder,
             index,
             stores,
-            text_dispatcher,
+            lexical,
             cache,
             num_questions: num_questions.clamp(1, MAX_QUESTIONS_PER_MEMORY),
             hype_cleanup: Arc::default(),
@@ -427,7 +427,7 @@ impl HypeGenerator {
         let mut failure = None;
         match brain_ops::index::text_indexer::reindex_with_questions(
             &store,
-            &self.text_dispatcher,
+            &self.lexical,
             memory_id,
             questions,
         )
@@ -659,7 +659,7 @@ impl HypeGenerator {
         let mut failure = None;
         match brain_ops::index::text_indexer::reindex_with_questions(
             &store,
-            &self.text_dispatcher,
+            &self.lexical,
             memory_id,
             questions,
         )
@@ -1408,7 +1408,10 @@ mod tests {
             Arc::new(UnreachableEmbedder),
             index,
             stores.clone(),
-            Arc::new(text_dispatcher),
+            brain_ops::index::text_indexer::LexicalUpdates::new(
+                Some(Arc::new(text_dispatcher)),
+                None,
+            ),
             cache,
             4,
         );
@@ -1446,7 +1449,10 @@ mod tests {
             Arc::new(QuestionEmbedder),
             index,
             stores.clone(),
-            Arc::new(text_dispatcher),
+            brain_ops::index::text_indexer::LexicalUpdates::new(
+                Some(Arc::new(text_dispatcher)),
+                None,
+            ),
             cache,
             1,
         );
@@ -1477,7 +1483,10 @@ mod tests {
             Arc::new(QuestionEmbedder),
             index,
             stores.clone(),
-            Arc::new(text_dispatcher),
+            brain_ops::index::text_indexer::LexicalUpdates::new(
+                Some(Arc::new(text_dispatcher)),
+                None,
+            ),
             cache,
             1,
         );

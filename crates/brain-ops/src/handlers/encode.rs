@@ -877,11 +877,11 @@ fn build_encode_artifacts(
         },
         EncodeTraceIndex {
             name: "memory_text".into(),
-            status: ok_or_skip(ctx.memory_text_dispatcher.is_some()),
+            status: ok_or_skip(ctx.lexical.indexes_memories()),
         },
         EncodeTraceIndex {
             name: "statement_text".into(),
-            status: ok_or_skip(has_statements && ctx.statement_text_dispatcher.is_some()),
+            status: ok_or_skip(has_statements && ctx.lexical.indexes_statements()),
         },
     ];
 

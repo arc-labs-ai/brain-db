@@ -288,9 +288,8 @@ impl EntityTypeQnames {
     /// `namespace_id` → name, answering [`NamespaceId::SYSTEM`] from the
     /// constant rather than the registry.
     ///
-    /// Every client compares a type against the built-in prefix, so that
-    /// prefix must not depend on whether `namespace::seed_system_namespace`
-    /// has run on the database being read.
+    /// Every client compares a type against the built-in prefix, and the
+    /// reserved namespace has no registry row to read it from.
     fn namespace_name(&mut self, rtxn: &ReadTransaction, namespace_id: u32) -> Option<String> {
         if namespace_id == NamespaceId::SYSTEM.raw() {
             return Some(SYSTEM_SCHEMA_NAMESPACE.to_string());
@@ -555,15 +554,15 @@ mod tests {
         assert_eq!(qname(&db, orphan), "");
     }
 
-    /// Clients compare every type against the built-in prefix, so it must
-    /// hold whether or not the system namespace row has been seeded.
+    /// Clients compare every type against the built-in prefix, and the
+    /// reserved system namespace has no registry row to read it from.
     #[test]
-    fn the_system_prefix_does_not_depend_on_the_seeded_row() {
+    fn the_system_prefix_needs_no_registry_row() {
         let (_d, db) = open_db();
         let rtxn = db.begin_read().unwrap();
-        let seeded = crate::namespace::namespace_name(&rtxn, NamespaceId::SYSTEM).unwrap();
+        let row = crate::namespace::namespace_row(&rtxn, NamespaceId::SYSTEM).unwrap();
         drop(rtxn);
-        assert_eq!(seeded, None, "no system row was written by this fixture");
+        assert_eq!(row, None, "the system namespace has no registry row");
 
         let person = intern(&db, NamespaceId::SYSTEM.raw(), SPACE_BASE, "Person");
         assert_eq!(qname(&db, person), "brain:Person");
