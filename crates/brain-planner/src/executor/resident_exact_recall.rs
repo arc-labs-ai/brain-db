@@ -5,7 +5,8 @@ use brain_core::{EntityId, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_index::{RankedItem, RankedItemId};
 use brain_metadata::tables::edge::{
-    list_memory_edges_from_checked, visit_memory_incident_edges, MemoryEdgePage,
+    derived_by as edge_derived_by, list_memory_edges_from_checked, origin as edge_origin,
+    visit_memory_incident_edges, EdgeData, MemoryEdgePage,
 };
 use brain_metadata::{predicate_lookup_by_qname, DeclScope, PredicateOpError};
 
@@ -143,7 +144,7 @@ impl<'a> ExactRecallInputs<'a> {
         self.reserve_overlay_entries(1 + edges.len())?;
         let overlay = self.overlay_mut();
         for (kind, to, weight) in edges {
-            overlay.index_edge(PendingEdge {
+            overlay.link(PendingEdge {
                 from: id,
                 kind,
                 to,
@@ -171,7 +172,7 @@ impl<'a> ExactRecallInputs<'a> {
         weight: f32,
     ) -> RecallResult<()> {
         self.reserve_overlay_entries(1)?;
-        self.overlay_mut().index_edge(PendingEdge {
+        self.overlay_mut().link(PendingEdge {
             from: source,
             kind,
             to: target,
@@ -187,7 +188,7 @@ impl<'a> ExactRecallInputs<'a> {
         target: MemoryId,
     ) -> RecallResult<()> {
         self.reserve_overlay_entries(1)?;
-        self.overlay_mut().unlinks.insert((source, kind, target));
+        self.overlay_mut().unlink(source, kind, target);
         Ok(())
     }
 
@@ -196,12 +197,55 @@ impl<'a> ExactRecallInputs<'a> {
         self.overlay_mut().tombstones.insert(id);
         Ok(())
     }
+
+    /// The edges the transaction leaves out of `id` after its LINKs and UNLINKs apply in
+    /// operation order: one per `(kind, peer)` with the last LINK's weight. A symmetric edge
+    /// is out of both endpoints. Committed edges are not included.
+    pub fn pending_edges_from(&self, id: MemoryId) -> Vec<(EdgeKind, MemoryId, f32)> {
+        self.overlay
+            .as_ref()
+            .map_or_else(Vec::new, |overlay| overlay.merged_outgoing_edges(id))
+    }
+}
+
+impl PendingEdge {
+    /// Whether this is the edge `(from, kind, to)`; a symmetric kind matches either orientation.
+    fn is(&self, from: MemoryId, kind: EdgeKind, to: MemoryId) -> bool {
+        self.kind == kind
+            && ((self.from == from && self.to == to)
+                || (kind.is_symmetric() && self.from == to && self.to == from))
+    }
+}
+
+/// The edge data commit stores for a client LINK.
+fn linked_edge_data(weight: f32) -> EdgeData {
+    EdgeData::new(weight, edge_origin::EXPLICIT, edge_derived_by::CLIENT, 0)
 }
 
 impl RecallTxnOverlay {
     fn unlink_matches(&self, from: MemoryId, kind: EdgeKind, to: MemoryId) -> bool {
         self.unlinks.contains(&(from, kind, to))
             || (kind.is_symmetric() && self.unlinks.contains(&(to, kind, from)))
+    }
+
+    /// A LINK restores an edge an earlier UNLINK in the transaction removed.
+    fn link(&mut self, edge: PendingEdge) {
+        self.unlinks.remove(&(edge.from, edge.kind, edge.to));
+        if edge.kind.is_symmetric() {
+            self.unlinks.remove(&(edge.to, edge.kind, edge.from));
+        }
+        self.index_edge(edge);
+    }
+
+    /// An UNLINK removes every earlier pending LINK of the edge and hides the committed edge
+    /// until a later LINK restores it.
+    fn unlink(&mut self, from: MemoryId, kind: EdgeKind, to: MemoryId) {
+        for endpoint in [from, to] {
+            if let Some(edges) = self.edges_by_endpoint.get_mut(&endpoint) {
+                edges.retain(|edge| !edge.is(from, kind, to));
+            }
+        }
+        self.unlinks.insert((from, kind, to));
     }
 
     fn index_edge(&mut self, edge: PendingEdge) {
@@ -220,6 +264,73 @@ impl RecallTxnOverlay {
     /// Pending links and inline encode edges that have `id` at either end.
     fn edges_at(&self, id: MemoryId) -> &[PendingEdge] {
         self.edges_by_endpoint.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Pending edges out of `id` as `(kind, peer, weight)` in operation order: every edge from
+    /// `id`, and every symmetric edge into `id` read from its far end. A self-edge appears once.
+    fn outgoing_edges(&self, id: MemoryId) -> impl Iterator<Item = (EdgeKind, MemoryId, f32)> + '_ {
+        self.edges_at(id).iter().filter_map(move |edge| {
+            if edge.from == id {
+                Some((edge.kind, edge.to, edge.weight))
+            } else if edge.kind.is_symmetric() {
+                Some((edge.kind, edge.from, edge.weight))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// One pending edge out of `id` per `(kind, peer)`, carrying the last LINK's weight, in the
+    /// order each key was first linked.
+    fn merged_outgoing_edges(&self, id: MemoryId) -> Vec<(EdgeKind, MemoryId, f32)> {
+        let mut merged: Vec<(EdgeKind, MemoryId, f32)> = Vec::new();
+        let mut slots: HashMap<(EdgeKind, MemoryId), usize> = HashMap::new();
+        for (kind, peer, weight) in self.outgoing_edges(id) {
+            match slots.entry((kind, peer)) {
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    merged[*slot.get()].2 = weight;
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(merged.len());
+                    merged.push((kind, peer, weight));
+                }
+            }
+        }
+        merged
+    }
+
+    /// Lays the pending edges out of `id` over its committed rows as commit stores them. A
+    /// pending LINK of a committed `(kind, peer)` replaces that row's data and adds no row. Any
+    /// other pending edge becomes a new row when `admit` accepts its peer. Edges to a peer the
+    /// transaction forgot are skipped. Returns the number of rows added.
+    fn apply_pending_edges(
+        &self,
+        id: MemoryId,
+        rows: &mut Vec<(EdgeKind, MemoryId, EdgeData)>,
+        mut admit: impl FnMut(MemoryId) -> RecallResult<bool>,
+    ) -> RecallResult<u64> {
+        let pending = self.merged_outgoing_edges(id);
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let committed: HashMap<(EdgeKind, MemoryId), usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, peer, _))| ((*kind, *peer), index))
+            .collect();
+        let mut added = 0_u64;
+        for (kind, peer, weight) in pending {
+            if self.is_tombstoned(peer) {
+                continue;
+            }
+            if let Some(index) = committed.get(&(kind, peer)) {
+                rows[*index].2 = linked_edge_data(weight);
+            } else if admit(peer)? {
+                rows.push((kind, peer, linked_edge_data(weight)));
+                added += 1;
+            }
+        }
+        Ok(added)
     }
 
     fn is_tombstoned(&self, id: MemoryId) -> bool {
@@ -875,7 +986,10 @@ impl<'a> RecallPipeline<'a> {
                     envelope.admit(&[budget])?;
                     enforce_ceiling(budget.rows(), GRAPH_EDGE_ENTRIES as u64)?;
                     enforce_ceiling(budget.candidates(), GRAPH_EDGE_ENTRIES as u64)?;
-                    enforce_ceiling(budget.fanout(), GRAPH_EDGE_ENTRIES as u64)?;
+                    if budget.fanout() == 0 {
+                        return Err(invalid);
+                    }
+                    enforce_ceiling(budget.fanout(), GRAPH_FANOUT as u64)?;
                     graph_budget = Some(budget);
                 }
                 _ => return Err(invalid),
@@ -962,38 +1076,71 @@ fn claim_predicate(
     }
 }
 
-/// Keeps a claim only while one of its evidence memories is active in the pinned generation, and
-/// cites only the active ones.
+/// Keeps a claim only while one of its evidence memories is active in the pinned generation and
+/// not forgotten by the reading transaction, and cites only those.
 fn retain_active_claims(
     context: &ExecutionContext<'_>,
     memories: &MemoryTable,
     scope: RowScope,
+    overlay: Option<&RecallTxnOverlay>,
     claims: Vec<CellClaim>,
+) -> RecallResult<Vec<CellClaim>> {
+    let kept = retain_live_cites(claims, |id| {
+        context.check()?;
+        if overlay.is_some_and(|overlay| overlay.is_tombstoned(id)) {
+            return Ok(false);
+        }
+        let row = memories
+            .get(id.to_be_bytes())
+            .map_err(ResidentSpaceRecordsError::from)?
+            .map(|row| row.value());
+        Ok(row.is_some_and(|row| {
+            row.is_active()
+                && row.namespace_id == scope.namespace_id
+                && row.space_id_bytes == scope.space_id_bytes
+        }))
+    })?;
+    context.check()?;
+    Ok(kept)
+}
+
+/// Keeps each claim with only the cites `is_live` accepts; a claim left with none is dropped.
+fn retain_live_cites(
+    claims: Vec<CellClaim>,
+    mut is_live: impl FnMut(MemoryId) -> RecallResult<bool>,
 ) -> RecallResult<Vec<CellClaim>> {
     let mut kept = Vec::with_capacity(claims.len());
     for mut claim in claims {
-        let mut active = Vec::with_capacity(claim.cites.len());
+        let mut live = Vec::with_capacity(claim.cites.len());
         for id in claim.cites.drain(..) {
-            context.check()?;
-            let row = memories
-                .get(id.to_be_bytes())
-                .map_err(ResidentSpaceRecordsError::from)?
-                .map(|row| row.value());
-            if row.is_some_and(|row| {
-                row.is_active()
-                    && row.namespace_id == scope.namespace_id
-                    && row.space_id_bytes == scope.space_id_bytes
-            }) {
-                active.push(id);
+            if is_live(id)? {
+                live.push(id);
             }
         }
-        if !active.is_empty() {
-            claim.cites = active;
+        if !live.is_empty() {
+            claim.cites = live;
             kept.push(claim);
         }
     }
-    context.check()?;
     Ok(kept)
+}
+
+/// The bounds one graph walk runs under: the lower of the plan's and the caller's edge-entry
+/// limit, and the plan's per-seed fanout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GraphWalkLimits {
+    edge_entries: usize,
+    fanout: usize,
+}
+
+impl GraphWalkLimits {
+    fn new(budget: OperatorBudget, limits: RecallLimits) -> Self {
+        let bound = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
+        Self {
+            edge_entries: limits.graph_edge_entries.min(bound(budget.rows())),
+            fanout: bound(budget.fanout()),
+        }
+    }
 }
 
 fn enforce_ceiling(count: u64, ceiling: u64) -> Result<(), QueryBudgetError> {
@@ -1011,7 +1158,7 @@ impl ResidentSpaceUse {
         table: &MemoryTable,
         direct: &[FusedItem],
         accepts: &impl Fn(&MemoryMetadata) -> bool,
-        edge_limit: usize,
+        limits: GraphWalkLimits,
         overlay: Option<&RecallTxnOverlay>,
     ) -> RecallResult<(Vec<(MemoryId, usize)>, u64)> {
         let direct_ids: HashSet<_> = direct
@@ -1045,18 +1192,18 @@ impl ResidentSpaceUse {
                 let mut visit =
                     |from: MemoryId, kind: EdgeKind, to: MemoryId| -> RecallResult<()> {
                         entries += 1;
-                        if entries > edge_limit {
+                        if entries > limits.edge_entries {
                             return Err(ResidentSpaceRecordsError::SearchBudget {
                                 resource: "graph edge entry",
-                                limit: edge_limit as u64,
+                                limit: limits.edge_entries as u64,
                             }
                             .into());
                         }
                         fanout += 1;
-                        if fanout > GRAPH_FANOUT {
+                        if fanout > limits.fanout {
                             return Err(ResidentSpaceRecordsError::SearchBudget {
                                 resource: "graph fanout",
-                                limit: GRAPH_FANOUT as u64,
+                                limit: limits.fanout as u64,
                             }
                             .into());
                         }
@@ -1349,7 +1496,7 @@ impl ResidentSpaceUse {
                             &table,
                             &ranks,
                             &accepts,
-                            inputs.limits.graph_edge_entries,
+                            GraphWalkLimits::new(graph_budget, inputs.limits),
                             inputs.overlay.as_ref(),
                         )?;
                         enforce_ceiling(
@@ -1481,7 +1628,12 @@ impl ResidentSpaceUse {
         }
 
         let claim = match &claim_lane {
-            Some(lane) => Some(self.read_claim_lane(&context, lane, metrics.as_mut())?),
+            Some(lane) => Some(self.read_claim_lane(
+                &context,
+                lane,
+                inputs.overlay.as_ref(),
+                metrics.as_mut(),
+            )?),
             None => None,
         };
 
@@ -1500,6 +1652,7 @@ impl ResidentSpaceUse {
         &self,
         context: &ExecutionContext<'_>,
         lane: &ClaimReadPlan,
+        overlay: Option<&RecallTxnOverlay>,
         metrics: Option<&mut ExactRecallMetrics>,
     ) -> RecallResult<ClaimOutcome> {
         let started = Instant::now();
@@ -1524,9 +1677,10 @@ impl ResidentSpaceUse {
                 .open_table(MEMORIES_TABLE)
                 .map_err(ResidentSpaceRecordsError::from)?;
             let held = reading.claims.len() + reading.contesting.len();
-            reading.claims = retain_active_claims(context, &memories, scope, reading.claims)?;
+            reading.claims =
+                retain_active_claims(context, &memories, scope, overlay, reading.claims)?;
             reading.contesting =
-                retain_active_claims(context, &memories, scope, reading.contesting)?;
+                retain_active_claims(context, &memories, scope, overlay, reading.contesting)?;
             let dropped = held - reading.claims.len() - reading.contesting.len();
             if reading.claims.is_empty() {
                 reading.cardinality = None;
@@ -1723,52 +1877,24 @@ impl ResidentSpaceUse {
                     self.read_edge_peer(table, *peer)?;
                 }
                 if let Some(overlay) = overlay {
-                    let pending = overlay.edges_at(id);
-                    let mut seen: HashSet<(EdgeKind, MemoryId)> = if pending.is_empty() {
-                        HashSet::new()
-                    } else {
-                        edges
-                            .rows
-                            .iter()
-                            .map(|(kind, peer, _)| (*kind, *peer))
-                            .collect()
-                    };
-                    for edge in pending {
-                        let (kind, peer) = (edge.kind, edge.to);
-                        if edge.from != id
-                            || overlay.unlink_matches(id, kind, peer)
-                            || overlay.is_tombstoned(peer)
-                            || !seen.insert((kind, peer))
-                        {
-                            continue;
-                        }
+                    let added = overlay.apply_pending_edges(id, &mut edges.rows, |peer| {
                         let peer_is_live = if let Some((row, _)) = overlay.pending(peer) {
                             row.is_active() && !row.is_tombstoned()
                         } else {
                             let row = self.read_edge_peer(table, peer)?;
                             row.is_active() && !row.is_tombstoned()
                         };
-                        if !peer_is_live {
-                            continue;
+                        if peer_is_live {
+                            edge_allowance = edge_allowance.checked_sub(1).ok_or(
+                                ResidentSpaceRecordsError::SearchBudget {
+                                    resource: "response edge",
+                                    limit: edge_limit,
+                                },
+                            )?;
                         }
-                        edge_allowance = edge_allowance.checked_sub(1).ok_or(
-                            ResidentSpaceRecordsError::SearchBudget {
-                                resource: "response edge",
-                                limit: edge_limit,
-                            },
-                        )?;
-                        edges.total += 1;
-                        edges.rows.push((
-                            kind,
-                            peer,
-                            brain_metadata::tables::edge::EdgeData::new(
-                                edge.weight,
-                                brain_metadata::tables::edge::origin::EXPLICIT,
-                                brain_metadata::tables::edge::derived_by::CLIENT,
-                                0,
-                            ),
-                        ));
-                    }
+                        Ok(peer_is_live)
+                    })?;
+                    edges.total += added;
                 }
                 context.check()?;
                 Some(edges)
@@ -1992,14 +2118,340 @@ mod tests {
             .unwrap();
         inputs.overlay_tombstone(target).unwrap();
         let overlay = inputs.overlay.expect("overlay attached");
-        assert_eq!(overlay.edges_at(source).len(), 1);
-        assert_eq!(overlay.edges_at(target).len(), 1);
+        assert!(overlay.edges_at(source).is_empty());
+        assert!(overlay.edges_at(target).is_empty());
+        assert_eq!(overlay.entries, 4);
         assert!(overlay.encodes[&source].terms.contains("cue"));
         assert!(overlay
             .unlinks
             .contains(&(source, brain_core::EdgeKind::References, target)));
         assert!(overlay.tombstones.contains(&target));
         assert!(overlay.encodes.contains_key(&source));
+    }
+
+    fn id(raw: u128) -> MemoryId {
+        MemoryId::from_raw(raw)
+    }
+
+    fn committed_row(
+        kind: EdgeKind,
+        peer: MemoryId,
+        weight: f32,
+    ) -> (EdgeKind, MemoryId, EdgeData) {
+        (
+            kind,
+            peer,
+            EdgeData::new(weight, edge_origin::EXPLICIT, edge_derived_by::CLIENT, 7),
+        )
+    }
+
+    #[test]
+    fn pending_symmetric_link_is_listed_from_both_endpoints() {
+        for (kind, weight) in [(EdgeKind::SimilarTo, 0.6), (EdgeKind::Contradicts, -0.4)] {
+            let mut inputs = recall_inputs();
+            inputs.overlay_link(id(1), kind, id(2), weight).unwrap();
+            assert_eq!(inputs.pending_edges_from(id(1)), [(kind, id(2), weight)]);
+            assert_eq!(inputs.pending_edges_from(id(2)), [(kind, id(1), weight)]);
+            let overlay = inputs.overlay.as_ref().unwrap();
+            let mut rows = Vec::new();
+            let added = overlay
+                .apply_pending_edges(id(2), &mut rows, |_| Ok(true))
+                .unwrap();
+            assert_eq!(added, 1);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].0, rows[0].1, rows[0].2.weight),
+                (kind, id(1), weight)
+            );
+        }
+    }
+
+    #[test]
+    fn pending_asymmetric_link_is_not_listed_from_target() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::Caused, id(2), 0.5)
+            .unwrap();
+        assert_eq!(
+            inputs.pending_edges_from(id(1)),
+            [(EdgeKind::Caused, id(2), 0.5)]
+        );
+        assert!(inputs.pending_edges_from(id(2)).is_empty());
+    }
+
+    #[test]
+    fn pending_symmetric_self_edge_is_listed_once() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::SimilarTo, id(1), 0.3)
+            .unwrap();
+        assert_eq!(
+            inputs.pending_edges_from(id(1)),
+            [(EdgeKind::SimilarTo, id(1), 0.3)]
+        );
+    }
+
+    #[test]
+    fn reversed_symmetric_unlink_removes_pending_link_from_both_ends() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::SimilarTo, id(2), 0.6)
+            .unwrap();
+        inputs
+            .overlay_unlink(id(2), EdgeKind::SimilarTo, id(1))
+            .unwrap();
+        assert!(inputs.pending_edges_from(id(1)).is_empty());
+        assert!(inputs.pending_edges_from(id(2)).is_empty());
+        let overlay = inputs.overlay.as_ref().unwrap();
+        assert!(overlay.unlink_matches(id(1), EdgeKind::SimilarTo, id(2)));
+        assert!(overlay.unlink_matches(id(2), EdgeKind::SimilarTo, id(1)));
+    }
+
+    #[test]
+    fn pending_link_replaces_committed_weight() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.9)
+            .unwrap();
+        let overlay = inputs.overlay.as_ref().unwrap();
+        let mut rows = vec![committed_row(EdgeKind::References, id(2), 0.2)];
+        let added = overlay
+            .apply_pending_edges(id(1), &mut rows, |_| {
+                panic!("a replaced committed edge is not admitted again")
+            })
+            .unwrap();
+        assert_eq!(added, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, linked_edge_data(0.9));
+    }
+
+    #[test]
+    fn repeated_pending_link_keeps_last_weight() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.3)
+            .unwrap();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.8)
+            .unwrap();
+        assert_eq!(
+            inputs.pending_edges_from(id(1)),
+            [(EdgeKind::References, id(2), 0.8)]
+        );
+        let overlay = inputs.overlay.as_ref().unwrap();
+        let mut admitted = 0;
+        let mut rows = Vec::new();
+        let added = overlay
+            .apply_pending_edges(id(1), &mut rows, |_| {
+                admitted += 1;
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!((added, admitted, rows.len()), (1, 1, 1));
+        assert_eq!(rows[0].2.weight, 0.8);
+    }
+
+    #[test]
+    fn pending_edges_skip_forgotten_and_refused_peers() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.3)
+            .unwrap();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(3), 0.4)
+            .unwrap();
+        inputs.overlay_tombstone(id(2)).unwrap();
+        let overlay = inputs.overlay.as_ref().unwrap();
+        let mut rows = Vec::new();
+        let added = overlay
+            .apply_pending_edges(id(1), &mut rows, |peer| {
+                assert_eq!(peer, id(3));
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(added, 0);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn unlink_then_link_keeps_edge() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_unlink(id(1), EdgeKind::References, id(2))
+            .unwrap();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.7)
+            .unwrap();
+        assert_eq!(
+            inputs.pending_edges_from(id(1)),
+            [(EdgeKind::References, id(2), 0.7)]
+        );
+        let overlay = inputs.overlay.as_ref().unwrap();
+        assert!(!overlay.unlink_matches(id(1), EdgeKind::References, id(2)));
+
+        let mut symmetric = recall_inputs();
+        symmetric
+            .overlay_unlink(id(2), EdgeKind::SimilarTo, id(1))
+            .unwrap();
+        symmetric
+            .overlay_link(id(1), EdgeKind::SimilarTo, id(2), 0.5)
+            .unwrap();
+        let overlay = symmetric.overlay.as_ref().unwrap();
+        assert!(!overlay.unlink_matches(id(2), EdgeKind::SimilarTo, id(1)));
+        assert_eq!(
+            symmetric.pending_edges_from(id(2)),
+            [(EdgeKind::SimilarTo, id(1), 0.5)]
+        );
+    }
+
+    #[test]
+    fn link_then_unlink_drops_edge() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.7)
+            .unwrap();
+        inputs
+            .overlay_unlink(id(1), EdgeKind::References, id(2))
+            .unwrap();
+        assert!(inputs.pending_edges_from(id(1)).is_empty());
+        let overlay = inputs.overlay.as_ref().unwrap();
+        assert!(overlay.unlink_matches(id(1), EdgeKind::References, id(2)));
+
+        let mut reversed = recall_inputs();
+        reversed
+            .overlay_link(id(1), EdgeKind::Caused, id(2), 0.7)
+            .unwrap();
+        reversed
+            .overlay_unlink(id(2), EdgeKind::Caused, id(1))
+            .unwrap();
+        assert_eq!(
+            reversed.pending_edges_from(id(1)),
+            [(EdgeKind::Caused, id(2), 0.7)]
+        );
+    }
+
+    fn cell_claim(cites: Vec<MemoryId>) -> CellClaim {
+        let subject = EntityId::from_bytes([0x7A; 16]);
+        let entry = brain_core::EvidenceEntry::from_parts(
+            cites[0],
+            brain_core::SourceGroup::from_group_id(1),
+            0.9,
+            1,
+            brain_core::ExtractorId::from(0),
+        );
+        let statement = brain_core::Statement::new_root(
+            brain_core::StatementId::new(),
+            brain_core::StatementKind::Attribute,
+            brain_core::SubjectRef::Entity(subject),
+            PredicateId::from(42),
+            brain_core::StatementObject::Value(brain_core::StatementValue::Text("v".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+            0.95,
+            brain_core::EvidenceRef::inline_from_slice(&[entry]),
+            brain_core::ExtractorId::from(0),
+            1,
+            1,
+        );
+        CellClaim { statement, cites }
+    }
+
+    #[test]
+    fn claim_whose_cites_the_transaction_forgot_is_dropped() {
+        let mut inputs = recall_inputs();
+        inputs.overlay_tombstone(id(1)).unwrap();
+        let overlay = inputs.overlay.as_ref().unwrap();
+        let sole = cell_claim(vec![id(1)]);
+        let shared = cell_claim(vec![id(1), id(2)]);
+        let held = 2;
+        let kept = retain_live_cites(vec![sole, shared.clone()], |cite| {
+            Ok(!overlay.is_tombstoned(cite))
+        })
+        .unwrap();
+        assert_eq!(held - kept.len(), 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].statement, shared.statement);
+        assert_eq!(kept[0].cites, [id(2)]);
+    }
+
+    #[test]
+    fn graph_walk_takes_the_lower_edge_limit_and_the_plan_fanout() {
+        let budget = OperatorBudget::new(2, 2, 0, 1);
+        let plan_lower = RecallLimits {
+            graph_edge_entries: 5,
+            ..RecallLimits::default()
+        };
+        let caller_lower = RecallLimits {
+            graph_edge_entries: 1,
+            ..RecallLimits::default()
+        };
+        assert_eq!(
+            GraphWalkLimits::new(budget, plan_lower),
+            GraphWalkLimits {
+                edge_entries: 2,
+                fanout: 1
+            }
+        );
+        assert_eq!(
+            GraphWalkLimits::new(budget, caller_lower),
+            GraphWalkLimits {
+                edge_entries: 1,
+                fanout: 1
+            }
+        );
+        assert_eq!(
+            GraphWalkLimits::new(budget, recall_inputs().with_graph_edge_entries(9).limits),
+            GraphWalkLimits::new(budget, recall_inputs().limits),
+        );
+    }
+
+    #[test]
+    fn validate_refuses_graph_fanout_over_ceiling() {
+        let (bound, scope) = physical_scope();
+        let budget = OperatorBudget::new(200, 200, 200, 200);
+        let graph = |fanout: u64| {
+            PhysicalPlan::leaf(
+                &bound,
+                scope,
+                AccessStrategy::Graph,
+                OperatorBudget::new(100, 100, 0, fanout),
+                crate::query::Estimate::Unknown,
+            )
+            .expect("valid leaf")
+        };
+        let plan = |fanout| {
+            production_shape(
+                PhysicalPlan::fuse(
+                    vec![
+                        plan_leaf(&bound, scope, AccessStrategy::GenerationPostings),
+                        graph(fanout),
+                    ],
+                    NonZeroU32::MIN,
+                    budget,
+                    crate::query::Estimate::Unknown,
+                )
+                .expect("two lane fuse"),
+            )
+        };
+        let envelope = || QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000));
+        let accepted =
+            RecallPipeline::validate(&plan(GRAPH_FANOUT as u64), &recall_inputs(), envelope())
+                .expect("fanout at the ceiling validates");
+        assert_eq!(
+            accepted.graph_budget.map(|budget| budget.fanout()),
+            Some(GRAPH_FANOUT as u64)
+        );
+        assert!(RecallPipeline::validate(
+            &plan(GRAPH_FANOUT as u64 + 1),
+            &recall_inputs(),
+            envelope()
+        )
+        .is_err());
+        assert!(matches!(
+            RecallPipeline::validate(&plan(0), &recall_inputs(), envelope()),
+            Err(QueryExecutionError::InvalidRecallPlan)
+        ));
     }
 
     #[test]

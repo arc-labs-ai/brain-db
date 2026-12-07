@@ -11,6 +11,7 @@ use super::super::super::logical::{
 };
 use super::super::RowPredicateSummary;
 use super::*;
+use crate::recall_limits::GRAPH_FANOUT;
 
 fn bound(generation: u128, dimension: Option<usize>) -> BoundQuery {
     let namespace = NamespaceUuid::parse_dir_name("00000000-0000-0000-0000-000000000001").unwrap();
@@ -49,6 +50,18 @@ fn recall(bound: &BoundQuery, include_edges: bool) -> LogicalPlan {
     let fused = LogicalPlan::Fuse(Fuse::new(lanes).unwrap());
     let limited = LogicalPlan::Limit(Limit::new(fused, bound.limit().get()).unwrap());
     LogicalPlan::Hydrate(Hydrate::new(limited, include_edges).unwrap())
+}
+
+/// The fusion of the unfiltered vector and lexical lanes a graph lane seeds from.
+fn seeds(bound: &BoundQuery) -> LogicalPlan {
+    let mut lanes = Vec::new();
+    if let Some(dimension) = bound.vector_dimension() {
+        lanes.push(LogicalPlan::AnnTopK(
+            AnnTopK::new(bound, dimension, 12).unwrap(),
+        ));
+    }
+    lanes.push(lexical(bound));
+    LogicalPlan::Fuse(Fuse::new(lanes).unwrap())
 }
 
 fn unary(plan: &PhysicalPlan, operator: UnaryOperator) -> &PhysicalPlan {
@@ -144,24 +157,16 @@ fn lowering_preserves_scope_on_every_leaf() {
 #[test]
 fn lowering_builds_graph_overlay_lanes() {
     let bound = bound(3, None);
-    let graph = LogicalPlan::GraphExpand(GraphExpand::new(lexical(&bound), 1, 1).unwrap());
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(seeds(&bound), 1, 1).unwrap());
     let overlay = LogicalPlan::TxnOverlay(TxnOverlay::new(lexical(&bound)).unwrap());
 
-    let graph_outcome =
-        PhysicalPlan::lower_exact_recall(&bound, &hydrate_ranked(&bound, graph)).unwrap();
-    let graph_plan = graph_outcome.pipeline().unwrap();
-    let graph_ranked = unary(
-        unary(
-            &graph_plan,
-            UnaryOperator::Hydrate {
-                include_edges: true,
-            },
-        ),
-        UnaryOperator::Limit(bound.limit()),
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&bound, &hydrate_ranked(&bound, graph)),
+        Err(ExactRecallLoweringError::InvalidShape {
+            operator: "GraphExpand",
+            cause: UnsupportedShape::GraphInputNotDirectLanes,
+        })
     );
-    let graph_lane = unary(graph_ranked, UnaryOperator::SingleLaneRrf { rrf_k: RRF_K });
-    access(graph_lane, AccessStrategy::Graph);
-    assert_eq!(graph_lane.budget().fanout(), GRAPH_EDGE_ENTRIES as u64);
 
     let overlay_outcome =
         PhysicalPlan::lower_exact_recall(&bound, &hydrate_ranked(&bound, overlay)).unwrap();
@@ -187,7 +192,7 @@ fn lowering_builds_graph_overlay_lanes() {
 #[test]
 fn lowering_fuses_three_ranked_lanes() {
     let bound = bound(3, Some(384));
-    let graph = LogicalPlan::GraphExpand(GraphExpand::new(lexical(&bound), 1, 1).unwrap());
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(seeds(&bound), 1, 1).unwrap());
     let vector = LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap());
     let lanes = vec![vector, lexical(&bound), graph];
     let logical = hydrate_ranked(&bound, LogicalPlan::Fuse(Fuse::new(lanes).unwrap()));
@@ -217,7 +222,7 @@ fn lowering_fuses_three_ranked_lanes() {
     access(lexical_lane, AccessStrategy::GenerationPostings);
     access(graph_lane, AccessStrategy::Graph);
 
-    let graph = LogicalPlan::GraphExpand(GraphExpand::new(lexical(&bound), 1, 1).unwrap());
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(seeds(&bound), 1, 1).unwrap());
     let overlay_fuse = LogicalPlan::Fuse(
         Fuse::new(vec![
             LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap()),
@@ -484,7 +489,7 @@ fn declared_cell() -> ClaimCell {
 fn lowering_keeps_claim_lane_outside_fusion() {
     let bound = bound(3, Some(384));
     let claim = ClaimLookup::new(&bound, declared_cell()).unwrap();
-    let graph = LogicalPlan::GraphExpand(GraphExpand::new(lexical(&bound), 1, 1).unwrap());
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(seeds(&bound), 1, 1).unwrap());
     let lanes = vec![
         LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap()),
         lexical(&bound),
@@ -530,4 +535,94 @@ fn lowering_keeps_claim_lane_outside_fusion() {
         in_fusion,
         Err(crate::query::logical::LogicalPlanError::IncompatibleInput { operator: "Fuse" })
     );
+}
+
+fn graph_recall(bound: &BoundQuery, graph_seeds: LogicalPlan, fanout: usize) -> LogicalPlan {
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(graph_seeds, 1, fanout).unwrap());
+    let lanes = vec![
+        LogicalPlan::AnnTopK(AnnTopK::new(bound, 384, 12).unwrap()),
+        lexical(bound),
+        graph,
+    ];
+    hydrate_ranked(bound, LogicalPlan::Fuse(Fuse::new(lanes).unwrap()))
+}
+
+fn graph_leaf_budget(plan: &ExactRecallPlan) -> OperatorBudget {
+    let mut budget = None;
+    visit(plan.pipeline().unwrap(), &mut |node| {
+        if let PhysicalPlan::Access(access) = node {
+            if access.strategy() == AccessStrategy::Graph {
+                budget = Some(node.budget());
+            }
+        }
+    });
+    budget.expect("graph access leaf")
+}
+
+#[test]
+fn graph_leaf_budget_carries_node_fanout() {
+    let bound = bound(3, Some(384));
+    for fanout in [1, GRAPH_FANOUT] {
+        let outcome =
+            PhysicalPlan::lower_exact_recall(&bound, &graph_recall(&bound, seeds(&bound), fanout))
+                .unwrap();
+        let budget = graph_leaf_budget(&outcome);
+        assert_eq!(budget.fanout(), fanout as u64);
+        assert_eq!(budget.rows(), GRAPH_EDGE_ENTRIES as u64);
+        assert_eq!(budget.candidates(), GRAPH_EDGE_ENTRIES as u64);
+    }
+
+    let logical = graph_recall(&bound, seeds(&bound), 1);
+    let rewritten = logical.rewrite(NonZeroUsize::new(2).unwrap());
+    let outcome = PhysicalPlan::lower_exact_recall(&bound, &rewritten).unwrap();
+    assert_eq!(graph_leaf_budget(&outcome).fanout(), 1);
+}
+
+#[test]
+fn graph_seeds_must_be_the_sibling_direct_lanes() {
+    let bound = bound(3, Some(384));
+    let vector = || LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap());
+    let reordered = LogicalPlan::Fuse(Fuse::new(vec![lexical(&bound), vector()]).unwrap());
+    assert!(PhysicalPlan::lower_exact_recall(&bound, &graph_recall(&bound, reordered, 1)).is_ok());
+
+    let filtered = || {
+        vec![
+            LogicalPlan::Filter(Filter::new(vector(), RowPredicateSummary::Filtered).unwrap()),
+            LogicalPlan::Filter(
+                Filter::new(lexical(&bound), RowPredicateSummary::Filtered).unwrap(),
+            ),
+        ]
+    };
+    let graph_seeds = LogicalPlan::Fuse(Fuse::new(filtered()).unwrap());
+    let mut lanes = filtered();
+    lanes.push(LogicalPlan::GraphExpand(
+        GraphExpand::new(graph_seeds, 1, GRAPH_FANOUT).unwrap(),
+    ));
+    let production = hydrate_ranked(&bound, LogicalPlan::Fuse(Fuse::new(lanes).unwrap()));
+    let outcome = PhysicalPlan::lower_exact_recall(&bound, &production).unwrap();
+    assert_eq!(graph_leaf_budget(&outcome).fanout(), GRAPH_FANOUT as u64);
+
+    let mismatched = [
+        lexical(&bound),
+        LogicalPlan::Fuse(Fuse::new(vec![vector()]).unwrap()),
+        LogicalPlan::Fuse(Fuse::new(vec![lexical(&bound), lexical(&bound), vector()]).unwrap()),
+        LogicalPlan::Fuse(
+            Fuse::new(vec![
+                vector(),
+                LogicalPlan::Filter(
+                    Filter::new(lexical(&bound), RowPredicateSummary::Filtered).unwrap(),
+                ),
+            ])
+            .unwrap(),
+        ),
+    ];
+    for graph_seeds in mismatched {
+        assert_eq!(
+            PhysicalPlan::lower_exact_recall(&bound, &graph_recall(&bound, graph_seeds, 1)),
+            Err(ExactRecallLoweringError::InvalidShape {
+                operator: "GraphExpand",
+                cause: UnsupportedShape::GraphInputNotDirectLanes,
+            })
+        );
+    }
 }

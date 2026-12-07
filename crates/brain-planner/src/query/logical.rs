@@ -381,6 +381,21 @@ impl GraphExpand {
             fanout,
         })
     }
+
+    /// Ranked hits the expansion seeds from.
+    pub fn input(&self) -> &LogicalPlan {
+        &self.input
+    }
+
+    /// Hops walked from each seed.
+    pub fn depth(&self) -> NonZeroUsize {
+        self.depth
+    }
+
+    /// Neighbours admitted per seed.
+    pub fn fanout(&self) -> NonZeroUsize {
+        self.fanout
+    }
 }
 
 impl ClaimCell {
