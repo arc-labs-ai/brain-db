@@ -2131,6 +2131,56 @@ fn exact_recall_postings_rebuild_is_bounded() {
 }
 
 #[test]
+fn exact_recall_reports_stage_timings_and_rebuild() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let keys = recall_keys(None).unwrap();
+    let vector = recall_unit_vector();
+    put_generation_content(
+        &fixture,
+        &published,
+        &keys,
+        recall_id(1),
+        None,
+        Some("orchard"),
+        Some(vector),
+    );
+
+    let identity = published.paths.identity();
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let query = RecallFixtureQuery {
+        vector: Some(([20; 16], &vector)),
+        ..RecallFixtureQuery::lexical("orchard")
+    };
+    let plan = query.plan(identity);
+    for rebuilt in [true, false] {
+        let output = operation
+            .execute_exact_recall(
+                &plan,
+                QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+                query.inputs(),
+                |_| true,
+                recall_keys,
+                false,
+            )
+            .unwrap();
+        let timings = &output.timings;
+        assert_eq!(timings.postings_rebuilt.is_some(), rebuilt);
+        assert_eq!(timings.rows_scanned, 1 + u64::from(rebuilt));
+        assert!(!timings.postings.is_zero());
+        assert!(!timings.lexical.is_zero());
+        assert!(!timings.semantic.is_zero());
+        assert!(!timings.fuse.is_zero());
+        assert!(!timings.hydrate.is_zero());
+
+        let (hits, trace) = output.into_parts();
+        assert_eq!(hits.len(), 1);
+        assert!(trace.is_none());
+    }
+}
+
+#[test]
 fn exact_recall_postings_lookup_is_bounded() {
     const STEPS: usize = 262_144;
     let fixture = Fixture::new();

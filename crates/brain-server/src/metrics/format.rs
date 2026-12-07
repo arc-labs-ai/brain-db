@@ -13,6 +13,11 @@ use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use brain_core::ShardId;
+use brain_ops::metrics::{
+    RecallStageMetricsSnapshot, RefusalReason, ENCODE_STAGE_LABELS, RECALL_STAGE_LABELS,
+    REFUSAL_OP_LABELS, REFUSAL_REASON_LABELS,
+};
 use tracing::warn;
 
 use super::exposition::{
@@ -78,6 +83,22 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_read_degrade_metrics(&mut s);
     emit_writer_metrics(&mut s, snap.shards);
     emit_write_stage_metrics(&mut s, snap.shards);
+    let recall_snapshots: Vec<_> = snap
+        .shards
+        .iter()
+        .map(|shard| (shard.shard_id(), shard.recall_stage_metrics().snapshot()))
+        .collect();
+    emit_encode_stage_duration_ms(&mut s, snap.shards);
+    emit_recall_stage_duration_ms(&mut s, &recall_snapshots);
+    emit_recall_rows_scanned_total(&mut s, &recall_snapshots);
+    emit_postings_rebuild_total(&mut s, &recall_snapshots);
+    emit_postings_rebuild_duration_ms(&mut s, &recall_snapshots);
+    emit_refusals_total(&mut s, snap.shards);
+    emit_connection_refusals_total(&mut s, snap.connections);
+    emit_shard_queue_depth(&mut s, snap.shards);
+    emit_shard_active_tasks(&mut s, snap.shards);
+    emit_shard_dispatch_wait_ms(&mut s, snap.shards);
+    emit_shard_admission_wait_ms(&mut s, snap.shards);
     emit_tracing_metrics(&mut s);
 
     s
@@ -1443,6 +1464,215 @@ fn emit_write_stage_metrics(out: &mut String, shards: &[ShardHandle]) {
                 &snap.stages.latency_ms[idx],
             );
         }
+    }
+}
+
+fn emit_encode_stage_duration_ms(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_encode_stage_duration_ms",
+        "Native ENCODE stage duration in milliseconds.",
+        "histogram",
+    );
+    for shard in shards {
+        let shard_id = shard.shard_id();
+        let snap = shard.encode_stage_metrics().snapshot();
+        for (stage, latency) in ENCODE_STAGE_LABELS.iter().zip(&snap.latency_ms) {
+            let inner = format!("shard=\"{shard_id}\",stage=\"{stage}\"");
+            emit_worker_histogram(out, "brain_encode_stage_duration_ms", &inner, latency);
+        }
+    }
+}
+
+fn emit_recall_stage_duration_ms(
+    out: &mut String,
+    snapshots: &[(ShardId, RecallStageMetricsSnapshot)],
+) {
+    emit_header(
+        out,
+        "brain_recall_stage_duration_ms",
+        "Native RECALL stage duration in milliseconds.",
+        "histogram",
+    );
+    for (shard_id, snap) in snapshots {
+        for (stage, latency) in RECALL_STAGE_LABELS.iter().zip(&snap.latency_ms) {
+            let inner = format!("shard=\"{shard_id}\",stage=\"{stage}\"");
+            emit_worker_histogram(out, "brain_recall_stage_duration_ms", &inner, latency);
+        }
+    }
+}
+
+fn emit_recall_rows_scanned_total(
+    out: &mut String,
+    snapshots: &[(ShardId, RecallStageMetricsSnapshot)],
+) {
+    emit_header(
+        out,
+        "brain_recall_rows_scanned_total",
+        "Rows scanned by native RECALL.",
+        "counter",
+    );
+    for (shard_id, snap) in snapshots {
+        let labels = format!("{{shard=\"{shard_id}\"}}");
+        let _ = writeln!(
+            out,
+            "brain_recall_rows_scanned_total{labels} {}",
+            snap.rows_scanned_total
+        );
+    }
+}
+
+fn emit_postings_rebuild_total(
+    out: &mut String,
+    snapshots: &[(ShardId, RecallStageMetricsSnapshot)],
+) {
+    emit_header(
+        out,
+        "brain_postings_rebuild_total",
+        "Postings rebuilds during native RECALL.",
+        "counter",
+    );
+    for (shard_id, snap) in snapshots {
+        let labels = format!("{{shard=\"{shard_id}\"}}");
+        let _ = writeln!(
+            out,
+            "brain_postings_rebuild_total{labels} {}",
+            snap.postings_rebuild_total
+        );
+    }
+}
+
+fn emit_postings_rebuild_duration_ms(
+    out: &mut String,
+    snapshots: &[(ShardId, RecallStageMetricsSnapshot)],
+) {
+    emit_header(
+        out,
+        "brain_postings_rebuild_duration_ms",
+        "Postings rebuild duration in milliseconds.",
+        "histogram",
+    );
+    for (shard_id, snap) in snapshots {
+        let labels = format!("shard=\"{shard_id}\"");
+        emit_worker_histogram(
+            out,
+            "brain_postings_rebuild_duration_ms",
+            &labels,
+            &snap.postings_rebuild_duration,
+        );
+    }
+}
+
+fn emit_refusals_total(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_refusals_total",
+        "Shard refusals by reason and operation.",
+        "counter",
+    );
+    for shard in shards {
+        let snap = shard.refusal_metrics().snapshot();
+        for reason in [RefusalReason::OwnerBusy, RefusalReason::ScanBudget] {
+            let reason_idx = reason as usize;
+            let reason = REFUSAL_REASON_LABELS[reason_idx];
+            for (op, total) in REFUSAL_OP_LABELS.iter().zip(snap.totals[reason_idx]) {
+                let labels = format!(
+                    "{{shard=\"{}\",reason=\"{reason}\",op=\"{op}\"}}",
+                    shard.shard_id()
+                );
+                let _ = writeln!(out, "brain_refusals_total{labels} {total}");
+            }
+        }
+    }
+}
+
+fn emit_connection_refusals_total(out: &mut String, connections: &ConnectionMetrics) {
+    emit_header(
+        out,
+        "brain_connection_refusals_total",
+        "Connection refusals by reason and operation.",
+        "counter",
+    );
+    let reason_idx = RefusalReason::StreamLimit as usize;
+    let reason = REFUSAL_REASON_LABELS[reason_idx];
+    let totals = connections
+        .refusal_metrics()
+        .map_or([0; REFUSAL_OP_LABELS.len()], |metrics| {
+            metrics.snapshot().totals[reason_idx]
+        });
+    for (op, total) in REFUSAL_OP_LABELS.iter().zip(totals) {
+        let labels = format!("{{reason=\"{reason}\",op=\"{op}\"}}");
+        let _ = writeln!(out, "brain_connection_refusals_total{labels} {total}");
+    }
+}
+
+fn emit_shard_queue_depth(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_shard_queue_depth",
+        "Requests queued for shard dispatch.",
+        "gauge",
+    );
+    for shard in shards {
+        let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+        let _ = writeln!(
+            out,
+            "brain_shard_queue_depth{labels} {}",
+            shard.queue_depth()
+        );
+    }
+}
+
+fn emit_shard_active_tasks(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_shard_active_tasks",
+        "Admitted shard tasks holding a dispatch permit.",
+        "gauge",
+    );
+    for shard in shards {
+        let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+        let _ = writeln!(
+            out,
+            "brain_shard_active_tasks{labels} {}",
+            shard.active_tasks()
+        );
+    }
+}
+
+fn emit_shard_dispatch_wait_ms(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_shard_dispatch_wait_ms",
+        "Wait to send a request into the shard dispatch queue, in milliseconds.",
+        "histogram",
+    );
+    for shard in shards {
+        let labels = format!("shard=\"{}\"", shard.shard_id());
+        emit_worker_histogram(
+            out,
+            "brain_shard_dispatch_wait_ms",
+            &labels,
+            &shard.dispatch_wait().snapshot(),
+        );
+    }
+}
+
+fn emit_shard_admission_wait_ms(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_shard_admission_wait_ms",
+        "Wait for a shard dispatch permit, in milliseconds.",
+        "histogram",
+    );
+    for shard in shards {
+        let labels = format!("shard=\"{}\"", shard.shard_id());
+        emit_worker_histogram(
+            out,
+            "brain_shard_admission_wait_ms",
+            &labels,
+            &shard.admission_wait().snapshot(),
+        );
     }
 }
 

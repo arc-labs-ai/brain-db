@@ -31,6 +31,7 @@ use crate::embed_credential::{
 use crate::handlers::HypeCleanup;
 use crate::index::text_indexer::LexicalUpdates;
 use crate::metrics::{QueryMetrics, RetrieverMetrics};
+use crate::metrics::{RecallStageMetrics, RefusalMetrics};
 use crate::state::access_buffer::AccessBuffer;
 use crate::subscribe::{EventBus, EventEnvelope, SubscriptionRegistry};
 use crate::txn::TxnStore;
@@ -305,6 +306,8 @@ pub struct OpsContext {
     /// recall with the end-to-end latency, effective fusion `k`, rerank
     /// flag, and answer shape.
     pub query_metrics: Arc<QueryMetrics>,
+    recall_stage_metrics: Option<Arc<RecallStageMetrics>>,
+    refusal_metrics: Option<Arc<RefusalMetrics>>,
 }
 
 impl OpsContext {
@@ -502,6 +505,8 @@ impl OpsContext {
             wal_sink: None,
             retriever_metrics: Arc::new(RetrieverMetrics::new()),
             query_metrics: Arc::new(QueryMetrics::new()),
+            recall_stage_metrics: None,
+            refusal_metrics: None,
         }
     }
 
@@ -741,6 +746,26 @@ impl OpsContext {
         self.retriever_metrics = retriever_metrics;
         self.query_metrics = query_metrics;
         self
+    }
+
+    #[must_use]
+    pub fn with_recall_stage_metrics(mut self, metrics: Arc<RecallStageMetrics>) -> Self {
+        self.recall_stage_metrics = Some(metrics);
+        self
+    }
+
+    #[must_use]
+    pub fn with_refusal_metrics(mut self, metrics: Arc<RefusalMetrics>) -> Self {
+        self.refusal_metrics = Some(metrics);
+        self
+    }
+
+    pub fn recall_stage_metrics(&self) -> Option<&Arc<RecallStageMetrics>> {
+        self.recall_stage_metrics.as_ref()
+    }
+
+    pub fn refusal_metrics(&self) -> Option<&Arc<RefusalMetrics>> {
+        self.refusal_metrics.as_ref()
     }
 
     /// Publish a opaque-body notification event: WAL-append the

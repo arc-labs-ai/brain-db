@@ -25,6 +25,7 @@ const EXPECTED_DASHBOARDS: &[&str] = &[
     "network",
     "errors",
     "capacity",
+    "pipeline",
 ];
 
 fn dashboards_dir() -> PathBuf {

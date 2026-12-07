@@ -136,6 +136,8 @@ impl ResidentSpaceUse {
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
         traversal: LexicalTraversal<'_, impl FnMut() -> Result<(), E>>,
+        postings_elapsed: &mut Duration,
+        rebuild: &mut Option<(Duration, u64)>,
     ) -> Result<Vec<RankedItem>, E> {
         let LexicalTraversal {
             candidate_ceiling,
@@ -146,6 +148,7 @@ impl ResidentSpaceUse {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
+        let postings_timing = Instant::now();
         let file = self
             .records
             .pin
@@ -171,6 +174,7 @@ impl ResidentSpaceUse {
             result
         };
         if !covered {
+            let rebuild_timing = Instant::now();
             checkpoint()?;
             if rows > REBUILD_ROWS {
                 return Err(ResidentSpaceRecordsError::SearchBudget {
@@ -251,8 +255,10 @@ impl ResidentSpaceUse {
             }
             checkpoint()?;
             write.commit().map_err(index_error)?;
+            *rebuild = Some((rebuild_timing.elapsed(), rows));
         }
 
+        *postings_elapsed = postings_timing.elapsed();
         let txn = index.begin_read().map_err(index_error)?;
         let postings = txn.open_multimap_table(TERMS).map_err(index_error)?;
         let mut matches = HashMap::new();

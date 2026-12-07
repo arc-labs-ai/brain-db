@@ -42,7 +42,6 @@
 use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-#[cfg(test)]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -94,6 +93,7 @@ use crate::error::OpError;
 use crate::handlers::graph_enrichment::fetch_enrichment_for;
 use crate::handlers::limits;
 use crate::metrics::{QueryOutcome, RetrieverKind};
+use crate::metrics::{RecallStage, RecallStageMetrics, RefusalMetrics, RefusalOp, RefusalReason};
 use crate::txn::BufferedEncode;
 
 /// Candidates removed after fusion, with why — an evidence gap each.
@@ -325,6 +325,8 @@ pub struct ResidentRecall {
     request: RecallRequest,
     query_vector: Option<([u8; 16], [f32; brain_embed::VECTOR_DIM])>,
     embed_ms: f64,
+    stage_metrics: Option<Arc<RecallStageMetrics>>,
+    refusal_metrics: Option<Arc<RefusalMetrics>>,
 }
 
 #[derive(Clone, Copy)]
@@ -380,6 +382,7 @@ fn lower_resident_recall(
 fn resident_recall_execution_error(
     scope: brain_storage::SpaceIdentity,
     error: QueryExecutionError,
+    refusal_metrics: Option<&RefusalMetrics>,
 ) -> OpError {
     match error {
         QueryExecutionError::Interrupted(cause) => OpError::RecallInterrupted(cause),
@@ -393,6 +396,9 @@ fn resident_recall_execution_error(
             OpError::RecallPlan(error)
         }
         QueryExecutionError::Records(cause @ ResidentSpaceRecordsError::SearchBudget { .. }) => {
+            if let Some(metrics) = refusal_metrics {
+                metrics.record(RefusalReason::ScanBudget, RefusalOp::Recall);
+            }
             OpError::RecallQuota(cause)
         }
         QueryExecutionError::Records(cause) => OpError::RecallRecords(cause),
@@ -411,6 +417,9 @@ impl ResidentRecall {
             &caller.namespace,
             caller.space_id.into(),
         );
+        let embed_timer = ctx
+            .recall_stage_metrics()
+            .map(|metrics| metrics.start(RecallStage::Embed));
         let embed_started = (req.trace && !req.cue_text.is_empty()).then(Instant::now);
         let query_vector = if !req.cue_text.is_empty() {
             embed_or_report(&embedder, &req.cue_text, EmbedStage::Query)
@@ -419,10 +428,13 @@ impl ResidentRecall {
         } else {
             None
         };
+        drop(embed_timer);
         Ok(Self {
             request: req,
             query_vector,
             embed_ms: elapsed_ms(embed_started),
+            stage_metrics: ctx.recall_stage_metrics().cloned(),
+            refusal_metrics: ctx.refusal_metrics().cloned(),
         })
     }
 
@@ -433,6 +445,10 @@ impl ResidentRecall {
         keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
     ) -> Result<RecallResponseFrame, OpError> {
         deadline.check().map_err(OpError::RecallInterrupted)?;
+        let bind_timer = self
+            .stage_metrics
+            .as_deref()
+            .map(|metrics| metrics.start(RecallStage::Bind));
         let semantic = if self.query_vector.is_some() {
             SemanticInput::Present
         } else {
@@ -445,6 +461,7 @@ impl ResidentRecall {
             deadline.expires_at(),
         )?;
         let identity = plan.scope().identity();
+        drop(bind_timer);
         let req = self.request;
         let inputs = ExactRecallInputs::new(
             &req.cue_text,
@@ -480,8 +497,28 @@ impl ResidentRecall {
                 keys,
                 req.trace,
             )
-            .map_err(|error| resident_recall_execution_error(identity, error))?
+            .inspect(|output| {
+                if let Some(metrics) = self.stage_metrics.as_deref() {
+                    let timings = &output.timings;
+                    metrics.record(RecallStage::Postings, timings.postings);
+                    metrics.record(RecallStage::Lexical, timings.lexical);
+                    metrics.record(RecallStage::Semantic, timings.semantic);
+                    metrics.record(RecallStage::Fuse, timings.fuse);
+                    metrics.record(RecallStage::Hydrate, timings.hydrate);
+                    if let Some(elapsed) = timings.postings_rebuilt {
+                        metrics.record_postings_rebuild(elapsed);
+                    }
+                    metrics.record_rows_scanned(timings.rows_scanned);
+                }
+            })
+            .map_err(|error| {
+                resident_recall_execution_error(identity, error, self.refusal_metrics.as_deref())
+            })?
             .into_parts();
+        let _answer_timer = self
+            .stage_metrics
+            .as_deref()
+            .map(|metrics| metrics.start(RecallStage::Answer));
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
         for hit in matches {
@@ -3310,6 +3347,30 @@ mod tests {
     use brain_metadata::DeclScope;
     use brain_planner::retrieval::router::Retriever;
 
+    struct StageTestDispatcher;
+    impl brain_embed::Dispatcher for StageTestDispatcher {
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; brain_embed::VECTOR_DIM]) })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                Ok(texts
+                    .iter()
+                    .map(|_| [0.0; brain_embed::VECTOR_DIM])
+                    .collect())
+            })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn occupies_calling_thread(&self) -> bool {
+            false
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0xAB; 16]
+        }
+    }
+
     #[test]
     fn resident_recall_lowering_keeps_typed_cause() {
         use crate::error::ErrorCode;
@@ -3435,7 +3496,7 @@ mod tests {
 
         for (cause, code, message) in cases {
             let source_message = cause.to_string();
-            let error = resident_recall_execution_error(scope, cause);
+            let error = resident_recall_execution_error(scope, cause, None);
             assert_eq!(error.error_code(), code);
             assert_eq!(error.to_string(), message);
             assert_eq!(error.source().unwrap().to_string(), source_message);
@@ -3481,6 +3542,19 @@ mod tests {
     fn recall_error_test_frontier() -> (
         brain_storage::SpaceIdentity,
         brain_planner::executor::RecordsFrontier,
+    ) {
+        let (_root, resident) = empty_resident_recall_fixture();
+        let scope = resident.identity();
+        let permit = resident.try_acquire(scope).unwrap();
+        let frontier = permit
+            .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.frontier())
+            .unwrap();
+        (scope, frontier)
+    }
+
+    fn empty_resident_recall_fixture() -> (
+        tempfile::TempDir,
+        brain_planner::executor::ResidentSpaceRecords,
     ) {
         use brain_core::{NamespaceId, SpaceId};
         use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
@@ -3555,11 +3629,7 @@ mod tests {
         };
         let pin = PublishedSpaceRecords::pin(&paths, active, snapshot).unwrap();
         let resident = ResidentSpaceRecords::open(pin, namespace, &catalog, cache, 1).unwrap();
-        let permit = resident.try_acquire(scope).unwrap();
-        let frontier = permit
-            .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.frontier())
-            .unwrap();
-        (scope, frontier)
+        (root, resident)
     }
 
     /// Minimal `MemoryResult` for merge tests — only `memory_id` matters to the
@@ -4208,6 +4278,77 @@ mod tests {
             resolved_cell: None,
             claims_cursor: Vec::new(),
         }
+    }
+
+    #[test]
+    fn recall_records_each_stage_once() {
+        use brain_metadata::tables::entity_mention::InMemoryEntityKeys;
+
+        let (_root, resident) = empty_resident_recall_fixture();
+        let scope = resident.identity();
+        let ops_root = tempfile::tempdir().unwrap();
+        let metrics = Arc::new(RecallStageMetrics::new());
+        let ctx = crate::test_support::keyed_ops_context_for_tests(
+            Arc::new(StageTestDispatcher),
+            ops_root.path(),
+        )
+        .ctx
+        .with_recall_stage_metrics(Arc::clone(&metrics));
+        let caller =
+            crate::RequestCaller::from_scope(scope.space(), [0; 16], [0; 16], "fixture".into(), 0);
+        let reader = resident.try_acquire(scope).unwrap();
+        let recall =
+            futures_lite::future::block_on(ResidentRecall::prepare(req_with_max(5), &caller, &ctx))
+                .unwrap();
+        let deadline = QueryDeadline::new(
+            Instant::now() + std::time::Duration::from_secs(30),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let response = recall
+            .execute(&reader, deadline, |_| Ok(InMemoryEntityKeys::new([0; 32])))
+            .unwrap();
+
+        assert!(response.trace.is_none());
+        let snapshot = metrics.snapshot();
+        for stage in [
+            RecallStage::Embed,
+            RecallStage::Bind,
+            RecallStage::Postings,
+            RecallStage::Lexical,
+            RecallStage::Semantic,
+            RecallStage::Fuse,
+            RecallStage::Hydrate,
+            RecallStage::Answer,
+        ] {
+            assert_eq!(snapshot.count(stage), 1, "{stage:?}");
+        }
+        assert_eq!(snapshot.count(RecallStage::OwnerWait), 0);
+    }
+
+    #[test]
+    fn recall_budget_refusal_counts_scan_budget() {
+        let (_root, resident) = empty_resident_recall_fixture();
+        let metrics = RefusalMetrics::new();
+        let cause = ResidentSpaceRecordsError::SearchBudget {
+            resource: "row",
+            limit: 17,
+        };
+        let error =
+            resident_recall_execution_error(resident.identity(), cause.into(), Some(&metrics));
+
+        assert!(matches!(
+            error,
+            OpError::RecallQuota(ResidentSpaceRecordsError::SearchBudget {
+                resource: "row",
+                limit: 17,
+            })
+        ));
+        let snapshot = metrics.snapshot();
+        assert_eq!(
+            snapshot.count(RefusalReason::ScanBudget, RefusalOp::Recall),
+            1
+        );
+        assert_eq!(snapshot.totals.iter().flatten().sum::<u64>(), 1);
     }
 
     #[test]

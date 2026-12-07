@@ -28,6 +28,7 @@ use brain_server::network::routing;
 use brain_server::shard;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_ops::metrics::{RefusalMetrics, RefusalOp, RefusalReason, REFUSAL_OP_LABELS};
 use connection::{ConnectionLimits, ConnectionListener, ShutdownSignal, ShutdownTrigger, Topology};
 use routing::RoutingTable;
 use shard::{spawn_shard, ShardHandle, ShardJoiner, ShardSpawnConfig};
@@ -150,13 +151,20 @@ async fn start_with_shards(n_shards: usize) -> Server {
 }
 
 async fn start_with_shards_and_limits(n_shards: usize, limits: ConnectionLimits) -> Server {
-    start_with_shards_limits_dispatcher(n_shards, limits, stub_dispatcher()).await
+    start_with_shards_limits_dispatcher(
+        n_shards,
+        limits,
+        stub_dispatcher(),
+        Arc::new(connection::ConnectionMetrics::default()),
+    )
+    .await
 }
 
 async fn start_with_shards_limits_dispatcher(
     n_shards: usize,
     limits: ConnectionLimits,
     dispatcher: Arc<dyn Dispatcher>,
+    connection_metrics: Arc<connection::ConnectionMetrics>,
 ) -> Server {
     let data_dir = TempDir::new().expect("tmp");
     let mut handles = Vec::with_capacity(n_shards);
@@ -191,7 +199,7 @@ async fn start_with_shards_limits_dispatcher(
         "127.0.0.1:0".parse().unwrap(),
         None,
         topology,
-        Arc::new(connection::ConnectionMetrics::default()),
+        connection_metrics,
         limits,
         signal,
     );
@@ -1253,6 +1261,63 @@ async fn subscribe_over_stream_cap_returns_stream_limit_exceeded() {
     server.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_limit_refusal_is_counted() {
+    assert_eq!(
+        &REFUSAL_OP_LABELS[..metrics::request::OP_LABELS.len()],
+        metrics::request::OP_LABELS
+    );
+
+    let refusals = Arc::new(RefusalMetrics::new());
+    let connection_metrics =
+        Arc::new(connection::ConnectionMetrics::default().with_refusal_metrics(refusals.clone()));
+    let limits = ConnectionLimits {
+        max_concurrent_subscriptions: 2,
+        ..ConnectionLimits::default()
+    };
+    let server =
+        start_with_shards_limits_dispatcher(1, limits, stub_dispatcher(), connection_metrics).await;
+
+    let space_id = *uuid::Uuid::now_v7().as_bytes();
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    complete_handshake(&mut client, &server.mint(space_id)).await;
+
+    let subscribe = |stream_id| {
+        Frame::new(
+            Opcode::SubscribeReq.as_u16(),
+            FLAG_EOS,
+            stream_id,
+            RequestBody::Subscribe(subscribe_request(own_filter(space_id))).encode(),
+        )
+    };
+    for stream_id in [1, 3] {
+        send_frame(&mut client, subscribe(stream_id)).await;
+    }
+    let subscribe_refusals = || {
+        refusals
+            .snapshot()
+            .count(RefusalReason::StreamLimit, RefusalOp::Subscribe)
+    };
+    assert_eq!(subscribe_refusals(), 0);
+
+    for (stream_id, expected_count) in [(5, 1), (7, 2)] {
+        send_frame(&mut client, subscribe(stream_id)).await;
+        assert_subscribe_error(&mut client, stream_id, ErrorCodeWire::StreamLimitExceeded).await;
+        assert_eq!(subscribe_refusals(), expected_count);
+    }
+
+    let snapshot = refusals.snapshot();
+    assert_eq!(
+        snapshot.count(RefusalReason::StreamLimit, RefusalOp::Encode),
+        0
+    );
+    assert_eq!(
+        snapshot.count(RefusalReason::OwnerBusy, RefusalOp::Subscribe),
+        0
+    );
+    server.stop().await;
+}
+
 // ---------------------------------------------------------------------------
 // similar_to (subscribe-by-similarity)
 // ---------------------------------------------------------------------------
@@ -1298,6 +1363,7 @@ async fn subscribe_similar_to_delivers_near_duplicate_not_unrelated() {
         1,
         ConnectionLimits::default(),
         Arc::new(BagOfWordsDispatcher),
+        Arc::new(connection::ConnectionMetrics::default()),
     )
     .await;
 
@@ -1470,6 +1536,7 @@ async fn subscribe_similar_to_bad_reference_is_rejected() {
         1,
         ConnectionLimits::default(),
         Arc::new(BagOfWordsDispatcher),
+        Arc::new(connection::ConnectionMetrics::default()),
     )
     .await;
 

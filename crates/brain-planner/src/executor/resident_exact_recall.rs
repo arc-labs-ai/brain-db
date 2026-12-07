@@ -71,9 +71,21 @@ impl ResidentMemoryHit {
     }
 }
 
+#[derive(Default)]
+pub struct ExactRecallTimings {
+    pub postings: Duration,
+    pub lexical: Duration,
+    pub semantic: Duration,
+    pub fuse: Duration,
+    pub hydrate: Duration,
+    pub postings_rebuilt: Option<Duration>,
+    pub rows_scanned: u64,
+}
+
 pub struct ExactRecallOutput {
     hits: Vec<ResidentMemoryHit>,
     metrics: Option<ExactRecallMetrics>,
+    pub timings: ExactRecallTimings,
 }
 
 impl ExactRecallOutput {
@@ -474,6 +486,7 @@ impl ResidentSpaceUse {
 
         let started = capture_trace.then(Instant::now);
         let mut metrics = capture_trace.then(ExactRecallMetrics::default);
+        let mut timings = ExactRecallTimings::default();
         let mut hits = Vec::new();
         if let Some(plan) = plan.pipeline() {
             let pipeline = RecallPipeline::validate(plan, &inputs, context.budget())?;
@@ -481,12 +494,14 @@ impl ResidentSpaceUse {
                 metrics.register(plan);
             }
             let tokenize_start = pipeline.lexical.and(started).map(|_| Instant::now());
+            let tokenize_timing = pipeline.lexical.map(|_| Instant::now());
             let terms: HashSet<_> = if pipeline.lexical.is_some() {
                 lexical_terms(inputs.cue).into_iter().collect()
             } else {
                 HashSet::new()
             };
             let tokenize_elapsed = tokenize_start.map(|start| start.elapsed());
+            timings.lexical = tokenize_timing.map_or(Duration::ZERO, |start| start.elapsed());
 
             if pipeline.semantic.is_some() || !terms.is_empty() {
                 hits = context.with_snapshot(|snapshot| {
@@ -503,6 +518,7 @@ impl ResidentSpaceUse {
                             }
                             .into());
                         }
+                        timings.rows_scanned = rows;
                     }
 
                     let mut lane_ordering = Duration::ZERO;
@@ -517,13 +533,28 @@ impl ResidentSpaceUse {
                             Some(counters) => traversal.with_counters(counters),
                             None => traversal,
                         };
+                        let lexical_timing = Instant::now();
+                        let mut rebuild = None;
                         lexical = self.lexical_candidates_checked(
-                            txn, &table, &terms, &accepts, &mut keys, traversal,
+                            txn,
+                            &table,
+                            &terms,
+                            &accepts,
+                            &mut keys,
+                            traversal,
+                            &mut timings.postings,
+                            &mut rebuild,
                         )?;
+                        if let Some((elapsed, rows)) = rebuild {
+                            timings.postings_rebuilt = Some(elapsed);
+                            timings.rows_scanned += rows;
+                        }
                         context.check()?;
                         let ordering_start = lexical_start.map(|_| Instant::now());
                         order_lane(&mut lexical);
                         context.check()?;
+                        timings.lexical +=
+                            lexical_timing.elapsed().saturating_sub(timings.postings);
                         if let (
                             Some(metrics),
                             Some(counters),
@@ -569,6 +600,7 @@ impl ResidentSpaceUse {
                     let mut last_key = None;
                     let mut semantic = Vec::new();
                     if let Some(lane) = &pipeline.semantic {
+                        let semantic_timing = Instant::now();
                         let start = metrics.is_some().then(Instant::now);
                         let mut work = metrics.is_some().then(LaneWork::default);
                         semantic = self.scan_recall_vectors(
@@ -586,6 +618,7 @@ impl ResidentSpaceUse {
                         let ordering_start = start.map(|_| Instant::now());
                         order_lane(&mut semantic);
                         context.check()?;
+                        timings.semantic = semantic_timing.elapsed();
                         if let (Some(metrics), Some(work), Some(start), Some(ordering)) =
                             (&mut metrics, work, start, ordering_start)
                         {
@@ -607,6 +640,7 @@ impl ResidentSpaceUse {
                     }
 
                     let fusion_start = metrics.is_some().then(Instant::now);
+                    let fuse_timing = Instant::now();
                     context.check()?;
                     admit_fusion(&context, &semantic, &lexical, pipeline.fusion.candidates())?;
                     let lanes = [
@@ -665,7 +699,9 @@ impl ResidentSpaceUse {
                         );
                         metrics.limit = Some(observation(0, rows, 0, 0, elapsed));
                     }
-                    self.hydrate_recall(
+                    timings.fuse = fuse_timing.elapsed();
+                    let hydrate_timing = Instant::now();
+                    let hydrated = self.hydrate_recall(
                         &context,
                         snapshot,
                         &table,
@@ -674,7 +710,9 @@ impl ResidentSpaceUse {
                         &mut keys,
                         &mut last_key,
                         metrics.as_mut(),
-                    )
+                    );
+                    timings.hydrate = hydrate_timing.elapsed();
+                    hydrated
                 })?;
             } else if let (Some(metrics), Some(elapsed)) = (&mut metrics, tokenize_elapsed) {
                 metrics.record(
@@ -688,7 +726,11 @@ impl ResidentSpaceUse {
             metrics.elapsed = start.elapsed();
         }
         context.check()?;
-        Ok(ExactRecallOutput { hits, metrics })
+        Ok(ExactRecallOutput {
+            hits,
+            metrics,
+            timings,
+        })
     }
 
     fn scan_recall_vectors<K: SubjectDataKeys>(

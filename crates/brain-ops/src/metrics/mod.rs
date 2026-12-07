@@ -25,12 +25,15 @@ pub mod ambiguity_resolver;
 pub mod auto_edge;
 pub mod causal_edge;
 pub mod confidence_sweep;
+mod encode_stage;
 pub mod extractor;
 pub mod forget_cascade;
 pub mod histograms;
 pub mod llm_cache;
 pub mod query;
 pub mod read_degrade;
+mod recall_stage;
+mod refusals;
 pub mod retriever;
 pub mod schema_migration;
 pub mod statement_embed;
@@ -42,6 +45,10 @@ pub use ambiguity_resolver::{AmbiguityResolverMetrics, AmbiguityResolverMetricsS
 pub use auto_edge::{AutoEdgeMetrics, AutoEdgeMetricsSnapshot};
 pub use causal_edge::{CausalEdgeMetrics, CausalEdgeMetricsSnapshot, CausalSkipReason};
 pub use confidence_sweep::{ConfidenceSweepMetrics, ConfidenceSweepMetricsSnapshot};
+pub use encode_stage::{
+    EncodeStage, EncodeStageMetrics, EncodeStageMetricsSnapshot, EncodeStageTimer,
+    ENCODE_STAGE_LABELS,
+};
 pub use extractor::{
     ExtractorItemKind, ExtractorMetrics, ExtractorMetricsSnapshot, ResolverOutcome, TierKind,
     TierStatus,
@@ -60,6 +67,14 @@ pub use query::{
 pub use read_degrade::{
     ReadDegradeMetrics, ReadDegradeMetricsSnapshot, ReadDegradeReason, READ_DEGRADE_REASON_COUNT,
     READ_DEGRADE_REASON_LABELS,
+};
+pub use recall_stage::{
+    RecallStage, RecallStageMetrics, RecallStageMetricsSnapshot, RecallStageTimer,
+    RECALL_STAGE_LABELS,
+};
+pub use refusals::{
+    RefusalMetrics, RefusalMetricsSnapshot, RefusalOp, RefusalReason, REFUSAL_OP_LABELS,
+    REFUSAL_REASON_LABELS,
 };
 pub use retriever::{
     RetrieverKind, RetrieverMetrics, RetrieverMetricsSnapshot, RETRIEVER_LABELS,

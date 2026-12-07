@@ -1272,7 +1272,7 @@ fn counted_content_hit_uses_true_sibling_generations_without_wal_or_new_keys() {
         glommio::executor()
             .spawn_blocking(move || {
                 reader
-                    .with_resident(&caller, |operation, keys, binding| {
+                    .with_resident(&caller, RefusalOp::Other, |operation, keys, binding| {
                         assert!(!operation.content_hit_mac_present(None).unwrap());
                         assert!(keys.replay_payload_key(binding, None).is_err());
                         Ok(())
@@ -1552,6 +1552,129 @@ impl brain_embed::Dispatcher for NativeFixtureEmbedder {
     }
 }
 
+fn native_encode_context(fixture: &Fixture) -> (OpsContext, Arc<RealWriterHandle>) {
+    let (index, hnsw_writer) =
+        brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+    let stores = fixture.stores.clone();
+    let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
+    let executor = brain_planner::ExecutorContext::new(
+        Arc::new(NativeFixtureEmbedder::default()),
+        index,
+        stores,
+        writer.clone(),
+    );
+    let ctx = brain_ops::test_support::ops_context_for_tests(executor, fixture._root.path());
+    (ctx, writer)
+}
+
+fn native_encode_request() -> EncodeRequest {
+    EncodeRequest {
+        text: TEXT.into(),
+        session_id: 9,
+        request_id: [40; 16],
+        txn_id: None,
+        occurred_at_unix_nanos: Some(81),
+        act_as: None,
+        wait: WaitMode::Ack,
+        allow_duplicates: false,
+    }
+}
+
+fn assert_encode_stage_counts(metrics: &EncodeStageMetrics, expected: [u64; 8]) {
+    let snapshot = metrics.snapshot();
+    let stages = [
+        EncodeStage::Validate,
+        EncodeStage::Owner,
+        EncodeStage::Select,
+        EncodeStage::Dedup,
+        EncodeStage::Embed,
+        EncodeStage::Stage,
+        EncodeStage::WalAppend,
+        EncodeStage::Commit,
+    ];
+    for (stage, expected) in stages.into_iter().zip(expected) {
+        assert_eq!(snapshot.count(stage), expected, "{stage:?}");
+    }
+}
+
+#[test]
+fn encode_records_each_stage_once() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (ctx, writer) = native_encode_context(&fixture);
+        let (owner, drain) = fixture.owner();
+        let stages = Arc::new(EncodeStageMetrics::new());
+        let owner = Arc::new(Arc::try_unwrap(owner).ok().unwrap().with_stage_metrics(
+            stages.clone(),
+            Arc::new(RecallStageMetrics::new()),
+            Arc::new(RefusalMetrics::new()),
+        ));
+        let caller = fixture.caller(fixture.first, None);
+        let (result, ()) = tokio::join!(
+            owner.clone().encode(
+                caller.clone(),
+                native_encode_request(),
+                &ctx,
+                writer.clone()
+            ),
+            async {
+                let message = drain.recv_async().await.unwrap();
+                expect_payload(&message, fixture.first);
+                deliver(message, &owner, Lsn(1));
+            },
+        );
+        assert_eq!(result.unwrap().lsn, 1);
+        assert_encode_stage_counts(&stages, [1; 8]);
+
+        let resolver =
+            brain_llm::RouterResolver::new(Arc::new(brain_llm::ModelRouter::new()), "fixture");
+        let ctx = ctx.with_llm_credential_resolver(Some(Arc::new(resolver)));
+        assert!(matches!(
+            owner.clone().encode(caller, native_encode_request(), &ctx, writer).await,
+            Err(OpError::LlmCredentialMissing { namespace, .. }) if namespace == NAMESPACE
+        ));
+        assert_encode_stage_counts(&stages, [2, 2, 2, 1, 1, 1, 1, 1]);
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        owner.close().await;
+    });
+}
+
+#[test]
+fn owner_busy_counts_once_per_refusal() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (ctx, writer) = native_encode_context(&fixture);
+        let (owner, drain) = fixture.owner();
+        let stages = Arc::new(EncodeStageMetrics::new());
+        let refusals = Arc::new(RefusalMetrics::new());
+        let owner = Arc::new(Arc::try_unwrap(owner).ok().unwrap().with_stage_metrics(
+            stages.clone(),
+            Arc::new(RecallStageMetrics::new()),
+            refusals.clone(),
+        ));
+        let locked = owner.owner.try_lock().unwrap();
+        let caller = fixture.caller(fixture.first, None);
+        let result = owner
+            .clone()
+            .encode(caller, native_encode_request(), &ctx, writer)
+            .await;
+        drop(locked);
+        assert!(matches!(
+            result,
+            Err(OpError::Overloaded(detail)) if detail == "space owner is busy"
+        ));
+        let snapshot = refusals.snapshot();
+        assert_eq!(
+            snapshot.count(RefusalReason::OwnerBusy, RefusalOp::Encode),
+            1
+        );
+        assert_eq!(snapshot.totals.iter().flatten().sum::<u64>(), 1);
+        assert_encode_stage_counts(&stages, [1, 1, 0, 0, 0, 0, 0, 0]);
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        owner.close().await;
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wal() {
     use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
@@ -1826,21 +1949,25 @@ fn effective_memory_subject_commits_knowledge_writes_with_only_a_space_key() {
         glommio::executor()
             .spawn_blocking(move || {
                 reader
-                    .with_resident(&reader_scope, |operation, keys, binding| {
-                        let payload_key = keys.replay_payload_key(binding, None).unwrap();
-                        for (id, actor, tier) in candidates {
-                            assert!(keys.replay_payload_key(binding, Some(actor)).is_err());
-                            let (row, text, vector) = operation
-                                .memory_content_get(id, &payload_key)
-                                .unwrap()
-                                .unwrap();
-                            assert_eq!(row.subject(), None);
-                            assert_eq!(row.tier().unwrap(), tier);
-                            assert_eq!(text.as_deref(), Some(TEXT));
-                            assert_eq!(vector, Some(VECTOR));
-                        }
-                        Ok(())
-                    })
+                    .with_resident(
+                        &reader_scope,
+                        RefusalOp::Other,
+                        |operation, keys, binding| {
+                            let payload_key = keys.replay_payload_key(binding, None).unwrap();
+                            for (id, actor, tier) in candidates {
+                                assert!(keys.replay_payload_key(binding, Some(actor)).is_err());
+                                let (row, text, vector) = operation
+                                    .memory_content_get(id, &payload_key)
+                                    .unwrap()
+                                    .unwrap();
+                                assert_eq!(row.subject(), None);
+                                assert_eq!(row.tier().unwrap(), tier);
+                                assert_eq!(text.as_deref(), Some(TEXT));
+                                assert_eq!(vector, Some(VECTOR));
+                            }
+                            Ok(())
+                        },
+                    )
                     .unwrap();
             })
             .await;
@@ -1862,7 +1989,9 @@ fn never_created_space_is_refused_as_not_found_not_as_retryable_storage() {
         );
         let reader = owner.clone();
         let error = glommio::executor()
-            .spawn_blocking(move || reader.with_resident(&never_created, |_, _, _| Ok(())))
+            .spawn_blocking(move || {
+                reader.with_resident(&never_created, RefusalOp::Other, |_, _, _| Ok(()))
+            })
             .await
             .unwrap_err();
         assert!(
@@ -1908,7 +2037,9 @@ fn effective_memory_subject_refuses_registered_foreign_namespace_before_keys_or_
         let caller = valid.clone();
         let reader = owner.clone();
         glommio::executor()
-            .spawn_blocking(move || reader.with_resident(&caller, |_, _, _| Ok(())))
+            .spawn_blocking(move || {
+                reader.with_resident(&caller, RefusalOp::Other, |_, _, _| Ok(()))
+            })
             .await
             .unwrap();
         let request = RequestId::from([1; 16]);
@@ -1942,7 +2073,7 @@ fn effective_memory_subject_refuses_registered_foreign_namespace_before_keys_or_
                     .unwrap();
                 assert!(!foreign_path.metadata_db().exists());
                 reader
-                    .with_resident(&valid, |operation, keys, binding| {
+                    .with_resident(&valid, RefusalOp::Other, |operation, keys, binding| {
                         assert!(keys.replay_payload_key(binding, None).is_err());
                         assert!(operation.encode_receipt(request).unwrap().is_none());
                         Ok(())
@@ -1989,18 +2120,22 @@ fn shared_resident_admission_commits_both_payload_keys_and_reopens_receipts() {
             glommio::executor()
                 .spawn_blocking(move || {
                     reader
-                        .with_resident(&scope_caller, |operation, source, binding| {
-                            let keys = source.replay_payload_key(binding, subject).unwrap();
-                            let (row, text, vector) = operation
-                                .memory_content_get(memory, &keys)
-                                .unwrap()
-                                .unwrap();
-                            assert_eq!(row.encoded_at_lsn, slot);
-                            assert_eq!(row.subject(), subject);
-                            assert_eq!(text.as_deref(), Some(TEXT));
-                            assert_eq!(vector, Some(VECTOR));
-                            Ok(())
-                        })
+                        .with_resident(
+                            &scope_caller,
+                            RefusalOp::Other,
+                            |operation, source, binding| {
+                                let keys = source.replay_payload_key(binding, subject).unwrap();
+                                let (row, text, vector) = operation
+                                    .memory_content_get(memory, &keys)
+                                    .unwrap()
+                                    .unwrap();
+                                assert_eq!(row.encoded_at_lsn, slot);
+                                assert_eq!(row.subject(), subject);
+                                assert_eq!(text.as_deref(), Some(TEXT));
+                                assert_eq!(vector, Some(VECTOR));
+                                Ok(())
+                            },
+                        )
                         .unwrap();
                 })
                 .await;
@@ -2064,7 +2199,7 @@ fn shared_resident_admission_refuses_wrong_scope_and_actor_before_wal() {
         glommio::executor()
             .spawn_blocking(move || {
                 probe
-                    .with_resident(&caller, |operation, keys, binding| {
+                    .with_resident(&caller, RefusalOp::Other, |operation, keys, binding| {
                         assert!(operation.encode_receipt(request).unwrap().is_none());
                         assert!(keys.replay_payload_key(binding, None).is_err());
                         assert!(keys

@@ -1,0 +1,124 @@
+{
+  "title": "Brain — Pipeline",
+  "uid": "brain-pipeline",
+  "schemaVersion": 39,
+  "tags": ["brain"],
+  "time": { "from": "now-6h", "to": "now" },
+  "refresh": "30s",
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "panels": [
+    {
+      "id": 1,
+      "title": "ENCODE Mean Time per Request by Stage",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "description": "Mean wall-clock time per request over five minutes. Unaccounted is mean request time minus the sum of the mean stage times.",
+      "fieldConfig": {"defaults": {"unit": "ms", "custom": {"drawStyle": "bars", "fillOpacity": 85, "stacking": {"mode": "normal", "group": "A"}}}, "overrides": []},
+      "targets": [
+        {"expr": "sum(rate(brain_encode_stage_duration_ms_sum{stage=\"validate\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"encode\"}[5m]))", "legendFormat": "validate", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_encode_stage_duration_ms_sum{stage=\"owner\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"encode\"}[5m]))", "legendFormat": "owner", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_encode_stage_duration_ms_sum{stage=\"select\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"encode\"}[5m]))", "legendFormat": "select", "refId": "C", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_encode_stage_duration_ms_sum{stage=\"dedup\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"encode\"}[5m]))", "legendFormat": "dedup", "refId": "D", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_encode_stage_duration_ms_sum{stage=\"embed\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"encode\"}[5m]))", "legendFormat": "embed", "refId": "E", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_encode_stage_duration_ms_sum{stage=\"stage\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"encode\"}[5m]))", "legendFormat": "stage", "refId": "F", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_encode_stage_duration_ms_sum{stage=\"wal_append\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"encode\"}[5m]))", "legendFormat": "wal_append", "refId": "G", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_encode_stage_duration_ms_sum{stage=\"commit\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"encode\"}[5m]))", "legendFormat": "commit", "refId": "H", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "(sum(rate(brain_request_duration_ms_sum{op=\"encode\"}[5m])) - sum(rate(brain_encode_stage_duration_ms_sum[5m]))) / sum(rate(brain_request_duration_ms_count{op=\"encode\"}[5m]))", "legendFormat": "unaccounted", "refId": "I", "datasource": {"type": "prometheus", "uid": "prometheus"}}
+      ]
+    },
+    {
+      "id": 2,
+      "title": "RECALL Mean Time per Request by Stage",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "description": "Mean wall-clock time per request over five minutes. Unaccounted is mean request time minus the sum of the mean stage times.",
+      "fieldConfig": {"defaults": {"unit": "ms", "custom": {"drawStyle": "bars", "fillOpacity": 85, "stacking": {"mode": "normal", "group": "A"}}}, "overrides": []},
+      "targets": [
+        {"expr": "sum(rate(brain_recall_stage_duration_ms_sum{stage=\"embed\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"recall\"}[5m]))", "legendFormat": "embed", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_recall_stage_duration_ms_sum{stage=\"owner_wait\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"recall\"}[5m]))", "legendFormat": "owner_wait", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_recall_stage_duration_ms_sum{stage=\"bind\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"recall\"}[5m]))", "legendFormat": "bind", "refId": "C", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_recall_stage_duration_ms_sum{stage=\"postings\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"recall\"}[5m]))", "legendFormat": "postings", "refId": "D", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_recall_stage_duration_ms_sum{stage=\"lexical\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"recall\"}[5m]))", "legendFormat": "lexical", "refId": "E", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_recall_stage_duration_ms_sum{stage=\"semantic\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"recall\"}[5m]))", "legendFormat": "semantic", "refId": "F", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_recall_stage_duration_ms_sum{stage=\"fuse\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"recall\"}[5m]))", "legendFormat": "fuse", "refId": "G", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_recall_stage_duration_ms_sum{stage=\"hydrate\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"recall\"}[5m]))", "legendFormat": "hydrate", "refId": "H", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum(rate(brain_recall_stage_duration_ms_sum{stage=\"answer\"}[5m])) / sum(rate(brain_request_duration_ms_count{op=\"recall\"}[5m]))", "legendFormat": "answer", "refId": "I", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "(sum(rate(brain_request_duration_ms_sum{op=\"recall\"}[5m])) - sum(rate(brain_recall_stage_duration_ms_sum[5m]))) / sum(rate(brain_request_duration_ms_count{op=\"recall\"}[5m]))", "legendFormat": "unaccounted", "refId": "J", "datasource": {"type": "prometheus", "uid": "prometheus"}}
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Refusals by Reason and Operation",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "suffix: refusals/s"}, "overrides": []},
+      "targets": [
+        {"expr": "sum by (reason, op) (rate(brain_refusals_total[5m]))", "legendFormat": "{{reason}} · {{op}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum by (reason, op) (rate(brain_connection_refusals_total[5m]))", "legendFormat": "{{reason}} · {{op}}", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}}
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Postings Rebuild Rate by Shard",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "suffix: rebuilds/s"}, "overrides": []},
+      "targets": [
+        {"expr": "sum by (shard) (rate(brain_postings_rebuild_total[5m]))", "legendFormat": "shard {{shard}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}}
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Postings Rebuild Duration by Shard",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ms"}, "overrides": []},
+      "targets": [
+        {"expr": "histogram_quantile(0.50, sum by (shard, le) (rate(brain_postings_rebuild_duration_ms_bucket[5m])))", "legendFormat": "p50 · shard {{shard}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "histogram_quantile(0.99, sum by (shard, le) (rate(brain_postings_rebuild_duration_ms_bucket[5m])))", "legendFormat": "p99 · shard {{shard}}", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}}
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Queue Depth and Active Tasks by Shard",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "targets": [
+        {"expr": "sum by (shard) (brain_shard_queue_depth)", "legendFormat": "queued · shard {{shard}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "sum by (shard) (brain_shard_active_tasks)", "legendFormat": "active · shard {{shard}}", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}}
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Dispatch Wait by Shard",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ms"}, "overrides": []},
+      "targets": [
+        {"expr": "histogram_quantile(0.50, sum by (shard, le) (rate(brain_shard_dispatch_wait_ms_bucket[5m])))", "legendFormat": "p50 · shard {{shard}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "histogram_quantile(0.99, sum by (shard, le) (rate(brain_shard_dispatch_wait_ms_bucket[5m])))", "legendFormat": "p99 · shard {{shard}}", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}}
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Admission Wait by Shard",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ms"}, "overrides": []},
+      "targets": [
+        {"expr": "histogram_quantile(0.50, sum by (shard, le) (rate(brain_shard_admission_wait_ms_bucket[5m])))", "legendFormat": "p50 · shard {{shard}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}},
+        {"expr": "histogram_quantile(0.99, sum by (shard, le) (rate(brain_shard_admission_wait_ms_bucket[5m])))", "legendFormat": "p99 · shard {{shard}}", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}}
+      ]
+    }
+  ]
+}

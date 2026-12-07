@@ -998,7 +998,11 @@ mod linux_main {
 
             let signal = shutdown.signal();
 
-            let connection_metrics = Arc::new(crate::connection::ConnectionMetrics::default());
+            let connection_refusal_metrics = Arc::new(brain_ops::metrics::RefusalMetrics::new());
+            let connection_metrics = Arc::new(
+                crate::connection::ConnectionMetrics::default()
+                    .with_refusal_metrics(connection_refusal_metrics),
+            );
 
             // Two HTTP listeners (see `crates/brain-server/src/admin/mod.rs`
             // module docs):

@@ -29,7 +29,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use brain_ops::metrics::{RefusalMetrics, RefusalOp, RefusalReason};
 use brain_protocol::codec::opcode::Opcode;
+use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::{
     ErrorCategoryWire, ErrorCodeWire, ErrorResponse, ResponseBody,
 };
@@ -207,6 +209,7 @@ impl Default for ConnectionLimits {
 /// endpoint. Covers closed-by-reason + frame send/recv
 /// counters and frame_size_bytes histograms.
 pub struct ConnectionMetrics {
+    refusal_metrics: Option<Arc<RefusalMetrics>>,
     pub active: AtomicU64,
     pub total: AtomicU64,
     /// Connections shed at accept time by the admission gate (global or
@@ -243,6 +246,7 @@ pub const FRAME_BYTES_BUCKETS: &[f64] = &[
 impl Default for ConnectionMetrics {
     fn default() -> Self {
         Self {
+            refusal_metrics: None,
             active: AtomicU64::new(0),
             total: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -304,6 +308,23 @@ pub const CLOSE_REASONS: [&str; CloseReason::COUNT] =
     ["bye", "protocol_error", "timeout", "eof", "fatal"];
 
 impl ConnectionMetrics {
+    #[must_use]
+    pub fn with_refusal_metrics(mut self, metrics: Arc<RefusalMetrics>) -> Self {
+        self.refusal_metrics = Some(metrics);
+        self
+    }
+
+    #[must_use]
+    pub fn refusal_metrics(&self) -> Option<&RefusalMetrics> {
+        self.refusal_metrics.as_deref()
+    }
+
+    fn record_stream_limit(&self, op: RefusalOp) {
+        if let Some(metrics) = &self.refusal_metrics {
+            metrics.record(RefusalReason::StreamLimit, op);
+        }
+    }
+
     /// Bump the per-reason close counter.
     pub fn record_close(&self, reason: CloseReason) {
         self.closed_by_reason[reason.idx()].fetch_add(1, Ordering::Relaxed);
@@ -319,6 +340,30 @@ impl ConnectionMetrics {
     pub fn observe_recv(&self, bytes: usize) {
         self.frame_recv_total.fetch_add(1, Ordering::Relaxed);
         self.frame_recv_bytes.observe(bytes as f64);
+    }
+}
+
+fn refusal_op(req: &RequestBody) -> RefusalOp {
+    const INDEXED_OPS: [RefusalOp; 10] = [
+        RefusalOp::Encode,
+        RefusalOp::Recall,
+        RefusalOp::Plan,
+        RefusalOp::Reason,
+        RefusalOp::Forget,
+        RefusalOp::Link,
+        RefusalOp::Unlink,
+        RefusalOp::TxnBegin,
+        RefusalOp::TxnCommit,
+        RefusalOp::TxnAbort,
+    ];
+
+    if let Some(op) = crate::metrics::request::op_index(req).and_then(|idx| INDEXED_OPS.get(idx)) {
+        return *op;
+    }
+    match req {
+        RequestBody::SpaceCreate(_) => RefusalOp::SpaceCreate,
+        RequestBody::MemoryInspect(_) => RefusalOp::MemoryInspect,
+        _ => RefusalOp::Other,
     }
 }
 
@@ -895,6 +940,9 @@ where
                                 let permit = match admission {
                                     Ok(p) => p,
                                     Err((code, message)) => {
+                                        if code == ErrorCode::StreamLimitExceeded {
+                                            metrics.record_stream_limit(refusal_op(&op.req));
+                                        }
                                         if let brain_protocol::envelope::request::RequestBody::TxnBegin(begin) = &op.req {
                                             state.txn_shards.reject_begin(&begin.txn_id);
                                         }
@@ -1027,6 +1075,9 @@ where
                                         }.in_current_span());
                                     }
                                     Err(error) => {
+                                        if matches!(error, crate::subscribe::OpError::StreamLimitExceeded) {
+                                            metrics.record_stream_limit(RefusalOp::Subscribe);
+                                        }
                                         if frame_tx.send_async(OutgoingFrame {
                                             bytes: error.to_error_frame(stream_id).encode(),
                                             close_after: false,

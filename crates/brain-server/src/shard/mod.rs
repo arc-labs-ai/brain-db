@@ -1049,6 +1049,12 @@ pub enum ShardSpawnConfigError {
 /// Bounds the number of queued requests in a shard's request channel.
 const SHARD_CHANNEL_CAPACITY: usize = 1024;
 
+/// Milliseconds a request waits on the shard's bounded request channel or for a dispatch permit.
+const SHARD_WAIT_MS_BUCKETS: &[f64] = &[
+    0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
+    2500.0, 5000.0,
+];
+
 impl ShardSpawnConfig {
     /// Construct with arena under `data_dir`, every other knob
     /// defaulted. The caller supplies the embedding `dispatcher` because a
@@ -1610,6 +1616,13 @@ pub struct ShardHandle {
     /// `RealWriterHandle`, which records into it on every submit;
     /// `/metrics` reads it here.
     writer_metrics: Arc<brain_ops::WriterMetrics>,
+    encode_stage_metrics: Arc<brain_ops::metrics::EncodeStageMetrics>,
+    recall_stage_metrics: Arc<brain_ops::metrics::RecallStageMetrics>,
+    refusal_metrics: Arc<brain_ops::metrics::RefusalMetrics>,
+    /// Milliseconds a request send waited for capacity on the bounded channel.
+    dispatch_wait: Arc<brain_ops::WorkerHistogram>,
+    /// Milliseconds a received dispatch waited for a dispatch permit.
+    admission_wait: Arc<brain_ops::WorkerHistogram>,
 }
 
 impl ShardHandle {
@@ -1642,6 +1655,11 @@ impl ShardHandle {
             retriever_metrics: Arc::new(brain_ops::RetrieverMetrics::new()),
             query_metrics: Arc::new(brain_ops::QueryMetrics::new()),
             writer_metrics: Arc::new(brain_ops::WriterMetrics::new()),
+            encode_stage_metrics: Arc::new(brain_ops::metrics::EncodeStageMetrics::new()),
+            recall_stage_metrics: Arc::new(brain_ops::metrics::RecallStageMetrics::new()),
+            refusal_metrics: Arc::new(brain_ops::metrics::RefusalMetrics::new()),
+            dispatch_wait: Arc::new(brain_ops::WorkerHistogram::new(SHARD_WAIT_MS_BUCKETS)),
+            admission_wait: Arc::new(brain_ops::WorkerHistogram::new(SHARD_WAIT_MS_BUCKETS)),
         }
     }
 
@@ -1741,6 +1759,16 @@ impl ShardHandle {
             - self.dispatch_permits.len()
     }
 
+    #[must_use]
+    pub fn dispatch_wait(&self) -> &brain_ops::WorkerHistogram {
+        &self.dispatch_wait
+    }
+
+    #[must_use]
+    pub fn admission_wait(&self) -> &brain_ops::WorkerHistogram {
+        &self.admission_wait
+    }
+
     /// Read-only handle to the AutoEdgeWorker metric
     /// state for this shard. `None` when the worker was disabled in
     /// spawn config (no-schema deployments / tests).
@@ -1816,6 +1844,21 @@ impl ShardHandle {
     #[must_use]
     pub fn writer_metrics(&self) -> Arc<brain_ops::WriterMetrics> {
         self.writer_metrics.clone()
+    }
+
+    #[must_use]
+    pub fn encode_stage_metrics(&self) -> Arc<brain_ops::metrics::EncodeStageMetrics> {
+        self.encode_stage_metrics.clone()
+    }
+
+    #[must_use]
+    pub fn recall_stage_metrics(&self) -> Arc<brain_ops::metrics::RecallStageMetrics> {
+        self.recall_stage_metrics.clone()
+    }
+
+    #[must_use]
+    pub fn refusal_metrics(&self) -> Arc<brain_ops::metrics::RefusalMetrics> {
+        self.refusal_metrics.clone()
     }
 
     /// Per-shard event feed. Cloning the Receiver shares the underlying
@@ -2269,7 +2312,9 @@ impl ShardHandle {
             matches!(&req, RequestBody::Recall(_) | RequestBody::QueryExplain(_))
                 .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
+        let dispatch_started = std::time::Instant::now();
+        let sent = self
+            .tx
             .send_async(ShardRequest::DispatchOp {
                 req: Box::new(req),
                 caller,
@@ -2277,8 +2322,10 @@ impl ShardHandle {
                 reply_tx,
                 parent_span,
             })
-            .await
-            .map_err(|_| DispatchError::ShardDisconnected)?;
+            .await;
+        self.dispatch_wait
+            .observe(dispatch_started.elapsed().as_secs_f64() * 1000.0);
+        sent.map_err(|_| DispatchError::ShardDisconnected)?;
         reply_rx
             .await
             .map_err(|_| DispatchError::ShardDisconnected)?
@@ -2296,15 +2343,19 @@ impl ShardHandle {
         parent_span: tracing::Span,
     ) -> Result<brain_ops::NamespaceRecallPartial, DispatchError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
+        let dispatch_started = std::time::Instant::now();
+        let sent = self
+            .tx
             .send_async(ShardRequest::RecallGather {
                 req: Box::new(req),
                 caller,
                 reply_tx,
                 parent_span,
             })
-            .await
-            .map_err(|_| DispatchError::ShardDisconnected)?;
+            .await;
+        self.dispatch_wait
+            .observe(dispatch_started.elapsed().as_secs_f64() * 1000.0);
+        sent.map_err(|_| DispatchError::ShardDisconnected)?;
         reply_rx
             .await
             .map_err(|_| DispatchError::ShardDisconnected)?
@@ -2322,7 +2373,9 @@ impl ShardHandle {
         parent_span: tracing::Span,
     ) -> Result<brain_protocol::ops::memory::RecallResponseFrame, DispatchError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
+        let dispatch_started = std::time::Instant::now();
+        let sent = self
+            .tx
             .send_async(ShardRequest::RecallShapeMerged {
                 merged: Box::new(merged),
                 req: Box::new(req),
@@ -2330,8 +2383,10 @@ impl ShardHandle {
                 reply_tx,
                 parent_span,
             })
-            .await
-            .map_err(|_| DispatchError::ShardDisconnected)?;
+            .await;
+        self.dispatch_wait
+            .observe(dispatch_started.elapsed().as_secs_f64() * 1000.0);
+        sent.map_err(|_| DispatchError::ShardDisconnected)?;
         reply_rx
             .await
             .map_err(|_| DispatchError::ShardDisconnected)?
@@ -4464,6 +4519,15 @@ pub fn spawn_shard(
     let writer_metrics_for_handle: Arc<brain_ops::WriterMetrics> =
         Arc::new(brain_ops::WriterMetrics::new());
     let writer_metrics_for_closure = writer_metrics_for_handle.clone();
+    let encode_stage_metrics = Arc::new(brain_ops::metrics::EncodeStageMetrics::new());
+    let encode_stage_metrics_for_closure = encode_stage_metrics.clone();
+    let recall_stage_metrics = Arc::new(brain_ops::metrics::RecallStageMetrics::new());
+    let recall_stage_metrics_for_closure = recall_stage_metrics.clone();
+    let refusal_metrics = Arc::new(brain_ops::metrics::RefusalMetrics::new());
+    let refusal_metrics_for_closure = refusal_metrics.clone();
+    let dispatch_wait = Arc::new(brain_ops::WorkerHistogram::new(SHARD_WAIT_MS_BUCKETS));
+    let admission_wait = Arc::new(brain_ops::WorkerHistogram::new(SHARD_WAIT_MS_BUCKETS));
+    let admission_wait_for_closure = admission_wait.clone();
     let erasure_writer = Arc::new(std::sync::OnceLock::new());
     let erasure_writer_for_closure = erasure_writer.clone();
     let erasure_retriever = Arc::new(std::sync::OnceLock::new());
@@ -4920,6 +4984,11 @@ pub fn spawn_shard(
             #[cfg(feature = "wal-crash-test-hooks")]
             let space_operations =
                 space_operations.with_wal_sync_marker(cfg.wal_sync_marker.clone());
+            let space_operations = space_operations.with_stage_metrics(
+                encode_stage_metrics_for_closure,
+                recall_stage_metrics_for_closure.clone(),
+                refusal_metrics_for_closure.clone(),
+            );
             let space_operations = Arc::new(
                 space_operations
                     .with_reconciled_wal(reconciled_wal)
@@ -5071,6 +5140,8 @@ pub fn spawn_shard(
                     retriever_metrics_for_closure.clone(),
                     query_metrics_for_closure.clone(),
                 )
+                .with_recall_stage_metrics(recall_stage_metrics_for_closure)
+                .with_refusal_metrics(refusal_metrics_for_closure)
                 .with_shard_count(total_shards_for_ops),
             );
 
@@ -5820,7 +5891,14 @@ pub fn spawn_shard(
             let opener = glommio::spawn_local(
                 open_namespace_backlog(stores, Rc::clone(&opener_stop)).in_current_span(),
             );
-            shard_main_loop(shard, rx, (permit_tx, permit_rx), (opener_stop, opener)).await;
+            shard_main_loop(
+                shard,
+                rx,
+                (permit_tx, permit_rx),
+                (opener_stop, opener),
+                admission_wait_for_closure,
+            )
+            .await;
         };
         run.instrument(executor_span)
     };
@@ -5858,6 +5936,11 @@ pub fn spawn_shard(
         retriever_metrics: retriever_metrics_for_handle,
         query_metrics: query_metrics_for_handle,
         writer_metrics: writer_metrics_for_handle,
+        encode_stage_metrics,
+        recall_stage_metrics,
+        refusal_metrics,
+        dispatch_wait,
+        admission_wait,
     };
     let joiner = ShardJoiner {
         shard_id,
@@ -5988,6 +6071,7 @@ async fn shard_main_loop(
     rx: Receiver<ShardRequest>,
     (permit_tx, permit_rx): (Sender<()>, Receiver<()>),
     namespace_opener: (Rc<Cell<bool>>, glommio::Task<()>),
+    admission_wait: Arc<brain_ops::WorkerHistogram>,
 ) {
     let max_in_flight = permit_rx
         .capacity()
@@ -6322,6 +6406,7 @@ async fn shard_main_loop(
                 // is preferable to a second scheduling lane with unreasoned
                 // starvation behavior.
                 let cancellable = is_cancellable_read(&req);
+                let admission_started = std::time::Instant::now();
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
                     dispatch_reply(reply_tx, cancellable, "DispatchOp", async move {
                         let authorized_ops = if let Some(txn_id) = native_transaction_id(&req) {
@@ -6442,6 +6527,7 @@ async fn shard_main_loop(
                     .instrument(parent_span)
                 })
                 .await;
+                admission_wait.observe(admission_started.elapsed().as_secs_f64() * 1000.0);
             }
             ShardRequest::RecallGather {
                 req,
@@ -7324,6 +7410,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stage_metrics_are_wired() {
+        let fixture = WorkerSnapshotFixture::new();
+        let handle = fixture.handle();
+
+        let encode = handle.encode_stage_metrics().snapshot();
+        for stage in encode.latency_ms {
+            assert_eq!(stage.count, 0);
+        }
+
+        let recall = handle.recall_stage_metrics().snapshot();
+        for stage in recall.latency_ms {
+            assert_eq!(stage.count, 0);
+        }
+        assert_eq!(recall.rows_scanned_total, 0);
+        assert_eq!(recall.postings_rebuild_total, 0);
+        assert_eq!(recall.postings_rebuild_duration.count, 0);
+
+        let refusals = handle.refusal_metrics().snapshot();
+        for count in refusals.totals.into_iter().flatten() {
+            assert_eq!(count, 0);
+        }
+
+        drop(handle);
+        fixture.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn worker_snapshot_blocked_read_does_not_park_mailbox() {
         let fixture = WorkerSnapshotFixture::new();
         let (gate, read) = WorkerSnapshotReadGate::new();
@@ -7360,6 +7473,56 @@ mod tests {
             89,
         );
         fixture.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_wait_records_one_observation_per_dispatch_and_admission() {
+        let fixture = WorkerSnapshotFixture::new();
+        let handle = fixture.handle();
+        assert_eq!(handle.dispatch_wait().snapshot().count, 0);
+        assert_eq!(handle.admission_wait().snapshot().count, 0);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle.dispatch_op(
+                RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
+                    txn_id: [91; 16],
+                }),
+                brain_ops::RequestCaller::for_tests(),
+                tracing::Span::none(),
+            ),
+        )
+        .await
+        .expect("dispatch must reply within two seconds");
+        assert!(
+            matches!(result, Ok(_) | Err(DispatchError::Op(_))),
+            "the shard must receive and answer the dispatch"
+        );
+        assert_eq!(handle.dispatch_wait().snapshot().count, 1);
+        assert_eq!(handle.admission_wait().snapshot().count, 1);
+        drop(handle);
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn queue_wait_dispatch_to_closed_shard_is_observed_and_disconnected() {
+        let (tx, rx) = flume::bounded::<ShardRequest>(1);
+        drop(rx);
+        let handle = ShardHandle::new_for_test(0, tx);
+
+        let result = handle
+            .dispatch_op(
+                RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
+                    txn_id: [92; 16],
+                }),
+                brain_ops::RequestCaller::for_tests(),
+                tracing::Span::none(),
+            )
+            .await;
+
+        assert!(matches!(result, Err(DispatchError::ShardDisconnected)));
+        assert_eq!(handle.dispatch_wait().snapshot().count, 1);
+        assert_eq!(handle.admission_wait().snapshot().count, 0);
     }
 
     fn worker_snapshot_extractor_depth(snapshot: &worker_status::Snapshot) -> u64 {

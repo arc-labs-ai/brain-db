@@ -20,6 +20,10 @@ use brain_metadata::{
 use brain_ops::handlers::encode::{encode_ack, PreparedNativeEncode, ValidatedNativeEncode};
 use brain_ops::handlers::txn::TxnAuthority;
 use brain_ops::index::text_indexer::{LexicalChange, LexicalUpdates};
+use brain_ops::metrics::{
+    EncodeStage, EncodeStageMetrics, RecallStage, RecallStageMetrics, RefusalMetrics, RefusalOp,
+    RefusalReason,
+};
 use brain_ops::write::{Phase, SpaceEncodeIntent, SpaceEncodeRequestKey, Write, WriteId};
 use brain_ops::writer::{
     wal_map::space_encode_to_wal_payload, ChannelWalSink, WalSink, WalSinkError,
@@ -60,6 +64,9 @@ pub struct SpaceOperations {
     watermark: RedbCommittedWatermark,
     reconciled_wal: Option<ReconciledSpaceWal>,
     lexical: LexicalUpdates,
+    encode_stages: Option<Arc<EncodeStageMetrics>>,
+    recall_stages: Option<Arc<RecallStageMetrics>>,
+    refusals: Option<Arc<RefusalMetrics>>,
     owner: Mutex<SpaceOwner>,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
@@ -276,6 +283,9 @@ impl SpaceOperations {
             watermark,
             reconciled_wal: None,
             lexical: LexicalUpdates::default(),
+            encode_stages: None,
+            recall_stages: None,
+            refusals: None,
             owner: Mutex::new(SpaceOwner {
                 state: ResidentState::Empty,
                 last_admission: 0,
@@ -303,6 +313,25 @@ impl SpaceOperations {
         self
     }
 
+    pub fn with_stage_metrics(
+        mut self,
+        encode: Arc<EncodeStageMetrics>,
+        recall: Arc<RecallStageMetrics>,
+        refusals: Arc<RefusalMetrics>,
+    ) -> Self {
+        self.encode_stages = Some(encode);
+        self.recall_stages = Some(recall);
+        self.refusals = Some(refusals);
+        self
+    }
+
+    fn refuse_owner_busy(&self, op: RefusalOp) -> OpError {
+        if let Some(metrics) = &self.refusals {
+            metrics.record(RefusalReason::OwnerBusy, op);
+        }
+        owner_busy()
+    }
+
     /// Pin a transaction to the authenticated caller's current Active exact
     /// generation, then admit it into the bounded transaction state machine.
     /// Begin-time authority comes from the active exact generation owner.
@@ -317,8 +346,12 @@ impl SpaceOperations {
         let transaction_id = brain_core::TxnId(uuid::Uuid::from_bytes(request.txn_id));
         let authority = glommio::executor()
             .spawn_blocking(move || {
-                let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-                let namespace = self.authenticated_namespace(&owner, &caller)?;
+                let mut owner = self
+                    .owner
+                    .try_lock()
+                    .ok_or_else(|| self.refuse_owner_busy(RefusalOp::TxnBegin))?;
+                let namespace =
+                    self.authenticated_namespace(&owner, &caller, RefusalOp::TxnBegin)?;
                 let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
                 let identity = ready.resident.identity();
                 if ready
@@ -353,7 +386,7 @@ impl SpaceOperations {
         txn_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
     ) -> Result<TxnAuthority, OpError> {
-        self.authorize_transaction_request_with_reader(caller, txn_id, store)
+        self.authorize_transaction_request_for_op(caller, txn_id, store, RefusalOp::TxnAbort)
             .await
             .map(|(authority, _reader)| authority)
     }
@@ -366,11 +399,25 @@ impl SpaceOperations {
         txn_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
     ) -> Result<(TxnAuthority, Arc<ResidentSpaceUse>), OpError> {
+        self.authorize_transaction_request_for_op(caller, txn_id, store, RefusalOp::Other)
+            .await
+    }
+
+    async fn authorize_transaction_request_for_op(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        txn_id: [u8; 16],
+        store: Arc<brain_ops::TxnStore>,
+        op: RefusalOp,
+    ) -> Result<(TxnAuthority, Arc<ResidentSpaceUse>), OpError> {
         require_scope(&caller)?;
         glommio::executor()
             .spawn_blocking(move || {
-                let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-                let namespace = self.authenticated_namespace(&owner, &caller)?;
+                let mut owner = self
+                    .owner
+                    .try_lock()
+                    .ok_or_else(|| self.refuse_owner_busy(op))?;
+                let namespace = self.authenticated_namespace(&owner, &caller, op)?;
                 let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
                 let request = brain_ops::handlers::txn::TxnRequestScope::new(
                     namespace,
@@ -406,8 +453,12 @@ impl SpaceOperations {
         let owner = self.clone();
         let staged = glommio::executor()
             .spawn_blocking(move || {
-                let mut owner_state = owner.owner.try_lock().ok_or_else(owner_busy)?;
-                let namespace = owner.authenticated_namespace(&owner_state, &caller)?;
+                let mut owner_state = owner
+                    .owner
+                    .try_lock()
+                    .ok_or_else(|| owner.refuse_owner_busy(RefusalOp::TxnCommit))?;
+                let namespace =
+                    owner.authenticated_namespace(&owner_state, &caller, RefusalOp::TxnCommit)?;
                 let ready = owner.ready_for(&mut owner_state, namespace, caller.space_id)?;
                 let identity = ready.resident.identity();
                 if let Some(receipt) = ready
@@ -721,8 +772,11 @@ impl SpaceOperations {
         request: SpaceCreateRequest,
         now_unix_nanos: u64,
     ) -> Result<SpaceCreateResponse, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let namespace = self.authenticated_namespace(&owner, &caller)?;
+        let mut owner = self
+            .owner
+            .try_lock()
+            .ok_or_else(|| self.refuse_owner_busy(RefusalOp::SpaceCreate))?;
+        let namespace = self.authenticated_namespace(&owner, &caller, RefusalOp::SpaceCreate)?;
         if caller.namespace != namespace_name || caller.space_id != space {
             return Err(OpError::Unauthorized(
                 "SPACE_CREATE effective scope changed after validation".into(),
@@ -833,33 +887,48 @@ impl SpaceOperations {
         writer: Arc<RealWriterHandle>,
     ) -> Result<EncodeResponse, OpError> {
         let (txn_id, wait) = (request.txn_id, request.wait);
+        let stages = self.encode_stages.clone();
+        let timer = stages.as_deref().map(|m| m.start(EncodeStage::Validate));
         let validated = ValidatedNativeEncode::new(request, &caller, &ctx.planner_ctx)?;
         if wait != WaitMode::Ack {
             return Err(OpError::InvalidRequest(
                 "Derived ENCODE is unavailable on exact space storage".into(),
             ));
         }
+        drop(timer);
+        let timer = stages.as_deref().map(|m| m.start(EncodeStage::Owner));
         let owner = self.clone();
         let prepared_caller = caller.clone();
         let (namespace, identity) = glommio::executor()
             .spawn_blocking(move || {
-                let mut state = owner.owner.try_lock().ok_or_else(owner_busy)?;
-                let namespace = owner.authenticated_namespace(&state, &prepared_caller)?;
+                let mut state = owner
+                    .owner
+                    .try_lock()
+                    .ok_or_else(|| owner.refuse_owner_busy(RefusalOp::Encode))?;
+                let namespace =
+                    owner.authenticated_namespace(&state, &prepared_caller, RefusalOp::Encode)?;
                 let ready = owner.ready_for(&mut state, namespace, prepared_caller.space_id)?;
                 Ok::<_, OpError>((namespace, ready.resident.identity()))
             })
             .await?;
+        drop(timer);
+        let timer = stages.as_deref().map(|m| m.start(EncodeStage::Select));
         let prepared = validated.select(ctx, namespace, identity).await?;
+        drop(timer);
         if let Some(txn_id) = txn_id {
             return self
                 .encode_in_transaction(caller, txn_id, prepared, ctx, writer)
                 .await;
         }
+        let timer = stages.as_deref().map(|m| m.start(EncodeStage::Dedup));
         let owner = self.clone();
         let prepared_caller = caller.clone();
         let (prepared, receipt) = glommio::executor()
             .spawn_blocking(move || {
-                let mut state = owner.owner.try_lock().ok_or_else(owner_busy)?;
+                let mut state = owner
+                    .owner
+                    .try_lock()
+                    .ok_or_else(|| owner.refuse_owner_busy(RefusalOp::Encode))?;
                 let receipt =
                     match owner.check_native_encode(&mut state, &prepared_caller, &prepared)? {
                         NativeEncodeCheck::Receipt(receipt) => Some(receipt),
@@ -868,6 +937,7 @@ impl SpaceOperations {
                 Ok::<_, OpError>((prepared, receipt))
             })
             .await?;
+        drop(timer);
         if let Some(receipt) = receipt {
             return Ok(encode_ack(&receipt));
         }
@@ -879,11 +949,15 @@ impl SpaceOperations {
                 "selected ENCODE embedding model does not match the shard's active model".into(),
             ));
         }
+        let timer = stages.as_deref().map(|m| m.start(EncodeStage::Embed));
         let vector = prepared.embed().await?;
+        drop(timer);
+        let timer = stages.as_deref().map(|m| m.start(EncodeStage::Stage));
         let owner = self.clone();
         let staged = glommio::executor()
             .spawn_blocking(move || owner.stage_native_encode(&caller, prepared, vector, &writer))
             .await?;
+        drop(timer);
         let receipt = self.finish_staged_encode(staged).await?;
         Ok(encode_ack(&receipt))
     }
@@ -916,9 +990,15 @@ impl SpaceOperations {
         let preflight_owner = self.clone();
         let (replay, has_active_schema) = glommio::executor()
             .spawn_blocking(move || {
-                let mut owner = preflight_owner.owner.try_lock().ok_or_else(owner_busy)?;
-                let authenticated_namespace =
-                    preflight_owner.authenticated_namespace(&owner, &caller_for_preflight)?;
+                let mut owner = preflight_owner
+                    .owner
+                    .try_lock()
+                    .ok_or_else(|| preflight_owner.refuse_owner_busy(RefusalOp::Encode))?;
+                let authenticated_namespace = preflight_owner.authenticated_namespace(
+                    &owner,
+                    &caller_for_preflight,
+                    RefusalOp::Encode,
+                )?;
                 require_encode_actor(
                     &caller_for_preflight,
                     authenticated_namespace,
@@ -966,9 +1046,15 @@ impl SpaceOperations {
         let embedding_model_fp = prepared.embedding_model_fp();
         let (memory_id, has_active_schema) = glommio::executor()
             .spawn_blocking(move || {
-                let mut owner_state = owner.owner.try_lock().ok_or_else(owner_busy)?;
-                let authenticated_namespace =
-                    owner.authenticated_namespace(&owner_state, &caller_for_admission)?;
+                let mut owner_state = owner
+                    .owner
+                    .try_lock()
+                    .ok_or_else(|| owner.refuse_owner_busy(RefusalOp::Encode))?;
+                let authenticated_namespace = owner.authenticated_namespace(
+                    &owner_state,
+                    &caller_for_admission,
+                    RefusalOp::Encode,
+                )?;
                 require_encode_actor(
                     &caller_for_admission,
                     authenticated_namespace,
@@ -1029,8 +1115,11 @@ impl SpaceOperations {
         caller: &RequestCaller,
         query: &ContentHitQuery,
     ) -> Result<Option<SpaceEncodeReceipt>, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let namespace = self.authenticated_namespace(&owner, caller)?;
+        let mut owner = self
+            .owner
+            .try_lock()
+            .ok_or_else(|| self.refuse_owner_busy(RefusalOp::Other))?;
+        let namespace = self.authenticated_namespace(&owner, caller, RefusalOp::Other)?;
         query.authorize_actor(caller, namespace)?;
         let operation = self.acquire_encode(&mut owner, caller, namespace, query.identity)?;
         if let Some(receipt) = repeated_encode(&operation, query.request_id, &query.request_digest)?
@@ -1106,7 +1195,7 @@ impl SpaceOperations {
         caller: &RequestCaller,
         prepared: &PreparedNativeEncode,
     ) -> Result<NativeEncodeCheck, OpError> {
-        let namespace = self.authenticated_namespace(owner, caller)?;
+        let namespace = self.authenticated_namespace(owner, caller, RefusalOp::Encode)?;
         let query = ContentHitQuery::from_prepared(prepared);
         if let Some(query) = &query {
             query.authorize_actor(caller, namespace)?;
@@ -1180,7 +1269,10 @@ impl SpaceOperations {
         vector: [f32; VECTOR_DIM],
         writer: &RealWriterHandle,
     ) -> Result<PreparedEncode, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
+        let mut owner = self
+            .owner
+            .try_lock()
+            .ok_or_else(|| self.refuse_owner_busy(RefusalOp::Encode))?;
         let (operation, has_active_schema) =
             match self.check_native_encode(&mut owner, caller, &prepared)? {
                 NativeEncodeCheck::Receipt(receipt) => return Ok(PreparedEncode::Repeat(receipt)),
@@ -1245,13 +1337,17 @@ impl SpaceOperations {
         require_scope(&caller)?;
         glommio::executor()
             .spawn_blocking(move || {
-                self.with_resident(&caller, |resident, scope, binding| {
-                    brain_ops::handlers::memory_inspect::inspect_resident(
-                        MemoryId::from_raw(request.memory_id),
-                        resident,
-                        |subject| scope.replay_payload_key(binding, subject),
-                    )
-                })
+                self.with_resident(
+                    &caller,
+                    RefusalOp::MemoryInspect,
+                    |resident, scope, binding| {
+                        brain_ops::handlers::memory_inspect::inspect_resident(
+                            MemoryId::from_raw(request.memory_id),
+                            resident,
+                            |subject| scope.replay_payload_key(binding, subject),
+                        )
+                    },
+                )
             })
             .await
     }
@@ -1384,7 +1480,7 @@ impl SpaceOperations {
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     deadline.check().map_err(OpError::RecallInterrupted)?;
-                    self.with_resident(&caller, |resident, scope, binding| {
+                    self.with_resident(&caller, RefusalOp::Recall, |resident, scope, binding| {
                         let result = query.execute(resident, deadline, |subject| {
                             #[cfg(feature = "wal-crash-test-hooks")]
                             tracing::debug!("recall worker key lookup");
@@ -1430,7 +1526,10 @@ impl SpaceOperations {
             PreparedEncode::Repeat(receipt) => return Ok(receipt),
             PreparedEncode::Append { ticket, record } => (ticket, record),
         };
+        let stages = self.encode_stages.clone();
+        let timer = stages.as_deref().map(|m| m.start(EncodeStage::WalAppend));
         let outcome = self.wal.append(record).await;
+        drop(timer);
         #[cfg(feature = "wal-crash-test-hooks")]
         if let (Some(marker), Ok(lsn)) = (&self.wal_sync_marker, &outcome) {
             std::fs::write(marker, lsn.raw().to_string())
@@ -1440,9 +1539,11 @@ impl SpaceOperations {
             }
         }
         let owner = Arc::clone(&self);
+        let commit_timer = stages.as_deref().map(|m| m.start(EncodeStage::Commit));
         let (receipt, lexical) = glommio::executor()
             .spawn_blocking(move || owner.finish_encode(ticket, outcome))
             .await?;
+        drop(commit_timer);
         self.lexical.publish_all(lexical, None).await;
         Ok(receipt)
     }
@@ -1458,8 +1559,11 @@ impl SpaceOperations {
         let request = intent.request_key();
         let identity = request.identity();
         caller.require_space(identity.space(), "ENCODE")?;
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let namespace = self.authenticated_namespace(&owner, caller)?;
+        let mut owner = self
+            .owner
+            .try_lock()
+            .ok_or_else(|| self.refuse_owner_busy(RefusalOp::Encode))?;
+        let namespace = self.authenticated_namespace(&owner, caller, RefusalOp::Encode)?;
         let subject = authorize_encode(caller, namespace, intent)?;
         let operation = self.acquire_encode(&mut owner, caller, namespace, identity)?;
         if let Some(receipt) =
@@ -1601,6 +1705,7 @@ impl SpaceOperations {
     fn with_resident<T>(
         &self,
         caller: &RequestCaller,
+        op: RefusalOp,
         read: impl FnOnce(
             &ResidentSpaceUse,
             &GenerationRootKeys<'_, Arc<FileReplica>>,
@@ -1608,13 +1713,22 @@ impl SpaceOperations {
         ) -> Result<T, OpError>,
     ) -> Result<T, OpError> {
         require_scope(caller)?;
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let namespace = self.authenticated_namespace(&owner, caller)?;
+        let timer = self
+            .recall_stages
+            .as_deref()
+            .filter(|_| op == RefusalOp::Recall)
+            .map(|m| m.start(RecallStage::OwnerWait));
+        let mut owner = self
+            .owner
+            .try_lock()
+            .ok_or_else(|| self.refuse_owner_busy(op))?;
+        let namespace = self.authenticated_namespace(&owner, caller, op)?;
         let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
         let identity = ready.resident.identity();
         let operation = ready.resident.try_acquire(identity).map_err(unavailable)?;
         let (keystore, ring) = ready.custody.parts_mut();
         let keys = GenerationRootKeys::new(identity, keystore, ring).map_err(unavailable)?;
+        drop(timer);
         read(&operation, &keys, ready.binding)
     }
 
@@ -1622,10 +1736,11 @@ impl SpaceOperations {
         &self,
         owner: &SpaceOwner,
         caller: &RequestCaller,
+        op: RefusalOp,
     ) -> Result<NamespaceId, OpError> {
         match &owner.state {
             ResidentState::Pending(_) | ResidentState::PendingTransaction(_) => {
-                return Err(owner_busy())
+                return Err(self.refuse_owner_busy(op))
             }
             ResidentState::Faulted(_) | ResidentState::RepairFaulted => return Err(owner_faulted()),
             ResidentState::Empty | ResidentState::Ready(_) => {}
