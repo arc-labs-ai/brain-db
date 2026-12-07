@@ -42,6 +42,8 @@ uuid.workspace = true
 criterion.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+# Gates I/O counter assertions on whether telemetry is compiled in.
+brain-telemetry.workspace = true
 # Hosts the async WAL writer in integration tests.
 glommio.workspace = true
 # block_on for tiered supersession decider tests (judge is async).

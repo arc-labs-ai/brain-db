@@ -466,6 +466,7 @@ dependencies = [
  "brain-crypto",
  "brain-protocol",
  "brain-storage",
+ "brain-telemetry",
  "bytemuck",
  "criterion",
  "futures-lite",

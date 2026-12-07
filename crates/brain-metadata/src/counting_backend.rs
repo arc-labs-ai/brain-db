@@ -1,5 +1,7 @@
 use std::fs::OpenOptions;
+use std::io;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use brain_storage::{record_read, record_write, timed_sync, DiskClass};
 use redb::backends::FileBackend;
@@ -26,17 +28,47 @@ pub fn create_counted(
 pub struct CountingBackend<B: StorageBackend> {
     inner: B,
     class: DiskClass,
+    open_mode: OpenMode,
+}
+
+#[derive(Debug)]
+enum OpenMode {
+    AllowEmpty,
+    Existing { has_written: AtomicBool },
 }
 
 impl<B: StorageBackend> CountingBackend<B> {
     pub fn new(inner: B, class: DiskClass) -> Self {
-        Self { inner, class }
+        Self {
+            inner,
+            class,
+            open_mode: OpenMode::AllowEmpty,
+        }
+    }
+
+    /// Count I/O and refuse a zero length until the first successful nonempty write.
+    /// Construction performs no I/O or allocation.
+    pub fn existing(inner: B, class: DiskClass) -> Self {
+        Self {
+            inner,
+            class,
+            open_mode: OpenMode::Existing {
+                has_written: AtomicBool::new(false),
+            },
+        }
     }
 }
 
 impl<B: StorageBackend> StorageBackend for CountingBackend<B> {
     fn len(&self) -> Result<u64, BackendError> {
-        self.inner.len()
+        let len = self.inner.len()?;
+        if let OpenMode::Existing { has_written } = &self.open_mode {
+            // The marker carries no data that needs to be published to another thread.
+            if len == 0 && !has_written.load(Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "empty redb file").into());
+            }
+        }
+        Ok(len)
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
@@ -55,6 +87,11 @@ impl<B: StorageBackend> StorageBackend for CountingBackend<B> {
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.inner.write(offset, data)?;
+        if let OpenMode::Existing { has_written } = &self.open_mode {
+            if !data.is_empty() && !has_written.load(Relaxed) {
+                has_written.store(true, Relaxed);
+            }
+        }
         record_write(self.class, data.len());
         Ok(())
     }
@@ -103,6 +140,15 @@ mod tests {
 
     use super::*;
 
+    /// A counter grows when telemetry is compiled in and stays unchanged otherwise.
+    fn assert_counted(after: u64, before: u64) {
+        if brain_telemetry::ENABLED {
+            assert!(after > before, "counter did not grow: {before} -> {after}");
+        } else {
+            assert_eq!(after, before);
+        }
+    }
+
     #[test]
     fn create_counted_preserves_rows_on_reopen_and_counts_writes() {
         const TABLE: TableDefinition<u64, u64> = TableDefinition::new("counted");
@@ -119,7 +165,10 @@ mod tests {
         txn.open_table(TABLE).unwrap().insert(1, 2).unwrap();
         txn.commit().unwrap();
         let after = io_metrics_snapshot();
-        assert!(after.bytes()[class_index][1] > before.bytes()[class_index][1]);
+        assert_counted(
+            after.bytes()[class_index][1],
+            before.bytes()[class_index][1],
+        );
         drop(db);
 
         let db = create_counted(&builder, &path, class).unwrap();
@@ -160,11 +209,17 @@ mod tests {
         assert_eq!(table.get(1).unwrap().unwrap().value(), 2);
 
         let after = io_metrics_snapshot();
-        assert!(after.bytes()[class_index][0] > before.bytes()[class_index][0]);
-        assert!(after.bytes()[class_index][1] > before.bytes()[class_index][1]);
-        assert!(
-            after.fsync_duration()[class_index].count()
-                > before.fsync_duration()[class_index].count()
+        assert_counted(
+            after.bytes()[class_index][0],
+            before.bytes()[class_index][0],
+        );
+        assert_counted(
+            after.bytes()[class_index][1],
+            before.bytes()[class_index][1],
+        );
+        assert_counted(
+            after.fsync_duration()[class_index].count(),
+            before.fsync_duration()[class_index].count(),
         );
     }
 

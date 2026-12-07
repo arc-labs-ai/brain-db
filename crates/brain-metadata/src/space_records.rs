@@ -4,7 +4,7 @@
 use std::fs::OpenOptions;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use brain_core::NamespaceId;
 use brain_storage::recovery::MetadataSinkError;
@@ -293,7 +293,7 @@ impl PublishedSpaceRecords {
             validate_space_schema(&reader, &self.owner)?;
             load_durable_lsn(&reader)?
         };
-        let db = builder.open(&descriptor_path).map_err(engine_error)?;
+        let db = reopen_records_db(&builder, &descriptor_path)?;
         let schema_version = validate_space_schema(&db, &self.owner)?;
         let db = MetadataDb::from_opened(db, descriptor_path, schema_version, durable_lsn);
         Ok((db, self))
@@ -315,6 +315,21 @@ impl PublishedSpaceRecords {
         let db = MetadataDb::from_opened(db, descriptor_path, schema_version, durable_lsn);
         Ok((db, self))
     }
+}
+
+fn reopen_records_db(builder: &redb::Builder, path: &Path) -> Result<Database, SpaceRecordsError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(redb::DatabaseError::from)
+        .map_err(engine_error)?;
+    builder
+        .create_with_backend(CountingBackend::existing(
+            FileBackend::new(file),
+            DiskClass::RedbRecords,
+        ))
+        .map_err(engine_error)
 }
 
 fn encode_owner_storage(error: impl std::fmt::Display) -> MetadataSinkError {
@@ -542,6 +557,7 @@ mod space_encode_commit {
     };
     use brain_storage::wal::Lsn;
     use brain_storage::NamespaceCatalog;
+    use redb::{DatabaseError, StorageError};
 
     use super::*;
     use crate::recovery::memory::seal_encode_payloads;
@@ -767,6 +783,64 @@ mod space_encode_commit {
                 .is_none());
             assert_eq!(crate::extraction_queue_len(&txn).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn reopened_records_db_counts_writes() {
+        const TABLE: TableDefinition<u64, u64> = TableDefinition::new("reopen_write_probe");
+        let fixture = Fixture::new();
+        let class = DiskClass::RedbRecords as usize;
+        let before_reopen = brain_storage::io_metrics_snapshot();
+        let fixture = fixture.reopen();
+        let before_commit = brain_storage::io_metrics_snapshot();
+
+        let txn = fixture.db.db().begin_write().unwrap();
+        txn.open_table(TABLE).unwrap().insert(1, 2).unwrap();
+        txn.commit().unwrap();
+        let after_commit = brain_storage::io_metrics_snapshot();
+        let before = before_commit.bytes()[class];
+        let after = after_commit.bytes()[class];
+        // The counted read-only probe emits bytes when telemetry is enabled.
+        if before[0] > before_reopen.bytes()[class][0] {
+            assert!(after[1] > before[1]);
+        } else {
+            assert_eq!(after[1], 0);
+        }
+
+        let fixture = fixture.reopen();
+        let txn = fixture.db.db().begin_read().unwrap();
+        let table = txn.open_table(TABLE).unwrap();
+        assert_eq!(table.get(1).unwrap().unwrap().value(), 2);
+    }
+
+    #[test]
+    fn reopen_refuses_empty_records_file() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut builder = Database::builder();
+        builder.set_cache_size(CACHE.get());
+        let result = reopen_records_db(&builder, file.path());
+        let Err(SpaceRecordsError::Database(DatabaseError::Storage(StorageError::Io(error)))) =
+            result
+        else {
+            panic!("expected an I/O error for the empty records file");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "empty redb file");
+        assert_eq!(file.as_file().metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn reopen_refuses_missing_records_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.redb");
+        let result = reopen_records_db(&Database::builder(), &path);
+        let Err(SpaceRecordsError::Database(DatabaseError::Storage(StorageError::Io(error)))) =
+            result
+        else {
+            panic!("expected an I/O error for the missing records file");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!path.try_exists().unwrap());
     }
 
     fn request() -> RequestId {
