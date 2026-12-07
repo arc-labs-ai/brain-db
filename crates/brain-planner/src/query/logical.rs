@@ -1,6 +1,7 @@
 use std::num::NonZeroUsize;
 
 use super::scope::{BoundQuery, QueryScope, RowPredicateSummary};
+use crate::recall_limits;
 
 /// Logical operators for a generation-scoped query.
 #[derive(Debug, PartialEq, Eq)]
@@ -101,7 +102,7 @@ pub struct Limit {
 pub const MAX_LOGICAL_K: usize = 4096;
 
 /// Maximum number of lanes in exact-space recall fusion.
-pub const MAX_FUSE_INPUTS: usize = 2;
+pub const MAX_FUSE_INPUTS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LogicalPlanError {
@@ -127,6 +128,14 @@ pub enum LogicalPlanError {
     IncompatibleInput { operator: &'static str },
     #[error("logical operator is unsupported")]
     Unsupported,
+    #[error("{parameter} must be positive")]
+    ZeroBound { parameter: &'static str },
+    #[error("{parameter} {actual} exceeds limit {limit}")]
+    BoundTooLarge {
+        parameter: &'static str,
+        actual: usize,
+        limit: usize,
+    },
 }
 
 fn checked_k(k: usize) -> Result<NonZeroUsize, LogicalPlanError> {
@@ -344,71 +353,55 @@ impl Hydrate {
 }
 
 impl GraphExpand {
-    pub fn new(
-        _input: LogicalPlan,
-        _depth: usize,
-        _fanout: usize,
-    ) -> Result<Self, LogicalPlanError> {
-        Err(LogicalPlanError::Unsupported)
+    pub fn new(input: LogicalPlan, depth: usize, fanout: usize) -> Result<Self, LogicalPlanError> {
+        input.require_ranked("GraphExpand")?;
+        let depth = checked_bound("depth", depth, recall_limits::GRAPH_DEPTH)?;
+        let fanout = checked_bound("fanout", fanout, recall_limits::GRAPH_FANOUT)?;
+        Ok(Self {
+            input: Box::new(input),
+            depth,
+            fanout,
+        })
     }
 }
 
 impl ClaimLookup {
-    pub fn new(_bound: &BoundQuery, _k: usize) -> Result<Self, LogicalPlanError> {
-        Err(LogicalPlanError::Unsupported)
+    pub fn new(bound: &BoundQuery, k: usize) -> Result<Self, LogicalPlanError> {
+        bound_dimension(bound)?;
+        Ok(Self {
+            scope: bound.scope(),
+            k: checked_bound("k", k, recall_limits::CLAIM_ROWS)?,
+        })
     }
 }
 
 impl TxnOverlay {
-    pub fn new(_input: LogicalPlan) -> Result<Self, LogicalPlanError> {
-        Err(LogicalPlanError::Unsupported)
+    pub fn input(&self) -> &LogicalPlan {
+        &self.input
+    }
+
+    pub fn new(input: LogicalPlan) -> Result<Self, LogicalPlanError> {
+        input.require_ranked("TxnOverlay")?;
+        Ok(Self {
+            input: Box::new(input),
+        })
     }
 }
 
-#[cfg(test)]
-#[test]
-fn exact_recall_lowering_refuses_reserved_operators() {
-    use std::time::{Duration, Instant};
-
-    use brain_core::SpaceId;
-    use brain_storage::{NamespaceUuid, SpaceIdentity};
-    use uuid::Uuid;
-
-    use super::{ExactRecallLoweringError, PhysicalPlan};
-
-    let namespace = NamespaceUuid::parse_dir_name("00000000-0000-0000-0000-000000000001").unwrap();
-    let identity =
-        SpaceIdentity::new(namespace, SpaceId(Uuid::from_u128(2)), Uuid::from_u128(3)).unwrap();
-    let scope = QueryScope::from_authorized(identity);
-    let bound = BoundQuery::new(
-        scope,
-        Some("cue"),
-        None,
-        RowPredicateSummary::Filtered,
-        3,
-        Instant::now() + Duration::from_secs(60),
-    )
-    .unwrap();
-    let lexical = || LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 1).unwrap());
-    let one = NonZeroUsize::new(1).unwrap();
-    for lane in [
-        LogicalPlan::GraphExpand(GraphExpand {
-            input: Box::new(lexical()),
-            depth: one,
-            fanout: one,
-        }),
-        LogicalPlan::ClaimLookup(ClaimLookup { scope, k: one }),
-        LogicalPlan::TxnOverlay(TxnOverlay {
-            input: Box::new(lexical()),
-        }),
-    ] {
-        let limited = LogicalPlan::Limit(Limit::new(lane, 1).unwrap());
-        let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
-        assert_eq!(
-            PhysicalPlan::lower_exact_recall(&bound, &logical),
-            Err(ExactRecallLoweringError::InvalidShape),
-        );
+fn checked_bound(
+    parameter: &'static str,
+    value: usize,
+    limit: usize,
+) -> Result<NonZeroUsize, LogicalPlanError> {
+    let bound = NonZeroUsize::new(value).ok_or(LogicalPlanError::ZeroBound { parameter })?;
+    if value > limit {
+        return Err(LogicalPlanError::BoundTooLarge {
+            parameter,
+            actual: value,
+            limit,
+        });
     }
+    Ok(bound)
 }
 
 #[path = "rewrite.rs"]

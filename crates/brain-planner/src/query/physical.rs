@@ -34,6 +34,7 @@ pub enum UnaryOperator {
     SingleLaneRrf { rrf_k: NonZeroU32 },
     Limit(NonZeroUsize),
     Hydrate { include_edges: bool },
+    TxnOverlay,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -46,8 +47,7 @@ pub struct PhysicalUnary {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct PhysicalFuse {
-    first: Box<PhysicalPlan>,
-    second: Box<PhysicalPlan>,
+    inputs: Box<[PhysicalPlan]>,
     rrf_k: NonZeroU32,
     budget: OperatorBudget,
     estimate: Estimate,
@@ -70,8 +70,8 @@ impl PhysicalPlan {
                     return Err(PhysicalPlanError::InvalidRowCap);
                 }
             }
-            AccessStrategy::GenerationPostings => {}
-            AccessStrategy::Ann | AccessStrategy::Graph | AccessStrategy::Claim => {
+            AccessStrategy::GenerationPostings | AccessStrategy::Graph | AccessStrategy::Claim => {}
+            AccessStrategy::Ann => {
                 return Err(PhysicalPlanError::ReservedAccessStrategy(strategy));
             }
         }
@@ -99,18 +99,20 @@ impl PhysicalPlan {
     }
 
     pub fn fuse(
-        first: Self,
-        second: Self,
+        inputs: Vec<Self>,
         rrf_k: NonZeroU32,
         budget: OperatorBudget,
         estimate: Estimate,
     ) -> Result<Self, PhysicalPlanError> {
-        if first.scope() != second.scope() {
+        if !(2..=4).contains(&inputs.len()) {
+            return Err(PhysicalPlanError::InvalidFuseInputCount);
+        }
+        let scope = inputs[0].scope();
+        if inputs.iter().any(|input| input.scope() != scope) {
             return Err(PhysicalPlanError::ScopeMismatch);
         }
         Ok(Self::Fuse(PhysicalFuse {
-            first: Box::new(first),
-            second: Box::new(second),
+            inputs: inputs.into_boxed_slice(),
             rrf_k,
             budget,
             estimate,
@@ -122,7 +124,7 @@ impl PhysicalPlan {
         match self {
             Self::Access(node) => node.scope,
             Self::Unary(node) => node.input.scope(),
-            Self::Fuse(node) => node.first.scope(),
+            Self::Fuse(node) => node.inputs[0].scope(),
         }
     }
 
@@ -166,8 +168,8 @@ impl PhysicalUnary {
 
 impl PhysicalFuse {
     #[must_use]
-    pub fn inputs(&self) -> [&PhysicalPlan; 2] {
-        [&self.first, &self.second]
+    pub fn inputs(&self) -> &[PhysicalPlan] {
+        &self.inputs
     }
 
     #[must_use]
@@ -180,6 +182,8 @@ impl PhysicalFuse {
 pub enum PhysicalPlanError {
     #[error("physical operator scope differs from the query scope")]
     ScopeMismatch,
+    #[error("physical fusion requires between two and four lanes")]
+    InvalidFuseInputCount,
     #[error("exact vector scan row cap must be positive and within the operator row budget")]
     InvalidRowCap,
     #[error("access strategy {0:?} is reserved")]
@@ -192,4 +196,4 @@ mod tests;
 
 #[path = "lower.rs"]
 mod lower;
-pub use lower::{ExactRecallLoweringError, ExactRecallPlan};
+pub use lower::{ExactRecallLoweringError, ExactRecallPlan, UnsupportedShape};

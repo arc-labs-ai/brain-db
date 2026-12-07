@@ -1,6 +1,9 @@
 use std::num::NonZeroU32;
 
-use crate::recall_limits::{CANDIDATES, LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS, TEXT_BYTES};
+use crate::recall_limits::{
+    CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS,
+    TEXT_BYTES, TXN_OVERLAY_ENTRIES,
+};
 use crate::retrieval::fusion::DEFAULT_K;
 
 use super::super::logical::LogicalPlan;
@@ -43,14 +46,31 @@ impl ExactRecallPlan {
 pub enum ExactRecallLoweringError {
     #[error(transparent)]
     Physical(#[from] PhysicalPlanError),
-    #[error("exact recall requires Hydrate over Limit over supported retrieval lanes")]
-    InvalidShape,
+    #[error("exact recall operator {operator} has an unsupported input shape: {cause}")]
+    InvalidShape {
+        operator: &'static str,
+        cause: UnsupportedShape,
+    },
     #[error("vector lane dimension differs from the bound query")]
     VectorDimensionMismatch,
     #[error("postings lane requires a bound cue")]
     MissingCue,
     #[error("exact recall requires at most one lane of each retrieval kind")]
     InvalidFusionInputs,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum UnsupportedShape {
+    #[error("exact recall must be rooted at Hydrate")]
+    ExpectedHydrate,
+    #[error("Hydrate must consume Limit")]
+    ExpectedLimit,
+    #[error("filter predicate is not supported on a retrieval lane")]
+    UnsupportedPredicate,
+    #[error("operator is not a retrieval lane")]
+    NotARetrievalLane,
+    #[error("transaction overlay must cover the whole ranked pipeline, not one lane")]
+    OverlayInsideLane,
 }
 
 impl PhysicalPlan {
@@ -66,19 +86,41 @@ impl PhysicalPlan {
             return Ok(ExactRecallPlan::Empty(bound.scope()));
         }
         let LogicalPlan::Hydrate(hydrate) = logical else {
-            return Err(ExactRecallLoweringError::InvalidShape);
+            return Err(invalid_shape(logical, UnsupportedShape::ExpectedHydrate));
         };
         let LogicalPlan::Limit(limit) = hydrate.input() else {
-            return Err(ExactRecallLoweringError::InvalidShape);
+            return Err(invalid_shape(
+                hydrate.input(),
+                UnsupportedShape::ExpectedLimit,
+            ));
         };
-        let ranked = match limit.input() {
+        let (ranked_input, overlay) = match limit.input() {
+            LogicalPlan::TxnOverlay(overlay) => (overlay.input(), true),
+            ranked => (ranked, false),
+        };
+        let ranked = match ranked_input {
             LogicalPlan::Fuse(fuse) => lower_fusion(bound, fuse.inputs())?,
-            lane => Some(rank_single_lane(lower_lane(bound, lane)?.0)),
+            lane => {
+                if matches!(lane, LogicalPlan::TxnOverlay(_)) {
+                    return Err(invalid_shape(lane, UnsupportedShape::OverlayInsideLane));
+                }
+                Some(rank_single_lane(lower_lane(bound, lane)?.0))
+            }
         };
         let Some(ranked) = ranked else {
             return Ok(ExactRecallPlan::Empty(bound.scope()));
         };
         let candidates = limit.limit().get() as u64;
+        let ranked = if overlay {
+            PhysicalPlan::unary(
+                ranked,
+                UnaryOperator::TxnOverlay,
+                OperatorBudget::new(TXN_OVERLAY_ENTRIES as u64, TXN_OVERLAY_ENTRIES as u64, 0, 0),
+                Estimate::Unknown,
+            )
+        } else {
+            ranked
+        };
         let limited = PhysicalPlan::unary(
             ranked,
             UnaryOperator::Limit(limit.limit()),
@@ -100,33 +142,62 @@ fn lower_fusion(
     bound: &BoundQuery,
     inputs: &[LogicalPlan],
 ) -> Result<Option<PhysicalPlan>, ExactRecallLoweringError> {
-    let mut lanes = inputs
+    let lanes = inputs
         .iter()
         .filter(|input| !matches!(input, LogicalPlan::Empty(_)));
-    let first = lanes.next();
-    let second = lanes.next();
-    if lanes.next().is_some() {
-        return Err(ExactRecallLoweringError::InvalidFusionInputs);
+    let mut lowered = Vec::with_capacity(inputs.len());
+    let mut strategies = Vec::with_capacity(inputs.len());
+    for lane in lanes {
+        if matches!(lane, LogicalPlan::Fuse(_)) {
+            return Err(invalid_shape(lane, UnsupportedShape::NotARetrievalLane));
+        }
+        if matches!(lane, LogicalPlan::TxnOverlay(_)) {
+            return Err(invalid_shape(lane, UnsupportedShape::OverlayInsideLane));
+        }
+        let (plan, strategy) = lower_lane(bound, lane)?;
+        if strategies.contains(&strategy) {
+            return Err(ExactRecallLoweringError::InvalidFusionInputs);
+        }
+        strategies.push(strategy);
+        lowered.push(plan);
     }
-
-    let Some(first) = first else {
+    if lowered.is_empty() {
         return Ok(None);
-    };
-    let (first, first_strategy) = lower_lane(bound, first)?;
-    let Some(second) = second else {
-        return Ok(Some(rank_single_lane(first)));
-    };
-    let (second, second_strategy) = lower_lane(bound, second)?;
-    if first_strategy == second_strategy {
-        return Err(ExactRecallLoweringError::InvalidFusionInputs);
+    }
+    if lowered.len() == 1 {
+        return Ok(lowered.pop().map(rank_single_lane));
     }
     Ok(Some(PhysicalPlan::fuse(
-        first,
-        second,
+        lowered,
         RRF_K,
         OperatorBudget::new(0, CANDIDATES, 0, 0),
         Estimate::Unknown,
     )?))
+}
+
+fn invalid_shape(logical: &LogicalPlan, cause: UnsupportedShape) -> ExactRecallLoweringError {
+    ExactRecallLoweringError::InvalidShape {
+        operator: operator_name(logical),
+        cause,
+    }
+}
+
+fn operator_name(plan: &LogicalPlan) -> &'static str {
+    match plan {
+        LogicalPlan::Empty(_) => "Empty",
+        LogicalPlan::ScopeScan(_) => "ScopeScan",
+        LogicalPlan::Filter(_) => "Filter",
+        LogicalPlan::AnnTopK(_) => "AnnTopK",
+        LogicalPlan::LexicalTopK(_) => "LexicalTopK",
+        LogicalPlan::GraphExpand(_) => "GraphExpand",
+        LogicalPlan::ClaimLookup(_) => "ClaimLookup",
+        LogicalPlan::Fuse(_) => "Fuse",
+        LogicalPlan::TxnOverlay(_) => "TxnOverlay",
+        LogicalPlan::Rerank(_) => "Rerank",
+        LogicalPlan::Diversify(_) => "Diversify",
+        LogicalPlan::Hydrate(_) => "Hydrate",
+        LogicalPlan::Limit(_) => "Limit",
+    }
 }
 
 fn rank_single_lane(lane: PhysicalPlan) -> PhysicalPlan {
@@ -168,7 +239,23 @@ fn lower_lane(
                 OperatorBudget::new(u64::MAX, LEXICAL_CANDIDATES, 0, 0),
             )
         }
-        _ => return Err(ExactRecallLoweringError::InvalidShape),
+        LogicalPlan::GraphExpand(_) => (
+            AccessStrategy::Graph,
+            OperatorBudget::new(
+                GRAPH_EDGE_ENTRIES as u64,
+                GRAPH_EDGE_ENTRIES as u64,
+                0,
+                GRAPH_EDGE_ENTRIES as u64,
+            ),
+        ),
+        LogicalPlan::ClaimLookup(_) => (
+            AccessStrategy::Claim,
+            OperatorBudget::new(CLAIM_ROWS as u64, CLAIM_ROWS as u64, 0, 0),
+        ),
+        LogicalPlan::Filter(_) => {
+            return Err(invalid_shape(leaf, UnsupportedShape::UnsupportedPredicate));
+        }
+        _ => return Err(invalid_shape(leaf, UnsupportedShape::NotARetrievalLane)),
     };
 
     let leaf = PhysicalPlan::leaf(bound, leaf.scope(), strategy, budget, Estimate::Unknown)?;

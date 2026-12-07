@@ -116,7 +116,7 @@ When `text` is empty, the content-hash dedup path hashes the vector bytes instea
 ```rust
 struct RecallRequest {
     cue_text: String,                        // the query
-    subject_name: String,                    // optional explicit subject hint; "" = mine subjects from the cue
+    subject_name: String,                    // optional subject hint; never inferred from the cue
     max_results: u32,                        // safety cap on returned items; 0 = server default
     confidence_threshold: f32,               // [0, 1]; results below this are excluded
     session_filter: Option<Vec<SessionId>>,  // None = no filter
@@ -125,25 +125,25 @@ struct RecallRequest {
     kind_filter: Option<Vec<MemoryKind>>,    // None = all kinds
     salience_floor: f32,                     // [0, 1]; default 0
     include_edges: bool,                     // include each result's memory edges
-    include_graph: bool,                     // include per-result typed-graph enrichment
+    include_graph: bool,                     // opt in to bounded memory-to-memory edge expansion
     include_text: bool,                      // include the stored text
     request_id: Option<RequestId>,           // optional; for tracing
     txn_id: Option<TxnId>,                   // read-your-writes against a txn's pending buffer
     trace: bool,                             // opt-in structured RecallTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
-    scope: RecallScope,                      // Space (default) | Namespace
+    scope: RecallScope,                      // Space (default); Namespace is refused
 }
 
 enum RecallScope { Space, Namespace }
 ```
 
-RECALL is one verb with one server-side path-selection rule: a request that carries a `txn_id` runs the txn path (read-your-writes requires the per-txn buffer overlay, which the lexical and graph retrievers do not see); every other request runs the retrieval path (semantic + lexical + memory-edge graph, fused via RRF). The client cannot select between paths.
+RECALL uses one path: lexical and semantic (ANN) lanes run by default, graph expansion runs when `include_graph` is set, and claim lookup uses the declared `resolved_cell`. A `txn_id` overlays that transaction's buffered writes on all lanes.
 
-There is likewise **no read "mode"**. Recall always runs the episodic associative path and overlays a precise grounded value when one is named exactly; `subject_name` only adds an explicit subject candidate to that overlay instead of mining subjects from the cue.
+There is likewise **no read "mode"**. `subject_name` is a hint and never addresses a claim cell; the server does not infer subjects or cells from the cue.
 
 Fields:
 
-- `scope` — `Space` (wire default) or `Namespace`. `Space` serves the request on the single shard the caller's `(namespace, space)` hashes to. `Namespace` fans the request out across every shard, widening each shard's scope filter from `(namespace, space)` to `namespace_id` only, and shapes once over the globally-merged pool — spanning every space in the caller's own namespace and never another tenant's. Reuses the `RECALL` permission. Full semantics in [`../05_operations/03_read_pipeline.md`](../05_operations/03_read_pipeline.md) §"Recall scope"; the cross-shard RRF merge is noted in [`../13_retrievers/01_rrf_fusion.md`](../13_retrievers/01_rrf_fusion.md).
+- `scope` — `Space` is the wire default and reads one exact space generation. `Namespace` is refused. See [`../05_operations/03_read_pipeline.md`](../05_operations/03_read_pipeline.md) §"Recall scope".
 - `max_results` — a **safety cap on returned items**, not a ranking knob. The answer's shape comes from the data and the answer kind, never from a caller-supplied count. `0` means the server default.
 - `confidence_threshold` — results with confidence below this are filtered out. Default: 0.0.
 - `session_filter` — restrict to specific sessions. `None` means every session in the caller's space.
@@ -152,7 +152,10 @@ Fields:
 - `kind_filter` — restrict to specific kinds. None means all kinds.
 - `salience_floor` — minimum salience for inclusion. Default 0.0.
 - `include_edges` — if true, each result carries its memory edges. Default false.
-- `include_graph` — if true, each `MemoryResult` carries a populated `graph: GraphEnrichment` listing entities the memory mentions, statements sourced from it, and typed relations incident to those entities. If the memory was never extracted (no schema declared, no extractors registered, or a mention-less memory), the field stays `None` even with the flag set.
+- `include_graph` — when true, enables bounded memory-to-memory edge expansion seeded from direct ranked hits. Graph-reached memories that no direct lane found rank after direct hits, and their ids appear in `trace.assembly.graph_only_demoted`. When false (the default), the graph lane does not run. It does not request typed entity, statement, or relation enrichment.
+- `resolved_cell` — optional caller-declared `(subject, predicate)` address for claim lookup. The server does not infer the cell from `cue_text` or `subject_name`.
+- `want` and `claims_cursor` — select and page the declared cell's claim answer; claim rows are returned in the response's `claims`, with `cell` and shape fields describing the addressed answer.
+- `txn_id` — when set, lane reads include that transaction's buffered writes over the pinned generation snapshot.
 - `include_text` — if true, each result carries the memory's stored UTF-8 text, at the cost of one batched read against the per-shard `texts` table. When unset, `MemoryResult.text` is the empty string.
 - `trace` — opt-in structured observability. When true the **final** response frame carries a populated `trace: RecallTrace` (retriever lanes, filter-chain survivor counts, fusion scores, rerank outcome, total wall-time). Zero-cost when false. Distinct from the debug-only `QUERY_TRACE` op, which returns rendered text.
 - `request_id` — optional; for tracing/logging only, not for idempotency.
@@ -805,7 +808,7 @@ struct MemoryResult {
     occurred_at_unix_nanos: Option<u64>,     // client event time, echoed from ENCODE; None if not supplied
     edges_out_count: u32,
     edges_in_count: u32,
-    graph: Option<GraphEnrichment>,          // None unless include_graph = true (and the memory was extracted)
+    graph: Option<GraphEnrichment>,          // typed-graph enrichment; exact-space RECALL leaves it None (include_graph controls memory-edge expansion)
 }
 
 struct EdgeView { target: MemoryId, kind: EdgeKind, weight: f32 }
@@ -825,7 +828,7 @@ Returned on the final frame when the request set `trace = true`. It is the read-
 
 ```rust
 struct RecallTrace {
-    retrievers: Vec<RecallTraceRetriever>,
+    retrievers: Vec<RecallTraceRetriever>, // Semantic, Lexical, or Graph lanes; Graph appears only with include_graph
     filter_chain: RecallTraceFilterChain,
     rerank: Option<RecallTraceRerank>,
     total_latency_ms: f64,
@@ -833,7 +836,7 @@ struct RecallTrace {
 }
 
 struct RecallTraceRetriever {
-    name: RetrieverName,                     // Semantic | Lexical | Graph
+    name: RetrieverName,                     // Semantic, Lexical, or Graph; Graph appears only when include_graph is set
     status: RecallTraceRetrieverStatus,      // Success | Skipped | Timeout | Failure
     status_detail: String,                   // why it was skipped or how it failed
     latency_ms: f64,

@@ -104,7 +104,7 @@ fn fuse_rejects_children_from_different_scopes() {
         lexical(&first),
     ])
     .unwrap();
-    assert_eq!(fused.inputs().len(), MAX_FUSE_INPUTS);
+    assert_eq!(fused.inputs().len(), 2);
     assert_eq!(LogicalPlan::Fuse(fused).scope(), first.scope());
     assert_eq!(Fuse::new(vec![]), Err(LogicalPlanError::EmptyFuse));
     assert_eq!(
@@ -121,19 +121,75 @@ fn fuse_rejects_children_from_different_scopes() {
 }
 
 #[test]
-fn unsupported_operators_refuse_construction() {
+fn logical_constructors_accept_valid_graph_claim_txn() {
+    let query = bound(1, Some("cue"), None);
+    assert!(GraphExpand::new(lexical(&query), 1, 1).is_ok());
+    assert!(ClaimLookup::new(&query, 1).is_ok());
+    assert!(ClaimLookup::new(&query, crate::recall_limits::CLAIM_ROWS).is_ok());
+    assert!(TxnOverlay::new(lexical(&query)).is_ok());
+}
+
+#[test]
+fn claim_lookup_refuses_zero_or_over_limit_k() {
     let query = bound(1, Some("cue"), None);
     assert_eq!(
-        GraphExpand::new(lexical(&query), 1, 1),
-        Err(LogicalPlanError::Unsupported)
+        ClaimLookup::new(&query, 0),
+        Err(LogicalPlanError::ZeroBound { parameter: "k" })
     );
+    let limit = crate::recall_limits::CLAIM_ROWS;
     assert_eq!(
-        ClaimLookup::new(&query, 1),
-        Err(LogicalPlanError::Unsupported)
+        ClaimLookup::new(&query, limit + 1),
+        Err(LogicalPlanError::BoundTooLarge {
+            parameter: "k",
+            actual: limit + 1,
+            limit,
+        })
     );
+}
+
+#[test]
+fn graph_expand_refuses_zero_or_over_limit_bounds() {
+    let query = bound(1, Some("cue"), None);
+    for (parameter, actual) in [("depth", 0), ("fanout", 0)] {
+        let (depth, fanout) = if parameter == "depth" {
+            (actual, 1)
+        } else {
+            (1, actual)
+        };
+        assert_eq!(
+            GraphExpand::new(lexical(&query), depth, fanout),
+            Err(LogicalPlanError::ZeroBound { parameter })
+        );
+    }
+    for (parameter, limit) in [
+        ("depth", crate::recall_limits::GRAPH_DEPTH),
+        ("fanout", crate::recall_limits::GRAPH_FANOUT),
+    ] {
+        let (depth, fanout) = if parameter == "depth" {
+            (limit + 1, 1)
+        } else {
+            (1, limit + 1)
+        };
+        assert_eq!(
+            GraphExpand::new(lexical(&query), depth, fanout),
+            Err(LogicalPlanError::BoundTooLarge {
+                parameter,
+                actual: limit + 1,
+                limit,
+            })
+        );
+    }
+}
+
+#[test]
+fn fuse_refuses_more_than_four_inputs() {
+    let query = bound(1, Some("cue"), None);
     assert_eq!(
-        TxnOverlay::new(lexical(&query)),
-        Err(LogicalPlanError::Unsupported)
+        Fuse::new((0..=MAX_FUSE_INPUTS).map(|_| lexical(&query)).collect()),
+        Err(LogicalPlanError::FuseFanoutTooLarge {
+            actual: MAX_FUSE_INPUTS + 1,
+            max: MAX_FUSE_INPUTS,
+        })
     );
 }
 

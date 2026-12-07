@@ -250,7 +250,8 @@ pub struct RecallRequest {
     /// can resolve to the wrong entity when two entities share a name, so it
     /// may raise a candidate and must never address a cell. Declaring the
     /// cell is [`Self::resolved_cell`], which carries the subject's id.
-    /// Empty when the caller names no subject.
+    /// Empty when the caller names no subject. The server never mines subjects
+    /// from the cue.
     pub subject_name: String,
     /// Safety cap on returned items (set members / episodic hits). NOT a
     /// ranking knob — the answer's shape comes from the data + kind, never
@@ -269,13 +270,9 @@ pub struct RecallRequest {
     pub kind_filter: Option<Vec<MemoryKindWire>>,
     pub salience_floor: f32,
     pub include_edges: bool,
-    /// When set, each `MemoryResult` carries a populated
-    /// `graph: GraphEnrichment` field listing entities mentioned by
-    /// the memory, statements sourced from it, and typed relations
-    /// incident to those entities. Server-side typed-graph queries;
-    /// if the memory wasn't extracted (no schema declared, no
-    /// extractors registered, or a mention-less memory), the field
-    /// is `None` even when this flag is set.
+    /// When set, RECALL enables bounded memory-to-memory edge expansion
+    /// seeded from direct ranked hits. When unset, the graph lane does not
+    /// run. This does not request entity, statement, or relation enrichment.
     pub include_graph: bool,
     /// When set, each `MemoryResult` carries the memory's stored UTF-8
     /// text. Costs one batched read against the per-shard `texts`
@@ -304,9 +301,8 @@ pub struct RecallRequest {
     /// key-bound identity.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
-    /// Scope of the recall: the caller's single `(namespace, space)` (default),
-    /// or every space in the caller's namespace — fanned out across shards and
-    /// merged. See `spec/05_operations/03_read_pipeline.md` §"Recall scope".
+    /// RECALL serves one exact `(namespace, space)` scope. `Namespace` scope
+    /// is refused because it would cross the exact-space generation boundary.
     #[serde(default)]
     pub scope: RecallScopeWire,
     /// The shape the caller asks the answer to take (§5a's `want`).
@@ -347,9 +343,8 @@ pub struct RecallRequest {
     pub claims_cursor: Vec<u8>,
 }
 
-/// RECALL scope selector. `Space` (default) serves the caller's single space on
-/// its shard; `Namespace` spans every space in the caller's namespace via
-/// cross-shard fan-out + global merge. Never crosses namespaces.
+/// RECALL scope selector. Exact-space resident RECALL accepts `Space` and
+/// refuses `Namespace`; it never widens reads across spaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RecallScopeWire {
     #[default]
@@ -1448,7 +1443,8 @@ impl RecallResponseFrame {
 /// narrowed the pool most, and whether the cross-encoder re-sorted the list.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTrace {
-    /// One entry per retriever lane the plan invoked, in plan order.
+    /// One entry per Semantic, Lexical, or Graph lane the plan invoked, in plan order.
+    /// Graph appears only when `include_graph` is set.
     pub retrievers: Vec<RecallTraceRetriever>,
     /// Semantic read work, one entry per space in first-read order.
     #[serde(default)]
@@ -1574,12 +1570,8 @@ pub struct RecallTraceEmbed {
 /// by what.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceAssembly {
-    /// The candidates the cue-relevance guard moved to the tail: memories no
-    /// lane but the entity-graph walk surfaced. A demoted candidate is still
-    /// an answer and may still be returned — it is ranked behind every
-    /// candidate a cue-driven lane surfaced, whatever its fused score said.
-    /// Empty when the cue failed to embed, since the guard needs a cue vector
-    /// to judge relevance against.
+    /// Graph-reached memories that no direct lane found, ranked after direct
+    /// hits. A demoted candidate may still be returned.
     pub graph_only_demoted: Vec<WireMemoryId>,
     /// One entry per returned row that was reached through a statement hit
     /// rather than through a memory lane. The memory inherits the STATEMENT's
@@ -1756,7 +1748,7 @@ pub struct RecallTraceResolution {
 /// What one retriever lane did during a traced RECALL.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceRetriever {
-    /// Which lane this is (semantic / lexical / graph).
+    /// Semantic, Lexical, or Graph. Graph appears only when `include_graph` is set.
     pub name: RetrieverNameWire,
     /// Terminal status of the lane.
     pub status: RecallTraceRetrieverStatus,

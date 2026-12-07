@@ -1,17 +1,22 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_index::{RankedItem, RankedItemId};
-use brain_metadata::tables::edge::list_memory_edges_from_checked;
+use brain_metadata::tables::edge::{
+    list_memory_edges_from_checked, visit_memory_incident_edges, MemoryEdgePage,
+};
 
 use crate::executor::{ExecutionContext, QueryDeadline, QueryExecutionError};
 use crate::query::{
     AccessStrategy, ExactRecallPlan, OperatorBudget, OperatorMetrics, PhysicalPlan, QueryBudget,
     QueryBudgetError, RowPredicateSummary, UnaryOperator,
 };
-use crate::recall_limits::{CANDIDATES, LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS, TEXT_BYTES};
-use crate::retrieval::fusion::{fuse_rrf, FusedItem};
+use crate::recall_limits::{
+    CANDIDATES, GRAPH_DEPTH, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS, LEXICAL_CANDIDATES,
+    RETURNED_EDGES, SCAN_ROWS, TEXT_BYTES, TXN_OVERLAY_ENTRIES,
+};
+use crate::retrieval::fusion::{fuse_rrf, FusedItem, RetrieverContribution};
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
 use super::postings::{LexicalCounters, LexicalTraversal};
@@ -28,6 +33,24 @@ pub struct ExactRecallInputs<'a> {
     cue: &'a str,
     vector: Option<QueryVector<'a>>,
     threshold: f32,
+    overlay: Option<RecallTxnOverlay>,
+}
+
+#[derive(Default)]
+struct RecallTxnOverlay {
+    encodes: HashMap<
+        MemoryId,
+        (
+            MemoryMetadata,
+            String,
+            [f32; VECTOR_DIM],
+            Vec<(EdgeKind, MemoryId, f32)>,
+        ),
+    >,
+    links: Vec<(MemoryId, EdgeKind, MemoryId, f32)>,
+    unlinks: HashSet<(MemoryId, EdgeKind, MemoryId)>,
+    tombstones: HashSet<MemoryId>,
+    entries: usize,
 }
 
 impl<'a> ExactRecallInputs<'a> {
@@ -40,8 +63,231 @@ impl<'a> ExactRecallInputs<'a> {
             cue,
             vector,
             threshold,
+            overlay: None,
         }
     }
+
+    fn overlay_mut(&mut self) -> &mut RecallTxnOverlay {
+        self.overlay.get_or_insert_with(RecallTxnOverlay::default)
+    }
+
+    fn reserve_overlay_entries(&mut self, count: usize) -> RecallResult<()> {
+        let overlay = self.overlay_mut();
+        let next = overlay
+            .entries
+            .checked_add(count)
+            .ok_or_else(|| overlay_refusal())?;
+        if next > TXN_OVERLAY_ENTRIES {
+            return Err(overlay_refusal());
+        }
+        overlay.entries = next;
+        Ok(())
+    }
+
+    pub fn overlay_encode(
+        &mut self,
+        metadata: MemoryMetadata,
+        text: String,
+        vector: [f32; VECTOR_DIM],
+        edges: Vec<(EdgeKind, MemoryId, f32)>,
+    ) -> RecallResult<()> {
+        let id = metadata.memory_id();
+        self.reserve_overlay_entries(1 + edges.len())?;
+        self.overlay_mut()
+            .encodes
+            .insert(id, (metadata, text, vector, edges));
+        Ok(())
+    }
+
+    pub fn overlay_link(
+        &mut self,
+        source: MemoryId,
+        kind: EdgeKind,
+        target: MemoryId,
+        weight: f32,
+    ) -> RecallResult<()> {
+        self.reserve_overlay_entries(1)?;
+        self.overlay_mut()
+            .links
+            .push((source, kind, target, weight));
+        Ok(())
+    }
+
+    pub fn overlay_unlink(
+        &mut self,
+        source: MemoryId,
+        kind: EdgeKind,
+        target: MemoryId,
+    ) -> RecallResult<()> {
+        self.reserve_overlay_entries(1)?;
+        self.overlay_mut().unlinks.insert((source, kind, target));
+        Ok(())
+    }
+
+    pub fn overlay_tombstone(&mut self, id: MemoryId) -> RecallResult<()> {
+        self.reserve_overlay_entries(1)?;
+        self.overlay_mut().tombstones.insert(id);
+        Ok(())
+    }
+}
+
+impl RecallTxnOverlay {
+    fn unlink_matches(&self, from: MemoryId, kind: EdgeKind, to: MemoryId) -> bool {
+        self.unlinks.contains(&(from, kind, to))
+            || (kind.is_symmetric() && self.unlinks.contains(&(to, kind, from)))
+    }
+
+    fn visit_pending_edges<E>(
+        &self,
+        id: MemoryId,
+        mut visit: impl FnMut(MemoryId, EdgeKind, MemoryId, f32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for (from, (_, _, _, inline)) in &self.encodes {
+            for (kind, to, weight) in inline {
+                if *from == id || *to == id {
+                    visit(*from, *kind, *to, *weight)?;
+                }
+            }
+        }
+        for (from, kind, to, weight) in &self.links {
+            if *from == id || *to == id {
+                visit(*from, *kind, *to, *weight)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_tombstoned(&self, id: MemoryId) -> bool {
+        self.tombstones.contains(&id)
+    }
+
+    fn drop_tombstoned(&self, lane: &mut Vec<RankedItem>) {
+        lane.retain(|item| match item.id {
+            RankedItemId::Memory(id) => !self.is_tombstoned(id),
+            _ => true,
+        });
+    }
+
+    fn pending(&self, id: MemoryId) -> Option<(&MemoryMetadata, &str)> {
+        self.encodes
+            .get(&id)
+            .map(|(row, text, _, _)| (row, text.as_str()))
+    }
+
+    fn lexical_candidates(
+        &self,
+        context: &ExecutionContext<'_>,
+        terms: &HashSet<String>,
+        accepts: &impl Fn(&MemoryMetadata) -> bool,
+        ceiling: u64,
+        out: &mut Vec<RankedItem>,
+        mut work: Option<&mut LaneWork>,
+    ) -> RecallResult<()> {
+        if terms.is_empty() {
+            return Ok(());
+        }
+        for (id, (row, text, _, _)) in &self.encodes {
+            context.check()?;
+            if let Some(work) = work.as_deref_mut() {
+                work.rows_visited += 1;
+            }
+            if self.is_tombstoned(*id) || !row.is_active() || row.text_size == 0 {
+                if let Some(work) = work.as_deref_mut() {
+                    work.dead_rows += u64::from(!row.is_active() || self.is_tombstoned(*id));
+                }
+                continue;
+            }
+            if u64::from(row.text_size) > TEXT_BYTES {
+                return Err(ResidentSpaceRecordsError::SearchBudget {
+                    resource: "text byte",
+                    limit: TEXT_BYTES,
+                }
+                .into());
+            }
+            let accepted = accepts(row);
+            if let Some(work) = work.as_deref_mut() {
+                work.predicate_evaluations += 1;
+                work.predicate_rejections += u64::from(!accepted);
+            }
+            if !accepted {
+                continue;
+            }
+            let encoded_terms: HashSet<_> = lexical_terms(text).into_iter().collect();
+            let overlap = terms
+                .iter()
+                .filter(|term| encoded_terms.contains(*term))
+                .count();
+            if let Some(work) = work.as_deref_mut() {
+                work.rows_scored += 1;
+            }
+            if overlap > 0 {
+                if !out
+                    .iter()
+                    .any(|candidate| candidate.id == RankedItemId::Memory(*id))
+                    && out.len() as u64 >= ceiling
+                {
+                    return Err(ResidentSpaceRecordsError::SearchBudget {
+                        resource: "lexical candidate",
+                        limit: ceiling,
+                    }
+                    .into());
+                }
+                out.push(ranked(*id, overlap as f32 / terms.len() as f32));
+            }
+        }
+        Ok(())
+    }
+
+    fn vector_candidates(
+        &self,
+        context: &ExecutionContext<'_>,
+        model: [u8; 16],
+        query_vector: &[f32; VECTOR_DIM],
+        threshold: f32,
+        accepts: &impl Fn(&MemoryMetadata) -> bool,
+        ceiling: u64,
+        out: &mut Vec<RankedItem>,
+        mut work: Option<&mut LaneWork>,
+    ) -> RecallResult<u64> {
+        let mut rows = 0;
+        for (id, (row, _, vector, _)) in &self.encodes {
+            context.check()?;
+            rows += 1;
+            if let Some(work) = work.as_deref_mut() {
+                work.rows_visited += 1;
+            }
+            if self.is_tombstoned(*id) || !row.is_active() || row.embedding_model_fp != model {
+                continue;
+            }
+            let accepted = accepts(row);
+            if let Some(work) = work.as_deref_mut() {
+                work.predicate_evaluations += 1;
+                work.predicate_rejections += u64::from(!accepted);
+            }
+            if !accepted {
+                continue;
+            }
+            let score = crate::vsa::cosine(query_vector, vector);
+            let retained = score.is_finite() && score > 0.0 && score >= threshold;
+            if let Some(work) = work.as_deref_mut() {
+                work.rows_scored += 1;
+                work.confidence_rejections += u64::from(!retained);
+            }
+            if retained {
+                enforce_ceiling(out.len() as u64 + 1, ceiling)?;
+                out.push(ranked(*id, score.min(1.0)));
+            }
+        }
+        Ok(rows)
+    }
+}
+
+fn overlay_refusal() -> QueryExecutionError {
+    ResidentSpaceRecordsError::SearchBudget {
+        resource: "txn overlay entry",
+        limit: TXN_OVERLAY_ENTRIES as u64,
+    }
+    .into()
 }
 
 pub struct ResidentMemoryHit {
@@ -87,11 +333,16 @@ pub struct ExactRecallMetrics {
     elapsed: Duration,
     lexical: Option<RecallLaneMetrics>,
     semantic: Option<RecallLaneMetrics>,
+    graph: Option<RecallLaneMetrics>,
     fusion: Option<OperatorMetrics>,
+    fusion_limit: Option<OperatorBudget>,
     limit: Option<OperatorMetrics>,
+    limit_ceiling: Option<OperatorBudget>,
     hydration: Option<OperatorMetrics>,
+    hydration_limit: Option<OperatorBudget>,
     fusion_details: Vec<FusedItem>,
     dropped_by_limit: Vec<RankedItemId>,
+    graph_only: Vec<RankedItemId>,
 }
 
 impl ExactRecallMetrics {
@@ -104,6 +355,9 @@ impl ExactRecallMetrics {
     pub fn semantic(&self) -> Option<&RecallLaneMetrics> {
         self.semantic.as_ref()
     }
+    pub fn graph_only(&self) -> &[RankedItemId] {
+        &self.graph_only
+    }
     pub fn fusion(&self) -> Option<OperatorMetrics> {
         self.fusion
     }
@@ -112,6 +366,24 @@ impl ExactRecallMetrics {
     }
     pub fn hydration(&self) -> Option<OperatorMetrics> {
         self.hydration
+    }
+    pub fn fusion_limit(&self) -> Option<OperatorBudget> {
+        self.fusion_limit
+    }
+    pub fn limit_ceiling(&self) -> Option<OperatorBudget> {
+        self.limit_ceiling
+    }
+    pub fn hydration_limit(&self) -> Option<OperatorBudget> {
+        self.hydration_limit
+    }
+    pub fn lanes(&self) -> impl Iterator<Item = (Retriever, &RecallLaneMetrics)> {
+        [
+            (Retriever::Semantic, self.semantic.as_ref()),
+            (Retriever::Lexical, self.lexical.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(retriever, metrics)| metrics.map(|metrics| (retriever, metrics)))
+        .chain(self.graph.iter().map(|metrics| (Retriever::Graph, metrics)))
     }
     pub fn fusion_details(&self) -> &[FusedItem] {
         &self.fusion_details
@@ -123,6 +395,7 @@ impl ExactRecallMetrics {
 
 pub struct RecallLaneMetrics {
     operator: OperatorMetrics,
+    limit: OperatorBudget,
     candidates: Vec<RankedItem>,
     work: LaneWork,
 }
@@ -130,6 +403,12 @@ pub struct RecallLaneMetrics {
 impl RecallLaneMetrics {
     pub fn operator(&self) -> OperatorMetrics {
         self.operator
+    }
+    pub fn limit(&self) -> OperatorBudget {
+        self.limit
+    }
+    pub fn candidate_count(&self) -> u64 {
+        self.operator.counts().candidates()
     }
     pub fn candidates(&self) -> &[RankedItem] {
         &self.candidates
@@ -187,6 +466,7 @@ impl LaneWork {
         );
         Ok(RecallLaneMetrics {
             operator: OperatorMetrics::new(ceiling, counts, elapsed)?,
+            limit: ceiling,
             candidates: candidates.iter().take(TRACE_SAMPLE).cloned().collect(),
             work: self,
         })
@@ -207,6 +487,7 @@ struct RecallPipeline<'a> {
     limit: NonZeroUsize,
     limit_budget: OperatorBudget,
     include_edges: bool,
+    graph_budget: Option<OperatorBudget>,
     hydration: OperatorBudget,
 }
 
@@ -230,10 +511,25 @@ impl<'a> RecallPipeline<'a> {
             return Err(invalid);
         };
         let ranked = limit_node.input();
+        let (ranked, has_overlay) = match ranked {
+            PhysicalPlan::Unary(node) if node.operator() == UnaryOperator::TxnOverlay => {
+                (node.input(), true)
+            }
+            ranked => (ranked, false),
+        };
+        if has_overlay != inputs.overlay.is_some() {
+            return Err(invalid);
+        }
+        if inputs
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.entries > TXN_OVERLAY_ENTRIES)
+        {
+            return Err(overlay_refusal());
+        }
         let (lanes, rrf_k) = match ranked {
             PhysicalPlan::Fuse(node) => {
-                let [first, second] = node.inputs();
-                ([Some(first), Some(second)], node.rrf_k().get())
+                (node.inputs().iter().collect::<Vec<_>>(), node.rrf_k().get())
             }
             PhysicalPlan::Unary(node) => {
                 let UnaryOperator::SingleLaneRrf { rrf_k } = node.operator() else {
@@ -242,7 +538,7 @@ impl<'a> RecallPipeline<'a> {
                 if ranked.budget().candidates() < node.input().budget().candidates() {
                     return Err(invalid);
                 }
-                ([Some(node.input()), None], rrf_k.get())
+                (vec![node.input()], rrf_k.get())
             }
             PhysicalPlan::Access(_) => return Err(invalid),
         };
@@ -250,7 +546,8 @@ impl<'a> RecallPipeline<'a> {
 
         let mut lexical = None;
         let mut semantic = None;
-        for lane in lanes.into_iter().flatten() {
+        let mut graph_budget = None;
+        for lane in lanes {
             let leaf = match lane {
                 PhysicalPlan::Unary(filter)
                     if filter.operator()
@@ -291,10 +588,20 @@ impl<'a> RecallPipeline<'a> {
                             .ok_or(QueryExecutionError::InvalidRecallPlan)?,
                     });
                 }
+                AccessStrategy::Graph if graph_budget.is_none() => {
+                    envelope.admit(&[budget])?;
+                    enforce_ceiling(budget.rows(), GRAPH_EDGE_ENTRIES as u64)?;
+                    enforce_ceiling(budget.candidates(), GRAPH_EDGE_ENTRIES as u64)?;
+                    enforce_ceiling(budget.fanout(), GRAPH_EDGE_ENTRIES as u64)?;
+                    graph_budget = Some(budget);
+                }
                 _ => return Err(invalid),
             }
         }
         if lexical.is_some() && inputs.cue.is_empty() {
+            return Err(invalid);
+        }
+        if graph_budget.is_some() && lexical.is_none() && semantic.is_none() {
             return Err(invalid);
         }
 
@@ -312,6 +619,7 @@ impl<'a> RecallPipeline<'a> {
             limit,
             limit_budget,
             include_edges,
+            graph_budget,
             hydration,
         })
     }
@@ -325,6 +633,153 @@ fn enforce_ceiling(count: u64, ceiling: u64) -> Result<(), QueryBudgetError> {
 }
 
 impl ResidentSpaceUse {
+    fn expand_graph(
+        &self,
+        context: &ExecutionContext<'_>,
+        txn: &redb::ReadTransaction,
+        table: &MemoryTable,
+        direct: &[FusedItem],
+        accepts: &impl Fn(&MemoryMetadata) -> bool,
+        edge_limit: usize,
+        overlay: Option<&RecallTxnOverlay>,
+    ) -> RecallResult<(Vec<(MemoryId, usize)>, u64)> {
+        let direct_ids: HashSet<_> = direct
+            .iter()
+            .filter_map(|item| match item.id {
+                RankedItemId::Memory(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        let mut reached = HashMap::<MemoryId, usize>::new();
+        let mut seeds = HashSet::new();
+        let mut frontier = Vec::new();
+        for item in direct {
+            if let RankedItemId::Memory(id) = item.id {
+                if seeds.insert(id) {
+                    frontier.push(id);
+                    if frontier.len() == GRAPH_SEEDS {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut entries = 0usize;
+        let mut overlay_edges_seen = HashSet::new();
+        for depth in 1..=GRAPH_DEPTH {
+            context.check()?;
+            frontier.sort_unstable();
+            let mut next = Vec::new();
+            for seed in frontier {
+                let mut fanout = 0usize;
+                let mut visit_committed =
+                    |incoming: bool, kind: EdgeKind, peer: MemoryId| -> RecallResult<()> {
+                        entries += 1;
+                        if entries > edge_limit {
+                            return Err(ResidentSpaceRecordsError::SearchBudget {
+                                resource: "graph edge entry",
+                                limit: edge_limit as u64,
+                            }
+                            .into());
+                        }
+                        fanout += 1;
+                        if fanout > GRAPH_FANOUT {
+                            return Err(ResidentSpaceRecordsError::SearchBudget {
+                                resource: "graph fanout",
+                                limit: GRAPH_FANOUT as u64,
+                            }
+                            .into());
+                        }
+                        context.check()?;
+                        let edge_from = if incoming { peer } else { seed };
+                        let edge_to = if incoming { seed } else { peer };
+                        if overlay
+                            .is_some_and(|overlay| overlay.unlink_matches(edge_from, kind, edge_to))
+                        {
+                            return Ok(());
+                        }
+                        if overlay.is_some_and(|overlay| overlay.is_tombstoned(peer)) {
+                            return Ok(());
+                        }
+                        let row = match overlay.and_then(|overlay| overlay.pending(peer)) {
+                            Some((row, _)) => row.clone(),
+                            None => self.read_edge_peer(table, peer)?,
+                        };
+                        if row.is_active()
+                            && !row.is_tombstoned()
+                            && accepts(&row)
+                            && !direct_ids.contains(&peer)
+                            && !reached.contains_key(&peer)
+                        {
+                            reached.insert(peer, depth);
+                            next.push(peer);
+                        }
+                        Ok(())
+                    };
+                visit_memory_incident_edges(
+                    txn,
+                    seed,
+                    |error| QueryExecutionError::from(ResidentSpaceRecordsError::from(error)),
+                    || context.check().map_err(QueryExecutionError::from),
+                    |incoming, kind, peer, _| visit_committed(incoming, kind, peer),
+                )?;
+                if let Some(overlay) = overlay {
+                    overlay.visit_pending_edges::<QueryExecutionError>(
+                        seed,
+                        |from, kind, to, _| {
+                            if !overlay_edges_seen.insert((from, kind, to)) {
+                                return Ok(());
+                            }
+                            entries += 1;
+                            if entries > edge_limit {
+                                return Err(ResidentSpaceRecordsError::SearchBudget {
+                                    resource: "graph edge entry",
+                                    limit: edge_limit as u64,
+                                }
+                                .into());
+                            }
+                            fanout += 1;
+                            if fanout > GRAPH_FANOUT {
+                                return Err(ResidentSpaceRecordsError::SearchBudget {
+                                    resource: "graph fanout",
+                                    limit: GRAPH_FANOUT as u64,
+                                }
+                                .into());
+                            }
+                            context.check()?;
+                            if overlay.unlink_matches(from, kind, to) {
+                                return Ok(());
+                            }
+                            let peer = if from == seed { to } else { from };
+                            if overlay.is_tombstoned(peer) {
+                                return Ok(());
+                            }
+                            let row = match overlay.pending(peer) {
+                                Some((row, _)) => row.clone(),
+                                None => self.read_edge_peer(table, peer)?,
+                            };
+                            if row.is_active()
+                                && !row.is_tombstoned()
+                                && accepts(&row)
+                                && !direct_ids.contains(&peer)
+                                && !reached.contains_key(&peer)
+                            {
+                                reached.insert(peer, depth);
+                                next.push(peer);
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+            }
+            next.sort_unstable();
+            next.dedup();
+            frontier = next;
+        }
+        let mut result: Vec<_> = reached.into_iter().collect();
+        result.sort_unstable_by_key(|(id, depth)| (*depth, *id));
+        Ok((result, entries as u64))
+    }
+
     pub fn execute_exact_recall<K: SubjectDataKeys>(
         &self,
         plan: &ExactRecallPlan,
@@ -351,6 +806,11 @@ impl ResidentSpaceUse {
         let mut hits = Vec::new();
         if let Some(plan) = plan.pipeline() {
             let pipeline = RecallPipeline::validate(plan, &inputs, context.budget())?;
+            if let Some(metrics) = &mut metrics {
+                metrics.fusion_limit = Some(pipeline.fusion);
+                metrics.limit_ceiling = Some(pipeline.limit_budget);
+                metrics.hydration_limit = Some(pipeline.hydration);
+            }
             let tokenize_start = pipeline.lexical.and(started).map(|_| Instant::now());
             let terms: HashSet<_> = if pipeline.lexical.is_some() {
                 lexical_terms(inputs.cue).into_iter().collect()
@@ -359,7 +819,7 @@ impl ResidentSpaceUse {
             };
             let tokenize_elapsed = tokenize_start.map(|start| start.elapsed());
 
-            if pipeline.semantic.is_some() || !terms.is_empty() {
+            if pipeline.semantic.is_some() || !terms.is_empty() || pipeline.graph_budget.is_some() {
                 hits = context.with_snapshot(|snapshot| {
                     let txn = snapshot.txn;
                     let table = txn
@@ -380,6 +840,7 @@ impl ResidentSpaceUse {
                     if let Some(budget) = pipeline.lexical {
                         let lexical_start = tokenize_elapsed.map(|_| Instant::now());
                         let mut counters = metrics.is_some().then(LexicalCounters::default);
+                        let mut overlay_work = metrics.as_ref().map(|_| LaneWork::default());
                         let traversal = LexicalTraversal::new(budget.candidates() as usize, || {
                             Ok::<_, QueryExecutionError>(context.check()?)
                         });
@@ -390,26 +851,43 @@ impl ResidentSpaceUse {
                         lexical = self.lexical_candidates_checked(
                             txn, &table, &terms, &accepts, &mut keys, traversal,
                         )?;
+                        if let Some(overlay) = inputs.overlay.as_ref() {
+                            overlay.drop_tombstoned(&mut lexical);
+                            overlay.lexical_candidates(
+                                &context,
+                                &terms,
+                                &accepts,
+                                budget.candidates(),
+                                &mut lexical,
+                                overlay_work.as_mut(),
+                            )?;
+                            overlay.drop_tombstoned(&mut lexical);
+                        }
                         context.check()?;
                         order_lane(&mut lexical);
                         context.check()?;
                         if let (Some(metrics), Some(counters), Some(start), Some(tokenize)) =
                             (&mut metrics, counters, lexical_start, tokenize_elapsed)
                         {
-                            metrics.lexical = Some(
-                                LaneWork {
-                                    rows_visited: counters.source_rows(),
-                                    posting_entries: counters.posting_entries(),
-                                    predicate_evaluations: counters.predicate_evaluations(),
-                                    predicate_rejections: counters.predicate_rejections(),
-                                    ..LaneWork::default()
-                                }
-                                .finish(
-                                    budget,
-                                    &lexical,
-                                    tokenize + start.elapsed(),
-                                )?,
-                            );
+                            let mut lane_work = LaneWork {
+                                rows_visited: counters.source_rows(),
+                                posting_entries: counters.posting_entries(),
+                                predicate_evaluations: counters.predicate_evaluations(),
+                                predicate_rejections: counters.predicate_rejections(),
+                                ..LaneWork::default()
+                            };
+                            if let Some(pending) = overlay_work {
+                                lane_work.rows_visited += pending.rows_visited;
+                                lane_work.dead_rows += pending.dead_rows;
+                                lane_work.rows_scored += pending.rows_scored;
+                                lane_work.predicate_evaluations += pending.predicate_evaluations;
+                                lane_work.predicate_rejections += pending.predicate_rejections;
+                            }
+                            metrics.lexical = Some(lane_work.finish(
+                                budget,
+                                &lexical,
+                                tokenize + start.elapsed(),
+                            )?);
                         }
                     }
 
@@ -418,6 +896,18 @@ impl ResidentSpaceUse {
                     if let Some(lane) = &pipeline.semantic {
                         let start = metrics.is_some().then(Instant::now);
                         let mut work = metrics.is_some().then(LaneWork::default);
+                        let committed = table.len().map_err(ResidentSpaceRecordsError::from)?;
+                        let pending_rows = inputs
+                            .overlay
+                            .as_ref()
+                            .map_or(0, |overlay| overlay.encodes.len() as u64);
+                        if committed.saturating_add(pending_rows) > lane.row_cap {
+                            return Err(ResidentSpaceRecordsError::SearchBudget {
+                                resource: "row",
+                                limit: lane.row_cap,
+                            }
+                            .into());
+                        }
                         semantic = self.scan_recall_vectors(
                             &context,
                             snapshot,
@@ -429,6 +919,19 @@ impl ResidentSpaceUse {
                             &mut last_key,
                             work.as_mut(),
                         )?;
+                        if let Some(overlay) = inputs.overlay.as_ref() {
+                            overlay.vector_candidates(
+                                &context,
+                                lane.vector.0,
+                                lane.vector.1,
+                                inputs.threshold,
+                                &accepts,
+                                lane.budget.candidates(),
+                                &mut semantic,
+                                work.as_mut(),
+                            )?;
+                            overlay.drop_tombstoned(&mut semantic);
+                        }
                         context.check()?;
                         order_lane(&mut semantic);
                         context.check()?;
@@ -442,19 +945,61 @@ impl ResidentSpaceUse {
 
                     let fusion_start = metrics.is_some().then(Instant::now);
                     context.check()?;
-                    admit_fusion(&context, &semantic, &lexical, pipeline.fusion.candidates())?;
-                    let lanes = [
-                        (Retriever::Semantic, semantic),
-                        (Retriever::Lexical, lexical),
-                    ];
-                    let start = usize::from(pipeline.semantic.is_none());
-                    let end = lanes.len() - usize::from(pipeline.lexical.is_none());
-                    let mut ranks = fuse_rrf(
-                        &lanes[start..end],
-                        pipeline.rrf_k,
-                        &PerRetrieverWeights::default(),
-                    );
+                    let lanes = fusion_lanes(&pipeline, semantic, lexical);
+                    admit_fusion(&context, &lanes, pipeline.fusion.candidates())?;
+                    let mut ranks =
+                        fuse_rrf(&lanes, pipeline.rrf_k, &PerRetrieverWeights::default());
                     context.check()?;
+                    if let Some(graph_budget) = pipeline.graph_budget {
+                        let graph_start = metrics.is_some().then(Instant::now);
+                        let (graph_items, edge_entries) = self.expand_graph(
+                            &context,
+                            txn,
+                            &table,
+                            &ranks,
+                            &accepts,
+                            graph_budget.fanout() as usize,
+                            inputs.overlay.as_ref(),
+                        )?;
+                        let last_direct_score = ranks.last().map_or(0.0, |item| item.fused_score);
+                        // Graph-only raw scores are inverse hop distance; fused scores stay behind direct hits.
+                        let mut graph_ranked: Vec<_> = graph_items
+                            .iter()
+                            .map(|(id, hop)| RankedItem {
+                                id: RankedItemId::Memory(*id),
+                                rank: *hop as u32,
+                                score: 1.0 / (*hop as f32 + 1.0),
+                                snippet: None,
+                            })
+                            .collect();
+                        order_lane(&mut graph_ranked);
+                        if let Some(metrics) = &mut metrics {
+                            metrics.graph_only = graph_ranked.iter().map(|item| item.id).collect();
+                            metrics.graph = Some(
+                                LaneWork {
+                                    rows_visited: edge_entries,
+                                    ..LaneWork::default()
+                                }
+                                .finish(
+                                    graph_budget,
+                                    &graph_ranked,
+                                    graph_start.map_or(Duration::ZERO, |start| start.elapsed()),
+                                )?,
+                            );
+                        }
+                        for item in graph_ranked {
+                            ranks.push(FusedItem {
+                                id: item.id,
+                                fused_score: last_direct_score * f64::from(item.score),
+                                contributing: vec![RetrieverContribution {
+                                    retriever: Retriever::Graph,
+                                    rank: item.rank,
+                                    raw_score: item.score,
+                                }],
+                                rerank_score: None,
+                            });
+                        }
+                    }
                     let fused = ranks.len() as u64;
                     if let (Some(metrics), Some(start)) = (&mut metrics, fusion_start) {
                         metrics.fusion = Some(OperatorMetrics::new(
@@ -497,6 +1042,7 @@ impl ResidentSpaceUse {
                         snapshot,
                         &table,
                         &pipeline,
+                        inputs.overlay.as_ref(),
                         ranks,
                         &mut keys,
                         &mut last_key,
@@ -589,6 +1135,7 @@ impl ResidentSpaceUse {
         snapshot: &RecordsPhaseSnapshot<'_>,
         table: &MemoryTable,
         pipeline: &RecallPipeline<'_>,
+        overlay: Option<&RecallTxnOverlay>,
         ranks: Vec<FusedItem>,
         keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
         last_key: &mut Option<(Option<SubjectId>, K)>,
@@ -606,12 +1153,17 @@ impl ResidentSpaceUse {
         let mut hydrated_bytes = 0;
         for ranking in ranks {
             context.check()?;
-            let RankedItemId::Memory(id) = ranking.id else {
-                return Err(QueryExecutionError::InvalidRecallPlan);
+            let id = memory_id_for_hydration(ranking.id)?;
+            let pending = overlay.and_then(|overlay| overlay.pending(id));
+            let row = if let Some((row, _)) = pending {
+                row.clone()
+            } else {
+                self.read_memory_from(table, id)?
+                    .ok_or(ResidentSpaceRecordsError::RankedMemoryMissing)?
             };
-            let row = self
-                .read_memory_from(table, id)?
-                .ok_or(ResidentSpaceRecordsError::RankedMemoryMissing)?;
+            if overlay.is_some_and(|overlay| overlay.is_tombstoned(id)) {
+                continue;
+            }
             let text_refusal = || ResidentSpaceRecordsError::SearchBudget {
                 resource: "response text byte",
                 limit: budget.bytes(),
@@ -619,16 +1171,19 @@ impl ResidentSpaceUse {
             text_allowance = text_allowance
                 .checked_sub(u64::from(row.text_size))
                 .ok_or_else(text_refusal)?;
-            let row_keys = recall_key(context, row.subject(), keys, last_key)?;
-            let text = self
-                .read_text(snapshot.txn, &row, row_keys)?
-                .unwrap_or_default();
+            let text = if let Some((_, text)) = pending {
+                text.to_owned()
+            } else {
+                let row_keys = recall_key(context, row.subject(), keys, last_key)?;
+                self.read_text(snapshot.txn, &row, row_keys)?
+                    .unwrap_or_default()
+            };
             context.check()?;
             hydrated_bytes += text.len() as u64;
 
             let edges = if pipeline.include_edges {
                 context.check()?;
-                let edges = list_memory_edges_from_checked(
+                let mut edges = list_memory_edges_from_checked(
                     snapshot.txn,
                     id,
                     None,
@@ -645,7 +1200,13 @@ impl ResidentSpaceUse {
                         Ok(())
                     },
                 )?;
-                context.check()?;
+                if let Some(overlay) = overlay {
+                    let before = edges.rows.len();
+                    edges.rows.retain(|(kind, peer, _)| {
+                        !overlay.unlink_matches(id, *kind, *peer) && !overlay.is_tombstoned(*peer)
+                    });
+                    edges.total -= (before - edges.rows.len()) as u64;
+                }
                 edge_allowance = edge_allowance.checked_sub(edges.total).ok_or(
                     ResidentSpaceRecordsError::SearchBudget {
                         resource: "response edge",
@@ -658,6 +1219,54 @@ impl ResidentSpaceUse {
                     }
                     self.read_edge_peer(table, *peer)?;
                 }
+                if let Some(overlay) = overlay {
+                    let mut overlay_edge_keys = HashSet::new();
+                    overlay.visit_pending_edges::<QueryExecutionError>(
+                        id,
+                        |from, kind, peer, weight| {
+                            if from != id
+                                || !overlay_edge_keys.insert((from, kind, peer))
+                                || overlay.unlink_matches(from, kind, peer)
+                                || overlay.is_tombstoned(peer)
+                            {
+                                return Ok(());
+                            }
+                            if edges.rows.iter().any(|(existing_kind, existing_peer, _)| {
+                                *existing_kind == kind && *existing_peer == peer
+                            }) {
+                                return Ok(());
+                            }
+                            let peer_is_live = if let Some((row, _)) = overlay.pending(peer) {
+                                row.is_active() && !row.is_tombstoned()
+                            } else {
+                                let row = self.read_edge_peer(table, peer)?;
+                                row.is_active() && !row.is_tombstoned()
+                            };
+                            if !peer_is_live {
+                                return Ok(());
+                            }
+                            edge_allowance = edge_allowance.checked_sub(1).ok_or(
+                                ResidentSpaceRecordsError::SearchBudget {
+                                    resource: "response edge",
+                                    limit: budget.fanout(),
+                                },
+                            )?;
+                            edges.total += 1;
+                            edges.rows.push((
+                                kind,
+                                peer,
+                                brain_metadata::tables::edge::EdgeData::new(
+                                    weight,
+                                    brain_metadata::tables::edge::origin::EXPLICIT,
+                                    brain_metadata::tables::edge::derived_by::CLIENT,
+                                    0,
+                                ),
+                            ));
+                            Ok(())
+                        },
+                    )?;
+                }
+                context.check()?;
                 Some(edges)
             } else {
                 None
@@ -682,16 +1291,15 @@ impl ResidentSpaceUse {
 
 fn admit_fusion(
     context: &ExecutionContext<'_>,
-    semantic: &[RankedItem],
-    lexical: &[RankedItem],
+    lanes: &[(Retriever, Vec<RankedItem>)],
     ceiling: u64,
 ) -> RecallResult<()> {
-    if (semantic.len() + lexical.len()) as u64 <= ceiling {
+    if lanes.iter().map(|(_, lane)| lane.len()).sum::<usize>() as u64 <= ceiling {
         return Ok(());
     }
 
     let mut distinct = HashSet::new();
-    for (offset, item) in semantic.iter().chain(lexical).enumerate() {
+    for (offset, item) in lanes.iter().flat_map(|(_, lane)| lane.iter()).enumerate() {
         if offset % CHECKPOINT_INTERVAL == 0 {
             context.check()?;
         }
@@ -739,12 +1347,306 @@ fn order_lane(items: &mut [RankedItem]) {
         right
             .score
             .total_cmp(&left.score)
-            .then_with(|| match (left.id, right.id) {
-                (RankedItemId::Memory(left), RankedItemId::Memory(right)) => left.cmp(&right),
-                _ => unreachable!("space memory search only ranks memory rows"),
-            })
+            .then_with(|| ranked_id_order(left.id, right.id))
     });
     for (index, item) in items.iter_mut().enumerate() {
         item.rank = index as u32 + 1;
     }
+}
+
+fn ranked_id_order(left: RankedItemId, right: RankedItemId) -> std::cmp::Ordering {
+    match (left, right) {
+        (RankedItemId::Memory(a), RankedItemId::Memory(b)) => a.cmp(&b),
+        (RankedItemId::Memory(_), _) => std::cmp::Ordering::Less,
+        (_, RankedItemId::Memory(_)) => std::cmp::Ordering::Greater,
+        (RankedItemId::Statement(a), RankedItemId::Statement(b)) => a.cmp(&b),
+        (RankedItemId::Statement(_), _) => std::cmp::Ordering::Less,
+        (_, RankedItemId::Statement(_)) => std::cmp::Ordering::Greater,
+        (RankedItemId::Entity(a), RankedItemId::Entity(b)) => a.cmp(&b),
+        (RankedItemId::Entity(_), RankedItemId::Relation(_)) => std::cmp::Ordering::Less,
+        (RankedItemId::Relation(_), RankedItemId::Entity(_)) => std::cmp::Ordering::Greater,
+        (RankedItemId::Relation(a), RankedItemId::Relation(b)) => a.cmp(&b),
+    }
+}
+
+fn memory_id_for_hydration(id: RankedItemId) -> RecallResult<MemoryId> {
+    match id {
+        RankedItemId::Memory(id) => Ok(id),
+        _ => Err(QueryExecutionError::InvalidRecallPlan),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_core::{EntityId, MemoryId, SpaceId};
+    use brain_storage::{NamespaceUuid, SpaceIdentity};
+    use std::num::{NonZeroU32, NonZeroUsize};
+
+    fn physical_scope() -> (crate::query::BoundQuery, crate::query::QueryScope) {
+        let namespace = NamespaceUuid::allocate();
+        let identity = SpaceIdentity::new(
+            namespace,
+            SpaceId(uuid::Uuid::from_u128(1)),
+            uuid::Uuid::from_u128(2),
+        )
+        .expect("valid identity");
+        let scope = crate::query::QueryScope::from_authorized(identity);
+        let bound = crate::query::BoundQuery::new(
+            scope,
+            Some("cue"),
+            Some(VECTOR_DIM),
+            RowPredicateSummary::Unfiltered,
+            8,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .expect("valid query");
+        (bound, scope)
+    }
+
+    fn plan_leaf(
+        bound: &crate::query::BoundQuery,
+        scope: crate::query::QueryScope,
+        strategy: AccessStrategy,
+    ) -> PhysicalPlan {
+        let budget = match strategy {
+            AccessStrategy::GenerationPostings => OperatorBudget::new(u64::MAX, 100, 100, 100),
+            _ => OperatorBudget::new(100, 100, 100, 100),
+        };
+        PhysicalPlan::leaf(
+            bound,
+            scope,
+            strategy,
+            budget,
+            crate::query::Estimate::Unknown,
+        )
+        .expect("valid leaf")
+    }
+
+    fn production_shape(ranked: PhysicalPlan) -> PhysicalPlan {
+        let budget = OperatorBudget::new(500, 500, 500, 500);
+        let limited = PhysicalPlan::unary(
+            ranked,
+            UnaryOperator::Limit(NonZeroUsize::new(8).unwrap()),
+            budget,
+            crate::query::Estimate::Unknown,
+        );
+        PhysicalPlan::unary(
+            limited,
+            UnaryOperator::Hydrate {
+                include_edges: false,
+            },
+            budget,
+            crate::query::Estimate::Unknown,
+        )
+    }
+
+    fn recall_inputs() -> ExactRecallInputs<'static> {
+        ExactRecallInputs::new("cue", Some(([3; 16], &[0.0; VECTOR_DIM])), 0.0)
+    }
+
+    #[test]
+    fn overlay_recall_entry_limit_refuses() {
+        let mut inputs = recall_inputs();
+        for id in 0..TXN_OVERLAY_ENTRIES {
+            inputs
+                .overlay_tombstone(MemoryId::from_raw(id as u128 + 1))
+                .unwrap();
+        }
+        assert!(
+            matches!(inputs.overlay_tombstone(MemoryId::from_raw(9000)), Err(QueryExecutionError::Records(ResidentSpaceRecordsError::SearchBudget { resource: "txn overlay entry", limit })) if limit == TXN_OVERLAY_ENTRIES as u64)
+        );
+    }
+
+    #[test]
+    fn overlay_inputs_store_encode_link_unlink_tombstone() {
+        let mut inputs = recall_inputs();
+        let source = MemoryId::from_raw(1);
+        let target = MemoryId::from_raw(2);
+        let metadata = MemoryMetadata::new_active(
+            source,
+            brain_core::NamespaceId::from(1),
+            SpaceId(uuid::Uuid::from_u128(1)),
+            brain_core::SessionId::DEFAULT,
+            source.slot(),
+            source.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [3; 16],
+            0.5,
+            4,
+            1,
+        );
+        inputs
+            .overlay_encode(metadata, "cue text".into(), [0.0; VECTOR_DIM], Vec::new())
+            .unwrap();
+        inputs
+            .overlay_link(source, brain_core::EdgeKind::References, target, 1.0)
+            .unwrap();
+        inputs
+            .overlay_unlink(source, brain_core::EdgeKind::References, target)
+            .unwrap();
+        inputs.overlay_tombstone(target).unwrap();
+        let overlay = inputs.overlay.expect("overlay attached");
+        assert!(overlay
+            .links
+            .contains(&(source, brain_core::EdgeKind::References, target, 1.0)));
+        assert!(overlay
+            .unlinks
+            .contains(&(source, brain_core::EdgeKind::References, target)));
+        assert!(overlay.tombstones.contains(&target));
+        assert!(overlay.encodes.contains_key(&source));
+    }
+
+    #[test]
+    fn non_memory_item_never_panics() {
+        let mut items = [RankedItem {
+            id: RankedItemId::Entity(EntityId::from([1; 16])),
+            rank: 0,
+            score: 1.0,
+            snippet: None,
+        }];
+        order_lane(&mut items);
+        assert!(matches!(
+            memory_id_for_hydration(items[0].id),
+            Err(QueryExecutionError::InvalidRecallPlan)
+        ));
+        assert!(matches!(
+            memory_id_for_hydration(RankedItemId::Memory(MemoryId::from_raw(1))),
+            Ok(_)
+        ));
+    }
+
+    #[test]
+    fn validate_refuses_unimplemented_lanes() {
+        let (bound, scope) = physical_scope();
+        let budget = OperatorBudget::new(200, 200, 200, 200);
+        let graph_only = PhysicalPlan::unary(
+            plan_leaf(&bound, scope, AccessStrategy::Graph),
+            UnaryOperator::SingleLaneRrf {
+                rrf_k: NonZeroU32::MIN,
+            },
+            budget,
+            crate::query::Estimate::Unknown,
+        );
+        assert!(matches!(
+            RecallPipeline::validate(
+                &production_shape(graph_only),
+                &recall_inputs(),
+                QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000))
+            ),
+            Err(QueryExecutionError::InvalidRecallPlan)
+        ));
+
+        let graph = PhysicalPlan::fuse(
+            vec![
+                plan_leaf(&bound, scope, AccessStrategy::GenerationPostings),
+                plan_leaf(&bound, scope, AccessStrategy::Graph),
+            ],
+            NonZeroU32::MIN,
+            budget,
+            crate::query::Estimate::Unknown,
+        )
+        .expect("two lane fuse");
+        assert!(RecallPipeline::validate(
+            &production_shape(graph),
+            &recall_inputs(),
+            QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000))
+        )
+        .is_ok());
+
+        for strategy in [AccessStrategy::Claim] {
+            let ranked = PhysicalPlan::fuse(
+                vec![
+                    plan_leaf(&bound, scope, AccessStrategy::GenerationPostings),
+                    plan_leaf(&bound, scope, strategy),
+                ],
+                NonZeroU32::MIN,
+                budget,
+                crate::query::Estimate::Unknown,
+            )
+            .expect("two lane fuse");
+            let plan = production_shape(ranked);
+            assert!(matches!(
+                RecallPipeline::validate(
+                    &plan,
+                    &recall_inputs(),
+                    QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000))
+                ),
+                Err(QueryExecutionError::InvalidRecallPlan)
+            ));
+        }
+
+        let single = PhysicalPlan::unary(
+            plan_leaf(&bound, scope, AccessStrategy::GenerationPostings),
+            UnaryOperator::SingleLaneRrf {
+                rrf_k: NonZeroU32::MIN,
+            },
+            budget,
+            crate::query::Estimate::Unknown,
+        );
+        let overlaid = PhysicalPlan::unary(
+            single,
+            UnaryOperator::TxnOverlay,
+            budget,
+            crate::query::Estimate::Unknown,
+        );
+        let plan = production_shape(overlaid);
+        assert!(matches!(
+            RecallPipeline::validate(
+                &plan,
+                &recall_inputs(),
+                QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000))
+            ),
+            Err(QueryExecutionError::InvalidRecallPlan)
+        ));
+
+        let semantic = plan_leaf(
+            &bound,
+            scope,
+            AccessStrategy::ExactVectorScan { row_cap: 100 },
+        );
+        let lexical = plan_leaf(&bound, scope, AccessStrategy::GenerationPostings);
+        let ranked = PhysicalPlan::fuse(
+            vec![lexical, semantic],
+            NonZeroU32::MIN,
+            budget,
+            crate::query::Estimate::Unknown,
+        )
+        .expect("two lane fuse");
+        let plan = production_shape(ranked);
+        let pipeline = RecallPipeline::validate(
+            &plan,
+            &recall_inputs(),
+            QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
+        )
+        .expect("reversed lane plan validates");
+        assert_eq!(
+            fusion_lanes(
+                &pipeline,
+                vec![super::ranked(MemoryId::from_raw(2), 0.8)],
+                vec![super::ranked(MemoryId::from_raw(1), 0.9)],
+            )
+            .iter()
+            .map(|(retriever, _)| *retriever)
+            .collect::<Vec<_>>(),
+            [Retriever::Semantic, Retriever::Lexical]
+        );
+    }
+}
+
+fn fusion_lanes(
+    pipeline: &RecallPipeline<'_>,
+    semantic: Vec<RankedItem>,
+    lexical: Vec<RankedItem>,
+) -> Vec<(Retriever, Vec<RankedItem>)> {
+    let mut lanes = Vec::with_capacity(4);
+    if pipeline.semantic.is_some() {
+        lanes.push((Retriever::Semantic, semantic));
+    }
+    if pipeline.lexical.is_some() {
+        lanes.push((Retriever::Lexical, lexical));
+    }
+    lanes
 }

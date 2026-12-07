@@ -131,6 +131,7 @@ fn render_physical(output: &mut String, plan: &PhysicalPlan, level: usize) -> fm
             UnaryOperator::Hydrate { include_edges } => {
                 write!(output, "Hydrate include_edges={include_edges}")?;
             }
+            UnaryOperator::TxnOverlay => write!(output, "TxnOverlay")?,
         },
         PhysicalPlan::Fuse(node) => write!(output, "Fuse rrf_k={}", node.rrf_k())?,
     }

@@ -32,11 +32,13 @@ fn physical(bound: &BoundQuery) -> PhysicalPlan {
         PhysicalPlan::leaf(bound, bound.scope(), strategy, budget, estimate).expect("valid access")
     };
     let fuse = PhysicalPlan::fuse(
-        leaf(
-            AccessStrategy::ExactVectorScan { row_cap: 6 },
-            Estimate::Estimated(4),
-        ),
-        leaf(AccessStrategy::GenerationPostings, Estimate::Exact(0)),
+        vec![
+            leaf(
+                AccessStrategy::ExactVectorScan { row_cap: 6 },
+                Estimate::Estimated(4),
+            ),
+            leaf(AccessStrategy::GenerationPostings, Estimate::Exact(0)),
+        ],
         NonZeroU32::new(60).unwrap(),
         budget,
         Estimate::Unknown,
@@ -64,6 +66,68 @@ fn physical_explain_is_deterministic() {
             "      Access strategy=GenerationPostings budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=exact(0)",
         ],
     );
+}
+
+#[test]
+fn explain_renders_four_lane_fuse() {
+    let bound = bound("cue", &[1.0]);
+    let budget = OperatorBudget::new(8, 4, 256, 2);
+    let leaf = |strategy| {
+        PhysicalPlan::leaf(&bound, bound.scope(), strategy, budget, Estimate::Unknown)
+            .expect("valid access")
+    };
+    let plan = PhysicalPlan::fuse(
+        vec![
+            leaf(AccessStrategy::GenerationPostings),
+            leaf(AccessStrategy::ExactVectorScan { row_cap: 6 }),
+            leaf(AccessStrategy::Graph),
+            leaf(AccessStrategy::Claim),
+        ],
+        NonZeroU32::new(60).unwrap(),
+        budget,
+        Estimate::Unknown,
+    )
+    .expect("valid four-lane fusion");
+
+    let rendered = plan.explain();
+    let lines = rendered.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 6);
+    for (line, prefix) in lines.iter().skip(1).zip([
+        "  Fuse rrf_k=60 ",
+        "    Access strategy=GenerationPostings ",
+        "    Access strategy=ExactVectorScan row_cap=6 ",
+        "    Access strategy=Graph ",
+        "    Access strategy=Claim ",
+    ]) {
+        assert!(
+            line.starts_with(prefix),
+            "expected {prefix:?}, got {line:?}"
+        );
+    }
+}
+
+#[test]
+fn explain_renders_txn_overlay() {
+    let bound = bound("cue", &[1.0]);
+    let budget = OperatorBudget::default();
+    let input = PhysicalPlan::leaf(
+        &bound,
+        bound.scope(),
+        AccessStrategy::GenerationPostings,
+        budget,
+        Estimate::Unknown,
+    )
+    .unwrap();
+    let plan = PhysicalPlan::unary(input, UnaryOperator::TxnOverlay, budget, Estimate::Unknown);
+
+    let lines = plan
+        .explain()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[1].starts_with("  TxnOverlay budget("));
+    assert!(lines[2].starts_with("    Access strategy=GenerationPostings"));
 }
 
 #[test]

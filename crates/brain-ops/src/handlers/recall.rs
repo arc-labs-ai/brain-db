@@ -235,11 +235,6 @@ fn refuse_unsupported_resident_recall(req: &mut RecallRequest) -> Result<(), OpE
         ));
     }
     normalize_recall_request(req)?;
-    if req.txn_id.is_some() {
-        return Err(OpError::InvalidRequest(
-            "space recall requires committed records".into(),
-        ));
-    }
     if req.include_graph
         || !req.subject_name.is_empty()
         || req.resolved_cell.is_some()
@@ -278,7 +273,7 @@ fn bind_resident_recall(
     )
     .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
 
-    let plan = resident_recall_plan(&bound, req.include_edges)
+    let plan = resident_recall_plan(&bound, req.include_edges, req.txn_id.is_some())
         .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
     Ok((bound, plan))
 }
@@ -286,6 +281,7 @@ fn bind_resident_recall(
 fn resident_recall_plan(
     bound: &BoundQuery,
     include_edges: bool,
+    include_txn_overlay: bool,
 ) -> Result<LogicalPlan, LogicalPlanError> {
     let limit = bound.limit().get();
     let filter_lane = |lane| {
@@ -312,7 +308,12 @@ fn resident_recall_plan(
     }
 
     let fused = LogicalPlan::Fuse(Fuse::new(lanes)?);
-    let limited = LogicalPlan::Limit(Limit::new(fused, limit)?);
+    let ranked = if include_txn_overlay {
+        LogicalPlan::TxnOverlay(brain_planner::query::TxnOverlay::new(fused)?)
+    } else {
+        fused
+    };
+    let limited = LogicalPlan::Limit(Limit::new(ranked, limit)?);
     Ok(LogicalPlan::Hydrate(Hydrate::new(limited, include_edges)?))
 }
 
@@ -321,6 +322,28 @@ pub struct ResidentRecall {
     request: RecallRequest,
     query_vector: Option<([u8; 16], [f32; brain_embed::VECTOR_DIM])>,
     embed_ms: f64,
+}
+
+/// Authorized transaction context used to attach its bounded read overlay.
+pub struct RecallTxnContext {
+    txn_id: [u8; 16],
+    authority: crate::handlers::txn::TxnAuthority,
+    store: Arc<crate::TxnStore>,
+}
+
+impl RecallTxnContext {
+    #[must_use]
+    pub fn new(
+        txn_id: [u8; 16],
+        authority: crate::handlers::txn::TxnAuthority,
+        store: Arc<crate::TxnStore>,
+    ) -> Self {
+        Self {
+            txn_id,
+            authority,
+            store,
+        }
+    }
 }
 
 fn lower_resident_recall(
@@ -383,6 +406,7 @@ impl ResidentRecall {
         self,
         resident: &ResidentSpaceUse,
         cancel: Arc<AtomicBool>,
+        txn_context: Option<RecallTxnContext>,
         keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
     ) -> Result<RecallResponseFrame, OpError> {
         let (bound, logical) = bind_resident_recall(
@@ -395,13 +419,21 @@ impl ResidentRecall {
         let limit = bound.limit();
         let plan = lower_resident_recall(&bound, &logical)?;
         let deadline = QueryDeadline::new(bound.deadline(), cancel);
-        let inputs = ExactRecallInputs::new(
+        let mut inputs = ExactRecallInputs::new(
             &req.cue_text,
             self.query_vector
                 .as_ref()
                 .map(|(model, vector)| (*model, vector)),
             req.confidence_threshold,
         );
+        if let Some(txn) = txn_context {
+            crate::state::txn_lens::attach_recall_overlay(
+                &txn.store,
+                &txn.authority,
+                txn.txn_id,
+                &mut inputs,
+            )?;
+        }
         let (matches, metrics) = resident
             .execute_exact_recall(
                 &plan,
@@ -4392,7 +4424,7 @@ mod tests {
 
         let mut req = req_with_max(10);
         req.txn_id = Some([1; 16]);
-        assert_refusal(req, "space recall requires committed records");
+        assert!(refuse_unsupported_resident_recall(&mut req).is_ok());
 
         let graph_or_claim = "space passage recall requires a cue without graph or claim options";
         let mut req = req_with_max(10);
