@@ -29,7 +29,7 @@ pub mod shape;
 mod tests;
 
 pub use cell::{read_cell, CellClaim, CellReadError, CellReading, DeclaredCell, CELL_ROW_CAP};
-pub use logic::{resolve, Resolution, ScalarInput};
+pub use logic::{narrow_evidence, resolve, Resolution, ScalarInput};
 pub use shape::{
     Answer, DisplacingState, DropReason, EmptyReason, EvidenceGap, Refusal, RefusalCause, Shape,
     ShapeOutcome, ShapeReason, Want, PASSAGE_LIMIT, PASSAGE_LIMIT_MAX,

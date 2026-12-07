@@ -58,9 +58,9 @@ use brain_planner::executor::{
     ResidentSpaceRecordsError, ResidentSpaceUse,
 };
 use brain_planner::query::{
-    AnnTopK, BoundQuery, Estimate, ExactRecallPlan, Filter, Fuse, GraphExpand, Hydrate,
-    LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorMetrics, PhysicalPlan, QueryScope,
-    RowPredicateSummary, ScopeScan,
+    AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, ExactRecallPlan, Filter, Fuse,
+    GraphExpand, Hydrate, LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorMetrics,
+    PhysicalPlan, QueryScope, RowPredicateSummary, ScopeScan,
 };
 use brain_planner::retrieval::executor::{
     execute as retrieval_execute, ExecutionError, QueryMetadata, QueryResult, RerankOutcome,
@@ -88,7 +88,7 @@ use brain_metadata::attribution::{
     attribution_admits, memory_binding, person_anchors, AttributionVerdict, MemoryBinding,
 };
 use brain_planner::resolution::{
-    DisplacingState, DropReason, EmptyReason, EvidenceGap, Shape, ShapeOutcome,
+    CellReading, DisplacingState, DropReason, EmptyReason, EvidenceGap, Shape, ShapeOutcome, Want,
 };
 
 use crate::context::OpsContext;
@@ -234,7 +234,74 @@ pub async fn handle_recall(
 const GRAPH_DEPTH: usize = 1;
 const GRAPH_FANOUT: usize = 200;
 
-fn refuse_unsupported_resident_recall(req: &mut RecallRequest) -> Result<(), OpError> {
+/// A claim request: the caller-declared cell, the claim shape asked for and,
+/// for a paged `SET`, where the previous page ended.
+#[derive(Debug)]
+struct ClaimRequest {
+    cell: ClaimCell,
+    want: Want,
+    after: Option<ClaimCursor>,
+}
+
+/// Position in a paged `SET` answer, bound to the generation that issued it.
+///
+/// Wire form: one version byte, the generation uuid, then the last statement id
+/// of the previous page. Statement ids are ordered, so a position survives
+/// writes between two pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClaimCursor {
+    generation: uuid::Uuid,
+    last: [u8; 16],
+}
+
+impl ClaimCursor {
+    const VERSION: u8 = 1;
+    const LEN: usize = 1 + 16 + 16;
+
+    fn new(generation: uuid::Uuid, last: [u8; 16]) -> Self {
+        Self { generation, last }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(Self::LEN);
+        bytes.push(Self::VERSION);
+        bytes.extend_from_slice(self.generation.as_bytes());
+        bytes.extend_from_slice(&self.last);
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, OpError> {
+        let malformed = || OpError::InvalidRequest("recall: claims_cursor is malformed".into());
+        if bytes.len() != Self::LEN || bytes[0] != Self::VERSION {
+            return Err(malformed());
+        }
+        let generation = <[u8; 16]>::try_from(&bytes[1..17]).map_err(|_| malformed())?;
+        let last = <[u8; 16]>::try_from(&bytes[17..]).map_err(|_| malformed())?;
+        Ok(Self {
+            generation: uuid::Uuid::from_bytes(generation),
+            last,
+        })
+    }
+
+    fn require_generation(&self, identity: brain_storage::SpaceIdentity) -> Result<(), OpError> {
+        if self.generation == identity.generation() {
+            return Ok(());
+        }
+        Err(OpError::InvalidRequest(
+            "recall: claims_cursor belongs to another generation of this space".into(),
+        ))
+    }
+}
+
+/// Validates the exact-space shape of a recall and extracts its claim request.
+///
+/// A claim request is addressed only by `resolved_cell`; the cue and
+/// `subject_name` never name a cell. `want` omitted or `Passages` is a passage
+/// recall; `Singular` and `Set` need an addressed cell; `claims_cursor` pages a
+/// `Set`. Every other combination is refused naming the field.
+fn refuse_unsupported_resident_recall(
+    req: &mut RecallRequest,
+) -> Result<Option<ClaimRequest>, OpError> {
     if req.scope != RecallScopeWire::Space {
         return Err(OpError::InvalidRequest(
             "recall requires exactly one space".into(),
@@ -244,22 +311,57 @@ fn refuse_unsupported_resident_recall(req: &mut RecallRequest) -> Result<(), OpE
         .session_filter
         .take()
         .filter(|sessions| !sessions.is_empty());
-    normalize_recall_request(req)?;
-    let unsupported = if !req.subject_name.is_empty() {
-        Some("subject_name")
-    } else if req.resolved_cell.is_some() {
-        Some("resolved_cell")
-    } else if !req.claims_cursor.is_empty() {
-        Some("claims_cursor")
-    } else {
-        None
-    };
-    if let Some(field) = unsupported {
-        return Err(OpError::InvalidRequest(format!(
-            "recall: {field} needs claim recall, which space recall does not serve"
-        )));
+    if !req.subject_name.is_empty() {
+        return Err(OpError::InvalidRequest(
+            "recall: subject_name needs claim recall, which space recall does not serve".into(),
+        ));
     }
-    Ok(())
+    let addressed = req
+        .resolved_cell
+        .as_ref()
+        .is_some_and(brain_protocol::ResolvedCell::addresses_a_cell);
+    normalize_recall(req, addressed)?;
+    let want = match req.want {
+        None | Some(brain_protocol::WantWire::Passages) => None,
+        Some(brain_protocol::WantWire::Singular) => Some(Want::Singular),
+        Some(brain_protocol::WantWire::Set) => Some(Want::Set),
+        Some(other) => {
+            return Err(OpError::InvalidRequest(format!(
+                "recall: want {other:?} is not served by space recall; \
+                 ask Singular or Set with resolved_cell, or Passages"
+            )));
+        }
+    };
+    let Some(want) = want else {
+        if req.resolved_cell.is_some() {
+            return Err(OpError::InvalidRequest(
+                "recall: resolved_cell needs want Singular or Set".into(),
+            ));
+        }
+        if !req.claims_cursor.is_empty() {
+            return Err(OpError::InvalidRequest(
+                "recall: claims_cursor needs want Set".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let Some(cell) = req.resolved_cell.as_ref().filter(|_| addressed) else {
+        return Err(OpError::InvalidRequest(format!(
+            "recall: resolved_cell must address a cell (subject and predicate) for want {want:?}"
+        )));
+    };
+    let cell = ClaimCell::new(cell.subject, &cell.predicate)
+        .map_err(|error| OpError::InvalidRequest(format!("recall: resolved_cell {error}")))?;
+    let after = if req.claims_cursor.is_empty() {
+        None
+    } else if want == Want::Set {
+        Some(ClaimCursor::decode(&req.claims_cursor)?)
+    } else {
+        return Err(OpError::InvalidRequest(
+            "recall: claims_cursor needs want Set".into(),
+        ));
+    };
+    Ok(Some(ClaimRequest { cell, want, after }))
 }
 
 fn bind_resident_recall(
@@ -351,6 +453,7 @@ fn resident_recall_plan(
 /// A passage query normalized for the exact space read owner.
 pub struct ResidentRecall {
     request: RecallRequest,
+    claim: Option<ClaimRequest>,
     query_vector: Option<([u8; 16], [f32; brain_embed::VECTOR_DIM])>,
     embed_ms: f64,
 }
@@ -364,6 +467,7 @@ enum SemanticInput {
 
 fn exact_resident_recall_plan(
     req: &RecallRequest,
+    claim: Option<&ClaimRequest>,
     semantic: SemanticInput,
     identity: brain_storage::SpaceIdentity,
     deadline: Instant,
@@ -373,7 +477,19 @@ fn exact_resident_recall_plan(
         SemanticInput::Absent => None,
     };
     let (bound, logical) = bind_resident_recall(req, dimension, identity, deadline)?;
-    Ok((bound.limit(), lower_resident_recall(&bound, &logical)?))
+    if let Some(after) = claim.and_then(|claim| claim.after.as_ref()) {
+        after.require_generation(identity)?;
+    }
+    let lookup = claim
+        .map(|claim| {
+            ClaimLookup::new(&bound, claim.cell.clone())
+                .map_err(|error| OpError::InvalidRequest(format!("recall: {error}")))
+        })
+        .transpose()?;
+    Ok((
+        bound.limit(),
+        lower_resident_recall(&bound, &logical, lookup.as_ref())?,
+    ))
 }
 
 /// Inspect exact passage RECALL using an already authorized generation.
@@ -382,14 +498,24 @@ pub fn explain_resident_recall(
     identity: brain_storage::SpaceIdentity,
     deadline: Instant,
 ) -> Result<brain_protocol::QueryExplainResponse, OpError> {
-    refuse_unsupported_resident_recall(&mut req)?;
-    let (limit, known) =
-        exact_resident_recall_plan(&req, SemanticInput::Absent, identity, deadline)?;
+    let claim = refuse_unsupported_resident_recall(&mut req)?;
+    let (limit, known) = exact_resident_recall_plan(
+        &req,
+        claim.as_ref(),
+        SemanticInput::Absent,
+        identity,
+        deadline,
+    )?;
     let if_embedded = if req.cue_text.is_empty() {
         None
     } else {
-        let (_, plan) =
-            exact_resident_recall_plan(&req, SemanticInput::Deferred, identity, deadline)?;
+        let (_, plan) = exact_resident_recall_plan(
+            &req,
+            claim.as_ref(),
+            SemanticInput::Deferred,
+            identity,
+            deadline,
+        )?;
         Some(plan)
     };
     Ok(brain_protocol::QueryExplainResponse {
@@ -423,8 +549,10 @@ impl RecallTxnContext {
 fn lower_resident_recall(
     bound: &BoundQuery,
     logical: &LogicalPlan,
+    claim: Option<&ClaimLookup>,
 ) -> Result<ExactRecallPlan, OpError> {
-    PhysicalPlan::lower_exact_recall(bound, logical).map_err(OpError::RecallLowering)
+    PhysicalPlan::lower_exact_recall_with_claims(bound, logical, claim)
+        .map_err(OpError::RecallLowering)
 }
 
 fn resident_recall_execution_error(
@@ -435,7 +563,7 @@ fn resident_recall_execution_error(
         QueryExecutionError::Interrupted(cause) => OpError::RecallInterrupted(cause),
         QueryExecutionError::ScopeMismatch | QueryExecutionError::StaleSnapshot { .. } => {
             OpError::RecallInvariant {
-                scope,
+                scope: Box::new(scope),
                 source: error,
             }
         }
@@ -455,7 +583,7 @@ impl ResidentRecall {
         caller: &crate::RequestCaller,
         ctx: &OpsContext,
     ) -> Result<Self, OpError> {
-        refuse_unsupported_resident_recall(&mut req)?;
+        let claim = refuse_unsupported_resident_recall(&mut req)?;
         let embedder = crate::handlers::embed_credential::embedder_for(
             ctx,
             &caller.namespace,
@@ -471,6 +599,7 @@ impl ResidentRecall {
         };
         Ok(Self {
             request: req,
+            claim,
             query_vector,
             embed_ms: elapsed_ms(embed_started),
         })
@@ -491,6 +620,7 @@ impl ResidentRecall {
         };
         let (limit, plan) = exact_resident_recall_plan(
             &self.request,
+            self.claim.as_ref(),
             semantic,
             resident.identity(),
             deadline.expires_at(),
@@ -512,7 +642,7 @@ impl ResidentRecall {
                 &mut inputs,
             )?;
         }
-        let (matches, metrics) = resident
+        let mut output = resident
             .execute_exact_recall(
                 &plan,
                 deadline.clone(),
@@ -539,8 +669,9 @@ impl ResidentRecall {
                 keys,
                 req.trace,
             )
-            .map_err(|error| resident_recall_execution_error(identity, error))?
-            .into_parts();
+            .map_err(|error| resident_recall_execution_error(identity, error))?;
+        let claim_outcome = output.take_claim();
+        let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
         for hit in matches {
@@ -595,12 +726,36 @@ impl ResidentRecall {
                 edges_in_count: row.edges_in_count,
             });
         }
-        let answer = crate::resolution::resolve_passages(
-            &ids,
-            Some(limit.get()),
-            crate::clock::now_unix_nanos(),
-            &[],
-        )?;
+        let now = crate::clock::now_unix_nanos();
+        let answer = match (&self.claim, &claim_outcome) {
+            (Some(claim), Some(outcome)) => {
+                if let Some(lane) = metrics.as_ref().and_then(ExactRecallMetrics::claim) {
+                    tracing::debug!(
+                        rows_visited = lane.rows_visited(),
+                        row_limit = lane.limit().rows(),
+                        dead_rows = lane.dead_rows(),
+                        dropped_forgotten = outcome.dropped_forgotten(),
+                        "claim lane read"
+                    );
+                }
+                let mut answer = crate::resolution::resolve_cell(
+                    outcome.reading(),
+                    claim.want,
+                    &ids,
+                    Some(limit.get()),
+                    now,
+                )?;
+                page_claims(
+                    &mut answer,
+                    outcome.reading(),
+                    claim.after.as_ref(),
+                    identity,
+                    limit.get(),
+                );
+                answer
+            }
+            _ => crate::resolution::resolve_passages(&ids, Some(limit.get()), now, &[])?,
+        };
         let trace = resident_recall_trace(
             metrics.as_ref().map(ResidentTraceStages::from),
             identity.space(),
@@ -608,8 +763,73 @@ impl ResidentRecall {
             &ids,
             &answer,
         );
+        let declared_cell = self.claim.as_ref().and(req.resolved_cell.clone());
+        let mut frame = recall_frame(memories, &answer, declared_cell, trace);
+        if let Some(outcome) = &claim_outcome {
+            attach_claim_evidence(&mut frame, outcome.reading());
+        }
         deadline.check().map_err(OpError::RecallInterrupted)?;
-        Ok(recall_frame(memories, &answer, None, trace))
+        Ok(frame)
+    }
+}
+
+/// Cuts a `SET` answer to the page after `after`, in statement-id order, and
+/// issues the cursor for the next page when claims remain. The answer's
+/// evidence, completeness and gaps then describe only the claims on the page.
+fn page_claims(
+    answer: &mut brain_planner::resolution::Answer,
+    reading: &CellReading,
+    after: Option<&ClaimCursor>,
+    identity: brain_storage::SpaceIdentity,
+    page: usize,
+) {
+    let Shape::Set { claims, cursor } = &mut answer.shape else {
+        return;
+    };
+    claims.sort_by_key(|claim| claim.id.to_bytes());
+    if let Some(after) = after {
+        claims.retain(|claim| claim.id.to_bytes() > after.last);
+    }
+    if claims.len() > page {
+        claims.truncate(page);
+        *cursor = claims
+            .last()
+            .map(|last| ClaimCursor::new(identity.generation(), last.id.to_bytes()).encode());
+    }
+    brain_planner::resolution::narrow_evidence(answer, reading);
+}
+
+/// Fills each returned claim's evidence from the memories the cell cites and
+/// records which returned memory each claim surfaced.
+fn attach_claim_evidence(frame: &mut RecallResponseFrame, reading: &CellReading) {
+    let mut sourced = Vec::new();
+    for view in &mut frame.claims {
+        let Some(cell_claim) = reading
+            .claims
+            .iter()
+            .chain(&reading.contesting)
+            .find(|claim| claim.statement.id.to_bytes() == view.statement_id)
+        else {
+            continue;
+        };
+        view.evidence = cell_claim.cites.iter().map(|id| id.raw()).collect();
+        let surfaced = view.evidence.iter().find_map(|cited| {
+            frame
+                .memories
+                .iter()
+                .position(|memory| memory.memory_id == *cited)
+        });
+        if let Some(rank) = surfaced {
+            sourced.push(RecallTraceStatementSource {
+                memory_id: frame.memories[rank].memory_id,
+                statement_id: view.statement_id,
+                fused_rank: u32::try_from(rank).unwrap_or(u32::MAX),
+                fused_score: frame.memories[rank].fused_score,
+            });
+        }
+    }
+    if let Some(trace) = frame.trace.as_mut() {
+        trace.assembly.statement_sourced = sourced;
     }
 }
 
@@ -1117,6 +1337,22 @@ fn validate_probability(field: &str, value: f32) -> Result<(), OpError> {
 /// apply identical bounds. Capture `client_requested_count = req.max_results
 /// != 0` BEFORE calling this — it overwrites a `0` cap.
 fn normalize_recall_request(req: &mut RecallRequest) -> Result<(), OpError> {
+    // The legacy single-space path resolves no declared cell, so it serves
+    // `PASSAGES` only and refuses the claim-side wants.
+    if let Some(want) = req.want {
+        if want != brain_protocol::WantWire::Passages {
+            return Err(OpError::InvalidRequest(format!(
+                "recall: want {want:?} needs a cell resolution this build does not run; \
+                 omit want (or ask Passages) for bounded memories"
+            )));
+        }
+    }
+    normalize_recall(req, false)
+}
+
+/// The bounds every recall shares. `claim_addressed` marks a request whose
+/// declared cell is its anchor, so an empty cue is admitted.
+fn normalize_recall(req: &mut RecallRequest, claim_addressed: bool) -> Result<(), OpError> {
     // Both of these gate results by a probability, so a value outside [0, 1]
     // cannot express an intent: above 1 nothing can ever pass and the caller
     // gets an empty answer that looks exactly like "nothing matched", below 0
@@ -1135,6 +1371,7 @@ fn normalize_recall_request(req: &mut RecallRequest) -> Result<(), OpError> {
         && req.kind_filter.is_none()
         && req.age_bound_unix_nanos.is_none()
         && req.as_of_record_time_unix_nanos.is_none()
+        && !claim_addressed
     {
         return Err(OpError::InvalidField {
             field: "cue_text".into(),
@@ -1145,21 +1382,6 @@ fn normalize_recall_request(req: &mut RecallRequest) -> Result<(), OpError> {
     }
     if trimmed.len() != req.cue_text.len() {
         req.cue_text = trimmed.to_owned();
-    }
-
-    // A declared shape is honoured, refused, or displaced with the state
-    // named — never approximated (I10). This handler resolves no declared
-    // cell yet, so it refuses the three claim-side wants and names `PASSAGES`
-    // as what it can serve instead. Answering `PASSAGES` to a caller that
-    // asked `SINGULAR` would be exactly the silent approximation the shape
-    // contract exists to forbid.
-    if let Some(want) = req.want {
-        if want != brain_protocol::WantWire::Passages {
-            return Err(OpError::InvalidRequest(format!(
-                "recall: want {want:?} needs a cell resolution this build does not run; \
-                 omit want (or ask Passages) for bounded memories"
-            )));
-        }
     }
 
     if req.max_results == 0 {
@@ -3407,7 +3629,8 @@ mod tests {
         .expect("valid recall plan");
         let bare_lane = LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 1).unwrap());
 
-        let error = lower_resident_recall(&bound, &bare_lane).expect_err("bare lane must refuse");
+        let error =
+            lower_resident_recall(&bound, &bare_lane, None).expect_err("bare lane must refuse");
         let expected = ExactRecallLoweringError::InvalidShape {
             operator: "LexicalTopK",
             cause: UnsupportedShape::ExpectedHydrate,
@@ -3519,7 +3742,7 @@ mod tests {
                     scope: actual,
                     source,
                 } => {
-                    assert_eq!(*actual, scope);
+                    assert_eq!(**actual, scope);
                     assert!(error
                         .source()
                         .unwrap()
@@ -4651,7 +4874,7 @@ mod tests {
         assert_eq!(bound.limit().get(), DEFAULT_RECALL_RESULTS as usize);
         assert_eq!(bound.deadline(), deadline);
         assert!(bound.has_cue());
-        lower_resident_recall(&bound, &plan).expect("ranked plan lowers to exact recall");
+        lower_resident_recall(&bound, &plan, None).expect("ranked plan lowers to exact recall");
 
         req.cue_text.clear();
         req.age_bound_unix_nanos = Some(1);
@@ -4679,9 +4902,11 @@ mod tests {
         refuse_unsupported_resident_recall(&mut req).unwrap();
 
         let (limit, lexical) =
-            exact_resident_recall_plan(&req, SemanticInput::Absent, identity, deadline).unwrap();
+            exact_resident_recall_plan(&req, None, SemanticInput::Absent, identity, deadline)
+                .unwrap();
         let (embedded_limit, embedded) =
-            exact_resident_recall_plan(&req, SemanticInput::Present, identity, deadline).unwrap();
+            exact_resident_recall_plan(&req, None, SemanticInput::Present, identity, deadline)
+                .unwrap();
         assert_eq!(limit.get(), MAX_RECALL_RESULTS as usize);
         assert_eq!(limit, embedded_limit);
         assert_eq!(lexical.scope().identity(), identity);
@@ -4770,31 +4995,215 @@ mod tests {
         req.include_graph = true;
         assert!(refuse_unsupported_resident_recall(&mut req).is_ok());
 
-        let claim = |field: &str| {
-            format!("recall: {field} needs claim recall, which space recall does not serve")
-        };
         let mut req = req_with_max(10);
         req.subject_name = "subject".into();
-        assert_refusal(req, &claim("subject_name"));
+        assert_refusal(
+            req,
+            "recall: subject_name needs claim recall, which space recall does not serve",
+        );
 
-        let mut req = req_with_max(10);
-        req.resolved_cell = Some(brain_protocol::ResolvedCell {
+        let declared = || brain_protocol::ResolvedCell {
             subject: [1; 16],
             predicate: "test:predicate".into(),
-        });
-        assert_refusal(req, &claim("resolved_cell"));
+        };
+        let mut req = req_with_max(10);
+        req.want = Some(brain_protocol::WantWire::Set);
+        req.resolved_cell = Some(declared());
+        let claim = refuse_unsupported_resident_recall(&mut req)
+            .expect("a declared cell is served")
+            .expect("a claim request");
+        assert_eq!(claim.want, Want::Set);
+        assert_eq!(claim.cell.subject(), &[1; 16]);
+        assert_eq!(claim.cell.predicate(), "test:predicate");
+        assert!(claim.after.is_none());
 
         let mut req = req_with_max(10);
-        req.claims_cursor = vec![1];
-        assert_refusal(req, &claim("claims_cursor"));
+        req.want = Some(brain_protocol::WantWire::Singular);
+        req.resolved_cell = Some(declared());
+        req.cue_text.clear();
+        assert!(refuse_unsupported_resident_recall(&mut req)
+            .expect("a declared cell anchors an empty cue")
+            .is_some());
+
+        let mut req = req_with_max(10);
+        req.want = Some(brain_protocol::WantWire::Passages);
+        assert!(refuse_unsupported_resident_recall(&mut req)
+            .expect("passages")
+            .is_none());
 
         let mut req = req_with_max(10);
         req.want = Some(brain_protocol::WantWire::Singular);
         assert_refusal(
             req,
-            "recall: want Singular needs a cell resolution this build does not run; \
-             omit want (or ask Passages) for bounded memories",
+            "recall: resolved_cell must address a cell (subject and predicate) for want Singular",
         );
+
+        let mut req = req_with_max(10);
+        req.want = Some(brain_protocol::WantWire::Set);
+        req.resolved_cell = Some(brain_protocol::ResolvedCell {
+            subject: [0; 16],
+            predicate: "test:predicate".into(),
+        });
+        assert_refusal(
+            req,
+            "recall: resolved_cell must address a cell (subject and predicate) for want Set",
+        );
+
+        let mut req = req_with_max(10);
+        req.resolved_cell = Some(declared());
+        assert_refusal(req, "recall: resolved_cell needs want Singular or Set");
+
+        let mut req = req_with_max(10);
+        req.claims_cursor = vec![1];
+        assert_refusal(req, "recall: claims_cursor needs want Set");
+
+        let mut req = req_with_max(10);
+        req.want = Some(brain_protocol::WantWire::Singular);
+        req.resolved_cell = Some(declared());
+        req.claims_cursor = vec![1];
+        assert_refusal(req, "recall: claims_cursor needs want Set");
+
+        let mut req = req_with_max(10);
+        req.want = Some(brain_protocol::WantWire::Set);
+        req.resolved_cell = Some(declared());
+        req.claims_cursor = vec![1];
+        assert_refusal(req, "recall: claims_cursor is malformed");
+
+        let mut req = req_with_max(10);
+        req.want = Some(brain_protocol::WantWire::Scalar);
+        assert_refusal(
+            req,
+            "recall: want Scalar is not served by space recall; \
+             ask Singular or Set with resolved_cell, or Passages",
+        );
+    }
+
+    fn page_identity() -> brain_storage::SpaceIdentity {
+        brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::allocate(),
+            brain_core::SpaceId(uuid::Uuid::from_u128(1)),
+            uuid::Uuid::from_u128(2),
+        )
+        .expect("valid test identity")
+    }
+
+    /// Two claims in statement-id order, the first citing memory 1 and the
+    /// second citing memory 2.
+    fn two_claim_cell() -> CellReading {
+        use brain_core::{
+            EntityId, ExtractorId, KindCardinality, MemoryId, Polarity, PredicateId, Statement,
+            StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier,
+            WriterChannel,
+        };
+        let subject = EntityId::from_bytes([0x7A; 16]);
+        let predicate = PredicateId::from(42);
+        let mut ids = [StatementId::new(), StatementId::new()];
+        ids.sort_by_key(|id| id.to_bytes());
+        let claim = |id: StatementId, memory: u128| brain_planner::resolution::CellClaim {
+            statement: Statement::new_root(
+                id,
+                StatementKind::Attribute,
+                SubjectRef::Entity(subject),
+                predicate,
+                StatementObject::Value(StatementValue::Text(format!("value {memory}"))),
+                Polarity::Affirmed,
+                TrustTier::Asserted,
+                WriterChannel::first_party(1),
+                0.95,
+                brain_core::EvidenceRef::default(),
+                ExtractorId::from(0),
+                1,
+                1,
+            ),
+            cites: vec![MemoryId::from_raw(memory)],
+        };
+        CellReading {
+            cell: brain_planner::resolution::DeclaredCell::new(subject, predicate),
+            claims: vec![claim(ids[1], 2), claim(ids[0], 1)],
+            contesting: Vec::new(),
+            cardinality: Some(KindCardinality::Set),
+            index_rows_visited: 2,
+            truncated: false,
+        }
+    }
+
+    fn paged_answer(
+        reading: &CellReading,
+        after: Option<&ClaimCursor>,
+        candidates: &[brain_index::RankedItemId],
+    ) -> brain_planner::resolution::Answer {
+        let mut answer = crate::resolution::resolve_cell(reading, Want::Set, candidates, None, 1)
+            .expect("set resolves");
+        page_claims(&mut answer, reading, after, page_identity(), 1);
+        answer
+    }
+
+    #[test]
+    fn claim_page_evidence_ignores_later_pages() {
+        let reading = two_claim_cell();
+        // Only the first claim's memory was returned; the second page's claim
+        // cites a memory no candidate carries.
+        let candidates = [brain_index::RankedItemId::Memory(
+            brain_core::MemoryId::from_raw(1),
+        )];
+        let answer = paged_answer(&reading, None, &candidates);
+        let Shape::Set { claims, cursor } = &answer.shape else {
+            panic!("a set stays a set");
+        };
+        assert_eq!(claims.len(), 1);
+        assert!(cursor.is_some(), "a later page exists");
+        assert!(answer.evidence_complete);
+        assert!(answer.gaps.is_empty());
+    }
+
+    #[test]
+    fn claim_page_evidence_reports_own_gap() {
+        let reading = two_claim_cell();
+        let candidates = [brain_index::RankedItemId::Memory(
+            brain_core::MemoryId::from_raw(1),
+        )];
+        let first = paged_answer(&reading, None, &candidates);
+        let Shape::Set { claims, .. } = &first.shape else {
+            panic!("a set stays a set");
+        };
+        let after = ClaimCursor::new(page_identity().generation(), claims[0].id.to_bytes());
+        let second = paged_answer(&reading, Some(&after), &candidates);
+        let Shape::Set { claims, cursor } = &second.shape else {
+            panic!("a set stays a set");
+        };
+        assert_eq!(claims.len(), 1);
+        assert!(cursor.is_none());
+        assert!(!second.evidence_complete);
+        assert_eq!(second.gaps.len(), 1);
+        assert_eq!(
+            second.gaps[0].item,
+            brain_index::RankedItemId::Memory(brain_core::MemoryId::from_raw(2))
+        );
+    }
+
+    #[test]
+    fn claims_cursor_binds_the_generation_that_issued_it() {
+        let identity = |generation| {
+            brain_storage::SpaceIdentity::new(
+                brain_storage::NamespaceUuid::allocate(),
+                brain_core::SpaceId(uuid::Uuid::from_u128(1)),
+                uuid::Uuid::from_u128(generation),
+            )
+            .expect("valid test identity")
+        };
+        let issued = ClaimCursor::new(uuid::Uuid::from_u128(2), [7; 16]);
+        let decoded = ClaimCursor::decode(&issued.encode()).expect("round trip");
+        assert_eq!(decoded, issued);
+        decoded
+            .require_generation(identity(2))
+            .expect("same generation");
+        let error = decoded
+            .require_generation(identity(3))
+            .expect_err("another generation");
+        assert!(matches!(
+            error,
+            OpError::InvalidRequest(ref message) if message.contains("another generation")
+        ));
     }
 
     #[test]

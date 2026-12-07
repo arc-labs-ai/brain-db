@@ -195,6 +195,17 @@ pub fn statement_create(
     )
 }
 
+/// The schema version a new statement stores: a request that names none (0)
+/// gets version 1, and any other value is stored as requested.
+#[must_use]
+pub const fn statement_schema_version(requested: u32) -> u32 {
+    if requested == 0 {
+        1
+    } else {
+        requested
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers (shared with sibling modules via `pub(super)`).
 // ---------------------------------------------------------------------------
@@ -376,7 +387,19 @@ pub(super) fn insert_new_statement(
     // Explicit supersession also inserts through this path. No statement or
     // subject or reverse-evidence index entry may name a foreign memory.
     require_resident_memories(wtxn, scope, s)?;
+    write_statement_rows(wtxn, scope, session, s)
+}
 
+/// Write a new statement's primary row and every secondary index: subject,
+/// subject-id, cell, predicate, predicate-id, session, object entity, event
+/// time, evidence, chain and the embed queue. The caller has already proved
+/// that every memory the statement names resides in `scope`.
+pub fn write_statement_rows(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    session: brain_core::SessionId,
+    s: &Statement,
+) -> Result<(), StatementOpError> {
     let mut m = metadata_from_statement(s, scope);
     // Stamp the real per-utterance session onto the row (the brain-core
     // `Statement` has no session slot, so `metadata_from_statement`
@@ -1184,6 +1207,13 @@ mod tests {
             .unwrap()
             .is_none());
         message
+    }
+
+    #[test]
+    fn statement_schema_version_defaults_zero_to_one() {
+        assert_eq!(statement_schema_version(0), 1);
+        assert_eq!(statement_schema_version(1), 1);
+        assert_eq!(statement_schema_version(5), 5);
     }
 
     #[test]

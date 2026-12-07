@@ -94,6 +94,37 @@ fn transaction_operations_are_buffered_and_reads_write_nothing() {
 }
 
 #[test]
+fn statement_create_is_a_claim_and_statement_reads_write_nothing() {
+    let create = RequestBody::StatementCreate(brain_protocol::StatementCreateRequest {
+        kind: brain_protocol::StatementKindWire::Fact,
+        subject: [1; 16],
+        predicate: "test:predicate".into(),
+        object: brain_protocol::StatementObjectWire::EntityRef([2; 16]),
+        confidence: 0.9,
+        evidence: brain_protocol::EvidenceRefWire::Inline(vec![]),
+        extractor_id: 0,
+        valid_from_unix_nanos: 0,
+        valid_to_unix_nanos: 0,
+        event_at_unix_nanos: 0,
+        schema_version: 0,
+        session_id: 0,
+        request_id: [3; 16],
+        act_as: None,
+    });
+    assert_eq!(NativeMemoryWrite::of(&create), NativeMemoryWrite::Claim);
+    assert_eq!(
+        NativeMemoryWrite::of(&RequestBody::StatementGet(
+            brain_protocol::StatementGetRequest {
+                statement_id: [4; 16],
+                follow_supersession: false,
+                act_as: None,
+            }
+        )),
+        NativeMemoryWrite::None
+    );
+}
+
+#[test]
 fn transaction_id_depends_only_on_the_request_id() {
     let first = NativeSingleOperation::prepare(&caller(), forget([3; 16], 9, None)).unwrap();
     let same_request = NativeSingleOperation::prepare(&caller(), link([3; 16], 1, 2)).unwrap();

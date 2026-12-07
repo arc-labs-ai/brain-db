@@ -171,10 +171,11 @@ fn explain_renders_txn_overlay() {
 #[test]
 fn exact_recall_explain_renders_graph_overlay_and_claim_lane() {
     let bound = bound("cue", &[1.0]);
-    let ann = LogicalPlan::AnnTopK(AnnTopK::new(&bound, 1, 4).unwrap());
+    let ann = || LogicalPlan::AnnTopK(AnnTopK::new(&bound, 1, 4).unwrap());
     let lexical = || LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 4).unwrap());
-    let graph = LogicalPlan::GraphExpand(GraphExpand::new(lexical(), 1, 1).unwrap());
-    let fused = LogicalPlan::Fuse(Fuse::new(vec![ann, lexical(), graph]).unwrap());
+    let seeds = LogicalPlan::Fuse(Fuse::new(vec![ann(), lexical()]).unwrap());
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(seeds, 1, 1).unwrap());
+    let fused = LogicalPlan::Fuse(Fuse::new(vec![ann(), lexical(), graph]).unwrap());
     let overlay = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
     let limited = LogicalPlan::Limit(Limit::new(overlay, 1).unwrap());
     let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());

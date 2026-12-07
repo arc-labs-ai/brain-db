@@ -128,6 +128,8 @@ pub enum UnsupportedShape {
     ClaimInsideRanked,
     #[error("transaction overlay must cover the whole ranked pipeline, not one lane")]
     OverlayInsideLane,
+    #[error("graph expansion must seed from the fusion of its sibling direct lanes")]
+    GraphInputNotDirectLanes,
 }
 
 impl PhysicalPlan {
@@ -201,7 +203,7 @@ fn lower_ranked(
             if matches!(lane, LogicalPlan::TxnOverlay(_)) {
                 return Err(invalid_shape(lane, UnsupportedShape::OverlayInsideLane));
             }
-            Some(rank_single_lane(lower_lane(bound, lane)?.0))
+            Some(rank_single_lane(lower_lane(bound, lane, &[])?.0))
         }
     };
     let Some(ranked) = ranked else {
@@ -250,7 +252,7 @@ fn lower_fusion(
         if matches!(lane, LogicalPlan::TxnOverlay(_)) {
             return Err(invalid_shape(lane, UnsupportedShape::OverlayInsideLane));
         }
-        let (plan, strategy) = lower_lane(bound, lane)?;
+        let (plan, strategy) = lower_lane(bound, lane, inputs)?;
         if strategies.contains(&strategy) {
             return Err(ExactRecallLoweringError::InvalidFusionInputs);
         }
@@ -306,16 +308,13 @@ fn rank_single_lane(lane: PhysicalPlan) -> PhysicalPlan {
     )
 }
 
+/// Lowers one ranked lane; `siblings` are the fusion inputs the lane belongs to.
 fn lower_lane(
     bound: &BoundQuery,
     logical: &LogicalPlan,
+    siblings: &[LogicalPlan],
 ) -> Result<(PhysicalPlan, AccessStrategy), ExactRecallLoweringError> {
-    let (leaf, filter) = match logical {
-        LogicalPlan::Filter(node) if node.predicate() == RowPredicateSummary::Filtered => {
-            (node.input(), Some(node.predicate()))
-        }
-        _ => (logical, None),
-    };
+    let (leaf, filter) = unfiltered_leaf(logical);
     let (strategy, budget) = match leaf {
         LogicalPlan::AnnTopK(node) => {
             if bound.vector_dimension() != Some(node.vector_dimension().get()) {
@@ -335,15 +334,23 @@ fn lower_lane(
                 OperatorBudget::new(u64::MAX, LEXICAL_CANDIDATES, 0, 0),
             )
         }
-        LogicalPlan::GraphExpand(_) => (
-            AccessStrategy::Graph,
-            OperatorBudget::new(
-                GRAPH_EDGE_ENTRIES as u64,
-                GRAPH_EDGE_ENTRIES as u64,
-                0,
-                GRAPH_EDGE_ENTRIES as u64,
-            ),
-        ),
+        LogicalPlan::GraphExpand(node) => {
+            if !seeds_from_direct_lanes(node.input(), siblings) {
+                return Err(invalid_shape(
+                    leaf,
+                    UnsupportedShape::GraphInputNotDirectLanes,
+                ));
+            }
+            (
+                AccessStrategy::Graph,
+                OperatorBudget::new(
+                    GRAPH_EDGE_ENTRIES as u64,
+                    GRAPH_EDGE_ENTRIES as u64,
+                    0,
+                    node.fanout().get() as u64,
+                ),
+            )
+        }
         LogicalPlan::Filter(_) => {
             return Err(invalid_shape(leaf, UnsupportedShape::UnsupportedPredicate));
         }
@@ -364,6 +371,40 @@ fn lower_lane(
         None => leaf,
     };
     Ok((lane, strategy))
+}
+
+fn unfiltered_leaf(logical: &LogicalPlan) -> (&LogicalPlan, Option<RowPredicateSummary>) {
+    match logical {
+        LogicalPlan::Filter(node) if node.predicate() == RowPredicateSummary::Filtered => {
+            (node.input(), Some(node.predicate()))
+        }
+        _ => (logical, None),
+    }
+}
+
+/// The executor seeds a graph lane from the fused hits of every direct lane in the same
+/// fusion, so the expansion input must be exactly that fusion, in any lane order.
+fn seeds_from_direct_lanes(seeds: &LogicalPlan, siblings: &[LogicalPlan]) -> bool {
+    let LogicalPlan::Fuse(seeds) = seeds else {
+        return false;
+    };
+    let seeds: Vec<&LogicalPlan> = seeds
+        .inputs()
+        .iter()
+        .filter(|lane| !is_empty(lane))
+        .collect();
+    let direct: Vec<&LogicalPlan> = siblings
+        .iter()
+        .filter(|lane| !is_empty(lane))
+        .filter(|lane| !matches!(unfiltered_leaf(lane).0, LogicalPlan::GraphExpand(_)))
+        .collect();
+    seeds.len() == direct.len()
+        && seeds.iter().all(|lane| direct.contains(lane))
+        && direct.iter().all(|lane| seeds.contains(lane))
+}
+
+fn is_empty(lane: &LogicalPlan) -> bool {
+    matches!(lane, LogicalPlan::Empty(_))
 }
 
 #[cfg(test)]

@@ -465,8 +465,7 @@ async fn handle_link_in_txn(
                 }
             }
         }
-        let already_existed = (committed_has || buf.has_pending_edge(source, kind, target))
-            && !buf.edge_is_unlinked(source, kind, target);
+        let already_existed = buf.edge_exists(source, kind, target, committed_has);
         let created_at = now_unix_nanos();
         buf.push_link(BufferedLink {
             source,
@@ -552,12 +551,12 @@ async fn handle_unlink_in_txn(
     // a fresh UNLINK against a full buffer fails fast.
     ctx.with_transaction_buffer(txn_id, |buf| buf.check_capacity_for_push())?;
 
-    // Decide `removed` at preview time. An edge "exists" if it's in
-    // the committed `edges_out` table OR appears in any pending
-    // LINK in the buffer (including inline encode-edges), and isn't
-    // already queued for unlink. A committed edge counts only when the
-    // caller owns both endpoints, so the preview answers for a foreign
-    // edge exactly as it answers for an absent one.
+    // Decide `removed` at preview time. The transaction's last LINK or
+    // owned UNLINK of the edge decides whether it exists; an edge the
+    // transaction has not touched exists when it is committed. A
+    // committed edge counts only when the caller owns both endpoints, so
+    // the preview answers for a foreign edge exactly as it answers for an
+    // absent one.
     // When the caller owns both endpoints through committed memories or buffered ENCODEs,
     // UNLINK marks the edge identity even if the edge is absent, so Forget excludes a later
     // LINK of that identity from its removal count and the transaction lens hides it.
@@ -575,8 +574,7 @@ async fn handle_unlink_in_txn(
         space_id: ctx.executor.caller_space,
     };
     let removed = ctx.with_transaction_buffer(txn_id, |buf| {
-        let removed = (committed_has || buf.has_pending_edge(source, kind, target))
-            && !buf.edge_is_unlinked(source, kind, target);
+        let removed = buf.edge_exists(source, kind, target, committed_has);
         let owns_endpoints = [source, target]
             .into_iter()
             .zip(ownership)

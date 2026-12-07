@@ -280,8 +280,11 @@ impl PendingHypeCleanup {
 }
 
 mod entry;
+mod pending_edges;
 
 use entry::TxnEntry;
+use pending_edges::PendingEdges;
+pub use pending_edges::{PendingEdge, PendingEdgeState};
 
 // ---------------------------------------------------------------------------
 // Buffer.
@@ -393,8 +396,6 @@ pub struct TxnBuffer {
     pub unlinks: Vec<BufferedUnlink>,
     /// For RECALL/PLAN/REASON lensing.
     pub tombstoned: HashSet<MemoryId>,
-    /// Edge rows scheduled for unlink, including symmetric mirrors.
-    pub unlinked_edges: HashSet<(MemoryId, EdgeKind, MemoryId)>,
     /// For intra-txn replay.
     pub request_id_cache: HashMap<[u8; 16], BufferedReplay>,
     /// For request-hash conflict detection on intra-txn replay.
@@ -402,6 +403,7 @@ pub struct TxnBuffer {
     replay_only_forgets: u32,
     forget_preview_identity: Option<Arc<()>>,
     operation_order: Vec<TxnBufferOperationIndex>,
+    edges: PendingEdges,
 }
 
 pub struct ForgetOverlayRevision {
@@ -429,6 +431,16 @@ impl TxnBuffer {
     pub fn push_encode(&mut self, value: BufferedEncode) -> Result<(), OpError> {
         self.check_capacity_for_push()?;
         let index = self.encodes.len();
+        for edge in &value.edges {
+            self.edges.record(
+                value.memory_id,
+                edge.kind,
+                edge.target,
+                PendingEdgeState::Linked {
+                    weight: edge.weight,
+                },
+            );
+        }
         self.encodes.push(value);
         self.operation_order
             .push(TxnBufferOperationIndex::Encode(index));
@@ -447,6 +459,14 @@ impl TxnBuffer {
     pub fn push_link(&mut self, value: BufferedLink) -> Result<(), OpError> {
         self.check_capacity_for_push()?;
         let index = self.links.len();
+        self.edges.record(
+            value.source,
+            value.kind,
+            value.target,
+            PendingEdgeState::Linked {
+                weight: value.weight,
+            },
+        );
         self.links.push(value);
         self.operation_order
             .push(TxnBufferOperationIndex::Link(index));
@@ -642,62 +662,67 @@ impl TxnBuffer {
         response
     }
 
-    /// Buffered directed edge rows incident to the anchor and visible in the transaction.
+    /// Directed edge rows incident to the anchor that the transaction leaves linked, both
+    /// orientations for a symmetric kind.
     pub fn linked_edges_at(&self, anchor: MemoryId) -> HashSet<(MemoryId, EdgeKind, MemoryId)> {
-        let mut edges = HashSet::new();
-        let mut add = |source, kind: EdgeKind, target| {
-            if (source == anchor || target == anchor)
-                && !self.edge_is_unlinked(source, kind, target)
-            {
-                edges.insert((source, kind, target));
-                if kind.is_symmetric() {
-                    edges.insert((target, kind, source));
-                }
-            }
-        };
-        for encode in &self.encodes {
-            for edge in &encode.edges {
-                add(encode.memory_id, edge.kind, edge.target);
-            }
-        }
-        for link in &self.links {
-            add(link.source, link.kind, link.target);
-        }
-        edges
-    }
-
-    /// Checks whether a buffered LINK or an inline ENCODE edge matches either orientation
-    /// for a symmetric kind or the exact (source, kind, target) triple for a directed kind.
-    pub fn has_pending_edge(&self, source: MemoryId, kind: EdgeKind, target: MemoryId) -> bool {
-        let matches = |from, edge_kind, to| {
-            edge_kind == kind
-                && ((from == source && to == target)
-                    || (kind.is_symmetric() && from == target && to == source))
-        };
-        self.links
-            .iter()
-            .any(|link| matches(link.source, link.kind, link.target))
-            || self.encodes.iter().any(|encode| {
-                encode
-                    .edges
-                    .iter()
-                    .any(|edge| matches(encode.memory_id, edge.kind, edge.target))
+        self.edges
+            .rows_at(anchor, |state| {
+                matches!(state, PendingEdgeState::Linked { .. })
             })
+            .collect()
     }
 
-    /// Marks both orientations for a symmetric kind or the exact (source, kind, target)
-    /// triple for a directed kind. The mark survives later LINKs because commit applies
-    /// every UNLINK after every LINK.
-    pub fn mark_edge_unlinked(&mut self, source: MemoryId, kind: EdgeKind, target: MemoryId) {
-        self.unlinked_edges.insert((source, kind, target));
-        if kind.is_symmetric() {
-            self.unlinked_edges.insert((target, kind, source));
+    /// Directed edge rows incident to the anchor that the transaction leaves unlinked, both
+    /// orientations for a symmetric kind.
+    pub fn unlinked_edges_at(&self, anchor: MemoryId) -> HashSet<(MemoryId, EdgeKind, MemoryId)> {
+        self.edges
+            .rows_at(anchor, |state| state == PendingEdgeState::Unlinked)
+            .collect()
+    }
+
+    /// The transaction's last LINK or owned UNLINK of the edge, or `None` when it has not
+    /// touched the edge. A symmetric kind matches either orientation.
+    pub fn pending_edge(
+        &self,
+        source: MemoryId,
+        kind: EdgeKind,
+        target: MemoryId,
+    ) -> Option<PendingEdgeState> {
+        self.edges.state(source, kind, target)
+    }
+
+    /// Whether the edge exists once the transaction's operations apply in order to a store in
+    /// which it exists exactly when `committed` holds.
+    pub fn edge_exists(
+        &self,
+        source: MemoryId,
+        kind: EdgeKind,
+        target: MemoryId,
+        committed: bool,
+    ) -> bool {
+        match self.pending_edge(source, kind, target) {
+            Some(PendingEdgeState::Linked { .. }) => true,
+            Some(PendingEdgeState::Unlinked) => false,
+            None => committed,
         }
     }
 
     pub fn edge_is_unlinked(&self, source: MemoryId, kind: EdgeKind, target: MemoryId) -> bool {
-        self.unlinked_edges.contains(&(source, kind, target))
-            || (kind.is_symmetric() && self.unlinked_edges.contains(&(target, kind, source)))
+        self.pending_edge(source, kind, target) == Some(PendingEdgeState::Unlinked)
+    }
+
+    /// Every edge identity the transaction touched, with its last state, in the order the
+    /// transaction first touched it.
+    pub fn pending_edges(&self) -> impl Iterator<Item = &PendingEdge> {
+        self.edges.iter()
+    }
+
+    /// Records an UNLINK whose endpoints the caller owns. Commit replays operations in order,
+    /// so the edge stays unlinked until a later LINK of the same identity; a symmetric kind
+    /// matches either orientation.
+    pub fn mark_edge_unlinked(&mut self, source: MemoryId, kind: EdgeKind, target: MemoryId) {
+        self.edges
+            .record(source, kind, target, PendingEdgeState::Unlinked);
     }
 
     /// Checks whether this transaction has buffered an ENCODE for the memory in the given space.
@@ -1692,7 +1717,13 @@ where
     // envelope (TxnBegin/Phase×N/TxnCommit) makes the whole commit
     // atomic; recovery's existing TXN state machine replays the
     // batch or discards it.
-    let phases = build_phases(&buffer);
+    let phases = match build_phases(&buffer) {
+        Ok(phases) => phases,
+        Err(error) => {
+            record_commit_bookkeeping("abort", store.abort_commit(req.txn_id, ops_applied));
+            return Err(error);
+        }
+    };
     // Deterministic WriteId from txn_id — a retried TXN_COMMIT under the
     // same txn_id resolves to the same idempotency cache key. The
     // request hash captures the phase plan so a buffer mutation
@@ -1799,99 +1830,87 @@ fn clamp_timeout(req: u32) -> u32 {
     v.clamp(MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)
 }
 
-/// Convert a `TxnBuffer` into a `Vec<Phase>` for the unified write
-/// path. Phase ordering:
-///
-///   per encode: UpsertMemory + N × Link (encode-inline edges) for
-///                Inserted outcomes only — TargetMissing edges drop
-///                at buffer-time so they don't reach this point.
-///   then       : standalone Link phases (TXN LINK ops)
-///   then       : standalone Unlink phases (TXN UNLINK ops)
-///   then       : Tombstone(Memory) phases (TXN FORGET ops)
-///
-/// The encode-first ordering matters: a TXN containing
-/// ENCODE-A + LINK(A → B) needs A's row to land before the
-/// LINK touches the edge table (the LINK doesn't read MEMORIES, but
-/// the EDGES table key uses A's MemoryId — only valid if A was
-/// minted).
-pub(crate) fn build_phases(buffer: &TxnBuffer) -> Vec<crate::write::Phase> {
+/// Converts a `TxnBuffer` into the phases of one write, in the order the transaction admitted
+/// its operations. An ENCODE contributes its `UpsertMemory` followed by a `Link` per inline
+/// edge. A LINK or UNLINK can name a memory only after its ENCODE was admitted, so the memory
+/// row lands before any edge that uses it, and the last LINK or UNLINK of an edge decides it.
+fn build_phases(buffer: &TxnBuffer) -> Result<Vec<crate::write::Phase>, OpError> {
     use crate::write::phase::TombstoneMode as PhaseTombstoneMode;
     use crate::write::{Phase, TombstoneTarget};
     use brain_core::{EdgeKindRef, NodeRef, Salience};
     use brain_metadata::tables::edge::{derived_by, origin, zero_disambiguator};
 
-    let mut phases: Vec<Phase> = Vec::with_capacity(
-        buffer.encodes.len() * 2 + buffer.links.len() + buffer.unlinks.len() + buffer.forgets.len(),
-    );
+    let operations = buffer.ordered_operations()?;
+    let inline_edges: usize = buffer.encodes.iter().map(|e| e.edges.len()).sum();
+    let mut phases: Vec<Phase> = Vec::with_capacity(operations.len() + inline_edges);
 
-    for e in &buffer.encodes {
-        phases.push(Phase::UpsertMemory {
-            id: e.memory_id,
-            text: e.text.clone(),
-            vector: Box::new(e.vector),
-            kind: e.kind,
-            salience: Salience::new(e.salience_initial),
-            session_id: e.session_id,
-            subject: e.subject,
-            tier: e.tier,
-            created_at_unix_nanos: e.created_at_unix_nanos,
-            occurred_at_unix_nanos: e.occurred_at_unix_nanos,
-            arena_slot: e.memory_id.slot(),
-            embedding_model_fp: e.fingerprint,
-            content_hash: None,
-            deduplicate: false,
-        });
-        for edge in &e.edges {
-            phases.push(Phase::Link {
-                from: NodeRef::Memory(e.memory_id),
-                to: NodeRef::Memory(edge.target),
-                kind: EdgeKindRef::Builtin(edge.kind),
-                weight: edge.weight,
+    for operation in operations {
+        match operation {
+            TxnBufferOperation::Encode(e) => {
+                phases.push(Phase::UpsertMemory {
+                    id: e.memory_id,
+                    text: e.text.clone(),
+                    vector: Box::new(e.vector),
+                    kind: e.kind,
+                    salience: Salience::new(e.salience_initial),
+                    session_id: e.session_id,
+                    subject: e.subject,
+                    tier: e.tier,
+                    created_at_unix_nanos: e.created_at_unix_nanos,
+                    occurred_at_unix_nanos: e.occurred_at_unix_nanos,
+                    arena_slot: e.memory_id.slot(),
+                    embedding_model_fp: e.fingerprint,
+                    content_hash: None,
+                    deduplicate: false,
+                });
+                for edge in &e.edges {
+                    phases.push(Phase::Link {
+                        from: NodeRef::Memory(e.memory_id),
+                        to: NodeRef::Memory(edge.target),
+                        kind: EdgeKindRef::Builtin(edge.kind),
+                        weight: edge.weight,
+                        origin: origin::EXPLICIT,
+                        derived_by: derived_by::CLIENT,
+                        disambiguator: zero_disambiguator(),
+                        created_at_unix_nanos: e.created_at_unix_nanos,
+                    });
+                }
+            }
+            TxnBufferOperation::Link(l) => phases.push(Phase::Link {
+                from: NodeRef::Memory(l.source),
+                to: NodeRef::Memory(l.target),
+                kind: EdgeKindRef::Builtin(l.kind),
+                weight: l.weight,
                 origin: origin::EXPLICIT,
                 derived_by: derived_by::CLIENT,
                 disambiguator: zero_disambiguator(),
-                created_at_unix_nanos: e.created_at_unix_nanos,
-            });
+                created_at_unix_nanos: l.created_at_unix_nanos,
+            }),
+            TxnBufferOperation::Unlink(u) => phases.push(Phase::Unlink {
+                from: NodeRef::Memory(u.source),
+                to: NodeRef::Memory(u.target),
+                kind: EdgeKindRef::Builtin(u.kind),
+                disambiguator: zero_disambiguator(),
+            }),
+            TxnBufferOperation::Forget(f) => phases.push(Phase::Tombstone {
+                target: TombstoneTarget::Memory {
+                    id: f.memory_id,
+                    mode: match f.mode {
+                        brain_protocol::envelope::request::ForgetMode::Soft => {
+                            PhaseTombstoneMode::Soft
+                        }
+                        brain_protocol::envelope::request::ForgetMode::Hard => {
+                            PhaseTombstoneMode::Hard
+                        }
+                    },
+                },
+                reason: 1, // ClientRequest
+                at_unix_nanos: f.created_at_unix_nanos,
+            }),
         }
     }
 
-    for l in &buffer.links {
-        phases.push(Phase::Link {
-            from: NodeRef::Memory(l.source),
-            to: NodeRef::Memory(l.target),
-            kind: EdgeKindRef::Builtin(l.kind),
-            weight: l.weight,
-            origin: origin::EXPLICIT,
-            derived_by: derived_by::CLIENT,
-            disambiguator: zero_disambiguator(),
-            created_at_unix_nanos: l.created_at_unix_nanos,
-        });
-    }
-
-    for u in &buffer.unlinks {
-        phases.push(Phase::Unlink {
-            from: NodeRef::Memory(u.source),
-            to: NodeRef::Memory(u.target),
-            kind: EdgeKindRef::Builtin(u.kind),
-            disambiguator: zero_disambiguator(),
-        });
-    }
-
-    for f in &buffer.forgets {
-        phases.push(Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id: f.memory_id,
-                mode: match f.mode {
-                    brain_protocol::envelope::request::ForgetMode::Soft => PhaseTombstoneMode::Soft,
-                    brain_protocol::envelope::request::ForgetMode::Hard => PhaseTombstoneMode::Hard,
-                },
-            },
-            reason: 1, // ClientRequest
-            at_unix_nanos: f.created_at_unix_nanos,
-        });
-    }
-
-    phases
+    Ok(phases)
 }
 
 // Re-export for the lens.
@@ -2785,6 +2804,134 @@ mod tests {
             space_id: brain_core::SpaceId(uuid::Uuid::nil()),
         });
         assert_eq!(buf.ops_count(), 5);
+    }
+
+    fn edge_id(raw: u128) -> MemoryId {
+        MemoryId::from(raw)
+    }
+
+    fn buffer_link(buf: &mut TxnBuffer, source: u128, kind: EdgeKind, target: u128, weight: f32) {
+        buf.push_link(BufferedLink {
+            source: edge_id(source),
+            target: edge_id(target),
+            kind,
+            weight,
+            request_id: [0; 16],
+            request_hash: [0; 32],
+            created_at_unix_nanos: 0,
+            space_id: SpaceId(uuid::Uuid::nil()),
+        })
+        .unwrap();
+    }
+
+    fn buffer_unlink(buf: &mut TxnBuffer, source: u128, kind: EdgeKind, target: u128) {
+        buf.push_unlink(BufferedUnlink {
+            source: edge_id(source),
+            target: edge_id(target),
+            kind,
+            request_id: [0; 16],
+            request_hash: [0; 32],
+            created_at_unix_nanos: 0,
+            space_id: SpaceId(uuid::Uuid::nil()),
+        })
+        .unwrap();
+        buf.mark_edge_unlinked(edge_id(source), kind, edge_id(target));
+    }
+
+    #[test]
+    fn txn_edge_unlink_then_link_leaves_the_edge_linked() {
+        let mut buf = TxnBuffer::default();
+        buffer_unlink(&mut buf, 1, EdgeKind::Caused, 2);
+        buffer_link(&mut buf, 1, EdgeKind::Caused, 2, 0.6);
+        assert_eq!(
+            buf.pending_edge(edge_id(1), EdgeKind::Caused, edge_id(2)),
+            Some(PendingEdgeState::Linked { weight: 0.6 })
+        );
+        assert!(!buf.edge_is_unlinked(edge_id(1), EdgeKind::Caused, edge_id(2)));
+        assert!(buf.edge_exists(edge_id(1), EdgeKind::Caused, edge_id(2), false));
+        assert!(!buf.edge_exists(edge_id(2), EdgeKind::Caused, edge_id(1), false));
+    }
+
+    #[test]
+    fn txn_edge_link_then_unlink_leaves_the_edge_unlinked() {
+        let mut buf = TxnBuffer::default();
+        buffer_link(&mut buf, 1, EdgeKind::Caused, 2, 0.6);
+        buffer_unlink(&mut buf, 1, EdgeKind::Caused, 2);
+        assert_eq!(
+            buf.pending_edge(edge_id(1), EdgeKind::Caused, edge_id(2)),
+            Some(PendingEdgeState::Unlinked)
+        );
+        assert!(!buf.edge_exists(edge_id(1), EdgeKind::Caused, edge_id(2), true));
+        assert!(buf.linked_edges_at(edge_id(1)).is_empty());
+    }
+
+    #[test]
+    fn txn_edge_symmetric_reverse_unlink_cancels_a_link() {
+        let mut buf = TxnBuffer::default();
+        buffer_link(&mut buf, 1, EdgeKind::SimilarTo, 2, 0.6);
+        buffer_unlink(&mut buf, 2, EdgeKind::SimilarTo, 1);
+        for (source, target) in [(1, 2), (2, 1)] {
+            assert!(buf.edge_is_unlinked(edge_id(source), EdgeKind::SimilarTo, edge_id(target)));
+            assert!(!buf.edge_exists(edge_id(source), EdgeKind::SimilarTo, edge_id(target), true));
+        }
+        assert!(buf.linked_edges_at(edge_id(1)).is_empty());
+        assert_eq!(
+            buf.unlinked_edges_at(edge_id(1)),
+            HashSet::from([
+                (edge_id(1), EdgeKind::SimilarTo, edge_id(2)),
+                (edge_id(2), EdgeKind::SimilarTo, edge_id(1)),
+            ])
+        );
+        assert_eq!(buf.pending_edges().count(), 1);
+    }
+
+    #[test]
+    fn txn_edge_forget_count_and_link_already_existed_follow_operation_order() {
+        let mut buf = TxnBuffer::default();
+        // Committed symmetric edge 1-2, unlinked then relinked in reverse.
+        buffer_unlink(&mut buf, 1, EdgeKind::SimilarTo, 2);
+        assert!(!buf.edge_exists(edge_id(2), EdgeKind::SimilarTo, edge_id(1), true));
+        buffer_link(&mut buf, 2, EdgeKind::SimilarTo, 1, 0.4);
+        // Directed edge 1->3 linked, unlinked, linked, unlinked.
+        buffer_link(&mut buf, 1, EdgeKind::Caused, 3, 0.5);
+        buffer_unlink(&mut buf, 1, EdgeKind::Caused, 3);
+        buffer_link(&mut buf, 1, EdgeKind::Caused, 3, 0.5);
+        assert!(buf.edge_exists(edge_id(1), EdgeKind::Caused, edge_id(3), false));
+        buffer_unlink(&mut buf, 1, EdgeKind::Caused, 3);
+        assert!(!buf.edge_exists(edge_id(1), EdgeKind::Caused, edge_id(3), false));
+        // Directed edge 4->1 unlinked then linked.
+        buffer_unlink(&mut buf, 4, EdgeKind::Supports, 1);
+        buffer_link(&mut buf, 4, EdgeKind::Supports, 1, 1.0);
+
+        assert_eq!(
+            buf.linked_edges_at(edge_id(1)),
+            HashSet::from([
+                (edge_id(1), EdgeKind::SimilarTo, edge_id(2)),
+                (edge_id(2), EdgeKind::SimilarTo, edge_id(1)),
+                (edge_id(4), EdgeKind::Supports, edge_id(1)),
+            ])
+        );
+        assert_eq!(
+            buf.unlinked_edges_at(edge_id(1)),
+            HashSet::from([(edge_id(1), EdgeKind::Caused, edge_id(3))])
+        );
+        assert!(buf.edge_exists(edge_id(1), EdgeKind::SimilarTo, edge_id(2), false));
+        assert!(buf.edge_exists(edge_id(4), EdgeKind::Supports, edge_id(1), false));
+    }
+
+    #[test]
+    fn txn_build_phases_follow_admission_order() {
+        use crate::write::Phase;
+
+        let mut buf = TxnBuffer::default();
+        buffer_link(&mut buf, 1, EdgeKind::Caused, 2, 0.6);
+        buffer_unlink(&mut buf, 1, EdgeKind::Caused, 2);
+        buffer_link(&mut buf, 1, EdgeKind::Caused, 2, 0.8);
+        let phases = build_phases(&buf).unwrap();
+        assert_eq!(phases.len(), 3);
+        assert!(matches!(phases[0], Phase::Link { weight, .. } if weight == 0.6));
+        assert!(matches!(phases[1], Phase::Unlink { .. }));
+        assert!(matches!(phases[2], Phase::Link { weight, .. } if weight == 0.8));
     }
 
     #[test]

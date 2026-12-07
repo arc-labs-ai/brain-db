@@ -42,7 +42,7 @@ use super::record::MAX_PAYLOAD;
 mod space_claim;
 mod space_transaction;
 pub use space_claim::{
-    SpaceClaim, SpaceClaimPayload, SpaceClaimPayloadError, MAX_SPACE_CLAIM_EVIDENCE,
+    ClaimWriter, SpaceClaim, SpaceClaimPayload, SpaceClaimPayloadError, MAX_SPACE_CLAIM_EVIDENCE,
 };
 pub use space_transaction::{
     SpaceTransactionOperation, SpaceTransactionOperationPayload, SpaceTransactionPayload,

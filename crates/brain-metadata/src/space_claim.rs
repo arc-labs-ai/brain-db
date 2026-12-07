@@ -2,21 +2,26 @@
 
 use std::collections::HashSet;
 
-use brain_core::truth::{Currency, Polarity, SourceGroup, TrustTier, WriterChannel};
+use brain_core::truth::{Currency, Polarity, WriterChannel};
 use brain_core::{
     EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, NamespaceId, RequestId, SessionId,
-    Statement, StatementId, StatementKind, StatementObject, SubjectRef, INLINE_EVIDENCE_CAP,
+    Statement, StatementId, StatementKind, StatementObject, SubjectId, SubjectRef,
+    INLINE_EVIDENCE_CAP,
 };
-use brain_storage::{wal::Lsn, SpaceIdentity};
+use brain_storage::{
+    wal::{
+        payload::{ClaimWriter, SpaceClaimPayload},
+        Lsn,
+    },
+    SpaceIdentity,
+};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::schema::predicate::{predicate_intern_or_get, PredicateOpError};
+use crate::statement::{statement_schema_version, write_statement_rows, StatementOpError};
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::{DeclScope, RowScope};
-use crate::tables::statement::{
-    cell_index_key, metadata_from_statement, STATEMENTS_BY_CELL_TABLE,
-    STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
-};
+use crate::tables::statement::STATEMENTS_TABLE;
 
 const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_claim_receipts");
 const TAG: [u8; 4] = *b"BCLM";
@@ -72,13 +77,20 @@ pub enum SpaceClaimError {
     Corruption(#[from] SpaceClaimCorruption),
     #[error("predicate operation: {0}")]
     Predicate(#[from] PredicateOpError),
+    #[error("statement operation: {0}")]
+    Statement(#[from] StatementOpError),
     #[error("redb table: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
     Storage(#[from] redb::StorageError),
+    #[error("redb commit: {0}")]
+    Commit(#[from] redb::CommitError),
+    #[error("claim predicate {0:?} is not a qualified name")]
+    PredicateName(String),
 }
 
-/// A caller-declared claim whose evidence belongs to one generation owner.
+/// A caller-declared claim whose evidence belongs to one generation owner. It is stored under
+/// its authenticated writer's tier and identity, and under a schema version of at least 1.
 pub struct SpaceClaim {
     identity: SpaceIdentity,
     namespace: NamespaceId,
@@ -97,10 +109,13 @@ pub struct SpaceClaim {
     extractor_id: ExtractorId,
     session_id: SessionId,
     operation_time_unix_nanos: u64,
+    schema_version: u32,
+    writer: ClaimWriter,
 }
 
 impl SpaceClaim {
     /// Refuses invalid owners, identities, evidence, confidence, kinds, or validity intervals.
+    /// A requested schema version of 0 is stored as 1.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         identity: SpaceIdentity,
@@ -120,6 +135,8 @@ impl SpaceClaim {
         extractor_id: ExtractorId,
         session_id: SessionId,
         operation_time_unix_nanos: u64,
+        schema_version: u32,
+        writer: ClaimWriter,
     ) -> Result<Self, SpaceClaimError> {
         if namespace.is_system() {
             return Err(SpaceClaimInvalid::SystemNamespace.into());
@@ -170,7 +187,46 @@ impl SpaceClaim {
             extractor_id,
             session_id,
             operation_time_unix_nanos,
+            schema_version: statement_schema_version(schema_version),
+            writer,
         })
+    }
+}
+
+impl SpaceClaim {
+    /// Rebuilds the claim a WAL record carries for the generation that owns `identity`.
+    /// An absent validity start is the epoch.
+    pub fn from_wal(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        payload: &SpaceClaimPayload,
+    ) -> Result<Self, SpaceClaimError> {
+        let claim = payload.claim();
+        let (predicate_namespace, predicate_name) = claim
+            .predicate()
+            .split_once(':')
+            .ok_or_else(|| SpaceClaimError::PredicateName(claim.predicate().to_owned()))?;
+        Self::new(
+            identity,
+            namespace,
+            payload.request_id(),
+            payload.request_hash(),
+            claim.statement_id(),
+            EntityId::from_bytes(claim.subject()),
+            predicate_namespace.to_owned(),
+            predicate_name.to_owned(),
+            claim.kind(),
+            claim.object().clone(),
+            claim.confidence(),
+            claim.evidence().to_vec(),
+            claim.valid_from_unix_nanos().unwrap_or(0),
+            claim.valid_to_unix_nanos(),
+            ExtractorId::from(claim.extractor_id()),
+            SessionId(claim.session_id()),
+            payload.created_at_unix_nanos(),
+            claim.schema_version(),
+            claim.writer(),
+        )
     }
 }
 
@@ -214,6 +270,31 @@ impl SpaceClaimReceipt {
 pub enum SpaceClaimOutcome {
     Inserted(SpaceClaimReceipt),
     ExactRepeat(SpaceClaimReceipt),
+}
+
+impl SpaceClaimOutcome {
+    pub fn receipt(&self) -> &SpaceClaimReceipt {
+        match self {
+            Self::Inserted(receipt) | Self::ExactRepeat(receipt) => receipt,
+        }
+    }
+}
+
+/// Applies the claim, advances the generation's next LSN past `lsn`, and commits `txn` as one
+/// atomic step. A refusal commits nothing.
+pub fn commit_space_claim(
+    txn: WriteTransaction,
+    claim: &SpaceClaim,
+    lsn: Lsn,
+) -> Result<SpaceClaimOutcome, SpaceClaimError> {
+    let outcome = apply_space_claim_in_txn(&txn, claim, lsn)?;
+    {
+        let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
+        let current = table.get(&())?.map_or(0, |value| value.value());
+        table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
+    }
+    txn.commit()?;
+    Ok(outcome)
 }
 
 /// A refusal writes nothing even if the caller commits; evidence must be resident and active in this generation, and a different claim under a recorded request id is corruption.
@@ -270,13 +351,21 @@ pub fn apply_space_claim_in_txn(
         lsn.raw(),
         claim.operation_time_unix_nanos,
     )?;
+    let writer = WriterChannel {
+        key_id: claim.writer.key_id(),
+        source_group_id: claim.writer.source_group_id(),
+        acts_as: claim
+            .writer
+            .acts_as()
+            .map(|subject| SubjectRef::Entity(EntityId::from_bytes(subject))),
+    };
     let entries = claim
         .evidence
         .iter()
         .map(|id| {
             EvidenceEntry::from_parts(
                 *id,
-                SourceGroup::from_group_id(0),
+                writer.source_group(),
                 claim.confidence,
                 claim.operation_time_unix_nanos,
                 claim.extractor_id,
@@ -290,50 +379,20 @@ pub fn apply_space_claim_in_txn(
         predicate,
         claim.object.clone(),
         Polarity::Affirmed,
-        TrustTier::Observed,
-        WriterChannel::first_party(0),
+        claim.writer.tier(),
+        writer,
         claim.confidence,
         EvidenceRef::inline(entries),
         claim.extractor_id,
         claim.operation_time_unix_nanos,
-        1,
+        claim.schema_version,
     );
+    statement.asserted_by = claim.writer.asserted_by().map(SubjectId::from_bytes);
     statement.valid_from_unix_nanos = Some(claim.valid_from_unix_nanos);
     statement.valid_to_unix_nanos = claim.valid_to_unix_nanos;
     statement.currency = Currency::Current;
     statement.state_since_unix_nanos = claim.operation_time_unix_nanos;
-    let mut metadata = metadata_from_statement(&statement, scope);
-    metadata.session_id = claim.session_id.raw();
-    let is_current = metadata.is_current;
-    {
-        let mut table = txn.open_table(STATEMENTS_TABLE)?;
-        table.insert(&claim.statement_id.to_bytes(), metadata)?;
-    }
-    {
-        let mut table = txn.open_table(STATEMENTS_BY_CELL_TABLE)?;
-        let index_key = cell_index_key(
-            scope,
-            claim.subject.to_bytes(),
-            predicate.raw(),
-            is_current,
-            claim.statement_id.to_bytes(),
-        );
-        table.insert(&index_key, &claim.statement_id.to_bytes())?;
-    }
-    {
-        let mut table = txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
-        for id in &claim.evidence {
-            table.insert(
-                &(
-                    scope.namespace_id,
-                    scope.space_id_bytes,
-                    id.to_be_bytes(),
-                    claim.statement_id.to_bytes(),
-                ),
-                &(),
-            )?;
-        }
-    }
+    write_statement_rows(txn, scope, claim.session_id, &statement)?;
     let receipt = SpaceClaimReceipt {
         identity: claim.identity,
         namespace: claim.namespace,
@@ -492,8 +551,210 @@ mod tests {
             ExtractorId::default(),
             SessionId(4),
             11,
+            1,
+            writer(),
         )
         .unwrap()
+    }
+
+    fn writer() -> ClaimWriter {
+        ClaimWriter::new(2, 7, 9, None, Some([0x44; 16])).unwrap()
+    }
+
+    fn claim_with(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        evidence: MemoryId,
+        object: StatementObject,
+        writer: ClaimWriter,
+    ) -> SpaceClaim {
+        SpaceClaim::new(
+            identity,
+            namespace,
+            RequestId::new(),
+            [9; 32],
+            StatementId::new(),
+            EntityId::from_bytes([0x31; 16]),
+            "facts".to_owned(),
+            "likes".to_owned(),
+            StatementKind::Fact,
+            object,
+            0.8,
+            vec![evidence],
+            10,
+            None,
+            ExtractorId::default(),
+            SessionId(4),
+            11,
+            1,
+            writer,
+        )
+        .unwrap()
+    }
+
+    fn table_len<K: redb::Key + 'static, V: redb::Value + 'static>(
+        rtxn: &ReadTransaction,
+        table: TableDefinition<K, V>,
+    ) -> u64 {
+        rtxn.open_table(table).unwrap().len().unwrap()
+    }
+
+    #[test]
+    fn space_claim_populates_every_statement_index() {
+        use crate::statement::{statement_history, statement_list_in_session, StatementPageExtra};
+        use crate::statement::{statement_list, StatementListFilter};
+        use crate::tables::statement::{
+            STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
+            STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
+            STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
+            STATEMENT_EMBED_QUEUE_TABLE,
+        };
+        let objects = [
+            (
+                StatementObject::Value(brain_core::StatementValue::Text("tea".to_owned())),
+                0,
+            ),
+            (StatementObject::Entity(EntityId::from_bytes([0x52; 16])), 1),
+        ];
+        for (object, object_entity_rows) in objects {
+            let (_dir, db, identity, namespace, scope, evidence) = fixture();
+            let claim = claim_with(identity, namespace, evidence, object, writer());
+            let sid = claim.statement_id;
+            let wtxn = db.write_txn().unwrap();
+            let receipt = apply_space_claim_in_txn(&wtxn, &claim, Lsn(2))
+                .unwrap()
+                .receipt()
+                .to_owned();
+            wtxn.commit().unwrap();
+            let rtxn = db.read_txn().unwrap();
+            assert_eq!(table_len(&rtxn, STATEMENTS_TABLE), 1);
+            assert_eq!(table_len(&rtxn, STATEMENTS_BY_SUBJECT_TABLE), 1);
+            assert_eq!(table_len(&rtxn, STATEMENTS_BY_SUBJECT_ID_TABLE), 1);
+            assert_eq!(table_len(&rtxn, STATEMENTS_BY_CELL_TABLE), 1);
+            assert_eq!(table_len(&rtxn, STATEMENTS_BY_PREDICATE_TABLE), 1);
+            assert_eq!(table_len(&rtxn, STATEMENTS_BY_PREDICATE_ID_TABLE), 1);
+            assert_eq!(table_len(&rtxn, STATEMENTS_BY_SESSION_TABLE), 1);
+            assert_eq!(table_len(&rtxn, STATEMENTS_BY_EVIDENCE_TABLE), 1);
+            assert_eq!(table_len(&rtxn, STATEMENT_CHAIN_TABLE), 1);
+            assert_eq!(table_len(&rtxn, STATEMENT_EMBED_QUEUE_TABLE), 1);
+            assert_eq!(
+                table_len(&rtxn, STATEMENTS_BY_OBJECT_ENTITY_TABLE),
+                object_entity_rows
+            );
+
+            let ids = |rows: Vec<Statement>| rows.into_iter().map(|s| s.id).collect::<Vec<_>>();
+            let by_subject = StatementListFilter {
+                subject: Some(claim.subject),
+                ..StatementListFilter::default()
+            };
+            assert_eq!(
+                ids(statement_list(&rtxn, scope, &by_subject).unwrap()),
+                vec![sid]
+            );
+            let by_predicate = StatementListFilter {
+                predicate: Some(brain_core::PredicateId::from(receipt.predicate_id())),
+                ..StatementListFilter::default()
+            };
+            assert_eq!(
+                ids(statement_list(&rtxn, scope, &by_predicate).unwrap()),
+                vec![sid]
+            );
+            assert_eq!(
+                ids(statement_list_in_session(
+                    &rtxn,
+                    scope,
+                    SessionId(4),
+                    &StatementListFilter::default(),
+                    &StatementPageExtra::default(),
+                )
+                .unwrap()),
+                vec![sid]
+            );
+            assert_eq!(
+                ids(statement_history(&rtxn, scope, sid).unwrap()),
+                vec![sid]
+            );
+        }
+    }
+
+    #[test]
+    fn space_claim_stores_writer_tier_and_source_group() {
+        use brain_core::truth::{SourceGroup, TrustTier};
+        let cases = [
+            (2, TrustTier::Asserted, None),
+            (1, TrustTier::Observed, Some([0x45; 16])),
+        ];
+        for (tier_byte, tier, acts_as) in cases {
+            let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+            let writer = ClaimWriter::new(tier_byte, 7, 9, acts_as, Some([0x44; 16])).unwrap();
+            let claim = claim_with(
+                identity,
+                namespace,
+                evidence,
+                StatementObject::Value(brain_core::StatementValue::Text("tea".to_owned())),
+                writer,
+            );
+            let wtxn = db.write_txn().unwrap();
+            apply_space_claim_in_txn(&wtxn, &claim, Lsn(2)).unwrap();
+            wtxn.commit().unwrap();
+            let rtxn = db.read_txn().unwrap();
+            let row = crate::statement::statement_get(&rtxn, claim.statement_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.tier, tier);
+            assert_eq!(row.writer.key_id, 7);
+            assert_eq!(
+                row.writer.acts_as,
+                acts_as.map(|s| SubjectRef::Entity(EntityId::from_bytes(s)))
+            );
+            assert_eq!(row.asserted_by, Some(SubjectId::from_bytes([0x44; 16])));
+            let EvidenceRef::Inline(entries) = &row.evidence else {
+                panic!("claim evidence is inline");
+            };
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].memory_id, evidence);
+            assert_eq!(entries[0].source_group, SourceGroup::from_group_id(9));
+        }
+    }
+
+    #[test]
+    fn space_claim_from_wal_keeps_schema_version() {
+        use brain_storage::wal::payload::SpaceClaim as WalClaim;
+        for (requested, stored) in [(5, 5), (0, 1)] {
+            let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+            let sid = StatementId::new();
+            let wal = WalClaim::new(
+                sid,
+                StatementKind::Fact,
+                [0x31; 16],
+                "facts:likes".to_owned(),
+                StatementObject::Value(brain_core::StatementValue::Text("tea".to_owned())),
+                0.8,
+                0,
+                requested,
+                4,
+                Some(10),
+                None,
+                None,
+                vec![evidence],
+                writer(),
+            )
+            .unwrap();
+            let payload =
+                SpaceClaimPayload::new(identity, RequestId::new(), [9; 32], 11, wal).unwrap();
+            let claim = SpaceClaim::from_wal(identity, namespace, &payload).unwrap();
+            assert_eq!(claim.schema_version, stored);
+            assert_eq!(claim.writer, writer());
+            let wtxn = db.write_txn().unwrap();
+            apply_space_claim_in_txn(&wtxn, &claim, Lsn(2)).unwrap();
+            wtxn.commit().unwrap();
+            let rtxn = db.read_txn().unwrap();
+            let row = crate::statement::statement_get(&rtxn, sid)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.schema_version, stored);
+            assert_eq!(row.tier, brain_core::truth::TrustTier::Asserted);
+        }
     }
 
     #[test]
@@ -793,6 +1054,8 @@ mod tests {
                 ExtractorId::default(),
                 SessionId::DEFAULT,
                 1,
+                1,
+                writer(),
             )
         };
         assert!(matches!(
@@ -917,7 +1180,9 @@ mod tests {
                 None,
                 ExtractorId::default(),
                 SessionId::DEFAULT,
-                1
+                1,
+                1,
+                writer(),
             ),
             Err(SpaceClaimError::InvalidClaim(
                 SpaceClaimInvalid::SystemNamespace
@@ -941,7 +1206,9 @@ mod tests {
                 None,
                 ExtractorId::default(),
                 SessionId::DEFAULT,
-                1
+                1,
+                1,
+                writer(),
             ),
             Err(SpaceClaimError::InvalidClaim(
                 SpaceClaimInvalid::EvidenceNamespace
@@ -965,7 +1232,9 @@ mod tests {
                 None,
                 ExtractorId::default(),
                 SessionId::DEFAULT,
-                1
+                1,
+                1,
+                writer(),
             ),
             Err(SpaceClaimError::InvalidClaim(
                 SpaceClaimInvalid::NilStatement

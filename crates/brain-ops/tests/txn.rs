@@ -2059,11 +2059,15 @@ fn txn_forget_counts_buffered_inline_edges() {
         fix.ctx
             .txn_store
             .with_buffer(txn, fix.ctx.caller_connection_id, |buf| {
-                buf.encodes[0].edges.push(BufferedEdgeSpec {
+                let mut encode = buf.encodes[0].clone();
+                encode.edges.push(BufferedEdgeSpec {
                     target: target.into(),
                     kind: brain_core::EdgeKind::Caused,
                     weight: 1.0,
                 });
+                let mut rebuilt = brain_ops::handlers::txn::TxnBuffer::default();
+                rebuilt.push_encode(encode)?;
+                *buf = rebuilt;
                 Ok(())
             })
             .unwrap();
@@ -2083,27 +2087,43 @@ fn txn_forget_edge_count_follows_commit_phase_order() {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
 
     run_in_glommio(|| async {
-        for (case, kind, seed, expect_forget) in [
-            ("reverse unlink", EdgeKindWire::SimilarTo, false, Some(0)),
-            ("reverse relink", EdgeKindWire::SimilarTo, true, Some(0)),
+        // A symmetric edge is two directed rows; the last LINK or UNLINK of an edge decides it.
+        for (case, kind, seed, expect_forget, expect_edge) in [
+            (
+                "reverse unlink",
+                EdgeKindWire::SimilarTo,
+                false,
+                Some(0),
+                false,
+            ),
+            (
+                "reverse relink",
+                EdgeKindWire::SimilarTo,
+                true,
+                Some(2),
+                true,
+            ),
             (
                 "reverse relink without forget",
                 EdgeKindWire::SimilarTo,
                 true,
                 None,
+                true,
             ),
-            ("directed relink", EdgeKindWire::Caused, true, Some(0)),
+            ("directed relink", EdgeKindWire::Caused, true, Some(1), true),
             (
                 "link without unlink",
                 EdgeKindWire::SimilarTo,
                 false,
                 Some(2),
+                true,
             ),
             (
                 "unlink before first link",
                 EdgeKindWire::SimilarTo,
                 false,
-                Some(0),
+                Some(2),
+                true,
             ),
         ] {
             let fix = build_fixture();
@@ -2175,6 +2195,7 @@ fn txn_forget_edge_count_follows_commit_phase_order() {
                 "{case}"
             );
             let edges = rtxn.open_table(EDGES_TABLE).unwrap();
+            let symmetric = brain_core::EdgeKind::from(kind).is_symmetric();
             for (from, to) in [(a, b), (b, a)] {
                 let key = EdgeKey {
                     from: NodeRef::Memory(from.into()),
@@ -2187,7 +2208,7 @@ fn txn_forget_edge_count_follows_commit_phase_order() {
                 // runs as a separate job.
                 assert_eq!(
                     edges.get(key.as_slice()).unwrap().is_some(),
-                    expect_forget == Some(2),
+                    expect_edge && (symmetric || (from, to) == (a, b)),
                     "{case}: {from} -> {to}"
                 );
             }

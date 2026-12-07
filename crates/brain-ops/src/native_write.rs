@@ -1,4 +1,4 @@
-//! Where a native request's memory writes are committed, and the
+//! Where a native request's memory and claim writes are committed, and the
 //! one-operation form FORGET, LINK and UNLINK take outside a transaction.
 //!
 //! A memory of a created space lives in that space's exact generation. A
@@ -24,7 +24,7 @@ use crate::handlers::link::{
 use crate::handlers::txn::{BufferedForget, BufferedLink, BufferedUnlink, TxnBufferOperation};
 use crate::state::idempotency::{hash_forget_request, hash_link_request, hash_unlink_request};
 
-/// The store that commits a native request's memory writes.
+/// The store that commits a native request's memory or claim writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeMemoryWrite {
     /// ENCODE outside a transaction: the exact space owner stages and commits it.
@@ -32,6 +32,9 @@ pub enum NativeMemoryWrite {
     /// FORGET, LINK or UNLINK outside a transaction: the exact space owner
     /// commits it as a one-operation transaction.
     SingleOperation,
+    /// STATEMENT_CREATE: the exact space owner commits it as a claim of the
+    /// caller's generation, citing memories active in that generation.
+    Claim,
     /// An operation buffered in an open transaction; TXN_COMMIT commits it
     /// to the transaction's exact generation.
     Buffered,
@@ -64,6 +67,7 @@ impl NativeMemoryWrite {
             RequestBody::Forget(request) => single(request.txn_id),
             RequestBody::Link(request) => single(request.txn_id),
             RequestBody::Unlink(request) => single(request.txn_id),
+            RequestBody::StatementCreate(_) => Self::Claim,
             RequestBody::EncodeVectorDirect(_)
             | RequestBody::SessionDelete(_)
             | RequestBody::SpaceDelete(_) => Self::NamespaceStore,
@@ -99,7 +103,6 @@ impl NativeMemoryWrite {
             | RequestBody::EntityList(_)
             | RequestBody::EntityTypeList(_)
             | RequestBody::EntityTombstone(_)
-            | RequestBody::StatementCreate(_)
             | RequestBody::StatementGet(_)
             | RequestBody::StatementSupersede(_)
             | RequestBody::StatementTombstone(_)

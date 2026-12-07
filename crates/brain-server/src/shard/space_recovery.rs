@@ -7,10 +7,11 @@ use std::sync::Arc;
 use brain_core::{NamespaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    read_space_encode_receipt, select_active_space, tables::memory::MEMORIES_TABLE,
-    GenerationRootKeys, MetadataDb, PlacementState, PublishedSpaceRecords, SpaceEncodeReceipt,
-    SpacePlacement, SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError,
-    SpaceRepairTarget, SubjectDataKeys,
+    commit_space_claim, read_space_claim_receipt, read_space_encode_receipt, select_active_space,
+    tables::{memory::MEMORIES_TABLE, statement::STATEMENTS_TABLE},
+    GenerationRootKeys, MetadataDb, PlacementState, PublishedSpaceRecords, SpaceClaim,
+    SpaceClaimCorruption, SpaceClaimError, SpaceEncodeReceipt, SpacePlacement, SpaceRepairIntent,
+    SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SubjectDataKeys,
 };
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::ResidentSpaceRecords;
@@ -19,7 +20,10 @@ use brain_storage::recovery::{
     recover, MetadataSink, MetadataSinkError, RecoveryError, RecoveryReport,
 };
 use brain_storage::wal::{
-    payload::{SpaceEncodePayload, SpaceTransactionOperationPayload, SpaceTransactionPayload},
+    payload::{
+        SpaceClaimPayload, SpaceEncodePayload, SpaceTransactionOperationPayload,
+        SpaceTransactionPayload,
+    },
     record::Lsn,
     WalReader,
 };
@@ -198,6 +202,34 @@ impl SpaceRecovery {
             .apply_transaction(lsn, transaction)
     }
 
+    /// Replays one standalone claim into the generation that owns it. The
+    /// claim's namespace is the namespace of its evidence memories.
+    pub fn apply_claim(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceClaimPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let identity = record.identity();
+        let namespace = record
+            .claim()
+            .evidence()
+            .first()
+            .map(|memory| memory.namespace())
+            .ok_or_else(|| {
+                scope(format!(
+                    "space claim record at lsn {} has no evidence",
+                    lsn.raw()
+                ))
+            })?;
+        self.ensure_owner(stores, identity, namespace, lsn)?;
+        let mut current = self.current.borrow_mut();
+        current
+            .as_mut()
+            .expect("ensure_owner installs the exact generation")
+            .apply_claim(lsn, record)
+    }
+
     fn ensure_owner(
         &self,
         stores: &NamespaceStores,
@@ -322,6 +354,84 @@ impl ReplayGeneration {
             &keys,
         )?;
         Ok(())
+    }
+
+    fn apply_claim(
+        &mut self,
+        lsn: Lsn,
+        record: &SpaceClaimPayload,
+    ) -> Result<(), MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+        }
+        let claim = SpaceClaim::from_wal(self.pin.identity(), self.namespace, record)
+            .map_err(|error| self.claim_refusal(lsn, error))?;
+        if self.verify_through.is_some() {
+            return self.verify_claim(lsn, record);
+        }
+        let txn = self.db.write_txn().map_err(unavailable)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        commit_space_claim(txn, &claim, lsn).map_err(|error| self.claim_refusal(lsn, error))?;
+        Ok(())
+    }
+
+    fn verify_claim(&self, lsn: Lsn, record: &SpaceClaimPayload) -> Result<(), MetadataSinkError> {
+        let txn = self.db.read_txn().map_err(unavailable)?;
+        let receipt = read_space_claim_receipt(
+            &txn,
+            self.pin.identity(),
+            self.namespace,
+            record.request_id(),
+        )
+        .map_err(|error| self.claim_refusal(lsn, error))?;
+        let statements = txn.open_table(STATEMENTS_TABLE).map_err(unavailable)?;
+        let row_present = statements
+            .get(&record.claim().statement_id().to_bytes())
+            .map_err(unavailable)?
+            .is_some();
+        let matches = receipt.is_some_and(|receipt| {
+            receipt.request_digest() == record.request_hash()
+                && receipt.statement_id() == record.claim().statement_id()
+                && receipt.lsn() == lsn
+        });
+        if !matches || !row_present {
+            return Err(scope(format!(
+                "pending repair requires exact committed claim evidence in generation {} at lsn {}",
+                self.pin.identity().generation(),
+                lsn.raw()
+            )));
+        }
+        Ok(())
+    }
+
+    fn claim_refusal(&self, lsn: Lsn, error: SpaceClaimError) -> MetadataSinkError {
+        let generation = self.pin.identity().generation();
+        let detail = format!(
+            "space claim at lsn {} refused by generation {generation}: {error}",
+            lsn.raw()
+        );
+        match error {
+            SpaceClaimError::Table(_)
+            | SpaceClaimError::Storage(_)
+            | SpaceClaimError::Commit(_)
+            | SpaceClaimError::Statement(
+                brain_metadata::statement::StatementOpError::Storage(_)
+                | brain_metadata::statement::StatementOpError::Table(_),
+            ) => MetadataSinkError::Transient(detail),
+            SpaceClaimError::Statement(_) => MetadataSinkError::Corruption(detail),
+            SpaceClaimError::Corruption(
+                SpaceClaimCorruption::ConflictingRepeat
+                | SpaceClaimCorruption::StatementIdTaken
+                | SpaceClaimCorruption::ReceiptEncoding
+                | SpaceClaimCorruption::WrongOwner
+                | SpaceClaimCorruption::RequestKeyMismatch,
+            )
+            | SpaceClaimError::EvidenceNotFound(_) => MetadataSinkError::Corruption(detail),
+            _ => MetadataSinkError::ScopeMismatch(detail),
+        }
     }
 
     fn apply_transaction(
@@ -1756,6 +1866,126 @@ mod tests {
         kill_with_open_records(&fixture, Some(Lsn(1)));
         checkpointed_space_reads(&fixture, "restart with an uncheckpointed repaired receipt").await;
         assert_eq!(pending_intent(&fixture), None);
+    }
+
+    const CLAIM_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([0x31; 16]));
+    const CLAIM_DIGEST: [u8; 32] = [0x32; 32];
+    const CLAIM_LSN: Lsn = Lsn(2);
+
+    fn claim_payload(
+        fixture: &Fixture,
+        identity: SpaceIdentity,
+        statement_id: brain_core::StatementId,
+        digest: [u8; 32],
+    ) -> SpaceClaimPayload {
+        let claim = brain_storage::wal::payload::SpaceClaim::new(
+            statement_id,
+            brain_core::StatementKind::Fact,
+            [0x33; 16],
+            "facts:likes".into(),
+            brain_core::StatementObject::Value(brain_core::StatementValue::Text("tea".into())),
+            0.8,
+            0,
+            0,
+            2,
+            None,
+            None,
+            None,
+            vec![fixture.memory()],
+            brain_storage::wal::payload::ClaimWriter::new(2, 7, 9, None, None).unwrap(),
+        )
+        .unwrap();
+        SpaceClaimPayload::new(identity, CLAIM_REQUEST, digest, 12, claim).unwrap()
+    }
+
+    fn commit_claim(db: &MetadataDb, fixture: &Fixture, payload: &SpaceClaimPayload, lsn: Lsn) {
+        let claim = SpaceClaim::from_wal(payload.identity(), fixture.namespace, payload).unwrap();
+        commit_space_claim(db.write_txn().unwrap(), &claim, lsn).unwrap();
+    }
+
+    fn committed_claim_state(
+        fixture: &Fixture,
+        identity: SpaceIdentity,
+    ) -> (Vec<[u8; 16]>, Option<brain_metadata::SpaceClaimReceipt>) {
+        let (pin, _, _) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+        let txn = db.read_txn().unwrap();
+        let rows = txn
+            .open_table(STATEMENTS_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|row| row.unwrap().0.value())
+            .collect();
+        let receipt =
+            read_space_claim_receipt(&txn, identity, fixture.namespace, CLAIM_REQUEST).unwrap();
+        (rows, receipt)
+    }
+
+    #[tokio::test]
+    async fn claim_replay_verifies_pending_repair() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+        let identity = encode.identity();
+        let statement = brain_core::StatementId::new();
+        let claim = claim_payload(&fixture, identity, statement, CLAIM_DIGEST);
+        let (db, pin) = seed_fixture_target(&fixture, &encode);
+        commit_claim(&db, &fixture, &claim, CLAIM_LSN);
+        drop((db, pin));
+        fixture.write_wal(vec![encode.wal_record(), claim.wal_record()]);
+        let before = committed_claim_state(&fixture, identity);
+        assert_eq!(before.0, vec![statement.to_bytes()]);
+        record_intent(&fixture, CLAIM_LSN);
+        kill_with_open_records(&fixture, None);
+
+        assert_pending_transaction_resolved(&fixture, 1).await;
+
+        assert_eq!(
+            committed_claim_state(&fixture, identity),
+            before,
+            "verification applies nothing again"
+        );
+    }
+
+    #[test]
+    fn claim_replay_refuses_pending_repair_receipt_mismatches() {
+        let digest = [0x34; 32];
+        let cases: [(&str, bool, [u8; 32], Lsn); 3] = [
+            ("request digest differs", false, digest, CLAIM_LSN),
+            ("statement id differs", true, CLAIM_DIGEST, CLAIM_LSN),
+            ("receipt lsn differs", false, CLAIM_DIGEST, Lsn(1)),
+        ];
+        for (case, other_statement, committed_digest, committed_lsn) in cases {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let identity = encode.identity();
+            let statement = brain_core::StatementId::new();
+            let wal_claim = claim_payload(&fixture, identity, statement, CLAIM_DIGEST);
+            let committed_statement = if other_statement {
+                brain_core::StatementId::new()
+            } else {
+                statement
+            };
+            let committed =
+                claim_payload(&fixture, identity, committed_statement, committed_digest);
+            let (db, pin) = seed_fixture_target(&fixture, &encode);
+            commit_claim(&db, &fixture, &committed, committed_lsn);
+            drop((db, pin));
+            fixture.write_wal(vec![encode.wal_record(), wal_claim.wal_record()]);
+            let expected = format!(
+                "pending repair requires exact committed claim evidence in generation {} at lsn {}",
+                identity.generation(),
+                CLAIM_LSN.raw()
+            );
+            assert_pending_transaction_refused(
+                &fixture,
+                case,
+                CLAIM_LSN,
+                CLAIM_LSN,
+                PendingFailure::ScopeMismatch(&expected),
+            );
+        }
     }
 
     #[tokio::test]

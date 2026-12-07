@@ -97,8 +97,8 @@ and `claim-lookup`. `fuse` covers every ranked lane, the graph lane included.
 Graph expansion reports edge entries read and memories reached. The
 transaction overlay reports buffered entries and the fused candidates it
 covered, and its elapsed time is the overlay work inside the lexical and
-semantic lanes. A claim lane is planned beside the ranked pipeline; the
-exact-space executor does not run it, so its record is `skipped`.
+semantic lanes. A claim lane runs beside the ranked pipeline: claim lookup
+reports the cell index rows read and the live claims it returned.
 Access reports inspected work and emitted candidates. Lexical access rows
 combine the source rows inspected for postings rebuild and the posting
 entries visited during lookup, also listed individually as `source_rows`

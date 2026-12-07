@@ -218,7 +218,7 @@ impl TxnEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{BufferedForget, BufferedReplay, BufferedUnlink, ForgetMode};
+    use super::super::{BufferedForget, BufferedReplay, BufferedUnlink, ForgetMode, PendingEdge};
     use super::*;
     use brain_core::{EdgeKind, MemoryId, SpaceId};
     use brain_protocol::envelope::response::ForgetResponse;
@@ -319,11 +319,10 @@ mod tests {
             created_at_unix_nanos: 12,
             space_id: forget.space_id,
         };
-        TxnBuffer {
+        let mut buffer = TxnBuffer {
             forgets: vec![forget],
             unlinks: vec![unlink],
             tombstoned: HashSet::from([forget.memory_id]),
-            unlinked_edges: HashSet::from([(unlink.source, unlink.kind, unlink.target)]),
             request_id_cache: HashMap::from([
                 (
                     forget.request_id,
@@ -348,7 +347,9 @@ mod tests {
                 (unlink.request_id, unlink.request_hash),
             ]),
             ..TxnBuffer::default()
-        }
+        };
+        buffer.mark_edge_unlinked(unlink.source, unlink.kind, unlink.target);
+        buffer
     }
 
     type ForgetSnapshot = (MemoryId, ForgetMode, [u8; 16], [u8; 32], u64, SpaceId);
@@ -375,7 +376,7 @@ mod tests {
         replay: HashMap<[u8; 16], ReplaySnapshot>,
         request_hashes: HashMap<[u8; 16], [u8; 32]>,
         tombstoned: HashSet<MemoryId>,
-        unlinked_edges: HashSet<(MemoryId, EdgeKind, MemoryId)>,
+        pending_edges: Vec<PendingEdge>,
     }
 
     #[derive(Debug, PartialEq)]
@@ -448,7 +449,7 @@ mod tests {
                         .collect(),
                     request_hashes: buffer.request_hashes.clone(),
                     tombstoned: buffer.tombstoned.clone(),
-                    unlinked_edges: buffer.unlinked_edges.clone(),
+                    pending_edges: buffer.pending_edges().copied().collect(),
                 }
             });
             Self {

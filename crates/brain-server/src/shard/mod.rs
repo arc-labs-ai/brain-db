@@ -3729,6 +3729,21 @@ impl RecoverySinks for ShardRecoverySinks {
             .apply_transaction(&self.stores, lsn, record)
     }
 
+    fn apply_space_claim(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceClaimPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_claim(&self.stores, lsn, record)
+    }
+
     fn namespace_sink(
         &self,
         namespace: brain_core::NamespaceId,
@@ -4056,6 +4071,7 @@ impl WalReplyDisposition {
                 WalRecordKind::Reclaim
                     | WalRecordKind::SpaceEncode
                     | WalRecordKind::SpaceTransaction
+                    | WalRecordKind::SpaceClaim
             ) {
                 disposition = Self::MustReplay;
             }
@@ -6349,8 +6365,9 @@ async fn shard_main_loop(
                             (*ops).clone()
                         };
                         let out = match *req {
-                            // A memory write outside a transaction commits in
-                            // the caller's exact generation or not at all.
+                            // A memory write outside a transaction, or a
+                            // claim, commits in the caller's exact generation
+                            // or not at all.
                             single
                                 if brain_ops::NativeMemoryWrite::of(&single)
                                     == brain_ops::NativeMemoryWrite::SingleOperation =>
@@ -6363,6 +6380,38 @@ async fn shard_main_loop(
                                     Err(error) => Err(error),
                                 }
                             }
+                            claim
+                                if brain_ops::NativeMemoryWrite::of(&claim)
+                                    == brain_ops::NativeMemoryWrite::Claim =>
+                            {
+                                space_operations
+                                    .write_claim(caller, claim)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::StatementCreate(response),
+                                    ))
+                            }
+                            // A read of the caller's claims is answered by
+                            // the caller's exact generation.
+                            read if brain_ops::NativeClaimRead::serves(&read) => {
+                                match brain_ops::NativeClaimRead::prepare(&caller, read) {
+                                    Ok(read) => space_operations
+                                        .read_claims(caller, read)
+                                        .await
+                                        .map(brain_ops::DispatchOutcome::single),
+                                    Err(error) => Err(error),
+                                }
+                            }
+                            RequestBody::StatementSupersede(_) => Err(
+                                space_operations::SpaceOperations::refuse_statement_operation(
+                                    "STATEMENT_SUPERSEDE",
+                                ),
+                            ),
+                            RequestBody::StatementTombstone(_) => Err(
+                                space_operations::SpaceOperations::refuse_statement_operation(
+                                    "STATEMENT_TOMBSTONE",
+                                ),
+                            ),
                             RequestBody::Encode(request) => space_operations
                                 .encode(caller, request, &ops, writer)
                                 .await

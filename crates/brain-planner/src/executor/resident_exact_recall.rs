@@ -1,21 +1,25 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use brain_core::{EntityId, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_index::{RankedItem, RankedItemId};
 use brain_metadata::tables::edge::{
-    list_memory_edges_from_checked, visit_memory_incident_edges, MemoryEdgePage,
+    derived_by as edge_derived_by, list_memory_edges_from_checked, origin as edge_origin,
+    visit_memory_incident_edges, EdgeData, MemoryEdgePage,
 };
+use brain_metadata::{predicate_lookup_by_qname, DeclScope, PredicateOpError};
 
 use crate::executor::{ExecutionContext, QueryDeadline, QueryExecutionError};
 use crate::query::{
-    AccessStrategy, Estimate, ExactRecallPlan, OperatorBudget, OperatorMetrics, PhysicalPlan,
-    QueryBudget, QueryBudgetError, RowPredicateSummary, UnaryOperator,
+    AccessStrategy, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget, OperatorMetrics,
+    PhysicalPlan, QueryBudget, QueryBudgetError, RowPredicateSummary, UnaryOperator,
 };
 use crate::recall_limits::{
-    CANDIDATES, GRAPH_DEPTH, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS, LEXICAL_CANDIDATES,
-    RETURNED_EDGES, SCAN_ROWS, TEXT_BYTES, TXN_OVERLAY_ENTRIES,
+    CANDIDATES, CLAIM_ROWS, GRAPH_DEPTH, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS,
+    LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS, TEXT_BYTES, TXN_OVERLAY_ENTRIES,
 };
+use crate::resolution::{read_cell, CellClaim, CellReading, DeclaredCell};
 use crate::retrieval::fusion::{fuse_rrf, FusedItem, RetrieverContribution};
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
@@ -34,20 +38,44 @@ pub struct ExactRecallInputs<'a> {
     vector: Option<QueryVector<'a>>,
     threshold: f32,
     overlay: Option<RecallTxnOverlay>,
+    limits: RecallLimits,
+}
+
+/// Limits resolved once per recall; a caller may only lower them.
+#[derive(Clone, Copy)]
+struct RecallLimits {
+    graph_edge_entries: usize,
+    returned_edges: u64,
+}
+
+impl Default for RecallLimits {
+    fn default() -> Self {
+        Self {
+            graph_edge_entries: GRAPH_EDGE_ENTRIES,
+            returned_edges: RETURNED_EDGES,
+        }
+    }
+}
+
+struct PendingEncode {
+    row: MemoryMetadata,
+    text: String,
+    vector: [f32; VECTOR_DIM],
+    terms: HashSet<String>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingEdge {
+    from: MemoryId,
+    kind: EdgeKind,
+    to: MemoryId,
+    weight: f32,
 }
 
 #[derive(Default)]
 struct RecallTxnOverlay {
-    encodes: HashMap<
-        MemoryId,
-        (
-            MemoryMetadata,
-            String,
-            [f32; VECTOR_DIM],
-            Vec<(EdgeKind, MemoryId, f32)>,
-        ),
-    >,
-    links: Vec<(MemoryId, EdgeKind, MemoryId, f32)>,
+    encodes: HashMap<MemoryId, PendingEncode>,
+    edges_by_endpoint: HashMap<MemoryId, Vec<PendingEdge>>,
     unlinks: HashSet<(MemoryId, EdgeKind, MemoryId)>,
     tombstones: HashSet<MemoryId>,
     entries: usize,
@@ -64,7 +92,22 @@ impl<'a> ExactRecallInputs<'a> {
             vector,
             threshold,
             overlay: None,
+            limits: RecallLimits::default(),
         }
+    }
+
+    /// Lowers the number of edge entries one graph walk may visit; it cannot exceed the plan ceiling.
+    #[must_use]
+    pub fn with_graph_edge_entries(mut self, limit: usize) -> Self {
+        self.limits.graph_edge_entries = limit.min(GRAPH_EDGE_ENTRIES);
+        self
+    }
+
+    /// Lowers the number of edges one recall may return; it cannot exceed the plan ceiling.
+    #[must_use]
+    pub fn with_returned_edges(mut self, limit: u64) -> Self {
+        self.limits.returned_edges = limit.min(RETURNED_EDGES);
+        self
     }
 
     /// Marks the input as belonging to a transaction, even while its buffer holds no entries.
@@ -82,7 +125,7 @@ impl<'a> ExactRecallInputs<'a> {
         let next = overlay
             .entries
             .checked_add(count)
-            .ok_or_else(|| overlay_refusal())?;
+            .ok_or_else(overlay_refusal)?;
         if next > TXN_OVERLAY_ENTRIES {
             return Err(overlay_refusal());
         }
@@ -99,9 +142,25 @@ impl<'a> ExactRecallInputs<'a> {
     ) -> RecallResult<()> {
         let id = metadata.memory_id();
         self.reserve_overlay_entries(1 + edges.len())?;
-        self.overlay_mut()
-            .encodes
-            .insert(id, (metadata, text, vector, edges));
+        let overlay = self.overlay_mut();
+        for (kind, to, weight) in edges {
+            overlay.link(PendingEdge {
+                from: id,
+                kind,
+                to,
+                weight,
+            });
+        }
+        let terms = lexical_terms(&text).into_iter().collect();
+        overlay.encodes.insert(
+            id,
+            PendingEncode {
+                row: metadata,
+                text,
+                vector,
+                terms,
+            },
+        );
         Ok(())
     }
 
@@ -113,9 +172,12 @@ impl<'a> ExactRecallInputs<'a> {
         weight: f32,
     ) -> RecallResult<()> {
         self.reserve_overlay_entries(1)?;
-        self.overlay_mut()
-            .links
-            .push((source, kind, target, weight));
+        self.overlay_mut().link(PendingEdge {
+            from: source,
+            kind,
+            to: target,
+            weight,
+        });
         Ok(())
     }
 
@@ -126,7 +188,7 @@ impl<'a> ExactRecallInputs<'a> {
         target: MemoryId,
     ) -> RecallResult<()> {
         self.reserve_overlay_entries(1)?;
-        self.overlay_mut().unlinks.insert((source, kind, target));
+        self.overlay_mut().unlink(source, kind, target);
         Ok(())
     }
 
@@ -135,6 +197,29 @@ impl<'a> ExactRecallInputs<'a> {
         self.overlay_mut().tombstones.insert(id);
         Ok(())
     }
+
+    /// The edges the transaction leaves out of `id` after its LINKs and UNLINKs apply in
+    /// operation order: one per `(kind, peer)` with the last LINK's weight. A symmetric edge
+    /// is out of both endpoints. Committed edges are not included.
+    pub fn pending_edges_from(&self, id: MemoryId) -> Vec<(EdgeKind, MemoryId, f32)> {
+        self.overlay
+            .as_ref()
+            .map_or_else(Vec::new, |overlay| overlay.merged_outgoing_edges(id))
+    }
+}
+
+impl PendingEdge {
+    /// Whether this is the edge `(from, kind, to)`; a symmetric kind matches either orientation.
+    fn is(&self, from: MemoryId, kind: EdgeKind, to: MemoryId) -> bool {
+        self.kind == kind
+            && ((self.from == from && self.to == to)
+                || (kind.is_symmetric() && self.from == to && self.to == from))
+    }
+}
+
+/// The edge data commit stores for a client LINK.
+fn linked_edge_data(weight: f32) -> EdgeData {
+    EdgeData::new(weight, edge_origin::EXPLICIT, edge_derived_by::CLIENT, 0)
 }
 
 impl RecallTxnOverlay {
@@ -143,24 +228,109 @@ impl RecallTxnOverlay {
             || (kind.is_symmetric() && self.unlinks.contains(&(to, kind, from)))
     }
 
-    fn visit_pending_edges<E>(
-        &self,
-        id: MemoryId,
-        mut visit: impl FnMut(MemoryId, EdgeKind, MemoryId, f32) -> Result<(), E>,
-    ) -> Result<(), E> {
-        for (from, (_, _, _, inline)) in &self.encodes {
-            for (kind, to, weight) in inline {
-                if *from == id || *to == id {
-                    visit(*from, *kind, *to, *weight)?;
+    /// A LINK restores an edge an earlier UNLINK in the transaction removed.
+    fn link(&mut self, edge: PendingEdge) {
+        self.unlinks.remove(&(edge.from, edge.kind, edge.to));
+        if edge.kind.is_symmetric() {
+            self.unlinks.remove(&(edge.to, edge.kind, edge.from));
+        }
+        self.index_edge(edge);
+    }
+
+    /// An UNLINK removes every earlier pending LINK of the edge and hides the committed edge
+    /// until a later LINK restores it.
+    fn unlink(&mut self, from: MemoryId, kind: EdgeKind, to: MemoryId) {
+        for endpoint in [from, to] {
+            if let Some(edges) = self.edges_by_endpoint.get_mut(&endpoint) {
+                edges.retain(|edge| !edge.is(from, kind, to));
+            }
+        }
+        self.unlinks.insert((from, kind, to));
+    }
+
+    fn index_edge(&mut self, edge: PendingEdge) {
+        self.edges_by_endpoint
+            .entry(edge.from)
+            .or_default()
+            .push(edge);
+        if edge.to != edge.from {
+            self.edges_by_endpoint
+                .entry(edge.to)
+                .or_default()
+                .push(edge);
+        }
+    }
+
+    /// Pending links and inline encode edges that have `id` at either end.
+    fn edges_at(&self, id: MemoryId) -> &[PendingEdge] {
+        self.edges_by_endpoint.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Pending edges out of `id` as `(kind, peer, weight)` in operation order: every edge from
+    /// `id`, and every symmetric edge into `id` read from its far end. A self-edge appears once.
+    fn outgoing_edges(&self, id: MemoryId) -> impl Iterator<Item = (EdgeKind, MemoryId, f32)> + '_ {
+        self.edges_at(id).iter().filter_map(move |edge| {
+            if edge.from == id {
+                Some((edge.kind, edge.to, edge.weight))
+            } else if edge.kind.is_symmetric() {
+                Some((edge.kind, edge.from, edge.weight))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// One pending edge out of `id` per `(kind, peer)`, carrying the last LINK's weight, in the
+    /// order each key was first linked.
+    fn merged_outgoing_edges(&self, id: MemoryId) -> Vec<(EdgeKind, MemoryId, f32)> {
+        let mut merged: Vec<(EdgeKind, MemoryId, f32)> = Vec::new();
+        let mut slots: HashMap<(EdgeKind, MemoryId), usize> = HashMap::new();
+        for (kind, peer, weight) in self.outgoing_edges(id) {
+            match slots.entry((kind, peer)) {
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    merged[*slot.get()].2 = weight;
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(merged.len());
+                    merged.push((kind, peer, weight));
                 }
             }
         }
-        for (from, kind, to, weight) in &self.links {
-            if *from == id || *to == id {
-                visit(*from, *kind, *to, *weight)?;
+        merged
+    }
+
+    /// Lays the pending edges out of `id` over its committed rows as commit stores them. A
+    /// pending LINK of a committed `(kind, peer)` replaces that row's data and adds no row. Any
+    /// other pending edge becomes a new row when `admit` accepts its peer. Edges to a peer the
+    /// transaction forgot are skipped. Returns the number of rows added.
+    fn apply_pending_edges(
+        &self,
+        id: MemoryId,
+        rows: &mut Vec<(EdgeKind, MemoryId, EdgeData)>,
+        mut admit: impl FnMut(MemoryId) -> RecallResult<bool>,
+    ) -> RecallResult<u64> {
+        let pending = self.merged_outgoing_edges(id);
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let committed: HashMap<(EdgeKind, MemoryId), usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, peer, _))| ((*kind, *peer), index))
+            .collect();
+        let mut added = 0_u64;
+        for (kind, peer, weight) in pending {
+            if self.is_tombstoned(peer) {
+                continue;
+            }
+            if let Some(index) = committed.get(&(kind, peer)) {
+                rows[*index].2 = linked_edge_data(weight);
+            } else if admit(peer)? {
+                rows.push((kind, peer, linked_edge_data(weight)));
+                added += 1;
             }
         }
-        Ok(())
+        Ok(added)
     }
 
     fn is_tombstoned(&self, id: MemoryId) -> bool {
@@ -177,7 +347,7 @@ impl RecallTxnOverlay {
     fn pending(&self, id: MemoryId) -> Option<(&MemoryMetadata, &str)> {
         self.encodes
             .get(&id)
-            .map(|(row, text, _, _)| (row, text.as_str()))
+            .map(|pending| (&pending.row, pending.text.as_str()))
     }
 
     fn lexical_candidates(
@@ -192,7 +362,9 @@ impl RecallTxnOverlay {
         if terms.is_empty() {
             return Ok(());
         }
-        for (id, (row, text, _, _)) in &self.encodes {
+        let mut present: HashSet<RankedItemId> = out.iter().map(|item| item.id).collect();
+        for (id, pending) in &self.encodes {
+            let row = &pending.row;
             context.check()?;
             if let Some(work) = work.as_deref_mut() {
                 work.rows_visited = work.rows_visited.saturating_add(1);
@@ -219,20 +391,15 @@ impl RecallTxnOverlay {
             if !accepted {
                 continue;
             }
-            let encoded_terms: HashSet<_> = lexical_terms(text).into_iter().collect();
             let overlap = terms
                 .iter()
-                .filter(|term| encoded_terms.contains(*term))
+                .filter(|term| pending.terms.contains(*term))
                 .count();
             if let Some(work) = work.as_deref_mut() {
                 work.rows_scored = work.rows_scored.saturating_add(1);
             }
             if overlap > 0 {
-                if !out
-                    .iter()
-                    .any(|candidate| candidate.id == RankedItemId::Memory(*id))
-                    && out.len() as u64 >= ceiling
-                {
+                if present.insert(RankedItemId::Memory(*id)) && out.len() as u64 >= ceiling {
                     return Err(ResidentSpaceRecordsError::SearchBudget {
                         resource: "lexical candidate",
                         limit: ceiling,
@@ -248,18 +415,17 @@ impl RecallTxnOverlay {
     fn vector_candidates(
         &self,
         context: &ExecutionContext<'_>,
-        model: [u8; 16],
-        query_vector: &[f32; VECTOR_DIM],
-        threshold: f32,
+        lane: &SemanticLane<'_>,
         accepts: &impl Fn(&MemoryMetadata) -> bool,
-        ceiling: u64,
         out: &mut Vec<RankedItem>,
         mut work: Option<&mut LaneWork>,
-    ) -> RecallResult<u64> {
-        let mut rows = 0;
-        for (id, (row, _, vector, _)) in &self.encodes {
+    ) -> RecallResult<()> {
+        let (model, query_vector) = lane.vector;
+        let threshold = lane.threshold;
+        let ceiling = lane.budget.candidates();
+        for (id, pending) in &self.encodes {
+            let (row, vector) = (&pending.row, &pending.vector);
             context.check()?;
-            rows += 1;
             if let Some(work) = work.as_deref_mut() {
                 work.rows_visited = work.rows_visited.saturating_add(1);
             }
@@ -286,7 +452,23 @@ impl RecallTxnOverlay {
                 out.push(ranked(*id, score.min(1.0)));
             }
         }
-        Ok(rows)
+        Ok(())
+    }
+
+    /// A pending encode must carry an identifier the generation has never held.
+    fn refuse_committed_ids(
+        &self,
+        context: &ExecutionContext<'_>,
+        resident: &ResidentSpaceUse,
+        table: &MemoryTable,
+    ) -> RecallResult<()> {
+        for id in self.encodes.keys() {
+            context.check()?;
+            if resident.read_memory_row_from(table, *id)?.is_some() {
+                return Err(QueryExecutionError::InvalidRecallPlan);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -327,12 +509,72 @@ impl ResidentMemoryHit {
 
 pub struct ExactRecallOutput {
     hits: Vec<ResidentMemoryHit>,
+    claim: Option<ClaimOutcome>,
     metrics: Option<ExactRecallMetrics>,
 }
 
 impl ExactRecallOutput {
     pub fn into_parts(self) -> (Vec<ResidentMemoryHit>, Option<ExactRecallMetrics>) {
         (self.hits, self.metrics)
+    }
+
+    /// The declared cell as the pinned generation holds it; present exactly when the plan carried a claim lane.
+    pub fn claim(&self) -> Option<&ClaimOutcome> {
+        self.claim.as_ref()
+    }
+
+    /// Moves the claim answer out; call before `into_parts`.
+    pub fn take_claim(&mut self) -> Option<ClaimOutcome> {
+        self.claim.take()
+    }
+}
+
+/// One declared cell read from the pinned generation. Claims whose evidence memories are all forgotten
+/// or inactive in that generation are absent, and a cell left with no claim reads as an explicit empty cell.
+#[derive(Debug)]
+pub struct ClaimOutcome {
+    qname: String,
+    predicate: Option<PredicateId>,
+    reading: CellReading,
+    dropped_forgotten: u64,
+}
+
+impl ClaimOutcome {
+    fn empty(subject: EntityId, qname: &str) -> Self {
+        Self {
+            qname: qname.to_owned(),
+            predicate: None,
+            reading: CellReading::absent(DeclaredCell::new(subject, PredicateId::default())),
+            dropped_forgotten: 0,
+        }
+    }
+
+    /// The declared predicate as `namespace:name`.
+    pub fn qname(&self) -> &str {
+        &self.qname
+    }
+
+    /// The generation-local predicate id, or `None` when the generation never interned the predicate.
+    pub fn predicate(&self) -> Option<PredicateId> {
+        self.predicate
+    }
+
+    /// The cell's rows and citations; every cited memory is active in the pinned generation.
+    pub fn reading(&self) -> &CellReading {
+        &self.reading
+    }
+
+    pub fn claims(&self) -> &[CellClaim] {
+        &self.reading.claims
+    }
+
+    /// Claims removed because none of their evidence memories is active.
+    pub fn dropped_forgotten(&self) -> u64 {
+        self.dropped_forgotten
+    }
+
+    pub fn into_reading(self) -> CellReading {
+        self.reading
     }
 }
 
@@ -425,6 +667,7 @@ pub struct ExactRecallMetrics {
     lexical: Option<RecallLaneMetrics>,
     semantic: Option<RecallLaneMetrics>,
     graph: Option<RecallLaneMetrics>,
+    claim: Option<RecallLaneMetrics>,
     fusion: Option<OperatorMetrics>,
     limit: Option<OperatorMetrics>,
     hydration: Option<OperatorMetrics>,
@@ -504,6 +747,10 @@ impl ExactRecallMetrics {
     }
     pub fn semantic(&self) -> Option<&RecallLaneMetrics> {
         self.semantic.as_ref()
+    }
+    /// Claim lane: rows read from the cell index against the cell row limit; dead rows are dropped claims.
+    pub fn claim(&self) -> Option<&RecallLaneMetrics> {
+        self.claim.as_ref()
     }
     pub fn graph_only(&self) -> &[RankedItemId] {
         &self.graph_only
@@ -625,6 +872,8 @@ struct SemanticLane<'a> {
     row_cap: u64,
     budget: OperatorBudget,
     vector: QueryVector<'a>,
+    /// A candidate is retained only when its cosine score reaches this value.
+    threshold: f32,
 }
 
 struct RecallPipeline<'a> {
@@ -636,6 +885,55 @@ struct RecallPipeline<'a> {
     include_edges: bool,
     graph_budget: Option<OperatorBudget>,
     hydration: OperatorBudget,
+    /// The caller's cap on edges returned across all hits; hydration applies the lower of it and the plan's.
+    returned_edges: u64,
+}
+
+/// One read phase of a recall: the deadline-checked context, the pinned snapshot, and its memory table.
+#[derive(Clone, Copy)]
+struct RecallRead<'a> {
+    context: &'a ExecutionContext<'a>,
+    snapshot: &'a RecordsPhaseSnapshot<'a>,
+    table: &'a MemoryTable,
+}
+
+/// The payload key for the current row's subject. Rows sharing a subject reuse the key fetched
+/// for the first of them; a change of subject fetches the next.
+struct RecallKeys<'f, K, F> {
+    fetch: &'f mut F,
+    last: Option<(Option<SubjectId>, K)>,
+}
+
+impl<'f, K, F> RecallKeys<'f, K, F>
+where
+    K: SubjectDataKeys,
+    F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+{
+    fn new(fetch: &'f mut F) -> Self {
+        Self { fetch, last: None }
+    }
+
+    fn for_subject(
+        &mut self,
+        context: &ExecutionContext<'_>,
+        subject: Option<SubjectId>,
+    ) -> RecallResult<&K> {
+        context.check()?;
+        if self
+            .last
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != subject)
+        {
+            let key = (self.fetch)(subject).map_err(ResidentSpaceRecordsError::from)?;
+            context.check()?;
+            self.last = Some((subject, key));
+        }
+        Ok(&self
+            .last
+            .as_ref()
+            .expect("payload key acquired for the current subject")
+            .1)
+    }
 }
 
 impl<'a> RecallPipeline<'a> {
@@ -733,13 +1031,17 @@ impl<'a> RecallPipeline<'a> {
                         vector: inputs
                             .vector
                             .ok_or(QueryExecutionError::InvalidRecallPlan)?,
+                        threshold: inputs.threshold,
                     });
                 }
                 AccessStrategy::Graph if graph_budget.is_none() => {
                     envelope.admit(&[budget])?;
                     enforce_ceiling(budget.rows(), GRAPH_EDGE_ENTRIES as u64)?;
                     enforce_ceiling(budget.candidates(), GRAPH_EDGE_ENTRIES as u64)?;
-                    enforce_ceiling(budget.fanout(), GRAPH_EDGE_ENTRIES as u64)?;
+                    if budget.fanout() == 0 {
+                        return Err(invalid);
+                    }
+                    enforce_ceiling(budget.fanout(), GRAPH_FANOUT as u64)?;
                     graph_budget = Some(budget);
                 }
                 _ => return Err(invalid),
@@ -767,7 +1069,130 @@ impl<'a> RecallPipeline<'a> {
             include_edges,
             graph_budget,
             hydration,
+            returned_edges: inputs.limits.returned_edges,
         })
+    }
+}
+
+/// The claim lane of a plan: one declared cell, read by lookup within the claim row limit.
+struct ClaimReadPlan {
+    subject: EntityId,
+    qname: String,
+    namespace: String,
+    name: String,
+    budget: OperatorBudget,
+}
+
+impl ClaimReadPlan {
+    fn validate(lane: &ClaimLane, envelope: QueryBudget) -> RecallResult<Self> {
+        let invalid = QueryExecutionError::InvalidRecallPlan;
+        let PhysicalPlan::Access(access) = lane.leaf() else {
+            return Err(invalid);
+        };
+        let budget = lane.leaf().budget();
+        if access.strategy() != AccessStrategy::Claim || budget.rows() != CLAIM_ROWS as u64 {
+            return Err(invalid);
+        }
+        envelope.admit(&[budget])?;
+        let cell = lane.cell();
+        let (namespace, name) = cell
+            .predicate()
+            .split_once(':')
+            .ok_or(QueryExecutionError::InvalidRecallPlan)?;
+        Ok(Self {
+            subject: EntityId::from(*cell.subject()),
+            qname: cell.predicate().to_owned(),
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            budget,
+        })
+    }
+}
+
+/// Predicate ids are interned per generation file. A generation without the predicate, or without
+/// a predicate table, holds no claim in the cell.
+fn claim_predicate(
+    txn: &redb::ReadTransaction,
+    lane: &ClaimReadPlan,
+    scope: RowScope,
+) -> RecallResult<Option<PredicateId>> {
+    match predicate_lookup_by_qname(
+        txn,
+        DeclScope::space(&lane.namespace, scope.space_id_bytes),
+        &lane.name,
+    ) {
+        Ok(found) => Ok(found.map(|predicate| predicate.id)),
+        Err(PredicateOpError::Table(redb::TableError::TableDoesNotExist(_))) => Ok(None),
+        Err(PredicateOpError::Table(error)) => Err(ResidentSpaceRecordsError::from(error).into()),
+        Err(PredicateOpError::Storage(error)) => Err(ResidentSpaceRecordsError::from(error).into()),
+        Err(_) => Err(QueryExecutionError::InvalidRecallPlan),
+    }
+}
+
+/// Keeps a claim only while one of its evidence memories is active in the pinned generation and
+/// not forgotten by the reading transaction, and cites only those.
+fn retain_active_claims(
+    context: &ExecutionContext<'_>,
+    memories: &MemoryTable,
+    scope: RowScope,
+    overlay: Option<&RecallTxnOverlay>,
+    claims: Vec<CellClaim>,
+) -> RecallResult<Vec<CellClaim>> {
+    let kept = retain_live_cites(claims, |id| {
+        context.check()?;
+        if overlay.is_some_and(|overlay| overlay.is_tombstoned(id)) {
+            return Ok(false);
+        }
+        let row = memories
+            .get(id.to_be_bytes())
+            .map_err(ResidentSpaceRecordsError::from)?
+            .map(|row| row.value());
+        Ok(row.is_some_and(|row| {
+            row.is_active()
+                && row.namespace_id == scope.namespace_id
+                && row.space_id_bytes == scope.space_id_bytes
+        }))
+    })?;
+    context.check()?;
+    Ok(kept)
+}
+
+/// Keeps each claim with only the cites `is_live` accepts; a claim left with none is dropped.
+fn retain_live_cites(
+    claims: Vec<CellClaim>,
+    mut is_live: impl FnMut(MemoryId) -> RecallResult<bool>,
+) -> RecallResult<Vec<CellClaim>> {
+    let mut kept = Vec::with_capacity(claims.len());
+    for mut claim in claims {
+        let mut live = Vec::with_capacity(claim.cites.len());
+        for id in claim.cites.drain(..) {
+            if is_live(id)? {
+                live.push(id);
+            }
+        }
+        if !live.is_empty() {
+            claim.cites = live;
+            kept.push(claim);
+        }
+    }
+    Ok(kept)
+}
+
+/// The bounds one graph walk runs under: the lower of the plan's and the caller's edge-entry
+/// limit, and the plan's per-seed fanout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GraphWalkLimits {
+    edge_entries: usize,
+    fanout: usize,
+}
+
+impl GraphWalkLimits {
+    fn new(budget: OperatorBudget, limits: RecallLimits) -> Self {
+        let bound = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
+        Self {
+            edge_entries: limits.graph_edge_entries.min(bound(budget.rows())),
+            fanout: bound(budget.fanout()),
+        }
     }
 }
 
@@ -781,14 +1206,18 @@ fn enforce_ceiling(count: u64, ceiling: u64) -> Result<(), QueryBudgetError> {
 impl ResidentSpaceUse {
     fn expand_graph(
         &self,
-        context: &ExecutionContext<'_>,
-        txn: &redb::ReadTransaction,
-        table: &MemoryTable,
+        read: RecallRead<'_>,
         direct: &[FusedItem],
         accepts: &impl Fn(&MemoryMetadata) -> bool,
-        edge_limit: usize,
+        limits: GraphWalkLimits,
         overlay: Option<&RecallTxnOverlay>,
     ) -> RecallResult<(Vec<(MemoryId, usize)>, u64)> {
+        let RecallRead {
+            context,
+            snapshot,
+            table,
+        } = read;
+        let txn = snapshot.txn;
         let direct_ids: HashSet<_> = direct
             .iter()
             .filter_map(|item| match item.id {
@@ -817,32 +1246,29 @@ impl ResidentSpaceUse {
             let mut next = Vec::new();
             for seed in frontier {
                 let mut fanout = 0usize;
-                let mut visit_committed =
-                    |incoming: bool, kind: EdgeKind, peer: MemoryId| -> RecallResult<()> {
+                let mut visit =
+                    |from: MemoryId, kind: EdgeKind, to: MemoryId| -> RecallResult<()> {
                         entries += 1;
-                        if entries > edge_limit {
+                        if entries > limits.edge_entries {
                             return Err(ResidentSpaceRecordsError::SearchBudget {
                                 resource: "graph edge entry",
-                                limit: edge_limit as u64,
+                                limit: limits.edge_entries as u64,
                             }
                             .into());
                         }
                         fanout += 1;
-                        if fanout > GRAPH_FANOUT {
+                        if fanout > limits.fanout {
                             return Err(ResidentSpaceRecordsError::SearchBudget {
                                 resource: "graph fanout",
-                                limit: GRAPH_FANOUT as u64,
+                                limit: limits.fanout as u64,
                             }
                             .into());
                         }
                         context.check()?;
-                        let edge_from = if incoming { peer } else { seed };
-                        let edge_to = if incoming { seed } else { peer };
-                        if overlay
-                            .is_some_and(|overlay| overlay.unlink_matches(edge_from, kind, edge_to))
-                        {
+                        if overlay.is_some_and(|overlay| overlay.unlink_matches(from, kind, to)) {
                             return Ok(());
                         }
+                        let peer = if from == seed { to } else { from };
                         if overlay.is_some_and(|overlay| overlay.is_tombstoned(peer)) {
                             return Ok(());
                         }
@@ -861,60 +1287,31 @@ impl ResidentSpaceUse {
                         }
                         Ok(())
                     };
+                let pending = overlay.map_or(&[][..], |overlay| overlay.edges_at(seed));
+                let mut committed_seen = HashSet::new();
                 visit_memory_incident_edges(
                     txn,
                     seed,
                     |error| QueryExecutionError::from(ResidentSpaceRecordsError::from(error)),
                     || context.check().map_err(QueryExecutionError::from),
-                    |incoming, kind, peer, _| visit_committed(incoming, kind, peer),
+                    |incoming, kind, peer, _| {
+                        let (from, to) = if incoming { (peer, seed) } else { (seed, peer) };
+                        if !pending.is_empty() {
+                            committed_seen.insert((from, kind, to));
+                        }
+                        visit(from, kind, to)
+                    },
                 )?;
-                if let Some(overlay) = overlay {
-                    overlay.visit_pending_edges::<QueryExecutionError>(
-                        seed,
-                        |from, kind, to, _| {
-                            if !overlay_edges_seen.insert((from, kind, to)) {
-                                return Ok(());
-                            }
-                            entries += 1;
-                            if entries > edge_limit {
-                                return Err(ResidentSpaceRecordsError::SearchBudget {
-                                    resource: "graph edge entry",
-                                    limit: edge_limit as u64,
-                                }
-                                .into());
-                            }
-                            fanout += 1;
-                            if fanout > GRAPH_FANOUT {
-                                return Err(ResidentSpaceRecordsError::SearchBudget {
-                                    resource: "graph fanout",
-                                    limit: GRAPH_FANOUT as u64,
-                                }
-                                .into());
-                            }
-                            context.check()?;
-                            if overlay.unlink_matches(from, kind, to) {
-                                return Ok(());
-                            }
-                            let peer = if from == seed { to } else { from };
-                            if overlay.is_tombstoned(peer) {
-                                return Ok(());
-                            }
-                            let row = match overlay.pending(peer) {
-                                Some((row, _)) => row.clone(),
-                                None => self.read_edge_peer(table, peer)?,
-                            };
-                            if row.is_active()
-                                && !row.is_tombstoned()
-                                && accepts(&row)
-                                && !direct_ids.contains(&peer)
-                                && !reached.contains_key(&peer)
-                            {
-                                reached.insert(peer, depth);
-                                next.push(peer);
-                            }
-                            Ok(())
-                        },
-                    )?;
+                for edge in pending {
+                    let key = (edge.from, edge.kind, edge.to);
+                    if committed_seen.contains(&key)
+                        || (edge.kind.is_symmetric()
+                            && committed_seen.contains(&(edge.to, edge.kind, edge.from)))
+                        || !overlay_edges_seen.insert(key)
+                    {
+                        continue;
+                    }
+                    visit(edge.from, edge.kind, edge.to)?;
                 }
             }
             next.sort_unstable();
@@ -947,6 +1344,10 @@ impl ResidentSpaceUse {
             return Err(QueryExecutionError::InvalidRecallPlan);
         }
 
+        let claim_lane = plan
+            .claim()
+            .map(|lane| ClaimReadPlan::validate(lane, context.budget()))
+            .transpose()?;
         let started = capture_trace.then(Instant::now);
         let mut metrics = capture_trace.then(ExactRecallMetrics::default);
         let mut hits = Vec::new();
@@ -972,6 +1373,9 @@ impl ResidentSpaceUse {
                     let table = txn
                         .open_table(MEMORIES_TABLE)
                         .map_err(ResidentSpaceRecordsError::from)?;
+                    if let Some(overlay) = inputs.overlay.as_ref() {
+                        overlay.refuse_committed_ids(&context, self, &table)?;
+                    }
                     if let Some(lane) = &pipeline.semantic {
                         let rows = table.len().map_err(ResidentSpaceRecordsError::from)?;
                         if rows > lane.row_cap {
@@ -1063,7 +1467,12 @@ impl ResidentSpaceUse {
                         }
                     }
 
-                    let mut last_key = None;
+                    let read = RecallRead {
+                        context: &context,
+                        snapshot,
+                        table: &table,
+                    };
+                    let mut payload_keys = RecallKeys::new(&mut keys);
                     let mut semantic = Vec::new();
                     if let Some(lane) = &pipeline.semantic {
                         let start = metrics.is_some().then(Instant::now);
@@ -1081,25 +1490,18 @@ impl ResidentSpaceUse {
                             .into());
                         }
                         semantic = self.scan_recall_vectors(
-                            &context,
-                            snapshot,
-                            &table,
+                            read,
                             lane,
-                            inputs.threshold,
                             &accepts,
-                            &mut keys,
-                            &mut last_key,
+                            &mut payload_keys,
                             work.as_mut(),
                         )?;
                         if let Some(overlay) = inputs.overlay.as_ref() {
                             let overlay_start = metrics.is_some().then(Instant::now);
                             overlay.vector_candidates(
                                 &context,
-                                lane.vector.0,
-                                lane.vector.1,
-                                inputs.threshold,
+                                lane,
                                 &accepts,
-                                lane.budget.candidates(),
                                 &mut semantic,
                                 work.as_mut(),
                             )?;
@@ -1144,13 +1546,15 @@ impl ResidentSpaceUse {
                     if let Some(graph_budget) = pipeline.graph_budget {
                         let graph_start = metrics.is_some().then(Instant::now);
                         let (graph_items, edge_entries) = self.expand_graph(
-                            &context,
-                            txn,
-                            &table,
+                            read,
                             &ranks,
                             &accepts,
-                            graph_budget.fanout() as usize,
+                            GraphWalkLimits::new(graph_budget, inputs.limits),
                             inputs.overlay.as_ref(),
+                        )?;
+                        enforce_ceiling(
+                            (ranks.len() + graph_items.len()) as u64,
+                            pipeline.fusion.candidates(),
                         )?;
                         let last_direct_score = ranks.last().map_or(0.0, |item| item.fused_score);
                         // Graph-only raw scores are inverse hop distance; fused scores stay behind direct hits.
@@ -1256,14 +1660,11 @@ impl ResidentSpaceUse {
                         metrics.limit = Some(observation(0, rows, 0, 0, elapsed));
                     }
                     self.hydrate_recall(
-                        &context,
-                        snapshot,
-                        &table,
+                        read,
                         &pipeline,
                         inputs.overlay.as_ref(),
                         ranks,
-                        &mut keys,
-                        &mut last_key,
+                        &mut payload_keys,
                         metrics.as_mut(),
                     )
                 })?;
@@ -1275,26 +1676,114 @@ impl ResidentSpaceUse {
             }
         }
 
+        let claim = match &claim_lane {
+            Some(lane) => Some(self.read_claim_lane(
+                &context,
+                lane,
+                inputs.overlay.as_ref(),
+                metrics.as_mut(),
+            )?),
+            None => None,
+        };
+
         if let (Some(metrics), Some(start)) = (&mut metrics, started) {
             metrics.elapsed = start.elapsed();
         }
         context.check()?;
-        Ok(ExactRecallOutput { hits, metrics })
+        Ok(ExactRecallOutput {
+            hits,
+            claim,
+            metrics,
+        })
     }
 
-    fn scan_recall_vectors<K: SubjectDataKeys>(
+    fn read_claim_lane(
         &self,
         context: &ExecutionContext<'_>,
-        snapshot: &RecordsPhaseSnapshot<'_>,
-        table: &MemoryTable,
+        lane: &ClaimReadPlan,
+        overlay: Option<&RecallTxnOverlay>,
+        metrics: Option<&mut ExactRecallMetrics>,
+    ) -> RecallResult<ClaimOutcome> {
+        let started = Instant::now();
+        let scope = RowScope::new(self.records.namespace, self.identity().space());
+        let outcome = context.with_snapshot(|snapshot| {
+            let txn = snapshot.txn;
+            let Some(predicate) = claim_predicate(txn, lane, scope)? else {
+                return Ok(ClaimOutcome::empty(lane.subject, &lane.qname));
+            };
+            context.check()?;
+            let mut reading = read_cell(txn, scope, DeclaredCell::new(lane.subject, predicate))
+                .map_err(|error| ResidentSpaceRecordsError::SearchIndex(error.to_string()))?;
+            context.check()?;
+            if reading.truncated {
+                return Err(ResidentSpaceRecordsError::SearchBudget {
+                    resource: "claim row",
+                    limit: CLAIM_ROWS as u64,
+                }
+                .into());
+            }
+            let memories = txn
+                .open_table(MEMORIES_TABLE)
+                .map_err(ResidentSpaceRecordsError::from)?;
+            let held = reading.claims.len() + reading.contesting.len();
+            reading.claims =
+                retain_active_claims(context, &memories, scope, overlay, reading.claims)?;
+            reading.contesting =
+                retain_active_claims(context, &memories, scope, overlay, reading.contesting)?;
+            let dropped = held - reading.claims.len() - reading.contesting.len();
+            if reading.claims.is_empty() {
+                reading.cardinality = None;
+            }
+            Ok(ClaimOutcome {
+                qname: lane.qname.clone(),
+                predicate: Some(predicate),
+                reading,
+                dropped_forgotten: dropped as u64,
+            })
+        })?;
+        if let Some(metrics) = metrics {
+            let rows = outcome.reading.index_rows_visited as u64;
+            let measured = observation(
+                rows,
+                outcome.reading.claims.len() as u64,
+                0,
+                0,
+                started.elapsed(),
+            );
+            metrics.record(ObservedOperator::ClaimLookup, measured);
+            metrics.claim = Some(RecallLaneMetrics {
+                operator: measured,
+                limit: lane.budget,
+                candidates: Vec::new(),
+                work: LaneWork {
+                    rows_visited: rows,
+                    dead_rows: outcome.dropped_forgotten,
+                    ..LaneWork::default()
+                },
+            });
+        }
+        Ok(outcome)
+    }
+
+    fn scan_recall_vectors<K, F>(
+        &self,
+        read: RecallRead<'_>,
         lane: &SemanticLane<'_>,
-        threshold: f32,
         accepts: &impl Fn(&MemoryMetadata) -> bool,
-        keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-        last_key: &mut Option<(Option<SubjectId>, K)>,
+        keys: &mut RecallKeys<'_, K, F>,
         mut work: Option<&mut LaneWork>,
-    ) -> RecallResult<Vec<RankedItem>> {
+    ) -> RecallResult<Vec<RankedItem>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let RecallRead {
+            context,
+            snapshot,
+            table,
+        } = read;
         let (model, vector) = lane.vector;
+        let threshold = lane.threshold;
         let mut candidates = Vec::new();
         context.check()?;
         for (offset, entry) in table
@@ -1323,7 +1812,7 @@ impl ResidentSpaceUse {
                 continue;
             }
 
-            let row_keys = recall_key(context, row.subject(), keys, last_key)?;
+            let row_keys = keys.for_subject(context, row.subject())?;
             let candidate = brain_metadata::memory_frames::read_generation_memory_frame(
                 self.records.pin.generation(),
                 snapshot.txn,
@@ -1348,25 +1837,32 @@ impl ResidentSpaceUse {
         Ok(candidates)
     }
 
-    fn hydrate_recall<K: SubjectDataKeys>(
+    fn hydrate_recall<K, F>(
         &self,
-        context: &ExecutionContext<'_>,
-        snapshot: &RecordsPhaseSnapshot<'_>,
-        table: &MemoryTable,
+        read: RecallRead<'_>,
         pipeline: &RecallPipeline<'_>,
         overlay: Option<&RecallTxnOverlay>,
         ranks: Vec<FusedItem>,
-        keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-        last_key: &mut Option<(Option<SubjectId>, K)>,
+        keys: &mut RecallKeys<'_, K, F>,
         metrics: Option<&mut ExactRecallMetrics>,
-    ) -> RecallResult<Vec<ResidentMemoryHit>> {
+    ) -> RecallResult<Vec<ResidentMemoryHit>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let RecallRead {
+            context,
+            snapshot,
+            table,
+        } = read;
         let started = metrics.is_some().then(Instant::now);
         let budget = pipeline.hydration;
         let count = ranks.len() as u64;
         enforce_ceiling(count, budget.rows().min(budget.candidates()))?;
         let mut hits = Vec::with_capacity(ranks.len());
         let mut text_allowance = budget.bytes();
-        let mut edge_allowance = budget.fanout();
+        let edge_limit = budget.fanout().min(pipeline.returned_edges);
+        let mut edge_allowance = edge_limit;
         const EDGE_ENTRY_LIMIT: u64 = 16_384;
         let mut edge_entries_left = EDGE_ENTRY_LIMIT;
         let mut hydrated_bytes = 0_u64;
@@ -1393,7 +1889,7 @@ impl ResidentSpaceUse {
             let text = if let Some((_, text)) = pending {
                 text.to_owned()
             } else {
-                let row_keys = recall_key(context, row.subject(), keys, last_key)?;
+                let row_keys = keys.for_subject(context, row.subject())?;
                 self.read_text(snapshot.txn, &row, row_keys)?
                     .unwrap_or_default()
             };
@@ -1431,7 +1927,7 @@ impl ResidentSpaceUse {
                 edge_allowance = edge_allowance.checked_sub(edges.total).ok_or(
                     ResidentSpaceRecordsError::SearchBudget {
                         resource: "response edge",
-                        limit: budget.fanout(),
+                        limit: edge_limit,
                     },
                 )?;
                 for (offset, (_, peer, _)) in edges.rows.iter().enumerate() {
@@ -1441,51 +1937,24 @@ impl ResidentSpaceUse {
                     self.read_edge_peer(table, *peer)?;
                 }
                 if let Some(overlay) = overlay {
-                    let mut overlay_edge_keys = HashSet::new();
-                    overlay.visit_pending_edges::<QueryExecutionError>(
-                        id,
-                        |from, kind, peer, weight| {
-                            if from != id
-                                || !overlay_edge_keys.insert((from, kind, peer))
-                                || overlay.unlink_matches(from, kind, peer)
-                                || overlay.is_tombstoned(peer)
-                            {
-                                return Ok(());
-                            }
-                            if edges.rows.iter().any(|(existing_kind, existing_peer, _)| {
-                                *existing_kind == kind && *existing_peer == peer
-                            }) {
-                                return Ok(());
-                            }
-                            let peer_is_live = if let Some((row, _)) = overlay.pending(peer) {
-                                row.is_active() && !row.is_tombstoned()
-                            } else {
-                                let row = self.read_edge_peer(table, peer)?;
-                                row.is_active() && !row.is_tombstoned()
-                            };
-                            if !peer_is_live {
-                                return Ok(());
-                            }
+                    let added = overlay.apply_pending_edges(id, &mut edges.rows, |peer| {
+                        let peer_is_live = if let Some((row, _)) = overlay.pending(peer) {
+                            row.is_active() && !row.is_tombstoned()
+                        } else {
+                            let row = self.read_edge_peer(table, peer)?;
+                            row.is_active() && !row.is_tombstoned()
+                        };
+                        if peer_is_live {
                             edge_allowance = edge_allowance.checked_sub(1).ok_or(
                                 ResidentSpaceRecordsError::SearchBudget {
                                     resource: "response edge",
-                                    limit: budget.fanout(),
+                                    limit: edge_limit,
                                 },
                             )?;
-                            edges.total += 1;
-                            edges.rows.push((
-                                kind,
-                                peer,
-                                brain_metadata::tables::edge::EdgeData::new(
-                                    weight,
-                                    brain_metadata::tables::edge::origin::EXPLICIT,
-                                    brain_metadata::tables::edge::derived_by::CLIENT,
-                                    0,
-                                ),
-                            ));
-                            Ok(())
-                        },
-                    )?;
+                        }
+                        Ok(peer_is_live)
+                    })?;
+                    edges.total += added;
                 }
                 context.check()?;
                 Some(edges)
@@ -1499,7 +1968,7 @@ impl ResidentSpaceUse {
                 hits.len() as u64,
                 count,
                 hydrated_bytes,
-                budget.fanout() - edge_allowance,
+                edge_limit - edge_allowance,
                 start.elapsed(),
             );
             metrics.record(ObservedOperator::Hydrate, measured);
@@ -1530,27 +1999,6 @@ fn admit_fusion(
     }
     context.check()?;
     Ok(())
-}
-
-fn recall_key<'a, K: SubjectDataKeys>(
-    context: &ExecutionContext<'_>,
-    subject: Option<SubjectId>,
-    keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-    last: &'a mut Option<(Option<SubjectId>, K)>,
-) -> RecallResult<&'a K> {
-    context.check()?;
-    if last
-        .as_ref()
-        .is_none_or(|(previous, _)| *previous != subject)
-    {
-        let key = keys(subject).map_err(ResidentSpaceRecordsError::from)?;
-        context.check()?;
-        *last = Some((subject, key));
-    }
-    Ok(&last
-        .as_ref()
-        .expect("payload key acquired for the current subject")
-        .1)
 }
 
 pub fn ranked(id: MemoryId, score: f32) -> RankedItem {
@@ -1709,14 +2157,340 @@ mod tests {
             .unwrap();
         inputs.overlay_tombstone(target).unwrap();
         let overlay = inputs.overlay.expect("overlay attached");
-        assert!(overlay
-            .links
-            .contains(&(source, brain_core::EdgeKind::References, target, 1.0)));
+        assert!(overlay.edges_at(source).is_empty());
+        assert!(overlay.edges_at(target).is_empty());
+        assert_eq!(overlay.entries, 4);
+        assert!(overlay.encodes[&source].terms.contains("cue"));
         assert!(overlay
             .unlinks
             .contains(&(source, brain_core::EdgeKind::References, target)));
         assert!(overlay.tombstones.contains(&target));
         assert!(overlay.encodes.contains_key(&source));
+    }
+
+    fn id(raw: u128) -> MemoryId {
+        MemoryId::from_raw(raw)
+    }
+
+    fn committed_row(
+        kind: EdgeKind,
+        peer: MemoryId,
+        weight: f32,
+    ) -> (EdgeKind, MemoryId, EdgeData) {
+        (
+            kind,
+            peer,
+            EdgeData::new(weight, edge_origin::EXPLICIT, edge_derived_by::CLIENT, 7),
+        )
+    }
+
+    #[test]
+    fn pending_symmetric_link_is_listed_from_both_endpoints() {
+        for (kind, weight) in [(EdgeKind::SimilarTo, 0.6), (EdgeKind::Contradicts, -0.4)] {
+            let mut inputs = recall_inputs();
+            inputs.overlay_link(id(1), kind, id(2), weight).unwrap();
+            assert_eq!(inputs.pending_edges_from(id(1)), [(kind, id(2), weight)]);
+            assert_eq!(inputs.pending_edges_from(id(2)), [(kind, id(1), weight)]);
+            let overlay = inputs.overlay.as_ref().unwrap();
+            let mut rows = Vec::new();
+            let added = overlay
+                .apply_pending_edges(id(2), &mut rows, |_| Ok(true))
+                .unwrap();
+            assert_eq!(added, 1);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].0, rows[0].1, rows[0].2.weight),
+                (kind, id(1), weight)
+            );
+        }
+    }
+
+    #[test]
+    fn pending_asymmetric_link_is_not_listed_from_target() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::Caused, id(2), 0.5)
+            .unwrap();
+        assert_eq!(
+            inputs.pending_edges_from(id(1)),
+            [(EdgeKind::Caused, id(2), 0.5)]
+        );
+        assert!(inputs.pending_edges_from(id(2)).is_empty());
+    }
+
+    #[test]
+    fn pending_symmetric_self_edge_is_listed_once() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::SimilarTo, id(1), 0.3)
+            .unwrap();
+        assert_eq!(
+            inputs.pending_edges_from(id(1)),
+            [(EdgeKind::SimilarTo, id(1), 0.3)]
+        );
+    }
+
+    #[test]
+    fn reversed_symmetric_unlink_removes_pending_link_from_both_ends() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::SimilarTo, id(2), 0.6)
+            .unwrap();
+        inputs
+            .overlay_unlink(id(2), EdgeKind::SimilarTo, id(1))
+            .unwrap();
+        assert!(inputs.pending_edges_from(id(1)).is_empty());
+        assert!(inputs.pending_edges_from(id(2)).is_empty());
+        let overlay = inputs.overlay.as_ref().unwrap();
+        assert!(overlay.unlink_matches(id(1), EdgeKind::SimilarTo, id(2)));
+        assert!(overlay.unlink_matches(id(2), EdgeKind::SimilarTo, id(1)));
+    }
+
+    #[test]
+    fn pending_link_replaces_committed_weight() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.9)
+            .unwrap();
+        let overlay = inputs.overlay.as_ref().unwrap();
+        let mut rows = vec![committed_row(EdgeKind::References, id(2), 0.2)];
+        let added = overlay
+            .apply_pending_edges(id(1), &mut rows, |_| {
+                panic!("a replaced committed edge is not admitted again")
+            })
+            .unwrap();
+        assert_eq!(added, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, linked_edge_data(0.9));
+    }
+
+    #[test]
+    fn repeated_pending_link_keeps_last_weight() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.3)
+            .unwrap();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.8)
+            .unwrap();
+        assert_eq!(
+            inputs.pending_edges_from(id(1)),
+            [(EdgeKind::References, id(2), 0.8)]
+        );
+        let overlay = inputs.overlay.as_ref().unwrap();
+        let mut admitted = 0;
+        let mut rows = Vec::new();
+        let added = overlay
+            .apply_pending_edges(id(1), &mut rows, |_| {
+                admitted += 1;
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!((added, admitted, rows.len()), (1, 1, 1));
+        assert_eq!(rows[0].2.weight, 0.8);
+    }
+
+    #[test]
+    fn pending_edges_skip_forgotten_and_refused_peers() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.3)
+            .unwrap();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(3), 0.4)
+            .unwrap();
+        inputs.overlay_tombstone(id(2)).unwrap();
+        let overlay = inputs.overlay.as_ref().unwrap();
+        let mut rows = Vec::new();
+        let added = overlay
+            .apply_pending_edges(id(1), &mut rows, |peer| {
+                assert_eq!(peer, id(3));
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(added, 0);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn unlink_then_link_keeps_edge() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_unlink(id(1), EdgeKind::References, id(2))
+            .unwrap();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.7)
+            .unwrap();
+        assert_eq!(
+            inputs.pending_edges_from(id(1)),
+            [(EdgeKind::References, id(2), 0.7)]
+        );
+        let overlay = inputs.overlay.as_ref().unwrap();
+        assert!(!overlay.unlink_matches(id(1), EdgeKind::References, id(2)));
+
+        let mut symmetric = recall_inputs();
+        symmetric
+            .overlay_unlink(id(2), EdgeKind::SimilarTo, id(1))
+            .unwrap();
+        symmetric
+            .overlay_link(id(1), EdgeKind::SimilarTo, id(2), 0.5)
+            .unwrap();
+        let overlay = symmetric.overlay.as_ref().unwrap();
+        assert!(!overlay.unlink_matches(id(2), EdgeKind::SimilarTo, id(1)));
+        assert_eq!(
+            symmetric.pending_edges_from(id(2)),
+            [(EdgeKind::SimilarTo, id(1), 0.5)]
+        );
+    }
+
+    #[test]
+    fn link_then_unlink_drops_edge() {
+        let mut inputs = recall_inputs();
+        inputs
+            .overlay_link(id(1), EdgeKind::References, id(2), 0.7)
+            .unwrap();
+        inputs
+            .overlay_unlink(id(1), EdgeKind::References, id(2))
+            .unwrap();
+        assert!(inputs.pending_edges_from(id(1)).is_empty());
+        let overlay = inputs.overlay.as_ref().unwrap();
+        assert!(overlay.unlink_matches(id(1), EdgeKind::References, id(2)));
+
+        let mut reversed = recall_inputs();
+        reversed
+            .overlay_link(id(1), EdgeKind::Caused, id(2), 0.7)
+            .unwrap();
+        reversed
+            .overlay_unlink(id(2), EdgeKind::Caused, id(1))
+            .unwrap();
+        assert_eq!(
+            reversed.pending_edges_from(id(1)),
+            [(EdgeKind::Caused, id(2), 0.7)]
+        );
+    }
+
+    fn cell_claim(cites: Vec<MemoryId>) -> CellClaim {
+        let subject = EntityId::from_bytes([0x7A; 16]);
+        let entry = brain_core::EvidenceEntry::from_parts(
+            cites[0],
+            brain_core::SourceGroup::from_group_id(1),
+            0.9,
+            1,
+            brain_core::ExtractorId::from(0),
+        );
+        let statement = brain_core::Statement::new_root(
+            brain_core::StatementId::new(),
+            brain_core::StatementKind::Attribute,
+            brain_core::SubjectRef::Entity(subject),
+            PredicateId::from(42),
+            brain_core::StatementObject::Value(brain_core::StatementValue::Text("v".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+            0.95,
+            brain_core::EvidenceRef::inline_from_slice(&[entry]),
+            brain_core::ExtractorId::from(0),
+            1,
+            1,
+        );
+        CellClaim { statement, cites }
+    }
+
+    #[test]
+    fn claim_whose_cites_the_transaction_forgot_is_dropped() {
+        let mut inputs = recall_inputs();
+        inputs.overlay_tombstone(id(1)).unwrap();
+        let overlay = inputs.overlay.as_ref().unwrap();
+        let sole = cell_claim(vec![id(1)]);
+        let shared = cell_claim(vec![id(1), id(2)]);
+        let held = 2;
+        let kept = retain_live_cites(vec![sole, shared.clone()], |cite| {
+            Ok(!overlay.is_tombstoned(cite))
+        })
+        .unwrap();
+        assert_eq!(held - kept.len(), 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].statement, shared.statement);
+        assert_eq!(kept[0].cites, [id(2)]);
+    }
+
+    #[test]
+    fn graph_walk_takes_the_lower_edge_limit_and_the_plan_fanout() {
+        let budget = OperatorBudget::new(2, 2, 0, 1);
+        let plan_lower = RecallLimits {
+            graph_edge_entries: 5,
+            ..RecallLimits::default()
+        };
+        let caller_lower = RecallLimits {
+            graph_edge_entries: 1,
+            ..RecallLimits::default()
+        };
+        assert_eq!(
+            GraphWalkLimits::new(budget, plan_lower),
+            GraphWalkLimits {
+                edge_entries: 2,
+                fanout: 1
+            }
+        );
+        assert_eq!(
+            GraphWalkLimits::new(budget, caller_lower),
+            GraphWalkLimits {
+                edge_entries: 1,
+                fanout: 1
+            }
+        );
+        assert_eq!(
+            GraphWalkLimits::new(budget, recall_inputs().with_graph_edge_entries(9).limits),
+            GraphWalkLimits::new(budget, recall_inputs().limits),
+        );
+    }
+
+    #[test]
+    fn validate_refuses_graph_fanout_over_ceiling() {
+        let (bound, scope) = physical_scope();
+        let budget = OperatorBudget::new(200, 200, 200, 200);
+        let graph = |fanout: u64| {
+            PhysicalPlan::leaf(
+                &bound,
+                scope,
+                AccessStrategy::Graph,
+                OperatorBudget::new(100, 100, 0, fanout),
+                crate::query::Estimate::Unknown,
+            )
+            .expect("valid leaf")
+        };
+        let plan = |fanout| {
+            production_shape(
+                PhysicalPlan::fuse(
+                    vec![
+                        plan_leaf(&bound, scope, AccessStrategy::GenerationPostings),
+                        graph(fanout),
+                    ],
+                    NonZeroU32::MIN,
+                    budget,
+                    crate::query::Estimate::Unknown,
+                )
+                .expect("two lane fuse"),
+            )
+        };
+        let envelope = || QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000));
+        let accepted =
+            RecallPipeline::validate(&plan(GRAPH_FANOUT as u64), &recall_inputs(), envelope())
+                .expect("fanout at the ceiling validates");
+        assert_eq!(
+            accepted.graph_budget.map(|budget| budget.fanout()),
+            Some(GRAPH_FANOUT as u64)
+        );
+        assert!(RecallPipeline::validate(
+            &plan(GRAPH_FANOUT as u64 + 1),
+            &recall_inputs(),
+            envelope()
+        )
+        .is_err());
+        assert!(matches!(
+            RecallPipeline::validate(&plan(0), &recall_inputs(), envelope()),
+            Err(QueryExecutionError::InvalidRecallPlan)
+        ));
     }
 
     #[test]
