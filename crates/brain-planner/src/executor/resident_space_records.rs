@@ -4,7 +4,7 @@
 #[path = "resident_exact_recall.rs"]
 mod exact_recall;
 pub use exact_recall::{
-    ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, RecallLaneMetrics,
+    ClaimOutcome, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, RecallLaneMetrics,
 };
 
 #[path = "resident_space_postings.rs"]
