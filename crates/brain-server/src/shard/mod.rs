@@ -3744,12 +3744,17 @@ impl RecoverySinks for ShardRecoverySinks {
 
     fn apply_space_claim(
         &self,
-        _lsn: brain_storage::wal::record::Lsn,
-        _record: &brain_storage::wal::payload::SpaceClaimPayload,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceClaimPayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
-        Err(brain_storage::recovery::MetadataSinkError::ScopeMismatch(
-            "exact space claim replay is not implemented yet".into(),
-        ))
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_claim(&self.stores, lsn, record)
     }
 
     fn namespace_sink(

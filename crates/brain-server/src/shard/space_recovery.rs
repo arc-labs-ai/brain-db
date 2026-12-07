@@ -7,10 +7,11 @@ use std::sync::Arc;
 use brain_core::{NamespaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    read_space_encode_receipt, select_active_space, tables::memory::MEMORIES_TABLE,
-    GenerationRootKeys, MetadataDb, PlacementState, PublishedSpaceRecords, SpaceEncodeReceipt,
-    SpacePlacement, SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError,
-    SpaceRepairTarget, SubjectDataKeys,
+    commit_space_claim, read_space_claim_receipt, read_space_encode_receipt, select_active_space,
+    tables::{memory::MEMORIES_TABLE, statement::STATEMENTS_TABLE},
+    GenerationRootKeys, MetadataDb, PlacementState, PublishedSpaceRecords, SpaceClaim,
+    SpaceClaimCorruption, SpaceClaimError, SpaceEncodeReceipt, SpacePlacement, SpaceRepairIntent,
+    SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SubjectDataKeys,
 };
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::ResidentSpaceRecords;
@@ -19,7 +20,10 @@ use brain_storage::recovery::{
     recover, MetadataSink, MetadataSinkError, RecoveryError, RecoveryReport,
 };
 use brain_storage::wal::{
-    payload::{SpaceEncodePayload, SpaceTransactionOperationPayload, SpaceTransactionPayload},
+    payload::{
+        SpaceClaimPayload, SpaceEncodePayload, SpaceTransactionOperationPayload,
+        SpaceTransactionPayload,
+    },
     record::Lsn,
     WalReader,
 };
@@ -198,6 +202,34 @@ impl SpaceRecovery {
             .apply_transaction(lsn, transaction)
     }
 
+    /// Replays one standalone claim into the generation that owns it. The
+    /// claim's namespace is the namespace of its evidence memories.
+    pub fn apply_claim(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceClaimPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let identity = record.identity();
+        let namespace = record
+            .claim()
+            .evidence()
+            .first()
+            .map(|memory| memory.namespace())
+            .ok_or_else(|| {
+                scope(format!(
+                    "space claim record at lsn {} has no evidence",
+                    lsn.raw()
+                ))
+            })?;
+        self.ensure_owner(stores, identity, namespace, lsn)?;
+        let mut current = self.current.borrow_mut();
+        current
+            .as_mut()
+            .expect("ensure_owner installs the exact generation")
+            .apply_claim(lsn, record)
+    }
+
     fn ensure_owner(
         &self,
         stores: &NamespaceStores,
@@ -322,6 +354,79 @@ impl ReplayGeneration {
             &keys,
         )?;
         Ok(())
+    }
+
+    fn apply_claim(
+        &mut self,
+        lsn: Lsn,
+        record: &SpaceClaimPayload,
+    ) -> Result<(), MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+        }
+        let claim = SpaceClaim::from_wal(self.pin.identity(), self.namespace, record)
+            .map_err(|error| self.claim_refusal(lsn, error))?;
+        if self.verify_through.is_some() {
+            return self.verify_claim(lsn, record);
+        }
+        let txn = self.db.write_txn().map_err(unavailable)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        commit_space_claim(txn, &claim, lsn).map_err(|error| self.claim_refusal(lsn, error))?;
+        Ok(())
+    }
+
+    fn verify_claim(&self, lsn: Lsn, record: &SpaceClaimPayload) -> Result<(), MetadataSinkError> {
+        let txn = self.db.read_txn().map_err(unavailable)?;
+        let receipt = read_space_claim_receipt(
+            &txn,
+            self.pin.identity(),
+            self.namespace,
+            record.request_id(),
+        )
+        .map_err(|error| self.claim_refusal(lsn, error))?;
+        let statements = txn.open_table(STATEMENTS_TABLE).map_err(unavailable)?;
+        let row_present = statements
+            .get(&record.claim().statement_id().to_bytes())
+            .map_err(unavailable)?
+            .is_some();
+        let matches = receipt.is_some_and(|receipt| {
+            receipt.request_digest() == record.request_hash()
+                && receipt.statement_id() == record.claim().statement_id()
+                && receipt.lsn() == lsn
+        });
+        if !matches || !row_present {
+            return Err(scope(format!(
+                "pending repair requires exact committed claim evidence in generation {} at lsn {}",
+                self.pin.identity().generation(),
+                lsn.raw()
+            )));
+        }
+        Ok(())
+    }
+
+    fn claim_refusal(&self, lsn: Lsn, error: SpaceClaimError) -> MetadataSinkError {
+        let generation = self.pin.identity().generation();
+        let detail = format!(
+            "space claim at lsn {} refused by generation {generation}: {error}",
+            lsn.raw()
+        );
+        match error {
+            SpaceClaimError::Table(_)
+            | SpaceClaimError::Storage(_)
+            | SpaceClaimError::Commit(_) => MetadataSinkError::Transient(detail),
+            SpaceClaimError::Corruption(
+                SpaceClaimCorruption::ConflictingRepeat
+                | SpaceClaimCorruption::StatementIdTaken
+                | SpaceClaimCorruption::ReceiptEncoding
+                | SpaceClaimCorruption::WrongOwner
+                | SpaceClaimCorruption::RequestKeyMismatch,
+            )
+            | SpaceClaimError::EvidenceNotFound(_) => MetadataSinkError::Corruption(detail),
+            _ => MetadataSinkError::ScopeMismatch(detail),
+        }
     }
 
     fn apply_transaction(
