@@ -1,215 +1,210 @@
-//! Writer-level metric family for the unified `submit(Write)` path.
-//!
-//! Counts every phase submitted, every idempotency-cache outcome, every
-//! WAL-skip, and every apply error — keyed by [`crate::write::Phase::tag`]
-//! so the existing tag strings become metric labels without a second
-//! enum. Latency is recorded once per phase using the same bucket set
-//! the worker cycle-duration histograms use.
-//!
-//! Hot path is lock-free `fetch_add` against per-tag `AtomicU64`
-//! counters. Tag-keyed maps are guarded by a single `Mutex` that's only
-//! locked when the tag is seen for the first time; subsequent observations
-//! resolve through a snapshot read and then index the existing atomic.
+//! Shard-local submission, idempotency, WAL skip, apply error and write-stage metrics.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use brain_telemetry::{
+    label_enum, Counter, CounterVec, HistogramSnapshot, HistogramVec, Labels, ENABLED,
+};
 
-use super::histograms::{WorkerHistogram, WorkerHistogramSnapshot, DEFAULT_CYCLE_BUCKETS_SECONDS};
+use super::histograms::DEFAULT_CYCLE_BUCKETS_SECONDS;
 use super::write_stage::{WriteStageMetrics, WriteStageMetricsSnapshot};
 
-/// Outcome label for `brain_writer_submit_total`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubmitOutcome {
-    Ok,
-    Err,
-    Conflict,
-}
-
-impl SubmitOutcome {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Err => "err",
-            Self::Conflict => "conflict",
-        }
+label_enum! {
+    pub enum SubmitOutcome {
+        Ok => "ok",
+        Err => "err",
+        Conflict => "conflict",
     }
 }
 
-/// Outcome label for `brain_writer_idempotency_total`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IdempotencyOutcome {
-    Hit,
-    Miss,
-    Conflict,
-}
-
-impl IdempotencyOutcome {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Hit => "hit",
-            Self::Miss => "miss",
-            Self::Conflict => "conflict",
-        }
+label_enum! {
+    pub enum IdempotencyOutcome {
+        Hit => "hit",
+        Miss => "miss",
+        Conflict => "conflict",
     }
 }
 
-/// Per-phase counters keyed by phase tag.
-///
-/// Each entry holds three submit counters (ok / err / conflict), one
-/// wal-skip counter, and one latency histogram. Apply-error counters
-/// live alongside but are keyed by `(phase_tag, error_tag)` so the
-/// label cardinality is bounded by `|Phase| * |ApplyError|`.
-#[derive(Debug)]
+// Keep these labels sorted for lookup by the recording API's tag parameters.
+// Tags: write/phase.rs:760.
+label_enum! {
+    enum PhaseLabel {
+        ApproveMerge => "approve_merge",
+        Link => "link",
+        MergeEntities => "merge_entities",
+        RejectMerge => "reject_merge",
+        RenameEntity => "rename_entity",
+        ResolveConflict => "resolve_conflict",
+        RestoreMemory => "restore_memory",
+        RetierStatement => "retier_statement",
+        SessionCreate => "session_create",
+        SessionDelete => "session_delete",
+        SpaceCreate => "space_create",
+        SpaceDelete => "space_delete",
+        Supersede => "supersede",
+        Tombstone => "tombstone",
+        Unlink => "unlink",
+        UnmergeEntities => "unmerge_entities",
+        UpdateEntity => "update_entity",
+        UpdateKind => "update_kind",
+        UpdateSession => "update_session",
+        UpsertEntity => "upsert_entity",
+        UpsertMemory => "upsert_memory",
+        UpsertRelation => "upsert_relation",
+        UpsertSchema => "upsert_schema",
+        UpsertStatement => "upsert_statement",
+        VoidStatement => "void_statement",
+    }
+}
+
+// Tags: apply/mod.rs:117.
+label_enum! {
+    enum ApplyErrorLabel {
+        Conflict => "conflict",
+        InvalidRequest => "invalid_request",
+        Invariant => "invariant",
+        Metadata => "metadata",
+        NotFound => "not_found",
+        PhaseMisShape => "phase_mis_shape",
+        Refused => "refused",
+        SchemaAdmission => "schema_admission",
+        Storage => "storage",
+    }
+}
+
+#[derive(Default)]
 struct PerPhase {
-    submit_ok: AtomicU64,
-    submit_err: AtomicU64,
-    submit_conflict: AtomicU64,
-    wal_skip: AtomicU64,
-    submit_duration_seconds: WorkerHistogram,
+    submits: CounterVec<SubmitOutcome>,
+    wal_skip: Counter,
+    apply_errors: CounterVec<ApplyErrorLabel>,
 }
 
-impl PerPhase {
-    fn new() -> Self {
-        Self {
-            submit_ok: AtomicU64::new(0),
-            submit_err: AtomicU64::new(0),
-            submit_conflict: AtomicU64::new(0),
-            wal_skip: AtomicU64::new(0),
-            submit_duration_seconds: WorkerHistogram::new(DEFAULT_CYCLE_BUCKETS_SECONDS),
-        }
-    }
-}
-
-/// Writer-level metric family. One instance per shard; shared between
-/// the writer's submit path and `/metrics` exposition via `Arc`.
-#[derive(Debug)]
+/// Writer metrics shared by the shard's submit path and its scraper.
 pub struct WriterMetrics {
-    /// Per-phase counters and histogram. Mutex guards the map shape;
-    /// the atomics inside each `PerPhase` are read/written lock-free.
-    by_phase: Mutex<HashMap<&'static str, PerPhase>>,
-    /// `(phase_tag, error_tag) → count`.
-    apply_errors: Mutex<HashMap<(&'static str, &'static str), AtomicU64>>,
-    /// Idempotency outcomes — bounded label set (3 values), so a flat
-    /// triple of atomics avoids the map cost.
-    idempotency_hit: AtomicU64,
-    idempotency_miss: AtomicU64,
-    idempotency_conflict: AtomicU64,
-    /// Per-stage latency for the synchronous ack path. Lives here so
-    /// the write path threads one `Arc` and one snapshot carries the
-    /// whole write-side picture; the stage axis is independent of the
-    /// phase axis above, hence its own type.
+    by_phase: [PerPhase; PhaseLabel::ALL.len()],
+    submit_duration_seconds: HistogramVec<PhaseLabel>,
+    idempotency: CounterVec<IdempotencyOutcome>,
     stages: WriteStageMetrics,
 }
 
+impl std::fmt::Debug for WriterMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterMetrics").finish_non_exhaustive()
+    }
+}
+
 impl WriterMetrics {
-    /// Construct a zeroed instance.
+    /// Allocates counters and histograms for the fixed sets of labels when enabled.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            by_phase: Mutex::new(HashMap::new()),
-            apply_errors: Mutex::new(HashMap::new()),
-            idempotency_hit: AtomicU64::new(0),
-            idempotency_miss: AtomicU64::new(0),
-            idempotency_conflict: AtomicU64::new(0),
+            by_phase: std::array::from_fn(|_| PerPhase::default()),
+            submit_duration_seconds: HistogramVec::new(&DEFAULT_CYCLE_BUCKETS_SECONDS),
+            idempotency: CounterVec::new(),
             stages: WriteStageMetrics::new(),
         }
     }
 
-    /// Per-stage latency family for the ack path. The write path
-    /// records each stage through this handle.
+    /// Borrows the write-stage metrics without allocating.
     #[must_use]
     pub fn stages(&self) -> &WriteStageMetrics {
         &self.stages
     }
 
-    /// Record one phase's submit outcome + observed duration. Called
-    /// once per phase in the parent [`crate::write::Write`].
+    #[inline]
+    fn phase(tag: &str) -> Option<PhaseLabel> {
+        PhaseLabel::NAMES
+            .binary_search(&tag)
+            .ok()
+            .map(|index| PhaseLabel::ALL[index])
+    }
+
+    /// Records one submit and its duration for a recognized phase tag without allocating.
+    #[inline]
     pub fn record_submit(
         &self,
         phase_tag: &'static str,
         outcome: SubmitOutcome,
         duration: Duration,
     ) {
-        let secs = duration.as_secs_f64();
-        let mut map = self.by_phase.lock();
-        let entry = map.entry(phase_tag).or_insert_with(PerPhase::new);
-        match outcome {
-            SubmitOutcome::Ok => entry.submit_ok.fetch_add(1, Ordering::Relaxed),
-            SubmitOutcome::Err => entry.submit_err.fetch_add(1, Ordering::Relaxed),
-            SubmitOutcome::Conflict => entry.submit_conflict.fetch_add(1, Ordering::Relaxed),
-        };
-        entry.submit_duration_seconds.observe(secs);
+        if ENABLED {
+            if let Some(phase) = Self::phase(phase_tag) {
+                self.by_phase[phase.index()].submits.inc(outcome);
+                self.submit_duration_seconds
+                    .observe_duration(phase, duration);
+            }
+        }
     }
 
-    /// Record one idempotency-cache lookup outcome.
+    /// Records one idempotency-cache outcome without allocating.
+    #[inline]
     pub fn record_idempotency(&self, outcome: IdempotencyOutcome) {
-        let target = match outcome {
-            IdempotencyOutcome::Hit => &self.idempotency_hit,
-            IdempotencyOutcome::Miss => &self.idempotency_miss,
-            IdempotencyOutcome::Conflict => &self.idempotency_conflict,
-        };
-        target.fetch_add(1, Ordering::Relaxed);
+        self.idempotency.inc(outcome);
     }
 
-    /// Record one phase that was elided from the WAL append (typically
-    /// because [`crate::writer::wal_map::phase_to_wal_payload`] returned
-    /// `None` inside a multi-phase write).
+    /// Counts one WAL skip for a recognized phase tag without allocating.
+    #[inline]
     pub fn record_wal_skip(&self, phase_tag: &'static str) {
-        let mut map = self.by_phase.lock();
-        let entry = map.entry(phase_tag).or_insert_with(PerPhase::new);
-        entry.wal_skip.fetch_add(1, Ordering::Relaxed);
+        if ENABLED {
+            if let Some(phase) = Self::phase(phase_tag) {
+                self.by_phase[phase.index()].wal_skip.inc();
+            }
+        }
     }
 
-    /// Record one apply error keyed by `(phase_tag, error_tag)` —
-    /// where `error_tag` is [`crate::apply::ApplyError::tag`].
+    /// Counts one apply error for recognized phase and error tags without allocating.
+    #[inline]
     pub fn record_apply_error(&self, phase_tag: &'static str, error_tag: &'static str) {
-        let mut map = self.apply_errors.lock();
-        map.entry((phase_tag, error_tag))
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::Relaxed);
+        if ENABLED {
+            if let (Some(phase), Ok(error)) = (
+                Self::phase(phase_tag),
+                ApplyErrorLabel::NAMES.binary_search(&error_tag),
+            ) {
+                self.by_phase[phase.index()]
+                    .apply_errors
+                    .inc(ApplyErrorLabel::ALL[error]);
+            }
+        }
     }
 
-    /// Read-only snapshot for `/metrics`.
+    /// Allocates a read-only snapshot, listing observed phase and error rows in label order.
     #[must_use]
     pub fn snapshot(&self) -> WriterMetricsSnapshot {
-        let by_phase = {
-            let map = self.by_phase.lock();
-            let mut out = Vec::with_capacity(map.len());
-            for (tag, entry) in map.iter() {
-                out.push(PerPhaseSnapshot {
-                    phase: tag,
-                    submit_ok: entry.submit_ok.load(Ordering::Relaxed),
-                    submit_err: entry.submit_err.load(Ordering::Relaxed),
-                    submit_conflict: entry.submit_conflict.load(Ordering::Relaxed),
-                    wal_skip: entry.wal_skip.load(Ordering::Relaxed),
-                    submit_duration_seconds: entry.submit_duration_seconds.snapshot(),
+        let mut by_phase = Vec::new();
+        let mut apply_errors = Vec::new();
+        for ((phase, submit_duration_seconds), entry) in
+            self.submit_duration_seconds.iter().zip(&self.by_phase)
+        {
+            let submit_ok = entry.submits.get(SubmitOutcome::Ok);
+            let submit_err = entry.submits.get(SubmitOutcome::Err);
+            let submit_conflict = entry.submits.get(SubmitOutcome::Conflict);
+            let wal_skip = entry.wal_skip.get();
+            if submit_ok | submit_err | submit_conflict | wal_skip | submit_duration_seconds.count
+                != 0
+            {
+                by_phase.push(PerPhaseSnapshot {
+                    phase,
+                    submit_ok,
+                    submit_err,
+                    submit_conflict,
+                    wal_skip,
+                    submit_duration_seconds,
                 });
             }
-            out.sort_by_key(|p| p.phase);
-            out
-        };
-        let apply_errors = {
-            let map = self.apply_errors.lock();
-            let mut out = Vec::with_capacity(map.len());
-            for ((phase, error), c) in map.iter() {
-                out.push(ApplyErrorSnapshot {
+            apply_errors.extend(entry.apply_errors.iter().filter_map(|(error, count)| {
+                (count != 0).then_some(ApplyErrorSnapshot {
                     phase,
                     error,
-                    count: c.load(Ordering::Relaxed),
-                });
-            }
-            out.sort_by_key(|e| (e.phase, e.error));
-            out
-        };
+                    count,
+                })
+            }));
+        }
         WriterMetricsSnapshot {
             by_phase,
             apply_errors,
-            idempotency_hit: self.idempotency_hit.load(Ordering::Relaxed),
-            idempotency_miss: self.idempotency_miss.load(Ordering::Relaxed),
-            idempotency_conflict: self.idempotency_conflict.load(Ordering::Relaxed),
+            idempotency_hit: self.idempotency.get(IdempotencyOutcome::Hit),
+            idempotency_miss: self.idempotency.get(IdempotencyOutcome::Miss),
+            idempotency_conflict: self.idempotency.get(IdempotencyOutcome::Conflict),
             stages: self.stages.snapshot(),
         }
     }
@@ -250,7 +245,7 @@ pub struct PerPhaseSnapshot {
     pub submit_err: u64,
     pub submit_conflict: u64,
     pub wal_skip: u64,
-    pub submit_duration_seconds: WorkerHistogramSnapshot,
+    pub submit_duration_seconds: HistogramSnapshot,
 }
 
 #[derive(Clone, Debug)]
@@ -260,25 +255,33 @@ pub struct ApplyErrorSnapshot {
     pub count: u64,
 }
 
-// Prometheus-style label getters — kept here so exposition code doesn't
-// need to repeat the str conversions.
 impl SubmitOutcome {
+    /// Returns the static outcome label.
     #[must_use]
     pub fn label(self) -> &'static str {
-        self.as_str()
+        Self::NAMES[self.index()]
     }
 }
 
 impl IdempotencyOutcome {
+    /// Returns the static outcome label.
     #[must_use]
     pub fn label(self) -> &'static str {
-        self.as_str()
+        Self::NAMES[self.index()]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_and_error_tags_are_sorted_and_distinct() {
+        assert!(PhaseLabel::NAMES.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(ApplyErrorLabel::NAMES
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
+    }
 
     #[test]
     fn writer_metrics_start_at_zero() {
@@ -307,6 +310,10 @@ mod tests {
         m.record_submit("link", SubmitOutcome::Err, Duration::from_micros(80));
 
         let snap = m.snapshot();
+        if !ENABLED {
+            assert!(snap.by_phase.is_empty());
+            return;
+        }
         // Two distinct tags observed.
         assert_eq!(snap.by_phase.len(), 2);
 
@@ -340,9 +347,9 @@ mod tests {
         m.record_idempotency(IdempotencyOutcome::Miss);
         m.record_idempotency(IdempotencyOutcome::Conflict);
         let s = m.snapshot();
-        assert_eq!(s.idempotency_hit, 2);
-        assert_eq!(s.idempotency_miss, 1);
-        assert_eq!(s.idempotency_conflict, 1);
+        assert_eq!(s.idempotency_hit, 2 * u64::from(ENABLED));
+        assert_eq!(s.idempotency_miss, u64::from(ENABLED));
+        assert_eq!(s.idempotency_conflict, u64::from(ENABLED));
     }
 
     #[test]
@@ -350,8 +357,12 @@ mod tests {
         let m = WriterMetrics::new();
         m.record_wal_skip("void_statement");
         m.record_wal_skip("void_statement");
-        m.record_wal_skip("update_embedding");
+        m.record_wal_skip("update_kind");
         let s = m.snapshot();
+        if !ENABLED {
+            assert!(s.by_phase.is_empty());
+            return;
+        }
         let void = s
             .by_phase
             .iter()
@@ -360,7 +371,7 @@ mod tests {
         let upd = s
             .by_phase
             .iter()
-            .find(|p| p.phase == "update_embedding")
+            .find(|p| p.phase == "update_kind")
             .unwrap();
         assert_eq!(void.wal_skip, 2);
         assert_eq!(upd.wal_skip, 1);
@@ -373,6 +384,10 @@ mod tests {
         m.record_apply_error("upsert_memory", "storage");
         m.record_apply_error("link", "not_found");
         let s = m.snapshot();
+        if !ENABLED {
+            assert!(s.apply_errors.is_empty());
+            return;
+        }
         assert_eq!(s.apply_errors.len(), 2);
         let storage = s
             .apply_errors
@@ -396,6 +411,6 @@ mod tests {
         m.record_submit("link", SubmitOutcome::Ok, Duration::from_micros(1));
         m.record_submit("link", SubmitOutcome::Err, Duration::from_micros(1));
         let s = m.snapshot();
-        assert_eq!(s.submit_ok_total(), 3);
+        assert_eq!(s.submit_ok_total(), 3 * u64::from(ENABLED));
     }
 }

@@ -73,10 +73,9 @@ pub use metrics::{
     RetrieverMetrics, RetrieverMetricsSnapshot, SchemaMigrationMetrics,
     SchemaMigrationMetricsSnapshot, StatementEmbedMetrics, StatementEmbedMetricsSnapshot,
     SubmitOutcome, TemporalEdgeMetrics, TemporalEdgeMetricsSnapshot, TemporalSkipReason, TierKind,
-    TierStatus, WorkerBucketSnapshot, WorkerHistogram, WorkerHistogramSnapshot, WriteStage,
-    WriteStageMetrics, WriteStageMetricsSnapshot, WriterMetrics, WriterMetricsSnapshot,
-    ITEM_KIND_LABELS, QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
-    TIER_STATUS_LABELS, WRITE_STAGE_LABELS,
+    TierStatus, WriteStage, WriteStageMetrics, WriteStageMetricsSnapshot, WriterMetrics,
+    WriterMetricsSnapshot, ITEM_KIND_LABELS, QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS,
+    RETRIEVER_LABELS, TIER_LABELS, TIER_STATUS_LABELS, WRITE_STAGE_LABELS,
 };
 pub use state::access_buffer::{AccessBuffer, DEFAULT_ACCESS_BUFFER_CAPACITY};
 pub use write::{

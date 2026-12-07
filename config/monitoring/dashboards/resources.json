@@ -15,10 +15,10 @@
         "type": "query",
         "datasource": {"type":"prometheus","uid":"prometheus"},
         "query": {
-          "query": "label_values(brain_cpu_seconds_total, instance)",
+          "query": "label_values(brain_busy_seconds_total, instance)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
-        "definition": "label_values(brain_cpu_seconds_total, instance)",
+        "definition": "label_values(brain_busy_seconds_total, instance)",
         "refresh": 1,
         "includeAll": true,
         "multi": true,
@@ -36,23 +36,17 @@
   "panels": [
     {
       "id": 1,
-      "title": "CPU by Work and Shard",
+      "title": "Busy Time by Work and Shard (detailed)",
       "type": "timeseries",
       "gridPos": {"h":8,"w":12,"x":0,"y":0},
       "datasource": {"type":"prometheus","uid":"prometheus"},
-      "description": "Unattributed CPU is the shard-thread group total, including helper pools, minus measured work for that shard. Thread CPU is selected by job and groupname because Alloy sets the process exporter instance to docker-vm (config/monitoring/alloy/metrics.alloy:122–144).",
-      "fieldConfig": {"defaults":{"unit":"suffix: cores","custom":{"fillOpacity":25,"stacking":{"mode":"normal","group":"A"}}},"overrides":[]},
+      "description": "Wall-clock time spent polling work, in seconds per second. Set BRAIN__MONITORING__TELEMETRY__LEVEL=detailed (crates/brain-telemetry/src/timer.rs:136).",
+      "fieldConfig": {"defaults":{"unit":"suffix: s/s"},"overrides":[]},
       "targets": [
         {
-          "expr": "sum by (shard, work) (rate(brain_cpu_seconds_total{instance=~\"$instance\"}[5m]))",
-          "legendFormat": "shard {{shard}} · {{work}}",
+          "expr": "sum by (instance, shard, work) (rate(brain_busy_seconds_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}} · shard {{shard}} · {{work}}",
           "refId": "A",
-          "datasource": {"type":"prometheus","uid":"prometheus"}
-        },
-        {
-          "expr": "sum by (shard) (label_replace(rate(namedprocess_namegroup_thread_cpu_seconds_total{job=\"process\",groupname=\"brain-server\",threadname=~\"brain-shard-[0-9]+\"}[5m]), \"shard\", \"$1\", \"threadname\", \"brain-shard-([0-9]+)\")) - on(shard) sum by (shard) (rate(brain_cpu_seconds_total{instance=~\"$instance\"}[5m]))",
-          "legendFormat": "shard {{shard}} unattributed (shard-thread group incl. helper pools)",
-          "refId": "B",
           "datasource": {"type":"prometheus","uid":"prometheus"}
         }
       ]
@@ -255,6 +249,28 @@
           "expr": "sum by (kind, dir) (rate(brain_provider_bytes_total{instance=~\"$instance\"}[5m]))",
           "legendFormat": "{{kind}} · {{dir}}",
           "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Executor busy vs task queues",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":24,"x":0,"y":48},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"suffix: s/s"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (instance, shard) (rate(brain_executor_busy_seconds_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}} · shard {{shard}} · executor",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        },
+        {
+          "expr": "sum by (instance, shard, queue) (rate(brain_task_queue_runtime_seconds_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}} · shard {{shard}} · queue {{queue}}",
+          "refId": "B",
           "datasource": {"type":"prometheus","uid":"prometheus"}
         }
       ]

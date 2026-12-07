@@ -101,7 +101,7 @@ use brain_metadata::tables::shard_model::{
 };
 use brain_metadata::MetadataDb;
 use brain_ops::error::OpError;
-use brain_ops::metrics::{CpuTimed, CpuWork, CpuWorkMetrics, RefusalOp};
+use brain_ops::metrics::{BusyTimed, BusyWork, BusyWorkMetrics, RefusalOp};
 use brain_ops::subscribe::EventEnvelope;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{OpsContext, RealWriterHandle, RedbCommittedWatermark};
@@ -118,6 +118,7 @@ use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::record::FLAG_SUBSCRIBE_EVENT;
 use brain_storage::wal::{Lsn, Wal, WalConfig, WalError, WalRecord};
 use brain_storage::ShardPaths;
+use brain_telemetry::{Buckets, Counter, Histogram, Level, Padded, Unit};
 use brain_workers::cache_evict::CacheEvictionSource;
 use brain_workers::snapshot::SnapshotSource;
 use brain_workers::wal_retention::WalRetentionSource;
@@ -1073,10 +1074,13 @@ pub enum ShardSpawnConfigError {
 const SHARD_CHANNEL_CAPACITY: usize = 1024;
 
 /// Milliseconds a request waits on the shard's bounded request channel or for a dispatch permit.
-const SHARD_WAIT_MS_BUCKETS: &[f64] = &[
-    0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
-    2500.0, 5000.0,
-];
+static SHARD_WAIT_MS: Buckets = Buckets {
+    le: &[
+        0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
+        2500.0, 5000.0,
+    ],
+    unit: Unit::Millis,
+};
 
 impl ShardSpawnConfig {
     /// Construct with arena under `data_dir`, every other knob
@@ -1563,6 +1567,81 @@ pub enum ShardOpError {
 // Public handle types
 // ---------------------------------------------------------------------------
 
+// Glommio initializes queue 0 as "default" and assigns the first application
+// queue index 1 (executor/mod.rs:604,1488 at rev 87152827). The shard creates
+// only the scheduler's background queue (brain-workers/src/scheduler.rs:404).
+const SHARD_EXECUTOR_QUEUE_NAMES: [&str; 2] = ["default", "brain-workers"];
+
+/// Cumulative executor statistics sampled by the owning shard.
+#[derive(Default)]
+pub struct ExecutorMetrics {
+    busy_ns: Counter,
+    scheduler_runs: Counter,
+    tasks_executed: Counter,
+    queue_runtime_ns: [std::sync::OnceLock<Counter>; SHARD_EXECUTOR_QUEUE_NAMES.len()],
+}
+
+impl ExecutorMetrics {
+    /// Returns time spent running task queues, in nanoseconds, without allocating.
+    pub fn busy_ns(&self) -> u64 {
+        self.busy_ns.get()
+    }
+
+    /// Returns scheduler runs without allocating.
+    pub fn scheduler_runs(&self) -> u64 {
+        self.scheduler_runs.get()
+    }
+
+    /// Returns executed tasks without allocating.
+    pub fn tasks_executed(&self) -> u64 {
+        self.tasks_executed.get()
+    }
+
+    /// Iterates sampled queue names and their cumulative nanoseconds without allocating.
+    pub fn queue_runtime_ns(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        SHARD_EXECUTOR_QUEUE_NAMES
+            .into_iter()
+            .zip(&self.queue_runtime_ns)
+            .filter_map(|(name, runtime)| runtime.get().map(|runtime| (name, runtime.get())))
+    }
+
+    fn add_queue_runtime(&self, index: usize, ns: u64) {
+        if let Some(runtime) = self.queue_runtime_ns.get(index) {
+            runtime.get_or_init(Counter::new).add(ns);
+        }
+    }
+
+    fn sample(&self) {
+        struct QueueSamples<'a>(&'a ExecutorMetrics);
+
+        impl Extend<glommio::TaskQueueStats> for QueueSamples<'_> {
+            fn extend<T: IntoIterator<Item = glommio::TaskQueueStats>>(&mut self, stats: T) {
+                for queue in stats {
+                    self.0.add_queue_runtime(
+                        queue.index().index(),
+                        queue.runtime().as_nanos().min(u64::MAX as u128) as u64,
+                    );
+                }
+            }
+        }
+
+        let executor = glommio::executor();
+        let stats = executor.executor_stats();
+        self.busy_ns
+            .add(stats.executor_runtime().as_nanos().min(u64::MAX as u128) as u64);
+        self.scheduler_runs.add(stats.scheduler_runs());
+        self.tasks_executed.add(stats.tasks_executed());
+        executor.all_task_queue_stats(QueueSamples(self));
+    }
+
+    async fn sample_periodically(&self) {
+        loop {
+            glommio::timer::Timer::new(std::time::Duration::from_secs(1)).await;
+            self.sample();
+        }
+    }
+}
+
 /// Cloneable, `Send + Sync` handle the connection layer (Tokio) holds.
 /// Each clone holds a `flume::Sender`. When every clone drops, the
 /// shard's request channel closes and the executor's main loop exits.
@@ -1642,11 +1721,12 @@ pub struct ShardHandle {
     encode_stage_metrics: Arc<brain_ops::metrics::EncodeStageMetrics>,
     recall_stage_metrics: Arc<brain_ops::metrics::RecallStageMetrics>,
     refusal_metrics: Arc<brain_ops::metrics::RefusalMetrics>,
-    cpu_work_metrics: Arc<CpuWorkMetrics>,
+    busy_work_metrics: Arc<BusyWorkMetrics>,
+    executor_metrics: Arc<Padded<ExecutorMetrics>>,
     /// Milliseconds a request send waited for capacity on the bounded channel.
-    dispatch_wait: Arc<brain_ops::WorkerHistogram>,
+    dispatch_wait: Arc<Histogram>,
     /// Milliseconds a received dispatch waited for a dispatch permit.
-    admission_wait: Arc<brain_ops::WorkerHistogram>,
+    admission_wait: Arc<Histogram>,
 }
 
 impl ShardHandle {
@@ -1682,9 +1762,12 @@ impl ShardHandle {
             encode_stage_metrics: Arc::new(brain_ops::metrics::EncodeStageMetrics::new()),
             recall_stage_metrics: Arc::new(brain_ops::metrics::RecallStageMetrics::new()),
             refusal_metrics: Arc::new(brain_ops::metrics::RefusalMetrics::new()),
-            cpu_work_metrics: Arc::new(CpuWorkMetrics::new(WorkerScheduler::cpu_worker_labels())),
-            dispatch_wait: Arc::new(brain_ops::WorkerHistogram::new(SHARD_WAIT_MS_BUCKETS)),
-            admission_wait: Arc::new(brain_ops::WorkerHistogram::new(SHARD_WAIT_MS_BUCKETS)),
+            busy_work_metrics: Arc::new(
+                BusyWorkMetrics::new(WorkerScheduler::busy_worker_labels()),
+            ),
+            executor_metrics: Arc::default(),
+            dispatch_wait: Arc::new(Histogram::new(&SHARD_WAIT_MS)),
+            admission_wait: Arc::new(Histogram::new(&SHARD_WAIT_MS)),
         }
     }
 
@@ -1784,13 +1867,15 @@ impl ShardHandle {
             - self.dispatch_permits.len()
     }
 
+    /// Borrows the dispatch wait histogram without allocating.
     #[must_use]
-    pub fn dispatch_wait(&self) -> &brain_ops::WorkerHistogram {
+    pub fn dispatch_wait(&self) -> &Histogram {
         &self.dispatch_wait
     }
 
+    /// Borrows the admission wait histogram without allocating.
     #[must_use]
-    pub fn admission_wait(&self) -> &brain_ops::WorkerHistogram {
+    pub fn admission_wait(&self) -> &Histogram {
         &self.admission_wait
     }
 
@@ -1886,9 +1971,16 @@ impl ShardHandle {
         self.refusal_metrics.clone()
     }
 
+    /// Clones the shard's busy-work counters with one reference-count increment.
     #[must_use]
-    pub fn cpu_work_metrics(&self) -> Arc<CpuWorkMetrics> {
-        self.cpu_work_metrics.clone()
+    pub fn busy_work_metrics(&self) -> Arc<BusyWorkMetrics> {
+        self.busy_work_metrics.clone()
+    }
+
+    /// Borrows the shard's sampled executor statistics without allocating.
+    #[must_use]
+    pub fn executor_metrics(&self) -> &ExecutorMetrics {
+        &self.executor_metrics
     }
 
     /// Per-shard event feed. Cloning the Receiver shares the underlying
@@ -2342,7 +2434,8 @@ impl ShardHandle {
             matches!(&req, RequestBody::Recall(_) | RequestBody::QueryExplain(_))
                 .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
         let (reply_tx, reply_rx) = oneshot::channel();
-        let dispatch_started = std::time::Instant::now();
+        let dispatch_started =
+            brain_telemetry::at_least(Level::Timers).then(std::time::Instant::now);
         let sent = self
             .tx
             .send_async(ShardRequest::DispatchOp {
@@ -2353,8 +2446,9 @@ impl ShardHandle {
                 parent_span,
             })
             .await;
-        self.dispatch_wait
-            .observe(dispatch_started.elapsed().as_secs_f64() * 1000.0);
+        if let Some(started) = dispatch_started {
+            self.dispatch_wait.observe_duration(started.elapsed());
+        }
         sent.map_err(|_| DispatchError::ShardDisconnected)?;
         reply_rx
             .await
@@ -2373,7 +2467,8 @@ impl ShardHandle {
         parent_span: tracing::Span,
     ) -> Result<brain_ops::NamespaceRecallPartial, DispatchError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let dispatch_started = std::time::Instant::now();
+        let dispatch_started =
+            brain_telemetry::at_least(Level::Timers).then(std::time::Instant::now);
         let sent = self
             .tx
             .send_async(ShardRequest::RecallGather {
@@ -2383,8 +2478,9 @@ impl ShardHandle {
                 parent_span,
             })
             .await;
-        self.dispatch_wait
-            .observe(dispatch_started.elapsed().as_secs_f64() * 1000.0);
+        if let Some(started) = dispatch_started {
+            self.dispatch_wait.observe_duration(started.elapsed());
+        }
         sent.map_err(|_| DispatchError::ShardDisconnected)?;
         reply_rx
             .await
@@ -2403,7 +2499,8 @@ impl ShardHandle {
         parent_span: tracing::Span,
     ) -> Result<brain_protocol::ops::memory::RecallResponseFrame, DispatchError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let dispatch_started = std::time::Instant::now();
+        let dispatch_started =
+            brain_telemetry::at_least(Level::Timers).then(std::time::Instant::now);
         let sent = self
             .tx
             .send_async(ShardRequest::RecallShapeMerged {
@@ -2414,8 +2511,9 @@ impl ShardHandle {
                 parent_span,
             })
             .await;
-        self.dispatch_wait
-            .observe(dispatch_started.elapsed().as_secs_f64() * 1000.0);
+        if let Some(started) = dispatch_started {
+            self.dispatch_wait.observe_duration(started.elapsed());
+        }
         sent.map_err(|_| DispatchError::ShardDisconnected)?;
         reply_rx
             .await
@@ -4590,10 +4688,12 @@ pub fn spawn_shard(
     let recall_stage_metrics_for_closure = recall_stage_metrics.clone();
     let refusal_metrics = Arc::new(brain_ops::metrics::RefusalMetrics::new());
     let refusal_metrics_for_closure = refusal_metrics.clone();
-    let cpu_work_metrics = Arc::new(CpuWorkMetrics::new(WorkerScheduler::cpu_worker_labels()));
-    let cpu_work_metrics_for_closure = cpu_work_metrics.clone();
-    let dispatch_wait = Arc::new(brain_ops::WorkerHistogram::new(SHARD_WAIT_MS_BUCKETS));
-    let admission_wait = Arc::new(brain_ops::WorkerHistogram::new(SHARD_WAIT_MS_BUCKETS));
+    let busy_work_metrics = Arc::new(BusyWorkMetrics::new(WorkerScheduler::busy_worker_labels()));
+    let busy_work_metrics_for_closure = busy_work_metrics.clone();
+    let executor_metrics = Arc::new(Padded::new(ExecutorMetrics::default()));
+    let executor_metrics_for_closure = executor_metrics.clone();
+    let dispatch_wait = Arc::new(Histogram::new(&SHARD_WAIT_MS));
+    let admission_wait = Arc::new(Histogram::new(&SHARD_WAIT_MS));
     let admission_wait_for_closure = admission_wait.clone();
     let erasure_writer = Arc::new(std::sync::OnceLock::new());
     let erasure_writer_for_closure = erasure_writer.clone();
@@ -5211,7 +5311,7 @@ pub fn spawn_shard(
                 )
                 .with_recall_stage_metrics(recall_stage_metrics_for_closure)
                 .with_refusal_metrics(refusal_metrics_for_closure)
-                .with_cpu_work_metrics(cpu_work_metrics_for_closure)
+                .with_busy_work_metrics(busy_work_metrics_for_closure)
                 .with_shard_count(total_shards_for_ops),
             );
 
@@ -5963,19 +6063,23 @@ pub fn spawn_shard(
             let opener = glommio::spawn_local(
                 open_namespace_backlog(stores, Rc::clone(&opener_stop)).in_current_span(),
             );
-            let cpu_metrics = shard.ops.cpu_work_metrics().cloned();
-            CpuTimed::new(
-                std::pin::pin!(shard_main_loop(
-                    shard,
-                    rx,
-                    (permit_tx, permit_rx),
-                    (opener_stop, opener),
-                    admission_wait_for_closure,
-                )),
-                cpu_metrics,
-                CpuWork::ShardMain,
+            let sampler = brain_telemetry::ENABLED.then(|| {
+                glommio::spawn_local(
+                    async move { executor_metrics_for_closure.sample_periodically().await }
+                        .in_current_span(),
+                )
+            });
+            shard_main_loop(
+                shard,
+                rx,
+                (permit_tx, permit_rx),
+                (opener_stop, opener),
+                admission_wait_for_closure,
             )
             .await;
+            if let Some(sampler) = sampler {
+                sampler.cancel().await;
+            }
         };
         run.instrument(executor_span)
     };
@@ -6016,7 +6120,8 @@ pub fn spawn_shard(
         encode_stage_metrics,
         recall_stage_metrics,
         refusal_metrics,
-        cpu_work_metrics,
+        busy_work_metrics,
+        executor_metrics,
         dispatch_wait,
         admission_wait,
     };
@@ -6144,7 +6249,7 @@ async fn dispatch_reply<T>(
     }
 }
 
-fn cpu_work_for_request(req: &RequestBody) -> CpuWork {
+fn busy_work_for_request(req: &RequestBody) -> BusyWork {
     let op = match req {
         RequestBody::Encode(_) | RequestBody::EncodeVectorDirect(_) => RefusalOp::Encode,
         RequestBody::Recall(_) => RefusalOp::Recall,
@@ -6223,7 +6328,7 @@ fn cpu_work_for_request(req: &RequestBody) -> CpuWork {
         | RequestBody::EmbedCredentialGet(_)
         | RequestBody::EmbedCredentialDelete(_) => RefusalOp::Other,
     };
-    CpuWork::Op(op)
+    BusyWork::Op(op)
 }
 
 async fn shard_main_loop(
@@ -6231,7 +6336,7 @@ async fn shard_main_loop(
     rx: Receiver<ShardRequest>,
     (permit_tx, permit_rx): (Sender<()>, Receiver<()>),
     namespace_opener: (Rc<Cell<bool>>, glommio::Task<()>),
-    admission_wait: Arc<brain_ops::WorkerHistogram>,
+    admission_wait: Arc<Histogram>,
 ) {
     let max_in_flight = permit_rx
         .capacity()
@@ -6578,12 +6683,20 @@ async fn shard_main_loop(
                 // starvation behavior.
                 let cancellable = is_cancellable_read(&req);
                 let refusal_op = space_operations::refusal_op_for_request(&req);
-                let cpu_work = cpu_work_for_request(&req);
-                let cpu_metrics = ops.cpu_work_metrics().cloned();
-                let admission_started = std::time::Instant::now();
+                let busy_work = busy_work_for_request(&req);
+                let busy_metrics = if brain_telemetry::at_least(Level::Detailed) {
+                    ops.busy_work_metrics().cloned()
+                } else {
+                    None
+                };
+                let admission_timing = brain_telemetry::at_least(Level::Timers)
+                    .then(|| (std::time::Instant::now(), Arc::clone(&admission_wait)));
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
                     async move {
-                        CpuTimed::new(
+                        if let Some((started, histogram)) = admission_timing {
+                            histogram.observe_duration(started.elapsed());
+                        }
+                        BusyTimed::new(
                             std::pin::pin!(dispatch_reply(
                                 reply_tx,
                                 cancellable,
@@ -6707,14 +6820,13 @@ async fn shard_main_loop(
                                 },
                             )
                             .instrument(parent_span)),
-                            cpu_metrics,
-                            cpu_work,
+                            busy_metrics,
+                            busy_work,
                         )
                         .await
                     }
                 })
                 .await;
-                admission_wait.observe(admission_started.elapsed().as_secs_f64() * 1000.0);
             }
             ShardRequest::RecallGather {
                 req,
@@ -7685,17 +7797,40 @@ mod tests {
             matches!(result, Ok(_) | Err(DispatchError::Op(_))),
             "the shard must receive and answer the dispatch"
         );
-        assert_eq!(handle.dispatch_wait().snapshot().count, 1);
-        assert_eq!(handle.admission_wait().snapshot().count, 1);
+        assert_eq!(
+            handle.dispatch_wait().snapshot().count,
+            u64::from(brain_telemetry::at_least(Level::Timers))
+        );
+        assert_eq!(
+            handle.admission_wait().snapshot().count,
+            u64::from(brain_telemetry::at_least(Level::Timers))
+        );
         drop(handle);
         fixture.stop().await;
     }
 
+    #[test]
+    fn executor_metrics_queue_slots_are_bounded_and_accumulate() {
+        let metrics = ExecutorMetrics::default();
+        assert_eq!(metrics.queue_runtime_ns().count(), 0);
+        for queues in [2, 64] {
+            for index in 0..queues {
+                metrics.add_queue_runtime(index, 5);
+            }
+            assert_eq!(metrics.queue_runtime_ns().count(), 2);
+        }
+        let recorded_ns = if brain_telemetry::ENABLED { 10 } else { 0 };
+        assert_eq!(
+            metrics.queue_runtime_ns().collect::<Vec<_>>(),
+            [("default", recorded_ns), ("brain-workers", recorded_ns)]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cpu_work_is_charged() {
+    async fn busy_work_is_charged() {
         let fixture = WorkerSnapshotFixture::new();
         let handle = fixture.handle();
-        let metrics = handle.cpu_work_metrics();
+        let metrics = handle.busy_work_metrics();
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -7714,12 +7849,14 @@ mod tests {
         drop(handle);
         fixture.stop().await;
         let snapshot = metrics.snapshot();
-        for (kind, name) in [("op", "txn_commit"), ("shard", "main")] {
-            let (_, seconds) = snapshot
-                .iter()
-                .find(|(label, _)| label.kind() == kind && label.name() == name)
-                .unwrap();
-            assert!(seconds > 0.0, "{kind}:{name} was not charged");
+        let (_, seconds) = snapshot
+            .iter()
+            .find(|(label, _)| label.kind() == "op" && label.name() == "txn_commit")
+            .unwrap();
+        if brain_telemetry::at_least(Level::Detailed) {
+            assert!(seconds > 0.0, "op:txn_commit was not charged");
+        } else {
+            assert_eq!(seconds, 0.0);
         }
     }
 
@@ -7740,7 +7877,10 @@ mod tests {
             .await;
 
         assert!(matches!(result, Err(DispatchError::ShardDisconnected)));
-        assert_eq!(handle.dispatch_wait().snapshot().count, 1);
+        assert_eq!(
+            handle.dispatch_wait().snapshot().count,
+            u64::from(brain_telemetry::at_least(Level::Timers))
+        );
         assert_eq!(handle.admission_wait().snapshot().count, 0);
     }
 

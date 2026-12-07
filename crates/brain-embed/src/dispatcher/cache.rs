@@ -10,8 +10,8 @@
 //! - LRU eviction via the `lru` crate.
 //! - Capacity is a byte budget. A budget below one entry disables the
 //!   cache entirely, pure passthrough.
-//! - Hit / miss / eviction counters as `AtomicU64` so observers don't
-//!   contend the cache mutex.
+//! - Process-wide telemetry folds per-thread hit, miss and eviction
+//!   counts and reads occupancy gauges without taking the cache mutex.
 //!
 //! Wraps any [`Dispatcher`]. Implements `Dispatcher` itself, so
 //! it composes cleanly: a `CachingDispatcher` over the configured
@@ -36,6 +36,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use brain_telemetry::{per_thread, Gauge, LocalCounter};
 use lru::LruCache;
 use parking_lot::Mutex;
 use tracing::Instrument as _;
@@ -115,6 +116,7 @@ impl CacheStats {
 #[derive(Debug, Clone, Copy)]
 pub struct CacheMeterSnapshot {
     entries: u64,
+    bytes: u64,
     limit_bytes: u64,
     hits: u64,
     misses: u64,
@@ -122,68 +124,93 @@ pub struct CacheMeterSnapshot {
 }
 
 impl CacheMeterSnapshot {
+    /// Returns the sampled entry count with no additional work.
     pub fn entries(&self) -> u64 {
         self.entries
     }
 
+    /// Returns the sampled occupied bytes with no additional work.
     pub fn bytes(&self) -> u64 {
-        self.entries * ENTRY_BYTES as u64
+        self.bytes
     }
 
+    /// Returns the sampled configured byte budget with no additional work.
     pub fn limit_bytes(&self) -> u64 {
         self.limit_bytes
     }
 
+    /// Returns the folded cache hit count with no additional work.
     pub fn hits(&self) -> u64 {
         self.hits
     }
 
+    /// Returns the folded cache miss count with no additional work.
     pub fn misses(&self) -> u64 {
         self.misses
     }
 
+    /// Returns the folded capacity eviction count with no additional work.
     pub fn evictions(&self) -> u64 {
         self.evictions
     }
 }
 
-struct CacheMeter {
-    entries: AtomicU64,
-    limit_bytes: AtomicU64,
-    hits: AtomicU64,
-    misses: AtomicU64,
-    evictions: AtomicU64,
+#[derive(Default)]
+struct CacheEvents {
+    hits: LocalCounter,
+    misses: LocalCounter,
+    evictions: LocalCounter,
 }
 
-impl CacheMeter {
+per_thread!(static CACHE_EVENTS: CacheEvents);
+
+struct CacheGauges {
+    entries: Gauge,
+    bytes: Gauge,
+    limit_bytes: Gauge,
+}
+
+impl CacheGauges {
     const fn new() -> Self {
         Self {
-            entries: AtomicU64::new(0),
-            limit_bytes: AtomicU64::new(0),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
+            entries: Gauge::new(),
+            bytes: Gauge::new(),
+            limit_bytes: Gauge::new(),
         }
+    }
+
+    #[inline]
+    fn set_occupancy(&self, entries: usize) {
+        self.entries.set(entries as i64);
+        self.bytes.set((entries as u64 * ENTRY_BYTES as u64) as i64);
     }
 
     fn snapshot(&self) -> CacheMeterSnapshot {
+        // Signed gauge storage preserves all bits of the unsigned measurements.
         CacheMeterSnapshot {
-            entries: self.entries.load(Ordering::Relaxed),
-            limit_bytes: self.limit_bytes.load(Ordering::Relaxed),
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            evictions: self.evictions.load(Ordering::Relaxed),
+            entries: self.entries.get() as u64,
+            bytes: self.bytes.get() as u64,
+            limit_bytes: self.limit_bytes.get() as u64,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
         }
     }
 }
 
-static CACHE_METER: CacheMeter = CacheMeter::new();
+static CACHE_GAUGES: CacheGauges = CacheGauges::new();
 
 /// Read the process-wide cue cache meter without taking the cache lock.
-/// Each field is sampled independently.
+/// Returns zeros when telemetry is disabled. Otherwise, samples gauges and
+/// counters independently and visits one slot per registered writer thread.
 #[must_use]
 pub fn cache_meter() -> CacheMeterSnapshot {
-    CACHE_METER.snapshot()
+    CACHE_EVENTS.fold(CACHE_GAUGES.snapshot(), |mut snapshot, slot| {
+        snapshot.hits = snapshot.hits.wrapping_add(slot.hits.get());
+        snapshot.misses = snapshot.misses.wrapping_add(slot.misses.get());
+        snapshot.evictions = snapshot.evictions.wrapping_add(slot.evictions.get());
+        snapshot
+    })
 }
 
 /// LRU-cached wrapper around any [`Dispatcher`]. Generic so the inner
@@ -198,7 +225,7 @@ pub struct CachingDispatcher<D: Dispatcher> {
     misses: AtomicU64,
     evictions: AtomicU64,
     #[cfg(test)]
-    meter: CacheMeter,
+    gauges: CacheGauges,
 }
 
 impl<D: Dispatcher> CachingDispatcher<D> {
@@ -218,23 +245,21 @@ impl<D: Dispatcher> CachingDispatcher<D> {
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             #[cfg(test)]
-            meter: CacheMeter::new(),
+            gauges: CacheGauges::new(),
         };
-        cache
-            .meter()
-            .limit_bytes
-            .store(capacity_bytes, Ordering::Relaxed);
+        cache.gauges().limit_bytes.set(capacity_bytes as i64);
         cache
     }
 
     #[cfg(not(test))]
-    fn meter(&self) -> &CacheMeter {
-        &CACHE_METER
+    #[inline]
+    fn gauges(&self) -> &CacheGauges {
+        &CACHE_GAUGES
     }
 
     #[cfg(test)]
-    fn meter(&self) -> &CacheMeter {
-        &self.meter
+    fn gauges(&self) -> &CacheGauges {
+        &self.gauges
     }
 
     /// Read the current counters. Atomic load; does not contend the
@@ -256,7 +281,7 @@ impl<D: Dispatcher> CachingDispatcher<D> {
         if let Some(state) = &self.state {
             let mut guard = state.lock();
             guard.clear();
-            self.meter().entries.store(0, Ordering::Relaxed);
+            self.gauges().set_occupancy(0);
         }
     }
 
@@ -302,7 +327,7 @@ impl<D: Dispatcher> CachingDispatcher<D> {
                             guard.get(&key);
                             drop(guard);
                             self.hits.fetch_add(1, Ordering::Relaxed);
-                            self.meter().hits.fetch_add(1, Ordering::Relaxed);
+                            CACHE_EVENTS.with(|slot| slot.hits.inc());
                             return Ok(vector);
                         }
                         // Fingerprint mismatch: fall through as miss. Don't
@@ -314,7 +339,7 @@ impl<D: Dispatcher> CachingDispatcher<D> {
                 // into the inner dispatcher, which may reach a model over
                 // the network.
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                self.meter().misses.fetch_add(1, Ordering::Relaxed);
+                CACHE_EVENTS.with(|slot| slot.misses.inc());
                 let vector = self.dispatch(role, text).await?;
                 let entry = CachedEmbedding {
                     vector,
@@ -332,12 +357,10 @@ impl<D: Dispatcher> CachingDispatcher<D> {
                         // it as an eviction.
                         if evicted_key != key {
                             self.evictions.fetch_add(1, Ordering::Relaxed);
-                            self.meter().evictions.fetch_add(1, Ordering::Relaxed);
+                            CACHE_EVENTS.with(|slot| slot.evictions.inc());
                         }
                     }
-                    self.meter()
-                        .entries
-                        .store(guard.len() as u64, Ordering::Relaxed);
+                    self.gauges().set_occupancy(guard.len());
                 }
                 Ok(vector)
             }
@@ -1066,24 +1089,59 @@ mod tests {
 
     #[test]
     fn cache_meter_tracks_occupancy_and_counters() {
+        fn thread_counts() -> (u64, u64, u64) {
+            let mut counts = (0, 0, 0);
+            CACHE_EVENTS.with(|slot| {
+                counts = (slot.hits.get(), slot.misses.get(), slot.evictions.get());
+            });
+            counts
+        }
+
+        let enabled = brain_telemetry::ENABLED;
         for capacity in [1, 4] {
+            let (hits, misses, evictions) = thread_counts();
             let limit_bytes = room_for(capacity) + 1;
             let cache = CachingDispatcher::new(CountingMock::new(fp(0x88)), limit_bytes);
             for text in ["a", "a", "b", "c", "d", "e"] {
                 block_on(cache.embed(text)).unwrap();
                 let stats = cache.stats();
-                let meter = cache.meter().snapshot();
-                assert_eq!(meter.entries(), stats.size);
-                assert_eq!(meter.bytes(), stats.size * ENTRY_BYTES as u64);
-                assert_eq!(meter.limit_bytes(), limit_bytes);
-                assert!(meter.bytes() <= meter.limit_bytes());
-                assert_eq!(meter.hits(), stats.hits);
-                assert_eq!(meter.misses(), stats.misses);
-                assert_eq!(meter.evictions(), stats.evictions);
+                let meter = cache.gauges().snapshot();
+                assert_eq!(meter.entries(), if enabled { stats.size } else { 0 });
+                assert_eq!(meter.bytes(), meter.entries() * ENTRY_BYTES as u64);
+                assert_eq!(meter.limit_bytes(), if enabled { limit_bytes } else { 0 });
+                let (current_hits, current_misses, current_evictions) = thread_counts();
+                assert_eq!(
+                    (
+                        current_hits.wrapping_sub(hits),
+                        current_misses.wrapping_sub(misses),
+                        current_evictions.wrapping_sub(evictions),
+                    ),
+                    if enabled {
+                        (stats.hits, stats.misses, stats.evictions)
+                    } else {
+                        (0, 0, 0)
+                    }
+                );
             }
             assert_eq!(cache.stats().evictions, 5 - capacity);
             cache.clear();
-            assert_eq!(cache.meter().snapshot().bytes(), 0);
+            let meter = cache.gauges().snapshot();
+            assert_eq!((meter.entries(), meter.bytes()), (0, 0));
+        }
+
+        if !enabled {
+            let meter = cache_meter();
+            assert_eq!(
+                (
+                    meter.entries(),
+                    meter.bytes(),
+                    meter.limit_bytes(),
+                    meter.hits(),
+                    meter.misses(),
+                    meter.evictions(),
+                ),
+                (0, 0, 0, 0, 0, 0)
+            );
         }
     }
 }

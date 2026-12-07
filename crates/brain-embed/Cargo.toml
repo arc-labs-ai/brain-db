@@ -10,6 +10,7 @@ description = "Embedding surface for Brain: the dispatcher trait, the cue cache 
 
 [dependencies]
 brain-core = { path = "../brain-core" }
+brain-telemetry = { workspace = true }
 thiserror.workspace = true
 blake3.workspace = true
 tracing.workspace = true

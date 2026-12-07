@@ -21,7 +21,8 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use brain_telemetry::Level;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 // The built-in cadence table and the worker kinds it is keyed on. Linux-only
 // for the same reason as `worker_defaults` below: the worker crate runs on
@@ -1800,9 +1801,7 @@ fn default_reextract_on_schema_change() -> bool {
     false
 }
 
-/// `[monitoring]` TOML section. Groups logging and distributed-tracing
-/// configuration. All sub-sections default so existing configs that
-/// omit the block entirely still load.
+/// Logging, distributed tracing, and telemetry settings with defaults for each subsection.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MonitoringConfig {
@@ -1810,6 +1809,48 @@ pub struct MonitoringConfig {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub tracing: TracingConfig,
+    /// Telemetry settings resolved at boot.
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+}
+
+/// The recording tier selected at boot. Defaults to timers.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelemetryConfig {
+    /// The configured recording tier.
+    #[serde(
+        deserialize_with = "deserialize_telemetry_level",
+        serialize_with = "TelemetryConfig::serialize_level"
+    )]
+    pub level: Level,
+}
+
+const TELEMETRY_LEVEL_ENV: &str = "BRAIN__MONITORING__TELEMETRY__LEVEL";
+
+fn deserialize_telemetry_level<'de, D: Deserializer<'de>>(d: D) -> Result<Level, D::Error> {
+    String::deserialize(d)?
+        .parse()
+        .map_err(|error| serde::de::Error::custom(format_args!("{TELEMETRY_LEVEL_ENV}: {error}")))
+}
+
+impl TelemetryConfig {
+    /// Returns the configured tier's lowercase name without allocating.
+    pub fn level_name(&self) -> &'static str {
+        Self::name(self.level)
+    }
+
+    fn name(level: Level) -> &'static str {
+        match level {
+            Level::Counters => "counters",
+            Level::Timers => "timers",
+            Level::Detailed => "detailed",
+        }
+    }
+
+    fn serialize_level<S: Serializer>(level: &Level, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(Self::name(*level))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2637,6 +2678,30 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_level_env_override_is_validated_at_config_load() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/dev.toml");
+        let (cfg, _) = Config::load_with_env(&path, &HashMap::new()).unwrap();
+        assert_eq!(cfg.monitoring.telemetry.level, Level::Timers);
+
+        let mut env = HashMap::from([(TELEMETRY_LEVEL_ENV.into(), "detailed".into())]);
+        let (cfg, overrides) = Config::load_with_env(&path, &env).unwrap();
+        assert_eq!(cfg.monitoring.telemetry.level, Level::Detailed);
+        assert_eq!(overrides.override_keys, [TELEMETRY_LEVEL_ENV]);
+
+        env.insert(TELEMETRY_LEVEL_ENV.into(), "loud".into());
+        let Err(error) = Config::load_with_env(&path, &env) else {
+            panic!("config accepted an unknown telemetry level");
+        };
+        assert!(matches!(error, ConfigError::Validate { .. }));
+        let message = error.to_string();
+        assert!(message.contains(TELEMETRY_LEVEL_ENV), "{message}");
+        assert!(
+            message.contains("counters, timers, or detailed"),
+            "{message}"
+        );
+    }
 
     #[derive(Debug, Deserialize, Serialize)]
     struct FrameReclaimTestConfig {

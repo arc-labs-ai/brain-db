@@ -1,7 +1,6 @@
 //! `GET /metrics` — Prometheus text-format exposition.
 //!
-//! The exposition body is built by [`crate::metrics::format`] and the
-//! typed primitives in `crate::metrics::{counter,gauge,histogram}`.
+//! The handler delegates exposition to [`crate::metrics::format`].
 //! This handler is a thin shim: build the body, set the content-type,
 //! return.
 

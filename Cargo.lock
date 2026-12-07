@@ -347,6 +347,7 @@ version = "0.4.3"
 dependencies = [
  "blake3",
  "brain-core",
+ "brain-telemetry",
  "futures-lite",
  "lru",
  "parking_lot",
@@ -441,6 +442,7 @@ dependencies = [
  "blake3",
  "brain-core",
  "brain-embed",
+ "brain-telemetry",
  "futures-lite",
  "http",
  "http-body-util",
@@ -499,8 +501,8 @@ dependencies = [
  "brain-protocol",
  "brain-rerank",
  "brain-storage",
+ "brain-telemetry",
  "ciborium",
- "cpu-time",
  "criterion",
  "flume 0.11.1",
  "futures-lite",
@@ -618,6 +620,7 @@ dependencies = [
  "brain-protocol",
  "brain-rerank",
  "brain-storage",
+ "brain-telemetry",
  "brain-workers",
  "bytes",
  "flume 0.11.1",
@@ -661,6 +664,7 @@ version = "0.4.3"
 dependencies = [
  "arc-swap",
  "brain-core",
+ "brain-telemetry",
  "bytemuck",
  "crc32c",
  "criterion",
@@ -676,6 +680,10 @@ dependencies = [
  "tracing",
  "uuid",
 ]
+
+[[package]]
+name = "brain-telemetry"
+version = "0.4.3"
 
 [[package]]
 name = "brain-workers"

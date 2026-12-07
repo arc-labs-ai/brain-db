@@ -13,7 +13,8 @@ name = "brain-server"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["telemetry"]
+telemetry = ["brain-telemetry/enabled"]
 # Feature-gated LLM summarizers. Both pull `reqwest` (with rustls-tls,
 # reusing the connection layer's vendored stack). Default off: the
 # substrate works without consolidation.
@@ -27,6 +28,7 @@ wal-crash-test-hooks = []
 # The import set is kept minimal so this crate compiles on non-Linux hosts.
 brain-crypto = { path = "../brain-crypto" }
 brain-core = { path = "../brain-core" }
+brain-telemetry = { workspace = true, features = ["prometheus"] }
 
 anyhow.workspace = true
 arc-swap.workspace = true

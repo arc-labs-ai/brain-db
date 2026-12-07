@@ -11,6 +11,7 @@ description = "Memory-mapped vector arena and write-ahead log for Brain."
 [dependencies]
 arc-swap.workspace = true
 brain-core = { path = "../brain-core" }
+brain-telemetry = { workspace = true }
 crc32c.workspace = true
 thiserror.workspace = true
 bytemuck.workspace = true

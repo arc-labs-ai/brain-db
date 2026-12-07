@@ -37,6 +37,7 @@ use brain_protocol::envelope::response::{
 };
 use brain_protocol::error::{ErrorCategory, ErrorCode};
 use brain_protocol::{Frame, Header, HEADER_SIZE, MAX_PAYLOAD_BYTES};
+use brain_telemetry::{Buckets, Histogram, Unit};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -219,11 +220,10 @@ pub struct ConnectionMetrics {
     pub closed_by_reason: [AtomicU64; CloseReason::COUNT],
     pub frame_send_total: AtomicU64,
     pub frame_recv_total: AtomicU64,
-    /// Raw-mode histograms of
-    /// outbound / inbound frame size in bytes. `Histogram::new` with
-    /// [`FRAME_BYTES_BUCKETS`] gives an exact `_sum`.
-    pub frame_send_bytes: crate::metrics::histogram::Histogram,
-    pub frame_recv_bytes: crate::metrics::histogram::Histogram,
+    /// Outbound frame size histogram in bytes.
+    pub frame_send_bytes: Histogram,
+    /// Inbound frame size histogram in bytes.
+    pub frame_recv_bytes: Histogram,
 }
 
 /// Frame-size histogram bucket bounds in **bytes**. Covers tiny
@@ -243,6 +243,11 @@ pub const FRAME_BYTES_BUCKETS: &[f64] = &[
     16_777_216.0,
 ];
 
+static FRAME_SIZE_BUCKETS: Buckets = Buckets {
+    le: FRAME_BYTES_BUCKETS,
+    unit: Unit::Count,
+};
+
 impl Default for ConnectionMetrics {
     fn default() -> Self {
         Self {
@@ -253,8 +258,8 @@ impl Default for ConnectionMetrics {
             closed_by_reason: Default::default(),
             frame_send_total: AtomicU64::new(0),
             frame_recv_total: AtomicU64::new(0),
-            frame_send_bytes: crate::metrics::histogram::Histogram::new(FRAME_BYTES_BUCKETS),
-            frame_recv_bytes: crate::metrics::histogram::Histogram::new(FRAME_BYTES_BUCKETS),
+            frame_send_bytes: Histogram::new(&FRAME_SIZE_BUCKETS),
+            frame_recv_bytes: Histogram::new(&FRAME_SIZE_BUCKETS),
         }
     }
 }
@@ -333,13 +338,13 @@ impl ConnectionMetrics {
     /// Bump the outbound frame counter and observe the frame size.
     pub fn observe_send(&self, bytes: usize) {
         self.frame_send_total.fetch_add(1, Ordering::Relaxed);
-        self.frame_send_bytes.observe(bytes as f64);
+        self.frame_send_bytes.observe_count(bytes as u64);
     }
 
     /// Bump the inbound frame counter and observe the frame size.
     pub fn observe_recv(&self, bytes: usize) {
         self.frame_recv_total.fetch_add(1, Ordering::Relaxed);
-        self.frame_recv_bytes.observe(bytes as f64);
+        self.frame_recv_bytes.observe_count(bytes as u64);
     }
 }
 

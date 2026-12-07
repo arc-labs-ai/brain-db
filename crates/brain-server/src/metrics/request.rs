@@ -24,10 +24,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use brain_protocol::envelope::request::RequestBody;
+use brain_telemetry::{at_least, Buckets, Counter, Gauge, Histogram, Level, Unit};
 
-use super::counter::Counter;
-use super::gauge::Gauge;
-use super::histogram::Histogram;
+static REQUEST_DURATION_BUCKETS: Buckets = Buckets {
+    le: &[
+        1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
+    ],
+    unit: Unit::Millis,
+};
 
 /// Operation labels — the ten request-bearing RequestBody variants.
 /// Order is the canonical exposition order; keep it stable so
@@ -57,9 +61,8 @@ const N_OP_STATUS: usize = OP_LABELS.len() * STATUS_LABELS.len();
 
 /// All request-path counters / gauges / histograms.
 ///
-/// Construction is zero-cost (one boxed slice per family). One
-/// instance per server, shared via `Arc` across the connection layer
-/// and the admin exposition path.
+/// Construction sizes each table from the operation and status labels.
+/// The connection and admin paths share one instance per server via `Arc`.
 pub struct RequestMetrics {
     /// `op × status` → counter. Indexed by `op_idx * 3 + status_idx`.
     totals: Vec<Counter>,
@@ -80,7 +83,7 @@ impl RequestMetrics {
         let mut durations = Vec::with_capacity(OP_LABELS.len());
         let mut active = Vec::with_capacity(OP_LABELS.len());
         for _ in 0..OP_LABELS.len() {
-            durations.push(Histogram::new_default_ms());
+            durations.push(Histogram::new(&REQUEST_DURATION_BUCKETS));
             active.push(Gauge::new());
         }
         Self {
@@ -165,7 +168,7 @@ impl Status {
 pub struct RequestTimer {
     metrics: Arc<RequestMetrics>,
     op_idx: usize,
-    started_at: Instant,
+    started_at: Option<Instant>,
     /// Set to `Some(status)` by [`Self::record`]; consulted by `Drop`.
     completed: Option<Status>,
 }
@@ -178,13 +181,12 @@ impl RequestTimer {
         Self {
             metrics,
             op_idx,
-            started_at: Instant::now(),
+            started_at: at_least(Level::Timers).then(Instant::now),
             completed: None,
         }
     }
 
-    /// Record a clean completion. Pass the terminal status. After
-    /// this, the guard's drop is a no-op.
+    /// Consume the guard and record the supplied terminal status.
     pub fn record(mut self, status: Status) {
         self.completed = Some(status);
         // Drop runs next — handles the counter / histogram updates.
@@ -194,8 +196,11 @@ impl RequestTimer {
 impl Drop for RequestTimer {
     fn drop(&mut self) {
         let status = self.completed.unwrap_or(Status::Timeout);
-        let elapsed_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
-        self.metrics.duration(self.op_idx).observe_ms(elapsed_ms);
+        if let Some(started_at) = self.started_at {
+            self.metrics
+                .duration(self.op_idx)
+                .observe_duration(started_at.elapsed());
+        }
         self.metrics.total(self.op_idx, status.idx()).inc();
         self.metrics.active_gauge(self.op_idx).dec();
     }

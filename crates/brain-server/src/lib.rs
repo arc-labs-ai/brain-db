@@ -150,6 +150,11 @@ pub fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if let Err(error) = brain_telemetry::install_level(cfg.monitoring.telemetry.level) {
+        eprintln!("config error: {error}");
+        return ExitCode::FAILURE;
+    }
+
     #[cfg(target_os = "linux")]
     let log_handle = logging::init_pre_config();
     #[cfg(not(target_os = "linux"))]
@@ -166,6 +171,8 @@ pub fn run() -> ExitCode {
         config_source,
         override_keys = %overrides.override_keys.join(","),
         ignored_empty_keys = %overrides.ignored_empty_keys.join(","),
+        telemetry_level = cfg.monitoring.telemetry.level_name(),
+        telemetry_enabled = brain_telemetry::ENABLED,
         "configuration loaded"
     );
 

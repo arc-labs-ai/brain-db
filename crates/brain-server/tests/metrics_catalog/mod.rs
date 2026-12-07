@@ -1,4 +1,5 @@
-//! Shared catalog of the metric families Brain exposes.
+//! Shared catalog of the metric families Brain exposes, read from the
+//! `Family` tables and `Exposition` calls in `src/metrics/format/`.
 
 #![cfg(target_os = "linux")]
 #![allow(dead_code)]
@@ -32,6 +33,17 @@ pub struct Catalog {
     unrecognized: Vec<(String, usize)>,
 }
 
+/// Exposition methods that write one sample: `out.<method>(&FAMILY, labels, ..)`.
+const SAMPLE_METHODS: &[&str] = &[
+    "counter",
+    "gauge_i64",
+    "gauge_u64",
+    "gauge_f64",
+    "histogram",
+    "info",
+];
+
+/// One `let <ident> = [("key", value), ..];` label array in a format file.
 #[derive(Clone)]
 struct LabelAssignment {
     offset: usize,
@@ -40,111 +52,111 @@ struct LabelAssignment {
 }
 
 impl Catalog {
+    /// Reads every file of `src/metrics/format/`, up to its `#[cfg(test)]`
+    /// module. A family is declared by a `const NAME: Family` that an
+    /// `out.family(&NAME)` header call names; a site is an
+    /// `out.<sample method>(&NAME, labels, ..)` call whose labels are an
+    /// inline `&[("key", ..)]` array or a `let` binding of one.
     pub fn parse() -> Catalog {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("metrics")
-            .join("format.rs");
-        let mut text = fs::read_to_string(path).expect("read metrics format.rs");
-        if let Some(end) = text.find("#[cfg(test)]") {
-            text.truncate(end);
+            .join("format");
+        let mut paths: Vec<_> = fs::read_dir(&dir)
+            .expect("read metrics format directory")
+            .map(|entry| entry.expect("format directory entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+            .collect();
+        paths.sort();
+
+        let mut sources = Vec::new();
+        for path in paths {
+            let mut text = fs::read_to_string(&path).expect("read metrics format file");
+            if let Some(end) = text.find("#[cfg(test)]") {
+                text.truncate(end);
+            }
+            let file = path
+                .file_name()
+                .expect("format file name")
+                .to_string_lossy()
+                .into_owned();
+            sources.push((file, text));
+        }
+
+        let mut constants = BTreeMap::new();
+        for (_, text) in &sources {
+            constants.extend(family_constants(text));
         }
 
         let mut families = BTreeMap::new();
-        for call in calls(&text, "emit_header") {
-            let args = split_args(&text[call.1 + 1..call.2]);
-            if args.len() >= 4 {
-                if let (Some(name), Some(kind)) = (literal(&args[1]), literal(&args[3])) {
-                    let kind = match kind {
-                        "counter" => MetricKind::Counter,
-                        "gauge" => MetricKind::Gauge,
-                        "histogram" => MetricKind::Histogram,
-                        "summary" => MetricKind::Summary,
-                        _ => continue,
-                    };
-                    families.insert(
-                        name.to_string(),
-                        MetricFamily {
-                            name: name.to_string(),
-                            kind,
-                            labels: BTreeSet::new(),
-                            site_count: 0,
-                        },
-                    );
-                }
+        for (_, text) in &sources {
+            for (_, start, end) in method_calls(text, "family") {
+                let args = split_args(&text[start + 1..end]);
+                let Some((name, kind)) = args
+                    .first()
+                    .and_then(|arg| constant_ident(arg))
+                    .and_then(|ident| constants.get(ident))
+                else {
+                    continue;
+                };
+                families.insert(
+                    name.clone(),
+                    MetricFamily {
+                        name: name.clone(),
+                        kind: *kind,
+                        labels: BTreeSet::new(),
+                        site_count: 0,
+                    },
+                );
             }
         }
 
-        let assignments = label_assignments(&text);
         let mut sites = BTreeSet::new();
         let mut unrecognized = Vec::new();
-        for (macro_name, start, end) in all_calls(&text) {
-            if macro_name == "emit_header" {
-                continue;
+        for (file, text) in &sources {
+            let assignments = label_assignments(text);
+            let mut calls = Vec::new();
+            for method in SAMPLE_METHODS {
+                calls.extend(method_calls(text, method));
             }
-            let args = split_args(&text[start + 1..end]);
-            let site = if macro_name == "writeln!" {
-                args.get(1)
-                    .and_then(|arg| writeln_site(arg, start, &assignments))
-            } else if matches!(
-                macro_name.as_str(),
-                "emit_counter" | "emit_gauge" | "emit_scalar"
-            ) {
-                args.get(1)
-                    .and_then(|arg| literal(arg))
-                    .map(|name| (name.to_string(), BTreeSet::new()))
-            } else if matches!(
-                macro_name.as_str(),
-                "emit_counter_labeled"
-                    | "emit_gauge_labeled"
-                    | "emit_info"
-                    | "emit_histogram"
-                    | "emit_worker_histogram"
-            ) {
-                let name = args.get(1).and_then(|arg| literal(arg));
-                let labels = args.get(2).and_then(|arg| {
+            calls.sort_by_key(|(_, start, _)| *start);
+            for (method, start, end) in calls {
+                let args = split_args(&text[start + 1..end]);
+                let line = text[..start].bytes().filter(|b| *b == b'\n').count() + 1;
+                let name = args
+                    .first()
+                    .and_then(|arg| constant_ident(arg))
+                    .and_then(|ident| constants.get(ident))
+                    .map(|(name, _)| name.clone());
+                let labels = args.get(1).and_then(|arg| {
                     let arg = arg.trim();
-                    if let Some(value) = literal(arg) {
-                        Some(keys(value))
+                    let ident = arg.strip_prefix('&').unwrap_or(arg).trim();
+                    if ident.starts_with('[') {
+                        label_keys(ident)
+                    } else if is_ident(ident) {
+                        resolve_assignment(&assignments, ident, start).map(|a| a.labels)
                     } else {
-                        let ident = arg.strip_prefix('&').unwrap_or(arg).trim();
-                        if is_ident(ident) {
-                            resolve_assignment(&assignments, ident, start).map(|a| a.labels)
-                        } else {
-                            None
-                        }
+                        None
                     }
                 });
                 match (name, labels) {
-                    (Some(name), Some(labels)) => Some((name.to_string(), labels)),
-                    _ => None,
-                }
-            } else {
-                continue;
-            };
-
-            let line = text[..start].bytes().filter(|b| *b == b'\n').count() + 1;
-            if let Some((name, labels)) = site {
-                if let Some(family) = families.get_mut(&name) {
-                    family.site_count += 1;
-                    family.labels.extend(labels);
-                    sites.insert(name);
-                } else if name.starts_with("brain_") || name.starts_with("process_") {
-                    unrecognized.push((name, line));
-                }
-            } else if macro_name == "writeln!" {
-                if let Some(arg) = args.get(1) {
-                    if let Some(name) = writeln_metric_name(arg) {
-                        unrecognized.push((name.to_string(), line));
+                    (Some(name), Some(labels)) => {
+                        if let Some(family) = families.get_mut(&name) {
+                            family.site_count += 1;
+                            family.labels.extend(labels);
+                            sites.insert(name);
+                        } else {
+                            unrecognized.push((format!("{file}: {name}"), line));
+                        }
                     }
+                    (name, _) => unrecognized.push((
+                        format!(
+                            "{file}: {method} {}",
+                            name.unwrap_or_else(|| "<unresolved>".to_string())
+                        ),
+                        line,
+                    )),
                 }
-            } else if macro_name.starts_with("emit_") {
-                let name = args
-                    .get(1)
-                    .and_then(|arg| literal(arg))
-                    .unwrap_or("<unresolved>")
-                    .to_string();
-                unrecognized.push((name, line));
             }
         }
 
@@ -262,30 +274,6 @@ pub fn expr_range_functions(expr: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
-fn all_calls(text: &str) -> Vec<(String, usize, usize)> {
-    let mut out = Vec::new();
-    for name in [
-        "writeln!",
-        "emit_header",
-        "emit_counter",
-        "emit_gauge",
-        "emit_scalar",
-        "emit_counter_labeled",
-        "emit_gauge_labeled",
-        "emit_info",
-        "emit_histogram",
-        "emit_worker_histogram",
-    ] {
-        out.extend(
-            calls(text, name)
-                .into_iter()
-                .map(|(_, start, end)| (name.to_string(), start, end)),
-        );
-    }
-    out.sort_by_key(|(_, start, _)| *start);
-    out
-}
-
 fn function_calls(text: &str) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -320,7 +308,10 @@ fn function_calls(text: &str) -> Vec<(String, usize, usize)> {
     out
 }
 
-fn calls(text: &str, wanted: &str) -> Vec<(String, usize, usize)> {
+/// Every `.<method>(..)` call in `text` outside string literals, as
+/// (method, open paren offset, close paren offset).
+fn method_calls(text: &str, method: &str) -> Vec<(String, usize, usize)> {
+    let wanted = format!(".{method}(");
     let mut out = Vec::new();
     let mut i = 0;
     while i < text.len() {
@@ -328,20 +319,12 @@ fn calls(text: &str, wanted: &str) -> Vec<(String, usize, usize)> {
             i = string_end(text, i).map(|end| end + 1).unwrap_or(text.len());
             continue;
         }
-        if text.as_bytes()[i..].starts_with(wanted.as_bytes())
-            && (i == 0 || !is_ident_char(text.as_bytes()[i - 1]))
-        {
-            if text[..i].trim_end().ends_with("fn") {
-                i += wanted.len();
+        if text.as_bytes()[i..].starts_with(wanted.as_bytes()) {
+            let open = i + wanted.len() - 1;
+            if let Some(close) = balanced_end(text, open, b'(', b')') {
+                out.push((method.to_string(), open, close));
+                i = close + 1;
                 continue;
-            }
-            let open = i + wanted.len();
-            if text[open..].starts_with('(') {
-                if let Some(close) = balanced_end(text, open, b'(', b')') {
-                    out.push((wanted.to_string(), open, close));
-                    i = close + 1;
-                    continue;
-                }
             }
         }
         i += 1;
@@ -385,32 +368,99 @@ fn literal(text: &str) -> Option<&str> {
     Some(&text[1..end])
 }
 
-fn label_assignments(text: &str) -> Vec<LabelAssignment> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(pos) = text[i..].find("let ") {
-        let start = i + pos;
-        let rest = &text[start + 4..];
+/// Every `const NAME: Family = Family { name: "..", kind: Kind::.., .. };`
+/// in `text`, keyed by `NAME`, with the family name and exposed type.
+fn family_constants(text: &str) -> BTreeMap<String, (String, MetricKind)> {
+    let mut out = BTreeMap::new();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find("const ") {
+        let start = from + pos + "const ".len();
+        from = start;
+        let rest = &text[start..];
         let ident_end = rest
             .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .unwrap_or(0);
+            .unwrap_or(rest.len());
         let ident = &rest[..ident_end];
-        let statement_end = rest.find(';').unwrap_or(rest.len());
-        let statement = &rest[..statement_end];
-        if let Some(fmt) = statement.find("format!") {
-            let format_end = fmt + "format!".len();
-            if let Some(open_quote) = statement[format_end..].find('"') {
-                let quote = start + 4 + format_end + open_quote;
-                if let Some(end) = string_end(text, quote) {
-                    out.push(LabelAssignment {
-                        offset: start,
-                        ident: ident.to_string(),
-                        labels: keys(&text[quote + 1..end]),
-                    });
-                }
-            }
+        let Some(body) = rest[ident_end..]
+            .trim_start()
+            .strip_prefix(": Family = Family")
+        else {
+            continue;
+        };
+        let open = text.len() - body.len() + body.find('{').unwrap_or(0);
+        let Some(close) = balanced_end(text, open, b'{', b'}') else {
+            continue;
+        };
+        let fields = split_args(&text[open + 1..close]);
+        let field = |key: &str| {
+            fields
+                .iter()
+                .find_map(|field| field.strip_prefix(key)?.trim_start().strip_prefix(':'))
+                .map(str::trim)
+        };
+        let name = field("name").and_then(literal);
+        let kind = match field("kind") {
+            Some("Kind::Counter") => Some(MetricKind::Counter),
+            Some("Kind::Gauge" | "Kind::Info") => Some(MetricKind::Gauge),
+            Some("Kind::Histogram") => Some(MetricKind::Histogram),
+            _ => None,
+        };
+        if let (Some(name), Some(kind)) = (name, kind) {
+            out.insert(ident.to_string(), (name.to_string(), kind));
         }
-        i = start + 4;
+    }
+    out
+}
+
+/// The `NAME` of a `&NAME` family argument.
+fn constant_ident(arg: &str) -> Option<&str> {
+    let ident = arg.trim().strip_prefix('&')?.trim();
+    (is_ident(ident) && ident.bytes().all(|b| !b.is_ascii_lowercase())).then_some(ident)
+}
+
+/// The keys of a `[("key", value), ..]` label array; `None` when any
+/// entry's key is not a string literal.
+fn label_keys(array: &str) -> Option<BTreeSet<String>> {
+    let close = balanced_end(array, 0, b'[', b']')?;
+    let mut out = BTreeSet::new();
+    for entry in split_args(&array[1..close]) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let inner = entry.strip_prefix('(')?.strip_suffix(')')?;
+        let key = split_args(inner).into_iter().next()?;
+        out.insert(literal(&key)?.to_string());
+    }
+    Some(out)
+}
+
+/// Every `let <ident> = [("key", ..), ..];` label array in `text`.
+fn label_assignments(text: &str) -> Vec<LabelAssignment> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find("let ") {
+        let start = from + pos;
+        from = start + "let ".len();
+        let rest = &text[from..];
+        let ident_end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        let ident = &rest[..ident_end];
+        let Some(value) = rest[ident_end..].trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        if !value.starts_with('[') {
+            continue;
+        }
+        if let Some(labels) = label_keys(value) {
+            out.push(LabelAssignment {
+                offset: start,
+                ident: ident.to_string(),
+                labels,
+            });
+        }
     }
     out
 }
@@ -425,74 +475,6 @@ fn resolve_assignment(
         .filter(|a| a.ident == ident && a.offset < offset)
         .max_by_key(|a| a.offset)
         .cloned()
-}
-
-fn writeln_site(
-    arg: &str,
-    offset: usize,
-    assignments: &[LabelAssignment],
-) -> Option<(String, BTreeSet<String>)> {
-    let fmt = literal(arg)?;
-    let end = metric_name_end(fmt);
-    let name = &fmt[..end];
-    if !(name.starts_with("brain_") || name.starts_with("process_")) {
-        return None;
-    }
-    let rest = &fmt[end..];
-    let labels = if rest.starts_with("{{") {
-        let close = rest.find("}}").unwrap_or(rest.len());
-        keys(&rest[2..close])
-    } else if rest.starts_with('{') {
-        let close = rest.find('}')?;
-        let ident = &rest[1..close];
-        resolve_assignment(assignments, ident, offset)?.labels
-    } else if rest.is_empty() || rest.starts_with(' ') {
-        BTreeSet::new()
-    } else {
-        return None;
-    };
-    Some((name.to_string(), labels))
-}
-
-fn writeln_metric_name(arg: &str) -> Option<&str> {
-    let fmt = literal(arg)?;
-    let end = metric_name_end(fmt);
-    let name = &fmt[..end];
-    if name.starts_with("brain_") || name.starts_with("process_") {
-        Some(name)
-    } else {
-        None
-    }
-}
-
-fn metric_name_end(fmt: &str) -> usize {
-    fmt.find(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit() && c != '_')
-        .unwrap_or(fmt.len())
-}
-
-fn keys(text: &str) -> BTreeSet<String> {
-    let bytes = text.as_bytes();
-    let mut out = BTreeSet::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if (bytes[i].is_ascii_lowercase() || bytes[i] == b'_')
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-        {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit() || bytes[i] == b'_')
-            {
-                i += 1;
-            }
-            if text[i..].starts_with("=\\\"") {
-                out.insert(text[start..i].to_string());
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
 }
 
 fn identifiers(text: &str) -> Vec<String> {

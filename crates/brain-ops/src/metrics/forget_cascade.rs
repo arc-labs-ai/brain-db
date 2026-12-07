@@ -5,27 +5,26 @@
 //! loop. Both ends hold the same `Arc<ForgetCascadeMetrics>` so a
 //! `/metrics` snapshot covers them in one read.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use brain_telemetry::Counter;
 
 /// Per-shard counters surfacing the cascade's behaviour. All fields are
 /// monotonic — `snapshot()` is a point-in-time read suitable for
 /// Prometheus exposition.
-#[derive(Debug)]
 pub struct ForgetCascadeMetrics {
-    drops_total: AtomicU64,
-    jobs_processed: AtomicU64,
-    statements_evidence_dropped: AtomicU64,
-    statements_tombstoned: AtomicU64,
-    statements_kept_stale: AtomicU64,
-    relations_tombstoned: AtomicU64,
-    relations_evidence_dropped: AtomicU64,
-    edges_unlinked: AtomicU64,
+    drops_total: Counter,
+    jobs_processed: Counter,
+    statements_evidence_dropped: Counter,
+    statements_tombstoned: Counter,
+    statements_kept_stale: Counter,
+    relations_tombstoned: Counter,
+    relations_evidence_dropped: Counter,
+    edges_unlinked: Counter,
     // Revert-path counters (soft-FORGET reversal via the undo log).
-    revert_jobs_processed: AtomicU64,
-    revert_statements_reverted: AtomicU64,
-    revert_statements_untombstoned: AtomicU64,
-    revert_relations_reverted: AtomicU64,
-    revert_relations_untombstoned: AtomicU64,
+    revert_jobs_processed: Counter,
+    revert_statements_reverted: Counter,
+    revert_statements_untombstoned: Counter,
+    revert_relations_reverted: Counter,
+    revert_relations_untombstoned: Counter,
 }
 
 impl ForgetCascadeMetrics {
@@ -35,19 +34,19 @@ impl ForgetCascadeMetrics {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            drops_total: AtomicU64::new(0),
-            jobs_processed: AtomicU64::new(0),
-            statements_evidence_dropped: AtomicU64::new(0),
-            statements_tombstoned: AtomicU64::new(0),
-            statements_kept_stale: AtomicU64::new(0),
-            relations_tombstoned: AtomicU64::new(0),
-            relations_evidence_dropped: AtomicU64::new(0),
-            edges_unlinked: AtomicU64::new(0),
-            revert_jobs_processed: AtomicU64::new(0),
-            revert_statements_reverted: AtomicU64::new(0),
-            revert_statements_untombstoned: AtomicU64::new(0),
-            revert_relations_reverted: AtomicU64::new(0),
-            revert_relations_untombstoned: AtomicU64::new(0),
+            drops_total: Counter::new(),
+            jobs_processed: Counter::new(),
+            statements_evidence_dropped: Counter::new(),
+            statements_tombstoned: Counter::new(),
+            statements_kept_stale: Counter::new(),
+            relations_tombstoned: Counter::new(),
+            relations_evidence_dropped: Counter::new(),
+            edges_unlinked: Counter::new(),
+            revert_jobs_processed: Counter::new(),
+            revert_statements_reverted: Counter::new(),
+            revert_statements_untombstoned: Counter::new(),
+            revert_relations_reverted: Counter::new(),
+            revert_relations_untombstoned: Counter::new(),
         }
     }
 
@@ -56,87 +55,97 @@ impl ForgetCascadeMetrics {
     /// readers will just see a stale-confidence statement until a
     /// later cascade catches up (admin manual re-trigger or a
     /// subsequent FORGET that drains the queue).
+    #[inline]
     pub fn inc_drop(&self) {
-        self.drops_total.fetch_add(1, Ordering::Relaxed);
+        self.drops_total.inc();
     }
 
     /// Bumped once per processed job after a successful commit.
+    #[inline]
     pub fn add_job_processed(&self) {
-        self.jobs_processed.fetch_add(1, Ordering::Relaxed);
+        self.jobs_processed.inc();
     }
 
+    #[inline]
     pub fn add_statements_evidence_dropped(&self, n: u64) {
-        self.statements_evidence_dropped
-            .fetch_add(n, Ordering::Relaxed);
+        self.statements_evidence_dropped.add(n);
     }
 
+    #[inline]
     pub fn add_statements_tombstoned(&self, n: u64) {
-        self.statements_tombstoned.fetch_add(n, Ordering::Relaxed);
+        self.statements_tombstoned.add(n);
     }
 
+    #[inline]
     pub fn add_statements_kept_stale(&self, n: u64) {
-        self.statements_kept_stale.fetch_add(n, Ordering::Relaxed);
+        self.statements_kept_stale.add(n);
     }
 
+    #[inline]
     pub fn add_relations_tombstoned(&self, n: u64) {
-        self.relations_tombstoned.fetch_add(n, Ordering::Relaxed);
+        self.relations_tombstoned.add(n);
     }
 
+    #[inline]
     pub fn add_relations_evidence_dropped(&self, n: u64) {
-        self.relations_evidence_dropped
-            .fetch_add(n, Ordering::Relaxed);
+        self.relations_evidence_dropped.add(n);
     }
 
+    #[inline]
     pub fn add_edges_unlinked(&self, n: u64) {
-        self.edges_unlinked.fetch_add(n, Ordering::Relaxed);
+        self.edges_unlinked.add(n);
     }
 
     /// Bumped once per processed revert job after a successful commit.
+    #[inline]
     pub fn add_revert_job_processed(&self) {
-        self.revert_jobs_processed.fetch_add(1, Ordering::Relaxed);
+        self.revert_jobs_processed.inc();
     }
 
+    #[inline]
     pub fn add_revert_statements_reverted(&self, n: u64) {
-        self.revert_statements_reverted
-            .fetch_add(n, Ordering::Relaxed);
+        self.revert_statements_reverted.add(n);
     }
 
+    #[inline]
     pub fn add_revert_statements_untombstoned(&self, n: u64) {
-        self.revert_statements_untombstoned
-            .fetch_add(n, Ordering::Relaxed);
+        self.revert_statements_untombstoned.add(n);
     }
 
+    #[inline]
     pub fn add_revert_relations_reverted(&self, n: u64) {
-        self.revert_relations_reverted
-            .fetch_add(n, Ordering::Relaxed);
+        self.revert_relations_reverted.add(n);
     }
 
+    #[inline]
     pub fn add_revert_relations_untombstoned(&self, n: u64) {
-        self.revert_relations_untombstoned
-            .fetch_add(n, Ordering::Relaxed);
+        self.revert_relations_untombstoned.add(n);
     }
 
     #[must_use]
     pub fn snapshot(&self) -> ForgetCascadeMetricsSnapshot {
         ForgetCascadeMetricsSnapshot {
-            drops_total: self.drops_total.load(Ordering::Relaxed),
-            jobs_processed: self.jobs_processed.load(Ordering::Relaxed),
-            statements_evidence_dropped: self.statements_evidence_dropped.load(Ordering::Relaxed),
-            statements_tombstoned: self.statements_tombstoned.load(Ordering::Relaxed),
-            statements_kept_stale: self.statements_kept_stale.load(Ordering::Relaxed),
-            relations_tombstoned: self.relations_tombstoned.load(Ordering::Relaxed),
-            relations_evidence_dropped: self.relations_evidence_dropped.load(Ordering::Relaxed),
-            edges_unlinked: self.edges_unlinked.load(Ordering::Relaxed),
-            revert_jobs_processed: self.revert_jobs_processed.load(Ordering::Relaxed),
-            revert_statements_reverted: self.revert_statements_reverted.load(Ordering::Relaxed),
-            revert_statements_untombstoned: self
-                .revert_statements_untombstoned
-                .load(Ordering::Relaxed),
-            revert_relations_reverted: self.revert_relations_reverted.load(Ordering::Relaxed),
-            revert_relations_untombstoned: self
-                .revert_relations_untombstoned
-                .load(Ordering::Relaxed),
+            drops_total: self.drops_total.get(),
+            jobs_processed: self.jobs_processed.get(),
+            statements_evidence_dropped: self.statements_evidence_dropped.get(),
+            statements_tombstoned: self.statements_tombstoned.get(),
+            statements_kept_stale: self.statements_kept_stale.get(),
+            relations_tombstoned: self.relations_tombstoned.get(),
+            relations_evidence_dropped: self.relations_evidence_dropped.get(),
+            edges_unlinked: self.edges_unlinked.get(),
+            revert_jobs_processed: self.revert_jobs_processed.get(),
+            revert_statements_reverted: self.revert_statements_reverted.get(),
+            revert_statements_untombstoned: self.revert_statements_untombstoned.get(),
+            revert_relations_reverted: self.revert_relations_reverted.get(),
+            revert_relations_untombstoned: self.revert_relations_untombstoned.get(),
         }
+    }
+}
+
+impl std::fmt::Debug for ForgetCascadeMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForgetCascadeMetrics")
+            .finish_non_exhaustive()
     }
 }
 

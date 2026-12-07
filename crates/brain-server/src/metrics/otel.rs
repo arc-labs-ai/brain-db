@@ -17,7 +17,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::counter::Counter;
+use brain_telemetry::Counter;
 
 /// Self-metrics for the OpenTelemetry trace export pipeline.
 #[derive(Debug, Default)]

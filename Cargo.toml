@@ -7,6 +7,7 @@
 resolver = "2"
 members = [
     "crates/brain-core",
+    "crates/brain-telemetry",
     "crates/brain-crypto",
     "crates/brain-protocol",
     "crates/brain-storage",
@@ -42,6 +43,8 @@ publish = false
 
 # Centralize dependency versions here. Crates inherit with `dep.workspace = true`.
 [workspace.dependencies]
+brain-telemetry = { path = "crates/brain-telemetry", default-features = false }
+
 # Async / runtime
 glommio = { git = "https://github.com/glommio/glommio", rev = "87152827c190d6f12320e617303a0d0c2211184c" }
 backtrace = "0.3"

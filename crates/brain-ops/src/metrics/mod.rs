@@ -1,35 +1,18 @@
-//! Shared metric state for the writer-fed background workers.
+//! Telemetry for data-plane operations and background workers.
 //!
-//! Both the writer (which performs the post-ENCODE enqueue) and the
-//! worker (which drains the queue and runs the cycle) need to publish
-//! into the same counter family. They sit on opposite sides of the
-//! `brain-ops` → `brain-workers` dependency, so the atomics live here
-//! and both layers hold an `Arc` to the same struct.
-//!
-//! The structs are deliberately allocation-light at construction:
-//! every counter is an `AtomicU64`; every histogram is a fixed-size
-//! `Vec<AtomicU64>` sized once. After construction the hot path is
-//! lock-free `fetch_add`.
-//!
-//! `brain-server`'s `/metrics` exposition reads through
-//! `snapshot()` on every scrape; production latency is the cost of
-//! loading a small number of atomics.
-//!
-//! Worker families live one-per-file under this module; shared
-//! histogram machinery + label arrays live in [`histograms`].
-//!
-//! The `read_degrade` family is process-global because the read projections
-//! that feed it hold no shard handle.
+//! Brain ops owns the domain metric families, label enums, and bucket
+//! definitions. Metric state lives in `brain_telemetry` primitives.
+//! Snapshots expose the measurements for scraping.
 
 pub mod ambiguity_resolver;
 pub mod auto_edge;
+mod busy_work;
 pub mod causal_edge;
 pub mod confidence_sweep;
-mod cpu_work;
 mod encode_stage;
 pub mod extractor;
 pub mod forget_cascade;
-pub mod histograms;
+mod histograms;
 pub mod llm_cache;
 pub mod query;
 pub mod read_degrade;
@@ -44,12 +27,12 @@ pub mod writer;
 
 pub use ambiguity_resolver::{AmbiguityResolverMetrics, AmbiguityResolverMetricsSnapshot};
 pub use auto_edge::{AutoEdgeMetrics, AutoEdgeMetricsSnapshot};
+pub use busy_work::{
+    BusyTimed, BusyWork, BusyWorkMetrics, BusyWorkMetricsSnapshot, WorkerBusyIndex,
+    BUSY_WORKER_COUNT,
+};
 pub use causal_edge::{CausalEdgeMetrics, CausalEdgeMetricsSnapshot, CausalSkipReason};
 pub use confidence_sweep::{ConfidenceSweepMetrics, ConfidenceSweepMetricsSnapshot};
-pub use cpu_work::{
-    CpuTimed, CpuWork, CpuWorkLabel, CpuWorkMetrics, CpuWorkMetricsSnapshot, WorkerCpuIndex,
-    CPU_WORKER_COUNT,
-};
 pub use encode_stage::{
     EncodeStage, EncodeStageMetrics, EncodeStageMetricsSnapshot, EncodeStageTimer,
     ENCODE_STAGE_LABELS,
@@ -60,9 +43,8 @@ pub use extractor::{
 };
 pub use forget_cascade::{ForgetCascadeMetrics, ForgetCascadeMetricsSnapshot};
 pub use histograms::{
-    WorkerBucketSnapshot, WorkerHistogram, WorkerHistogramSnapshot, DEFAULT_CYCLE_BUCKETS_SECONDS,
-    DEFAULT_NEIGHBOURS_BUCKETS, ITEM_KIND_LABELS, RESOLVER_OUTCOME_LABELS, TIER_LABELS,
-    TIER_STATUS_LABELS,
+    DEFAULT_CYCLE_BUCKETS_SECONDS, DEFAULT_NEIGHBOURS_BUCKETS, ITEM_KIND_LABELS,
+    RESOLVER_OUTCOME_LABELS, TIER_LABELS, TIER_STATUS_LABELS,
 };
 pub use llm_cache::{LlmCacheSweepMetrics, LlmCacheSweepMetricsSnapshot};
 pub use query::{

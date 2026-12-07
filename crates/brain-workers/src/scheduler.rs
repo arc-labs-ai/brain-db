@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use brain_ops::metrics::{CpuTimed, CpuWork, WorkerCpuIndex, CPU_WORKER_COUNT};
+use brain_ops::metrics::{BusyTimed, BusyWork, WorkerBusyIndex, BUSY_WORKER_COUNT};
 use brain_ops::OpsContext;
 use futures_lite::FutureExt;
 use futures_util::future::{join_all, FutureExt as UtilFutureExt};
@@ -35,7 +35,7 @@ use crate::error::WorkerError;
 use crate::metrics::WorkerMetrics;
 use crate::worker::{NotifiedWork, Worker};
 
-const CPU_WORKER_KINDS: [WorkerKind; CPU_WORKER_COUNT] = [
+const BUSY_WORKER_KINDS: [WorkerKind; BUSY_WORKER_COUNT] = [
     WorkerKind::Decay,
     WorkerKind::AccessBoost,
     WorkerKind::Consolidation,
@@ -69,7 +69,7 @@ const CPU_WORKER_KINDS: [WorkerKind; CPU_WORKER_COUNT] = [
     WorkerKind::SpaceGraphWarm,
     WorkerKind::Residency,
 ];
-const fn cpu_worker_slot(kind: WorkerKind) -> usize {
+const fn busy_worker_slot(kind: WorkerKind) -> usize {
     match kind {
         WorkerKind::Decay
         | WorkerKind::AccessBoost
@@ -108,8 +108,8 @@ const fn cpu_worker_slot(kind: WorkerKind) -> usize {
 
 const _: () = {
     let mut index = 0;
-    while index < CPU_WORKER_KINDS.len() {
-        assert!(cpu_worker_slot(CPU_WORKER_KINDS[index]) == index);
+    while index < BUSY_WORKER_KINDS.len() {
+        assert!(busy_worker_slot(BUSY_WORKER_KINDS[index]) == index);
         index += 1;
     }
 };
@@ -370,11 +370,12 @@ const WORKER_QUEUE_SHARES: usize = 250;
 const WORKER_QUEUE_LATENCY: Duration = Duration::from_millis(2);
 
 impl WorkerScheduler {
+    /// Returns worker labels in busy-work index order, allocating no heap memory.
     #[must_use]
-    pub fn cpu_worker_labels() -> &'static [&'static str; CPU_WORKER_COUNT] {
-        static LABELS: std::sync::OnceLock<[&'static str; CPU_WORKER_COUNT]> =
+    pub fn busy_worker_labels() -> &'static [&'static str; BUSY_WORKER_COUNT] {
+        static LABELS: std::sync::OnceLock<[&'static str; BUSY_WORKER_COUNT]> =
             std::sync::OnceLock::new();
-        LABELS.get_or_init(|| CPU_WORKER_KINDS.map(WorkerKind::name))
+        LABELS.get_or_init(|| BUSY_WORKER_KINDS.map(WorkerKind::name))
     }
 
     #[must_use]
@@ -442,8 +443,8 @@ impl WorkerScheduler {
                 interval,
             })
         });
-        let cpu_metrics = ctx.ops.cpu_work_metrics().cloned();
-        let cpu_index = WorkerCpuIndex::new(cpu_worker_slot(kind));
+        let busy_metrics = ctx.ops.busy_work_metrics().cloned();
+        let busy_index = WorkerBusyIndex::new(busy_worker_slot(kind));
         let worker_task = {
             let worker = worker.clone();
             let metrics = metrics.clone();
@@ -458,8 +459,10 @@ impl WorkerScheduler {
                     cycle_in_flight,
                     live_interval,
                 ));
-                match cpu_index {
-                    Some(index) => CpuTimed::new(worker, cpu_metrics, CpuWork::Worker(index)).await,
+                match busy_index {
+                    Some(index) => {
+                        BusyTimed::new(worker, busy_metrics, BusyWork::Worker(index)).await
+                    }
                     None => worker.await,
                 }
             }
@@ -1071,14 +1074,14 @@ mod tests {
                     fixture.executor,
                     root.path(),
                 ));
-                let cpu_metrics = Arc::new(brain_ops::metrics::CpuWorkMetrics::new(
-                    WorkerScheduler::cpu_worker_labels(),
+                let busy_metrics = Arc::new(brain_ops::metrics::BusyWorkMetrics::new(
+                    WorkerScheduler::busy_worker_labels(),
                 ));
-                assert!(ops.cpu_work_metrics().is_none());
+                assert!(ops.busy_work_metrics().is_none());
                 let metered_ops = Rc::new(
                     (*ops)
                         .clone()
-                        .with_cpu_work_metrics(Arc::clone(&cpu_metrics)),
+                        .with_busy_work_metrics(Arc::clone(&busy_metrics)),
                 );
                 let long = Duration::from_secs(60);
                 let short = Duration::from_millis(80);
@@ -1118,7 +1121,7 @@ mod tests {
                 sleep(Duration::from_millis(10)).await;
 
                 let worker_seconds = |name| {
-                    cpu_metrics
+                    busy_metrics
                         .snapshot()
                         .iter()
                         .find(|(label, _)| label.kind() == "worker" && label.name() == name)
@@ -1126,14 +1129,13 @@ mod tests {
                         .1
                 };
                 let cache_name = WorkerKind::EmbedderCacheEvict.name();
-                let cache_seconds_before = worker_seconds(cache_name);
                 let published_at = Instant::now();
                 let changed = LiveWorkerIntervals::new(short).unwrap();
                 publisher.publish(changed);
                 assert_eq!(publisher.current(), changed);
                 let first = probe_cycle(&cache_ticks).await;
                 assert!(first.duration_since(published_at) >= short);
-                assert!(worker_seconds(cache_name) > cache_seconds_before);
+                assert_eq!(worker_seconds(cache_name), 0.0);
                 assert!(fixed_ticks.is_empty());
 
                 notify.try_send(()).unwrap();

@@ -1,31 +1,34 @@
 //! Process-wide hosted provider call accounting.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use brain_embed::EmbedError;
+use brain_telemetry::{
+    at_least, label_enum, Buckets, Counter, Histogram, HistogramSnapshot, Labels, Level, Padded,
+    Unit,
+};
 
 use crate::router::{PROVIDER_ANTHROPIC, PROVIDER_OPENAI};
 use crate::LlmError;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CallKind {
-    Embed,
-    Llm,
+label_enum! {
+    pub enum CallKind {
+        Embed => "embed",
+        Llm => "llm",
+    }
 }
 
-pub const CALL_KIND_LABELS: [&str; 2] = ["embed", "llm"];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Provider {
-    OpenAi,
-    Anthropic,
-    Other,
+label_enum! {
+    pub enum Provider {
+        OpenAi => "openai",
+        Anthropic => "anthropic",
+        Other => "other",
+    }
 }
-
-pub const PROVIDER_LABELS: [&str; 3] = [PROVIDER_OPENAI, PROVIDER_ANTHROPIC, "other"];
 
 impl Provider {
+    /// Maps a configured name to its fixed provider label without allocating.
     #[must_use]
     pub fn from_name(name: &str) -> Self {
         match name {
@@ -36,116 +39,80 @@ impl Provider {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CallOutcome {
-    Ok,
-    Auth,
-    RateLimit,
-    ProviderError,
-    Timeout,
-    Transport,
-    Decode,
+label_enum! {
+    pub enum CallOutcome {
+        Ok => "ok",
+        Auth => "auth",
+        RateLimit => "rate_limit",
+        ProviderError => "provider_error",
+        Timeout => "timeout",
+        Transport => "transport",
+        Decode => "decode",
+    }
 }
 
-pub const CALL_OUTCOME_LABELS: [&str; 7] = [
-    "ok",
-    "auth",
-    "rate_limit",
-    "provider_error",
-    "timeout",
-    "transport",
-    "decode",
-];
-pub const TOKEN_DIR_LABELS: [&str; 2] = ["in", "out"];
-pub const BYTE_DIR_LABELS: [&str; 2] = ["sent", "received"];
-pub const CALL_DURATION_BUCKETS_MS: [u64; 10] =
-    [5, 10, 25, 50, 100, 250, 500, 1_000, 5_000, 30_000];
+// The label macro supplies one name per variant in declaration order.
+const fn label_names<L: Labels, const N: usize>() -> [&'static str; N] {
+    *L::NAMES.first_chunk().expect("one label name per variant")
+}
 
-const KINDS: usize = CALL_KIND_LABELS.len();
-const PROVIDERS: usize = PROVIDER_LABELS.len();
-const OUTCOMES: usize = CALL_OUTCOME_LABELS.len();
+/// Hosted call kind labels in index order.
+pub const CALL_KIND_LABELS: [&str; CallKind::ALL.len()] = label_names::<CallKind, _>();
+/// Hosted provider labels in index order.
+pub const PROVIDER_LABELS: [&str; Provider::ALL.len()] = label_names::<Provider, _>();
+/// Hosted call outcome labels in index order.
+pub const CALL_OUTCOME_LABELS: [&str; CallOutcome::ALL.len()] = label_names::<CallOutcome, _>();
+/// Token direction labels in index order.
+pub const TOKEN_DIR_LABELS: [&str; 2] = ["in", "out"];
+/// Transfer direction labels in index order.
+pub const BYTE_DIR_LABELS: [&str; 2] = ["sent", "received"];
+/// Inclusive millisecond bounds for hosted call durations.
+pub const CALL_DURATION_BUCKETS_MS: [f64; 10] = [
+    5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0, 5_000.0, 30_000.0,
+];
+
+static CALL_DURATION_BUCKETS: Buckets = Buckets {
+    le: &CALL_DURATION_BUCKETS_MS,
+    unit: Unit::Millis,
+};
+
+const KINDS: usize = CallKind::ALL.len();
+const PROVIDERS: usize = Provider::ALL.len();
+const OUTCOMES: usize = CallOutcome::ALL.len();
 const TOKENS: usize = TOKEN_DIR_LABELS.len();
 const BYTES: usize = BYTE_DIR_LABELS.len();
-const BUCKETS: usize = CALL_DURATION_BUCKETS_MS.len() + 1;
 
-struct CallDuration {
-    buckets: [AtomicU64; BUCKETS],
-    sum_micros: AtomicU64,
-}
-
-impl CallDuration {
-    const fn new() -> Self {
-        Self {
-            buckets: [const { AtomicU64::new(0) }; BUCKETS],
-            sum_micros: AtomicU64::new(0),
-        }
-    }
-
-    fn record(&self, elapsed: Duration) {
-        let bucket = CALL_DURATION_BUCKETS_MS
-            .partition_point(|&bound| elapsed > Duration::from_millis(bound));
-        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        self.sum_micros.fetch_add(micros, Relaxed);
-        self.buckets[bucket].fetch_add(1, Relaxed);
-    }
-
-    fn snapshot(&self) -> CallDurationSnapshot {
-        let mut total = 0;
-        let cumulative_buckets = std::array::from_fn(|index| {
-            total += self.buckets[index].load(Relaxed);
-            total
-        });
-        CallDurationSnapshot {
-            cumulative_buckets,
-            sum_ms: self.sum_micros.load(Relaxed) as f64 / 1_000.0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CallDurationSnapshot {
-    cumulative_buckets: [u64; BUCKETS],
-    sum_ms: f64,
-}
-
-impl CallDurationSnapshot {
-    /// Cumulative counts in bound order, followed by the total count at +Inf.
-    #[must_use]
-    pub fn cumulative_buckets(&self) -> &[u64; BUCKETS] {
-        &self.cumulative_buckets
-    }
-
-    #[must_use]
-    pub fn sum_ms(&self) -> f64 {
-        self.sum_ms
-    }
-}
-
+/// One fixed set of counters and duration buckets for the hosted-call labels.
 pub struct CallMetrics {
-    calls: [[[AtomicU64; OUTCOMES]; PROVIDERS]; KINDS],
-    durations: [[CallDuration; PROVIDERS]; KINDS],
-    tokens: [[AtomicU64; TOKENS]; KINDS],
-    bytes: [[AtomicU64; BYTES]; KINDS],
+    calls: [[[Counter; OUTCOMES]; PROVIDERS]; KINDS],
+    durations: [[Histogram; PROVIDERS]; KINDS],
+    tokens: [[Counter; TOKENS]; KINDS],
+    bytes: [[Counter; BYTES]; KINDS],
 }
 
-static GLOBAL: CallMetrics = CallMetrics::new();
+static GLOBAL: LazyLock<Padded<CallMetrics>> = LazyLock::new(|| Padded::new(CallMetrics::new()));
 
+/// Returns the process meter, constructing its fixed duration buckets on first access.
 #[must_use]
+#[inline]
 pub fn global() -> &'static CallMetrics {
     &GLOBAL
 }
 
 impl CallMetrics {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            calls: [const { [const { [const { AtomicU64::new(0) }; OUTCOMES] }; PROVIDERS] };
-                KINDS],
-            durations: [const { [const { CallDuration::new() }; PROVIDERS] }; KINDS],
-            tokens: [const { [const { AtomicU64::new(0) }; TOKENS] }; KINDS],
-            bytes: [const { [const { AtomicU64::new(0) }; BYTES] }; KINDS],
+            calls: [const { [const { [const { Counter::new() }; OUTCOMES] }; PROVIDERS] }; KINDS],
+            durations: std::array::from_fn(|_| {
+                std::array::from_fn(|_| Histogram::new(&CALL_DURATION_BUCKETS))
+            }),
+            tokens: [const { [const { Counter::new() }; TOKENS] }; KINDS],
+            bytes: [const { [const { Counter::new() }; BYTES] }; KINDS],
         }
     }
 
+    /// Counts a call and records its duration at the Timers tier without allocating.
+    #[inline]
     pub fn record_call(
         &self,
         kind: CallKind,
@@ -155,43 +122,49 @@ impl CallMetrics {
     ) {
         let kind = kind as usize;
         let provider = provider as usize;
-        self.calls[kind][provider][outcome as usize].fetch_add(1, Relaxed);
-        self.durations[kind][provider].record(elapsed);
+        self.calls[kind][provider][outcome as usize].inc();
+        if at_least(Level::Timers) {
+            self.durations[kind][provider].observe_duration(elapsed);
+        }
     }
 
+    /// Adds token counts without allocating.
+    #[inline]
     pub fn record_tokens(&self, kind: CallKind, input: u64, output: u64) {
         let [tokens_in, tokens_out] = &self.tokens[kind as usize];
-        tokens_in.fetch_add(input, Relaxed);
-        tokens_out.fetch_add(output, Relaxed);
+        tokens_in.add(input);
+        tokens_out.add(output);
     }
 
+    /// Adds transfer sizes without allocating.
+    #[inline]
     pub fn record_bytes(&self, kind: CallKind, sent: u64, received: u64) {
         let [bytes_sent, bytes_received] = &self.bytes[kind as usize];
-        bytes_sent.fetch_add(sent, Relaxed);
-        bytes_received.fetch_add(received, Relaxed);
+        bytes_sent.add(sent);
+        bytes_received.add(received);
     }
 
-    /// Samples counters independently while recording can continue.
+    /// Samples counters independently and allocates cumulative buckets for each enabled histogram.
     #[must_use]
     pub fn snapshot(&self) -> CallMetricsSnapshot {
         CallMetricsSnapshot {
             calls: self.calls.each_ref().map(|providers| {
                 providers
                     .each_ref()
-                    .map(|outcomes| outcomes.each_ref().map(|n| n.load(Relaxed)))
+                    .map(|outcomes| outcomes.each_ref().map(Counter::get))
             }),
             durations: self
                 .durations
                 .each_ref()
-                .map(|providers| providers.each_ref().map(CallDuration::snapshot)),
+                .map(|providers| providers.each_ref().map(Histogram::snapshot)),
             tokens: self
                 .tokens
                 .each_ref()
-                .map(|directions| directions.each_ref().map(|n| n.load(Relaxed))),
+                .map(|directions| directions.each_ref().map(Counter::get)),
             bytes: self
                 .bytes
                 .each_ref()
-                .map(|directions| directions.each_ref().map(|n| n.load(Relaxed))),
+                .map(|directions| directions.each_ref().map(Counter::get)),
         }
     }
 }
@@ -199,33 +172,38 @@ impl CallMetrics {
 /// Metric values indexed in the order of their label arrays.
 pub struct CallMetricsSnapshot {
     calls: [[[u64; OUTCOMES]; PROVIDERS]; KINDS],
-    durations: [[CallDurationSnapshot; PROVIDERS]; KINDS],
+    durations: [[HistogramSnapshot; PROVIDERS]; KINDS],
     tokens: [[u64; TOKENS]; KINDS],
     bytes: [[u64; BYTES]; KINDS],
 }
 
 impl CallMetricsSnapshot {
+    /// Borrows the call counts in label order without allocating.
     #[must_use]
     pub fn calls(&self) -> &[[[u64; OUTCOMES]; PROVIDERS]; KINDS] {
         &self.calls
     }
 
+    /// Borrows the duration histograms in label order without allocating.
     #[must_use]
-    pub fn durations(&self) -> &[[CallDurationSnapshot; PROVIDERS]; KINDS] {
+    pub fn durations(&self) -> &[[HistogramSnapshot; PROVIDERS]; KINDS] {
         &self.durations
     }
 
+    /// Borrows the token counts in label order without allocating.
     #[must_use]
     pub fn tokens(&self) -> &[[u64; TOKENS]; KINDS] {
         &self.tokens
     }
 
+    /// Borrows the transfer sizes in label order without allocating.
     #[must_use]
     pub fn bytes(&self) -> &[[u64; BYTES]; KINDS] {
         &self.bytes
     }
 }
 
+/// Classifies an LLM error for call accounting without allocating.
 #[must_use]
 pub fn outcome_of_llm(error: &LlmError) -> CallOutcome {
     match error {
@@ -243,6 +221,7 @@ pub fn outcome_of_llm(error: &LlmError) -> CallOutcome {
     }
 }
 
+/// Classifies an embedding error for call accounting without allocating.
 #[must_use]
 pub fn outcome_of_embed(error: &EmbedError) -> CallOutcome {
     match error {
@@ -409,8 +388,16 @@ mod tests {
         assert_eq!(*zero.tokens(), [[0; TOKENS]; KINDS]);
         assert_eq!(*zero.bytes(), [[0; BYTES]; KINDS]);
         for histogram in zero.durations().iter().flatten() {
-            assert_eq!(histogram.cumulative_buckets(), &[0; BUCKETS]);
-            assert_eq!(histogram.sum_ms(), 0.0);
+            if brain_telemetry::ENABLED {
+                assert_eq!(histogram.le, &CALL_DURATION_BUCKETS_MS);
+                assert_eq!(histogram.unit, Unit::Millis);
+                assert_eq!(histogram.cumulative, [0; CALL_DURATION_BUCKETS_MS.len()]);
+            } else {
+                assert!(histogram.le.is_empty());
+                assert!(histogram.cumulative.is_empty());
+            }
+            assert_eq!(histogram.count, 0);
+            assert_eq!(histogram.sum, 0.0);
         }
 
         meter.record_call(
@@ -442,6 +429,18 @@ mod tests {
         meter.record_bytes(CallKind::Embed, 500, 800);
 
         let snapshot = meter.snapshot();
+        if !brain_telemetry::ENABLED {
+            assert_eq!(snapshot.calls(), zero.calls());
+            assert_eq!(snapshot.tokens(), zero.tokens());
+            assert_eq!(snapshot.bytes(), zero.bytes());
+            for histogram in snapshot.durations().iter().flatten() {
+                assert!(histogram.cumulative.is_empty());
+                assert_eq!(histogram.count, 0);
+                assert_eq!(histogram.sum, 0.0);
+            }
+            return;
+        }
+
         assert_eq!(
             *snapshot.calls(),
             [
@@ -450,14 +449,13 @@ mod tests {
             ]
         );
         let llm = &snapshot.durations()[CallKind::Llm as usize][Provider::Anthropic as usize];
-        assert_eq!(llm.cumulative_buckets(), &[1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3]);
-        assert_eq!(llm.sum_ms(), 31_010.5);
+        assert_eq!(llm.cumulative, [1, 2, 2, 2, 2, 2, 2, 2, 2, 2]);
+        assert_eq!(llm.count, 3);
+        assert_eq!(llm.sum, 31_010.5);
         let embed = &snapshot.durations()[CallKind::Embed as usize][Provider::Other as usize];
-        assert_eq!(
-            embed.cumulative_buckets(),
-            &[0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
-        );
-        assert_eq!(embed.sum_ms(), 10.0);
+        assert_eq!(embed.cumulative, [0, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(embed.count, 1);
+        assert_eq!(embed.sum, 10.0);
         assert_eq!(*snapshot.tokens(), [[0, 0], [30, 5]]);
         assert_eq!(*snapshot.bytes(), [[500, 800], [0, 0]]);
     }

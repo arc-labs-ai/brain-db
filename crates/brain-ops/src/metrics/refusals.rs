@@ -1,77 +1,99 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use brain_telemetry::{CounterVec, Labels};
 
-/// Reasons have append-only indices into [`REFUSAL_REASON_LABELS`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefusalReason {
-    OwnerBusy = 0,
-    ScanBudget = 1,
-    StreamLimit = 2,
+brain_telemetry::label_enum! {
+    pub enum RefusalReason {
+        OwnerBusy => "owner_busy",
+        ScanBudget => "scan_budget",
+        StreamLimit => "stream_limit",
+    }
 }
 
-pub const REFUSAL_REASON_LABELS: &[&str; RefusalReason::StreamLimit as usize + 1] =
-    &["owner_busy", "scan_budget", "stream_limit"];
+/// Refusal reason label values in declaration order.
+pub const REFUSAL_REASON_LABELS: &[&str] = RefusalReason::NAMES;
 
-/// Operations have append-only indices into [`REFUSAL_OP_LABELS`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefusalOp {
-    Encode = 0,
-    Recall = 1,
-    Plan = 2,
-    Reason = 3,
-    Forget = 4,
-    Link = 5,
-    Unlink = 6,
-    TxnBegin = 7,
-    TxnCommit = 8,
-    TxnAbort = 9,
-    Subscribe = 10,
-    SpaceCreate = 11,
-    MemoryInspect = 12,
-    /// A dispatched operation without a dedicated refusal label.
-    Other = 13,
+brain_telemetry::label_enum! {
+    pub enum RefusalOp {
+        Encode => "encode",
+        Recall => "recall",
+        Plan => "plan",
+        Reason => "reason",
+        Forget => "forget",
+        Link => "link",
+        Unlink => "unlink",
+        TxnBegin => "txn_begin",
+        TxnCommit => "txn_commit",
+        TxnAbort => "txn_abort",
+        Subscribe => "subscribe",
+        SpaceCreate => "space_create",
+        MemoryInspect => "memory_inspect",
+        Other => "other",
+    }
 }
 
-pub const REFUSAL_OP_LABELS: &[&str; RefusalOp::Other as usize + 1] = &[
-    "encode",
-    "recall",
-    "plan",
-    "reason",
-    "forget",
-    "link",
-    "unlink",
-    "txn_begin",
-    "txn_commit",
-    "txn_abort",
-    "subscribe",
-    "space_create",
-    "memory_inspect",
-    "other",
-];
+/// Operation label values in declaration order.
+pub const REFUSAL_OP_LABELS: &[&str] = RefusalOp::NAMES;
 
-#[derive(Debug)]
+#[derive(Clone, Copy)]
+struct RefusalLabel {
+    reason: RefusalReason,
+    op: RefusalOp,
+}
+
+impl Labels for RefusalLabel {
+    // Each reason occupies one row of operation labels. The snapshot keeps both axes.
+    const NAMES: &'static [&'static str] = &{
+        let mut names = [""; REFUSAL_REASON_LABELS.len() * REFUSAL_OP_LABELS.len()];
+        let mut index = 0;
+        while index < names.len() {
+            names[index] = REFUSAL_OP_LABELS[index % REFUSAL_OP_LABELS.len()];
+            index += 1;
+        }
+        names
+    };
+
+    #[inline]
+    fn index(self) -> usize {
+        self.reason.index() * REFUSAL_OP_LABELS.len() + self.op.index()
+    }
+}
+
+/// One counter per pair of refusal reason and operation.
 pub struct RefusalMetrics {
-    totals: [[AtomicU64; REFUSAL_OP_LABELS.len()]; REFUSAL_REASON_LABELS.len()],
+    totals: CounterVec<RefusalLabel>,
 }
 
 impl RefusalMetrics {
+    /// Creates zeroed counters for the fixed set of label pairs when enabled.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            totals: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            totals: CounterVec::new(),
         }
     }
 
+    /// Increments the selected pair's counter without allocating.
+    #[inline]
     pub fn record(&self, reason: RefusalReason, op: RefusalOp) {
-        self.totals[reason as usize][op as usize].fetch_add(1, Ordering::Relaxed);
+        self.totals.inc(RefusalLabel { reason, op });
     }
 
+    /// Reads each counter into a fixed-size array without allocating.
     #[must_use]
     pub fn snapshot(&self) -> RefusalMetricsSnapshot {
         RefusalMetricsSnapshot {
-            totals: std::array::from_fn(|reason| {
-                std::array::from_fn(|op| self.totals[reason][op].load(Ordering::Relaxed))
+            totals: RefusalReason::ALL.map(|reason| {
+                RefusalOp::ALL.map(|op| self.totals.get(RefusalLabel { reason, op }))
             }),
         }
+    }
+}
+
+impl std::fmt::Debug for RefusalMetrics {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RefusalMetrics")
+            .field("totals", &self.snapshot().totals)
+            .finish()
     }
 }
 
@@ -81,6 +103,7 @@ impl Default for RefusalMetrics {
     }
 }
 
+/// Refusal counts indexed by reason and operation.
 #[derive(Debug, Clone)]
 pub struct RefusalMetricsSnapshot {
     /// Counters in reason order, then operation order.
@@ -88,9 +111,10 @@ pub struct RefusalMetricsSnapshot {
 }
 
 impl RefusalMetricsSnapshot {
+    /// Returns one reason and operation pair's count by index.
     #[must_use]
     pub fn count(&self, reason: RefusalReason, op: RefusalOp) -> u64 {
-        self.totals[reason as usize][op as usize]
+        self.totals[reason.index()][op.index()]
     }
 }
 
@@ -116,7 +140,9 @@ mod tests {
             for (op, count) in REFUSAL_OP_LABELS.iter().zip(totals) {
                 assert_eq!(
                     *count,
-                    u64::from(*reason == "stream_limit" && *op == "subscribe")
+                    u64::from(
+                        brain_telemetry::ENABLED && *reason == "stream_limit" && *op == "subscribe"
+                    )
                 );
             }
         }

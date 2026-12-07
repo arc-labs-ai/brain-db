@@ -158,10 +158,8 @@ fn at_least_one_alert_per_severity_level() {
     }
 }
 
-/// The regression guard for this whole class of bug: an alert whose `expr`
-/// names a metric the server never emits can never fire, and the old shape-
-/// only gate let two such alerts ship. Every metric referenced by any expr
-/// must be in the set `format.rs` actually emits.
+/// Every alert expression must reference metrics available from the server
+/// or the Prometheus scrape.
 #[test]
 fn every_referenced_metric_is_emitted() {
     let raw = fs::read_to_string(rules_path()).expect("read");
@@ -184,20 +182,23 @@ fn every_referenced_metric_is_emitted() {
     );
 }
 
-/// Sanity check on the emitted-set parser itself: it must find the
-/// well-known request counter. Guards against the parser silently
-/// returning an empty set (which would make the gate above vacuous).
+/// The catalog must resolve request and resource telemetry as counters.
 #[test]
 fn emitted_set_parser_finds_known_metrics() {
     let catalog = Catalog::parse();
-    assert!(
-        catalog.names().contains("brain_request_total"),
-        "emitted-set parser failed to find brain_request_total — parser is broken",
-    );
-    assert_eq!(
-        catalog.family("brain_request_total").unwrap().kind,
-        MetricKind::Counter
-    );
+    for metric in [
+        "brain_request_total",
+        "brain_busy_seconds_total",
+        "brain_executor_busy_seconds_total",
+        "brain_executor_scheduler_runs_total",
+        "brain_executor_tasks_executed_total",
+        "brain_task_queue_runtime_seconds_total",
+    ] {
+        let family = catalog
+            .family(metric)
+            .unwrap_or_else(|| panic!("catalog is missing `{metric}`"));
+        assert_eq!(family.kind, MetricKind::Counter, "`{metric}`");
+    }
     assert!(
         KNOWN_EXTERNAL_METRICS.contains(&"up"),
         "synthetic `up` must be allowed"

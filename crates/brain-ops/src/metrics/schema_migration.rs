@@ -11,21 +11,20 @@
 //! of the upload transaction keeps upload-commit latency bounded —
 //! observability of the deferred work lives in this family.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use brain_telemetry::{at_least, Counter, Histogram, HistogramSnapshot, Level};
 
-use super::histograms::{WorkerHistogram, WorkerHistogramSnapshot, DEFAULT_CYCLE_BUCKETS_SECONDS};
+use super::histograms::DEFAULT_CYCLE_BUCKETS_SECONDS;
 
 /// Per-shard counters surfacing the schema flag-sweep's behaviour. All
 /// fields are monotonic — `snapshot()` is a point-in-time read suitable
 /// for Prometheus exposition.
-#[derive(Debug)]
 pub struct SchemaMigrationMetrics {
-    drops_total: AtomicU64,
-    sweeps_completed_total: AtomicU64,
-    rows_flagged_total: AtomicU64,
-    rows_cleared_total: AtomicU64,
-    errors_total: AtomicU64,
-    sweep_duration_seconds: WorkerHistogram,
+    drops_total: Counter,
+    sweeps_completed_total: Counter,
+    rows_flagged_total: Counter,
+    rows_cleared_total: Counter,
+    errors_total: Counter,
+    sweep_duration_seconds: Histogram,
 }
 
 impl SchemaMigrationMetrics {
@@ -35,12 +34,12 @@ impl SchemaMigrationMetrics {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            drops_total: AtomicU64::new(0),
-            sweeps_completed_total: AtomicU64::new(0),
-            rows_flagged_total: AtomicU64::new(0),
-            rows_cleared_total: AtomicU64::new(0),
-            errors_total: AtomicU64::new(0),
-            sweep_duration_seconds: WorkerHistogram::new(DEFAULT_CYCLE_BUCKETS_SECONDS),
+            drops_total: Counter::new(),
+            sweeps_completed_total: Counter::new(),
+            rows_flagged_total: Counter::new(),
+            rows_cleared_total: Counter::new(),
+            errors_total: Counter::new(),
+            sweep_duration_seconds: Histogram::new(&DEFAULT_CYCLE_BUCKETS_SECONDS),
         }
     }
 
@@ -49,41 +48,58 @@ impl SchemaMigrationMetrics {
     /// — the deferred sweep is just missed for this commit. The worker
     /// will catch up on a later trigger (or via the periodic
     /// reconciliation tick).
+    #[inline]
     pub fn inc_drop(&self) {
-        self.drops_total.fetch_add(1, Ordering::Relaxed);
+        self.drops_total.inc();
     }
 
     /// Bumped once per successful sweep after the commit.
+    #[inline]
     pub fn add_sweep_completed(&self) {
-        self.sweeps_completed_total.fetch_add(1, Ordering::Relaxed);
+        self.sweeps_completed_total.inc();
     }
 
+    #[inline]
     pub fn add_rows_flagged(&self, n: u64) {
-        self.rows_flagged_total.fetch_add(n, Ordering::Relaxed);
+        self.rows_flagged_total.add(n);
     }
 
+    #[inline]
     pub fn add_rows_cleared(&self, n: u64) {
-        self.rows_cleared_total.fetch_add(n, Ordering::Relaxed);
+        self.rows_cleared_total.add(n);
     }
 
+    #[inline]
     pub fn inc_error(&self) {
-        self.errors_total.fetch_add(1, Ordering::Relaxed);
+        self.errors_total.inc();
     }
 
+    #[inline]
     pub fn observe_sweep_duration_seconds(&self, seconds: f64) {
-        self.sweep_duration_seconds.observe(seconds);
+        if at_least(Level::Timers) {
+            self.sweep_duration_seconds
+                .observe_ns((seconds * 1_000_000_000.0).round() as u64);
+        }
     }
 
     #[must_use]
     pub fn snapshot(&self) -> SchemaMigrationMetricsSnapshot {
         SchemaMigrationMetricsSnapshot {
-            drops_total: self.drops_total.load(Ordering::Relaxed),
-            sweeps_completed_total: self.sweeps_completed_total.load(Ordering::Relaxed),
-            rows_flagged_total: self.rows_flagged_total.load(Ordering::Relaxed),
-            rows_cleared_total: self.rows_cleared_total.load(Ordering::Relaxed),
-            errors_total: self.errors_total.load(Ordering::Relaxed),
+            drops_total: self.drops_total.get(),
+            sweeps_completed_total: self.sweeps_completed_total.get(),
+            rows_flagged_total: self.rows_flagged_total.get(),
+            rows_cleared_total: self.rows_cleared_total.get(),
+            errors_total: self.errors_total.get(),
             sweep_duration_seconds: self.sweep_duration_seconds.snapshot(),
         }
+    }
+}
+
+impl std::fmt::Debug for SchemaMigrationMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SchemaMigrationMetrics")
+            .field(&self.snapshot())
+            .finish()
     }
 }
 
@@ -101,5 +117,5 @@ pub struct SchemaMigrationMetricsSnapshot {
     pub rows_flagged_total: u64,
     pub rows_cleared_total: u64,
     pub errors_total: u64,
-    pub sweep_duration_seconds: WorkerHistogramSnapshot,
+    pub sweep_duration_seconds: HistogramSnapshot,
 }

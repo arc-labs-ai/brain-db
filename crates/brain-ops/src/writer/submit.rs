@@ -2958,6 +2958,12 @@ mod tests {
         let _ = writer.submit(write).await.expect("replay");
 
         let snap = writer.writer_metrics().snapshot();
+        if !brain_telemetry::ENABLED {
+            assert_eq!(snap.idempotency_miss, 0);
+            assert_eq!(snap.idempotency_hit, 0);
+            assert!(snap.by_phase.is_empty());
+            return;
+        }
         assert_eq!(snap.idempotency_miss, 1, "first submit is a cache miss");
         assert_eq!(snap.idempotency_hit, 1, "replay is a cache hit");
         assert_eq!(snap.idempotency_conflict, 0);
@@ -4022,6 +4028,7 @@ mod tests {
             .expect("submit");
 
         let snap = writer.writer_metrics().snapshot();
+        let expected = u64::from(brain_telemetry::ENABLED);
         for stage in [
             WriteStage::WalAppend,
             WriteStage::RedbCommit,
@@ -4031,17 +4038,17 @@ mod tests {
         ] {
             assert_eq!(
                 snap.stages.count(stage),
-                1,
+                expected,
                 "stage {} must be observed exactly once by one UpsertMemory submit",
                 stage.label(),
             );
-            // The observation must also land in a bucket, not just
+            // The observation must also land in the histogram, not just
             // bump the count — a histogram whose buckets never move
             // renders as a flat line in Prometheus.
             let h = &snap.stages.latency_ms[stage as usize];
             assert_eq!(
-                h.buckets.last().expect("+Inf bucket").cumulative_count,
-                1,
+                h.count,
+                expected,
                 "stage {} observation must be bucketed",
                 stage.label(),
             );
@@ -4049,8 +4056,8 @@ mod tests {
 
         // The per-phase family the ack path already paid atomics for
         // ticks on the same submit.
-        assert_eq!(snap.submit_ok_total(), 1);
-        assert_eq!(snap.idempotency_miss, 1);
+        assert_eq!(snap.submit_ok_total(), expected);
+        assert_eq!(snap.idempotency_miss, expected);
     }
 
     /// A write with no HNSW-bearing phase and no lexical dispatcher
@@ -4628,13 +4635,10 @@ mod tests {
                     return "-".into();
                 }
                 let target = (q * h.count as f64).ceil() as u64;
-                h.buckets
+                h.cumulative
                     .iter()
-                    .find(|b| b.cumulative_count >= target)
-                    .map_or_else(
-                        || "+Inf".into(),
-                        |b| b.le.map_or_else(|| "+Inf".into(), |le| format!("{le}")),
-                    )
+                    .position(|&cumulative| cumulative >= target)
+                    .map_or_else(|| "+Inf".into(), |i| format!("{}", h.le[i]))
             };
             let mean_us = if h.count == 0 {
                 0.0

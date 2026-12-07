@@ -13,73 +13,60 @@
 //! side bumps the atomics, `brain-server`'s `/metrics` exposition
 //! reads through [`RetrieverMetrics::snapshot`] on scrape.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use brain_telemetry::{
+    at_least, label_enum, Buckets, CounterVec, Histogram, HistogramSnapshot, HistogramVec, Labels,
+    Level, Unit, ENABLED,
+};
 
-use super::histograms::{WorkerHistogram, WorkerHistogramSnapshot};
+/// Bucket bounds (milliseconds) for the per-retriever lane latency
+/// histogram.
+pub static RETRIEVER_LATENCY_MS_BUCKETS: Buckets = Buckets {
+    le: &[
+        0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
+    ],
+    unit: Unit::Millis,
+};
 
-/// Bucket bounds (milliseconds) for the per-retriever latency
-/// histogram. Covers the sub-millisecond HNSW fast path through the
-/// ~1 s soft-timeout ceiling; `+Inf` catches a pathological lane.
-pub const RETRIEVER_LATENCY_MS_BUCKETS: &[f64] = &[
-    0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
-];
-
-/// Retriever lane label. Mirrors `brain_planner`'s `Retriever`
-/// discriminant, but kept local so the metric family doesn't couple
-/// its counter layout to a planner enum. Discriminants are append-only
-/// — they index counter slots observability reads by position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RetrieverKind {
-    Semantic = 0,
-    Lexical = 1,
-    Graph = 2,
+label_enum! {
+    pub enum RetrieverKind {
+        Semantic => "semantic",
+        Lexical => "lexical",
+        Graph => "graph",
+    }
 }
 
 /// Label values published by the retriever counter families, indexed
 /// by [`RetrieverKind`].
-pub const RETRIEVER_LABELS: &[&str] = &["semantic", "lexical", "graph"];
+pub const RETRIEVER_LABELS: &[&str] = RetrieverKind::NAMES;
 
 impl RetrieverKind {
-    fn idx(self) -> usize {
-        self as usize
-    }
-
+    /// Returns the exposition label without allocating.
     #[must_use]
     pub fn label(self) -> &'static str {
-        RETRIEVER_LABELS[self.idx()]
+        RETRIEVER_LABELS[self.index()]
     }
 }
 
 /// Metric family for the read-path retriever lanes. One `Arc` is
 /// shared between the RECALL handler (which records) and the
 /// `/metrics` exposition (which snapshots).
-#[derive(Debug)]
 pub struct RetrieverMetrics {
     /// Indexed by [`RetrieverKind`].
-    invocations_total: Vec<AtomicU64>,
+    invocations_total: CounterVec<RetrieverKind>,
     /// Indexed by [`RetrieverKind`].
-    candidates_total: Vec<AtomicU64>,
+    candidates_total: CounterVec<RetrieverKind>,
     /// One latency histogram per [`RetrieverKind`].
-    latency_ms: Vec<WorkerHistogram>,
+    latency_ms: HistogramVec<RetrieverKind>,
 }
 
 impl RetrieverMetrics {
     /// Construct a zeroed instance.
     #[must_use]
     pub fn new() -> Self {
-        let invocations_total = (0..RETRIEVER_LABELS.len())
-            .map(|_| AtomicU64::new(0))
-            .collect();
-        let candidates_total = (0..RETRIEVER_LABELS.len())
-            .map(|_| AtomicU64::new(0))
-            .collect();
-        let latency_ms = (0..RETRIEVER_LABELS.len())
-            .map(|_| WorkerHistogram::new(RETRIEVER_LATENCY_MS_BUCKETS))
-            .collect();
         Self {
-            invocations_total,
-            candidates_total,
-            latency_ms,
+            invocations_total: CounterVec::new(),
+            candidates_total: CounterVec::new(),
+            latency_ms: HistogramVec::new(&RETRIEVER_LATENCY_MS_BUCKETS),
         }
     }
 
@@ -88,36 +75,48 @@ impl RetrieverMetrics {
     /// (milliseconds). The RECALL handler calls this once per lane that
     /// actually ran (skipped lanes are not recorded — they weren't
     /// invoked).
+    #[inline]
     pub fn record(&self, retriever: RetrieverKind, elapsed_ms: f64, candidates: u64) {
-        let idx = retriever.idx();
-        self.invocations_total[idx].fetch_add(1, Ordering::Relaxed);
-        self.candidates_total[idx].fetch_add(candidates, Ordering::Relaxed);
-        self.latency_ms[idx].observe(elapsed_ms);
+        self.invocations_total.inc(retriever);
+        self.candidates_total.add(retriever, candidates);
+        if at_least(Level::Timers) {
+            self.latency_ms.observe_ms(retriever, elapsed_ms);
+        }
     }
 
-    /// Read-only snapshot for `/metrics`.
+    /// Allocates a snapshot with one entry per lane in label order.
     #[must_use]
     pub fn snapshot(&self) -> RetrieverMetricsSnapshot {
-        let invocations_total = self
-            .invocations_total
-            .iter()
-            .map(|c| c.load(Ordering::Relaxed))
+        let invocations_total = RetrieverKind::ALL
+            .into_iter()
+            .map(|kind| self.invocations_total.get(kind))
             .collect();
-        let candidates_total = self
-            .candidates_total
-            .iter()
-            .map(|c| c.load(Ordering::Relaxed))
+        let candidates_total = RetrieverKind::ALL
+            .into_iter()
+            .map(|kind| self.candidates_total.get(kind))
             .collect();
-        let latency_ms = self
-            .latency_ms
-            .iter()
-            .map(WorkerHistogram::snapshot)
-            .collect();
+        let latency_ms = if ENABLED {
+            self.latency_ms
+                .iter()
+                .map(|(_, histogram)| histogram)
+                .collect()
+        } else {
+            let empty = Histogram::new(&RETRIEVER_LATENCY_MS_BUCKETS).snapshot();
+            vec![empty; RetrieverKind::ALL.len()]
+        };
         RetrieverMetricsSnapshot {
             invocations_total,
             candidates_total,
             latency_ms,
         }
+    }
+}
+
+impl std::fmt::Debug for RetrieverMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RetrieverMetrics")
+            .field(&self.snapshot())
+            .finish()
     }
 }
 
@@ -133,7 +132,7 @@ impl Default for RetrieverMetrics {
 pub struct RetrieverMetricsSnapshot {
     pub invocations_total: Vec<u64>,
     pub candidates_total: Vec<u64>,
-    pub latency_ms: Vec<WorkerHistogramSnapshot>,
+    pub latency_ms: Vec<HistogramSnapshot>,
 }
 
 #[cfg(test)]
@@ -148,6 +147,13 @@ mod tests {
         m.record(RetrieverKind::Lexical, 1.0, 7);
         // Graph never invoked this run.
         let s = m.snapshot();
+        if !ENABLED {
+            assert_eq!(s.invocations_total, [0; RetrieverKind::ALL.len()]);
+            assert_eq!(s.candidates_total, [0; RetrieverKind::ALL.len()]);
+            assert_eq!(s.latency_ms.len(), RetrieverKind::ALL.len());
+            assert!(s.latency_ms.iter().all(|histogram| histogram.count == 0));
+            return;
+        }
         assert_eq!(s.invocations_total[RetrieverKind::Semantic as usize], 2);
         assert_eq!(s.candidates_total[RetrieverKind::Semantic as usize], 50);
         assert_eq!(s.invocations_total[RetrieverKind::Lexical as usize], 1);

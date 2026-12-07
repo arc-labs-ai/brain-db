@@ -17,6 +17,7 @@ brain-core = { path = "../brain-core" }
 # not the other so `reqwest` and `tokio` stay out of `brain-embed`, which is
 # the crate an embedder of the engine compiles.
 brain-embed = { path = "../brain-embed" }
+brain-telemetry = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
 parking_lot = { workspace = true }

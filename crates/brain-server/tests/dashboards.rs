@@ -104,6 +104,34 @@ fn context(dashboard: &str, panel: usize, title: &str, expr: &str, detail: &str)
 }
 
 #[test]
+fn resources_dashboard_shows_busy_time_and_task_queue_runtime() {
+    let expressions = dashboard_exprs();
+    for (panel, metric) in [
+        (
+            "Busy Time by Work and Shard (detailed)",
+            "brain_busy_seconds_total",
+        ),
+        (
+            "Executor busy vs task queues",
+            "brain_executor_busy_seconds_total",
+        ),
+        (
+            "Executor busy vs task queues",
+            "brain_task_queue_runtime_seconds_total",
+        ),
+    ] {
+        assert!(
+            expressions.iter().any(|(dashboard, _, title, expr)| {
+                dashboard == "resources"
+                    && title == panel
+                    && expr_metrics(expr).iter().any(|name| name == metric)
+            }),
+            "resources panel `{panel}` must query `{metric}`"
+        );
+    }
+}
+
+#[test]
 fn every_dashboard_metric_is_emitted() {
     let catalog = Catalog::parse();
     let mut violations = Vec::new();
