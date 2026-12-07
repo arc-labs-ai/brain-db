@@ -3,9 +3,9 @@
 //! Implements the post-commit text-indexing pipeline.
 //!
 //! Two indexers per shard (memory + statement), one per lexical scope. Each
-//! drains operations for every namespace and routes each operation to that
-//! namespace's own index. A namespace's documents are written only to that
-//! namespace's index. Both:
+//! drains operations for every space on the shard and routes each operation to
+//! the index of the `(namespace, space)` it names. A space's documents are
+//! written only to that space's own index. Both:
 //!
 //! - Run as detached `glommio::spawn_local` tasks in the shard
 //!   executor's default task queue — the same lane the request path
@@ -13,7 +13,8 @@
 //! - Use a bounded `flume` channel; on overflow the foreground
 //!   awaits the send (backpressure).
 //! - Drain via an async loop that borrows writers from a bounded pool; at most
-//!   one writer per namespace per scope is open at a time.
+//!   one writer per space per scope is open at a time, and at most
+//!   `WriterPermits::total()` across the process.
 //! - Group-commit on N=256 writes OR T=1 s, both overridable through
 //!   the `[index]` config keys `tantivy_commit_n` / `tantivy_commit_ms`.
 //! - Stamp the brain schema-version payload on
@@ -21,23 +22,34 @@
 //!   version.
 //! - Retry once on commit failure, then escalate to shard-fatal
 //!   — text indexing is correctness, not best-effort.
+//! - Erase a deleted space by closing its writer and removing its index
+//!   directory after the delete commits, so its plaintext leaves the disk
+//!   before the purge is acked.
 
+#[cfg(target_os = "linux")]
+mod erase;
 pub mod memory;
 pub mod rebuild;
 pub mod statement;
+mod updates;
 pub mod writer_heap;
+#[cfg(target_os = "linux")]
+mod writers;
 
 pub use memory::{
     reindex_with_questions, MemoryTextDispatcher, MemoryTextOp, ReindexError, ReindexOutcome,
 };
 pub use rebuild::{rebuild_memory_text, rebuild_statements, RebuildError, RebuildReport};
 pub use statement::{StatementTextDispatcher, StatementTextOp};
+pub use updates::{LexicalChange, LexicalUpdates};
+#[cfg(target_os = "linux")]
+use writers::{Checkout, OpenWriter, SpaceWriters};
 
-/// Resolves a namespace's lexical index directories through the shard's
-/// storage layout. A namespace's lexical index directories sit inside that
-/// namespace's own store directory — the one named by the address the shard's
-/// `namespaces.catalog` holds for it — and `brain_storage`'s layout is the
-/// single definition of where. Two namespaces never resolve to one directory.
+/// Resolves a space's lexical index directories through the shard's storage
+/// layout. A space's lexical index directories sit inside that space's own
+/// directory, under the namespace directory named by the address the shard's
+/// `namespaces.catalog` holds for it; `brain_storage`'s layout is the single
+/// definition of where. Two spaces never resolve to one directory.
 #[derive(Debug, Clone)]
 pub struct ShardLexicalDirs {
     catalog: std::sync::Arc<brain_storage::NamespaceCatalog>,
@@ -59,19 +71,22 @@ impl ShardLexicalDirs {
 impl brain_index::LexicalDirs for ShardLexicalDirs {
     fn dir(
         &self,
-        namespace: brain_core::NamespaceId,
+        space: brain_index::SpaceAddress,
         scope: brain_index::LexicalScope,
     ) -> Result<std::path::PathBuf, brain_index::LexicalOpenError> {
-        let paths = self.catalog.lookup(namespace).ok_or_else(|| {
+        let paths = self.catalog.lookup(space.namespace()).ok_or_else(|| {
             brain_index::LexicalOpenError::Unaddressed {
-                namespace,
-                reason: brain_storage::NamespaceCatalogError::UnknownNamespace(namespace.raw())
-                    .to_string(),
+                space,
+                reason: brain_storage::NamespaceCatalogError::UnknownNamespace(
+                    space.namespace().raw(),
+                )
+                .to_string(),
             }
         })?;
+        let space_paths = paths.space(space.space());
         Ok(match scope {
-            brain_index::LexicalScope::MemoryText => paths.memory_text_tantivy(),
-            brain_index::LexicalScope::StatementText => paths.statements_tantivy(),
+            brain_index::LexicalScope::MemoryText => space_paths.memory_text_tantivy(),
+            brain_index::LexicalScope::StatementText => space_paths.statements_tantivy(),
         })
     }
 }
@@ -81,7 +96,7 @@ impl brain_index::LexicalDirs for ShardLexicalDirs {
 pub fn lexical_indexes(dirs: ShardLexicalDirs) -> std::sync::Arc<brain_index::LexicalIndexes> {
     std::sync::Arc::new(brain_index::LexicalIndexes::new(
         std::sync::Arc::new(dirs),
-        brain_index::DEFAULT_RESIDENT_NAMESPACES,
+        brain_index::DEFAULT_RESIDENT_SPACES,
         brain_index::WriterPermits::new(brain_index::DEFAULT_WRITER_PERMITS),
     ))
 }
@@ -107,192 +122,75 @@ use std::time::Duration;
 /// Control-plane message for a live tantivy rebuild.
 #[cfg(target_os = "linux")]
 pub enum IndexerControl {
-    /// Close one namespace's writer, releasing tantivy's exclusive
-    /// per-directory lock so that namespace's index can be rebuilt from
-    /// authoritative redb and swapped into place. Every other namespace keeps
-    /// draining. Acked once the writer is closed. The namespace's uncommitted
-    /// batch is discarded, not flushed: every op in it was applied after its
-    /// redb commit, so the authoritative rows are in redb and the rebuild
-    /// reconstructs them.
+    /// Close one space's writer, releasing tantivy's exclusive per-directory
+    /// lock so that space's index can be rebuilt from authoritative redb and
+    /// swapped into place. Every other space keeps draining. Acked once the
+    /// writer is closed. The space's uncommitted batch is discarded, not
+    /// flushed: every op in it was applied after its redb commit, so the
+    /// authoritative rows are in redb and the rebuild reconstructs them.
     Quiesce {
-        namespace: brain_core::NamespaceId,
+        space: brain_index::SpaceAddress,
         ack: flume::Sender<()>,
     },
-    /// Resume draining for one namespace. The indexer asks the registry for
-    /// that namespace's handle again, so it picks up the post-swap index and
-    /// its commit generation. Acked once running again. A `Resume` for a
-    /// namespace that was never quiesced is acked and does nothing.
+    /// Resume draining for one space. The indexer asks the registry for that
+    /// space's handle again, so it picks up the post-swap index and its commit
+    /// generation. Acked once running again. A `Resume` for a space that was
+    /// never quiesced is acked and does nothing.
     Resume {
-        namespace: brain_core::NamespaceId,
+        space: brain_index::SpaceAddress,
         ack: flume::Sender<()>,
     },
 }
 
-/// Build the group-commit `IndexWriter` shared by both indexers: one writer
-/// thread, on the heap [`writer_heap::bytes`] holds for every lexical writer
-/// in this process. A caller must hold a [`brain_index::WriterPermit`] before
-/// calling it; the permit, not this function, bounds how many writer heaps
-/// exist.
+/// Remove one scope's index directory of a deleted space, off the reactor.
+/// The space's records are already committed as deleted; see [`erase`] for
+/// what a crash during removal leaves.
+///
+/// The caller has already closed the space's writer. The resident entry is
+/// released before and after the removal, so a handle opened in between is not
+/// left serving a directory that no longer exists. An absent directory is
+/// already erased.
 #[cfg(target_os = "linux")]
-pub(crate) fn build_indexer_writer(
-    handle: &brain_index::IndexHandle,
-) -> Result<tantivy::IndexWriter, tantivy::TantivyError> {
-    handle
-        .index
-        .writer_with_num_threads(1, writer_heap::bytes())
-}
-
-/// A per-scope writer pool that guarantees at most one writer per namespace
-/// per scope, and at most `WriterPermits::total()` writer heaps in the process
-/// across both scopes and every namespace. A namespace that is not being
-/// written to holds no writer, so a thousand-namespace shard allocates no more
-/// writer heap than a one-namespace shard under the same write load. Writers
-/// sitting in the pool are always freshly committed. When no permit is free,
-/// the caller defers; nothing is dropped and no heap is allocated past the
-/// pool.
-#[cfg(target_os = "linux")]
-pub(crate) struct NamespaceWriters<F> {
-    indexes: std::sync::Arc<brain_index::LexicalIndexes>,
+async fn erase_space_index(
+    indexes: &std::sync::Arc<brain_index::LexicalIndexes>,
+    space: brain_index::SpaceAddress,
     scope: brain_index::LexicalScope,
-    open: std::collections::HashMap<brain_core::NamespaceId, OpenWriter<F>>,
-    quiesced: std::collections::HashSet<brain_core::NamespaceId>,
-    clock: u64,
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) struct OpenWriter<F> {
-    pub writer: tantivy::IndexWriter,
-    pub fields: F,
-    pub commit_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    last_used: u64,
-    /// Held for as long as the writer exists; dropping it returns the slot to
-    /// the pool, so a writer can never outlive its permit.
-    _permit: brain_index::WriterPermit,
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) enum Checkout<F> {
-    /// The namespace's writer, removed from the pool. The caller must return
-    /// it with `give_back` or drop it with `discard`. Boxed so the three
-    /// payload-free variants don't each carry the writer's footprint.
-    Ready(Box<OpenWriter<F>>),
-    /// This namespace is quiesced for a rebuild. Its ops stay batched.
-    Quiesced,
-    /// Every writer permit is held and no open writer could be closed to free
-    /// one. The caller leaves the batch pending and retries on its next pass.
-    NoPermit,
-    /// The namespace's index, writer, or schema fields could not be opened or
-    /// resolved. The caller logs and drops this namespace's batch only.
-    Failed(String),
-}
-
-#[cfg(target_os = "linux")]
-impl<F> NamespaceWriters<F> {
-    pub(crate) fn new(
-        indexes: std::sync::Arc<brain_index::LexicalIndexes>,
-        scope: brain_index::LexicalScope,
-    ) -> Self {
-        Self {
-            indexes,
-            scope,
-            open: std::collections::HashMap::new(),
-            quiesced: std::collections::HashSet::new(),
-            clock: 0,
+) {
+    indexes.release(space);
+    let dir = match indexes.dirs().dir(space, scope) {
+        Ok(dir) => dir,
+        Err(error) => {
+            tracing::error!(
+                target: "brain_ops::text_indexer",
+                namespace = space.namespace().raw(),
+                space = %space.space().0,
+                ?scope,
+                %error,
+                "deleted space's lexical index could not be located; its directory remains",
+            );
+            return;
         }
-    }
-
-    pub(crate) fn quiesce(&mut self, namespace: brain_core::NamespaceId) -> bool {
-        let was_open = self.open.remove(&namespace).is_some();
-        self.quiesced.insert(namespace);
-        was_open
-    }
-
-    pub(crate) fn resume(&mut self, namespace: brain_core::NamespaceId) -> bool {
-        self.quiesced.remove(&namespace)
-    }
-
-    pub(crate) fn checkout<R>(
-        &mut self,
-        namespace: brain_core::NamespaceId,
-        resolve: R,
-    ) -> Checkout<F>
-    where
-        R: FnOnce(&brain_index::IndexHandle) -> Result<F, String>,
-    {
-        if self.quiesced.contains(&namespace) {
-            return Checkout::Quiesced;
-        }
-        if let Some(open) = self.open.remove(&namespace) {
-            return Checkout::Ready(Box::new(open));
-        }
-
-        let lexical = match self.indexes.get(namespace) {
-            Ok(lexical) => lexical,
-            Err(error) => return Checkout::Failed(error.to_string()),
-        };
-        let handle = match self.scope {
-            brain_index::LexicalScope::MemoryText => &lexical.memory_text,
-            brain_index::LexicalScope::StatementText => &lexical.statements,
-        };
-        let fields = match resolve(handle) {
-            Ok(fields) => fields,
-            Err(message) => return Checkout::Failed(message),
-        };
-        let writers = self.indexes.writers().clone();
-        let permit = match writers.try_acquire() {
-            Some(permit) => permit,
-            None => {
-                // Closing an idle writer frees its permit. A writer in the
-                // pool holds no uncommitted work, so this loses nothing.
-                let least_recent = self
-                    .open
-                    .iter()
-                    .min_by_key(|(_, open)| open.last_used)
-                    .map(|(namespace, _)| *namespace);
-                if let Some(namespace) = least_recent {
-                    drop(self.open.remove(&namespace));
-                }
-                match writers.try_acquire() {
-                    Some(permit) => permit,
-                    None => return Checkout::NoPermit,
-                }
-            }
-        };
-        let writer = match build_indexer_writer(handle) {
-            Ok(writer) => writer,
-            Err(error) => return Checkout::Failed(error.to_string()),
-        };
-        Checkout::Ready(Box::new(OpenWriter {
-            writer,
-            fields,
-            commit_gen: handle.commit_generation_counter(),
-            last_used: self.tick(),
-            _permit: permit,
-        }))
-    }
-
-    pub(crate) fn give_back(
-        &mut self,
-        namespace: brain_core::NamespaceId,
-        mut open: OpenWriter<F>,
-    ) {
-        open.last_used = self.tick();
-        self.open.insert(namespace, open);
-    }
-
-    /// Drop a writer rather than returning it to the pool, releasing its
-    /// permit. A caller whose commit failed uses this so the next pass builds
-    /// a fresh writer instead of reusing one in an unknown state.
-    #[allow(clippy::unused_self)]
-    pub(crate) fn discard(&mut self, open: OpenWriter<F>) {
-        drop(open);
-    }
-
-    fn tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
+    };
+    let removed = glommio::executor()
+        .spawn_blocking(move || erase::erase_index_dir(&dir))
+        .await;
+    indexes.release(space);
+    if let Err(error) = removed {
+        tracing::error!(
+            target: "brain_ops::text_indexer",
+            namespace = space.namespace().raw(),
+            space = %space.space().0,
+            ?scope,
+            %error,
+            "deleted space's lexical index could not be removed",
+        );
     }
 }
+
+/// An indexer that has stopped takes no more operations.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("the lexical indexer has stopped")]
+pub struct IndexerClosed;
 
 /// Default queue capacity — bounded queues with
 /// capacity 4096 by default.
@@ -341,18 +239,26 @@ mod tests {
         assert_eq!(p.interval, Duration::from_millis(1000));
     }
 
+    fn space(raw: u8) -> brain_core::SpaceId {
+        brain_core::SpaceId::from([raw; 16])
+    }
+
     #[test]
     fn an_unaddressed_namespace_is_refused_and_caches_nothing() {
         let root = tempfile::tempdir().expect("a shard root");
         let namespace = brain_core::NamespaceId::from(1);
+        let address = brain_index::SpaceAddress::new(namespace, space(1));
         let catalog =
             brain_storage::NamespaceCatalog::reconcile(root.path(), &[(2, "other".into())])
                 .expect("seed namespace addresses");
         let indexes = lexical_indexes(ShardLexicalDirs::from_catalog(catalog.clone()));
         indexes
-            .get(brain_core::NamespaceId::from(2))
+            .get(brain_index::SpaceAddress::new(
+                brain_core::NamespaceId::from(2),
+                space(1),
+            ))
             .expect("an addressable namespace opens");
-        let refused = indexes.get(namespace);
+        let refused = indexes.get(address);
         assert!(
             matches!(
                 refused,
@@ -360,13 +266,17 @@ mod tests {
             ),
             "an unaddressable namespace must be refused, got {refused:?}",
         );
-        assert!(!indexes.is_resident(namespace));
-        let expected = catalog.resolve(namespace).unwrap().memory_text_tantivy();
+        assert!(!indexes.is_resident(address));
+        let expected = catalog
+            .resolve(namespace)
+            .unwrap()
+            .space(space(1))
+            .memory_text_tantivy();
         assert!(!expected.exists());
         indexes
-            .get(namespace)
+            .get(address)
             .expect("open after address publication");
-        assert!(indexes.is_resident(namespace));
+        assert!(indexes.is_resident(address));
         assert!(expected.is_dir());
     }
 
@@ -376,14 +286,53 @@ mod tests {
         let namespace = brain_core::NamespaceId::from(1);
         let catalog =
             brain_storage::NamespaceCatalog::reconcile(root.path(), &[(1, "acme".into())]).unwrap();
-        let expected = catalog.resolve(namespace).unwrap().memory_text_tantivy();
+        let expected = catalog
+            .resolve(namespace)
+            .unwrap()
+            .space(space(1))
+            .memory_text_tantivy();
         let dirs = ShardLexicalDirs::from_catalog(catalog);
         std::fs::remove_file(brain_storage::ShardPaths::at(root.path()).namespace_catalog())
             .unwrap();
         assert_eq!(
-            brain_index::LexicalDirs::dir(&dirs, namespace, brain_index::LexicalScope::MemoryText)
-                .unwrap(),
+            brain_index::LexicalDirs::dir(
+                &dirs,
+                brain_index::SpaceAddress::new(namespace, space(1)),
+                brain_index::LexicalScope::MemoryText,
+            )
+            .unwrap(),
             expected,
         );
+    }
+
+    /// A space's indexes resolve inside that space's directory, so two spaces
+    /// of one namespace never share an index and the namespace directory
+    /// itself holds none.
+    #[test]
+    fn each_space_of_a_namespace_resolves_to_its_own_index_directory() {
+        let root = tempfile::tempdir().expect("a shard root");
+        let namespace = brain_core::NamespaceId::from(1);
+        let catalog =
+            brain_storage::NamespaceCatalog::reconcile(root.path(), &[(1, "acme".into())]).unwrap();
+        let namespace_root = catalog.resolve(namespace).unwrap().root().to_path_buf();
+        let dirs = ShardLexicalDirs::from_catalog(catalog);
+        let resolve = |raw, scope| {
+            brain_index::LexicalDirs::dir(
+                &dirs,
+                brain_index::SpaceAddress::new(namespace, space(raw)),
+                scope,
+            )
+            .unwrap()
+        };
+        for scope in [
+            brain_index::LexicalScope::MemoryText,
+            brain_index::LexicalScope::StatementText,
+        ] {
+            let a = resolve(1, scope);
+            let b = resolve(2, scope);
+            assert_ne!(a, b);
+            assert!(a.starts_with(namespace_root.join("spaces").join(space(1).0.to_string())));
+            assert_ne!(a.parent(), Some(namespace_root.as_path()));
+        }
     }
 }

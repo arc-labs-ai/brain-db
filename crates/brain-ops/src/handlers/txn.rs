@@ -1741,37 +1741,8 @@ where
         }
     }
 
-    // Post-commit index cleanup for the txn's tombstones, mirroring the
-    // direct FORGET handler. The writer's Tombstone phase updates redb +
-    // the memory HNSW, but the lexical (tantivy) row and the HyPE
-    // question-vectors are maintained outside the write path — without
-    // this, an in-txn FORGET would leave the memory searchable via the
-    // lexical lane and keep its hypothetical-question vectors live.
-    // `buffer.tombstoned` holds exactly the ids an in-txn FORGET
-    // tombstoned; both cleanups are idempotent and best-effort, so a
-    // memory that was encoded-then-forgotten in the same txn (never
-    // indexed) is a harmless no-op.
-    // Which tombstoned ids were hard-forgotten — the lexical indexer must
-    // physically purge their text, not just tombstone the doc. An id
-    // forgotten more than once in the txn counts as hard if any of its
-    // forgets was Hard.
-    let hard_forgotten: HashSet<MemoryId> = buffer
-        .forgets
-        .iter()
-        .filter(|f| matches!(f.mode, ForgetMode::Hard))
-        .map(|f| f.memory_id)
-        .collect();
-    for memory_id in &buffer.tombstoned {
-        if let Some(dispatcher) = ctx.memory_text_dispatcher.as_ref() {
-            dispatcher
-                .dispatch(crate::index::text_indexer::MemoryTextOp::Forget {
-                    id: *memory_id,
-                    hard: hard_forgotten.contains(memory_id),
-                })
-                .await;
-        }
-    }
-
+    // The writer removed the tombstoned memories' lexical documents when the
+    // write committed; their HyPE question vectors are retired here.
     let cleanup = PendingHypeCleanup::new(namespace, std::mem::take(&mut buffer.tombstoned));
     let _pass = cleanup
         .as_ref()
@@ -1795,7 +1766,6 @@ where
         operations_applied: ops_applied,
     };
     drop(buffer);
-    drop(hard_forgotten);
     if let Some(cleanup) = cleanup.as_ref() {
         cleanup.run_pass(ctx).await;
         store.clear_completed_hype(req.txn_id, cleanup);

@@ -15,7 +15,7 @@ use tracing::Instrument;
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, PendingCapacity, SharedHnsw, Writer};
 use brain_metadata::MetadataDb;
-use brain_ops::index::text_indexer::{MemoryTextDispatcher, MemoryTextOp};
+use brain_ops::index::text_indexer::{LexicalUpdates, MemoryTextDispatcher, MemoryTextOp};
 use brain_ops::test_support::{run_in_glommio, single_body};
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::SharedMetadataDb;
@@ -76,13 +76,40 @@ fn build_fixture() -> Fixture {
 }
 
 fn build_fixture_with_index(shared: SharedHnsw, hnsw_writer: Writer) -> Fixture {
-    build_fixture_with_cascade(shared, hnsw_writer, None)
+    build_fixture_with_cascade(shared, hnsw_writer, None, LexicalUpdates::default())
+}
+
+/// A fixture whose writer publishes its memory lexical changes to the
+/// returned queue.
+fn build_fixture_with_lexical(
+    shared: SharedHnsw,
+    hnsw_writer: Writer,
+) -> (Fixture, flume::Receiver<MemoryTextOp>) {
+    let (dispatcher, receiver) = MemoryTextDispatcher::channel(64);
+    let lexical = LexicalUpdates::new(Some(Arc::new(dispatcher)), None);
+    (
+        build_fixture_with_cascade(shared, hnsw_writer, None, lexical),
+        receiver,
+    )
+}
+
+fn build_default_fixture_with_lexical() -> (Fixture, flume::Receiver<MemoryTextOp>) {
+    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    build_fixture_with_lexical(shared, hnsw_writer)
+}
+
+/// Discard the documents the fixture's encodes indexed.
+fn drain_written(receiver: &flume::Receiver<MemoryTextOp>) {
+    while let Ok(op) = receiver.try_recv() {
+        assert!(matches!(op, MemoryTextOp::Upsert { .. }), "{op:?}");
+    }
 }
 
 fn build_fixture_with_cascade(
     shared: SharedHnsw,
     hnsw_writer: Writer,
     cascade: Option<flume::Sender<brain_ops::ForgetCascadeJob>>,
+    lexical: LexicalUpdates,
 ) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let db_path = tempdir.path().join("metadata.redb");
@@ -93,6 +120,7 @@ fn build_fixture_with_cascade(
     if let Some(sender) = cascade {
         writer.set_forget_cascade_sender(sender);
     }
+    writer.set_lexical_updates(lexical.clone());
     let executor = brain_ops::test_support::executor_sharing_stores(
         Arc::new(MockDispatcher),
         shared,
@@ -101,7 +129,8 @@ fn build_fixture_with_cascade(
     );
 
     Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor),
+        ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
+            .with_lexical_updates(lexical),
         _tempdir: tempdir,
     }
 }
@@ -393,7 +422,8 @@ fn forget_counts_live_edges_and_hides_them_when_cascade_is_full() {
         for transactional in [false, true] {
             let (sender, receiver) = flume::bounded(0);
             let (index, writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-            let fix = build_fixture_with_cascade(index, writer, Some(sender));
+            let fix =
+                build_fixture_with_cascade(index, writer, Some(sender), LexicalUpdates::default());
             let caller = brain_ops::RequestCaller::for_tests().with_session_id([110; 16]);
             let memory = encode(&fix, [111; 16], "memory to forget").await;
             let peer = encode(&fix, [112; 16], "memory to inspect").await;
@@ -611,14 +641,10 @@ fn forget_pending_capacity_refusal_keeps_search_aids() {
         let (index, writer) =
             SharedHnsw::new_with_pending_capacity(IndexParams::default_v1(), capacity).unwrap();
         let reservation = writer.try_reserve(1).unwrap();
-        let mut fix = build_fixture_with_index(index, writer);
+        let (fix, receiver) = build_fixture_with_lexical(index, writer);
         let memory_id = encode(&fix, [52; 16], "forget after capacity returns").await;
         seed_hype_vectors(&fix, memory_id, 3);
-
-        let (dispatcher, receiver) = MemoryTextDispatcher::channel(2);
-        fix.ctx = fix
-            .ctx
-            .with_memory_text_dispatcher(Some(Arc::new(dispatcher)));
+        drain_written(&receiver);
         let mid = brain_core::MemoryId::from(memory_id);
         let store = brain_ops::test_support::store_of_memory(&fix.ctx, mid);
         let memory_is_active = || {
@@ -658,7 +684,8 @@ fn forget_pending_capacity_refusal_keeps_search_aids() {
         assert!(!memory_is_active());
         assert!(matches!(
             receiver.try_recv().unwrap(),
-            MemoryTextOp::Forget { id, hard: false } if id == mid
+            MemoryTextOp::Forget { id, space, hard: false }
+                if id == mid && space == fix.ctx.executor.caller_space
         ));
         assert!(!has_hype_vectors(&fix, memory_id));
     })
@@ -720,16 +747,14 @@ fn forget_hype_saturation_waits_for_admission() {
     let holders = run_in_glommio(|| async {
         let mut holders = Vec::new();
         for other_slots in [1, 64] {
-            let mut fix = build_fixture();
+            let (fix, lexical_rx) = build_default_fixture_with_lexical();
             let first = encode(&fix, [70; 16], "first HyPE owner").await;
             let second = encode(&fix, [71; 16], "second HyPE owner").await;
             let other = encode(&fix, [72; 16], "unrelated HyPE owner").await;
             seed_hype_vectors(&fix, first, 2);
             seed_hype_vectors(&fix, second, 2);
             seed_hype_vectors(&fix, other, other_slots);
-
-            let (lexical, lexical_rx) = MemoryTextDispatcher::channel(2);
-            fix.ctx = fix.ctx.with_memory_text_dispatcher(Some(Arc::new(lexical)));
+            drain_written(&lexical_rx);
             let failures_before = fix.ctx.hype_cleanup().failures();
             let (release, done, holder) = hold_aid_writer(&fix).await;
 
@@ -795,13 +820,12 @@ fn forget_txn_commit_waits_for_admission_and_replay_returns_cached_response() {
     }
 
     let holder = run_in_glommio(|| async {
-        let mut fix = build_fixture();
+        let (fix, lexical_rx) = build_default_fixture_with_lexical();
         let first = encode(&fix, [77; 16], "HyPE worker owner").await;
         let buffered = encode(&fix, [78; 16], "buffered HyPE owner").await;
         seed_hype_vectors(&fix, first, 2);
         seed_hype_vectors(&fix, buffered, 2);
-        let (lexical, lexical_rx) = MemoryTextDispatcher::channel(2);
-        fix.ctx = fix.ctx.with_memory_text_dispatcher(Some(Arc::new(lexical)));
+        drain_written(&lexical_rx);
         let failures_before = fix.ctx.hype_cleanup().failures();
         let (release, done, holder) = hold_aid_writer(&fix).await;
         let first_task = glommio::spawn_local(
@@ -879,11 +903,10 @@ fn forget_txn_commit_waits_for_admission_and_replay_returns_cached_response() {
 #[test]
 fn restore_waits_for_forget_cleanup_and_reactivates_without_aids() {
     let holder = run_in_glommio(|| async {
-        let mut fix = build_fixture();
+        let (fix, lexical_rx) = build_default_fixture_with_lexical();
         let memory_id = encode(&fix, [75; 16], "restore HyPE owner").await;
         seed_hype_vectors(&fix, memory_id, 2);
-        let (lexical, lexical_rx) = MemoryTextDispatcher::channel(1);
-        fix.ctx = fix.ctx.with_memory_text_dispatcher(Some(Arc::new(lexical)));
+        drain_written(&lexical_rx);
         let failures_before = fix.ctx.hype_cleanup().failures();
         let (release, done, holder) = hold_aid_writer(&fix).await;
 

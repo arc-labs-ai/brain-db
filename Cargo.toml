@@ -23,7 +23,10 @@ members = [
     "crates/brain-server",
     "crates/brain-http",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "crates/vendor/gliner-rs"]
+
+[patch.crates-io]
+gliner-rs = { path = "crates/vendor/gliner-rs" }
 
 [workspace.package]
 edition = "2021"

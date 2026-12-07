@@ -1,6 +1,7 @@
 //! Durable lexical candidates under the pinned generation's derived directory.
 
 use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use brain_index::{tantivy_shard::tokenizer::lexical_terms, RankedItem};
 use redb::{
@@ -27,8 +28,7 @@ const LOOKUP_STEPS: u64 = 262_144;
 pub struct LexicalCounters {
     source_rows: u64,
     posting_entries: u64,
-    predicate_evaluations: u64,
-    predicate_rejections: u64,
+    predicate: PredicateWork,
 }
 
 impl LexicalCounters {
@@ -40,12 +40,67 @@ impl LexicalCounters {
         self.posting_entries
     }
 
-    pub const fn predicate_evaluations(&self) -> u64 {
-        self.predicate_evaluations
+    pub fn into_predicate(self) -> PredicateWork {
+        self.predicate
+    }
+}
+
+#[derive(Default)]
+pub struct PredicateWork {
+    evaluations: u64,
+    rejections: u64,
+    accepted: u64,
+    elapsed: Duration,
+}
+
+impl PredicateWork {
+    pub fn evaluate(&mut self, predicate: impl FnOnce() -> bool) -> bool {
+        let started = Instant::now();
+        let accepted = predicate();
+        self.elapsed = self.elapsed.saturating_add(started.elapsed());
+        self.evaluations = self.evaluations.saturating_add(1);
+        self.rejections = self.rejections.saturating_add(u64::from(!accepted));
+        self.accepted = self.accepted.saturating_add(u64::from(accepted));
+        accepted
     }
 
-    pub const fn predicate_rejections(&self) -> u64 {
-        self.predicate_rejections
+    pub const fn evaluations(&self) -> u64 {
+        self.evaluations
+    }
+
+    pub const fn rejections(&self) -> u64 {
+        self.rejections
+    }
+
+    pub const fn accepted(&self) -> u64 {
+        self.accepted
+    }
+
+    pub const fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn exact_recall_observation_counters_saturate_predicate() {
+        let mut work = PredicateWork {
+            evaluations: u64::MAX - 1,
+            rejections: u64::MAX - 1,
+            accepted: u64::MAX - 1,
+            elapsed: Duration::MAX,
+        };
+        assert!(!work.evaluate(|| false));
+        assert!(!work.evaluate(|| false));
+        assert!(work.evaluate(|| true));
+        assert!(work.evaluate(|| true));
+        assert_eq!(work.accepted(), u64::MAX);
+        assert_eq!(work.evaluations(), u64::MAX);
+        assert_eq!(work.rejections(), u64::MAX);
+        assert_eq!(work.elapsed(), Duration::MAX);
     }
 }
 
@@ -135,7 +190,7 @@ impl ResidentSpaceUse {
                     checkpoint()?;
                     let (id, stored) = entry.map_err(ResidentSpaceRecordsError::from)?;
                     if let Some(work) = counters.as_deref_mut() {
-                        work.source_rows += 1;
+                        work.source_rows = work.source_rows.saturating_add(1);
                     }
                     let id = MemoryId::from_be_bytes(id.value());
                     let row = stored.value();
@@ -220,16 +275,15 @@ impl ResidentSpaceUse {
                 )?;
                 let id = MemoryId::from_be_bytes(id.map_err(index_error)?.value());
                 if let Some(work) = counters.as_deref_mut() {
-                    work.posting_entries += 1;
+                    work.posting_entries = work.posting_entries.saturating_add(1);
                 }
                 let Some(row) = self.read_memory_from(memories, id)? else {
                     continue;
                 };
-                let accepted = accepts(&row);
-                if let Some(work) = counters.as_deref_mut() {
-                    work.predicate_evaluations += 1;
-                    work.predicate_rejections += u64::from(!accepted);
-                }
+                let accepted = match counters.as_deref_mut() {
+                    Some(work) => work.predicate.evaluate(|| accepts(&row)),
+                    None => accepts(&row),
+                };
                 if accepted {
                     let at_capacity = matches.len() >= candidate_ceiling;
                     let candidate = matches.entry(id);

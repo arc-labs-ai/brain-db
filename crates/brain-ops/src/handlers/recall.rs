@@ -41,7 +41,9 @@
 
 use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
-use std::sync::{atomic::AtomicBool, Arc};
+use std::fmt::Write as _;
+#[cfg(test)]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{EntityId, MemoryId, SessionId};
@@ -54,8 +56,9 @@ use brain_planner::executor::{
     ResidentSpaceRecordsError, ResidentSpaceUse,
 };
 use brain_planner::query::{
-    AnnTopK, BoundQuery, Filter, Fuse, Hydrate, LexicalTopK, Limit, LogicalPlan, LogicalPlanError,
-    OperatorMetrics, PhysicalPlan, QueryScope, RowPredicateSummary, ScopeScan,
+    AnnTopK, BoundQuery, Estimate, ExactRecallPlan, Filter, Fuse, Hydrate, LexicalTopK, Limit,
+    LogicalPlan, LogicalPlanError, OperatorMetrics, PhysicalPlan, QueryScope, RowPredicateSummary,
+    ScopeScan,
 };
 use brain_planner::retrieval::executor::{
     execute as retrieval_execute, ExecutionError, QueryMetadata, QueryResult, RerankOutcome,
@@ -225,15 +228,16 @@ pub async fn handle_recall(
     resolve_gathered(gathered, &req, ctx, recall_started)
 }
 
-// Resident recall plans carry a deadline 30 seconds after binding starts.
-const RESIDENT_RECALL_DEADLINE: Duration = Duration::from_secs(30);
-
 fn refuse_unsupported_resident_recall(req: &mut RecallRequest) -> Result<(), OpError> {
     if req.scope != RecallScopeWire::Space {
         return Err(OpError::InvalidRequest(
             "recall requires exactly one space".into(),
         ));
     }
+    req.session_filter = req
+        .session_filter
+        .take()
+        .filter(|sessions| !sessions.is_empty());
     normalize_recall_request(req)?;
     if req.txn_id.is_some() {
         return Err(OpError::InvalidRequest(
@@ -323,10 +327,53 @@ pub struct ResidentRecall {
     embed_ms: f64,
 }
 
+#[derive(Clone, Copy)]
+enum SemanticInput {
+    Present,
+    Absent,
+    Deferred,
+}
+
+fn exact_resident_recall_plan(
+    req: &RecallRequest,
+    semantic: SemanticInput,
+    identity: brain_storage::SpaceIdentity,
+    deadline: Instant,
+) -> Result<(std::num::NonZeroUsize, ExactRecallPlan), OpError> {
+    let dimension = match semantic {
+        SemanticInput::Present | SemanticInput::Deferred => Some(brain_embed::VECTOR_DIM),
+        SemanticInput::Absent => None,
+    };
+    let (bound, logical) = bind_resident_recall(req, dimension, identity, deadline)?;
+    Ok((bound.limit(), lower_resident_recall(&bound, &logical)?))
+}
+
+/// Inspect exact passage RECALL using an already authorized generation.
+pub fn explain_resident_recall(
+    mut req: RecallRequest,
+    identity: brain_storage::SpaceIdentity,
+    deadline: Instant,
+) -> Result<brain_protocol::QueryExplainResponse, OpError> {
+    refuse_unsupported_resident_recall(&mut req)?;
+    let (limit, known) =
+        exact_resident_recall_plan(&req, SemanticInput::Absent, identity, deadline)?;
+    let if_embedded = if req.cue_text.is_empty() {
+        None
+    } else {
+        let (_, plan) =
+            exact_resident_recall_plan(&req, SemanticInput::Deferred, identity, deadline)?;
+        Some(plan)
+    };
+    Ok(brain_protocol::QueryExplainResponse {
+        plan_text: known.explain(limit, if_embedded.as_ref()),
+        estimated_cost_ms: 0.0,
+    })
+}
+
 fn lower_resident_recall(
     bound: &BoundQuery,
     logical: &LogicalPlan,
-) -> Result<brain_planner::query::ExactRecallPlan, OpError> {
+) -> Result<ExactRecallPlan, OpError> {
     PhysicalPlan::lower_exact_recall(bound, logical).map_err(OpError::RecallLowering)
 }
 
@@ -382,19 +429,23 @@ impl ResidentRecall {
     pub fn execute<K: brain_metadata::SubjectDataKeys>(
         self,
         resident: &ResidentSpaceUse,
-        cancel: Arc<AtomicBool>,
+        deadline: QueryDeadline,
         keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
     ) -> Result<RecallResponseFrame, OpError> {
-        let (bound, logical) = bind_resident_recall(
+        deadline.check().map_err(OpError::RecallInterrupted)?;
+        let semantic = if self.query_vector.is_some() {
+            SemanticInput::Present
+        } else {
+            SemanticInput::Absent
+        };
+        let (limit, plan) = exact_resident_recall_plan(
             &self.request,
-            self.query_vector.as_ref().map(|(_, vector)| vector.len()),
+            semantic,
             resident.identity(),
-            Instant::now() + RESIDENT_RECALL_DEADLINE,
+            deadline.expires_at(),
         )?;
+        let identity = plan.scope().identity();
         let req = self.request;
-        let limit = bound.limit();
-        let plan = lower_resident_recall(&bound, &logical)?;
-        let deadline = QueryDeadline::new(bound.deadline(), cancel);
         let inputs = ExactRecallInputs::new(
             &req.cue_text,
             self.query_vector
@@ -405,7 +456,7 @@ impl ResidentRecall {
         let (matches, metrics) = resident
             .execute_exact_recall(
                 &plan,
-                deadline,
+                deadline.clone(),
                 inputs,
                 |row| {
                     row.salience >= req.salience_floor
@@ -429,7 +480,7 @@ impl ResidentRecall {
                 keys,
                 req.trace,
             )
-            .map_err(|error| resident_recall_execution_error(bound.scope().identity(), error))?
+            .map_err(|error| resident_recall_execution_error(identity, error))?
             .into_parts();
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
@@ -493,11 +544,12 @@ impl ResidentRecall {
         )?;
         let trace = resident_recall_trace(
             metrics.as_ref().map(ResidentTraceStages::from),
-            bound.scope().identity().space(),
+            identity.space(),
             self.embed_ms,
             &ids,
             &answer,
         );
+        deadline.check().map_err(OpError::RecallInterrupted)?;
         Ok(recall_frame(memories, &answer, None, trace))
     }
 }
@@ -511,6 +563,8 @@ struct ResidentTraceLane<'a> {
     frame_opens: u64,
     rows_scored: u64,
     dead_rows: u64,
+    source_rows: u64,
+    posting_entries: u64,
 }
 
 impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
@@ -524,6 +578,8 @@ impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
             frame_opens: lane.frame_opens(),
             rows_scored: lane.rows_scored(),
             dead_rows: lane.dead_rows(),
+            source_rows: lane.rows_visited(),
+            posting_entries: lane.posting_entries(),
         }
     }
 }
@@ -535,6 +591,7 @@ struct ResidentTraceStages<'a> {
     limit: Option<OperatorMetrics>,
     fusion_details: &'a [FusedItem],
     dropped_by_limit: &'a [RankedItemId],
+    operators: String,
     elapsed: Duration,
 }
 
@@ -547,9 +604,46 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
             limit: metrics.limit(),
             fusion_details: metrics.fusion_details(),
             dropped_by_limit: metrics.dropped_by_limit(),
+            operators: resident_operator_detail(metrics.observations()),
             elapsed: metrics.elapsed(),
         }
     }
+}
+
+fn resident_operator_detail(
+    operators: impl IntoIterator<Item = (&'static str, Estimate, Option<OperatorMetrics>)>,
+) -> String {
+    let mut detail = String::from("operators=v1");
+    for (name, estimate, measured) in operators {
+        write!(detail, " {name}:").expect("writing to String");
+        match estimate {
+            Estimate::Exact(rows) => write!(detail, "exact({rows})"),
+            Estimate::Estimated(rows) => write!(detail, "estimated({rows})"),
+            Estimate::Unknown => write!(detail, "unknown"),
+        }
+        .expect("writing to String");
+        if let Some(metrics) = measured {
+            let counts = metrics.counts();
+            let micros = u64::try_from(metrics.elapsed().as_micros()).unwrap_or(u64::MAX);
+            write!(
+                detail,
+                ":{},{},{},{},{}",
+                counts.rows(),
+                counts.candidates(),
+                micros,
+                counts.bytes(),
+                counts.fanout(),
+            )
+            .expect("writing to String");
+        } else {
+            detail.push_str(":skipped");
+        }
+    }
+    detail
+}
+
+fn resident_wire_count(count: u64) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 fn resident_trace_retriever(
@@ -572,17 +666,26 @@ fn resident_trace_retriever(
         lane.predicate_evaluations, lane.predicate_rejections,
     );
     if retriever == Retriever::Semantic {
-        status_detail.push_str(&format!(
+        write!(
+            status_detail,
             " confidence_rejections={}",
             lane.confidence_rejections
-        ));
+        )
+        .expect("writing to String");
+    } else {
+        write!(
+            status_detail,
+            " source_rows={} posting_entries={}",
+            lane.source_rows, lane.posting_entries
+        )
+        .expect("writing to String");
     }
     RecallTraceRetriever {
         name,
         status: RecallTraceRetrieverStatus::Success,
         status_detail,
         latency_ms: lane.operator.elapsed().as_secs_f64() * 1000.0,
-        candidate_count: lane.operator.counts().candidates() as u32,
+        candidate_count: resident_wire_count(lane.operator.counts().candidates()),
         candidates: lane
             .candidates
             .iter()
@@ -609,12 +712,12 @@ fn resident_recall_trace(
     answer: &brain_planner::resolution::Answer,
 ) -> Option<Box<RecallTrace>> {
     let stages = stages?;
-    let before = stages
-        .fusion
-        .map_or(0, |operator| operator.counts().candidates() as u32);
-    let after_limit = stages
-        .limit
-        .map_or(0, |operator| operator.counts().candidates() as u32);
+    let before = stages.fusion.map_or(0, |operator| {
+        resident_wire_count(operator.counts().candidates())
+    });
+    let after_limit = stages.limit.map_or(0, |operator| {
+        resident_wire_count(operator.counts().candidates())
+    });
     let fusion = (!stages.fusion_details.is_empty()).then(|| RecallTraceFusion {
         items: stages
             .fusion_details
@@ -635,9 +738,12 @@ fn resident_recall_trace(
             })
             .collect(),
     });
+    let mut lexical = resident_trace_retriever(Retriever::Lexical, stages.lexical.as_ref());
+    lexical.status_detail.push_str(" | ");
+    lexical.status_detail.push_str(&stages.operators);
     Some(Box::new(RecallTrace {
         retrievers: vec![
-            resident_trace_retriever(Retriever::Lexical, stages.lexical.as_ref()),
+            lexical,
             resident_trace_retriever(Retriever::Semantic, stages.semantic.as_ref()),
         ],
         space_reads: stages
@@ -3222,7 +3328,7 @@ mod tests {
             &req,
             None,
             identity,
-            Instant::now() + RESIDENT_RECALL_DEADLINE,
+            Instant::now() + Duration::from_secs(30),
         )
         .expect("valid recall plan");
         let bare_lane = LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 1).unwrap());
@@ -4143,10 +4249,11 @@ mod tests {
                 rerank_score: None,
             })
             .collect();
+        let over_wire_count = u64::from(u32::MAX) + 1;
         let stages = ResidentTraceStages {
             lexical: None,
             semantic: Some(ResidentTraceLane {
-                operator: measured(84, 80, 4),
+                operator: measured(84, over_wire_count, 4),
                 candidates: &candidates,
                 predicate_evaluations: 83,
                 predicate_rejections: 1,
@@ -4154,11 +4261,33 @@ mod tests {
                 frame_opens: 81,
                 rows_scored: 81,
                 dead_rows: 1,
+                source_rows: 84,
+                posting_entries: 0,
             }),
-            fusion: Some(measured(0, 80, 1)),
+            fusion: Some(measured(0, over_wire_count + 1, 1)),
             limit: Some(measured(0, 1, 0)),
             fusion_details: &fusion_details,
             dropped_by_limit: dropped,
+            operators: resident_operator_detail([
+                ("lexical-access", Estimate::Estimated(0), None),
+                (
+                    "semantic-access",
+                    Estimate::Exact(84),
+                    Some(measured(84, over_wire_count, 4)),
+                ),
+                (
+                    "semantic-filter",
+                    Estimate::Unknown,
+                    Some(measured(82, 83, 1)),
+                ),
+                (
+                    "single-lane-rrf",
+                    Estimate::Unknown,
+                    Some(measured(80, 80, 1)),
+                ),
+                ("limit", Estimate::Unknown, Some(measured(1, 80, 0))),
+                ("hydrate", Estimate::Unknown, Some(measured(1, 1, u64::MAX))),
+            ]),
             elapsed: Duration::from_millis(10),
         };
 
@@ -4187,13 +4316,23 @@ mod tests {
             panic!("expected lexical and semantic retrievers");
         };
         assert_eq!(lexical.status, RecallTraceRetrieverStatus::Skipped);
-        assert_eq!(lexical.status_detail, "no query signal");
+        assert_eq!(
+            lexical.status_detail,
+            concat!(
+                "no query signal | operators=v1 lexical-access:estimated(0):skipped",
+                " semantic-access:exact(84):84,4294967296,4000,0,0",
+                " semantic-filter:unknown:82,83,1000,0,0",
+                " single-lane-rrf:unknown:80,80,1000,0,0",
+                " limit:unknown:1,80,0,0,0",
+                " hydrate:unknown:1,1,18446744073709551615,0,0",
+            ),
+        );
         assert_eq!(semantic.status, RecallTraceRetrieverStatus::Success);
         assert_eq!(
             semantic.status_detail,
             "predicate_evaluations=83 predicate_rejections=1 confidence_rejections=1",
         );
-        assert_eq!(semantic.candidate_count, 80);
+        assert_eq!(semantic.candidate_count, u32::MAX);
         assert_eq!(semantic.candidates[0].item_id, expected[0]);
         assert_eq!(semantic.candidates[0].score, 0.875);
         assert_eq!(semantic.latency_ms, 4.0);
@@ -4207,18 +4346,18 @@ mod tests {
                 frames_opened: Some(81),
                 rows_scored: Some(81),
                 rows_dropped_dead: Some(1),
-                hits: 80,
+                hits: over_wire_count,
                 latency_micros: 4000,
             }],
         );
-        assert_eq!(trace.filter_chain.before, 80);
-        assert_eq!(trace.filter_chain.after_type, 80);
-        assert_eq!(trace.filter_chain.after_temporal, 80);
-        assert_eq!(trace.filter_chain.after_confidence, 80);
-        assert_eq!(trace.filter_chain.after_tombstone, 80);
-        assert_eq!(trace.filter_chain.after_supersession, 80);
+        assert_eq!(trace.filter_chain.before, u32::MAX);
+        assert_eq!(trace.filter_chain.after_type, u32::MAX);
+        assert_eq!(trace.filter_chain.after_temporal, u32::MAX);
+        assert_eq!(trace.filter_chain.after_confidence, u32::MAX);
+        assert_eq!(trace.filter_chain.after_tombstone, u32::MAX);
+        assert_eq!(trace.filter_chain.after_supersession, u32::MAX);
         assert!(trace.filter_chain.dropped_by_confidence.is_empty());
-        assert_eq!(trace.filter_chain.after_as_of, 80);
+        assert_eq!(trace.filter_chain.after_as_of, u32::MAX);
         assert_eq!(trace.filter_chain.after_limit, 1);
         assert_eq!(
             trace.filter_chain.dropped_by_limit,
@@ -4355,7 +4494,7 @@ mod tests {
         .expect("valid test identity");
         let mut req = req_with_max(0);
         refuse_unsupported_resident_recall(&mut req).expect("supported recall");
-        let deadline = Instant::now() + RESIDENT_RECALL_DEADLINE;
+        let deadline = Instant::now() + Duration::from_secs(30);
         let (bound, plan) =
             bind_resident_recall(&req, Some(brain_embed::VECTOR_DIM), identity, deadline)
                 .expect("valid recall plan");
@@ -4374,6 +4513,77 @@ mod tests {
             bind_resident_recall(&req, None, identity, deadline).expect("valid empty plan");
         assert_eq!(bound.row_predicate(), RowPredicateSummary::Filtered);
         assert!(matches!(plan, LogicalPlan::Empty(_)));
+    }
+
+    #[test]
+    fn exact_recall_explain_uses_shared_lowering() {
+        let identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::allocate(),
+            brain_core::SpaceId(uuid::Uuid::from_u128(1)),
+            uuid::Uuid::from_u128(2),
+        )
+        .expect("valid test identity");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut req = req_with_max(u32::MAX);
+        let cue = "private cue and payload sentinel";
+        req.cue_text = format!(" {cue} ");
+        req.session_filter = Some(vec![19]);
+        let rendered = explain_resident_recall(req.clone(), identity, deadline).unwrap();
+        refuse_unsupported_resident_recall(&mut req).unwrap();
+
+        let (limit, lexical) =
+            exact_resident_recall_plan(&req, SemanticInput::Absent, identity, deadline).unwrap();
+        let (embedded_limit, embedded) =
+            exact_resident_recall_plan(&req, SemanticInput::Present, identity, deadline).unwrap();
+        assert_eq!(limit.get(), MAX_RECALL_RESULTS as usize);
+        assert_eq!(limit, embedded_limit);
+        assert_eq!(lexical.scope().identity(), identity);
+        assert_eq!(embedded.scope().identity(), identity);
+        assert_eq!(rendered.estimated_cost_ms, 0.0);
+        assert!(!rendered.plan_text.contains(cue));
+
+        let (known, conditional) = rendered
+            .plan_text
+            .split_once("  If embedding is available choice=estimated/deferred\n")
+            .unwrap();
+        assert_eq!(known, lexical.explain(limit, None));
+        assert!(known.contains("effective_limit=1000 cost=unknown"));
+        assert!(known.contains("SingleLaneRrf rrf_k="));
+        assert!(known.contains("Access strategy=GenerationPostings"));
+        assert!(known.contains("Filter predicate=filtered"));
+        assert!(!known.contains("ExactVectorScan"));
+        assert!(conditional.contains("Fuse rrf_k="));
+        assert!(conditional.contains("ExactVectorScan row_cap="));
+        assert_eq!(conditional.matches("choice=estimated/deferred").count(), 2);
+        let conditional = conditional
+            .lines()
+            .map(|line| {
+                line.strip_prefix("  ")
+                    .unwrap()
+                    .replace(" choice=estimated/deferred", "")
+            })
+            .collect::<Vec<_>>();
+        let embedded_text = embedded.explain(limit, None);
+        assert_eq!(
+            conditional.iter().map(String::as_str).collect::<Vec<_>>(),
+            embedded_text.lines().skip(2).collect::<Vec<_>>(),
+        );
+
+        req.cue_text.clear();
+        req.max_results = 0;
+        let filter_only = explain_resident_recall(req.clone(), identity, deadline).unwrap();
+        assert!(filter_only
+            .plan_text
+            .contains("effective_limit=50 cost=unknown"));
+        assert!(filter_only.plan_text.contains("Empty estimate=exact(0)"));
+        assert!(!filter_only.plan_text.contains("estimated/deferred"));
+
+        req.cue_text = cue.into();
+        req.include_graph = true;
+        let expected = refuse_unsupported_resident_recall(&mut req).unwrap_err();
+        let actual = explain_resident_recall(req, identity, deadline).unwrap_err();
+        assert!(matches!(&actual, OpError::InvalidRequest(_)));
+        assert_eq!(actual.to_string(), expected.to_string());
     }
 
     #[test]

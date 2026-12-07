@@ -437,7 +437,10 @@ pub async fn dispatch(
     // to `caller.space_id` unconditionally. There is no cross-space read path
     // to gate here.
 
-    let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
+    let per_request_ctx = match &req {
+        RequestBody::QueryExplain(_) => None,
+        _ => build_per_request_ctx(&caller, ctx)?,
+    };
     let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
     // Shorthand: one frame, wrap into DispatchOutcome::Single.
     let single = DispatchOutcome::Single;
@@ -735,9 +738,9 @@ pub async fn dispatch(
         }
 
         // Retrieval query introspection ops.
-        RequestBody::QueryExplain(r) => crate::query::handle_query_explain(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::QueryExplain(b))),
+        RequestBody::QueryExplain(_) => Err(OpError::InvalidRequest(
+            "QUERY_EXPLAIN requires the exact space owner".into(),
+        )),
         RequestBody::QueryTrace(r) => crate::query::handle_query_trace(r, ctx)
             .await
             .map(|b| single(ResponseBody::QueryTrace(b))),

@@ -1799,7 +1799,7 @@ fn invoke_lexical(
     };
 
     let mut filters = LexicalFilters::default();
-    apply_pre_filter_to_lexical_scope(
+    let memory_spaces = apply_pre_filter_to_lexical_scope(
         &planned.pre_filter,
         PushdownTarget::LexicalMemoryText,
         &mut filters,
@@ -1828,48 +1828,93 @@ fn invoke_lexical(
         timeout_ms,
     };
 
-    // The namespace is the authenticated caller's, so the probe reaches one
-    // namespace's index and no other namespace's documents are on its path.
+    // The namespace is the authenticated caller's and each space is one of
+    // its own, so the probe reaches only those spaces' indexes and no other
+    // tenant's or space's documents are on its path.
     let namespace = brain_core::NamespaceId::from(ctx.caller_namespace);
+    let spaces = lexical_spaces(memory_spaces, ctx)?;
     let mut hits = handle
-        .retrieve(namespace, &query, LexicalScope::MemoryText, &config)
+        .retrieve(
+            namespace,
+            &spaces,
+            &query,
+            LexicalScope::MemoryText,
+            &config,
+        )
         .map_err(|e| RetrieverInvocationError::Failure(e.to_string()))?;
 
     // Typed-graph QUERY also searches the statement-text index. The probe
-    // ranks statements, so it carries the space wall, the statement kind and
-    // predicate axes and the shared session scope, and never the memory-only
-    // axes the scope refuses. The two corpora return disjoint id variants
-    // (Memory vs Statement), so fusion merges them without collision.
+    // ranks statements, so it carries the statement kind and predicate axes
+    // and the shared session scope, and never the memory-only axes the scope
+    // refuses. The two corpora return disjoint id variants (Memory vs
+    // Statement), so fusion merges them without collision.
     if include_statements {
         let mut stmt_filters = LexicalFilters {
             session_ids: req.session_filter.clone(),
             ..Default::default()
         };
-        apply_pre_filter_to_lexical_scope(
+        let stmt_spaces = apply_pre_filter_to_lexical_scope(
             &planned.pre_filter,
             PushdownTarget::LexicalStatementText,
             &mut stmt_filters,
         );
-        // A single-space read ranks inside the caller's space whatever the
-        // planner chose as its pre-filter; another of the caller's own spaces
-        // would otherwise fill top-k and only be dropped (unlabelled)
-        // afterwards. Namespace-wide reads leave it open, like the semantic
-        // lane. The namespace wall is the index itself, not this filter.
-        if stmt_filters.space_ids.is_empty() && ctx.scope_mode == brain_metadata::ScopeMode::Space {
-            stmt_filters.space_ids = vec![ctx.caller_space];
-        }
+        let stmt_spaces = lexical_spaces(stmt_spaces, ctx)?;
         let stmt_query = LexicalQuery {
             terms: query.terms.clone(),
             phrase_clauses: Vec::new(),
             filters: stmt_filters,
         };
         let stmt_hits = handle
-            .retrieve(namespace, &stmt_query, LexicalScope::StatementText, &config)
+            .retrieve(
+                namespace,
+                &stmt_spaces,
+                &stmt_query,
+                LexicalScope::StatementText,
+                &config,
+            )
             .map_err(|e| RetrieverInvocationError::Failure(e.to_string()))?;
         hits.extend(stmt_hits);
     }
 
     Ok(hits)
+}
+
+/// The spaces whose lexical indexes a probe reads.
+///
+/// A plan that names spaces reads exactly those. Otherwise the request's scope
+/// decides: a single-space read reads the caller's space, a fused read adds
+/// the namespace's knowledge space, and a namespace-wide read reads every
+/// space registered in the caller's namespace together with those two. Each
+/// space has its own index, so a space outside this set contributes nothing.
+fn lexical_spaces(
+    planned: Vec<brain_core::SpaceId>,
+    ctx: &RetrievalExecutorContext,
+) -> Result<Vec<brain_core::SpaceId>, RetrieverInvocationError> {
+    if !planned.is_empty() {
+        return Ok(planned);
+    }
+    let knowledge =
+        brain_core::SpaceId::from(brain_metadata::knowledge_space(ctx.caller_namespace));
+    match ctx.scope_mode {
+        brain_metadata::ScopeMode::Space => Ok(vec![ctx.caller_space]),
+        brain_metadata::ScopeMode::SpaceAndKnowledge => Ok(vec![ctx.caller_space, knowledge]),
+        brain_metadata::ScopeMode::Namespace => {
+            let rtxn = ctx
+                .metadata
+                .read_txn()
+                .map_err(|e| RetrieverInvocationError::Failure(e.to_string()))?;
+            let registered = brain_metadata::space_list(&rtxn, ctx.caller_namespace, 0)
+                .map_err(|e| RetrieverInvocationError::Failure(e.to_string()))?;
+            let mut spaces = vec![ctx.caller_space, knowledge];
+            spaces.extend(
+                registered
+                    .into_iter()
+                    .map(|entry| brain_core::SpaceId::from(entry.space_id))
+                    .filter(|space| *space != ctx.caller_space && *space != knowledge),
+            );
+            Ok(spaces)
+        }
+    }
 }
 
 /// Push one lexical probe's share of the plan's pre-filter set into its BM25
@@ -1879,22 +1924,20 @@ fn invoke_lexical(
 /// refuses. An axis the projection withholds arrives unset and is enforced by
 /// the post-fusion chain.
 ///
-/// An empty space scope never replaces a scope already set: the projection
-/// narrows a probe's universe and can never widen it.
+/// The projected space set is returned rather than written into the filters:
+/// a probe reaches a space by reading that space's index.
 fn apply_pre_filter_to_lexical_scope(
     pre: &PreFilterSet,
     target: PushdownTarget,
     filters: &mut LexicalFilters,
-) {
+) -> Vec<brain_core::SpaceId> {
     let pre = pre.project(target);
-    if !pre.space_ids.is_empty() {
-        filters.space_ids = pre.space_ids;
-    }
     filters.statement_kind = pre.statement_kinds.first().copied();
     filters.predicate_id = pre.predicate_ids.first().map(|p| p.raw());
     filters.created_at_ms = pre
         .temporal
         .and_then(|range| range_to_inclusive(range.from_unix_ms, range.to_unix_ms));
+    pre.space_ids
 }
 
 fn invoke_graph(

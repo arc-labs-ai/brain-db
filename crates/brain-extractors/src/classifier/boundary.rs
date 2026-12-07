@@ -62,12 +62,12 @@ impl BoundaryClassifier {
                 "classifier sequence length must be between 1 and {DEFAULT_MAX_SEQ_LEN} tokens"
             )));
         }
-        let dir = config
-            .model_path
-            .as_deref()
-            .ok_or_else(|| ExtractorError::ModelNotFound {
+        if !config.has_path() {
+            return Err(ExtractorError::ModelNotFound {
                 id: "model_path unset".into(),
-            })?;
+            });
+        }
+        let dir = config.model_path();
         if !dir.is_dir() {
             return Err(ExtractorError::ModelNotFound {
                 id: format!("not a directory: {}", dir.display()),
@@ -1444,6 +1444,56 @@ mod tests {
             char_start: 0,
             char_end: text.len(),
             confidence: 0.9,
+        }
+    }
+
+    #[test]
+    fn classifier_word_splitter_preserves_script_offsets() {
+        let cases: &[(&str, &[(&str, &str, usize, usize, usize, usize)])] = &[
+            (" A\u{301} ", &[("A\u{301}", "a\u{301}", 1, 4, 1, 3)]),
+            (
+                " क\u{94d}\u{200d}ष-क\u{94d}\u{200c}ष ",
+                &[(
+                    "क\u{94d}\u{200d}ष-क\u{94d}\u{200c}ष",
+                    "क\u{94d}\u{200d}ष-क\u{94d}\u{200c}ष",
+                    1,
+                    26,
+                    1,
+                    10,
+                )],
+            ),
+            (" 北京 ", &[("北京", "北京", 1, 7, 1, 3)]),
+            (
+                " 👩\u{200d}💻 ",
+                &[
+                    ("👩", "👩", 1, 5, 1, 2),
+                    ("\u{200d}", "\u{200d}", 5, 8, 2, 3),
+                    ("💻", "💻", 8, 12, 3, 4),
+                ],
+            ),
+        ];
+
+        for &(source, expected) in cases {
+            for lower in [false, true] {
+                let words = WordSplitter::Whitespace.split(source, lower);
+                assert_eq!(words.len(), expected.len(), "{source:?}");
+                for (word, &(surface, lowered, start, end, char_start, char_end)) in
+                    words.iter().zip(expected)
+                {
+                    assert_eq!(word.text, if lower { lowered } else { surface });
+                    assert_eq!((word.byte_start, word.byte_end), (start, end));
+                    assert_eq!((word.char_start, word.char_end), (char_start, char_end));
+                    assert_eq!(source.get(start..end), Some(surface));
+                    assert_eq!(
+                        source
+                            .chars()
+                            .skip(char_start)
+                            .take(char_end - char_start)
+                            .collect::<String>(),
+                        surface
+                    );
+                }
+            }
         }
     }
 

@@ -29,7 +29,7 @@ use crate::embed_credential::{
     EmbedKeyProbe, EmbedProviderRegistry, NoEmbedCredentialPolicy, TenantEmbedderResolver,
 };
 use crate::handlers::HypeCleanup;
-use crate::index::text_indexer::{MemoryTextDispatcher, StatementTextDispatcher};
+use crate::index::text_indexer::LexicalUpdates;
 use crate::metrics::{QueryMetrics, RetrieverMetrics};
 use crate::state::access_buffer::AccessBuffer;
 use crate::subscribe::{EventBus, EventEnvelope, SubscriptionRegistry};
@@ -241,16 +241,9 @@ pub struct OpsContext {
     /// What to do with a write whose tenant has registered no embedding
     /// credential. The operator's call, because it decides who pays.
     pub no_embed_credential_policy: NoEmbedCredentialPolicy,
-    /// Memory text indexer dispatcher. `None` for
-    /// no-schema deployments and tests that don't spawn the
-    /// drain task. ENCODE / FORGET handlers check this slot
-    /// post-WAL-commit and enqueue an indexer op when present.
-    pub memory_text_dispatcher: Option<Arc<MemoryTextDispatcher>>,
-    /// Statement text indexer dispatcher. Wired
-    /// alongside `memory_text_dispatcher`; statement_create /
-    /// supersede / tombstone / retract handlers enqueue
-    /// Upsert / Delete events post-commit.
-    pub statement_text_dispatcher: Option<Arc<StatementTextDispatcher>>,
+    /// The shard's lexical indexers, the destination of every committed
+    /// change to a space's lexical documents.
+    pub lexical: LexicalUpdates,
     /// Per-shard lexical retriever. Reads the tantivy indexes
     /// maintained by the text-indexer workers. Mandatory: tantivy
     /// is a core shard capability, and a shard that can't serve
@@ -500,8 +493,7 @@ impl OpsContext {
             tenant_embedder_resolver: None,
             no_embed_credential_policy: NoEmbedCredentialPolicy::FallbackToOperator,
             llm_credentials: None,
-            memory_text_dispatcher: None,
-            statement_text_dispatcher: None,
+            lexical: LexicalUpdates::default(),
             lexical_retriever,
             semantic_retriever,
             graph_retriever,
@@ -684,26 +676,10 @@ impl OpsContext {
         self
     }
 
-    /// Install (or clear) the memory text indexer dispatcher.
-    /// The matching drain task is spawned separately by the caller
-    /// (server spawn path uses `glommio::spawn_local`).
+    /// Install the shard's lexical indexers.
     #[must_use]
-    pub fn with_memory_text_dispatcher(
-        mut self,
-        dispatcher: Option<Arc<MemoryTextDispatcher>>,
-    ) -> Self {
-        self.memory_text_dispatcher = dispatcher;
-        self
-    }
-
-    /// Install (or clear) the statement text indexer dispatcher.
-    /// Server-spawn pairs this with the drain task; tests pass `None`.
-    #[must_use]
-    pub fn with_statement_text_dispatcher(
-        mut self,
-        dispatcher: Option<Arc<StatementTextDispatcher>>,
-    ) -> Self {
-        self.statement_text_dispatcher = dispatcher;
+    pub fn with_lexical_updates(mut self, lexical: LexicalUpdates) -> Self {
+        self.lexical = lexical;
         self
     }
 

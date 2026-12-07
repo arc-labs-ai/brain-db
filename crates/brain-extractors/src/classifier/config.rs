@@ -12,16 +12,16 @@ use super::{
 const BUNDLED_MODEL_FINGERPRINT: &str = "f7e810605dad8a27f316cfaa1c52d7fa";
 
 #[derive(Debug, Clone)]
-enum ModelSelection {
-    Explicit,
-    AutoDiscovered,
+enum ModelSource {
+    Unset,
+    Explicit(PathBuf),
+    AutoDiscovered(PathBuf),
 }
 
 /// GLiNER2.5 classifier configuration.
 #[derive(Debug, Clone)]
 pub struct ClassifierConfig {
-    /// Directory containing the model weights, tokenizer and encoder configuration.
-    pub model_path: Option<PathBuf>,
+    model_source: ModelSource,
     /// Inference device. Defaults to `Device::Cpu`.
     pub device: Device,
     /// Tensor dtype. Defaults to `DType::F32`.
@@ -30,7 +30,6 @@ pub struct ClassifierConfig {
     pub max_seq_len: usize,
     /// Post-sigmoid acceptance threshold. Default 0.75.
     pub threshold: f32,
-    selection: ModelSelection,
 }
 
 impl ClassifierConfig {
@@ -38,12 +37,11 @@ impl ClassifierConfig {
     #[must_use]
     pub fn unloaded() -> Self {
         Self {
-            model_path: None,
+            model_source: ModelSource::Unset,
             device: Device::Cpu,
             dtype: DType::F32,
             max_seq_len: DEFAULT_MAX_SEQ_LEN,
             threshold: DEFAULT_GLINER_THRESHOLD,
-            selection: ModelSelection::Explicit,
         }
     }
 
@@ -51,7 +49,7 @@ impl ClassifierConfig {
     #[must_use]
     pub fn with_model_path(path: PathBuf) -> Self {
         Self {
-            model_path: Some(path),
+            model_source: ModelSource::Explicit(path),
             ..Self::unloaded()
         }
     }
@@ -59,17 +57,18 @@ impl ClassifierConfig {
     /// True when configuration selected a model directory.
     #[must_use]
     pub fn has_path(&self) -> bool {
-        self.model_path.is_some()
+        !matches!(self.model_source, ModelSource::Unset)
     }
 
     /// Borrow the configured model directory. Use [`Self::has_path`]
     /// to gate; this returns an empty path when unset so error
     /// messages can still format it without a panic.
     #[must_use]
-    pub fn model_path(&self) -> &std::path::Path {
-        self.model_path
-            .as_deref()
-            .unwrap_or_else(|| std::path::Path::new(""))
+    pub fn model_path(&self) -> &Path {
+        match &self.model_source {
+            ModelSource::Unset => Path::new(""),
+            ModelSource::Explicit(path) | ModelSource::AutoDiscovered(path) => path.as_path(),
+        }
     }
 
     /// The artifact fingerprint required by automatic discovery or the package path.
@@ -79,9 +78,12 @@ impl ClassifierConfig {
     }
 
     fn expected_model_fingerprint_at(&self, packaged_path: &Path) -> Option<&'static str> {
-        let selected_path = self.model_path.as_deref()?;
-        let pinned = matches!(self.selection, ModelSelection::AutoDiscovered)
-            || selected_path == packaged_path
+        let selected_path = match &self.model_source {
+            ModelSource::Unset => return None,
+            ModelSource::Explicit(path) => path.as_path(),
+            ModelSource::AutoDiscovered(_) => return Some(BUNDLED_MODEL_FINGERPRINT),
+        };
+        let pinned = selected_path == packaged_path
             || matches!(
                 (selected_path.canonicalize(), packaged_path.canonicalize()),
                 (Ok(selected), Ok(packaged)) if selected == packaged
@@ -114,8 +116,7 @@ impl ClassifierConfig {
             .all(|f| is_file(&default_dir.join(f)))
         {
             Self {
-                model_path: Some(default_dir),
-                selection: ModelSelection::AutoDiscovered,
+                model_source: ModelSource::AutoDiscovered(default_dir),
                 ..Self::unloaded()
             }
         } else {
@@ -167,30 +168,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_and_autodiscovered_paths_require_identity() {
+    fn model_source_selects_directory_and_required_identity() {
+        let unloaded = ClassifierConfig::unloaded();
+        assert!(!unloaded.has_path());
+        assert_eq!(unloaded.model_path(), Path::new(""));
+        assert_eq!(unloaded.expected_model_fingerprint(), None);
+
         let package = Path::new("/opt/brain/models").join(NER_MODEL_DIR_NAME);
-        let bundled = ClassifierConfig::with_model_path(package);
+        let bundled = ClassifierConfig::with_model_path(package.clone());
+        assert_eq!(bundled.model_path(), package.as_path());
         assert_eq!(
             bundled.expected_model_fingerprint(),
             Some(BUNDLED_MODEL_FINGERPRINT)
         );
 
         let local = tempfile::tempdir().unwrap();
+        let external = local
+            .path()
+            .join("brain")
+            .join("models")
+            .join(NER_MODEL_DIR_NAME);
         let discovered = ClassifierConfig::auto_discover_with(
             &|key| (key == "XDG_DATA_HOME").then(|| local.path().display().to_string()),
             &|_| true,
         );
+        assert!(discovered.has_path());
+        assert_eq!(discovered.model_path(), external.as_path());
         assert_eq!(
             discovered.expected_model_fingerprint(),
             Some(BUNDLED_MODEL_FINGERPRINT)
         );
 
-        let explicit = ClassifierConfig::with_model_path(discovered.model_path().to_owned());
+        let explicit = ClassifierConfig::with_model_path(external.clone());
+        assert!(explicit.has_path());
+        assert_eq!(explicit.model_path(), external.as_path());
         assert_eq!(explicit.expected_model_fingerprint(), None);
-        assert_eq!(
-            ClassifierConfig::unloaded().expected_model_fingerprint(),
-            None
-        );
     }
 
     #[test]

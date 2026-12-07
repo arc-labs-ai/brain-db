@@ -74,7 +74,7 @@ fn default_labels() -> Arc<Vec<String>> {
 #[test]
 fn config_default_disables_classifier() {
     let c = ClassifierConfig::default();
-    assert!(c.model_path.is_none());
+    assert!(!c.has_path());
     assert!(matches!(c.device, Device::Cpu));
     assert_eq!(c.max_seq_len, DEFAULT_MAX_SEQ_LEN);
     assert!((c.threshold - DEFAULT_GLINER_THRESHOLD).abs() < 1e-6);
@@ -83,10 +83,7 @@ fn config_default_disables_classifier() {
 #[test]
 fn config_with_model_path_keeps_defaults() {
     let c = ClassifierConfig::with_model_path("/tmp/ner".into());
-    assert_eq!(
-        c.model_path.as_deref(),
-        Some(std::path::Path::new("/tmp/ner"))
-    );
+    assert_eq!(c.model_path(), Path::new("/tmp/ner"));
     assert_eq!(c.max_seq_len, DEFAULT_MAX_SEQ_LEN);
 }
 
@@ -101,6 +98,13 @@ fn load_returns_error_when_path_is_none() {
             if id.contains("model_path unset")),
         "got {err:?}"
     );
+}
+
+#[test]
+fn load_returns_error_when_explicit_path_is_empty() {
+    let cfg = ClassifierConfig::with_model_path(Path::new("").to_path_buf());
+    let err = GlinerClassifier::load(&cfg).unwrap_err();
+    assert!(matches!(err, ExtractorError::ModelNotFound { id } if id == "not a directory: "));
 }
 
 #[test]
@@ -523,7 +527,7 @@ fn auto_discover_returns_unloaded_when_env_unset_and_default_path_missing() {
     assert!(
         !cfg.has_path(),
         "expected unloaded; got {:?}",
-        cfg.model_path
+        cfg.model_path()
     );
 }
 
@@ -543,7 +547,7 @@ fn auto_discover_returns_with_path_when_env_unset_and_default_path_valid() {
     )]);
     let is_file = |p: &Path| p.is_file();
     let cfg = ClassifierConfig::auto_discover_with(&env, &is_file);
-    assert_eq!(cfg.model_path.as_deref(), Some(model_dir.as_path()));
+    assert_eq!(cfg.model_path(), model_dir.as_path());
 }
 
 #[test]

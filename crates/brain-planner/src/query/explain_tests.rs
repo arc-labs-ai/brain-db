@@ -67,6 +67,41 @@ fn physical_explain_is_deterministic() {
 }
 
 #[test]
+fn exact_recall_explain_marks_conditional_access_and_rank() {
+    let cue = "cue sentinel";
+    let vector = [987.125, -654.75];
+    let bound = bound(cue, &vector);
+    let known = ExactRecallPlan::Pipeline(
+        PhysicalPlan::leaf(
+            &bound,
+            bound.scope(),
+            AccessStrategy::GenerationPostings,
+            OperatorBudget::new(8, 4, 256, 2),
+            Estimate::Exact(0),
+        )
+        .unwrap(),
+    );
+    let conditional = ExactRecallPlan::Pipeline(physical(&bound));
+    let rendered = known.explain(bound.limit(), Some(&conditional));
+    assert_eq!(
+        rendered.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "  effective_limit=1 cost=unknown",
+            "  Access strategy=GenerationPostings budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=exact(0)",
+            "  If embedding is available choice=estimated/deferred",
+            "    Limit limit=1 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
+            "      Fuse rrf_k=60 choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
+            "        Access strategy=ExactVectorScan row_cap=6 choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=estimated(4)",
+            "        Access strategy=GenerationPostings budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=exact(0)",
+        ],
+    );
+    assert!(!rendered.contains(cue));
+    for component in vector {
+        assert!(!rendered.contains(&component.to_string()));
+    }
+}
+
+#[test]
 fn explain_omits_cue_and_vector() {
     let cue = "private query payload";
     let vector = [987.125, -654.75];

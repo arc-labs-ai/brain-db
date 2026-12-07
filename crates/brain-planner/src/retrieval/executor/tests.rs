@@ -30,6 +30,7 @@ struct SemanticCall {
 #[derive(Debug, Clone)]
 struct LexicalCall {
     namespace: brain_core::NamespaceId,
+    spaces: Vec<SpaceId>,
     scope: LexicalScope,
     query: LexicalQuery,
     config: LexicalRetrieverConfig,
@@ -119,12 +120,14 @@ impl LexicalRetriever for MockLexical {
     fn retrieve(
         &self,
         namespace: brain_core::NamespaceId,
+        spaces: &[SpaceId],
         query: &LexicalQuery,
         scope: LexicalScope,
         config: &LexicalRetrieverConfig,
     ) -> Result<Vec<RankedItem>, LexicalError> {
         self.calls.record(LexicalCall {
             namespace,
+            spaces: spaces.to_vec(),
             scope,
             query: query.clone(),
             config: *config,
@@ -171,6 +174,7 @@ impl LexicalRetriever for StrictLexical {
     fn retrieve(
         &self,
         _namespace: brain_core::NamespaceId,
+        _spaces: &[SpaceId],
         query: &LexicalQuery,
         scope: LexicalScope,
         _config: &LexicalRetrieverConfig,
@@ -1060,7 +1064,7 @@ fn lexical_terms_all_stopwords_falls_back_to_raw_split() {
 /// never widen it, whatever order the executor writes the two halves in.
 #[test]
 fn an_empty_space_scope_never_replaces_a_scope_already_set() {
-    use crate::retrieval::planner::{PreFilterSet, PushdownTarget};
+    use crate::retrieval::planner::PreFilterSet;
 
     let pinned = SpaceId::new();
 
@@ -1070,18 +1074,6 @@ fn an_empty_space_scope_never_replaces_a_scope_already_set() {
     };
     super::apply_pre_filter_to_semantic(&PreFilterSet::default(), &mut vectors);
     assert_eq!(vectors.space_ids, vec![pinned]);
-
-    for target in [
-        PushdownTarget::LexicalMemoryText,
-        PushdownTarget::LexicalStatementText,
-    ] {
-        let mut text = brain_index::LexicalFilters {
-            space_ids: vec![pinned],
-            ..Default::default()
-        };
-        super::apply_pre_filter_to_lexical_scope(&PreFilterSet::default(), target, &mut text);
-        assert_eq!(text.space_ids, vec![pinned], "{target:?}");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1387,6 +1379,7 @@ impl LexicalRetriever for RecordingLexical {
     fn retrieve(
         &self,
         _namespace: brain_core::NamespaceId,
+        _spaces: &[SpaceId],
         query: &LexicalQuery,
         _scope: LexicalScope,
         _config: &LexicalRetrieverConfig,
@@ -2246,7 +2239,7 @@ fn lexical_lane_receives_the_request_space_scope() {
     let qp = plan(&req).expect("plan");
     run(&qp, &req, false, &ctx);
 
-    assert_eq!(memory_probe(&calls).query.filters.space_ids, vec![space]);
+    assert_eq!(memory_probe(&calls).spaces, vec![space]);
 }
 
 #[test]
@@ -2338,7 +2331,7 @@ fn lexical_statement_probe_carries_the_caller_space_and_session_scope() {
     assert_eq!(calls.first().scope, LexicalScope::MemoryText);
     let stmt = statement_probe(&calls);
     assert_eq!(stmt.query.filters.session_ids, vec![7, 0]);
-    assert_eq!(stmt.query.filters.space_ids, vec![caller_space]);
+    assert_eq!(stmt.spaces, vec![caller_space]);
     // Both corpora rank the same term set.
     assert_eq!(stmt.query.terms, memory_probe(&calls).query.terms);
 }
@@ -2433,7 +2426,7 @@ fn lexical_statement_probe_receives_the_space_and_the_statement_axes_together() 
     run(&qp, &req, true, &ctx);
 
     let stmt = statement_probe(&calls);
-    assert_eq!(stmt.query.filters.space_ids, vec![space]);
+    assert_eq!(stmt.spaces, vec![space]);
     assert_eq!(
         stmt.query.filters.statement_kind,
         Some(brain_core::StatementKind::Preference)
@@ -2862,4 +2855,78 @@ fn graph_lane_space_agrees_with_the_semantic_lane() {
         walked, expected,
         "the graph walk and the vector lane must search the same space"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Lexical space selection: each space has its own index, so the probe names
+// the spaces it reads.
+// ---------------------------------------------------------------------------
+
+fn lexical_spaces_for(
+    scope_mode: brain_metadata::ScopeMode,
+    registered: &[SpaceId],
+) -> (SpaceId, Vec<SpaceId>) {
+    let caller_space = SpaceId::new();
+    let lex = MockLexical::ok(Vec::new());
+    let calls = lex.calls();
+    let (_dir, ctx) = make_ctx_scoped(
+        None,
+        Some(lex),
+        None,
+        brain_core::NamespaceId::SYSTEM.raw(),
+        caller_space,
+        scope_mode,
+    );
+    {
+        let wtxn = ctx.metadata.write_txn().expect("wtxn");
+        let keys = brain_metadata::registry::keys::InMemorySpaceKeys::new();
+        for (i, space) in registered.iter().enumerate() {
+            brain_metadata::space_create(
+                &wtxn,
+                &keys,
+                ctx.caller_namespace,
+                (*space).into(),
+                format!("space-{i}"),
+                0,
+                None,
+            )
+            .expect("register space");
+        }
+        wtxn.commit().expect("commit");
+    }
+    let req = forwarding_request(vec![Retriever::Lexical]);
+    let qp = plan(&req).expect("plan");
+    run(&qp, &req, true, &ctx);
+    let recorded = calls.all();
+    assert_eq!(recorded.len(), 2, "a memory probe and a statement probe");
+    assert_eq!(recorded[0].spaces, recorded[1].spaces);
+    (caller_space, recorded[0].spaces.clone())
+}
+
+#[test]
+fn a_single_space_read_probes_only_the_caller_space_index() {
+    let (caller, spaces) = lexical_spaces_for(brain_metadata::ScopeMode::Space, &[]);
+    assert_eq!(spaces, vec![caller]);
+}
+
+#[test]
+fn a_fused_read_probes_the_caller_and_knowledge_space_indexes() {
+    let (caller, spaces) = lexical_spaces_for(
+        brain_metadata::ScopeMode::SpaceAndKnowledge,
+        &[SpaceId::new()],
+    );
+    let knowledge = SpaceId::from(brain_metadata::knowledge_space(
+        brain_core::NamespaceId::SYSTEM.raw(),
+    ));
+    assert_eq!(spaces, vec![caller, knowledge]);
+}
+
+#[test]
+fn a_namespace_wide_read_probes_every_registered_space_index() {
+    let sibling = SpaceId::new();
+    let (caller, spaces) = lexical_spaces_for(brain_metadata::ScopeMode::Namespace, &[sibling]);
+    let knowledge = SpaceId::from(brain_metadata::knowledge_space(
+        brain_core::NamespaceId::SYSTEM.raw(),
+    ));
+    assert_eq!(spaces, vec![caller, knowledge, sibling]);
 }

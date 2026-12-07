@@ -3,9 +3,9 @@
 //!
 //! §15's named experiment is "the same read measured against a loaded
 //! neighbour and an idle one". This harness runs it on the **lexical lane**.
-//! That lane's index is now per namespace: a tenant's documents are in that
-//! tenant's own index, so a read walks no neighbour's postings and a
-//! neighbour's commit advances no other namespace's reader generation.
+//! That lane's index is per space: a tenant's documents are in that tenant's
+//! own index, so a read walks no neighbour's postings and a neighbour's commit
+//! advances no other space's reader generation.
 //!
 //! The arms, the row counts and the thread counts are unchanged so a run is
 //! comparable with the numbers already recorded against the shard-wide
@@ -17,8 +17,8 @@
 //! residual is contention, not content, and it is the only thing
 //! "bounded rather than absent" should still claim for this lane.
 //!
-//! Five arms, all on the same victim query (one term, `space_ids` filtered
-//! to the victim's space):
+//! Five arms, all on the same victim query (one term, read in the victim's
+//! space):
 //!
 //! | arm | neighbour |
 //! |---|---|
@@ -44,9 +44,9 @@ use std::time::{Duration, Instant};
 
 use brain_core::{MemoryId, SpaceId};
 use brain_index::{
-    LexicalDirs, LexicalFilters, LexicalIndexes, LexicalQuery, LexicalRetriever,
-    LexicalRetrieverConfig, LexicalScope, NamespaceLexical, TantivyLexicalRetriever, WriterPermits,
-    DEFAULT_RESIDENT_NAMESPACES, DEFAULT_WRITER_PERMITS,
+    LexicalDirs, LexicalIndexes, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
+    LexicalScope, SpaceAddress, SpaceLexical, TantivyLexicalRetriever, WriterPermits,
+    DEFAULT_RESIDENT_SPACES, DEFAULT_WRITER_PERMITS,
 };
 use tantivy::TantivyDocument;
 use tempfile::TempDir;
@@ -66,7 +66,7 @@ const WRITE_BATCH: usize = 50;
 const VICTIM_NS: u32 = 1;
 const NEIGHBOUR_NS: u32 = 2;
 
-/// Resolves each namespace's index directories under one root.
+/// Resolves each space's index directories under one root.
 ///
 /// The leaf names are this resolver's own choice. The engine's directory names
 /// belong to the storage layout, which sits below this crate, and nothing here
@@ -79,14 +79,18 @@ struct BenchDirs {
 impl LexicalDirs for BenchDirs {
     fn dir(
         &self,
-        namespace: brain_core::NamespaceId,
+        space: SpaceAddress,
         scope: LexicalScope,
     ) -> Result<std::path::PathBuf, brain_index::LexicalOpenError> {
         let leaf = match scope {
             LexicalScope::MemoryText => "memory-text",
             LexicalScope::StatementText => "statement-text",
         };
-        Ok(self.root.join(namespace.raw().to_string()).join(leaf))
+        Ok(self
+            .root
+            .join(space.namespace().raw().to_string())
+            .join(space.space().0.to_string())
+            .join(leaf))
     }
 }
 
@@ -98,9 +102,25 @@ fn neighbour_ns() -> brain_core::NamespaceId {
     brain_core::NamespaceId::from(NEIGHBOUR_NS)
 }
 
+fn victim_space() -> SpaceId {
+    SpaceId::from([0xA1; 16])
+}
+
+fn neighbour_space() -> SpaceId {
+    SpaceId::from([0xB2; 16])
+}
+
+fn victim() -> SpaceAddress {
+    SpaceAddress::new(victim_ns(), victim_space())
+}
+
+fn neighbour() -> SpaceAddress {
+    SpaceAddress::new(neighbour_ns(), neighbour_space())
+}
+
 /// A registry at production's own caps.
 ///
-/// The resident cap is far above the two namespaces this harness touches, so
+/// The resident cap is far above the two spaces this harness touches, so
 /// neither is ever closed mid-run: a reopen would hand the retriever a
 /// different set of readers and show up as a latency step that is this
 /// harness's own doing. Nothing here checks out a writer permit — the arms
@@ -111,7 +131,7 @@ fn registry(root: &std::path::Path) -> Arc<LexicalIndexes> {
         Arc::new(BenchDirs {
             root: root.to_path_buf(),
         }),
-        DEFAULT_RESIDENT_NAMESPACES,
+        DEFAULT_RESIDENT_SPACES,
         WriterPermits::new(DEFAULT_WRITER_PERMITS),
     ))
 }
@@ -126,12 +146,10 @@ struct Corpus {
     /// Held, not read: the victim is reached through `indexes`, and this
     /// handle keeps its index open for the whole run so no arm measures a
     /// reopen the recorded numbers never paid for.
-    _victim: Arc<NamespaceLexical>,
+    _victim: Arc<SpaceLexical>,
     /// `None` in the `solo` arm: a neighbour with no rows has no index, which
     /// is what "absent" now means.
-    neighbour: Option<Arc<NamespaceLexical>>,
-    victim_space: SpaceId,
-    neighbour_space: SpaceId,
+    neighbour: Option<Arc<SpaceLexical>>,
 }
 
 /// Build each tenant's own memory-text index, `ROWS_PER_TENANT` rows apiece.
@@ -149,14 +167,13 @@ struct Corpus {
 fn build(tenants: usize) -> Corpus {
     let dir = TempDir::new().expect("tempdir");
     let indexes = registry(dir.path());
-    let victim = indexes.get(victim_ns()).expect("open victim");
-    let neighbour = (tenants > 1).then(|| indexes.get(neighbour_ns()).expect("open neighbour"));
+    let victim = indexes.get(victim()).expect("open victim");
+    let neighbour = (tenants > 1).then(|| indexes.get(neighbour()).expect("open neighbour"));
 
     let victim_schema = victim.memory_text.index.schema();
     let victim_fields = (
         victim_schema.get_field("memory_id").unwrap(),
         victim_schema.get_field("text").unwrap(),
-        victim_schema.get_field("space_id").unwrap(),
         victim_schema.get_field("kind").unwrap(),
         victim_schema.get_field("created_at").unwrap(),
     );
@@ -165,16 +182,10 @@ fn build(tenants: usize) -> Corpus {
         (
             schema.get_field("memory_id").unwrap(),
             schema.get_field("text").unwrap(),
-            schema.get_field("space_id").unwrap(),
             schema.get_field("kind").unwrap(),
             schema.get_field("created_at").unwrap(),
         )
     });
-
-    let victim_space = SpaceId::new();
-    let neighbour_space = SpaceId::new();
-    let victim_bytes: [u8; 16] = victim_space.into();
-    let neighbour_bytes: [u8; 16] = neighbour_space.into();
 
     let mut victim_writer = victim
         .memory_text
@@ -190,17 +201,16 @@ fn build(tenants: usize) -> Corpus {
 
     for i in 0..ROWS_PER_TENANT {
         for t in 0..tenants {
-            let (writer, fields, ns, bytes) = if t == 0 {
-                (&mut victim_writer, victim_fields, VICTIM_NS, &victim_bytes)
+            let (writer, fields, ns) = if t == 0 {
+                (&mut victim_writer, victim_fields, VICTIM_NS)
             } else {
                 (
                     neighbour_writer.as_mut().expect("neighbour writer"),
                     neighbour_fields.expect("neighbour fields"),
                     NEIGHBOUR_NS,
-                    &neighbour_bytes,
                 )
             };
-            let (mem_id, text, space, kind, created) = fields;
+            let (mem_id, text, kind, created) = fields;
             let mut doc = TantivyDocument::default();
             let id = MemoryId::pack(ns, (i + 1) as u64, 0);
             doc.add_bytes(mem_id, &id.raw().to_be_bytes());
@@ -208,7 +218,6 @@ fn build(tenants: usize) -> Corpus {
                 text,
                 format!("the quick brown fox jumps over slot{i} alpha beta gamma delta"),
             );
-            doc.add_bytes(space, bytes);
             doc.add_u64(kind, 0);
             doc.add_u64(created, (i as u64) * 1000);
             writer.add_document(doc).expect("add");
@@ -230,18 +239,12 @@ fn build(tenants: usize) -> Corpus {
         indexes,
         _victim: victim,
         neighbour,
-        victim_space,
-        neighbour_space,
     }
 }
 
-fn query_for(space: SpaceId) -> LexicalQuery {
+fn query() -> LexicalQuery {
     LexicalQuery {
         terms: vec!["quick".into()],
-        filters: LexicalFilters {
-            space_ids: vec![space],
-            ..Default::default()
-        },
         ..Default::default()
     }
 }
@@ -283,20 +286,28 @@ fn report(arm: &str, s: &Stats) {
     );
 }
 
-fn sample(
-    retriever: &TantivyLexicalRetriever,
-    namespace: brain_core::NamespaceId,
-    q: &LexicalQuery,
-) -> Stats {
+fn sample(retriever: &TantivyLexicalRetriever, space: SpaceAddress, q: &LexicalQuery) -> Stats {
     let cfg = LexicalRetrieverConfig::default();
     for _ in 0..WARMUP {
-        let _ = retriever.retrieve(namespace, q, LexicalScope::MemoryText, &cfg);
+        let _ = retriever.retrieve(
+            space.namespace(),
+            &[space.space()],
+            q,
+            LexicalScope::MemoryText,
+            &cfg,
+        );
     }
     let mut out = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
         let t0 = Instant::now();
         let hits = retriever
-            .retrieve(namespace, q, LexicalScope::MemoryText, &cfg)
+            .retrieve(
+                space.namespace(),
+                &[space.space()],
+                q,
+                LexicalScope::MemoryText,
+                &cfg,
+            )
             .expect("retrieve");
         let dt = t0.elapsed();
         assert!(!hits.is_empty(), "victim query must return rows");
@@ -321,17 +332,17 @@ fn cross_tenant_read_timing_spread() {
     {
         let c = build(1);
         let r = TantivyLexicalRetriever::new(Arc::clone(&c.indexes));
-        let s = sample(&r, victim_ns(), &query_for(c.victim_space));
+        let s = sample(&r, victim(), &query());
         report("solo", &s);
     }
 
-    // ---- victim + neighbour in separate namespace indexes ----
+    // ---- victim + neighbour in separate space indexes ----
     let c = build(2);
     let retriever = Arc::new(TantivyLexicalRetriever::new(Arc::clone(&c.indexes)));
-    let victim_q = query_for(c.victim_space);
-    let neighbour_q = query_for(c.neighbour_space);
+    let victim_q = query();
+    let neighbour_q = query();
 
-    let idle = sample(&retriever, victim_ns(), &victim_q);
+    let idle = sample(&retriever, victim(), &victim_q);
     report("idle", &idle);
 
     // ---- neighbour read load ----
@@ -347,13 +358,19 @@ fn cross_tenant_read_timing_spread() {
             handles.push(std::thread::spawn(move || {
                 let cfg = LexicalRetrieverConfig::default();
                 while !stop.load(Ordering::Relaxed) {
-                    let _ = r.retrieve(neighbour_ns(), &q, LexicalScope::MemoryText, &cfg);
+                    let _ = r.retrieve(
+                        neighbour_ns(),
+                        &[neighbour_space()],
+                        &q,
+                        LexicalScope::MemoryText,
+                        &cfg,
+                    );
                     done.fetch_add(1, Ordering::Relaxed);
                 }
             }));
         }
         std::thread::sleep(Duration::from_millis(200));
-        let s = sample(&retriever, victim_ns(), &victim_q);
+        let s = sample(&retriever, victim(), &victim_q);
         stop.store(true, Ordering::Relaxed);
         for h in handles {
             h.join().expect("neighbour reader");
@@ -375,14 +392,12 @@ fn cross_tenant_read_timing_spread() {
                 .as_ref()
                 .expect("the write arm needs a neighbour"),
         );
-        let neighbour_bytes: [u8; 16] = c.neighbour_space.into();
         let stop_w = Arc::clone(&stop);
         let commits_w = Arc::clone(&commits);
         let writer_thread = std::thread::spawn(move || {
             let schema = neighbour.memory_text.index.schema();
             let mem_id = schema.get_field("memory_id").unwrap();
             let text = schema.get_field("text").unwrap();
-            let space = schema.get_field("space_id").unwrap();
             let kind = schema.get_field("kind").unwrap();
             let created = schema.get_field("created_at").unwrap();
             let mut writer = neighbour
@@ -401,7 +416,6 @@ fn cross_tenant_read_timing_spread() {
                         text,
                         format!("the quick brown fox jumps over slot{slot} alpha beta gamma delta"),
                     );
-                    doc.add_bytes(space, &neighbour_bytes);
                     doc.add_u64(kind, 0);
                     doc.add_u64(created, slot * 1000);
                     writer.add_document(doc).expect("add");
@@ -414,7 +428,7 @@ fn cross_tenant_read_timing_spread() {
             let _ = writer.wait_merging_threads();
         });
         std::thread::sleep(Duration::from_millis(200));
-        let s = sample(&retriever, victim_ns(), &victim_q);
+        let s = sample(&retriever, victim(), &victim_q);
         stop.store(true, Ordering::Relaxed);
         writer_thread.join().expect("neighbour writer");
         println!(
@@ -427,7 +441,7 @@ fn cross_tenant_read_timing_spread() {
     report("write", &write_arm);
 
     // ---- drift control ----
-    let again = sample(&retriever, victim_ns(), &victim_q);
+    let again = sample(&retriever, victim(), &victim_q);
     report("idle_again", &again);
 
     println!(
@@ -460,14 +474,12 @@ fn victim_read_cost_versus_neighbour_volume() {
     for multiple in [0usize, 1, 4] {
         let dir = TempDir::new().expect("tempdir");
         let indexes = registry(dir.path());
-        let victim = indexes.get(victim_ns()).expect("open victim");
-        let neighbour =
-            (multiple > 0).then(|| indexes.get(neighbour_ns()).expect("open neighbour"));
+        let victim = indexes.get(victim()).expect("open victim");
+        let neighbour = (multiple > 0).then(|| indexes.get(neighbour()).expect("open neighbour"));
         let victim_schema = victim.memory_text.index.schema();
         let victim_fields = (
             victim_schema.get_field("memory_id").unwrap(),
             victim_schema.get_field("text").unwrap(),
-            victim_schema.get_field("space_id").unwrap(),
             victim_schema.get_field("kind").unwrap(),
             victim_schema.get_field("created_at").unwrap(),
         );
@@ -476,15 +488,10 @@ fn victim_read_cost_versus_neighbour_volume() {
             (
                 schema.get_field("memory_id").unwrap(),
                 schema.get_field("text").unwrap(),
-                schema.get_field("space_id").unwrap(),
                 schema.get_field("kind").unwrap(),
                 schema.get_field("created_at").unwrap(),
             )
         });
-        let victim_space = SpaceId::new();
-        let neighbour_space = SpaceId::new();
-        let victim_bytes: [u8; 16] = victim_space.into();
-        let neighbour_bytes: [u8; 16] = neighbour_space.into();
 
         let mut victim_writer = victim
             .memory_text
@@ -501,17 +508,16 @@ fn victim_read_cost_versus_neighbour_volume() {
         let total = ROWS_PER_TENANT + neighbour_rows;
         for i in 0..total {
             let victim_turn = i % (multiple + 1) == 0 && i / (multiple + 1) < ROWS_PER_TENANT;
-            let (writer, fields, ns, bytes) = if victim_turn {
-                (&mut victim_writer, victim_fields, VICTIM_NS, &victim_bytes)
+            let (writer, fields, ns) = if victim_turn {
+                (&mut victim_writer, victim_fields, VICTIM_NS)
             } else {
                 (
                     neighbour_writer.as_mut().expect("neighbour writer"),
                     neighbour_fields.expect("neighbour fields"),
                     NEIGHBOUR_NS,
-                    &neighbour_bytes,
                 )
             };
-            let (mem_id, text, space, kind, created) = fields;
+            let (mem_id, text, kind, created) = fields;
             let mut doc = TantivyDocument::default();
             let id = MemoryId::pack(ns, (i + 1) as u64, 0);
             doc.add_bytes(mem_id, &id.raw().to_be_bytes());
@@ -519,7 +525,6 @@ fn victim_read_cost_versus_neighbour_volume() {
                 text,
                 format!("the quick brown fox jumps over slot{i} alpha beta gamma delta"),
             );
-            doc.add_bytes(space, bytes);
             doc.add_u64(kind, 0);
             doc.add_u64(created, (i as u64) * 1000);
             writer.add_document(doc).expect("add");
@@ -536,7 +541,7 @@ fn victim_read_cost_versus_neighbour_volume() {
         }
 
         let r = TantivyLexicalRetriever::new(Arc::clone(&indexes));
-        let s = sample(&r, victim_ns(), &query_for(victim_space));
+        let s = sample(&r, SpaceAddress::new(victim_ns(), victim_space()), &query());
         report(&format!("nbr x{multiple}"), &s);
         let _ = neighbour_space;
         let _ = neighbour;

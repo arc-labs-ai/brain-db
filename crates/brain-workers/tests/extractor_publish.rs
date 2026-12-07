@@ -873,7 +873,7 @@ fn build_hype_generator_inner(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
         index,
         stores,
-        Arc::new(text_dispatcher),
+        brain_ops::index::text_indexer::LexicalUpdates::new(Some(Arc::new(text_dispatcher)), None),
         Arc::new(PLMutex::new(cache)),
         6,
     )

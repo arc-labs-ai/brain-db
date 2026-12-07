@@ -1,10 +1,12 @@
 //! Index rebuild worker.
 //!
-//! Recovers one namespace's tantivy indexes from that namespace's own
-//! authoritative redb tables when the open path reports
+//! Recovers one space's tantivy indexes from the space's rows in its
+//! namespace's authoritative redb tables when the open path reports
 //! `IndexStatus::NeedsRebuild` — a fresh directory, corrupt segments, missing
-//! files, or a schema-version mismatch. A rebuild reads one store and swaps
-//! one namespace's directory, so no other tenant's documents are at stake.
+//! files, or a schema-version mismatch. A rebuild reads one space's rows and
+//! swaps one space's directory, so no other space's documents are at stake.
+//! The namespace's tables are keyed by row id, so a rebuild scans them and
+//! keeps the rows whose space is the one being rebuilt.
 //!
 //! ## v1 simplifications
 //!
@@ -28,7 +30,7 @@ use std::time::{Duration, Instant};
 use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
 use brain_index::{
     build_analyzer, expanded_memory_body, memory_text_schema, schema_payload_json,
-    statements_schema, LexicalScope, BRAIN_TOKENIZER_NAME, TANTIVY_OLD_SUFFIX,
+    statements_schema, LexicalScope, SpaceAddress, BRAIN_TOKENIZER_NAME, TANTIVY_OLD_SUFFIX,
     TANTIVY_REBUILD_SUFFIX,
 };
 use brain_metadata::tables::entity::ENTITIES_TABLE;
@@ -65,33 +67,33 @@ pub enum RebuildError {
     Directory(#[from] brain_index::LexicalOpenError),
 }
 
-/// Rebuild one namespace's `memory_text.tantivy/`. Iterates
-/// `MEMORIES_TABLE` (active rows only) and joins against
-/// `TEXTS_TABLE` for the text body and `MEMORY_ARTIFACTS_TABLE` for persisted
-/// HyPE questions, projecting each to the memory-text lexical schema.
-/// It rebuilds one namespace's index from that namespace's own store, and the
-/// swap at the end therefore touches no other tenant's documents.
+/// Rebuild one space's memory-text index. Iterates `MEMORIES_TABLE` (active
+/// rows of that space only) and joins against `TEXTS_TABLE` for the text body
+/// and `MEMORY_ARTIFACTS_TABLE` for persisted HyPE questions, projecting each
+/// to the memory-text lexical schema. `metadata` is the store of the space's
+/// namespace; the swap at the end touches no other space's documents.
 pub fn rebuild_memory_text(
     dirs: &dyn brain_index::LexicalDirs,
-    namespace: brain_core::NamespaceId,
+    space: SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
     rebuild_with(
-        &dirs.dir(namespace, LexicalScope::MemoryText)?,
+        &dirs.dir(space, LexicalScope::MemoryText)?,
         memory_text_schema(),
         LexicalScope::MemoryText,
-        |writer, rebuild_index| iterate_memories(writer, rebuild_index, metadata),
+        |writer, rebuild_index| iterate_memories(writer, rebuild_index, space, metadata),
     )
 }
 
 /// Iterate `MEMORIES_TABLE`, join `TEXTS_TABLE`, and index every
 /// active memory's lexical doc. Doc shape mirrors the live indexer
 /// (`text_indexer::memory`): `memory_id` (key bytes), expanded `text`
-/// followed by persisted HyPE questions,
-/// `space_id` (bytes), `kind` (u64), `created_at` (unix ms).
+/// followed by persisted HyPE questions, `kind` (u64), `created_at` (unix ms),
+/// `session` (u64).
 fn iterate_memories(
     writer: &mut IndexWriter,
     index: &Index,
+    space: SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<u64, RebuildError> {
     let schema = index.schema();
@@ -101,9 +103,6 @@ fn iterate_memories(
     let text_field = schema
         .get_field("text")
         .map_err(|e| RebuildError::Metadata(format!("text: {e}")))?;
-    let space_id_field = schema
-        .get_field("space_id")
-        .map_err(|e| RebuildError::Metadata(format!("space_id: {e}")))?;
     let kind_field = schema
         .get_field("kind")
         .map_err(|e| RebuildError::Metadata(format!("kind: {e}")))?;
@@ -136,10 +135,12 @@ fn iterate_memories(
             )))
         }
     };
-    // Both payloads are sealed under each memory's own subject's data key.
-    // This sweep spans every space in the store, so each row is keyed by its
-    // own scope — see `memory_payload::open_of_row`.
+    // Both payloads are sealed under each memory's own subject's data key,
+    // so each row is opened by its own scope — see
+    // `memory_payload::open_of_row`.
     let subject_keys = metadata.subject_keys();
+    let namespace_id = space.namespace().raw();
+    let space_id_bytes: [u8; 16] = space.space().into();
 
     let mut count: u64 = 0;
     let mut chunk: usize = 0;
@@ -149,7 +150,10 @@ fn iterate_memories(
     {
         let (key, value) = entry.map_err(|e| RebuildError::Metadata(format!("row read: {e}")))?;
         let meta = value.value();
-        if !meta.is_active() {
+        if !meta.is_active()
+            || meta.namespace_id != namespace_id
+            || meta.space_id_bytes != space_id_bytes
+        {
             continue;
         }
         let key_bytes = key.value();
@@ -201,7 +205,6 @@ fn iterate_memories(
         let mut doc = TantivyDocument::default();
         doc.add_bytes(memory_id_field, &key_bytes);
         doc.add_text(text_field, &body);
-        doc.add_bytes(space_id_field, &meta.space_id_bytes);
         doc.add_u64(kind_field, u64::from(meta.kind));
         doc.add_u64(created_at_field, meta.created_at_unix_nanos / 1_000_000);
         doc.add_u64(session_field, meta.session_id);
@@ -218,22 +221,21 @@ fn iterate_memories(
     Ok(count)
 }
 
-/// Rebuild one namespace's `statements.tantivy/`. Iterates
-/// `STATEMENTS_TABLE` and joins against `ENTITIES_TABLE` (subject
-/// canonical_name) + `PREDICATES_TABLE` (predicate name), then
-/// projects the row to the lexical-index schema.
-/// It rebuilds one namespace's index from that namespace's own store, and the
-/// swap at the end therefore touches no other tenant's documents.
+/// Rebuild one space's statement-text index. Iterates `STATEMENTS_TABLE`
+/// (live rows of that space only) and joins against `ENTITIES_TABLE` (subject
+/// canonical_name) + `PREDICATES_TABLE` (predicate name), then projects the
+/// row to the lexical-index schema. `metadata` is the store of the space's
+/// namespace; the swap at the end touches no other space's documents.
 pub fn rebuild_statements(
     dirs: &dyn brain_index::LexicalDirs,
-    namespace: brain_core::NamespaceId,
+    space: SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
     rebuild_with(
-        &dirs.dir(namespace, LexicalScope::StatementText)?,
+        &dirs.dir(space, LexicalScope::StatementText)?,
         statements_schema(),
         LexicalScope::StatementText,
-        |writer, rebuild_index| iterate_statements(writer, rebuild_index, metadata),
+        |writer, rebuild_index| iterate_statements(writer, rebuild_index, space, metadata),
     )
 }
 
@@ -303,6 +305,7 @@ fn path_with_suffix(p: &Path, suffix: &str) -> PathBuf {
 fn iterate_statements(
     writer: &mut IndexWriter,
     index: &Index,
+    space: SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<u64, RebuildError> {
     let schema = index.schema();
@@ -330,9 +333,6 @@ fn iterate_statements(
     let extracted_at_field = schema
         .get_field("extracted_at")
         .map_err(|e| RebuildError::Metadata(format!("extracted_at: {e}")))?;
-    let space_id_field = schema
-        .get_field("space_id")
-        .map_err(|e| RebuildError::Metadata(format!("space_id: {e}")))?;
     let session_field = schema
         .get_field("session")
         .map_err(|e| RebuildError::Metadata(format!("session: {e}")))?;
@@ -350,6 +350,8 @@ fn iterate_statements(
         .open_table(PREDICATES_TABLE)
         .map_err(|e| RebuildError::Metadata(format!("open PREDICATES_TABLE: {e}")))?;
 
+    let namespace_id = space.namespace().raw();
+    let space_id_bytes: [u8; 16] = space.space().into();
     let mut count: u64 = 0;
     let mut chunk: usize = 0;
 
@@ -362,8 +364,11 @@ fn iterate_statements(
         let stmt = value.value();
 
         // Skip tombstoned statements — lexical layer carries only
-        // live rows.
-        if stmt.tombstoned != 0 {
+        // live rows — and every row of another space.
+        if stmt.tombstoned != 0
+            || stmt.namespace_id != namespace_id
+            || stmt.space_id_bytes != space_id_bytes
+        {
             continue;
         }
 
@@ -426,7 +431,6 @@ fn iterate_statements(
             )),
         );
         doc.add_u64(extracted_at_field, stmt.extracted_at_unix_nanos / 1_000_000);
-        doc.add_bytes(space_id_field, &stmt.space_id_bytes);
         doc.add_u64(session_field, stmt.session_id);
         writer.add_document(doc)?;
 
