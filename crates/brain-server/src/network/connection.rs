@@ -393,17 +393,18 @@ impl ConnectionListener {
             metrics,
             limits,
             shutdown,
-            loopback_confidential: true,
+            loopback_confidential: false,
         }
     }
 
-    /// Whether a loopback peer on cleartext TCP may carry a secret.
+    /// Whether a loopback peer on cleartext TCP counts as a confidential
+    /// transport for a secret.
     ///
-    /// On by default: nothing leaves the host, so there is no network path to
-    /// read it from. That holds only while no same-host forwarder (socat,
-    /// `kubectl port-forward`, a plain TCP proxy) fronts the port, because
-    /// every remote client then appears as a loopback peer. A deployment with
-    /// one turns this off, and a provider key is then accepted over TLS only.
+    /// Off by default: a loopback peer is not confidential, and a provider key
+    /// is accepted over TLS only. A same-host forwarder (socat,
+    /// `kubectl port-forward`, a plain TCP proxy) makes every remote client
+    /// appear as a loopback peer, so turn this on only when nothing forwards
+    /// to the port.
     #[must_use]
     pub fn with_loopback_confidential(mut self, trusted: bool) -> Self {
         self.loopback_confidential = trusted;

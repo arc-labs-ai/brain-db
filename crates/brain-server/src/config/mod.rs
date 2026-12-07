@@ -405,21 +405,20 @@ pub struct ServerConfig {
     pub admin_addr: SocketAddr,
     #[serde(default)]
     pub tls: TlsConfig,
-    /// Whether a loopback peer on the cleartext data-plane port may register
-    /// a provider key.
+    /// Whether a loopback peer on the cleartext data-plane port counts as a
+    /// confidential transport for registering a provider key.
     ///
-    /// On by default: nothing leaves the host, so a key sent from the same
-    /// machine crosses no network. Turn it off when a same-host forwarder
-    /// (socat, `kubectl port-forward`, a plain TCP proxy) fronts the port,
-    /// because every remote client then appears as a loopback peer and its
-    /// key would cross the network in cleartext. Off, a key is accepted over
-    /// TLS only.
+    /// Off by default: a loopback peer is not confidential, and a provider
+    /// key is accepted over TLS only. A same-host forwarder (socat,
+    /// `kubectl port-forward`, a plain TCP proxy) makes every remote client
+    /// appear as a loopback peer, so its key would cross the network in
+    /// cleartext. Turn it on only when nothing forwards to the port.
     #[serde(default = "default_loopback_confidential")]
     pub loopback_confidential: bool,
 }
 
 fn default_loopback_confidential() -> bool {
-    true
+    false
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
