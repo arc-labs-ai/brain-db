@@ -796,7 +796,12 @@ fn txn_owner_request_validation() {
 
         let (authority, reader) = owner
             .clone()
-            .authorize_transaction_request_with_reader(caller.clone(), txn_id, Arc::clone(&store))
+            .authorize_transaction_request_with_reader(
+                caller.clone(),
+                txn_id,
+                Arc::clone(&store),
+                RefusalOp::Recall,
+            )
             .await
             .unwrap();
         assert_eq!(authority, expected);
@@ -807,7 +812,12 @@ fn txn_owner_request_validation() {
         assert!(matches!(
             owner
                 .clone()
-                .authorize_transaction_request_with_reader(sibling, txn_id, Arc::clone(&store))
+                .authorize_transaction_request_with_reader(
+                    sibling,
+                    txn_id,
+                    Arc::clone(&store),
+                    RefusalOp::Recall,
+                )
                 .await,
             Err(brain_ops::OpError::TxnNotFound)
         ));
@@ -1673,6 +1683,109 @@ fn owner_busy_counts_once_per_refusal() {
         assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         owner.close().await;
     });
+}
+
+#[test]
+fn transactional_encode_records_dedup_embed_and_stage_once() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (ctx, writer) = native_encode_context(&fixture);
+        let (owner, drain) = fixture.owner();
+        let stages = Arc::new(EncodeStageMetrics::new());
+        let owner = Arc::new(Arc::try_unwrap(owner).ok().unwrap().with_stage_metrics(
+            stages.clone(),
+            Arc::new(RecallStageMetrics::new()),
+            Arc::new(RefusalMetrics::new()),
+        ));
+        let caller = fixture
+            .caller(fixture.first, None)
+            .with_session_id([0xE1; 16]);
+        let txn_id = [0xE2; 16];
+        owner
+            .clone()
+            .begin_transaction(
+                caller.clone(),
+                TxnBeginRequest {
+                    txn_id,
+                    timeout_seconds: 30,
+                    act_as: None,
+                },
+                &ctx.txn_store,
+            )
+            .await
+            .unwrap();
+        let request = EncodeRequest {
+            txn_id: Some(txn_id),
+            ..native_encode_request()
+        };
+        owner
+            .clone()
+            .encode(caller, request, &ctx, writer)
+            .await
+            .unwrap();
+        assert_encode_stage_counts(&stages, [1, 1, 1, 1, 1, 1, 0, 0]);
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        owner.close().await;
+    });
+}
+
+#[test]
+fn transaction_owner_busy_counts_under_the_dispatched_op() {
+    use brain_ops::TxnStore;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let refusals = Arc::new(RefusalMetrics::new());
+        let owner = Arc::new(Arc::try_unwrap(owner).ok().unwrap().with_stage_metrics(
+            Arc::new(EncodeStageMetrics::new()),
+            Arc::new(RecallStageMetrics::new()),
+            refusals.clone(),
+        ));
+        let caller = fixture.caller(fixture.first, None);
+        let locked = owner.owner.try_lock().unwrap();
+        let result = owner
+            .clone()
+            .authorize_transaction_request_with_reader(
+                caller,
+                [0xE3; 16],
+                Arc::new(TxnStore::new()),
+                RefusalOp::Recall,
+            )
+            .await;
+        drop(locked);
+        assert!(matches!(
+            result,
+            Err(OpError::Overloaded(detail)) if detail == "space owner is busy"
+        ));
+        let snapshot = refusals.snapshot();
+        assert_eq!(
+            snapshot.count(RefusalReason::OwnerBusy, RefusalOp::Recall),
+            1
+        );
+        assert_eq!(snapshot.totals.iter().flatten().sum::<u64>(), 1);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn refusal_op_names_the_dispatched_request() {
+    use brain_protocol::{PingRequest, RequestBody, TxnAbortRequest};
+
+    assert_eq!(
+        refusal_op_for_request(&RequestBody::Encode(native_encode_request())),
+        RefusalOp::Encode
+    );
+    assert_eq!(
+        refusal_op_for_request(&RequestBody::TxnAbort(TxnAbortRequest { txn_id: [1; 16] })),
+        RefusalOp::TxnAbort
+    );
+    assert_eq!(
+        refusal_op_for_request(&RequestBody::Ping(PingRequest {
+            client_timestamp_unix_nanos: 1
+        })),
+        RefusalOp::Other
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

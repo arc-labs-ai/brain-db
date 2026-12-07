@@ -31,6 +31,7 @@ use brain_ops::writer::{
 use brain_ops::{OpError, OpsContext, RealWriterHandle, RedbCommittedWatermark, RequestCaller};
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::{ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse};
+use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::{TxnAbortResponse, TxnCommitResponse};
 use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
 use brain_protocol::{
@@ -393,13 +394,15 @@ impl SpaceOperations {
 
     /// Revalidate a native transaction and acquire a counted read handle from
     /// the same active exact generation before handlers inspect committed rows.
+    /// A refusal is counted under `op`, the operation being dispatched.
     pub async fn authorize_transaction_request_with_reader(
         self: Arc<Self>,
         caller: RequestCaller,
         txn_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
+        op: RefusalOp,
     ) -> Result<(TxnAuthority, Arc<ResidentSpaceUse>), OpError> {
-        self.authorize_transaction_request_for_op(caller, txn_id, store, RefusalOp::Other)
+        self.authorize_transaction_request_for_op(caller, txn_id, store, op)
             .await
     }
 
@@ -988,6 +991,8 @@ impl SpaceOperations {
         let authority_for_preflight = authority.clone();
         let store = Arc::clone(&ctx.txn_store);
         let preflight_owner = self.clone();
+        let stages = self.encode_stages.clone();
+        let timer = stages.as_deref().map(|m| m.start(EncodeStage::Dedup));
         let (replay, has_active_schema) = glommio::executor()
             .spawn_blocking(move || {
                 let mut owner = preflight_owner
@@ -1026,6 +1031,7 @@ impl SpaceOperations {
                 Ok::<_, OpError>((replay, has_active_schema))
             })
             .await?;
+        drop(timer);
         if let Some(memory_id) = replay {
             return Ok(buffered_encode_ack(
                 memory_id,
@@ -1036,7 +1042,10 @@ impl SpaceOperations {
             ));
         }
 
+        let timer = stages.as_deref().map(|m| m.start(EncodeStage::Embed));
         let vector = prepared.embed().await?;
+        drop(timer);
+        let timer = stages.as_deref().map(|m| m.start(EncodeStage::Stage));
         let owner = self.clone();
         let caller_for_admission = caller.clone();
         let authority_for_admission = authority.clone();
@@ -1084,6 +1093,7 @@ impl SpaceOperations {
                 Ok::<_, OpError>((memory_id, has_active_schema))
             })
             .await?;
+        drop(timer);
 
         Ok(buffered_encode_ack(
             memory_id,
@@ -2089,6 +2099,89 @@ fn authorize_encode(
         ));
     }
     Ok(expected.map(MemorySubject::subject))
+}
+
+/// The refusal label for a dispatched request. Operations without a
+/// dedicated label count as [`RefusalOp::Other`].
+pub fn refusal_op_for_request(req: &RequestBody) -> RefusalOp {
+    match req {
+        RequestBody::Encode(_) | RequestBody::EncodeVectorDirect(_) => RefusalOp::Encode,
+        RequestBody::Recall(_) => RefusalOp::Recall,
+        RequestBody::Plan(_) => RefusalOp::Plan,
+        RequestBody::Reason(_) => RefusalOp::Reason,
+        RequestBody::Forget(_) => RefusalOp::Forget,
+        RequestBody::Link(_) => RefusalOp::Link,
+        RequestBody::Unlink(_) => RefusalOp::Unlink,
+        RequestBody::TxnBegin(_) => RefusalOp::TxnBegin,
+        RequestBody::TxnCommit(_) => RefusalOp::TxnCommit,
+        RequestBody::TxnAbort(_) => RefusalOp::TxnAbort,
+        RequestBody::Subscribe(_) => RefusalOp::Subscribe,
+        RequestBody::SpaceCreate(_) => RefusalOp::SpaceCreate,
+        RequestBody::MemoryInspect(_) => RefusalOp::MemoryInspect,
+        RequestBody::Hello(_)
+        | RequestBody::Auth(_)
+        | RequestBody::MemoryList(_)
+        | RequestBody::GraphFetch(_)
+        | RequestBody::Unsubscribe(_)
+        | RequestBody::GetCapabilities(_)
+        | RequestBody::CancelStream(_)
+        | RequestBody::Ping(_)
+        | RequestBody::ClientPong(_)
+        | RequestBody::Bye(_)
+        | RequestBody::AdminListMergeProposals(_)
+        | RequestBody::AdminApproveMerge(_)
+        | RequestBody::AdminRejectMerge(_)
+        | RequestBody::AdminListPendingContradictions(_)
+        | RequestBody::EntityCreate(_)
+        | RequestBody::EntityGet(_)
+        | RequestBody::EntityUpdate(_)
+        | RequestBody::EntityRename(_)
+        | RequestBody::EntityMerge(_)
+        | RequestBody::EntityUnmerge(_)
+        | RequestBody::EntityResolve(_)
+        | RequestBody::EntityList(_)
+        | RequestBody::EntityTypeList(_)
+        | RequestBody::EntityTombstone(_)
+        | RequestBody::StatementCreate(_)
+        | RequestBody::StatementGet(_)
+        | RequestBody::StatementSupersede(_)
+        | RequestBody::StatementTombstone(_)
+        | RequestBody::StatementRetract(_)
+        | RequestBody::StatementHistory(_)
+        | RequestBody::StatementList(_)
+        | RequestBody::StatementResolveConflict(_)
+        | RequestBody::StatementVoid(_)
+        | RequestBody::StatementRetier(_)
+        | RequestBody::RelationCreate(_)
+        | RequestBody::RelationGet(_)
+        | RequestBody::RelationSupersede(_)
+        | RequestBody::RelationTombstone(_)
+        | RequestBody::RelationListFrom(_)
+        | RequestBody::RelationListTo(_)
+        | RequestBody::RelationTraverse(_)
+        | RequestBody::SchemaUpload(_)
+        | RequestBody::SchemaGet(_)
+        | RequestBody::SchemaList(_)
+        | RequestBody::SchemaValidate(_)
+        | RequestBody::SchemaReplace(_)
+        | RequestBody::SchemaDrop(_)
+        | RequestBody::ExtractorList(_)
+        | RequestBody::QueryExplain(_)
+        | RequestBody::QueryTrace(_)
+        | RequestBody::MaterializeProcedural(_)
+        | RequestBody::SpaceList(_)
+        | RequestBody::SpaceDelete(_)
+        | RequestBody::SessionCreate(_)
+        | RequestBody::SessionList(_)
+        | RequestBody::SessionDelete(_)
+        | RequestBody::LlmCredentialPut(_)
+        | RequestBody::LlmCredentialGet(_)
+        | RequestBody::LlmCredentialDelete(_)
+        | RequestBody::LlmCredentialVerify(_)
+        | RequestBody::EmbedCredentialPut(_)
+        | RequestBody::EmbedCredentialGet(_)
+        | RequestBody::EmbedCredentialDelete(_) => RefusalOp::Other,
+    }
 }
 
 fn require_scope(caller: &RequestCaller) -> Result<(), OpError> {

@@ -6406,6 +6406,7 @@ async fn shard_main_loop(
                 // is preferable to a second scheduling lane with unreasoned
                 // starvation behavior.
                 let cancellable = is_cancellable_read(&req);
+                let refusal_op = space_operations::refusal_op_for_request(&req);
                 let admission_started = std::time::Instant::now();
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
                     dispatch_reply(reply_tx, cancellable, "DispatchOp", async move {
@@ -6416,6 +6417,7 @@ async fn shard_main_loop(
                                     caller.clone(),
                                     txn_id,
                                     Arc::clone(&ops.txn_store),
+                                    refusal_op,
                                 )
                                 .await?;
                             (*ops)
