@@ -35,7 +35,7 @@ pub mod handlers;
 pub mod index;
 pub mod memory_artifact;
 pub mod metrics;
-mod native_claim_read;
+mod native_space_read;
 mod native_write;
 pub mod resolution;
 pub mod state;
@@ -80,7 +80,7 @@ pub use metrics::{
     ITEM_KIND_LABELS, QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
     TIER_STATUS_LABELS, WRITE_STAGE_LABELS,
 };
-pub use native_claim_read::NativeClaimRead;
+pub use native_space_read::NativeSpaceRead;
 pub use native_write::{
     NativeMemoryWrite, NativeSingleOperation, SingleOperationMember, SingleOperationPreview,
 };

@@ -1445,18 +1445,21 @@ impl SpaceOperations {
             .await
     }
 
-    /// Serve a STATEMENT_GET, _HISTORY or _LIST from the caller's exact generation, in that
-    /// generation's own namespace and space.
-    pub async fn read_claims(
+    /// Serve a MEMORY_LIST or a STATEMENT_GET, _HISTORY or _LIST from the
+    /// caller's exact generation, in that generation's own namespace and space.
+    pub async fn read_space(
         self: Arc<Self>,
         caller: RequestCaller,
-        read: brain_ops::NativeClaimRead,
+        read: brain_ops::NativeSpaceRead,
     ) -> Result<brain_protocol::envelope::response::ResponseBody, OpError> {
         glommio::executor()
             .spawn_blocking(move || {
-                self.with_resident(&caller, |resident, _, _| {
-                    resident
-                        .with_statement_snapshot(unavailable, |txn, scope| read.read(txn, scope))
+                self.with_resident(&caller, |resident, keys, binding| {
+                    resident.with_scoped_snapshot(unavailable, |txn, scope| {
+                        read.read(txn, scope, |subject| {
+                            keys.replay_payload_key(binding, subject)
+                        })
+                    })
                 })
             })
             .await
