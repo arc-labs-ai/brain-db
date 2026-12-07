@@ -18,21 +18,27 @@ use tantivy::schema::{IndexRecordOption, Value};
 use tantivy::{DocAddress, IndexReader, Searcher, TantivyDocument, Term};
 use thiserror::Error;
 
-use super::{IndexHandle, LexicalIndexes, LexicalScope, NamespaceLexical};
+use super::{IndexHandle, LexicalIndexes, LexicalScope, SpaceAddress, SpaceLexical};
 
 // ---------------------------------------------------------------------------
 // Trait + value types.
 // ---------------------------------------------------------------------------
 
 /// The lexical-retrieval trait. Object-safe; consumers hold an
-/// `Arc<dyn LexicalRetriever>`. The namespace selects the index and is the
-/// caller's authenticated namespace, never anything read out of the query.
-/// `LexicalFilters::space_ids` narrows inside that namespace and can never
-/// widen past it: no index contains another namespace's documents.
+/// `Arc<dyn LexicalRetriever>`. The namespace is the caller's authenticated
+/// namespace, never anything read out of the query, and `spaces` are the
+/// spaces of that namespace the read covers. Each space's documents are in its
+/// own index, so the probe opens exactly those indexes and no other space's
+/// postings are on its path. An empty `spaces` reads nothing.
+///
+/// The result is the best `top_k` across the named spaces, ordered by BM25
+/// score; equal scores keep the order the spaces were named in, so the
+/// caller's most specific space wins a tie.
 pub trait LexicalRetriever: Send + Sync {
     fn retrieve(
         &self,
         namespace: brain_core::NamespaceId,
+        spaces: &[SpaceId],
         query: &LexicalQuery,
         scope: LexicalScope,
         config: &LexicalRetrieverConfig,
@@ -52,7 +58,6 @@ pub struct LexicalQuery {
 
 #[derive(Debug, Clone, Default)]
 pub struct LexicalFilters {
-    pub space_ids: Vec<SpaceId>,
     pub memory_kind: Option<MemoryKind>,
     pub statement_kind: Option<StatementKind>,
     pub predicate_id: Option<u32>,
@@ -136,9 +141,9 @@ pub enum LexicalError {
 // TantivyLexicalRetriever — production impl.
 // ---------------------------------------------------------------------------
 
-/// One namespace's open indexes and the readers held over them.
-struct NamespaceReaders {
-    lexical: Arc<NamespaceLexical>,
+/// One space's open indexes and the readers held over them.
+struct SpaceReaders {
+    lexical: Arc<SpaceLexical>,
     memory_reader: IndexReader,
     statements_reader: IndexReader,
     /// The `IndexHandle::commit_generation` each cached reader was last
@@ -150,8 +155,8 @@ struct NamespaceReaders {
     last_used: AtomicU64,
 }
 
-impl NamespaceReaders {
-    fn build(lexical: Arc<NamespaceLexical>, last_used: u64) -> Result<Self, LexicalError> {
+impl SpaceReaders {
+    fn build(lexical: Arc<SpaceLexical>, last_used: u64) -> Result<Self, LexicalError> {
         let memory_reader = lexical
             .memory_text
             .index
@@ -173,13 +178,14 @@ impl NamespaceReaders {
     }
 }
 
-/// Production `LexicalRetriever` implementation. Each namespace's readers
-/// are its own; rebuilding one namespace replaces only that namespace's
-/// bundle. A cached reader reloads only when that namespace's own commit
-/// generation has advanced, preserving read-your-commits (invariant #7).
+/// Production `LexicalRetriever` implementation. Each space's readers are its
+/// own; rebuilding one space replaces only that space's bundle. A cached reader
+/// reloads only when that space's own commit generation has advanced,
+/// preserving read-your-commits (invariant #7). Cached readers are bounded by
+/// the registry's resident cap.
 pub struct TantivyLexicalRetriever {
     indexes: Arc<LexicalIndexes>,
-    readers: RwLock<HashMap<brain_core::NamespaceId, Arc<NamespaceReaders>>>,
+    readers: RwLock<HashMap<SpaceAddress, Arc<SpaceReaders>>>,
     clock: AtomicU64,
 }
 
@@ -197,55 +203,62 @@ impl TantivyLexicalRetriever {
         self.clock.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    fn readers_for(
-        &self,
-        namespace: brain_core::NamespaceId,
-    ) -> Result<Arc<NamespaceReaders>, LexicalError> {
-        let lexical = self
+    /// The space's readers, or `None` when the space has no lexical index on
+    /// disk. A read never creates a space's index directories.
+    fn readers_for(&self, space: SpaceAddress) -> Result<Option<Arc<SpaceReaders>>, LexicalError> {
+        let Some(lexical) = self
             .indexes
-            .get(namespace)
-            .map_err(|e| LexicalError::Internal(e.to_string()))?;
+            .get_existing(space)
+            .map_err(|e| LexicalError::Internal(e.to_string()))?
+        else {
+            self.readers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&space);
+            return Ok(None);
+        };
         {
             let readers = self
                 .readers
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = readers.get(&namespace) {
+            if let Some(entry) = readers.get(&space) {
                 if Arc::ptr_eq(&entry.lexical, &lexical) {
                     entry.last_used.store(self.tick(), Ordering::Relaxed);
-                    return Ok(Arc::clone(entry));
+                    return Ok(Some(Arc::clone(entry)));
                 }
             }
         }
-        let fresh = Arc::new(NamespaceReaders::build(lexical, self.tick())?);
+        let fresh = Arc::new(SpaceReaders::build(lexical, self.tick())?);
         let mut readers = self
             .readers
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        readers.insert(namespace, Arc::clone(&fresh));
+        readers.insert(space, Arc::clone(&fresh));
         while readers.len() > self.indexes.resident_cap() {
             let evict = readers
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
-                .map(|(namespace, _)| *namespace)
+                .map(|(space, _)| *space)
                 .expect("readers is non-empty while over its cap");
             readers.remove(&evict);
         }
-        Ok(fresh)
+        Ok(Some(fresh))
     }
 }
 
-impl LexicalRetriever for TantivyLexicalRetriever {
-    fn retrieve(
+impl TantivyLexicalRetriever {
+    /// Probe one space's index, returning `(score, id)` pairs best-first.
+    fn search_space(
         &self,
-        namespace: brain_core::NamespaceId,
+        space: SpaceAddress,
         query: &LexicalQuery,
         scope: LexicalScope,
         config: &LexicalRetrieverConfig,
-    ) -> Result<Vec<RankedItem>, LexicalError> {
-        validate_filters_for_scope(&query.filters, scope)?;
-
-        let readers = self.readers_for(namespace)?;
+    ) -> Result<Vec<(f32, RankedItemId)>, LexicalError> {
+        let Some(readers) = self.readers_for(space)? else {
+            return Ok(Vec::new());
+        };
         let (handle, reader, reloaded_gen) = match scope {
             LexicalScope::MemoryText => (
                 &readers.lexical.memory_text,
@@ -260,11 +273,10 @@ impl LexicalRetriever for TantivyLexicalRetriever {
         };
         // Tantivy's default `ReloadPolicy::OnCommitWithDelay` may lag behind
         // the writer's commits by up to ~50 ms. The indexer bumps this
-        // namespace's `commit_generation` after each commit; reload only
-        // when the generation this reader watches has advanced, then record
-        // the new value. Only this namespace's writer can cause this reader
-        // to reload, and the cached searcher reflects every committed write
-        // (invariant #7).
+        // space's `commit_generation` after each commit; reload only when the
+        // generation this reader watches has advanced, then record the new
+        // value. Only this space's writer can cause this reader to reload, and
+        // the cached searcher reflects every committed write (invariant #7).
         let current_gen = handle.commit_generation();
         if reloaded_gen.load(Ordering::Acquire) != current_gen {
             reader
@@ -281,6 +293,43 @@ impl LexicalRetriever for TantivyLexicalRetriever {
             .map_err(|e| LexicalError::Internal(format!("search: {e}")))?;
 
         project(hits, &searcher, handle, scope, config)
+    }
+}
+
+impl LexicalRetriever for TantivyLexicalRetriever {
+    fn retrieve(
+        &self,
+        namespace: brain_core::NamespaceId,
+        spaces: &[SpaceId],
+        query: &LexicalQuery,
+        scope: LexicalScope,
+        config: &LexicalRetrieverConfig,
+    ) -> Result<Vec<RankedItem>, LexicalError> {
+        validate_filters_for_scope(&query.filters, scope)?;
+
+        let top_k = config.top_k.max(1);
+        let mut merged: Vec<(f32, usize, RankedItemId)> = Vec::new();
+        let mut probed = std::collections::HashSet::with_capacity(spaces.len());
+        for (order, space) in spaces.iter().enumerate() {
+            if !probed.insert(*space) {
+                continue;
+            }
+            let hits =
+                self.search_space(SpaceAddress::new(namespace, *space), query, scope, config)?;
+            merged.extend(hits.into_iter().map(|(score, id)| (score, order, id)));
+        }
+        merged.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        merged.truncate(top_k);
+        Ok(merged
+            .into_iter()
+            .zip(1u32..)
+            .map(|((score, _, id), rank)| RankedItem {
+                id,
+                rank,
+                score,
+                snippet: None,
+            })
+            .collect())
     }
 }
 
@@ -365,27 +414,6 @@ fn build_query(
 
     // ----- Filters ----------------------------------------------------------
     let f = &query.filters;
-    // Both corpora carry `space_id`: `space_id IN [..]` = OR-group of
-    // TermQuery, wrapped as a single MUST so the BM25 scoring stays inside
-    // the requested space universe.
-    if !f.space_ids.is_empty() {
-        let field = schema
-            .get_field("space_id")
-            .map_err(|e| LexicalError::Internal(format!("space_id field: {e}")))?;
-        let inner: Vec<(Occur, Box<dyn tantivy::query::Query>)> = f
-            .space_ids
-            .iter()
-            .map(|space| -> (Occur, Box<dyn tantivy::query::Query>) {
-                let bytes: [u8; 16] = (*space).into();
-                let term = Term::from_field_bytes(field, &bytes);
-                (
-                    Occur::Should,
-                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-                )
-            })
-            .collect();
-        clauses.push((Occur::Must, Box::new(BooleanQuery::new(inner))));
-    }
     match scope {
         LexicalScope::MemoryText => {
             if let Some(kind) = f.memory_kind {
@@ -572,7 +600,7 @@ fn project(
     handle: &IndexHandle,
     scope: LexicalScope,
     config: &LexicalRetrieverConfig,
-) -> Result<Vec<RankedItem>, LexicalError> {
+) -> Result<Vec<(f32, RankedItemId)>, LexicalError> {
     let schema = handle.index.schema();
     let id_field = match scope {
         LexicalScope::MemoryText => schema
@@ -584,7 +612,6 @@ fn project(
     };
 
     let mut out = Vec::with_capacity(hits.len());
-    let mut rank: u32 = 0;
     for (score, addr) in hits {
         if let Some(min) = config.min_score {
             if score < min {
@@ -607,18 +634,10 @@ fn project(
             }
             LexicalScope::StatementText => RankedItemId::Statement(StatementId::from(id_arr)),
         };
-        rank += 1;
-        out.push(RankedItem {
-            id,
-            rank,
-            score,
-            snippet: None,
-        });
+        out.push((score, id));
     }
     Ok(out)
 }
 
-#[cfg(test)]
-mod selectivity;
 #[cfg(test)]
 mod tests;

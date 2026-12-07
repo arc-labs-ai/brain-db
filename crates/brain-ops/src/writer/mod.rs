@@ -308,14 +308,10 @@ pub struct RealWriterHandle {
     /// SchemaMigrationWorker. Writer bumps `drops_total` on `Full`;
     /// the worker publishes per-sweep counts.
     schema_flag_sweep_metrics: Option<Arc<crate::metrics::SchemaMigrationMetrics>>,
-    /// Optional memory tantivy dispatcher. Wired by the shard's
-    /// spawn path when the deployment has a tantivy handle. After
-    /// each successful ENCODE (single op or TXN batch) the writer
-    /// dispatches a `MemoryTextOp::Upsert` so lexical search sees
-    /// the new memory in the same coordinate system as HNSW + redb.
-    /// Lives on the writer (not the outer handler) so the batch
-    /// path doesn't have to know about lexical indexing.
-    memory_text_dispatcher: Option<Arc<crate::index::text_indexer::MemoryTextDispatcher>>,
+    /// The shard's lexical indexers. Every committed phase that changes a
+    /// space's lexical documents is published to them after its write
+    /// commits, so a single-op write and a transaction batch index alike.
+    lexical: crate::index::text_indexer::LexicalUpdates,
     /// Per-shard question-bridge pool, shared with the retriever, the
     /// StatementEmbedWorker and the rebuild path. A committed
     /// `Phase::Tombstone(Statement)` tombstones every question point the
@@ -874,7 +870,7 @@ impl RealWriterHandle {
             forget_cascade_metrics: None,
             schema_flag_sweep_tx: None,
             schema_flag_sweep_metrics: None,
-            memory_text_dispatcher: None,
+            lexical: crate::index::text_indexer::LexicalUpdates::default(),
             statement_question_index: None,
             write_idempotency: Arc::new(submit::WriteIdempotencyCache::new()),
             writer_metrics: Arc::new(crate::metrics::WriterMetrics::new()),
@@ -1335,17 +1331,10 @@ impl RealWriterHandle {
         self.schema_flag_sweep_metrics.as_ref()
     }
 
-    /// Install the memory text dispatcher. After this call, every
-    /// successful ENCODE (single-op or TXN batch) enqueues a
-    /// `MemoryTextOp::Upsert` to the dispatcher so the lexical
-    /// indexer worker picks it up. Without this call the writer
-    /// skips lexical dispatch — used by tests that don't open
-    /// tantivy.
-    pub fn set_memory_text_dispatcher(
-        &mut self,
-        dispatcher: Arc<crate::index::text_indexer::MemoryTextDispatcher>,
-    ) {
-        self.memory_text_dispatcher = Some(dispatcher);
+    /// Install the shard's lexical indexers. Without them the writer
+    /// publishes no lexical change.
+    pub fn set_lexical_updates(&mut self, lexical: crate::index::text_indexer::LexicalUpdates) {
+        self.lexical = lexical;
     }
 
     /// Share the per-shard question-bridge pool. After this call a

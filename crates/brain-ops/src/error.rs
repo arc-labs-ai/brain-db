@@ -416,6 +416,71 @@ impl OpError {
             },
         }
     }
+
+    /// The cause this error holds but keeps out of the `Display` a client
+    /// receives, for the server log only. `None` when the `Display` already
+    /// is the whole failure.
+    ///
+    /// The detail may name storage paths, scopes and redb or WAL faults. No
+    /// cause reaching these variants carries key material: keystore and
+    /// credential errors render only their failure kind.
+    #[must_use]
+    pub fn server_detail(&self) -> Option<String> {
+        match self {
+            Self::ShardStorageFaulted { detail } | Self::NamespaceStorageUnavailable { detail } => {
+                Some(detail.clone())
+            }
+            Self::RecallRecords(source) => Some(source.to_string()),
+            Self::ExecError(ExecError::WriterFailed(writer)) => writer_server_detail(writer),
+            Self::InvalidRequest(_)
+            | Self::InvalidField { .. }
+            | Self::NotFound { .. }
+            | Self::SupersessionChainCycle { .. }
+            | Self::LlmCredentialMissing { .. }
+            | Self::RecallInterrupted(_)
+            | Self::RecallInvariant { .. }
+            | Self::RecallPlan(_)
+            | Self::RecallLowering(_)
+            | Self::RecallQuota(_)
+            | Self::Conflict(_)
+            | Self::Refused(_)
+            | Self::QuotaExceeded(_)
+            | Self::Unauthorized(_)
+            | Self::Overloaded(_)
+            | Self::TxnStoreFull
+            | Self::NamespaceTxnQuota { .. }
+            | Self::TooManyMemories
+            | Self::TransactionTooLarge { .. }
+            | Self::PredicateNotInSchema { .. }
+            | Self::SchemaConflict { .. }
+            | Self::RelationTypeNotInSchema { .. }
+            | Self::CardinalityViolation { .. }
+            | Self::TxnExpired
+            | Self::TxnNotFound
+            | Self::NotYetImplemented(_)
+            | Self::PlanError(_)
+            | Self::ExecError(_)
+            | Self::CapabilityNotEnabled { .. }
+            | Self::Internal(_)
+            | Self::PermanentFault(_) => None,
+        }
+    }
+}
+
+/// The writer faults whose `Display` names the failure but not its cause.
+fn writer_server_detail(error: &WriterError) -> Option<String> {
+    match error {
+        WriterError::StorageFaulted { detail } => Some(detail.clone()),
+        WriterError::MetadataCommit(source) => Some(source.to_string()),
+        WriterError::IdempotencyLookup(source) => Some(source.to_string()),
+        WriterError::MetadataReopenRequired(source) => Some(source.to_string()),
+        WriterError::NotFound { .. }
+        | WriterError::Conflict(_)
+        | WriterError::Refused(_)
+        | WriterError::InvalidRequest(_)
+        | WriterError::PendingIndexFull { .. }
+        | WriterError::Internal(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -518,6 +583,70 @@ mod tests {
 
         assert_eq!(executor_error.error_code(), ErrorCode::Overloaded);
         assert_eq!(handler_error.error_code(), ErrorCode::Overloaded);
+    }
+
+    #[test]
+    fn server_detail_returns_the_cause_the_client_text_withholds() {
+        let private = "/owned-private/records.redb: missing";
+        let storage = OpError::NamespaceStorageUnavailable {
+            detail: private.into(),
+        };
+        assert!(!storage.to_string().contains(private));
+        assert_eq!(storage.server_detail().as_deref(), Some(private));
+
+        let faulted = OpError::ShardStorageFaulted {
+            detail: "wal fsync failed".into(),
+        };
+        assert!(!faulted.to_string().contains("fsync"));
+        assert_eq!(faulted.server_detail().as_deref(), Some("wal fsync failed"));
+
+        let cause = ResidentSpaceRecordsError::InvalidWalCursor;
+        let records = OpError::RecallRecords(ResidentSpaceRecordsError::InvalidWalCursor);
+        assert!(!records.to_string().contains(&cause.to_string()));
+        assert_eq!(records.server_detail(), Some(cause.to_string()));
+    }
+
+    #[test]
+    fn server_detail_names_the_writer_cause_behind_a_generic_writer_fault() {
+        let commit = OpError::from(ExecError::WriterFailed(WriterError::MetadataCommit(
+            redb::CommitError::Storage(redb::StorageError::Io(std::io::Error::other(
+                "disk detached",
+            ))),
+        )));
+        assert!(!commit.to_string().contains("disk detached"));
+        assert!(commit.server_detail().unwrap().contains("disk detached"));
+
+        let lookup = OpError::from(ExecError::WriterFailed(WriterError::IdempotencyLookup(
+            Box::new(std::io::Error::other("receipt table unreadable")),
+        )));
+        assert!(!lookup.to_string().contains("receipt table unreadable"));
+        assert_eq!(
+            lookup.server_detail().as_deref(),
+            Some("receipt table unreadable")
+        );
+
+        let faulted = OpError::from(ExecError::WriterFailed(WriterError::StorageFaulted {
+            detail: "wal latched".into(),
+        }));
+        assert!(!faulted.to_string().contains("wal latched"));
+        assert_eq!(faulted.server_detail().as_deref(), Some("wal latched"));
+    }
+
+    #[test]
+    fn server_detail_is_absent_when_the_client_text_is_the_whole_failure() {
+        for error in [
+            OpError::Internal("read failed".into()),
+            OpError::PermanentFault("corrupt row".into()),
+            OpError::NotFound {
+                what: "space",
+                detail: "missing".into(),
+            },
+            OpError::RecallQuota(ResidentSpaceRecordsError::InvalidWalCursor),
+            OpError::from(ExecError::WriterFailed(WriterError::Internal("io".into()))),
+            OpError::from(ExecError::MetadataReadFailed("redb".into())),
+        ] {
+            assert_eq!(error.server_detail(), None, "{error}");
+        }
     }
 
     #[test]

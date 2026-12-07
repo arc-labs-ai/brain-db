@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-use brain_index::{expanded_memory_body, IndexStatus, NamespaceLexical};
+use brain_index::{expanded_memory_body, IndexStatus, SpaceAddress, SpaceLexical};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use futures_lite::FutureExt;
@@ -33,6 +33,15 @@ use crate::test_support::run_in_glommio;
 /// op to a different namespace's index than the test reads.
 const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
 
+/// The space these fixtures write into.
+fn home_space() -> SpaceId {
+    SpaceId::from([0x2Au8; 16])
+}
+
+fn home() -> SpaceAddress {
+    SpaceAddress::new(NS, home_space())
+}
+
 fn fresh_shard_dir(registry: &[(u32, String)]) -> (TempDir, ShardLexicalDirs) {
     let dir = TempDir::new().expect("tempdir");
     let catalog = brain_storage::NamespaceCatalog::reconcile(dir.path(), registry)
@@ -40,7 +49,7 @@ fn fresh_shard_dir(registry: &[(u32, String)]) -> (TempDir, ShardLexicalDirs) {
     (dir, ShardLexicalDirs::from_catalog(catalog))
 }
 
-/// Spin up a fresh namespace lexical registry and harvest its memory handle.
+/// Spin up a fresh lexical registry and harvest the home space's memory handle.
 fn fresh_shard() -> (
     TempDir,
     std::sync::Arc<brain_index::LexicalIndexes>,
@@ -59,14 +68,14 @@ fn fresh_shard_with_namespaces(
     brain_index::IndexHandle,
 ) {
     let (dir, dirs) = fresh_shard_dir(registry);
-    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = SpaceLexical::open(&dirs, home()).expect("open");
     assert!(
         matches!(startup.memory_status, IndexStatus::NeedsRebuild { .. }),
-        "an empty lexical directory means the namespace's rows have not been indexed, which a rebuild is what settles",
+        "an empty lexical directory means the space's rows have not been indexed, which a rebuild is what settles",
     );
     let indexes = lexical_indexes(dirs.clone());
     let handle = indexes
-        .get(NS)
+        .get(home())
         .expect("get lexical namespace")
         .memory_text
         .clone();
@@ -85,7 +94,7 @@ fn put_memory_metadata(metadata: &mut MetadataDb, id: MemoryId, text: Option<&st
     let mut meta = MemoryMetadata::new_active(
         id,
         NamespaceId::SYSTEM,
-        SpaceId::from([0x2Au8; 16]),
+        home_space(),
         SessionId::from(37),
         11,
         3,
@@ -169,12 +178,13 @@ fn dispatch_upsert_then_query_returns_hit() {
                 id: MemoryId::pack(0, 7, 0),
                 text: "ticket ACME-1247 broke production".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
 
         drop(dispatcher);
         task.await;
@@ -206,12 +216,13 @@ fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
                 id,
                 text: "the passage contains only ordinary prose".into(),
                 questions: vec!["Which nebula has the unusual designation?".into()],
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         drop(dispatcher);
         task.await;
         assert_eq!(count_hits(&handle.index, "nebula"), 1);
@@ -225,12 +236,13 @@ fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
                 id,
                 text: "the passage contains only ordinary prose".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         drop(dispatcher);
         task.await;
         assert_eq!(count_hits(&handle.index, "nebula"), 0);
@@ -265,15 +277,21 @@ fn forget_removes_doc() {
                 id,
                 text: "hello world".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         dispatcher
-            .dispatch(MemoryTextOp::Forget { id, hard: false })
-            .await;
+            .dispatch(MemoryTextOp::Forget {
+                id,
+                space: home_space(),
+                hard: false,
+            })
+            .await
+            .expect("the indexer accepts the op");
         drop(dispatcher);
         task.await;
 
@@ -313,31 +331,35 @@ fn hard_forget_purges_text_from_segments() {
                 id: secret,
                 text: "confidential plaintext alphaword".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
                 id: keep,
                 text: "public record betaword".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
 
         // Hard forget the secret doc — triggers commit + force-merge inline.
         dispatcher
             .dispatch(MemoryTextOp::Forget {
                 id: secret,
+                space: home_space(),
                 hard: true,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         drop(dispatcher);
         task.await;
 
@@ -370,29 +392,33 @@ fn soft_forget_tombstones_but_retains_bytes() {
                 id: drop_me,
                 text: "recoverable gammaword".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
                 id: keep,
                 text: "retained deltaword".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         dispatcher
             .dispatch(MemoryTextOp::Forget {
                 id: drop_me,
+                space: home_space(),
                 hard: false,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         drop(dispatcher);
         task.await;
 
@@ -422,12 +448,13 @@ fn commit_by_time_flushes_below_n() {
                 id: MemoryId::pack(0, 1, 0),
                 text: "elapsed timeout flushes".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
 
         // The worker commits on its interval, not on a count. Poll rather
         // than sleep a fixed window: see `wait_for_count`.
@@ -457,12 +484,13 @@ fn commit_by_count_flushes_at_n() {
                     id: MemoryId::pack(0, slot, 0),
                     text: format!("batchword{slot}"),
                     questions: Vec::new(),
-                    space: SpaceId::new(),
+                    space: home_space(),
                     kind: MemoryKind::Episodic,
                     created_at_unix_ms: 0,
                     session: 0,
                 })
-                .await;
+                .await
+                .expect("the indexer accepts the op");
         }
 
         let got = wait_for_count(
@@ -485,11 +513,11 @@ fn payload_stamped_on_commit_survives_reopen() {
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
 
         // Run a scope so the drain task fully exits before we
-        // Re-open the namespace lexical indexes after the drain task exits.
+        // Re-open the space lexical indexes after the drain task exits.
         {
             let indexes = lexical_indexes(dirs.clone());
             let _handle = indexes
-                .get(NS)
+                .get(home())
                 .expect("get lexical namespace")
                 .memory_text
                 .clone();
@@ -499,21 +527,22 @@ fn payload_stamped_on_commit_survives_reopen() {
                     id: MemoryId::pack(0, 1, 0),
                     text: "payload survives".into(),
                     questions: Vec::new(),
-                    space: SpaceId::new(),
+                    space: home_space(),
                     kind: MemoryKind::Episodic,
                     created_at_unix_ms: 0,
                     session: 0,
                 })
-                .await;
+                .await
+                .expect("the indexer accepts the op");
             drop(dispatcher);
             task.await;
-            // The namespace lexical arc drops here; tantivy's directory
+            // The space lexical arc drops here; tantivy's directory
             // mutex on Linux requires the writer to be dropped before
             // a fresh open succeeds. The drain task dropped its
             // writer already so we're safe.
         }
 
-        let reopen = NamespaceLexical::open(&dirs, NS).expect("reopen");
+        let reopen = SpaceLexical::open(&dirs, home()).expect("reopen");
         assert!(
             matches!(reopen.memory_status, IndexStatus::Ready),
             "stamped payload must round-trip as Ready, got {:?}",
@@ -534,19 +563,28 @@ fn dispatching_without_drain_eventually_blocks() {
             id: MemoryId::pack(0, 1, 0),
             text: "x".into(),
             questions: Vec::new(),
-            space: SpaceId::new(),
+            space: home_space(),
             kind: MemoryKind::Episodic,
             created_at_unix_ms: 0,
             session: 0,
         };
-        dispatcher.dispatch(op()).await;
-        dispatcher.dispatch(op()).await;
+        dispatcher
+            .dispatch(op())
+            .await
+            .expect("the indexer accepts the op");
+        dispatcher
+            .dispatch(op())
+            .await
+            .expect("the indexer accepts the op");
 
         // Third send must block — race a 50 ms timer against the
         // dispatch future. `true` means dispatch won (would be a
         // bug); `false` means the timer fired first (expected).
         let dispatch_done = async {
-            dispatcher.dispatch(op()).await;
+            dispatcher
+                .dispatch(op())
+                .await
+                .expect("the indexer accepts the op");
             true
         };
         let timer_done = async {
@@ -566,18 +604,18 @@ fn upsert_round_trips_metadata_fields() {
         let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         let id = MemoryId::pack(0, 13, 4);
-        let space = SpaceId::new();
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "round trip the stored fields".into(),
                 questions: Vec::new(),
-                space,
+                space: home_space(),
                 kind: MemoryKind::Semantic,
                 created_at_unix_ms: 1_700_000_000_000,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         drop(dispatcher);
         task.await;
 
@@ -585,7 +623,6 @@ fn upsert_round_trips_metadata_fields() {
         // round-trip.
         let schema = handle.index.schema();
         let mem_id_field = schema.get_field("memory_id").expect("memory_id");
-        let space_field = schema.get_field("space_id").expect("space_id");
         let reader = handle.index.reader().expect("reader");
         let searcher = reader.searcher();
         let qp =
@@ -604,14 +641,6 @@ fn upsert_round_trips_metadata_fields() {
         let stored_id_arr: [u8; 16] = stored_id_bytes.try_into().expect("16 bytes");
         let stored_id = MemoryId::from_raw(u128::from_be_bytes(stored_id_arr));
         assert_eq!(stored_id, id);
-
-        let stored_space_bytes = doc
-            .get_first(space_field)
-            .and_then(|v| v.as_bytes())
-            .expect("space_id stored");
-        let stored_space_arr: [u8; 16] = stored_space_bytes.try_into().expect("16 bytes");
-        let stored_space: SpaceId = stored_space_arr.into();
-        assert_eq!(stored_space, space);
 
         // Suppress unused-path warning on macOS-non-linux builds
         let _ = Path::new(".");
@@ -634,18 +663,18 @@ fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
         let (_dir, indexes, handle) = fresh_shard();
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
         let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
-        let space = SpaceId::from([0x2Au8; 16]);
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "the launch retrospective covered staffing".into(),
                 questions: Vec::new(),
-                space,
+                space: home_space(),
                 kind: MemoryKind::Semantic,
                 created_at_unix_ms: 1_700_000_123_456,
                 session: 37,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         drop(dispatcher);
         task.await;
 
@@ -659,7 +688,10 @@ fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
         assert_eq!(
             crate::index::text_indexer::memory::reindex_with_questions(
                 &metadata,
-                &dispatcher,
+                &crate::index::text_indexer::LexicalUpdates::new(
+                    Some(std::sync::Arc::new(dispatcher.clone())),
+                    None
+                ),
                 id,
                 vec!["Which pulsar did the team discuss?".into()],
             )
@@ -684,13 +716,6 @@ fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
             .search(&query, &TopDocs::with_limit(10).order_by_score())
             .expect("search");
         assert_eq!(top.len(), 1);
-        let doc: TantivyDocument = searcher.doc(top[0].1).expect("doc");
-
-        let space_bytes = doc
-            .get_first(schema.get_field("space_id").expect("space_id"))
-            .and_then(|value| value.as_bytes())
-            .expect("space_id stored");
-        assert_eq!(space_bytes, &[0x2Au8; 16]);
 
         // `kind` is indexed, not stored: a term query on it is the only
         // reader, so assert the re-indexed doc answers the kind it was
@@ -763,7 +788,10 @@ fn reindex_with_questions_skips_unknown_inactive_and_textless_memories() {
             );
             let indexed = crate::index::text_indexer::memory::reindex_with_questions(
                 &metadata,
-                &dispatcher,
+                &crate::index::text_indexer::LexicalUpdates::new(
+                    Some(std::sync::Arc::new(dispatcher.clone())),
+                    None,
+                ),
                 id,
                 vec![format!("Question containing {term}")],
             )
@@ -794,7 +822,7 @@ fn end_to_end_indexer_to_retriever() {
         let (_dir, dirs) = fresh_shard_dir(&[(NS.raw(), "brain".into())]);
         let indexes = lexical_indexes(dirs);
         let _handle = indexes
-            .get(NS)
+            .get(home())
             .expect("get lexical namespace")
             .memory_text
             .clone();
@@ -807,12 +835,13 @@ fn end_to_end_indexer_to_retriever() {
                 id,
                 text: "ticket ACME-1247 reproduces under load".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         drop(dispatcher);
         task.await;
 
@@ -820,6 +849,7 @@ fn end_to_end_indexer_to_retriever() {
         let result = retriever
             .retrieve(
                 NS,
+                &[home_space()],
                 &LexicalQuery {
                     terms: vec!["acme-1247".into()],
                     ..Default::default()
@@ -843,8 +873,8 @@ fn end_to_end_indexer_to_retriever() {
 
 /// Regression: the retriever is built *before* the indexer commits — the
 /// production spawn order (the read side is constructed from the opened
-/// namespace lexical indexes, then the indexer worker starts writing to the
-/// same namespace. A freshly-committed doc must become visible to a subsequent
+/// space lexical indexes, then the indexer worker starts writing to the
+/// same space. A freshly-committed doc must become visible to a subsequent
 /// `retrieve` on that already-live retriever. This is the exact-token
 /// known-answer failure mode: `end_to_end_indexer_to_retriever` builds the
 /// retriever *after* every commit, so its first query always reloads off
@@ -887,12 +917,13 @@ fn live_retriever_observes_commit_via_shared_generation() {
                          and the team agreed on next steps for item {i}"
                     ),
                     questions: Vec::new(),
-                    space: SpaceId::new(),
+                    space: home_space(),
                     kind: MemoryKind::Episodic,
                     created_at_unix_ms: 0,
                     session: 0,
                 })
-                .await;
+                .await
+                .expect("the indexer accepts the op");
         }
 
         // Poll the LIVE retriever (never rebuilt) until it observes the last
@@ -906,6 +937,7 @@ fn live_retriever_observes_commit_via_shared_generation() {
             let hits = retriever
                 .retrieve(
                     NS,
+                    &[home_space()],
                     &LexicalQuery {
                         terms: vec![last_nonce.clone()],
                         ..Default::default()
@@ -933,6 +965,7 @@ fn live_retriever_observes_commit_via_shared_generation() {
             let hits = retriever
                 .retrieve(
                     NS,
+                    &[home_space()],
                     &LexicalQuery {
                         terms: vec![nonce.clone()],
                         ..Default::default()
@@ -995,14 +1028,15 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
                 id: MemoryId::pack(0, 1, 0),
                 text: "alpha".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         {
-            let idx = indexes.get(NS).expect("get lexical namespace");
+            let idx = indexes.get(home()).expect("get lexical namespace");
             await_hits(&idx.memory_text.index, "alpha", 1).await;
         }
 
@@ -1010,7 +1044,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
         let (ack_tx, ack_rx) = flume::bounded::<()>(1);
         control_tx
             .send_async(IndexerControl::Quiesce {
-                namespace: NS,
+                space: home(),
                 ack: ack_tx,
             })
             .await
@@ -1021,7 +1055,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
         //    would fail with a LockFailure if the indexer still held it).
         //    Write beta through it, mimicking the rebuild populating the dir.
         {
-            let startup = NamespaceLexical::open(&dirs, NS).expect("reopen for rebuild");
+            let startup = SpaceLexical::open(&dirs, home()).expect("reopen for rebuild");
             let idx = &startup.lexical.memory_text.index;
             let mut w = idx
                 .writer_with_num_threads(1, 50_000_000)
@@ -1030,8 +1064,6 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
             let mut doc = TantivyDocument::default();
             doc.add_bytes(schema.get_field("memory_id").unwrap(), &2u128.to_be_bytes());
             doc.add_text(schema.get_field("text").unwrap(), "beta");
-            let a: [u8; 16] = SpaceId::new().into();
-            doc.add_bytes(schema.get_field("space_id").unwrap(), &a);
             doc.add_u64(schema.get_field("kind").unwrap(), 0);
             doc.add_u64(schema.get_field("created_at").unwrap(), 0);
             doc.add_u64(schema.get_field("session").unwrap(), 0);
@@ -1039,13 +1071,13 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
             w.commit().expect("commit beta");
         }
 
-        // 4. Resume after the registry releases its pre-rebuild namespace.
-        indexes.release(NS);
-        let resumed = indexes.get(NS).expect("reopen for resume");
+        // 4. Resume after the registry releases its pre-rebuild space.
+        indexes.release(home());
+        let resumed = indexes.get(home()).expect("reopen for resume");
         let (ack_tx, ack_rx) = flume::bounded::<()>(1);
         control_tx
             .send_async(IndexerControl::Resume {
-                namespace: NS,
+                space: home(),
                 ack: ack_tx,
             })
             .await
@@ -1058,12 +1090,13 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
                 id: MemoryId::pack(0, 3, 0),
                 text: "gamma".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         await_hits(&resumed.memory_text.index, "gamma", 1).await;
 
         // beta (external rebuild write) survived and gamma (resumed
@@ -1078,16 +1111,16 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
     })
 }
 
-/// A namespace whose lexical writer cannot be built loses only its own batch,
-/// and every other namespace keeps draining.
+/// A space whose lexical writer cannot be built loses only its own batch, and
+/// every other space keeps draining.
 ///
-/// One tenant's storage fault must not stop the indexer for every other
-/// tenant on the shard: the writer is checked out per namespace, so a refusal
-/// is scoped to the namespace that refused. The batch is dropped with an error
-/// rather than retried forever, because the authoritative rows are in redb and
-/// a rebuild reconstructs the index from them.
+/// One space's storage fault must not stop the indexer for every other space
+/// on the shard: the writer is checked out per space, so a refusal is scoped
+/// to the space that refused. The batch is dropped with an error rather than
+/// retried forever, because the authoritative rows are in redb and a rebuild
+/// reconstructs the index from them.
 #[test]
-fn a_namespace_whose_writer_cannot_be_built_does_not_stop_the_others() {
+fn a_space_whose_writer_cannot_be_built_does_not_stop_the_others() {
     use crate::index::text_indexer::IndexerControl;
 
     run_in_glommio(|| async {
@@ -1102,11 +1135,9 @@ fn a_namespace_whose_writer_cannot_be_built_does_not_stop_the_others() {
             panic!("timed out waiting for {want} hit(s) for {query:?}");
         }
 
-        let other = NamespaceId::from(9);
-        let (_dir, dirs, indexes, _handle) = fresh_shard_with_namespaces(&[
-            (NS.raw(), "brain".into()),
-            (other.raw(), "other".into()),
-        ]);
+        let other = SpaceAddress::new(NS, SpaceId::from([0x3Bu8; 16]));
+        let (_dir, dirs, indexes, _handle) =
+            fresh_shard_with_namespaces(&[(NS.raw(), "brain".into())]);
         // N=1 so each op commits on arrival and the failure is observable
         // without waiting out an interval.
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
@@ -1120,59 +1151,130 @@ fn a_namespace_whose_writer_cannot_be_built_does_not_stop_the_others() {
             run_memory_text_indexer(worker_indexes, rx, policy, stop_rx, control_rx).await;
         });
 
-        // Hold NS's per-directory writer lock for the whole test, so the
-        // indexer cannot build a writer for NS.
-        let blocked = brain_index::NamespaceLexical::open(&dirs, NS)
-            .expect("open NS")
+        // Hold the home space's per-directory writer lock for the whole test,
+        // so the indexer cannot build a writer for it.
+        let blocked = brain_index::SpaceLexical::open(&dirs, home())
+            .expect("open the home space")
             .lexical;
         let lock_hog = blocked
             .memory_text
             .index
             .writer_with_num_threads::<TantivyDocument>(1, 50_000_000)
-            .expect("hold NS's writer lock");
+            .expect("hold the home space's writer lock");
 
-        // An op for NS cannot be written and is dropped.
+        // An op for the home space cannot be written and is dropped.
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 1, 0),
                 text: "alpha".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: home_space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
 
-        // An op for a DIFFERENT namespace still lands. Its arrival is the
-        // assertion: the drain loop is alive and serving, and the refusal was
-        // scoped to NS.
+        // An op for a DIFFERENT space of the same namespace still lands. Its
+        // arrival is the assertion: the drain loop is alive and serving, and
+        // the refusal was scoped to the home space.
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
-                id: MemoryId::pack(9, 1, 0),
+                id: MemoryId::pack(0, 2, 0),
                 text: "gamma".into(),
                 questions: Vec::new(),
-                space: SpaceId::new(),
+                space: other.space(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
                 session: 0,
             })
-            .await;
-        let other_index = indexes.get(other).expect("open the other namespace");
+            .await
+            .expect("the indexer accepts the op");
+        let other_index = indexes.get(other).expect("open the other space");
         await_hits(&other_index.memory_text.index, "gamma", 1).await;
 
-        // NS's document never reached its index: nothing was written through
-        // the lock this test holds.
+        // The home space's document never reached its index: nothing was
+        // written through the lock this test holds.
         assert_eq!(
             count_hits(&blocked.memory_text.index, "alpha"),
             0,
-            "a namespace whose writer could not be built indexes nothing",
+            "a space whose writer could not be built indexes nothing",
         );
 
         drop(control_tx);
         drop(dispatcher);
         task.await;
         drop(lock_hog);
+    })
+}
+
+/// A memory written in one space is indexed in that space's own directory
+/// and a lexical read of another space of the same namespace does not see it.
+#[test]
+fn a_write_in_one_space_is_indexed_there_and_invisible_from_another() {
+    run_in_glommio(|| async {
+        use brain_index::{
+            LexicalDirs, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
+            RankedItemId, TantivyLexicalRetriever,
+        };
+
+        let (_dir, dirs, indexes, handle) =
+            fresh_shard_with_namespaces(&[(NS.raw(), "brain".into())]);
+        let space_b = SpaceAddress::new(NS, SpaceId::from([0x3Bu8; 16]));
+        let (dispatcher, task) = spawn_drain(
+            indexes.clone(),
+            CommitPolicy::new(1, Duration::from_secs(60)),
+        );
+        let id = MemoryId::pack(0, 41, 0);
+        dispatcher
+            .dispatch(MemoryTextOp::Upsert {
+                id,
+                text: "the zeppelin hangar inventory".into(),
+                questions: Vec::new(),
+                space: home_space(),
+                kind: MemoryKind::Semantic,
+                created_at_unix_ms: 0,
+                session: 0,
+            })
+            .await
+            .expect("the indexer accepts the op");
+        drop(dispatcher);
+        task.await;
+
+        let dir_a = dirs
+            .dir(home(), LexicalScope::MemoryText)
+            .expect("space A's directory");
+        let dir_b = dirs
+            .dir(space_b, LexicalScope::MemoryText)
+            .expect("space B's directory");
+        assert_ne!(dir_a, dir_b);
+        assert!(dir_a.join("meta.json").is_file(), "A's index is on disk");
+        assert_eq!(count_hits(&handle.index, "zeppelin"), 1);
+
+        let retriever = TantivyLexicalRetriever::new(indexes.clone());
+        let query = LexicalQuery {
+            terms: vec!["zeppelin".into()],
+            ..Default::default()
+        };
+        let cfg = LexicalRetrieverConfig::default();
+        let in_a = retriever
+            .retrieve(NS, &[home_space()], &query, LexicalScope::MemoryText, &cfg)
+            .expect("read A");
+        assert_eq!(
+            in_a.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+            vec![RankedItemId::Memory(id)],
+        );
+        let in_b = retriever
+            .retrieve(
+                NS,
+                &[space_b.space()],
+                &query,
+                LexicalScope::MemoryText,
+                &cfg,
+            )
+            .expect("read B");
+        assert!(in_b.is_empty(), "space B must not see space A's memory");
     })
 }
 
@@ -1199,21 +1301,23 @@ async fn wait_for_count(mut probe: impl FnMut() -> usize, want: usize, budget: D
     }
 }
 
-/// A space erase makes every document the space owns unqueryable and evicts
-/// its plaintext from the segments, while another space's documents stand.
+/// A space erase removes the space's index directory before it is
+/// acknowledged, while another space's index and documents stand.
 #[test]
-fn purge_space_removes_every_document_the_space_owns() {
+fn purge_space_removes_the_space_index_directory() {
     run_in_glommio(|| async {
-        let (_dir, indexes, handle) = fresh_shard();
-        let policy = CommitPolicy::new(4, Duration::from_secs(60));
+        use brain_index::{LexicalDirs, LexicalScope};
+
+        let (_dir, dirs, indexes, keeper_handle) =
+            fresh_shard_with_namespaces(&[(NS.raw(), "brain".into())]);
+        let policy = CommitPolicy::new(1, Duration::from_secs(60));
         let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
-        let doomed = SpaceId::new();
-        let keeper = SpaceId::new();
+        let doomed = SpaceAddress::new(NS, SpaceId::from([0xD0u8; 16]));
         for (slot, text, space) in [
-            (200u64, "erased alphaword", doomed),
-            (201u64, "erased gammaword", doomed),
-            (202u64, "retained betaword", keeper),
+            (200u64, "erased alphaword", doomed.space()),
+            (201u64, "erased gammaword", doomed.space()),
+            (202u64, "retained betaword", home_space()),
         ] {
             dispatcher
                 .dispatch(MemoryTextOp::Upsert {
@@ -1225,32 +1329,48 @@ fn purge_space_removes_every_document_the_space_owns() {
                     created_at_unix_ms: 0,
                     session: 0,
                 })
-                .await;
+                .await
+                .expect("the indexer accepts the op");
         }
+        let doomed_dir = dirs
+            .dir(doomed, LexicalScope::MemoryText)
+            .expect("the doomed space's directory");
+        let doomed_handle = indexes.get(doomed).expect("open the doomed space");
+        let flushed = wait_for_count(
+            || count_hits(&doomed_handle.memory_text.index, "erased"),
+            2,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(flushed, 2, "the doomed space's documents were indexed");
+        drop(doomed_handle);
 
         let (ack_tx, ack_rx) = flume::bounded(1);
         dispatcher
             .dispatch(MemoryTextOp::PurgeSpace {
                 namespace: NS,
-                space: doomed,
+                space: doomed.space(),
                 ack: ack_tx,
             })
-            .await;
+            .await
+            .expect("the indexer accepts the op");
         ack_rx
             .recv_async()
             .await
             .expect("the indexer acknowledges the space erase");
 
-        assert_eq!(count_hits(&handle.index, "alphaword"), 0, "first erased");
-        assert_eq!(count_hits(&handle.index, "gammaword"), 0, "second erased");
-        assert_eq!(count_hits(&handle.index, "betaword"), 1, "other space kept");
-        assert_eq!(
-            total_deleted_docs(&handle.index),
-            0,
-            "a space erase must compact the erased documents out of the segments",
+        assert!(
+            !doomed_dir.exists(),
+            "an erased space's index directory is removed before the ack",
         );
+        assert!(!indexes.is_resident(doomed));
 
         drop(dispatcher);
         task.await;
+        assert_eq!(
+            count_hits(&keeper_handle.index, "betaword"),
+            1,
+            "another space's documents stand",
+        );
     })
 }

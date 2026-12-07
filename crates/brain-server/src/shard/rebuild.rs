@@ -616,9 +616,9 @@ pub(crate) fn statement_currency(
 /// quiesce → rebuild → swap dance (`Shard::do_rebuild_tantivy`): the
 /// running indexers drop their writers to release tantivy's exclusive
 /// per-directory lock, the on-disk indexes are rebuilt from authoritative
-/// redb and atomically swapped, the shard is reopened, and the retriever's
-/// cached readers + the indexer writers are live-swapped onto the rebuilt
-/// indexes — without a read ever observing a partial or stale-mixed index
+/// redb and atomically swapped, the space is released from the lexical
+/// registry, and the retriever's cached readers + the indexer writers move
+/// onto the rebuilt indexes on their next use — without a read ever observing a partial or stale-mixed index
 /// (invariant #7). Tantivy is also rebuilt from authoritative redb at boot
 /// when a directory is missing or stale (see `tantivy_recovery`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -641,13 +641,13 @@ pub enum RebuildTarget {
     /// Excludes the tantivy targets, which have their own live dance
     /// (`Shard::do_rebuild_tantivy`); request them explicitly.
     All,
-    /// Every namespace's memory-text lexical index. Rebuilt live from
-    /// authoritative redb via the shard's per-namespace quiesce → rebuild →
-    /// reopen → resume dance (`Shard::do_rebuild_tantivy`), which
-    /// reconstructs both of a namespace's lexical indexes before moving to
-    /// the next namespace.
+    /// Every space's memory-text lexical index. Rebuilt live from
+    /// authoritative redb via the shard's per-space quiesce → rebuild →
+    /// release → resume dance (`Shard::do_rebuild_tantivy`), which
+    /// reconstructs both of a space's lexical indexes before moving to the
+    /// next space.
     TantivyMemory,
-    /// Every namespace's statement-text lexical index. Rebuilt alongside
+    /// Every space's statement-text lexical index. Rebuilt alongside
     /// [`TantivyMemory`](Self::TantivyMemory) by the same dance.
     TantivyStatement,
 }

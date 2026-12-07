@@ -421,7 +421,7 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
             brain_index::HypeHnswIndex::new(brain_index::hype_default_params()).unwrap(),
         )),
         ops.executor.stores.clone(),
-        Arc::new(text_dispatcher),
+        brain_ops::index::text_indexer::LexicalUpdates::new(Some(Arc::new(text_dispatcher)), None),
         Arc::new(PLMutex::new(
             LlmCacheDb::open(tempdir.path().join("hype_cache.redb")).unwrap(),
         )),

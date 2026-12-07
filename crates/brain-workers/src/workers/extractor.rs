@@ -4423,21 +4423,21 @@ async fn apply_outcome_in_store(
 
     // Feed every freshly-committed entity-subject statement to the
     // statement text indexer — mirroring the wire STATEMENT_CREATE
-    // handler — so `statements.tantivy/` stays in sync with redb for
+    // handler — so each space's statement-text index stays in sync with redb for
     // extractor-driven writes. Post-commit only: a rolled-back txn must
     // never index a phantom row. Best-effort: a failed dispatch is logged
     // by the helper and never blocks the durable write.
-    if let Some(dispatcher) = ctx.ops.statement_text_dispatcher.as_ref() {
-        let metadata = store;
-        for sid in &created_statement_ids {
-            brain_ops::index::text_indexer::statement::dispatch_statement_text_upsert(
-                memory_id.namespace(),
-                metadata,
-                dispatcher,
-                *sid,
+    for sid in &created_statement_ids {
+        ctx.ops
+            .lexical
+            .publish(
+                brain_ops::index::text_indexer::LexicalChange::StatementWritten {
+                    namespace: memory_id.namespace(),
+                    id: *sid,
+                },
+                Some(store.as_ref()),
             )
             .await;
-        }
     }
 
     // Statements this pass retired stop being recall probe targets: the prior
@@ -4611,7 +4611,8 @@ fn run_apply_body(
     let mut causal_enqueues: Vec<brain_core::StatementId> = Vec::new();
     // Drained by the orchestrator after commit to feed the statement text
     // indexer. Extractor-created statements would otherwise never reach
-    // `statements.tantivy/`. Post-commit only, same rolled-back-txn reason.
+    // their space's statement-text index. Post-commit only, same
+    // rolled-back-txn reason.
     let mut created_statement_ids: Vec<brain_core::StatementId> = Vec::new();
     // Drained by the orchestrator after commit to retire question points.
     // Post-commit only, same rolled-back-txn reason.
@@ -15165,7 +15166,7 @@ define kind audit_entry {
                 brain_index::HypeHnswIndex::new(brain_index::hype_default_params()).unwrap(),
             )),
             ctx.ops.executor.stores.clone(),
-            Arc::new(dispatcher),
+            brain_ops::index::text_indexer::LexicalUpdates::new(Some(Arc::new(dispatcher)), None),
             Arc::new(parking_lot::Mutex::new(
                 brain_metadata::llm_cache::LlmCacheDb::open(cache_dir.join("llm_cache.redb"))
                     .unwrap(),

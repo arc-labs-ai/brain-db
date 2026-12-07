@@ -1,14 +1,21 @@
 //! Tantivy recovery on shard startup.
 //!
-//! Opens each namespace's two lexical indexes and rebuilds any index that
-//! needs recovery from that namespace's rows.
+//! Opens the two lexical indexes of every space of every namespace and
+//! rebuilds any index that needs recovery from that space's rows. The spaces of
+//! a namespace are those its registry holds, together with the namespace's
+//! reserved knowledge space.
+//!
+//! Before any index is recovered, the shard's space directories are swept for
+//! derived indexes of spaces that no longer exist (see `derived_sweep`).
 
 use std::borrow::Cow;
 
-use brain_core::NamespaceId;
-use brain_index::{IndexStatus, TantivyRebuildReason};
+use brain_core::{NamespaceId, SpaceId};
+use brain_index::{IndexStatus, SpaceAddress, TantivyRebuildReason};
 use brain_ops::index::text_indexer::{RebuildError, RebuildReport};
 use thiserror::Error;
+
+use super::derived_sweep::{self, SweepError, SweepNamespace, SweepSummary};
 
 #[derive(Debug, Error)]
 pub enum RecoveryError {
@@ -19,20 +26,28 @@ pub enum RecoveryError {
     #[error("statements rebuild: {0}")]
     StatementsRebuild(#[source] RebuildError),
     /// Not every namespace's store could be opened. Recovery must publish an
-    /// index for every namespace on the shard, so one unopenable store is a
+    /// index for every space on the shard, so one unopenable store is a
     /// refusal rather than a namespace quietly left with no index.
     #[error("namespace stores: {0}")]
     Stores(String),
+    /// A namespace's space registry could not be read, so its spaces are
+    /// unknown and none of their indexes can be recovered.
+    #[error("space registry of namespace {namespace}: {detail}")]
+    Spaces { namespace: u32, detail: String },
+    /// The sweep of orphaned derived indexes could not judge a namespace's
+    /// space directories.
+    #[error("derived index sweep: {0}")]
+    Sweep(#[from] SweepError),
 }
 
-/// Startup outcome for one lexical index in a namespace.
+/// Startup outcome for one lexical index of a space.
 enum LexicalIndexOutcome {
     /// The index opened as-is.
     Ready,
-    /// The directory was absent and the namespace held no rows, so an empty index was created.
+    /// The directory was absent and the space held no rows, so an empty index was created.
     Initialised,
     /// The index was rebuilt from stored rows for the given reason, including a missing
-    /// directory when the namespace holds rows.
+    /// directory when the space holds rows.
     Rebuilt {
         reason: TantivyRebuildReason,
         report: RebuildReport,
@@ -61,36 +76,40 @@ impl LexicalIndexOutcome {
 }
 
 struct RebuiltIndex {
-    namespace: NamespaceId,
+    space: SpaceAddress,
     reason: TantivyRebuildReason,
     report: RebuildReport,
 }
 
 /// Shard startup outcomes counted per lexical index, with two indexes per
-/// namespace (memory text and statement text).
+/// space (memory text and statement text).
 pub struct RecoverySummary {
     namespaces: usize,
+    spaces: usize,
     ready: usize,
     initialised: usize,
     rebuilt: Vec<RebuiltIndex>,
+    sweep: SweepSummary,
 }
 
 impl RecoverySummary {
-    fn new(namespaces: usize) -> Self {
+    fn new(namespaces: usize, sweep: SweepSummary) -> Self {
         Self {
             namespaces,
+            spaces: 0,
             ready: 0,
             initialised: 0,
             rebuilt: Vec::new(),
+            sweep,
         }
     }
 
-    fn record(&mut self, namespace: NamespaceId, outcome: LexicalIndexOutcome) {
+    fn record(&mut self, space: SpaceAddress, outcome: LexicalIndexOutcome) {
         match outcome {
             LexicalIndexOutcome::Ready => self.ready += 1,
             LexicalIndexOutcome::Initialised => self.initialised += 1,
             LexicalIndexOutcome::Rebuilt { reason, report } => self.rebuilt.push(RebuiltIndex {
-                namespace,
+                space,
                 reason,
                 report,
             }),
@@ -109,12 +128,15 @@ impl RecoverySummary {
         self.rebuilt.len()
     }
 
-    /// Emits one WARN per rebuilt index, then one DEBUG line for the shard.
+    /// Emits the shard's derived index sweep summary, one WARN per rebuilt
+    /// index, then one DEBUG line for the shard.
     pub fn log(&self) {
+        self.sweep.log();
         for rebuilt in &self.rebuilt {
             tracing::warn!(
                 target: "brain_server::shard",
-                namespace = rebuilt.namespace.raw(),
+                namespace = rebuilt.space.namespace().raw(),
+                space = %rebuilt.space.space().0,
                 scope = ?rebuilt.report.scope,
                 reason = %reason_text(&rebuilt.reason),
                 rows = rebuilt.report.rows_processed,
@@ -125,6 +147,7 @@ impl RecoverySummary {
         tracing::debug!(
             target: "brain_server::shard",
             namespaces = self.namespaces,
+            spaces = self.spaces,
             ready = self.ready,
             initialised = self.initialised_count(),
             rebuilt = self.rebuilt_count(),
@@ -145,54 +168,93 @@ fn reason_text(reason: &TantivyRebuildReason) -> Cow<'static, str> {
     }
 }
 
-/// Publishes both lexical indexes for every namespace supplied. Callers must
-/// supply every namespace on the shard with its metadata store.
+/// Sweeps orphaned derived indexes, then recovers both lexical indexes of
+/// every space of every namespace supplied. Callers must supply every
+/// namespace on the shard with its metadata store, opened from its namespace
+/// directory.
+///
+/// An index is opened only to learn its status and is not kept resident: the
+/// registry opens a space's indexes when the space is next read or written,
+/// so a shard with many spaces holds open only the spaces in use.
 pub fn recover_tantivy_on_open(
     indexes: &brain_index::LexicalIndexes,
     dirs: &dyn brain_index::LexicalDirs,
     namespaces: &[(NamespaceId, &brain_metadata::MetadataDb)],
 ) -> Result<RecoverySummary, RecoveryError> {
-    let mut summary = RecoverySummary::new(namespaces.len());
-    for &(namespace, store) in namespaces {
-        let startup = brain_index::NamespaceLexical::open(dirs, namespace)?;
-        if matches!(startup.memory_status, IndexStatus::Ready)
-            && matches!(startup.statements_status, IndexStatus::Ready)
-        {
-            indexes.replace(startup.lexical);
-            summary.record(namespace, LexicalIndexOutcome::Ready);
-            summary.record(namespace, LexicalIndexOutcome::Ready);
-            continue;
+    let settled = namespaces
+        .iter()
+        .map(|&(namespace, store)| namespace_spaces(namespace, store))
+        .collect::<Result<Vec<_>, _>>()?;
+    let targets: Vec<SweepNamespace<'_>> = namespaces
+        .iter()
+        .zip(&settled)
+        .map(|(&(namespace, store), spaces)| SweepNamespace::new(namespace, store, spaces))
+        .collect();
+    let sweep = derived_sweep::sweep(dirs, &targets)?;
+    let mut summary = RecoverySummary::new(namespaces.len(), sweep);
+    for (&(namespace, store), spaces) in namespaces.iter().zip(settled) {
+        for space in spaces {
+            summary.spaces += 1;
+            recover_space(
+                indexes,
+                dirs,
+                SpaceAddress::new(namespace, space),
+                store,
+                &mut summary,
+            )?;
         }
-
-        drop(startup.lexical);
-        indexes.release(namespace);
-
-        let memory = LexicalIndexOutcome::recover(startup.memory_status, || {
-            brain_ops::index::text_indexer::rebuild_memory_text(dirs, namespace, store)
-                .map_err(RecoveryError::MemoryRebuild)
-        })?;
-        let statements = LexicalIndexOutcome::recover(startup.statements_status, || {
-            brain_ops::index::text_indexer::rebuild_statements(dirs, namespace, store)
-                .map_err(RecoveryError::StatementsRebuild)
-        })?;
-
-        let fresh = indexes.open_with_status(namespace)?;
-        debug_assert!(
-            matches!(fresh.memory_status, IndexStatus::Ready),
-            "namespace {} memory_text still NeedsRebuild after rebuild: {:?}",
-            namespace.raw(),
-            fresh.memory_status,
-        );
-        debug_assert!(
-            matches!(fresh.statements_status, IndexStatus::Ready),
-            "namespace {} statements still NeedsRebuild after rebuild: {:?}",
-            namespace.raw(),
-            fresh.statements_status,
-        );
-        summary.record(namespace, memory);
-        summary.record(namespace, statements);
     }
     Ok(summary)
+}
+
+/// The spaces of `namespace` whose lexical indexes recovery settles: every
+/// space its registry holds and its reserved knowledge space, each once.
+pub fn namespace_spaces(
+    namespace: NamespaceId,
+    store: &brain_metadata::MetadataDb,
+) -> Result<Vec<SpaceId>, RecoveryError> {
+    let refused = |detail: String| RecoveryError::Spaces {
+        namespace: namespace.raw(),
+        detail,
+    };
+    let rtxn = store.read_txn().map_err(|e| refused(e.to_string()))?;
+    let registered = brain_metadata::space_list(&rtxn, namespace.raw(), 0)
+        .map_err(|e| refused(e.to_string()))?;
+    let knowledge = SpaceId::from(brain_metadata::knowledge_space(namespace.raw()));
+    let mut spaces = vec![knowledge];
+    spaces.extend(
+        registered
+            .into_iter()
+            .map(|entry| SpaceId::from(entry.space_id))
+            .filter(|space| *space != knowledge),
+    );
+    Ok(spaces)
+}
+
+fn recover_space(
+    indexes: &brain_index::LexicalIndexes,
+    dirs: &dyn brain_index::LexicalDirs,
+    space: SpaceAddress,
+    store: &brain_metadata::MetadataDb,
+    summary: &mut RecoverySummary,
+) -> Result<(), RecoveryError> {
+    let startup = brain_index::SpaceLexical::open(dirs, space)?;
+    let memory_status = startup.memory_status;
+    let statements_status = startup.statements_status;
+    drop(startup.lexical);
+    indexes.release(space);
+
+    let memory = LexicalIndexOutcome::recover(memory_status, || {
+        brain_ops::index::text_indexer::rebuild_memory_text(dirs, space, store)
+            .map_err(RecoveryError::MemoryRebuild)
+    })?;
+    let statements = LexicalIndexOutcome::recover(statements_status, || {
+        brain_ops::index::text_indexer::rebuild_statements(dirs, space, store)
+            .map_err(RecoveryError::StatementsRebuild)
+    })?;
+    summary.record(space, memory);
+    summary.record(space, statements);
+    Ok(())
 }
 
 #[cfg(test)]

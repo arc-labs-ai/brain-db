@@ -408,17 +408,17 @@ mod tests {
     fn atomic_catalog_round_trips_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
         crate::ensure_dirs(dir.path()).unwrap();
-        let brain = NamespaceUuid::allocate();
         let acme = NamespaceUuid::allocate();
+        let globex = NamespaceUuid::allocate();
         write_catalog(
             dir.path(),
-            &[entry(0, "brain", brain), entry(1, "acme", acme)],
+            &[entry(1, "acme", acme), entry(2, "globex", globex)],
         )
         .unwrap();
 
         assert_eq!(
             load_catalog(dir.path()).unwrap(),
-            vec![entry(0, "brain", brain), entry(1, "acme", acme)]
+            vec![entry(1, "acme", acme), entry(2, "globex", globex)]
         );
     }
 
@@ -649,9 +649,19 @@ mod tests {
     fn an_absent_catalog_over_an_empty_ns_is_a_first_boot() {
         let dir = tempfile::tempdir().unwrap();
         crate::ensure_dirs(dir.path()).unwrap();
-        let entries = reconcile_catalog(dir.path(), &[(0, "brain".to_owned())]).unwrap();
+        let entries = reconcile_catalog(dir.path(), &[(1, "acme".to_owned())]).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "brain");
+        assert_eq!(entries[0].name, "acme");
+    }
+
+    /// A shard with no provisioned namespace has an empty catalog: no entry is
+    /// written for any namespace until one is provisioned.
+    #[test]
+    fn a_first_boot_with_no_namespace_writes_an_empty_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::ensure_dirs(dir.path()).unwrap();
+        assert!(reconcile_catalog(dir.path(), &[]).unwrap().is_empty());
+        assert_eq!(load_catalog(dir.path()).unwrap(), Vec::new());
     }
 
     /// An address is one path component, in one spelling, both ways.

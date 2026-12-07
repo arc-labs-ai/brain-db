@@ -1,9 +1,9 @@
 //! Statement text indexer worker.
 //!
 //! Hooks the statement create / supersede / tombstone / retract
-//! post-commit pipelines into each namespace's own `statements.tantivy/`
-//! index. An op is routed to the namespace it names, so a statement's
-//! lexical document is only ever written to its own tenant's index.
+//! post-commit pipelines into each space's own statement-text index. An op
+//! is routed to the `(namespace, space)` it names, so a statement's lexical
+//! document is only ever written to its own space's index.
 
 use redb::ReadableTable;
 use std::collections::HashMap;
@@ -39,8 +39,8 @@ pub enum StatementTextOp {
         kind: StatementKind,
         confidence: f32,
         extracted_at_unix_ms: u64,
-        /// The statement row's space — the lexical tenancy wall.
-        space_id: [u8; 16],
+        /// The statement row's space, and so the index its document is in.
+        space: SpaceId,
         /// Per-utterance session id; 0 means the statement carries no session.
         session_id: u64,
     },
@@ -48,10 +48,13 @@ pub enum StatementTextOp {
         /// The namespace whose index this statement's document belongs to,
         /// taken from the authenticated caller and never from the statement body.
         namespace: brain_core::NamespaceId,
+        /// The space that owns the statement, and so the index its document is in.
+        space: SpaceId,
         id: StatementId,
     },
-    /// Erase every lexical document the space owns and acknowledge after
-    /// deleted segments have been physically merged.
+    /// Erase the space's statement-text index. Its writer is closed and its
+    /// directory removed before the ack, so the space's statements are no
+    /// longer searchable and their plaintext is off the disk.
     PurgeSpace {
         /// The namespace that owns the space, carried rather than derived
         /// because a `SpaceId` names no namespace.
@@ -61,14 +64,20 @@ pub enum StatementTextOp {
     },
 }
 
-/// The namespace whose index this op is written to. Carried on every variant:
+/// The space whose index this op is written to. Carried on every variant:
 /// neither a statement id nor a space id names a namespace.
 #[cfg(target_os = "linux")]
-fn op_namespace(op: &StatementTextOp) -> brain_core::NamespaceId {
+fn op_space(op: &StatementTextOp) -> brain_index::SpaceAddress {
     match op {
-        StatementTextOp::Upsert { namespace, .. }
-        | StatementTextOp::Delete { namespace, .. }
-        | StatementTextOp::PurgeSpace { namespace, .. } => *namespace,
+        StatementTextOp::Upsert {
+            namespace, space, ..
+        }
+        | StatementTextOp::Delete {
+            namespace, space, ..
+        }
+        | StatementTextOp::PurgeSpace {
+            namespace, space, ..
+        } => brain_index::SpaceAddress::new(*namespace, *space),
     }
 }
 
@@ -93,14 +102,13 @@ impl StatementTextDispatcher {
         Self::channel(DEFAULT_QUEUE_CAPACITY)
     }
 
-    /// Enqueue `op` for the indexer. Awaits on backpressure.
-    pub async fn dispatch(&self, op: StatementTextOp) {
-        if self.tx.send_async(op).await.is_err() {
-            warn!(
-                target: "brain_ops::text_indexer",
-                "statement text indexer receiver dropped; event discarded (shard shutting down)",
-            );
-        }
+    /// Enqueue `op` for the indexer. **Awaits** while the queue is full.
+    /// Refused only once the indexer has stopped.
+    pub async fn dispatch(&self, op: StatementTextOp) -> Result<(), super::IndexerClosed> {
+        self.tx
+            .send_async(op)
+            .await
+            .map_err(|_| super::IndexerClosed)
     }
 }
 
@@ -122,7 +130,6 @@ struct StatementFields {
     kind: Field,
     confidence_bucket: Field,
     extracted_at: Field,
-    space_id: Field,
     session: Field,
 }
 
@@ -143,7 +150,6 @@ impl StatementFields {
             kind: get("kind")?,
             confidence_bucket: get("confidence_bucket")?,
             extracted_at: get("extracted_at")?,
-            space_id: get("space_id")?,
             session: get("session")?,
         })
     }
@@ -169,7 +175,7 @@ pub fn spawn_statement_text_indexer_local(
     )
 }
 
-/// Run the namespace writer drain loop. The caller spawns this on the
+/// Run the space writer drain loop. The caller spawns this on the
 /// current Glommio executor — production
 /// goes through [`spawn_statement_text_indexer_local`]; tests
 /// `glommio::spawn_local` it and `.await` the returned task.
@@ -182,7 +188,7 @@ pub async fn run_statement_text_indexer(
     control: Receiver<super::IndexerControl>,
 ) {
     run_loop(
-        super::NamespaceWriters::new(indexes, brain_index::LexicalScope::StatementText),
+        super::SpaceWriters::new(indexes, brain_index::LexicalScope::StatementText),
         rx,
         policy,
         shutdown,
@@ -244,13 +250,13 @@ async fn wait_next<T: 'static>(
 
 #[cfg(target_os = "linux")]
 async fn run_loop(
-    mut writers: super::NamespaceWriters<StatementFields>,
+    mut writers: super::SpaceWriters<StatementFields>,
     rx: Receiver<StatementTextOp>,
     policy: CommitPolicy,
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
 ) {
-    let mut pending: HashMap<brain_core::NamespaceId, Vec<StatementTextOp>> = HashMap::new();
+    let mut pending: HashMap<brain_index::SpaceAddress, Vec<StatementTextOp>> = HashMap::new();
     let mut pending_total: usize = 0;
     let mut last_commit = Instant::now();
 
@@ -259,18 +265,20 @@ async fn run_loop(
         let remaining = deadline.saturating_duration_since(Instant::now());
 
         match wait_next(&rx, &shutdown, &control, remaining).await {
+            NextOp::Op(StatementTextOp::PurgeSpace {
+                namespace,
+                space,
+                ack,
+            }) => {
+                let space = brain_index::SpaceAddress::new(namespace, space);
+                erase_space(&mut writers, &mut pending, &mut pending_total, space).await;
+                let _ = ack.send(());
+            }
             NextOp::Op(op) => {
-                let namespace = op_namespace(&op);
-                let urgent = matches!(op, StatementTextOp::PurgeSpace { .. });
-                pending.entry(namespace).or_default().push(op);
+                let space = op_space(&op);
+                pending.entry(space).or_default().push(op);
                 pending_total += 1;
-                if urgent {
-                    if !flush_namespace(&mut writers, &mut pending, &mut pending_total, namespace)
-                        .await
-                    {
-                        return;
-                    }
-                } else if pending_total >= policy.n_writes {
+                if pending_total >= policy.n_writes {
                     if !flush_all(&mut writers, &mut pending, &mut pending_total).await {
                         return;
                     }
@@ -281,8 +289,19 @@ async fn run_loop(
                 // Drain what is still queued before the final commit —
                 // see the matching arm in [`super::memory`].
                 while let Ok(op) = rx.try_recv() {
-                    let namespace = op_namespace(&op);
-                    pending.entry(namespace).or_default().push(op);
+                    if let StatementTextOp::PurgeSpace {
+                        namespace,
+                        space,
+                        ack,
+                    } = op
+                    {
+                        let space = brain_index::SpaceAddress::new(namespace, space);
+                        erase_space(&mut writers, &mut pending, &mut pending_total, space).await;
+                        let _ = ack.send(());
+                        continue;
+                    }
+                    let space = op_space(&op);
+                    pending.entry(space).or_default().push(op);
                     pending_total += 1;
                 }
                 let _ = flush_all(&mut writers, &mut pending, &mut pending_total).await;
@@ -296,102 +315,111 @@ async fn run_loop(
                 }
                 last_commit = Instant::now();
             }
-            NextOp::Control(super::IndexerControl::Quiesce { namespace, ack }) => {
+            NextOp::Control(super::IndexerControl::Quiesce { space, ack }) => {
                 // The discarded batch is reconstructible because every op in
                 // it was applied after its redb commit. See the matching arm
                 // in [`super::memory`] for the rebuild guarantee.
-                writers.quiesce(namespace);
-                if let Some(ops) = pending.remove(&namespace) {
+                writers.quiesce(space);
+                if let Some(ops) = pending.remove(&space) {
                     pending_total = pending_total.saturating_sub(ops.len());
-                    // A `PurgeSpace` ack rides in the batch. Dropping it
-                    // closes the channel, which is what tells the purge
-                    // caller its acknowledgement will not come.
-                    drop(ops);
                 }
                 let _ = ack.send_async(()).await;
             }
-            NextOp::Control(super::IndexerControl::Resume { namespace, ack }) => {
-                writers.resume(namespace);
+            NextOp::Control(super::IndexerControl::Resume { space, ack }) => {
+                writers.resume(space);
                 let _ = ack.send_async(()).await;
             }
         }
     }
 }
 
-/// Flush one namespace's batch. A space purge's acknowledgement is sent after
-/// the commit, so callers only observe completion after the delete is durable.
+/// Erase a deleted space's statement-text index: its pending batch is dropped
+/// (the rows it would index are gone), its writer is closed and its directory
+/// removed.
 #[cfg(target_os = "linux")]
-async fn flush_namespace(
-    writers: &mut super::NamespaceWriters<StatementFields>,
-    pending: &mut HashMap<brain_core::NamespaceId, Vec<StatementTextOp>>,
+async fn erase_space(
+    writers: &mut super::SpaceWriters<StatementFields>,
+    pending: &mut HashMap<brain_index::SpaceAddress, Vec<StatementTextOp>>,
     pending_total: &mut usize,
-    namespace: brain_core::NamespaceId,
+    space: brain_index::SpaceAddress,
+) {
+    if let Some(ops) = pending.remove(&space) {
+        *pending_total = pending_total.saturating_sub(ops.len());
+    }
+    writers.close(space);
+    let indexes = Arc::clone(writers.indexes());
+    super::erase_space_index(&indexes, space, writers.scope()).await;
+}
+
+/// Flush one space's batch. Returns `false` only when its commit failed
+/// twice, which is shard-fatal.
+#[cfg(target_os = "linux")]
+async fn flush_space(
+    writers: &mut super::SpaceWriters<StatementFields>,
+    pending: &mut HashMap<brain_index::SpaceAddress, Vec<StatementTextOp>>,
+    pending_total: &mut usize,
+    space: brain_index::SpaceAddress,
 ) -> bool {
-    match pending.get(&namespace) {
+    match pending.get(&space) {
         None => return true,
         Some(ops) if ops.is_empty() => return true,
         Some(_) => {}
     }
 
-    let open = match writers.checkout(namespace, |handle| {
-        StatementFields::resolve(handle).map_err(|error| error.to_string())
-    }) {
+    let open = match writers
+        .checkout(space, |handle| {
+            StatementFields::resolve(handle).map_err(|error| error.to_string())
+        })
+        .await
+    {
         super::Checkout::Quiesced => return true,
         super::Checkout::NoPermit => {
             tracing::debug!(
                 target: "brain_ops::text_indexer",
-                namespace = namespace.raw(),
+                namespace = space.namespace().raw(),
+                space = %space.space().0,
                 "statement text indexer writer permit unavailable; batch remains pending",
             );
             return true;
         }
         super::Checkout::Failed(message) => {
-            if let Some(ops) = pending.remove(&namespace) {
+            if let Some(ops) = pending.remove(&space) {
                 *pending_total = pending_total.saturating_sub(ops.len());
             }
             error!(
                 target: "brain_ops::text_indexer",
-                namespace = namespace.raw(),
+                namespace = space.namespace().raw(),
+                space = %space.space().0,
                 error = %message,
-                "namespace lexical index could not be written; batch dropped",
+                "space lexical index could not be written; batch dropped",
             );
             return true;
         }
         super::Checkout::Ready(open) => *open,
     };
 
-    let ops = pending.remove(&namespace).unwrap_or_default();
+    let ops = pending.remove(&space).unwrap_or_default();
     *pending_total = pending_total.saturating_sub(ops.len());
-    let purge_acks: Vec<flume::Sender<()>> = ops
-        .iter()
-        .filter_map(|op| match op {
-            StatementTextOp::PurgeSpace { ack, .. } => Some(ack.clone()),
-            _ => None,
-        })
-        .collect();
     let (open, ok) = flush_off_reactor(open, ops).await;
     if !ok {
         writers.discard(open);
         return false;
     }
-    for ack in purge_acks {
-        let _ = ack.send(());
-    }
-    writers.give_back(namespace, open);
+    writers.give_back(space, open);
     true
 }
 
-/// Flush every namespace that has pending ops. Returns `false` on the first
-/// namespace whose commit failed twice.
+/// Flush every space that has pending ops. Returns `false` on the first
+/// space whose commit failed twice.
 #[cfg(target_os = "linux")]
 async fn flush_all(
-    writers: &mut super::NamespaceWriters<StatementFields>,
-    pending: &mut HashMap<brain_core::NamespaceId, Vec<StatementTextOp>>,
+    writers: &mut super::SpaceWriters<StatementFields>,
+    pending: &mut HashMap<brain_index::SpaceAddress, Vec<StatementTextOp>>,
     pending_total: &mut usize,
 ) -> bool {
-    let namespaces: Vec<_> = pending.keys().copied().collect();
-    for namespace in namespaces {
-        if !flush_namespace(writers, pending, pending_total, namespace).await {
+    let spaces: Vec<_> = pending.keys().copied().collect();
+    for space in spaces {
+        if !flush_space(writers, pending, pending_total, space).await {
             return false;
         }
     }
@@ -444,15 +472,9 @@ fn apply_op(
 ) -> Result<(), TantivyError> {
     let id = match op {
         StatementTextOp::Upsert { id, .. } | StatementTextOp::Delete { id, .. } => *id,
-        // A space erase deletes by the space term, so every document the
-        // space owns goes in one operation rather than one per statement.
-        StatementTextOp::PurgeSpace { space, .. } => {
-            writer.delete_term(Term::from_field_bytes(
-                fields.space_id,
-                &<[u8; 16]>::from(*space),
-            ));
-            return Ok(());
-        }
+        // A space erase removes the space's whole index directory and never
+        // rides a batch.
+        StatementTextOp::PurgeSpace { .. } => return Ok(()),
     };
     let id_bytes = statement_id_bytes(id);
     let term = Term::from_field_bytes(fields.statement_id, &id_bytes);
@@ -466,7 +488,6 @@ fn apply_op(
         kind,
         confidence,
         extracted_at_unix_ms,
-        space_id,
         session_id,
         ..
     } = op
@@ -480,7 +501,6 @@ fn apply_op(
         doc.add_u64(fields.kind, kind_to_u64(*kind));
         doc.add_u64(fields.confidence_bucket, confidence_bucket(*confidence));
         doc.add_u64(fields.extracted_at, *extracted_at_unix_ms);
-        doc.add_bytes(fields.space_id, space_id);
         doc.add_u64(fields.session, *session_id);
         writer.add_document(doc)?;
     }
@@ -587,17 +607,11 @@ pub fn upsert_op_from_statement(
 
     // The core `Statement` carries no scope; its stored row does. A row that
     // is not there yet is not indexable — never index into a guessed space.
-    let space_id = {
+    let (space, session_id) = {
         use brain_metadata::tables::statement::STATEMENTS_TABLE;
         let table = rtxn.open_table(STATEMENTS_TABLE).ok()?;
-        let row = table.get(&statement.id.to_bytes()).ok()??;
-        row.value().space_id_bytes
-    };
-    let session_id = {
-        use brain_metadata::tables::statement::STATEMENTS_TABLE;
-        let table = rtxn.open_table(STATEMENTS_TABLE).ok()?;
-        let row = table.get(&statement.id.to_bytes()).ok()??;
-        row.value().session_id
+        let row = table.get(&statement.id.to_bytes()).ok()??.value();
+        (SpaceId::from(row.space_id_bytes), row.session_id)
     };
 
     // An unnamed subject has no string to index against, so the statement
@@ -615,76 +629,28 @@ pub fn upsert_op_from_statement(
         kind: statement.kind,
         confidence: statement.confidence,
         extracted_at_unix_ms: statement.extracted_at_unix_nanos / 1_000_000,
-        space_id,
+        space,
         session_id,
     })
 }
 
-/// Read a freshly-committed statement back from `metadata` and enqueue
-/// its text-index upsert. Shared by the wire `STATEMENT_CREATE` handler
-/// and the extractor apply path so both keep `statements.tantivy/` in
-/// sync — neither builds the op inline.
-///
-/// The statement is re-read (not passed in) because callers only hold
-/// the `StatementId` post-commit, and dispatching must happen *after*
-/// the write txn commits (a rolled-back txn must never index a phantom
-/// row). A vanished statement or missing metadata is logged and skipped
-/// — text indexing is best-effort and never blocks the durable write. The
-/// namespace comes from the authenticated caller and is forwarded unchanged.
-pub async fn dispatch_statement_text_upsert(
+/// The statement's document as its namespace's records hold it now. `None`
+/// when the statement is absent, or its subject is pending or unnamed, so it
+/// has no document.
+pub fn statement_document(
     namespace: brain_core::NamespaceId,
     metadata: &brain_metadata::MetadataDb,
-    dispatcher: &StatementTextDispatcher,
     id: StatementId,
-) {
-    let upsert_op = {
-        let rtxn = match metadata.read_txn() {
-            Ok(r) => r,
-            Err(err) => {
-                warn!(
-                    target: "brain_ops::text_indexer",
-                    error = %err,
-                    "statement text indexer dispatch: read_txn failed",
-                );
-                return;
-            }
-        };
-        let statement = match brain_metadata::statement::statement_get(&rtxn, id) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                warn!(
-                    target: "brain_ops::text_indexer",
-                    ?id,
-                    "statement vanished between commit and indexer dispatch",
-                );
-                return;
-            }
-            Err(err) => {
-                warn!(
-                    target: "brain_ops::text_indexer",
-                    error = %err,
-                    "statement_get during text-indexer dispatch failed",
-                );
-                return;
-            }
-        };
-        drop(rtxn);
-        upsert_op_from_statement(namespace, &statement, metadata)
+) -> Result<Option<StatementTextOp>, String> {
+    let statement = {
+        let rtxn = metadata.read_txn().map_err(|error| error.to_string())?;
+        brain_metadata::statement::statement_get(&rtxn, id).map_err(|error| error.to_string())?
     };
-
-    if let Some(op) = upsert_op {
-        dispatcher.dispatch(op).await;
-    } else {
-        tracing::debug!(
-            target: "brain_ops::text_indexer",
-            ?id,
-            "statement text indexer skip — Pending subject or missing metadata",
-        );
-    }
+    Ok(statement.and_then(|statement| upsert_op_from_statement(namespace, &statement, metadata)))
 }
 
 /// Project a `StatementObject` to the text representation indexed
-/// in `statements.tantivy/`:
+/// in a space's statement-text index:
 ///
 /// - Entity → that entity's `canonical_name`; empty when it is unnamed
 ///   (nothing to index, as for a blob).

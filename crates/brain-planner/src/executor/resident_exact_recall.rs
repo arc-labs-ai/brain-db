@@ -11,8 +11,8 @@ use brain_metadata::{predicate_lookup_by_qname, DeclScope, PredicateOpError};
 
 use crate::executor::{ExecutionContext, QueryDeadline, QueryExecutionError};
 use crate::query::{
-    AccessStrategy, ClaimLane, ExactRecallPlan, OperatorBudget, OperatorMetrics, PhysicalPlan,
-    QueryBudget, QueryBudgetError, RowPredicateSummary, UnaryOperator,
+    AccessStrategy, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget, OperatorMetrics,
+    PhysicalPlan, QueryBudget, QueryBudgetError, RowPredicateSummary, UnaryOperator,
 };
 use crate::recall_limits::{
     CANDIDATES, CLAIM_ROWS, GRAPH_DEPTH, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS,
@@ -22,7 +22,7 @@ use crate::resolution::{read_cell, CellClaim, CellReading, DeclaredCell};
 use crate::retrieval::fusion::{fuse_rrf, FusedItem, RetrieverContribution};
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
-use super::postings::{LexicalCounters, LexicalTraversal};
+use super::postings::{LexicalCounters, LexicalTraversal, PredicateWork};
 use super::*;
 
 const CHECKPOINT_INTERVAL: usize = 64;
@@ -256,11 +256,13 @@ impl RecallTxnOverlay {
             let row = &pending.row;
             context.check()?;
             if let Some(work) = work.as_deref_mut() {
-                work.rows_visited += 1;
+                work.rows_visited = work.rows_visited.saturating_add(1);
             }
             if self.is_tombstoned(*id) || !row.is_active() || row.text_size == 0 {
                 if let Some(work) = work.as_deref_mut() {
-                    work.dead_rows += u64::from(!row.is_active() || self.is_tombstoned(*id));
+                    work.dead_rows = work
+                        .dead_rows
+                        .saturating_add(u64::from(!row.is_active() || self.is_tombstoned(*id)));
                 }
                 continue;
             }
@@ -271,11 +273,10 @@ impl RecallTxnOverlay {
                 }
                 .into());
             }
-            let accepted = accepts(row);
-            if let Some(work) = work.as_deref_mut() {
-                work.predicate_evaluations += 1;
-                work.predicate_rejections += u64::from(!accepted);
-            }
+            let accepted = match work.as_deref_mut() {
+                Some(work) => work.predicate.evaluate(|| accepts(row)),
+                None => accepts(row),
+            };
             if !accepted {
                 continue;
             }
@@ -284,7 +285,7 @@ impl RecallTxnOverlay {
                 .filter(|term| pending.terms.contains(*term))
                 .count();
             if let Some(work) = work.as_deref_mut() {
-                work.rows_scored += 1;
+                work.rows_scored = work.rows_scored.saturating_add(1);
             }
             if overlap > 0 {
                 if present.insert(RankedItemId::Memory(*id)) && out.len() as u64 >= ceiling {
@@ -315,24 +316,25 @@ impl RecallTxnOverlay {
             let (row, vector) = (&pending.row, &pending.vector);
             context.check()?;
             if let Some(work) = work.as_deref_mut() {
-                work.rows_visited += 1;
+                work.rows_visited = work.rows_visited.saturating_add(1);
             }
             if self.is_tombstoned(*id) || !row.is_active() || row.embedding_model_fp != model {
                 continue;
             }
-            let accepted = accepts(row);
-            if let Some(work) = work.as_deref_mut() {
-                work.predicate_evaluations += 1;
-                work.predicate_rejections += u64::from(!accepted);
-            }
+            let accepted = match work.as_deref_mut() {
+                Some(work) => work.predicate.evaluate(|| accepts(row)),
+                None => accepts(row),
+            };
             if !accepted {
                 continue;
             }
             let score = crate::vsa::cosine(query_vector, vector);
             let retained = score.is_finite() && score > 0.0 && score >= threshold;
             if let Some(work) = work.as_deref_mut() {
-                work.rows_scored += 1;
-                work.confidence_rejections += u64::from(!retained);
+                work.rows_scored = work.rows_scored.saturating_add(1);
+                work.confidence_rejections = work
+                    .confidence_rejections
+                    .saturating_add(u64::from(!retained));
             }
             if retained {
                 enforce_ceiling(out.len() as u64 + 1, ceiling)?;
@@ -465,25 +467,167 @@ impl ClaimOutcome {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ObservedOperator {
+    LexicalAccess,
+    LexicalFilter,
+    SemanticAccess,
+    SemanticFilter,
+    GraphExpand,
+    SingleLaneRrf,
+    Fuse,
+    TxnOverlay,
+    Limit,
+    Hydrate,
+    ClaimLookup,
+}
+
+impl ObservedOperator {
+    const ALL: [Self; 11] = [
+        Self::LexicalAccess,
+        Self::LexicalFilter,
+        Self::SemanticAccess,
+        Self::SemanticFilter,
+        Self::GraphExpand,
+        Self::SingleLaneRrf,
+        Self::Fuse,
+        Self::TxnOverlay,
+        Self::Limit,
+        Self::Hydrate,
+        Self::ClaimLookup,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::LexicalAccess => "lexical-access",
+            Self::LexicalFilter => "lexical-filter",
+            Self::SemanticAccess => "semantic-access",
+            Self::SemanticFilter => "semantic-filter",
+            Self::GraphExpand => "graph-expand",
+            Self::SingleLaneRrf => "single-lane-rrf",
+            Self::Fuse => "fuse",
+            Self::TxnOverlay => "txn-overlay",
+            Self::Limit => "limit",
+            Self::Hydrate => "hydrate",
+            Self::ClaimLookup => "claim-lookup",
+        }
+    }
+
+    /// The graph lane applies the row predicate while it expands, so a filter
+    /// over any lane other than lexical or semantic is observed as its access.
+    fn filter(self) -> Self {
+        match self {
+            Self::LexicalAccess => Self::LexicalFilter,
+            Self::SemanticAccess => Self::SemanticFilter,
+            access => access,
+        }
+    }
+}
+
+fn access_operator(plan: &PhysicalPlan) -> ObservedOperator {
+    let PhysicalPlan::Access(node) = plan else {
+        return ObservedOperator::SemanticAccess;
+    };
+    match node.strategy() {
+        AccessStrategy::GenerationPostings => ObservedOperator::LexicalAccess,
+        AccessStrategy::ExactVectorScan { .. } | AccessStrategy::Ann => {
+            ObservedOperator::SemanticAccess
+        }
+        AccessStrategy::Graph => ObservedOperator::GraphExpand,
+        AccessStrategy::Claim => ObservedOperator::ClaimLookup,
+    }
+}
+
+fn observation(
+    rows: u64,
+    candidates: u64,
+    bytes: u64,
+    fanout: u64,
+    elapsed: Duration,
+) -> OperatorMetrics {
+    let counts = OperatorBudget::new(rows, candidates, bytes, fanout);
+    OperatorMetrics::new(counts, counts, elapsed).expect("observation fits its own counts")
+}
+
 #[derive(Default)]
 pub struct ExactRecallMetrics {
     elapsed: Duration,
+    observations: [Option<(Estimate, Option<OperatorMetrics>)>; ObservedOperator::ALL.len()],
     lexical: Option<RecallLaneMetrics>,
     semantic: Option<RecallLaneMetrics>,
     graph: Option<RecallLaneMetrics>,
     claim: Option<RecallLaneMetrics>,
     fusion: Option<OperatorMetrics>,
-    fusion_limit: Option<OperatorBudget>,
     limit: Option<OperatorMetrics>,
-    limit_ceiling: Option<OperatorBudget>,
     hydration: Option<OperatorMetrics>,
-    hydration_limit: Option<OperatorBudget>,
     fusion_details: Vec<FusedItem>,
     dropped_by_limit: Vec<RankedItemId>,
     graph_only: Vec<RankedItemId>,
 }
 
 impl ExactRecallMetrics {
+    fn register(&mut self, plan: &PhysicalPlan) {
+        let slot = match plan {
+            PhysicalPlan::Access(_) => access_operator(plan),
+            PhysicalPlan::Unary(node) => {
+                self.register(node.input());
+                match node.operator() {
+                    UnaryOperator::Filter(_) => access_operator(node.input()).filter(),
+                    UnaryOperator::SingleLaneRrf { .. } => ObservedOperator::SingleLaneRrf,
+                    UnaryOperator::TxnOverlay => ObservedOperator::TxnOverlay,
+                    UnaryOperator::Limit(_) => ObservedOperator::Limit,
+                    UnaryOperator::Hydrate { .. } => ObservedOperator::Hydrate,
+                }
+            }
+            PhysicalPlan::Fuse(node) => {
+                for input in node.inputs() {
+                    self.register(input);
+                }
+                ObservedOperator::Fuse
+            }
+        };
+        self.observations[slot as usize] = Some((plan.estimate(), None));
+    }
+
+    fn record(&mut self, slot: ObservedOperator, measurement: OperatorMetrics) {
+        if let Some((_, observed)) = &mut self.observations[slot as usize] {
+            *observed = Some(measurement);
+        }
+    }
+
+    fn record_lane(
+        &mut self,
+        access: ObservedOperator,
+        filter: ObservedOperator,
+        work: &LaneWork,
+        candidates: u64,
+        elapsed: Duration,
+    ) {
+        let mut access_elapsed = elapsed;
+        if self.observations[filter as usize].is_some() {
+            let predicate = &work.predicate;
+            let evaluated = predicate.evaluations();
+            self.record(
+                filter,
+                observation(predicate.accepted(), evaluated, 0, 0, predicate.elapsed()),
+            );
+            access_elapsed = elapsed.saturating_sub(predicate.elapsed());
+        }
+        self.record(
+            access,
+            observation(work.access_rows(), candidates, 0, 0, access_elapsed),
+        );
+    }
+
+    pub fn observations(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, Estimate, Option<OperatorMetrics>)> + '_ {
+        ObservedOperator::ALL.into_iter().filter_map(|slot| {
+            self.observations[slot as usize]
+                .map(|(estimate, measured)| (slot.name(), estimate, measured))
+        })
+    }
+
     pub fn elapsed(&self) -> Duration {
         self.elapsed
     }
@@ -508,15 +652,6 @@ impl ExactRecallMetrics {
     }
     pub fn hydration(&self) -> Option<OperatorMetrics> {
         self.hydration
-    }
-    pub fn fusion_limit(&self) -> Option<OperatorBudget> {
-        self.fusion_limit
-    }
-    pub fn limit_ceiling(&self) -> Option<OperatorBudget> {
-        self.limit_ceiling
-    }
-    pub fn hydration_limit(&self) -> Option<OperatorBudget> {
-        self.hydration_limit
     }
     pub fn lanes(&self) -> impl Iterator<Item = (Retriever, &RecallLaneMetrics)> {
         [
@@ -549,9 +684,6 @@ impl RecallLaneMetrics {
     pub fn limit(&self) -> OperatorBudget {
         self.limit
     }
-    pub fn candidate_count(&self) -> u64 {
-        self.operator.counts().candidates()
-    }
     pub fn candidates(&self) -> &[RankedItem] {
         &self.candidates
     }
@@ -571,10 +703,10 @@ impl RecallLaneMetrics {
         self.work.rows_scored
     }
     pub fn predicate_evaluations(&self) -> u64 {
-        self.work.predicate_evaluations
+        self.work.predicate.evaluations()
     }
     pub fn predicate_rejections(&self) -> u64 {
-        self.work.predicate_rejections
+        self.work.predicate.rejections()
     }
     pub fn confidence_rejections(&self) -> u64 {
         self.work.confidence_rejections
@@ -588,30 +720,40 @@ struct LaneWork {
     dead_rows: u64,
     frame_opens: u64,
     rows_scored: u64,
-    predicate_evaluations: u64,
-    predicate_rejections: u64,
+    predicate: PredicateWork,
     confidence_rejections: u64,
 }
 
 impl LaneWork {
+    fn access_rows(&self) -> u64 {
+        self.rows_visited.saturating_add(self.posting_entries)
+    }
+
+    fn visit_vector_row(&mut self, active: bool) {
+        self.rows_visited = self.rows_visited.saturating_add(1);
+        self.dead_rows = self.dead_rows.saturating_add(u64::from(!active));
+    }
+
+    fn score_vector_row(&mut self, retained: bool) {
+        self.frame_opens = self.frame_opens.saturating_add(1);
+        self.rows_scored = self.rows_scored.saturating_add(1);
+        self.confidence_rejections = self
+            .confidence_rejections
+            .saturating_add(u64::from(!retained));
+    }
+
     fn finish(
         self,
-        ceiling: OperatorBudget,
+        limit: OperatorBudget,
         candidates: &[RankedItem],
         elapsed: Duration,
-    ) -> RecallResult<RecallLaneMetrics> {
-        let counts = OperatorBudget::new(
-            self.rows_visited + self.posting_entries,
-            candidates.len() as u64,
-            0,
-            0,
-        );
-        Ok(RecallLaneMetrics {
-            operator: OperatorMetrics::new(ceiling, counts, elapsed)?,
-            limit: ceiling,
+    ) -> RecallLaneMetrics {
+        RecallLaneMetrics {
+            operator: observation(self.access_rows(), candidates.len() as u64, 0, 0, elapsed),
+            limit,
             candidates: candidates.iter().take(TRACE_SAMPLE).cloned().collect(),
             work: self,
-        })
+        }
     }
 }
 
@@ -627,7 +769,6 @@ struct RecallPipeline<'a> {
     fusion: OperatorBudget,
     rrf_k: u32,
     limit: NonZeroUsize,
-    limit_budget: OperatorBudget,
     include_edges: bool,
     graph_budget: Option<OperatorBudget>,
     hydration: OperatorBudget,
@@ -759,7 +900,6 @@ impl<'a> RecallPipeline<'a> {
             fusion,
             rrf_k,
             limit,
-            limit_budget,
             include_edges,
             graph_budget,
             hydration,
@@ -1007,12 +1147,13 @@ impl ResidentSpaceUse {
         let started = capture_trace.then(Instant::now);
         let mut metrics = capture_trace.then(ExactRecallMetrics::default);
         let mut hits = Vec::new();
+        if let (Some(metrics), Some(claim)) = (&mut metrics, plan.claim()) {
+            metrics.register(claim.leaf());
+        }
         if let Some(plan) = plan.pipeline() {
             let pipeline = RecallPipeline::validate(plan, &inputs, context.budget())?;
             if let Some(metrics) = &mut metrics {
-                metrics.fusion_limit = Some(pipeline.fusion);
-                metrics.limit_ceiling = Some(pipeline.limit_budget);
-                metrics.hydration_limit = Some(pipeline.hydration);
+                metrics.register(plan);
             }
             let tokenize_start = pipeline.lexical.and(started).map(|_| Instant::now());
             let terms: HashSet<_> = if pipeline.lexical.is_some() {
@@ -1042,11 +1183,12 @@ impl ResidentSpaceUse {
                         }
                     }
 
+                    let mut lane_ordering = Duration::ZERO;
+                    let mut overlay_elapsed = Duration::ZERO;
                     let mut lexical = Vec::new();
                     if let Some(budget) = pipeline.lexical {
                         let lexical_start = tokenize_elapsed.map(|_| Instant::now());
                         let mut counters = metrics.is_some().then(LexicalCounters::default);
-                        let mut overlay_work = metrics.as_ref().map(|_| LaneWork::default());
                         let traversal = LexicalTraversal::new(budget.candidates() as usize, || {
                             Ok::<_, QueryExecutionError>(context.check()?)
                         });
@@ -1057,7 +1199,14 @@ impl ResidentSpaceUse {
                         lexical = self.lexical_candidates_checked(
                             txn, &table, &terms, &accepts, &mut keys, traversal,
                         )?;
+                        let mut work = counters.map(|counters| LaneWork {
+                            rows_visited: counters.source_rows(),
+                            posting_entries: counters.posting_entries(),
+                            predicate: counters.into_predicate(),
+                            ..LaneWork::default()
+                        });
                         if let Some(overlay) = inputs.overlay.as_ref() {
+                            let overlay_start = metrics.is_some().then(Instant::now);
                             overlay.drop_tombstoned(&mut lexical);
                             overlay.lexical_candidates(
                                 &context,
@@ -1065,35 +1214,52 @@ impl ResidentSpaceUse {
                                 &accepts,
                                 budget.candidates(),
                                 &mut lexical,
-                                overlay_work.as_mut(),
+                                work.as_mut(),
                             )?;
                             overlay.drop_tombstoned(&mut lexical);
+                            if let Some(start) = overlay_start {
+                                overlay_elapsed = overlay_elapsed.saturating_add(start.elapsed());
+                            }
                         }
                         context.check()?;
+                        let ordering_start = lexical_start.map(|_| Instant::now());
                         order_lane(&mut lexical);
                         context.check()?;
-                        if let (Some(metrics), Some(counters), Some(start), Some(tokenize)) =
-                            (&mut metrics, counters, lexical_start, tokenize_elapsed)
-                        {
-                            let mut lane_work = LaneWork {
-                                rows_visited: counters.source_rows(),
-                                posting_entries: counters.posting_entries(),
-                                predicate_evaluations: counters.predicate_evaluations(),
-                                predicate_rejections: counters.predicate_rejections(),
-                                ..LaneWork::default()
-                            };
-                            if let Some(pending) = overlay_work {
-                                lane_work.rows_visited += pending.rows_visited;
-                                lane_work.dead_rows += pending.dead_rows;
-                                lane_work.rows_scored += pending.rows_scored;
-                                lane_work.predicate_evaluations += pending.predicate_evaluations;
-                                lane_work.predicate_rejections += pending.predicate_rejections;
+                        if let (
+                            Some(metrics),
+                            Some(work),
+                            Some(start),
+                            Some(tokenize),
+                            Some(ordering),
+                        ) = (
+                            &mut metrics,
+                            work,
+                            lexical_start,
+                            tokenize_elapsed,
+                            ordering_start,
+                        ) {
+                            lane_ordering = ordering.elapsed();
+                            let access_elapsed =
+                                tokenize.saturating_add(ordering.duration_since(start));
+                            if terms.is_empty() {
+                                metrics.record(
+                                    ObservedOperator::LexicalAccess,
+                                    observation(0, 0, 0, 0, access_elapsed),
+                                );
+                            } else {
+                                metrics.record_lane(
+                                    ObservedOperator::LexicalAccess,
+                                    ObservedOperator::LexicalFilter,
+                                    &work,
+                                    lexical.len() as u64,
+                                    access_elapsed,
+                                );
                             }
-                            metrics.lexical = Some(lane_work.finish(
+                            metrics.lexical = Some(work.finish(
                                 budget,
                                 &lexical,
-                                tokenize + start.elapsed(),
-                            )?);
+                                access_elapsed.saturating_add(lane_ordering),
+                            ));
                         }
                     }
 
@@ -1126,6 +1292,7 @@ impl ResidentSpaceUse {
                             work.as_mut(),
                         )?;
                         if let Some(overlay) = inputs.overlay.as_ref() {
+                            let overlay_start = metrics.is_some().then(Instant::now);
                             overlay.vector_candidates(
                                 &context,
                                 lane.vector.0,
@@ -1137,15 +1304,32 @@ impl ResidentSpaceUse {
                                 work.as_mut(),
                             )?;
                             overlay.drop_tombstoned(&mut semantic);
+                            if let Some(start) = overlay_start {
+                                overlay_elapsed = overlay_elapsed.saturating_add(start.elapsed());
+                            }
                         }
                         context.check()?;
+                        let ordering_start = start.map(|_| Instant::now());
                         order_lane(&mut semantic);
                         context.check()?;
-                        if let (Some(metrics), Some(work), Some(start)) =
-                            (&mut metrics, work, start)
+                        if let (Some(metrics), Some(work), Some(start), Some(ordering)) =
+                            (&mut metrics, work, start, ordering_start)
                         {
-                            metrics.semantic =
-                                Some(work.finish(lane.budget, &semantic, start.elapsed())?);
+                            let ordering_elapsed = ordering.elapsed();
+                            lane_ordering = lane_ordering.saturating_add(ordering_elapsed);
+                            let access_elapsed = ordering.duration_since(start);
+                            metrics.record_lane(
+                                ObservedOperator::SemanticAccess,
+                                ObservedOperator::SemanticFilter,
+                                &work,
+                                semantic.len() as u64,
+                                access_elapsed,
+                            );
+                            metrics.semantic = Some(work.finish(
+                                lane.budget,
+                                &semantic,
+                                access_elapsed.saturating_add(ordering_elapsed),
+                            ));
                         }
                     }
 
@@ -1156,6 +1340,7 @@ impl ResidentSpaceUse {
                     let mut ranks =
                         fuse_rrf(&lanes, pipeline.rrf_k, &PerRetrieverWeights::default());
                     context.check()?;
+                    let mut graph_elapsed = Duration::ZERO;
                     if let Some(graph_budget) = pipeline.graph_budget {
                         let graph_start = metrics.is_some().then(Instant::now);
                         let (graph_items, edge_entries) = self.expand_graph(
@@ -1183,19 +1368,25 @@ impl ResidentSpaceUse {
                             })
                             .collect();
                         order_lane(&mut graph_ranked);
-                        if let Some(metrics) = &mut metrics {
-                            metrics.graph_only = graph_ranked.iter().map(|item| item.id).collect();
-                            metrics.graph = Some(
-                                LaneWork {
-                                    rows_visited: edge_entries,
-                                    ..LaneWork::default()
-                                }
-                                .finish(
-                                    graph_budget,
-                                    &graph_ranked,
-                                    graph_start.map_or(Duration::ZERO, |start| start.elapsed()),
-                                )?,
+                        if let (Some(metrics), Some(start)) = (&mut metrics, graph_start) {
+                            graph_elapsed = start.elapsed();
+                            let work = LaneWork {
+                                rows_visited: edge_entries,
+                                ..LaneWork::default()
+                            };
+                            metrics.record(
+                                ObservedOperator::GraphExpand,
+                                observation(
+                                    work.access_rows(),
+                                    graph_ranked.len() as u64,
+                                    0,
+                                    0,
+                                    graph_elapsed,
+                                ),
                             );
+                            metrics.graph_only = graph_ranked.iter().map(|item| item.id).collect();
+                            metrics.graph =
+                                Some(work.finish(graph_budget, &graph_ranked, graph_elapsed));
                         }
                         for item in graph_ranked {
                             ranks.push(FusedItem {
@@ -1212,11 +1403,30 @@ impl ResidentSpaceUse {
                     }
                     let fused = ranks.len() as u64;
                     if let (Some(metrics), Some(start)) = (&mut metrics, fusion_start) {
-                        metrics.fusion = Some(OperatorMetrics::new(
-                            pipeline.fusion,
-                            OperatorBudget::new(0, fused, 0, 0),
-                            start.elapsed(),
-                        )?);
+                        let ranked_lanes =
+                            lanes.len() + usize::from(pipeline.graph_budget.is_some());
+                        let slot = if ranked_lanes == 1 {
+                            ObservedOperator::SingleLaneRrf
+                        } else {
+                            ObservedOperator::Fuse
+                        };
+                        let elapsed = lane_ordering
+                            .saturating_add(start.elapsed())
+                            .saturating_sub(graph_elapsed);
+                        let rank_inputs = lanes
+                            .iter()
+                            .fold(0_u64, |sum, (_, lane)| {
+                                sum.saturating_add(lane.len() as u64)
+                            })
+                            .saturating_add(metrics.graph_only.len() as u64);
+                        metrics.record(slot, observation(fused, rank_inputs, 0, 0, elapsed));
+                        metrics.fusion = Some(observation(0, fused, 0, 0, elapsed));
+                        if let Some(overlay) = inputs.overlay.as_ref() {
+                            metrics.record(
+                                ObservedOperator::TxnOverlay,
+                                observation(overlay.entries as u64, fused, 0, 0, overlay_elapsed),
+                            );
+                        }
                     }
 
                     let limit_start = metrics.is_some().then(Instant::now);
@@ -1241,11 +1451,13 @@ impl ResidentSpaceUse {
                         ranks.truncate(survivors);
                     }
                     if let (Some(metrics), Some(start)) = (&mut metrics, limit_start) {
-                        metrics.limit = Some(OperatorMetrics::new(
-                            pipeline.limit_budget,
-                            OperatorBudget::new(0, ranks.len() as u64, 0, 0),
-                            start.elapsed(),
-                        )?);
+                        let rows = ranks.len() as u64;
+                        let elapsed = start.elapsed();
+                        metrics.record(
+                            ObservedOperator::Limit,
+                            observation(rows, fused, 0, 0, elapsed),
+                        );
+                        metrics.limit = Some(observation(0, rows, 0, 0, elapsed));
                     }
                     self.hydrate_recall(
                         &context,
@@ -1260,6 +1472,11 @@ impl ResidentSpaceUse {
                         metrics.as_mut(),
                     )
                 })?;
+            } else if let (Some(metrics), Some(elapsed)) = (&mut metrics, tokenize_elapsed) {
+                metrics.record(
+                    ObservedOperator::LexicalAccess,
+                    observation(0, 0, 0, 0, elapsed),
+                );
             }
         }
 
@@ -1323,9 +1540,16 @@ impl ResidentSpaceUse {
         })?;
         if let Some(metrics) = metrics {
             let rows = outcome.reading.index_rows_visited as u64;
-            let counts = OperatorBudget::new(rows, outcome.reading.claims.len() as u64, 0, 0);
+            let measured = observation(
+                rows,
+                outcome.reading.claims.len() as u64,
+                0,
+                0,
+                started.elapsed(),
+            );
+            metrics.record(ObservedOperator::ClaimLookup, measured);
             metrics.claim = Some(RecallLaneMetrics {
-                operator: OperatorMetrics::new(lane.budget, counts, started.elapsed())?,
+                operator: measured,
                 limit: lane.budget,
                 candidates: Vec::new(),
                 work: LaneWork {
@@ -1366,17 +1590,15 @@ impl ResidentSpaceUse {
             let row = value.value();
             self.check_search_row(id, &row)?;
             if let Some(work) = work.as_deref_mut() {
-                work.rows_visited += 1;
-                work.dead_rows += u64::from(!row.is_active());
+                work.visit_vector_row(row.is_active());
             }
             if !row.is_active() || row.embedding_model_fp != model {
                 continue;
             }
-            let accepted = accepts(&row);
-            if let Some(work) = work.as_deref_mut() {
-                work.predicate_evaluations += 1;
-                work.predicate_rejections += u64::from(!accepted);
-            }
+            let accepted = match work.as_deref_mut() {
+                Some(work) => work.predicate.evaluate(|| accepts(&row)),
+                None => accepts(&row),
+            };
             if !accepted {
                 continue;
             }
@@ -1395,9 +1617,7 @@ impl ResidentSpaceUse {
                 let score = crate::vsa::cosine(vector, &candidate);
                 let retained = score.is_finite() && score > 0.0 && score >= threshold;
                 if let Some(work) = work.as_deref_mut() {
-                    work.frame_opens += 1;
-                    work.rows_scored += 1;
-                    work.confidence_rejections += u64::from(!retained);
+                    work.score_vector_row(retained);
                 }
                 if retained {
                     enforce_ceiling(candidates.len() as u64 + 1, lane.budget.candidates())?;
@@ -1431,7 +1651,7 @@ impl ResidentSpaceUse {
         let mut edge_allowance = edge_limit;
         const EDGE_ENTRY_LIMIT: u64 = 16_384;
         let mut edge_entries_left = EDGE_ENTRY_LIMIT;
-        let mut hydrated_bytes = 0;
+        let mut hydrated_bytes = 0_u64;
         for ranking in ranks {
             context.check()?;
             let id = memory_id_for_hydration(ranking.id)?;
@@ -1460,7 +1680,9 @@ impl ResidentSpaceUse {
                     .unwrap_or_default()
             };
             context.check()?;
-            hydrated_bytes += text.len() as u64;
+            if metrics.is_some() {
+                hydrated_bytes = hydrated_bytes.saturating_add(text.len() as u64);
+            }
 
             let edges = if pipeline.include_edges {
                 context.check()?;
@@ -1556,11 +1778,15 @@ impl ResidentSpaceUse {
             hits.push(ResidentMemoryHit::new(row, text, ranking, edges));
         }
         if let (Some(metrics), Some(start)) = (metrics, started) {
-            metrics.hydration = Some(OperatorMetrics::new(
-                budget,
-                OperatorBudget::new(count, count, hydrated_bytes, edge_limit - edge_allowance),
+            let measured = observation(
+                hits.len() as u64,
+                count,
+                hydrated_bytes,
+                edge_limit - edge_allowance,
                 start.elapsed(),
-            )?);
+            );
+            metrics.record(ObservedOperator::Hydrate, measured);
+            metrics.hydration = Some(measured);
         }
         Ok(hits)
     }
@@ -1981,4 +2207,33 @@ fn fusion_lanes(
         lanes.push((Retriever::Lexical, lexical));
     }
     lanes
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn exact_recall_observation_counters_saturate() {
+        let mut work = LaneWork {
+            rows_visited: u64::MAX - 1,
+            dead_rows: u64::MAX - 1,
+            posting_entries: 2,
+            frame_opens: u64::MAX - 1,
+            rows_scored: u64::MAX - 1,
+            confidence_rejections: u64::MAX - 1,
+            ..LaneWork::default()
+        };
+        for _ in 0..2 {
+            work.visit_vector_row(false);
+            work.score_vector_row(false);
+        }
+        let lane = work.finish(OperatorBudget::default(), &[], Duration::ZERO);
+        assert_eq!(lane.rows_visited(), u64::MAX);
+        assert_eq!(lane.operator().counts().rows(), u64::MAX);
+        assert_eq!(lane.dead_rows(), u64::MAX);
+        assert_eq!(lane.frame_opens(), u64::MAX);
+        assert_eq!(lane.rows_scored(), u64::MAX);
+        assert_eq!(lane.confidence_rejections(), u64::MAX);
+    }
 }

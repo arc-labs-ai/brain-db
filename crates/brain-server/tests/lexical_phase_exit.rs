@@ -5,8 +5,8 @@
 //!   protected token (`ACME-1247`).
 //! - Stop the server so the indexer drain task commits + drops
 //!   its writer (the drop-of-Sender path in `run_loop`).
-//! - Open the namespace's own memory-text index from disk and query through
-//!   the public `LexicalRetriever` surface — the protected
+//! - Open the memory's space's own memory-text index from disk and query
+//!   through the public `LexicalRetriever` surface — the protected
 //!   token must surface the memory's id.
 //!
 //! Linux-only because the shard runtime uses Glommio.
@@ -15,13 +15,16 @@
 
 use brain_index::{
     IndexStatus, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
-    NamespaceLexical, RankedItemId, TantivyLexicalRetriever,
+    RankedItemId, SpaceAddress, SpaceLexical, TantivyLexicalRetriever,
 };
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::{EncodeRequest, ForgetMode, ForgetRequest, RequestBody};
+use brain_protocol::envelope::request::{
+    EncodeRequest, ForgetMode, ForgetRequest, RequestBody, SpaceCreateRequest, TxnBeginRequest,
+    TxnCommitRequest,
+};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -32,7 +35,7 @@ use brain_server::shard;
 
 mod support_harness;
 
-use support_harness::start_in;
+use support_harness::{start_with_real_keystore, Server};
 use tempfile::TempDir;
 
 const FLAG_EOS: u8 = 1 << 7;
@@ -129,11 +132,15 @@ async fn round_trip(
 }
 
 fn encode_request(text: &str) -> RequestBody {
+    encode_request_in(text, None)
+}
+
+fn encode_request_in(text: &str, txn_id: Option<[u8; 16]>) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
         request_id: *uuid::Uuid::now_v7().as_bytes(),
-        txn_id: None,
+        txn_id,
         occurred_at_unix_nanos: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
@@ -141,23 +148,150 @@ fn encode_request(text: &str) -> RequestBody {
     })
 }
 
-fn forget_request(memory_id: u128) -> RequestBody {
+fn forget_request(memory_id: u128, mode: ForgetMode, txn_id: Option<[u8; 16]>) -> RequestBody {
     RequestBody::Forget(ForgetRequest {
         memory_id,
-        mode: ForgetMode::Soft,
+        mode,
         request_id: *uuid::Uuid::now_v7().as_bytes(),
-        txn_id: None,
+        txn_id,
         act_as: None,
     })
 }
 
-/// Open the namespace's memory-text index after the server has stopped and
-/// query through the public retriever.
-fn retrieve_memory_hits(
+/// Begin a transaction on the connection's space.
+async fn begin(client: &mut TcpStream, stream_id: u32) -> [u8; 16] {
+    let txn_id = *uuid::Uuid::now_v7().as_bytes();
+    let (opcode, body) = round_trip(
+        client,
+        stream_id,
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 60,
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnBeginResp.as_u16(), "{body:?}");
+    txn_id
+}
+
+/// Commit a transaction and return how many operations it applied.
+async fn commit(client: &mut TcpStream, stream_id: u32, txn_id: [u8; 16]) -> u32 {
+    let (opcode, body) = round_trip(
+        client,
+        stream_id,
+        RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+    )
+    .await;
+    match body {
+        ResponseBody::TxnCommit(response) if opcode == Opcode::TxnCommitResp.as_u16() => {
+            response.operations_applied
+        }
+        other => panic!("expected TxnCommitResp, got {other:?}"),
+    }
+}
+
+async fn encode(client: &mut TcpStream, stream_id: u32, request: RequestBody) -> u128 {
+    let (opcode, body) = round_trip(client, stream_id, request).await;
+    match body {
+        ResponseBody::Encode(r) if opcode == Opcode::EncodeResp.as_u16() => r.memory_id,
+        other => panic!("expected EncodeResp, got {other:?}"),
+    }
+}
+
+/// Query one space's memory-text index through the public retriever without
+/// opening or creating anything for it. Answers the hits and whether the
+/// space has any index directory on disk after the read.
+fn read_only_hits(
     shard_dir: &std::path::Path,
     namespace: brain_core::NamespaceId,
+    space: brain_core::SpaceId,
+    term: &str,
+) -> (Vec<RankedItemId>, bool) {
+    let shard = std::sync::Arc::new(
+        brain_metadata::MetadataDb::open(brain_storage::ShardPaths::at(shard_dir).metadata_db())
+            .expect("open shard metadata post-stop"),
+    );
+    let stores = brain_planner::executor::context::NamespaceStores::try_new(shard, shard_dir)
+        .expect("reconcile shard catalog post-stop");
+    let space_dir = stores
+        .catalog()
+        .resolve(namespace)
+        .expect("namespace address")
+        .space(space)
+        .root()
+        .to_path_buf();
+    let dirs =
+        brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(stores.catalog().clone());
+    let retriever =
+        TantivyLexicalRetriever::new(brain_ops::index::text_indexer::lexical_indexes(dirs));
+    let hits = retriever
+        .retrieve(
+            namespace,
+            &[space],
+            &LexicalQuery {
+                terms: vec![term.into()],
+                ..Default::default()
+            },
+            LexicalScope::MemoryText,
+            &LexicalRetrieverConfig::default(),
+        )
+        .expect("retrieve")
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    (hits, space_dir.exists())
+}
+
+/// Register the test namespace on the shard before it boots, so the
+/// authenticated caller's namespace exists.
+fn prepare_namespace(data_dir: &std::path::Path) {
+    let shard_root = data_dir.join("0");
+    brain_storage::ensure_dirs(&shard_root).expect("shard directories");
+    let db =
+        brain_metadata::MetadataDb::open(shard_root.join("metadata.redb")).expect("shard registry");
+    let txn = db.write_txn().expect("write namespace");
+    brain_metadata::namespace::namespace_intern_or_get(&txn, "test", 1)
+        .expect("register test namespace");
+    txn.commit().expect("commit namespace");
+}
+
+/// Boot one shard and create the authenticated caller's space, so writes
+/// have a space to land in.
+async fn start_active_space(data_dir: &std::path::Path) -> (Server, TcpStream) {
+    prepare_namespace(data_dir);
+    let server = start_with_real_keystore(data_dir).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+    let response = round_trip(
+        &mut client,
+        99,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&response, (opcode, ResponseBody::SpaceCreate(created))
+            if *opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {response:?}"
+    );
+    (server, client)
+}
+
+/// Open the memory-text index of `space`, the space `memory` was written to,
+/// after the server has stopped and query through the public retriever.
+fn retrieve_memory_hits(
+    shard_dir: &std::path::Path,
+    memory: brain_core::MemoryId,
+    space: brain_core::SpaceId,
     term: &str,
 ) -> Vec<RankedItemId> {
+    let namespace = memory.namespace();
     let shard = std::sync::Arc::new(
         brain_metadata::MetadataDb::open(brain_storage::ShardPaths::at(shard_dir).metadata_db())
             .expect("open shard metadata post-stop"),
@@ -166,8 +300,8 @@ fn retrieve_memory_hits(
         .expect("reconcile shard catalog post-stop");
     let dirs =
         brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(stores.catalog().clone());
-    let startup =
-        NamespaceLexical::open(&dirs, namespace).expect("open namespace lexical index post-stop");
+    let address = SpaceAddress::new(namespace, space);
+    let startup = SpaceLexical::open(&dirs, address).expect("open space lexical index post-stop");
     {
         assert!(
             matches!(startup.memory_status, IndexStatus::Ready),
@@ -181,6 +315,7 @@ fn retrieve_memory_hits(
     retriever
         .retrieve(
             namespace,
+            &[space],
             &LexicalQuery {
                 terms: vec![term.into()],
                 ..Default::default()
@@ -201,11 +336,7 @@ fn retrieve_memory_hits(
 #[tokio::test(flavor = "current_thread")]
 async fn encode_then_lexical_retrieve_returns_hit() {
     let data_dir = TempDir::new().expect("tmp");
-    let server = start_in(data_dir.path(), 1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_active_space(data_dir.path()).await;
 
     let (opcode, body) = round_trip(
         &mut client,
@@ -221,11 +352,13 @@ async fn encode_then_lexical_retrieve_returns_hit() {
 
     // Server::stop drops the per-shard channels; the drain task
     // sees Sender disconnected, commits the final batch, exits.
+    let space = server.default_space;
     server.stop().await;
 
     let hits = retrieve_memory_hits(
         &data_dir.path().join("0"),
-        memory_id.namespace(),
+        memory_id,
+        brain_core::SpaceId::from(space),
         "acme-1247",
     );
     assert_eq!(
@@ -244,11 +377,7 @@ async fn encode_then_lexical_retrieve_returns_hit() {
 #[tokio::test(flavor = "current_thread")]
 async fn forget_removes_memory_from_lexical_index() {
     let data_dir = TempDir::new().expect("tmp");
-    let server = start_in(data_dir.path(), 1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_active_space(data_dir.path()).await;
 
     let (_, body) = round_trip(
         &mut client,
@@ -261,13 +390,24 @@ async fn forget_removes_memory_from_lexical_index() {
         _ => unreachable!(),
     };
 
-    let (_, _) = round_trip(&mut client, 3, forget_request(memory_id_bytes)).await;
+    let (opcode, body) = round_trip(
+        &mut client,
+        3,
+        forget_request(memory_id_bytes, ForgetMode::Soft, None),
+    )
+    .await;
+    assert!(
+        matches!(&body, ResponseBody::Forget(r) if opcode == Opcode::ForgetResp.as_u16() && !r.was_already_forgotten),
+        "FORGET must find the written memory: {body:?}",
+    );
 
+    let space = server.default_space;
     server.stop().await;
 
     let hits = retrieve_memory_hits(
         &data_dir.path().join("0"),
-        brain_core::MemoryId::from_raw(memory_id_bytes).namespace(),
+        brain_core::MemoryId::from_raw(memory_id_bytes),
+        brain_core::SpaceId::from(space),
         "pineappl",
     );
     assert!(
@@ -292,11 +432,7 @@ async fn forget_removes_memory_from_lexical_index() {
 #[tokio::test(flavor = "current_thread")]
 async fn live_tantivy_rebuild_preserves_data_and_resumes_indexing() {
     let data_dir = TempDir::new().expect("tmp");
-    let server = start_in(data_dir.path(), 1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_active_space(data_dir.path()).await;
 
     // 1. Pre-rebuild ENCODE. WaitMode::Ack ⇒ committed to redb, which is
     //    what the rebuild reconstructs from.
@@ -330,15 +466,26 @@ async fn live_tantivy_rebuild_preserves_data_and_resumes_indexing() {
     };
 
     // 4. Stop (flushes the resumed indexer) and read the on-disk index.
+    let space = server.default_space;
     server.stop().await;
 
-    let acme = retrieve_memory_hits(&data_dir.path().join("0"), mem1.namespace(), "acme-1247");
+    let acme = retrieve_memory_hits(
+        &data_dir.path().join("0"),
+        mem1,
+        brain_core::SpaceId::from(space),
+        "acme-1247",
+    );
     assert_eq!(
         acme,
         vec![RankedItemId::Memory(mem1)],
         "pre-rebuild memory survives the live rebuild (rebuilt from redb)",
     );
-    let sprocket = retrieve_memory_hits(&data_dir.path().join("0"), mem2.namespace(), "sprocket-9");
+    let sprocket = retrieve_memory_hits(
+        &data_dir.path().join("0"),
+        mem2,
+        brain_core::SpaceId::from(space),
+        "sprocket-9",
+    );
     assert_eq!(
         sprocket,
         vec![RankedItemId::Memory(mem2)],
@@ -346,4 +493,81 @@ async fn live_tantivy_rebuild_preserves_data_and_resumes_indexing() {
     );
 
     drop(data_dir);
+}
+
+/// A wire ENCODE on exact space storage is found by a keyword search of its
+/// own space, and a search of another space neither finds it nor creates that
+/// space's index directories.
+#[tokio::test(flavor = "current_thread")]
+async fn resident_encode_is_found_only_in_its_own_space() {
+    let data_dir = TempDir::new().expect("tmp");
+    let (server, mut client) = start_active_space(data_dir.path()).await;
+    let memory = brain_core::MemoryId::from_raw(
+        encode(
+            &mut client,
+            1,
+            encode_request("quarterly ZEPHYR-77 forecast"),
+        )
+        .await,
+    );
+    let space = brain_core::SpaceId::from(server.default_space);
+    server.stop().await;
+
+    let shard_dir = data_dir.path().join("0");
+    let (own, _) = read_only_hits(&shard_dir, memory.namespace(), space, "zephyr-77");
+    assert_eq!(own, vec![RankedItemId::Memory(memory)]);
+
+    let other = brain_core::SpaceId::from(*uuid::Uuid::now_v7().as_bytes());
+    let (elsewhere, other_dir_exists) =
+        read_only_hits(&shard_dir, memory.namespace(), other, "zephyr-77");
+    assert!(
+        elsewhere.is_empty(),
+        "another space must not find it: {elsewhere:?}"
+    );
+    assert!(
+        !other_dir_exists,
+        "a search of an unwritten space must not create its directories",
+    );
+}
+
+/// Memories a transaction commits are indexed; one the same transaction
+/// encodes and then hard-forgets is not.
+#[tokio::test(flavor = "current_thread")]
+async fn transaction_committed_memories_are_indexed() {
+    let data_dir = TempDir::new().expect("tmp");
+    let (server, mut client) = start_active_space(data_dir.path()).await;
+    let txn_id = begin(&mut client, 1).await;
+    let kept = brain_core::MemoryId::from_raw(
+        encode(
+            &mut client,
+            3,
+            encode_request_in("committed GALLEON-5 manifest", Some(txn_id)),
+        )
+        .await,
+    );
+    let dropped = encode(
+        &mut client,
+        5,
+        encode_request_in("discarded KESTREL-8 draft", Some(txn_id)),
+    )
+    .await;
+    let (opcode, body) = round_trip(
+        &mut client,
+        7,
+        forget_request(dropped, ForgetMode::Hard, Some(txn_id)),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::ForgetResp.as_u16(), "{body:?}");
+    assert_eq!(commit(&mut client, 9, txn_id).await, 3);
+    let space = brain_core::SpaceId::from(server.default_space);
+    server.stop().await;
+
+    let shard_dir = data_dir.path().join("0");
+    let hits = retrieve_memory_hits(&shard_dir, kept, space, "galleon-5");
+    assert_eq!(hits, vec![RankedItemId::Memory(kept)]);
+    let (gone, _) = read_only_hits(&shard_dir, kept.namespace(), space, "kestrel-8");
+    assert!(
+        gone.is_empty(),
+        "a forgotten memory must not be found: {gone:?}"
+    );
 }

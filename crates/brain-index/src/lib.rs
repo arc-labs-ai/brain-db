@@ -93,9 +93,10 @@ pub use tantivy_shard::{
     is_unsegmented_script, lexical_terms, memory_text_schema, schema_payload_json,
     statements_schema, BrainSchemaPayload, BrainTokenizer, IndexHandle, IndexStatus, LexicalDirs,
     LexicalError, LexicalFilters, LexicalIndexes, LexicalOpenError, LexicalQuery, LexicalRetriever,
-    LexicalRetrieverConfig, LexicalScope, NamespaceLexical, NamespaceLexicalStartup, RankedItem,
-    RankedItemId, RebuildReason as TantivyRebuildReason, TantivyLexicalRetriever, WriterPermit,
-    WriterPermits, BRAIN_TOKENIZER_NAME, DEFAULT_RESIDENT_NAMESPACES, DEFAULT_WRITER_PERMITS,
-    OLD_SUFFIX as TANTIVY_OLD_SUFFIX, REBUILD_SUFFIX as TANTIVY_REBUILD_SUFFIX,
+    LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId,
+    RebuildReason as TantivyRebuildReason, SpaceAddress, SpaceLexical, SpaceLexicalStartup,
+    TantivyLexicalRetriever, WriterPermit, WriterPermits, BRAIN_TOKENIZER_NAME,
+    DEFAULT_RESIDENT_SPACES, DEFAULT_WRITER_PERMITS, OLD_SUFFIX as TANTIVY_OLD_SUFFIX,
+    REBUILD_SUFFIX as TANTIVY_REBUILD_SUFFIX,
 };
 pub use tombstones::TombstoneBitmap;

@@ -1407,11 +1407,13 @@ fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Fra
             }
             _ => None,
         };
+        let detail = e.server_detail();
         tracing::warn!(
             opcode = %format_args!("{:#06x}", opcode.as_u16()),
             stream_id,
             code = wire_code,
             error = %e,
+            detail = detail.as_deref(),
             cause_kind = diagnostic.as_ref().map(WriterFaultDiagnostic::cause_kind),
             os_errno = diagnostic.as_ref().and_then(WriterFaultDiagnostic::os_errno),
             ack_offset = diagnostic.as_ref().and_then(WriterFaultDiagnostic::ack_offset),
@@ -3465,21 +3467,33 @@ mod tests {
             })
             .finish();
 
+        let private = "space has no current placement at /owned-private/control.redb";
         let faults = [
             (
                 OpError::Internal("read failed".into()),
                 ErrorCodeWire::Internal,
+                None,
             ),
             (
                 OpError::PermanentFault("corrupt row".into()),
                 ErrorCodeWire::UnrecoverableInternal,
+                None,
+            ),
+            (
+                OpError::NamespaceStorageUnavailable {
+                    detail: private.into(),
+                },
+                ErrorCodeWire::Internal,
+                Some(private),
             ),
         ];
-        tracing::subscriber::with_default(subscriber, || {
-            for (fault, _) in &faults {
-                let _frame = error_frame_from_op_error(Opcode::TxnCommit, 7, fault);
-            }
+        let frames = tracing::subscriber::with_default(subscriber, || {
+            let frames: Vec<Frame> = faults
+                .iter()
+                .map(|(fault, _, _)| error_frame_from_op_error(Opcode::TxnCommit, 7, fault))
+                .collect();
             let _frame = error_frame_from_op_error(Opcode::TxnCommit, 7, &OpError::TxnNotFound);
+            frames
         });
 
         let bytes = log.0.lock().unwrap();
@@ -3488,13 +3502,27 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(events.len(), faults.len());
-        for (event, (fault, expected)) in events.iter().zip(&faults) {
+        for ((event, frame), (fault, expected, detail)) in events.iter().zip(&frames).zip(&faults) {
             assert_eq!(event["level"], "WARN");
             let fields = &event["fields"];
             assert_eq!(fields["opcode"], "0x0041");
             assert_eq!(fields["stream_id"], 7);
             assert_eq!(fields["code"], *expected as u16);
             assert_eq!(fields["error"], fault.to_string());
+            let ResponseBody::Error(error) =
+                ResponseBody::decode(Opcode::Error, &frame.payload).unwrap()
+            else {
+                panic!("expected native error response");
+            };
+            assert_eq!(error.message, fault.to_string());
+            match detail {
+                Some(detail) => {
+                    assert_eq!(fields["detail"], *detail);
+                    assert!(!error.message.contains(detail));
+                    assert!(!error.message.contains("owned-private"));
+                }
+                None => assert!(fields.get("detail").is_none()),
+            }
         }
     }
 
@@ -3546,6 +3574,10 @@ mod tests {
         assert_eq!(event["fields"]["cause_kind"], "redb_io");
         assert_eq!(event["fields"]["os_errno"], 5);
         assert!(event["fields"].get("ack_offset").is_none());
+        let detail = event["fields"]["detail"].as_str().unwrap();
+        assert_eq!(detail, fault.server_detail().unwrap());
+        assert!(!detail.is_empty());
+        assert!(!error.message.contains(detail));
     }
 
     /// A corrupt row has no useful retry delay: the wire category must tell

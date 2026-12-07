@@ -18,7 +18,7 @@ use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::handlers::hype_vectors::delete_hype_vectors;
 use crate::handlers::writer_handle::real_writer_handle;
-use crate::index::text_indexer::MemoryTextOp;
+use crate::index::text_indexer::LexicalChange;
 use crate::state::idempotency::hash_forget_request;
 use crate::txn::{BufferedForget, ForgetOverlayRevision, TxnBuffer};
 use crate::write::phase::TombstoneMode as PhaseTombstoneMode;
@@ -58,7 +58,17 @@ pub async fn handle_forget(
                 read_lifecycle(ctx, memory_id),
                 Ok(ForgetLifecycle::SoftForgotten | ForgetLifecycle::HardForgotten)
             ) {
-                cleanup_search_aids(ctx, memory_id, req.mode).await;
+                ctx.lexical
+                    .publish(
+                        LexicalChange::MemoryForgotten {
+                            id: memory_id,
+                            space: ctx.executor.caller_space,
+                            hard: matches!(req.mode, ForgetMode::Hard),
+                        },
+                        None,
+                    )
+                    .await;
+                cleanup_search_aids(ctx, memory_id).await;
             }
             return Ok(ForgetResponse {
                 memory_id: memory_id_wire,
@@ -108,7 +118,7 @@ pub async fn handle_forget(
             .await
             .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
         debug_assert!(matches!(ack.single_phase(), PhaseAck::Tombstoned { .. }));
-        cleanup_search_aids(ctx, memory_id, req.mode).await;
+        cleanup_search_aids(ctx, memory_id).await;
     }
 
     Ok(ForgetResponse {
@@ -118,16 +128,9 @@ pub async fn handle_forget(
     })
 }
 
-async fn cleanup_search_aids(ctx: &OpsContext, memory_id: MemoryId, mode: ForgetMode) {
-    if let Some(dispatcher) = ctx.memory_text_dispatcher.as_ref() {
-        dispatcher
-            .dispatch(MemoryTextOp::Forget {
-                id: memory_id,
-                hard: matches!(mode, ForgetMode::Hard),
-            })
-            .await;
-    }
-
+/// Retire the forgotten memory's HyPE question vectors. Its lexical document
+/// is removed by the writer that committed the tombstone.
+async fn cleanup_search_aids(ctx: &OpsContext, memory_id: MemoryId) {
     let _ = delete_hype_vectors(ctx, ctx.executor.caller_namespace, memory_id).await;
 }
 
@@ -333,6 +336,23 @@ impl ForgetOverlay {
             Ok((outcome, count))
         })
     }
+}
+
+/// The outcome of forgetting `id` in one exact generation outside a
+/// transaction, and the live memory-to-memory edges the tombstone hides.
+pub fn exact_forget_outcome(
+    reader: &ResidentSpaceUse,
+    id: MemoryId,
+    mode: ForgetMode,
+) -> Result<(ForgetOutcome, u32), OpError> {
+    ForgetOverlay {
+        mode: None,
+        tombstoned: HashSet::new(),
+        encoded: HashSet::new(),
+        linked: HashSet::new(),
+        unlinked: HashSet::new(),
+    }
+    .preview(reader, id, mode, || Ok(()))
 }
 
 fn buffered_forget_mode(buffer: &TxnBuffer, id: MemoryId) -> Option<ForgetMode> {

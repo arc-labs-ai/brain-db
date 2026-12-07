@@ -14,7 +14,7 @@
 //! ## Degraded state
 //!
 //! Two conditions register the [`ClassifierExtractor`] in a **degraded
-//! state**: no model (`ClassifierConfig.model_path == None`, or the load
+//! state**: no model (`ClassifierConfig::has_path()` returns false, or the load
 //! failed) and a model with an empty entity-type snapshot, which leaves
 //! nothing to classify against. Every `run()` dispatch then returns
 //! `ExtractionResult::skipped(SkippedDisabled, reason)` carrying which of

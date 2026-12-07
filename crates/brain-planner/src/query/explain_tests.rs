@@ -5,7 +5,10 @@ use brain_core::SpaceId;
 use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
-use super::super::{AnnTopK, BoundQuery, Fuse, LexicalTopK, OperatorBudget};
+use super::super::{
+    AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Fuse, GraphExpand, Hydrate, LexicalTopK, Limit,
+    OperatorBudget, TxnOverlay,
+};
 use super::*;
 
 fn bound(cue: &str, vector: &[f32]) -> BoundQuery {
@@ -69,6 +72,41 @@ fn physical_explain_is_deterministic() {
 }
 
 #[test]
+fn exact_recall_explain_marks_conditional_access_and_rank() {
+    let cue = "cue sentinel";
+    let vector = [987.125, -654.75];
+    let bound = bound(cue, &vector);
+    let known = ExactRecallPlan::Pipeline(
+        PhysicalPlan::leaf(
+            &bound,
+            bound.scope(),
+            AccessStrategy::GenerationPostings,
+            OperatorBudget::new(8, 4, 256, 2),
+            Estimate::Exact(0),
+        )
+        .unwrap(),
+    );
+    let conditional = ExactRecallPlan::Pipeline(physical(&bound));
+    let rendered = known.explain(bound.limit(), Some(&conditional));
+    assert_eq!(
+        rendered.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "  effective_limit=1 cost=unknown",
+            "  Access strategy=GenerationPostings budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=exact(0)",
+            "  If embedding is available choice=estimated/deferred",
+            "    Limit limit=1 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
+            "      Fuse rrf_k=60 choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
+            "        Access strategy=ExactVectorScan row_cap=6 choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=estimated(4)",
+            "        Access strategy=GenerationPostings budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=exact(0)",
+        ],
+    );
+    assert!(!rendered.contains(cue));
+    for component in vector {
+        assert!(!rendered.contains(&component.to_string()));
+    }
+}
+
+#[test]
 fn explain_renders_four_lane_fuse() {
     let bound = bound("cue", &[1.0]);
     let budget = OperatorBudget::new(8, 4, 256, 2);
@@ -128,6 +166,44 @@ fn explain_renders_txn_overlay() {
     assert_eq!(lines.len(), 3);
     assert!(lines[1].starts_with("  TxnOverlay budget("));
     assert!(lines[2].starts_with("    Access strategy=GenerationPostings"));
+}
+
+#[test]
+fn exact_recall_explain_renders_graph_overlay_and_claim_lane() {
+    let bound = bound("cue", &[1.0]);
+    let ann = LogicalPlan::AnnTopK(AnnTopK::new(&bound, 1, 4).unwrap());
+    let lexical = || LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 4).unwrap());
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(lexical(), 1, 1).unwrap());
+    let fused = LogicalPlan::Fuse(Fuse::new(vec![ann, lexical(), graph]).unwrap());
+    let overlay = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
+    let limited = LogicalPlan::Limit(Limit::new(overlay, 1).unwrap());
+    let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+    let cell = ClaimCell::new([7; 16], "ns:private-predicate").unwrap();
+    let claim = ClaimLookup::new(&bound, cell).unwrap();
+    let plan = PhysicalPlan::lower_exact_recall_with_claims(&bound, &logical, Some(&claim))
+        .expect("valid claimed plan");
+
+    let rendered = plan.explain(bound.limit(), None);
+    let operators = rendered
+        .lines()
+        .skip(2)
+        .map(|line| line.split(" budget(").next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        operators,
+        [
+            "  Hydrate include_edges=false",
+            "    Limit limit=1",
+            "      TxnOverlay",
+            "        Fuse rrf_k=30",
+            "          Access strategy=ExactVectorScan row_cap=4096",
+            "          Access strategy=GenerationPostings",
+            "          Access strategy=Graph",
+            "  ClaimLookup beside=ranked",
+            "    Access strategy=Claim",
+        ],
+    );
+    assert!(!rendered.contains("private-predicate"));
 }
 
 #[test]

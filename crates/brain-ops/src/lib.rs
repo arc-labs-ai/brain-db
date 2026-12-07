@@ -35,6 +35,7 @@ pub mod handlers;
 pub mod index;
 pub mod memory_artifact;
 pub mod metrics;
+mod native_write;
 pub mod resolution;
 pub mod state;
 #[doc(hidden)]
@@ -77,6 +78,9 @@ pub use metrics::{
     WriteStageMetrics, WriteStageMetricsSnapshot, WriterMetrics, WriterMetricsSnapshot,
     ITEM_KIND_LABELS, QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
     TIER_STATUS_LABELS, WRITE_STAGE_LABELS,
+};
+pub use native_write::{
+    NativeMemoryWrite, NativeSingleOperation, SingleOperationMember, SingleOperationPreview,
 };
 pub use state::access_buffer::{AccessBuffer, DEFAULT_ACCESS_BUFFER_CAPACITY};
 pub use write::{

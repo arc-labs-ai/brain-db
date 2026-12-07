@@ -16,8 +16,8 @@ pub enum SpaceArtifact {
     VectorArenaSlots,
     /// The space's archived rows.
     ArchiveSegment,
-    /// The lexical index over the namespace's text.
-    NamespaceLexicalIndex,
+    /// The lexical indexes over the space's memory and statement text.
+    SpaceLexicalIndex,
     /// The namespace's retrieval-aid cache.
     NamespaceAidCache,
 }
@@ -28,6 +28,9 @@ pub enum Disposition {
     DropAndRebuild,
     /// The only copy; dropping it is data loss.
     Authoritative,
+    /// Derived from rows that stay on disk, but rebuilt only at boot or by an
+    /// operator rebuild, so eviction keeps it.
+    RetainedDerived,
     /// Owned by the namespace, not by one space.
     NotSpaceScoped,
 }
@@ -42,9 +45,8 @@ pub const fn disposition(artifact: SpaceArtifact) -> Disposition {
         SpaceArtifact::RowPayloads
         | SpaceArtifact::VectorArenaSlots
         | SpaceArtifact::ArchiveSegment => Disposition::Authoritative,
-        SpaceArtifact::NamespaceLexicalIndex | SpaceArtifact::NamespaceAidCache => {
-            Disposition::NotSpaceScoped
-        }
+        SpaceArtifact::SpaceLexicalIndex => Disposition::RetainedDerived,
+        SpaceArtifact::NamespaceAidCache => Disposition::NotSpaceScoped,
     }
 }
 
@@ -233,7 +235,7 @@ mod tests {
             SpaceArtifact::RowPayloads,
             SpaceArtifact::VectorArenaSlots,
             SpaceArtifact::ArchiveSegment,
-            SpaceArtifact::NamespaceLexicalIndex,
+            SpaceArtifact::SpaceLexicalIndex,
             SpaceArtifact::NamespaceAidCache,
         ] {
             assert_eq!(
@@ -248,15 +250,22 @@ mod tests {
     #[test]
     fn eviction_reclaims_nothing_a_namespace_owns() {
         assert_eq!(
-            disposition(SpaceArtifact::NamespaceLexicalIndex),
-            Disposition::NotSpaceScoped
-        );
-        assert_eq!(
             disposition(SpaceArtifact::NamespaceAidCache),
             Disposition::NotSpaceScoped
         );
-        assert!(!EVICTION_DROPS.contains(&SpaceArtifact::NamespaceLexicalIndex));
         assert!(!EVICTION_DROPS.contains(&SpaceArtifact::NamespaceAidCache));
+    }
+
+    /// A space's lexical indexes are rebuilt only at boot or by an operator,
+    /// so an eviction that dropped them would leave the space's text
+    /// unsearchable until then.
+    #[test]
+    fn eviction_keeps_a_space_lexical_index() {
+        assert_eq!(
+            disposition(SpaceArtifact::SpaceLexicalIndex),
+            Disposition::RetainedDerived
+        );
+        assert!(!eviction_may_drop(SpaceArtifact::SpaceLexicalIndex));
     }
     #[test]
     fn the_coldest_space_is_evicted_first() {

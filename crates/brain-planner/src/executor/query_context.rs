@@ -19,6 +19,10 @@ impl QueryDeadline {
         Self { deadline, cancel }
     }
 
+    #[must_use]
+    pub fn expires_at(&self) -> Instant {
+        self.deadline
+    }
     pub fn check(&self) -> Result<(), QueryInterrupted> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(QueryInterrupted::Cancelled);
