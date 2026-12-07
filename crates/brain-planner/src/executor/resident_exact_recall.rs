@@ -1,21 +1,24 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use brain_core::{EntityId, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_index::{RankedItem, RankedItemId};
 use brain_metadata::tables::edge::{
     list_memory_edges_from_checked, visit_memory_incident_edges, MemoryEdgePage,
 };
+use brain_metadata::{predicate_lookup_by_qname, DeclScope, PredicateOpError};
 
 use crate::executor::{ExecutionContext, QueryDeadline, QueryExecutionError};
 use crate::query::{
-    AccessStrategy, ExactRecallPlan, OperatorBudget, OperatorMetrics, PhysicalPlan, QueryBudget,
-    QueryBudgetError, RowPredicateSummary, UnaryOperator,
+    AccessStrategy, ClaimLane, ExactRecallPlan, OperatorBudget, OperatorMetrics, PhysicalPlan,
+    QueryBudget, QueryBudgetError, RowPredicateSummary, UnaryOperator,
 };
 use crate::recall_limits::{
-    CANDIDATES, GRAPH_DEPTH, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS, LEXICAL_CANDIDATES,
-    RETURNED_EDGES, SCAN_ROWS, TEXT_BYTES, TXN_OVERLAY_ENTRIES,
+    CANDIDATES, CLAIM_ROWS, GRAPH_DEPTH, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS,
+    LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS, TEXT_BYTES, TXN_OVERLAY_ENTRIES,
 };
+use crate::resolution::{read_cell, CellClaim, CellReading, DeclaredCell};
 use crate::retrieval::fusion::{fuse_rrf, FusedItem, RetrieverContribution};
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
@@ -325,12 +328,72 @@ impl ResidentMemoryHit {
 
 pub struct ExactRecallOutput {
     hits: Vec<ResidentMemoryHit>,
+    claim: Option<ClaimOutcome>,
     metrics: Option<ExactRecallMetrics>,
 }
 
 impl ExactRecallOutput {
     pub fn into_parts(self) -> (Vec<ResidentMemoryHit>, Option<ExactRecallMetrics>) {
         (self.hits, self.metrics)
+    }
+
+    /// The declared cell as the pinned generation holds it; present exactly when the plan carried a claim lane.
+    pub fn claim(&self) -> Option<&ClaimOutcome> {
+        self.claim.as_ref()
+    }
+
+    /// Moves the claim answer out; call before `into_parts`.
+    pub fn take_claim(&mut self) -> Option<ClaimOutcome> {
+        self.claim.take()
+    }
+}
+
+/// One declared cell read from the pinned generation. Claims whose evidence memories are all forgotten
+/// or inactive in that generation are absent, and a cell left with no claim reads as an explicit empty cell.
+#[derive(Debug)]
+pub struct ClaimOutcome {
+    qname: String,
+    predicate: Option<PredicateId>,
+    reading: CellReading,
+    dropped_forgotten: u64,
+}
+
+impl ClaimOutcome {
+    fn empty(subject: EntityId, qname: &str) -> Self {
+        Self {
+            qname: qname.to_owned(),
+            predicate: None,
+            reading: CellReading::absent(DeclaredCell::new(subject, PredicateId::default())),
+            dropped_forgotten: 0,
+        }
+    }
+
+    /// The declared predicate as `namespace:name`.
+    pub fn qname(&self) -> &str {
+        &self.qname
+    }
+
+    /// The generation-local predicate id, or `None` when the generation never interned the predicate.
+    pub fn predicate(&self) -> Option<PredicateId> {
+        self.predicate
+    }
+
+    /// The cell's rows and citations; every cited memory is active in the pinned generation.
+    pub fn reading(&self) -> &CellReading {
+        &self.reading
+    }
+
+    pub fn claims(&self) -> &[CellClaim] {
+        &self.reading.claims
+    }
+
+    /// Claims removed because none of their evidence memories is active.
+    pub fn dropped_forgotten(&self) -> u64 {
+        self.dropped_forgotten
+    }
+
+    pub fn into_reading(self) -> CellReading {
+        self.reading
     }
 }
 
@@ -340,6 +403,7 @@ pub struct ExactRecallMetrics {
     lexical: Option<RecallLaneMetrics>,
     semantic: Option<RecallLaneMetrics>,
     graph: Option<RecallLaneMetrics>,
+    claim: Option<RecallLaneMetrics>,
     fusion: Option<OperatorMetrics>,
     fusion_limit: Option<OperatorBudget>,
     limit: Option<OperatorMetrics>,
@@ -360,6 +424,10 @@ impl ExactRecallMetrics {
     }
     pub fn semantic(&self) -> Option<&RecallLaneMetrics> {
         self.semantic.as_ref()
+    }
+    /// Claim lane: rows read from the cell index against the cell row limit; dead rows are dropped claims.
+    pub fn claim(&self) -> Option<&RecallLaneMetrics> {
+        self.claim.as_ref()
     }
     pub fn graph_only(&self) -> &[RankedItemId] {
         &self.graph_only
@@ -631,6 +699,95 @@ impl<'a> RecallPipeline<'a> {
     }
 }
 
+/// The claim lane of a plan: one declared cell, read by lookup within the claim row limit.
+struct ClaimReadPlan {
+    subject: EntityId,
+    qname: String,
+    namespace: String,
+    name: String,
+    budget: OperatorBudget,
+}
+
+impl ClaimReadPlan {
+    fn validate(lane: &ClaimLane, envelope: QueryBudget) -> RecallResult<Self> {
+        let invalid = QueryExecutionError::InvalidRecallPlan;
+        let PhysicalPlan::Access(access) = lane.leaf() else {
+            return Err(invalid);
+        };
+        let budget = lane.leaf().budget();
+        if access.strategy() != AccessStrategy::Claim || budget.rows() != CLAIM_ROWS as u64 {
+            return Err(invalid);
+        }
+        envelope.admit(&[budget])?;
+        let cell = lane.cell();
+        let (namespace, name) = cell
+            .predicate()
+            .split_once(':')
+            .ok_or(QueryExecutionError::InvalidRecallPlan)?;
+        Ok(Self {
+            subject: EntityId::from(*cell.subject()),
+            qname: cell.predicate().to_owned(),
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            budget,
+        })
+    }
+}
+
+/// Predicate ids are interned per generation file. A generation without the predicate, or without
+/// a predicate table, holds no claim in the cell.
+fn claim_predicate(
+    txn: &redb::ReadTransaction,
+    lane: &ClaimReadPlan,
+    scope: RowScope,
+) -> RecallResult<Option<PredicateId>> {
+    match predicate_lookup_by_qname(
+        txn,
+        DeclScope::space(&lane.namespace, scope.space_id_bytes),
+        &lane.name,
+    ) {
+        Ok(found) => Ok(found.map(|predicate| predicate.id)),
+        Err(PredicateOpError::Table(redb::TableError::TableDoesNotExist(_))) => Ok(None),
+        Err(PredicateOpError::Table(error)) => Err(ResidentSpaceRecordsError::from(error).into()),
+        Err(PredicateOpError::Storage(error)) => Err(ResidentSpaceRecordsError::from(error).into()),
+        Err(_) => Err(QueryExecutionError::InvalidRecallPlan),
+    }
+}
+
+/// Keeps a claim only while one of its evidence memories is active in the pinned generation, and
+/// cites only the active ones.
+fn retain_active_claims(
+    context: &ExecutionContext<'_>,
+    memories: &MemoryTable,
+    scope: RowScope,
+    claims: Vec<CellClaim>,
+) -> RecallResult<Vec<CellClaim>> {
+    let mut kept = Vec::with_capacity(claims.len());
+    for mut claim in claims {
+        let mut active = Vec::with_capacity(claim.cites.len());
+        for id in claim.cites.drain(..) {
+            context.check()?;
+            let row = memories
+                .get(id.to_be_bytes())
+                .map_err(ResidentSpaceRecordsError::from)?
+                .map(|row| row.value());
+            if row.is_some_and(|row| {
+                row.is_active()
+                    && row.namespace_id == scope.namespace_id
+                    && row.space_id_bytes == scope.space_id_bytes
+            }) {
+                active.push(id);
+            }
+        }
+        if !active.is_empty() {
+            claim.cites = active;
+            kept.push(claim);
+        }
+    }
+    context.check()?;
+    Ok(kept)
+}
+
 fn enforce_ceiling(count: u64, ceiling: u64) -> Result<(), QueryBudgetError> {
     if count > ceiling {
         return Err(QueryBudgetError::CeilingExceeded);
@@ -807,6 +964,10 @@ impl ResidentSpaceUse {
             return Err(QueryExecutionError::InvalidRecallPlan);
         }
 
+        let claim_lane = plan
+            .claim()
+            .map(|lane| ClaimReadPlan::validate(lane, context.budget()))
+            .transpose()?;
         let started = capture_trace.then(Instant::now);
         let mut metrics = capture_trace.then(ExactRecallMetrics::default);
         let mut hits = Vec::new();
@@ -1058,11 +1219,79 @@ impl ResidentSpaceUse {
             }
         }
 
+        let claim = match &claim_lane {
+            Some(lane) => Some(self.read_claim_lane(&context, lane, metrics.as_mut())?),
+            None => None,
+        };
+
         if let (Some(metrics), Some(start)) = (&mut metrics, started) {
             metrics.elapsed = start.elapsed();
         }
         context.check()?;
-        Ok(ExactRecallOutput { hits, metrics })
+        Ok(ExactRecallOutput {
+            hits,
+            claim,
+            metrics,
+        })
+    }
+
+    fn read_claim_lane(
+        &self,
+        context: &ExecutionContext<'_>,
+        lane: &ClaimReadPlan,
+        metrics: Option<&mut ExactRecallMetrics>,
+    ) -> RecallResult<ClaimOutcome> {
+        let started = Instant::now();
+        let scope = RowScope::new(self.records.namespace, self.identity().space());
+        let outcome = context.with_snapshot(|snapshot| {
+            let txn = snapshot.txn;
+            let Some(predicate) = claim_predicate(txn, lane, scope)? else {
+                return Ok(ClaimOutcome::empty(lane.subject, &lane.qname));
+            };
+            context.check()?;
+            let mut reading = read_cell(txn, scope, DeclaredCell::new(lane.subject, predicate))
+                .map_err(|error| ResidentSpaceRecordsError::SearchIndex(error.to_string()))?;
+            context.check()?;
+            if reading.truncated {
+                return Err(ResidentSpaceRecordsError::SearchBudget {
+                    resource: "claim row",
+                    limit: CLAIM_ROWS as u64,
+                }
+                .into());
+            }
+            let memories = txn
+                .open_table(MEMORIES_TABLE)
+                .map_err(ResidentSpaceRecordsError::from)?;
+            let held = reading.claims.len() + reading.contesting.len();
+            reading.claims = retain_active_claims(context, &memories, scope, reading.claims)?;
+            reading.contesting =
+                retain_active_claims(context, &memories, scope, reading.contesting)?;
+            let dropped = held - reading.claims.len() - reading.contesting.len();
+            if reading.claims.is_empty() {
+                reading.cardinality = None;
+            }
+            Ok(ClaimOutcome {
+                qname: lane.qname.clone(),
+                predicate: Some(predicate),
+                reading,
+                dropped_forgotten: dropped as u64,
+            })
+        })?;
+        if let Some(metrics) = metrics {
+            let rows = outcome.reading.index_rows_visited as u64;
+            let counts = OperatorBudget::new(rows, outcome.reading.claims.len() as u64, 0, 0);
+            metrics.claim = Some(RecallLaneMetrics {
+                operator: OperatorMetrics::new(lane.budget, counts, started.elapsed())?,
+                limit: lane.budget,
+                candidates: Vec::new(),
+                work: LaneWork {
+                    rows_visited: rows,
+                    dead_rows: outcome.dropped_forgotten,
+                    ..LaneWork::default()
+                },
+            });
+        }
+        Ok(outcome)
     }
 
     fn scan_recall_vectors<K: SubjectDataKeys>(

@@ -44,9 +44,9 @@ use brain_planner::executor::{
     SpaceStoreOpenAttempt, SpaceStoreResource, SpaceUsePermitError,
 };
 use brain_planner::query::{
-    AccessStrategy, AnnTopK, BoundQuery, Estimate, ExactRecallPlan, Filter, Fuse, GraphExpand,
-    Hydrate, LexicalTopK, Limit, LogicalPlan, OperatorBudget, PhysicalPlan, QueryBudget,
-    QueryBudgetError, QueryScope, RowPredicateSummary, UnaryOperator,
+    AccessStrategy, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, ExactRecallPlan, Filter,
+    Fuse, GraphExpand, Hydrate, LexicalTopK, Limit, LogicalPlan, OperatorBudget, PhysicalPlan,
+    QueryBudget, QueryBudgetError, QueryScope, RowPredicateSummary, UnaryOperator,
 };
 use brain_planner::retrieval::router::Retriever;
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
@@ -1189,6 +1189,350 @@ fn seed_recall_edges(
         }
     }
     txn.commit().unwrap();
+}
+
+const CLAIM_SUBJECT: [u8; 16] = [0x31; 16];
+const CLAIM_PREDICATE: &str = "facts:likes";
+
+/// Writes one claim per evidence list into the generation, as the claim write path would.
+fn seed_claims(
+    fixture: &Fixture,
+    published: &Published,
+    subject: [u8; 16],
+    predicate: &str,
+    evidence: &[Vec<MemoryId>],
+) {
+    use brain_core::{ExtractorId, StatementId, StatementKind, StatementObject, StatementValue};
+    use brain_metadata::{apply_space_claim_in_txn, SpaceClaim};
+
+    let (namespace, name) = predicate.split_once(':').unwrap();
+    let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    for (offset, cited) in evidence.iter().enumerate() {
+        let claim = SpaceClaim::new(
+            published.paths.identity(),
+            NamespaceId::from(LOCAL_NAMESPACE),
+            RequestId::new(),
+            [9; 32],
+            StatementId::new(),
+            EntityId::from_bytes(subject),
+            namespace.to_owned(),
+            name.to_owned(),
+            StatementKind::Fact,
+            StatementObject::Value(StatementValue::Text(format!("value-{offset}"))),
+            0.8,
+            cited.clone(),
+            10,
+            None,
+            ExtractorId::default(),
+            SessionId(4),
+            11,
+        )
+        .unwrap();
+        apply_space_claim_in_txn(&txn, &claim, Lsn(offset as u64 + 2)).unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+}
+
+fn seed_claim_memories(fixture: &Fixture, published: &Published, slots: &[u64]) {
+    let rows: Vec<_> = slots
+        .iter()
+        .map(|slot| {
+            let id = recall_id(*slot);
+            let mut row = resident_memory_row(published, id, 20);
+            row.text_size = 0;
+            (id, row)
+        })
+        .collect();
+    populate_resident_memories(fixture, published, &rows);
+}
+
+fn forget_claim_memory(fixture: &Fixture, published: &Published, slot: u64) {
+    let id = recall_id(slot);
+    let mut row = resident_memory_row(published, id, 20);
+    row.text_size = 0;
+    row.set_flag(memory_flags::ACTIVE, false);
+    row.tombstoned_at_unix_nanos = Some(2000);
+    populate_resident_memories(fixture, published, &[(id, row)]);
+}
+
+/// Claim lane beside a lexical ranked lane, or alone when `ranked` is false.
+fn claim_plan(
+    identity: SpaceIdentity,
+    subject: [u8; 16],
+    predicate: &str,
+    ranked: bool,
+) -> ExactRecallPlan {
+    let query = RecallFixtureQuery::lexical("orchard");
+    let bound = query.bound(identity);
+    let lookup = ClaimLookup::new(&bound, ClaimCell::new(subject, predicate).unwrap()).unwrap();
+    let lane = LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, query.limit).unwrap());
+    let lane = if ranked {
+        lane
+    } else {
+        LogicalPlan::Filter(Filter::new(lane, RowPredicateSummary::Contradictory).unwrap())
+    };
+    let limited = LogicalPlan::Limit(Limit::new(lane, query.limit).unwrap());
+    let hydrated = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+    let logical = if ranked {
+        hydrated
+    } else {
+        hydrated.rewrite(NonZeroUsize::new(2).unwrap())
+    };
+    PhysicalPlan::lower_exact_recall_with_claims(&bound, &logical, Some(&lookup)).unwrap()
+}
+
+fn read_claims(
+    operation: &ResidentSpaceUse,
+    plan: &ExactRecallPlan,
+    deadline: QueryDeadline,
+) -> Result<ExactRecallOutput, QueryExecutionError> {
+    let query = RecallFixtureQuery::lexical("orchard");
+    operation.execute_exact_recall(plan, deadline, query.inputs(), |_| true, recall_keys, true)
+}
+
+fn claim_texts(output: &ExactRecallOutput) -> Vec<String> {
+    use brain_core::{StatementObject, StatementValue};
+    let mut texts: Vec<_> = output
+        .claim()
+        .expect("claim lane answered")
+        .claims()
+        .iter()
+        .map(|claim| match &claim.statement.object {
+            StatementObject::Value(StatementValue::Text(text)) => text.clone(),
+            other => panic!("unexpected claim object {other:?}"),
+        })
+        .collect();
+    texts.sort();
+    texts
+}
+
+#[test]
+fn exact_recall_claims_isolated_by_generation() {
+    let fixture = Fixture::new();
+    let keys = recall_keys(None).unwrap();
+    let [first, second, third] = [2, 4, 6].map(|number| fixture.publish(number));
+    seed_claim_memories(&fixture, &first, &[1]);
+    seed_claims(
+        &fixture,
+        &first,
+        CLAIM_SUBJECT,
+        CLAIM_PREDICATE,
+        &[vec![recall_id(1)]],
+    );
+    // Another space holds the same predicate and a different subject; the declared cell stays empty there.
+    seed_claim_memories(&fixture, &third, &[1]);
+    seed_claims(
+        &fixture,
+        &third,
+        [0x32; 16],
+        CLAIM_PREDICATE,
+        &[vec![recall_id(1)]],
+    );
+    put_generation_content(
+        &fixture,
+        &first,
+        &keys,
+        recall_id(9),
+        None,
+        Some("orchard"),
+        None,
+    );
+
+    let mut answers = Vec::new();
+    for published in [&first, &second, &third] {
+        let identity = published.paths.identity();
+        let resident = fixture.open(published);
+        let operation = resident.try_acquire(identity).unwrap();
+        let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, true);
+        let output = read_claims(
+            &operation,
+            &plan,
+            QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+        )
+        .unwrap();
+        answers.push(claim_texts(&output));
+        let claim = output.claim().unwrap();
+        assert_eq!(claim.qname(), CLAIM_PREDICATE);
+        let (hits, metrics) = output.into_parts();
+        assert!(hits
+            .into_iter()
+            .all(|hit| hit.into_parts().0.memory_id() != recall_id(1)));
+        let lane = metrics
+            .unwrap()
+            .claim()
+            .map(|lane| (lane.rows_visited(), lane.limit().rows()));
+        assert_eq!(lane, Some((answers.last().unwrap().len() as u64, 512)));
+    }
+    assert_eq!(answers[0], ["value-0"]);
+    assert!(answers[1].is_empty(), "sibling generation sees no claim");
+    assert!(answers[2].is_empty(), "other space sees no claim");
+}
+
+#[test]
+fn exact_recall_claims_drop_forgotten_evidence() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    seed_claim_memories(&fixture, &published, &[1, 2, 3]);
+    seed_claims(
+        &fixture,
+        &published,
+        CLAIM_SUBJECT,
+        CLAIM_PREDICATE,
+        &[vec![recall_id(1)], vec![recall_id(2), recall_id(3)]],
+    );
+    let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, false);
+    let read = |fixture: &Fixture| {
+        let resident = fixture.open(&published);
+        let operation = resident.try_acquire(identity).unwrap();
+        let output = read_claims(
+            &operation,
+            &plan,
+            QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+        )
+        .unwrap();
+        let claim = output.claim().unwrap();
+        let cites: Vec<_> = claim
+            .claims()
+            .iter()
+            .flat_map(|claim| claim.cites.clone())
+            .collect();
+        (claim_texts(&output), cites, claim.dropped_forgotten())
+    };
+    let (texts, cites, dropped) = read(&fixture);
+    assert_eq!(texts, ["value-0", "value-1"]);
+    assert_eq!((cites.len(), dropped), (3, 0));
+
+    // One of two evidence memories forgotten: the claim stays and cites only the active one.
+    forget_claim_memory(&fixture, &published, 2);
+    let (texts, cites, dropped) = read(&fixture);
+    assert_eq!(texts, ["value-0", "value-1"]);
+    assert_eq!(cites.len(), 2);
+    assert!(!cites.contains(&recall_id(2)));
+    assert_eq!(dropped, 0);
+
+    // All evidence forgotten: the claim drops; with no claim left the cell reads explicitly empty.
+    forget_claim_memory(&fixture, &published, 3);
+    let (texts, _, dropped) = read(&fixture);
+    assert_eq!(texts, ["value-0"]);
+    assert_eq!(dropped, 1);
+    forget_claim_memory(&fixture, &published, 1);
+    let (texts, cites, dropped) = read(&fixture);
+    assert!(texts.is_empty() && cites.is_empty());
+    assert_eq!(dropped, 2);
+}
+
+#[test]
+fn exact_recall_claims_cell_over_cap() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    seed_claim_memories(&fixture, &published, &[1]);
+    let evidence = vec![vec![recall_id(1)]; 513];
+    seed_claims(
+        &fixture,
+        &published,
+        CLAIM_SUBJECT,
+        CLAIM_PREDICATE,
+        &evidence,
+    );
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, false);
+    let result = read_claims(
+        &operation,
+        &plan,
+        QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+    );
+    assert!(matches!(
+        result,
+        Err(QueryExecutionError::Records(
+            ResidentSpaceRecordsError::SearchBudget {
+                resource: "claim row",
+                limit: 512
+            }
+        ))
+    ));
+}
+
+#[test]
+fn exact_recall_claims_interrupts_without_partial() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let keys = recall_keys(None).unwrap();
+    seed_claim_memories(&fixture, &published, &[1]);
+    seed_claims(
+        &fixture,
+        &published,
+        CLAIM_SUBJECT,
+        CLAIM_PREDICATE,
+        &[vec![recall_id(1)]],
+    );
+    put_generation_content(
+        &fixture,
+        &published,
+        &keys,
+        recall_id(9),
+        None,
+        Some("orchard"),
+        None,
+    );
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    let interrupted = |result: Result<ExactRecallOutput, QueryExecutionError>,
+                       cause: QueryInterrupted| {
+        match result {
+            Err(QueryExecutionError::Interrupted(found)) => {
+                assert_eq!(found.to_string(), cause.to_string())
+            }
+            Err(error) => panic!("expected interruption, found {error}"),
+            Ok(_) => panic!("interrupted read produced output"),
+        }
+    };
+
+    // A disconnect already signalled yields no claim output, alone or beside ranked hits.
+    for ranked in [false, true] {
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, ranked);
+        let result = read_claims(
+            &operation,
+            &plan,
+            QueryDeadline::new(recall_fixture_deadline(), cancelled),
+        );
+        interrupted(result, QueryInterrupted::Cancelled);
+    }
+
+    // A disconnect raised while the ranked lane runs discards the claim answer too.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, true);
+    let query = RecallFixtureQuery::lexical("orchard");
+    let result = operation.execute_exact_recall(
+        &plan,
+        QueryDeadline::new(recall_fixture_deadline(), Arc::clone(&cancelled)),
+        query.inputs(),
+        |_| {
+            cancelled.store(true, Ordering::Relaxed);
+            true
+        },
+        recall_keys,
+        true,
+    );
+    interrupted(result, QueryInterrupted::Cancelled);
+
+    // An expired deadline interrupts before any claim is read.
+    let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, false);
+    let result = read_claims(
+        &operation,
+        &plan,
+        QueryDeadline::new(Instant::now(), Arc::default()),
+    );
+    assert!(matches!(
+        result,
+        Err(QueryExecutionError::Interrupted(QueryInterrupted::Deadline))
+    ));
 }
 
 #[test]
