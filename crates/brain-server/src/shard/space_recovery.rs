@@ -756,8 +756,6 @@ mod tests {
             vector: [f32; brain_core::VECTOR_DIM],
         ) -> SpaceEncodePayload {
             let space = SpaceId::from([number; 16]);
-            let request = RequestId::from([4; 16]);
-            let memory = self.memory();
             let control = MetadataDb::open(self.paths.metadata_db()).unwrap();
             let mut generation = if self.paths.spaces_keystore().is_file() {
                 self.custody.open_generation_custody_existing(&self.paths)
@@ -843,6 +841,30 @@ mod tests {
                 .unwrap()
                 .replay_payload_key(binding, None)
                 .unwrap();
+            self.encode_payload(
+                identity,
+                &keys,
+                space,
+                self.memory(),
+                RequestId::from([4; 16]),
+                text,
+                deduplicate,
+                vector,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn encode_payload(
+            &self,
+            identity: SpaceIdentity,
+            keys: &GenerationPayloadKey,
+            space: SpaceId,
+            memory: MemoryId,
+            request: RequestId,
+            text: &str,
+            deduplicate: bool,
+            vector: [f32; brain_core::VECTOR_DIM],
+        ) -> SpaceEncodePayload {
             let write = Write::single(
                 WriteId::from_request(request, space),
                 space,
@@ -866,7 +888,7 @@ mod tests {
             .with_namespace(self.namespace)
             .with_request_hash([6; 32]);
             let intent = SpaceEncodeIntent::new(identity, &self.catalog, request, write).unwrap();
-            brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, &keys).unwrap()
+            brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, keys).unwrap()
         }
 
         fn memory(&self) -> MemoryId {
@@ -2240,6 +2262,130 @@ mod tests {
         assert_eq!(row.tombstoned_at_unix_nanos, Some(32));
         drop(db);
         drop(pin);
+    }
+
+    fn repeated_hard_forget_transaction(
+        fixture: &Fixture,
+        identity: SpaceIdentity,
+    ) -> SpaceTransactionPayload {
+        let member = SpaceTransactionOperation::forget(
+            ForgetPayload {
+                memory_id: fixture.memory(),
+                request_id: RequestId::from([19; 16]),
+                space_id: SpaceId::from([DIRTY_TARGET; 16]),
+                namespace_id: fixture.namespace,
+                mode: ForgetMode::Hard,
+                reason: ForgetReason::ClientRequest,
+            },
+            [19; 32],
+            34,
+        )
+        .unwrap();
+        SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([21; 16])),
+            35,
+            vec![member],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pending_repair_forget_already_forgotten_member_is_accepted() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let first = forget_only_transaction(&fixture, encode.identity());
+        let repeated = repeated_hard_forget_transaction(&fixture, encode.identity());
+        fixture.write_wal(vec![
+            preceding_abort(),
+            first.wal_record(),
+            repeated.wal_record(),
+        ]);
+        drop(seed_transactions_after_encode(
+            &fixture,
+            &encode,
+            &[&first, &repeated],
+        ));
+        record_intent(&fixture, Lsn(3));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture, 0).await;
+    }
+
+    #[test]
+    fn pending_repair_forget_absent_member_is_refused() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let forget = forget_only_transaction(&fixture, encode.identity());
+        fixture.write_wal(vec![preceding_abort(), forget.wal_record()]);
+        let (selected, placement, _) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        pin.commit_space_transaction_without_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(2),
+            &forget,
+        )
+        .unwrap();
+        drop(db);
+        drop(pin);
+        assert_pending_transaction_refused(
+            &fixture,
+            "absent forget target",
+            Lsn(2),
+            Lsn(2),
+            PendingFailure::Corruption("pending repair requires the exact committed FORGET effect"),
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_repair_forget_then_dedup_encode_of_same_text_in_one_range() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let forget = forget_only_transaction(&fixture, encode.identity());
+        let (selected, placement, keys) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let later = fixture.encode_payload(
+            encode.identity(),
+            &keys,
+            SpaceId::from([DIRTY_TARGET; 16]),
+            MemoryId::pack(fixture.namespace.raw(), 41, 1),
+            RequestId::from([0x71; 16]),
+            DIRTY_TEXT,
+            true,
+            [0.25; brain_core::VECTOR_DIM],
+        );
+        fixture.write_wal(vec![
+            preceding_abort(),
+            forget.wal_record(),
+            later.wal_record(),
+        ]);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        pin.commit_space_encode_with_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(1),
+            &encode,
+            &keys,
+        )
+        .unwrap();
+        pin.commit_space_transaction_without_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(2),
+            &forget,
+        )
+        .unwrap();
+        pin.commit_space_encode_with_keys(&db, fixture.namespace, placement, Lsn(3), &later, &keys)
+            .unwrap();
+        drop(db);
+        drop(pin);
+        record_intent(&fixture, Lsn(3));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture, 1).await;
     }
 
     fn edge_transaction(

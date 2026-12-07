@@ -817,6 +817,9 @@ impl EncodeFingerprint {
 struct FingerprintChange {
     key: [u8; 64],
     value: Option<FingerprintEntry>,
+    /// The memory a removal is for; the key is left alone when its entry
+    /// names another memory.
+    forgotten: Option<MemoryId>,
 }
 
 impl FingerprintChange {
@@ -838,20 +841,34 @@ impl FingerprintChange {
                 &digest,
             ),
             value: Some(FingerprintEntry::new(body.memory_id, timestamp_ns)),
+            forgotten: None,
         }
     }
 
-    fn remove(key: [u8; 64]) -> Self {
-        Self { key, value: None }
+    fn remove(key: [u8; 64], memory_id: MemoryId) -> Self {
+        Self {
+            key,
+            value: None,
+            forgotten: Some(memory_id),
+        }
+    }
+
+    /// Whether forgetting `memory_id` removes the entry now at its key: only
+    /// an entry naming that memory, or none, is removed.
+    fn removes(current: Option<&FingerprintEntry>, memory_id: MemoryId) -> bool {
+        current.is_none_or(|entry| entry.memory_id() == memory_id)
     }
 
     fn forget(row: &MemoryMetadata) -> Option<Self> {
         row.content_hash.map(|digest| {
-            Self::remove(fingerprint_key(
-                brain_core::SpaceId::from(row.space_id_bytes),
-                row.subject(),
-                &digest,
-            ))
+            Self::remove(
+                fingerprint_key(
+                    brain_core::SpaceId::from(row.space_id_bytes),
+                    row.subject(),
+                    &digest,
+                ),
+                MemoryId::from_be_bytes(row.memory_id_bytes),
+            )
         })
     }
 
@@ -862,7 +879,15 @@ impl FingerprintChange {
                 table.insert(&self.key, &entry).map_err(transient)?;
             }
             None => {
-                table.remove(&self.key).map_err(transient)?;
+                let owned = match (table.get(&self.key).map_err(transient)?, self.forgotten) {
+                    (Some(current), Some(memory_id)) => {
+                        Self::removes(Some(&current.value()), memory_id)
+                    }
+                    _ => true,
+                };
+                if owned {
+                    table.remove(&self.key).map_err(transient)?;
+                }
             }
         }
         Ok(())
@@ -971,8 +996,8 @@ impl FingerprintLedger {
                     expected.insert(change.key, change.value);
                 }
                 SpaceTransactionOperationPayload::Forget(payload) => {
-                    let change = if let Some(key) = memory_keys.remove(&payload.memory_id) {
-                        FingerprintChange::remove(key)
+                    let key = if let Some(key) = memory_keys.remove(&payload.memory_id) {
+                        key
                     } else {
                         let row = rows
                             .get(payload.memory_id.to_be_bytes())
@@ -992,9 +1017,15 @@ impl FingerprintLedger {
                         let Some(change) = FingerprintChange::forget(&row) else {
                             continue;
                         };
-                        change
+                        change.key
                     };
-                    expected.insert(change.key, change.value);
+                    let current = match expected.get(&key) {
+                        Some(entry) => *entry,
+                        None => final_entry(read, &key)?,
+                    };
+                    if FingerprintChange::removes(current.as_ref(), payload.memory_id) {
+                        expected.insert(key, None);
+                    }
                 }
                 SpaceTransactionOperationPayload::Link(_)
                 | SpaceTransactionOperationPayload::Unlink(_) => {}
@@ -1028,6 +1059,21 @@ impl FingerprintLedger {
         }
         Ok(())
     }
+}
+
+/// The entry the final fingerprint index holds at `key`.
+#[cfg(target_os = "linux")]
+fn final_entry(
+    read: &redb::ReadTransaction,
+    key: &[u8; 64],
+) -> Result<Option<FingerprintEntry>, MetadataSinkError> {
+    let table = match read.open_table(FINGERPRINTS_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(transient(error)),
+    };
+    let entry = table.get(key).map_err(transient)?;
+    Ok(entry.map(|entry| entry.value()))
 }
 
 #[cfg(target_os = "linux")]
@@ -3193,6 +3239,160 @@ mod tests {
         write.commit().unwrap();
 
         assert!(verify_fingerprint_test(&db, namespace, identity, &transaction, None).is_err());
+    }
+
+    fn forget_fingerprint_fixture(
+        owner_of_key: u8,
+    ) -> (
+        tempfile::TempDir,
+        MetadataDb,
+        MemoryId,
+        [u8; 64],
+        ForgetPayload,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("memory.redb")).unwrap();
+        let (namespace, space, _) = fingerprint_test_identity();
+        let forgotten = MemoryId::pack(namespace.raw(), 1, 1);
+        let other = MemoryId::pack(namespace.raw(), 1, 2);
+        let keys = InMemoryEntityKeys::new([22; 32]);
+        let body = fingerprint_test_body(forgotten, namespace, space, 23, [24; 32]);
+        let (key, _) = seed_fingerprint_test_row(&db, &body, &keys);
+        let owner = if owner_of_key == 1 { forgotten } else { other };
+        let write = db.write_txn().unwrap();
+        write
+            .open_table(FINGERPRINTS_TABLE)
+            .unwrap()
+            .insert(&key, &FingerprintEntry::new(owner, 7))
+            .unwrap();
+        write.commit().unwrap();
+        let forget = ForgetPayload {
+            memory_id: forgotten,
+            request_id: RequestId::from([50; 16]),
+            space_id: space,
+            namespace_id: namespace,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        };
+        (dir, db, forgotten, key, forget)
+    }
+
+    fn forget_fingerprint_entry(db: &MetadataDb, key: &[u8; 64]) -> Option<FingerprintEntry> {
+        let read = db.read_txn().unwrap();
+        let table = read.open_table(FINGERPRINTS_TABLE).unwrap();
+        let entry = table.get(key).unwrap().map(|entry| entry.value());
+        entry
+    }
+
+    #[test]
+    fn forget_stale_fingerprint_key_stays_with_its_owner() {
+        let (_dir, db, _forgotten, key, forget) = forget_fingerprint_fixture(2);
+        db.apply_forget(2, 1_700_000_000_000_000_001, &forget)
+            .unwrap();
+        let entry = forget_fingerprint_entry(&db, &key).expect("another memory's key stays");
+        assert_ne!(entry.memory_id(), forget.memory_id);
+
+        let (namespace, space, identity) = fingerprint_test_identity();
+        let transaction = fingerprint_test_transaction(
+            identity,
+            vec![fingerprint_test_forget(
+                forget.memory_id,
+                namespace,
+                space,
+                51,
+                ForgetMode::Soft,
+            )],
+        );
+        verify_fingerprint_test(&db, namespace, identity, &transaction, None).unwrap();
+    }
+
+    #[test]
+    fn forget_fingerprint_key_is_removed_for_its_owner() {
+        let (_dir, db, _forgotten, key, forget) = forget_fingerprint_fixture(1);
+        db.apply_forget(2, 1_700_000_000_000_000_001, &forget)
+            .unwrap();
+        assert!(forget_fingerprint_entry(&db, &key).is_none());
+    }
+
+    #[test]
+    fn forget_verify_refuses_absent_target() {
+        let (_dir, db, memory_id, namespace, identity, transaction) = repair_forget_fixture();
+        let write = db.write_txn().unwrap();
+        write
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .remove(memory_id.to_be_bytes())
+            .unwrap();
+        write.commit().unwrap();
+        let error = verify_space_transaction_state(
+            &db.read_txn().unwrap(),
+            None,
+            identity,
+            namespace,
+            Lsn(2),
+            &transaction,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            MetadataSinkError::Corruption(reason)
+                if reason == "pending repair requires the exact committed FORGET effect"
+        ));
+    }
+
+    #[test]
+    fn forget_verify_accepts_already_forgotten_restamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("memory.redb")).unwrap();
+        let (namespace, space, identity) = fingerprint_test_identity();
+        let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
+        let write = db.write_txn().unwrap();
+        crate::test_support::write_memory(&write, RowScope::new(namespace, space), memory_id)
+            .unwrap();
+        write.commit().unwrap();
+        let forget = ForgetPayload {
+            memory_id,
+            request_id: RequestId::from([4; 16]),
+            space_id: space,
+            namespace_id: namespace,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        };
+        let earlier = 1_700_000_000_000_000_001;
+        let restamp = earlier + 10;
+        db.apply_forget(2, earlier, &forget).unwrap();
+        db.apply_forget(3, restamp, &forget).unwrap();
+        let transaction = SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([5; 16])),
+            restamp + 1,
+            vec![SpaceTransactionOperation::forget(forget, [6; 32], restamp).unwrap()],
+        )
+        .unwrap();
+        let receipt = SpaceTxnReceipt::new(
+            identity,
+            transaction.transaction_id(),
+            *blake3::hash(&transaction.encode_to_bytes()).as_bytes(),
+            Lsn(3),
+            transaction.committed_at_unix_nanos(),
+            1,
+        )
+        .unwrap();
+        let write = db.write_txn().unwrap();
+        insert_space_txn_receipt(&write, receipt).unwrap();
+        write.commit().unwrap();
+
+        verify_space_transaction_state(
+            &db.read_txn().unwrap(),
+            None,
+            identity,
+            namespace,
+            Lsn(3),
+            &transaction,
+            None,
+        )
+        .unwrap();
     }
 
     fn repair_forget_fixture_with_mode(
