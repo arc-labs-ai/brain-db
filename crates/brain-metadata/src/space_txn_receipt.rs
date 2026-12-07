@@ -276,6 +276,30 @@ fn read_space_txn_receipt_with_policy(
     Ok(Some(receipt))
 }
 
+/// The LSN below which this generation has evicted transaction receipts.
+///
+/// Receipts are evicted only once the retained set is full, lowest LSN first,
+/// so a full set proves every committed transaction below its lowest LSN may
+/// have lost its receipt. `None` means nothing has been evicted.
+pub fn space_txn_receipt_eviction_floor(
+    transaction: &ReadTransaction,
+) -> Result<Option<Lsn>, SpaceTxnReceiptError> {
+    let ordered = match transaction.open_table(ORDER) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if ordered.len()? < MAX_SPACE_TXN_RECEIPTS as u64 {
+        return Ok(None);
+    }
+    let Some((lowest, _)) = ordered.first()? else {
+        return Ok(None);
+    };
+    let mut lsn = [0; 8];
+    lsn.copy_from_slice(&lowest.value()[..8]);
+    Ok(Some(Lsn(u64::from_be_bytes(lsn))))
+}
+
 /// Insert a terminal response and keep the per-generation receipt set bounded.
 /// The caller commits this with the transaction's data and recovery checkpoint.
 pub fn insert_space_txn_receipt(
@@ -506,6 +530,10 @@ mod tests {
         assert_eq!(
             read_space_txn_receipt(&read, owner, first.transaction_id()).unwrap(),
             None
+        );
+        assert_eq!(
+            space_txn_receipt_eviction_floor(&read).unwrap(),
+            Some(Lsn(2))
         );
         let newest = TxnId(uuid::Uuid::from_u128(MAX_SPACE_TXN_RECEIPTS as u128 + 1));
         assert!(read_space_txn_receipt(&read, owner, newest)

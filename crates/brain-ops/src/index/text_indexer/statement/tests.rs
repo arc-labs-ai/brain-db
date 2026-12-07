@@ -487,3 +487,98 @@ fn a_statement_stays_in_its_space_and_leaves_with_it() {
         task.await;
     })
 }
+
+/// Four memory-text spaces written to leave every writer permit of the shard
+/// parked in the memory indexer's pool. A statement update arriving then still
+/// becomes searchable: the memory indexer gives up an idle writer when the
+/// statement indexer is waiting for a permit.
+#[test]
+fn statement_update_is_searchable_when_memory_holds_all_writer_permits() {
+    run_in_glommio(|| async {
+        use crate::index::text_indexer::memory::{
+            run_memory_text_indexer, MemoryTextDispatcher, MemoryTextOp,
+        };
+        use brain_core::{MemoryId, MemoryKind};
+
+        let (_dir, indexes, handle) = fresh_shard();
+        let policy = CommitPolicy::new(1, Duration::from_millis(40));
+
+        let (memory, memory_rx) = MemoryTextDispatcher::default_channel();
+        let (memory_stop_tx, memory_stop_rx) = flume::bounded::<()>(1);
+        let (memory_control_tx, memory_control_rx) =
+            flume::bounded::<crate::index::text_indexer::IndexerControl>(1);
+        let memory_task = glommio::spawn_local({
+            let indexes = indexes.clone();
+            async move {
+                let _stop_tx = memory_stop_tx;
+                let _control_tx = memory_control_tx;
+                run_memory_text_indexer(
+                    indexes,
+                    memory_rx,
+                    policy,
+                    memory_stop_rx,
+                    memory_control_rx,
+                )
+                .await;
+            }
+        });
+        for n in 0..indexes.writers().total() {
+            memory
+                .dispatch(MemoryTextOp::Upsert {
+                    id: MemoryId::pack(0, n as u64 + 1, 0),
+                    text: "ordinary prose".into(),
+                    questions: Vec::new(),
+                    space: SpaceId::from([0x10 + n as u8; 16]),
+                    kind: MemoryKind::Episodic,
+                    created_at_unix_ms: 0,
+                    session: 0,
+                })
+                .await
+                .expect("the memory indexer accepts the op");
+        }
+        let held = wait_for_count(
+            || indexes.writers().total() - indexes.writers().available(),
+            indexes.writers().total(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            held,
+            indexes.writers().total(),
+            "the memory indexer parks one writer per space it wrote",
+        );
+
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
+        dispatcher
+            .dispatch(StatementTextOp::Upsert {
+                namespace: NS,
+                id: StatementId::from([31u8; 16]),
+                subject_canonical_name: "Farah".into(),
+                predicate_id: 1,
+                predicate_name: "collects".into(),
+                object_text: "astrolabes".into(),
+                kind: StatementKind::Fact,
+                confidence: 0.8,
+                extracted_at_unix_ms: 0,
+                space: home_space(),
+                session_id: 0,
+            })
+            .await
+            .expect("the indexer accepts the op");
+        let got = wait_for_count(
+            || count_hits_on_field(&handle.index, "object_text", "astrolabes"),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            got, 1,
+            "the statement is committed once an idle memory writer is released",
+        );
+
+        drop(dispatcher);
+        task.await;
+        drop(memory);
+        memory_task.await;
+    })
+}

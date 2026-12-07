@@ -6,7 +6,9 @@
 //! writer, so a shard with a thousand spaces allocates no more writer heap than
 //! a shard with one under the same write load. Writers sitting in the pool are
 //! always freshly committed. When no permit is free, the caller defers; nothing
-//! is dropped and no heap is allocated past the pool.
+//! is dropped and no heap is allocated past the pool. A caller that finds no
+//! permit asks the pool's other holders to release an idle writer, which they
+//! do on their next commit deadline.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
@@ -110,6 +112,7 @@ impl<F> SpaceWriters<F> {
             return Checkout::Ready(Box::new(open));
         }
         let Some(permit) = self.acquire_permit() else {
+            self.indexes.writers().request_release();
             return Checkout::NoPermit;
         };
         let indexes = Arc::clone(&self.indexes);
@@ -156,6 +159,26 @@ impl<F> SpaceWriters<F> {
             drop(self.open.remove(&space));
         }
         writers.try_acquire()
+    }
+
+    /// Give the pool's least recently used writer back when another indexer
+    /// sharing the permit pool is waiting for a permit. A pooled writer holds
+    /// no uncommitted work, so nothing is lost. An indexer with nothing pooled
+    /// leaves the request for the one that holds the permits.
+    pub fn release_idle(&mut self) {
+        let writers = self.indexes.writers();
+        if !writers.release_requested() {
+            return;
+        }
+        let least_recent = self
+            .open
+            .iter()
+            .min_by_key(|(_, open)| open.last_used)
+            .map(|(space, _)| *space);
+        if let Some(space) = least_recent {
+            drop(self.open.remove(&space));
+            writers.clear_release_request();
+        }
     }
 
     pub fn give_back(&mut self, space: SpaceAddress, mut open: OpenWriter<F>) {

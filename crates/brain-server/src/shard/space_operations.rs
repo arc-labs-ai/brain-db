@@ -609,7 +609,8 @@ impl SpaceOperations {
     /// ID. The WAL record is synced before the generation applies it and
     /// before the answer; a retry of a committed request answers without a
     /// second write, and the same request ID with different inputs is a
-    /// conflict.
+    /// conflict. An UNLINK that finds no edge commits a no-op member, so its
+    /// retry answers `removed: false` and never removes an edge made since.
     pub async fn single_operation(
         self: Arc<Self>,
         caller: RequestCaller,
@@ -671,14 +672,26 @@ impl SpaceOperations {
             .map_err(unavailable)?
         {
             let committed_at = receipt.committed_at_unix_nanos();
-            let (expected, _) = one_member(committed_at, single.member_at(committed_at))?;
-            if *blake3::hash(&expected.encode_to_bytes()).as_bytes() != receipt.payload_digest() {
+            let digest_of = |member: SingleOperationMember| {
+                one_member(committed_at, member)
+                    .map(|(payload, _)| *blake3::hash(&payload.encode_to_bytes()).as_bytes())
+            };
+            let noop = if digest_of(single.member_at(committed_at))? == receipt.payload_digest() {
+                false
+            } else if let Some(member) = single.noop_member_at(committed_at) {
+                if digest_of(member)? != receipt.payload_digest() {
+                    return Err(OpError::Conflict(
+                        "request_id was used with different inputs".into(),
+                    ));
+                }
+                true
+            } else {
                 return Err(OpError::Conflict(
                     "request_id was used with different inputs".into(),
                 ));
-            }
+            };
             return Ok(PreparedSpaceTransaction::Replay(
-                single.replay_response(committed_at),
+                single.replay_response(committed_at, noop),
             ));
         }
         let committed_at_unix_nanos = now_unix_nanos()?;
