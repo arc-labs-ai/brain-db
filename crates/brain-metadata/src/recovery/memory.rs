@@ -40,7 +40,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 #[cfg(target_os = "linux")]
-use crate::space_txn_receipt::read_space_txn_receipt_for_repair;
+use crate::space_txn_receipt::{
+    read_space_txn_receipt_for_repair, space_txn_receipt_eviction_floor,
+};
 #[cfg(target_os = "linux")]
 use {
     crate::{
@@ -164,6 +166,7 @@ struct TransactionProof<'a> {
     identity: brain_storage::SpaceIdentity,
     namespace: NamespaceId,
     lsn: Lsn,
+    receipt_floor: Option<Lsn>,
     keys: Option<&'a dyn SubjectDataKeys>,
 }
 
@@ -239,6 +242,12 @@ where
 {
     let identity = effects.identity;
     let namespace = effects.namespace;
+    let receipt_floor = space_txn_receipt_eviction_floor(read).map_err(|error| {
+        SpaceRangeRefusal::new(
+            effects.last_lsn.unwrap_or(Lsn::ZERO),
+            MetadataSinkError::Corruption(error.to_string()),
+        )
+    })?;
     let mut fingerprints = FingerprintLedger::default();
     let mut last = Lsn::ZERO;
     for (lsn, transaction) in transactions {
@@ -254,6 +263,7 @@ where
                 identity,
                 namespace,
                 lsn,
+                receipt_floor,
                 keys,
             },
             &transaction,
@@ -290,6 +300,7 @@ fn verify_range_transaction(
         identity,
         namespace,
         lsn,
+        receipt_floor,
         keys,
     } = proof;
     if transaction.identity() != identity || transaction.local_namespace() != namespace {
@@ -301,7 +312,12 @@ fn verify_range_transaction(
         .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
     let receipt = read_space_txn_receipt_for_repair(read, identity, transaction.transaction_id())
         .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-    if receipt != Some(expected_receipt) {
+    // A generation keeps its newest receipts only. A transaction below the
+    // eviction floor may legitimately have lost its receipt; the proof then
+    // rests on its rows, fingerprints, edges and forgets alone, without the
+    // payload digest. A receipt that is present must always match exactly.
+    let evicted = receipt.is_none() && receipt_floor.is_some_and(|floor| lsn < floor);
+    if !evicted && receipt != Some(expected_receipt) {
         return Err(MetadataSinkError::Corruption(
             "pending repair requires the exact committed transaction receipt".into(),
         ));
@@ -3315,6 +3331,95 @@ mod tests {
             error,
             MetadataSinkError::Corruption(reason)
                 if reason == "pending repair requires the exact committed FORGET effect"
+        ));
+    }
+
+    fn evict_fixture_receipt(db: &MetadataDb, identity: SpaceIdentity) {
+        let write = db.write_txn().unwrap();
+        for index in 0..crate::space_txn_receipt::MAX_SPACE_TXN_RECEIPTS as u64 {
+            let receipt = SpaceTxnReceipt::new(
+                identity,
+                TxnId(uuid::Uuid::from_u128(0x1000 + index as u128)),
+                [0xB2; 32],
+                Lsn(3 + index),
+                1,
+                1,
+            )
+            .unwrap();
+            insert_space_txn_receipt(&write, receipt).unwrap();
+        }
+        write.commit().unwrap();
+    }
+
+    #[test]
+    fn pending_repair_accepts_range_with_evicted_receipt() {
+        let (_dir, db, _memory_id, namespace, identity, transaction) = repair_forget_fixture();
+        evict_fixture_receipt(&db, identity);
+        let read = db.read_txn().unwrap();
+        assert_eq!(
+            read_space_txn_receipt_for_repair(&read, identity, transaction.transaction_id())
+                .unwrap(),
+            None
+        );
+        drop(read);
+        verify_space_transaction_state(
+            &db.read_txn().unwrap(),
+            None,
+            identity,
+            namespace,
+            Lsn(2),
+            &transaction,
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pending_repair_refuses_evicted_receipt_with_wrong_folded_state() {
+        let (_dir, db, memory_id, namespace, identity, transaction) = repair_forget_fixture();
+        evict_fixture_receipt(&db, identity);
+        let write = db.write_txn().unwrap();
+        let mut rows = write.open_table(MEMORIES_TABLE).unwrap();
+        let mut row = rows.get(memory_id.to_be_bytes()).unwrap().unwrap().value();
+        row.flags |= flags::ACTIVE;
+        rows.insert(memory_id.to_be_bytes(), row).unwrap();
+        drop(rows);
+        write.commit().unwrap();
+        let error = verify_space_transaction_state(
+            &db.read_txn().unwrap(),
+            None,
+            identity,
+            namespace,
+            Lsn(2),
+            &transaction,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            MetadataSinkError::Corruption(reason)
+                if reason == "pending repair requires the exact committed FORGET effect"
+        ));
+    }
+
+    #[test]
+    fn pending_repair_refuses_missing_receipt_at_or_above_eviction_floor() {
+        let (_dir, db, _memory_id, namespace, identity, transaction) = repair_forget_fixture();
+        evict_fixture_receipt(&db, identity);
+        let error = verify_space_transaction_state(
+            &db.read_txn().unwrap(),
+            None,
+            identity,
+            namespace,
+            Lsn(5000),
+            &transaction,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            MetadataSinkError::Corruption(reason)
+                if reason == "pending repair requires the exact committed transaction receipt"
         ));
     }
 
