@@ -5913,6 +5913,11 @@ fn dispatch_permit_channel(capacity: usize) -> (Sender<()>, Receiver<()>) {
 
 /// Admit one request and detach it onto this shard's local executor. The
 /// permit is held until the supplied future has completely finished.
+///
+/// The request is queued behind the admitting task and first polled by the
+/// executor's run loop, never on the admitting task's stack, so a request's
+/// stack depth does not add to the receive loop's. Its state lives on the
+/// heap, so spawning moves a pointer rather than the request's whole state.
 async fn admit_and_spawn<F, Fut>(permit_rx: Receiver<()>, permit_tx: Sender<()>, future_factory: F)
 where
     F: FnOnce() -> Fut + 'static,
@@ -5923,7 +5928,10 @@ where
         future_factory().await;
         let _ = permit_tx.send_async(()).await;
     };
-    glommio::spawn_local(request.in_current_span()).detach();
+    let queue = glommio::executor().current_task_queue();
+    glommio::spawn_local_into(Box::pin(request).in_current_span(), queue)
+        .expect("the admitting task's own queue exists")
+        .detach();
 }
 
 /// Only dispatched requests requiring RECALL alone may be aborted
@@ -8550,6 +8558,32 @@ mod tests {
             })
             .await
             .expect("both detached dispatches start and return their permits");
+        });
+    }
+
+    #[test]
+    fn admitted_request_first_runs_after_admission_returns() {
+        glommio::LocalExecutor::default().run(async {
+            let (permit_tx, permit_rx) = dispatch_permit_channel(1);
+            let started = Rc::new(Cell::new(false));
+            let request_started = Rc::clone(&started);
+            admit_and_spawn(permit_rx.clone(), permit_tx, move || async move {
+                request_started.set(true);
+            })
+            .await;
+            assert!(
+                !started.get(),
+                "an admitted request must not run on the admitting task's stack"
+            );
+            glommio::timer::timeout(std::time::Duration::from_secs(2), async {
+                while permit_rx.is_empty() {
+                    glommio::executor().yield_now().await;
+                }
+                Ok::<(), glommio::GlommioError<()>>(())
+            })
+            .await
+            .expect("the admitted request runs and returns its permit");
+            assert!(started.get());
         });
     }
 
