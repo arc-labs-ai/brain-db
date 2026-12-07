@@ -54,7 +54,9 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::cycle_deadline::CycleDeadline;
-use super::hype_refresh::{RefreshBudget, RefreshSchedule, RefreshTurn, TurnEnd, TurnReport};
+use super::hype_refresh::{
+    RefreshBudget, RefreshCycle, RefreshSchedule, RefreshTurn, TurnEnd, TurnReport,
+};
 use crate::workers::hype::{HypeCallBudget, HypeGenOutcome, HypeGenerator, HypeInterruption};
 use brain_core::{
     AuditId, EntityId, ExtractorId, Memory as CoreMemory, MemoryId, MemoryKind, Salience,
@@ -744,6 +746,17 @@ async fn do_extractor_cycle_inner(
     let stop_launching = || ctx.is_shutdown() || deadline.expired();
     let targets = ctx.ops.executor.stores.sweep_namespaces();
     prune_classifier_progress(worker, &targets);
+    let mut refresh = worker
+        .hype
+        .as_ref()
+        .zip(RefreshBudget::new(worker.knobs.hype_refresh_per_cycle))
+        .map(|(hype, budget)| {
+            let cycle = worker
+                .refresh
+                .lock()
+                .begin(&targets, budget, |(namespace, _)| *namespace);
+            (hype, cycle)
+        });
     for (_, store) in &targets {
         if stop_launching() || remaining == 0 {
             break;
@@ -774,37 +787,16 @@ async fn do_extractor_cycle_inner(
             ),
         )
         .await;
+        if let Some((hype, cycle)) = refresh.as_mut() {
+            run_next_refresh_turn(worker, ctx, &targets, hype, cycle, deadline, stop_launching)
+                .await;
+        }
     }
 
-    if let (Some(hype), Some(budget)) = (
-        worker.hype.as_ref(),
-        RefreshBudget::new(worker.knobs.hype_refresh_per_cycle),
-    ) {
-        let mut cycle = worker
-            .refresh
-            .lock()
-            .begin(&targets, budget, |(namespace, _)| *namespace);
-        loop {
-            let turn = cycle.next_turn(&worker.refresh.lock(), stop_launching);
-            let Some(turn) = turn else { break };
-            let index = targets
-                .binary_search_by_key(&turn.namespace(), |(namespace, _)| *namespace)
-                .expect("refresh turn namespace must be in the cycle targets");
-            let report = crate::derivation_probe::timed(
-                crate::derivation_probe::Stage::HypeRefresh,
-                run_refresh_turn(
-                    worker,
-                    ctx,
-                    &targets[index].1,
-                    hype,
-                    &turn,
-                    deadline,
-                    stop_launching,
-                ),
-            )
-            .await;
-            cycle.finish(&mut worker.refresh.lock(), turn, report);
-        }
+    if let Some((hype, cycle)) = refresh.as_mut() {
+        while run_next_refresh_turn(worker, ctx, &targets, hype, cycle, deadline, stop_launching)
+            .await
+        {}
     }
 
     let elapsed = started.elapsed();
@@ -2429,6 +2421,39 @@ fn open_sweep_text(
         brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
     )?
     .get_string_of_row(row)
+}
+
+/// Runs the cycle's next refresh turn, if one is due and the cycle may still launch work.
+/// Returns whether a turn ran.
+async fn run_next_refresh_turn(
+    worker: &ExtractorWorker,
+    ctx: &WorkerContext,
+    targets: &[(brain_core::NamespaceId, MetadataStore)],
+    hype: &HypeGenerator,
+    cycle: &mut RefreshCycle,
+    deadline: CycleDeadline,
+    stop_launching: impl Fn() -> bool,
+) -> bool {
+    let turn = cycle.next_turn(&worker.refresh.lock(), &stop_launching);
+    let Some(turn) = turn else { return false };
+    let index = targets
+        .binary_search_by_key(&turn.namespace(), |(namespace, _)| *namespace)
+        .expect("refresh turn namespace must be in the cycle targets");
+    let report = crate::derivation_probe::timed(
+        crate::derivation_probe::Stage::HypeRefresh,
+        run_refresh_turn(
+            worker,
+            ctx,
+            &targets[index].1,
+            hype,
+            &turn,
+            deadline,
+            stop_launching,
+        ),
+    )
+    .await;
+    cycle.finish(&mut worker.refresh.lock(), turn, report);
+    true
 }
 
 /// Revisits one namespace's memories strictly after its bookmark.
@@ -15584,6 +15609,91 @@ define kind audit_entry {
             for (namespace, _) in &targets {
                 assert_eq!(schedule.resume_after(*namespace), None);
             }
+        });
+    }
+
+    #[test]
+    fn hype_refresh_reaches_idle_namespace_before_a_busy_one_expires_the_deadline() {
+        use std::time::Duration;
+
+        struct SlowExtractor(Duration);
+
+        impl Extractor for SlowExtractor {
+            fn id(&self) -> ExtractorId {
+                ExtractorId::from(92)
+            }
+
+            fn kind(&self) -> brain_core::ExtractorKind {
+                brain_core::ExtractorKind::Pattern
+            }
+
+            fn name(&self) -> &str {
+                "brain:slow"
+            }
+
+            fn extractor_version(&self) -> u32 {
+                1
+            }
+
+            fn run<'a>(
+                &'a self,
+                _ctx: &'a ExtractionContext<'a>,
+                _mem: &'a CoreMemory,
+            ) -> brain_extractors::ExtractionFuture<'a> {
+                std::thread::sleep(self.0);
+                Box::pin(async move { ExtractionResult::success(Vec::new(), 0, 0) })
+            }
+        }
+
+        let (mut worker, ctx, metadata) = __join_env();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let (dispatcher, _text_receiver) =
+            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+        worker = worker.with_hype(test_hype(
+            &ctx,
+            cache_dir.path(),
+            Arc::new(InterruptibleHypeClient::default()),
+            dispatcher,
+        ));
+        worker.knobs.skip_already_extracted = true;
+        worker.knobs.hype_refresh_per_cycle = 6;
+        worker.config.max_runtime = Duration::from_millis(200);
+        ctx.ops
+            .extractor_registry
+            .write()
+            .register(Arc::new(SlowExtractor(Duration::from_millis(400))));
+
+        let idle = __ts().namespace();
+        for slot in 1..=5 {
+            __seed_memory_row(&metadata, MemoryId::pack(idle.raw(), slot, 1), __ts());
+        }
+        let busy = __registry_id(&ctx, "refresh_busy");
+        assert!(idle < busy);
+        let busy_store = ctx.ops.executor.stores.get(busy).unwrap();
+        let busy_scope = brain_metadata::RowScope::from_bytes(busy.raw(), [0xA1; 16]);
+        let queued = MemoryId::pack(busy.raw(), 1, 1);
+        let text = "Alice likes coffee";
+        __seed_memory_row(&busy_store, queued, busy_scope);
+        let wtxn = busy_store.write_txn().unwrap();
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            busy_store.subject_keys(),
+            queued,
+            text.as_bytes(),
+        )
+        .unwrap();
+        brain_metadata::extraction_queue_enqueue(&wtxn, queued, now_unix_nanos()).unwrap();
+        wtxn.commit().unwrap();
+
+        let (hint_tx, hint_rx) = flume::bounded(1);
+        worker.queue = hint_rx;
+        glommio::LocalExecutor::default().run(async {
+            hint_tx.send((queued, Arc::from(text))).unwrap();
+            do_extractor_cycle_inner(&worker, &ctx).await.unwrap();
+            assert_eq!(
+                worker.refresh.lock().resume_after(idle),
+                Some(MemoryId::pack(idle.raw(), 3, 1)),
+            );
         });
     }
 
